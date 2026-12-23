@@ -664,6 +664,7 @@ fn new_state(
         listing_slot: ListingSlot::None,
         fns: BTreeMap::new(),
         calling: Vec::new(),
+        positional: None,
         dry: false,
         why: None,
         dynamic: None,
@@ -3626,6 +3627,10 @@ struct State {
     fns: BTreeMap<String, (Vec<Tok>, bool)>,
     /// The functions being run now, so a function that calls itself is read once.
     calling: Vec<String>,
+    /// The words a script read by its body was run with, while that body is read and nothing
+    /// in it may change them ([`script_positionals`]): `$1`…`$9` and `"$@"` are those words.
+    /// `None` anywhere else (the agent's own line, a function, a `-c` script).
+    positional: Option<Vec<String>>,
     /// Set while a loop is read once ahead of its real reading ([`State::unbind_loop`]).
     dry: bool,
     /// Why the pass stopped, when it knows.
@@ -4170,10 +4175,13 @@ impl State {
                         i += 2;
                         continue;
                     }
-                    // Positional and special parameters (`$1`, `$@`, `$*`, `$0`, `$-`): not
-                    // known here.
+                    // Positional and special parameters (`$1`, `$@`, `$*`, `$0`, `$-`): known
+                    // only in a script's body read with the words it was run with.
                     if n.is_ascii_digit() || matches!(n, b'@' | b'*' | b'-') {
-                        push_unread(&mut out, in_double, b.get(i + 2));
+                        match self.positional_text(n, in_double, word) {
+                            Some(text) => out.push_str(&text),
+                            None => push_unread(&mut out, in_double, b.get(i + 2)),
+                        }
                         i += 2;
                         continue;
                     }
@@ -4894,6 +4902,34 @@ impl State {
         Some(())
     }
 
+    /// `$N` (`n` its byte) as written back in a script's body read with the words it was run
+    /// with ([`State::positional`]): `$1`…`$9` as the word (an unset one empty, but never an
+    /// empty word dropped outside quotes), and a whole word `"$@"` as each word in its own
+    /// quotes, where words are split. `None` (not known here) for `$0`, `$*`, `$-`, `"$@"` with
+    /// no words or inside a longer word, and outside such a body.
+    fn positional_text(&self, n: u8, in_double: bool, word: &str) -> Option<String> {
+        let args = self.positional.as_ref()?;
+        match n {
+            b'1'..=b'9' => {
+                let v = args.get(usize::from(n - b'1')).cloned().unwrap_or_default();
+                substitute(&Value::Literal(v), in_double)
+            }
+            b'@' if in_double
+                && word == "\"$@\""
+                && self.split_words
+                && !self.ifs_changed
+                && !args.is_empty() =>
+            {
+                let words = args
+                    .iter()
+                    .map(|a| substitute(&Value::Literal(a.clone()), true))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(words.join(&format!("\"{WORD_BREAK}\"")))
+            }
+            _ => None,
+        }
+    }
+
     /// Flattens a substitution or inner script into the parts list, as code that may not run.
     /// The body of a shell script file `program` runs (`bash -e scripts/x.sh a`, `./x.sh`),
     /// when this pass reads it whole: a file in the folder the call runs in (a relative path,
@@ -5295,7 +5331,10 @@ impl State {
                 if !self.calling.contains(&program) {
                     self.calling.push(program.clone());
                     self.cond += 1;
+                    // A function has its own `$1`…: the call's words, not the script's.
+                    let outer = self.positional.take();
                     let r = self.seq(&body, depth + 1, parts);
+                    self.positional = outer;
                     self.cond -= 1;
                     self.calling.pop();
                     r?;
@@ -5368,7 +5407,11 @@ impl State {
         if is_shell && bare && heredocs.is_empty() {
             if let Some(script) = literal_c_script(&words[1..]) {
                 self.nested_shell = true;
-                return self.inner(&script, depth, parts);
+                // `sh -c SCRIPT a b` has its own `$0`, `$1`…
+                let outer = self.positional.take();
+                let r = self.inner(&script, depth, parts);
+                self.positional = outer;
+                return r;
             }
         }
         // A shell script file of the run's, run by a shell (`bash scripts/x.sh`) or by its path
@@ -5376,7 +5419,11 @@ impl State {
         // body whole. Only output that goes nowhere may be redirected (`2>&1`, `>/dev/null`):
         // a file the script's output goes to is not one of its body's parts. A script whose
         // body is not read stays as written, and the router puts it to the person.
-        let quiet = assigns.is_empty()
+        // A prefix only the run's own code reads (`DEBUG_RETRIES=1 sh x.sh`) changes no program
+        // the body runs ([`super::command_map::env_name_is_inert`]); its value is not bound.
+        let quiet = assigns
+            .iter()
+            .all(|(n, _)| super::command_map::env_name_is_inert(n))
             && here_strings.is_empty()
             && heredocs.is_empty()
             && redirs
@@ -5385,7 +5432,15 @@ impl State {
         if quiet {
             if let Some(body) = self.script_body(&program, is_shell, &words[1..], depth) {
                 self.nested_shell = true;
-                return self.inner(&body, depth, parts);
+                for (n, _) in &assigns {
+                    self.overrides(n);
+                    self.vars.remove(n);
+                }
+                let positional = script_positionals(is_shell, &words[1..], &body);
+                let outer = std::mem::replace(&mut self.positional, positional);
+                let r = self.inner(&body, depth, parts);
+                self.positional = outer;
+                return r;
             }
         }
         // `eval` of literal words runs those words joined by spaces, like `bash -c`.
@@ -5864,6 +5919,47 @@ pub(crate) const PROCESS_PIPE: &str = "/dev/fd/tamma-process-pipe";
 /// for a process substitution's pipe, whatever its spelling.
 pub(crate) fn spells_process_pipe(command: &str) -> bool {
     command.contains("tamma-process-pipe")
+}
+
+/// The words a script read by its body runs with, `$1` first: the words after the file for a
+/// shell (`sh -e x.sh a b`), after the program for a script run by its path. `None` when one
+/// is not a literal, or the body may change them or read them another way: `shift`,
+/// `getopts`, `set` with anything but shell options (`set -- a`), `eval`, `source` or `.`.
+fn script_positionals(is_shell: bool, args: &[&str], body: &str) -> Option<Vec<String>> {
+    let mut rest = args;
+    if is_shell {
+        let at = args.iter().position(|w| {
+            !(w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b)))
+        })?;
+        rest = &args[at + 1..];
+    }
+    let words = rest
+        .iter()
+        .map(|w| literal(w))
+        .collect::<Option<Vec<_>>>()?;
+    let commands = body.split(|c: char| "\n;&|(){}`'\"".contains(c));
+    let keeps = commands.map(str::split_whitespace).all(|mut cmd| {
+        let mut ok = true;
+        while let Some(w) = cmd.next() {
+            match w {
+                "shift" | "getopts" | "eval" | "source" | "." => ok = false,
+                "set" => {
+                    ok &= cmd.by_ref().all(|o| {
+                        (o.len() > 1
+                            && o.starts_with('-')
+                            && o[1..].bytes().all(|b| b"euxEo".contains(&b)))
+                            || matches!(
+                                o,
+                                "errexit" | "nounset" | "pipefail" | "xtrace" | "errtrace"
+                            )
+                    });
+                }
+                _ => {}
+            }
+        }
+        ok
+    });
+    keeps.then_some(words)
 }
 
 /// Appends [`UNREAD_VALUE`], keeping a following name character out of the variable's name.

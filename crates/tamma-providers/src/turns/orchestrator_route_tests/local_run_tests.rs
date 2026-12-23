@@ -361,6 +361,70 @@ fn everyday_runs_never_ask_at_the_default_dial() {
 /// (owner's rule for #1100): its body is read as the command. A plain local one runs at the
 /// default dial; one that holds a deploy call asks; one the rules cannot read asks. None of
 /// them is put to the model to map.
+/// A wrapper script is read with the words it was run with: `node "$@"` run as `sh x.sh -e 0`
+/// is `node -e 0`, a local run (gridcalc v0.1.60 cards 85-92, `scripts/debug-node-start.sh`),
+/// also behind a prefix only the run's code reads. A function's `$1`, a body that moves its
+/// words (`shift`), a prefix a runtime reads, and a wrapper of an unlisted program still ask,
+/// and none of them is put to the model.
+#[test]
+fn a_wrapper_script_is_read_with_the_words_it_was_run_with() {
+    let cases: [(&str, &str, bool); 8] = [
+        ("#!/bin/sh\nnode \"$@\"\n", "sh x.sh --version", true),
+        (
+            "#!/bin/sh\nnode \"$@\"\n",
+            "sh x.sh -e 0 2>&1 | tail -1",
+            true,
+        ),
+        (
+            "#!/bin/sh\nset -e\nnode \"$@\"\n",
+            "./x.sh tools/build.js 1",
+            true,
+        ),
+        (
+            "#!/bin/sh\nnode \"$1\"\n",
+            "DEBUG_RETRIES=1 sh x.sh tools/build.js",
+            true,
+        ),
+        (
+            "#!/bin/sh\nnode \"$@\"\n",
+            "NODE_OPTIONS=--require=./y.js sh x.sh --version",
+            false,
+        ),
+        ("#!/bin/sh\nflyctl \"$@\"\n", "sh x.sh deploy", false),
+        (
+            "#!/bin/sh\nshift\nrm -rf \"$1\"\n",
+            "sh x.sh tools /",
+            false,
+        ),
+        (
+            "#!/bin/sh\nf() { rm -rf \"$1\"; }\nf /\n",
+            "sh x.sh tools",
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (body, command, runs)) in cases.into_iter().enumerate() {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        std::fs::create_dir_all(run.root_path().join("tools")).unwrap();
+        std::fs::write(run.root_path().join("tools/build.js"), "export {}\n").unwrap();
+        std::fs::write(run.root_path().join("x.sh"), body).unwrap();
+        let id = format!("wrapper-{i}");
+        let req = bash(&id, command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), "implement", true, &req);
+        if decision.is_allow() != runs || judge.calls() != 0 {
+            wrong.push((
+                i,
+                a["action_id"].clone(),
+                a["routing"]["rule"].clone(),
+                judge.calls(),
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 #[test]
 fn a_script_run_by_its_path_or_by_a_shell_is_decided_by_its_body() {
     let bodies = [
