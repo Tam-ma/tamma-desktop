@@ -763,7 +763,7 @@ async fn stopped_around_review(during: bool) {
                 .as_str()
                 .is_some_and(|p| p.contains("## review"))
         })
-        .last()
+        .next_back()
         .unwrap();
     assert!(
         review["prompt"].as_str().unwrap().contains("change.txt"),
@@ -872,7 +872,7 @@ async fn stopped_before_push_and_checkout_lost(deleted: bool) {
                 .as_str()
                 .is_some_and(|p| p.contains("## review"))
         })
-        .last()
+        .next_back()
         .unwrap();
     let prompt = review["prompt"].as_str().unwrap();
     assert!(!prompt.contains("other.txt"), "another tree was reviewed");
