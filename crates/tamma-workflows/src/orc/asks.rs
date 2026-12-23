@@ -365,7 +365,7 @@ fn step_command_of(
         .into_iter()
         .filter(|(_, e)| e["kind"] == STEP_COMMAND)
         .filter_map(|(_, e)| e["id"].as_str().map(str::to_owned))
-        .find(|id| ask_id.is_none_or(|a| a == id)))
+        .find(|id| ask_id.is_none_or(|a| a == id.as_str())))
 }
 
 /// Whether the wait `wait_id` of `(kind, id)` is held for the Orchestrator.
@@ -1729,7 +1729,7 @@ impl Workflows {
             return Err(WorkflowError::invalid(STEP_COMMAND_MOVED_ON));
         };
         // After the answer is kept: the waiting call (if it still waits) gets it.
-        let resumed = self.agent.answer_held_command(
+        let resumed = self.cfg.ports.agent.answer_held_command(
             e["turn_id"].as_str().unwrap_or_default(),
             e["request_id"].as_str().unwrap_or_default(),
             allow,
