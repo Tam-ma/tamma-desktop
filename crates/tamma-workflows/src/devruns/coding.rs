@@ -724,14 +724,16 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreasoned_red_tests_sha256: Option<String>,
     /// Green's attempts whose tests Tamma ran itself and saw fail (at green, the session or
-    /// verify), as stage-prefixed [`TESTS_NOT_PASSING`] codes: only these count toward a debug
-    /// hand-off and reach it, never a refusal. Kept across waves; an answer, a debug round or a
-    /// decision on a red edit starts it again.
+    /// verify), as stage-prefixed [`TESTS_NOT_PASSING`] codes (and verify's
+    /// [`VERIFY_CHECK_FAILED`]): only these count toward a debug hand-off and reach it, never a
+    /// refusal. An answer to a wait or a debug round starts it again; a decision on a red edit
+    /// leaves it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measured_failures: Vec<String>,
     /// Green's attempts refused for anything but a measured failure (a turn stopped before it
     /// finished aside), as stage-prefixed codes: their own count of `max_green_attempts`, spent
-    /// it asks the person. Started again where [`Self::measured_failures`] is.
+    /// it asks the person. Started again where [`Self::measured_failures`] is, and by a decision
+    /// on a red edit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refusals: Vec<String>,
     /// The checklist items each of [`Self::measured_failures`] reported failed, at the same
@@ -2612,7 +2614,7 @@ impl State {
         self
     }
 
-    /// Green's two counts start again (an answer, a debug round, a decision on a red edit).
+    /// Green's two counts start again (an answer to a wait, a debug round).
     fn restart_counts(&mut self) {
         self.measured_failures.clear();
         self.failed_check_items.clear();
@@ -3043,7 +3045,8 @@ impl State {
                 self.last_notes = Some(truncate(&n, MAX_NOTES_CHARS));
                 self.attempts.insert(GREEN.into(), 0);
                 self.failures.remove(GREEN);
-                self.restart_counts();
+                // The decision settles the refusals; the failing runs Tamma measured stand.
+                self.refusals.clear();
                 self.stage = if self.single_session { SESSION } else { GREEN }.into();
                 self.is_revision = true;
                 self.rerun = Some(Rerun {
@@ -3069,7 +3072,9 @@ impl State {
                 // A rejected review sends green back on a fresh budget, never to debugging.
                 self.attempts.insert(GREEN.into(), 0);
                 self.failures.remove(GREEN);
-                self.restart_counts();
+                // Approving accepts the change: it clears the refusals and leaves the failing
+                // runs Tamma measured (tamma #876).
+                self.refusals.clear();
                 self.is_revision = false;
                 self.go(RED_REVIEW)
             }
@@ -6388,6 +6393,20 @@ mod tests {
         assert_eq!(
             s.pending.as_ref().map(|w| w.reason_code.as_str()),
             Some(RED_TESTS_EDITED)
+        );
+        // Either decision settles the refusals and leaves the two failing runs: one more is
+        // the budget, and debugging.
+        for choice in [CHOICE_APPROVE_RED_EDIT, CHOICE_RESTORE_RED_TESTS] {
+            let d = decide(&s, BY_PERSON, choice, Some("The criterion needs it."));
+            assert!(d.pending.is_none(), "{choice}: {:?}", d.pending);
+            assert!(d.refusals.is_empty(), "{choice}");
+            assert_eq!(d.measured_failures.len(), 2, "{choice}");
+        }
+        let restored = decide(&s, BY_PERSON, CHOICE_RESTORE_RED_TESTS, None);
+        let failed = restored.advance(Some(&green(false, SHA)), 0);
+        assert_eq!(
+            failed.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(NEEDS_DEBUG)
         );
         // Editing twice, then failing: one failing run is no budget of them, so no debugging
         // yet; green runs again.

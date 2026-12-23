@@ -39,6 +39,8 @@ The server's list for tamma #873 settled what counts toward debugging and what d
   is spent, the run opens the red-edit card if the edit stands. Otherwise it waits on
   `retries_exhausted`.
 - `lint_failed`: verify failed only on lint. It goes back to green to be fixed.
+- A decision on the red-test edit (approve or restore) clears the refusals and leaves the
+  measured failures, as tamma #876 does.
 - Blocked is asked at once and spends no count.
 - `tests_measured` is now kept in the saved receipt. A resumed advance had read measured
   failures as refusals.
