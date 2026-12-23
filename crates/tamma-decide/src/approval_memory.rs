@@ -409,7 +409,9 @@ fn describe(req: &DecisionRequest, cwd: CwdClass, folder: &str, read_only_turn: 
             .collect::<Vec<_>>()
             .join(" · ")
     };
-    match (cwd, folder) {
+    // The folder is shown and stored as written, a secret in its name masked.
+    let folder = tamma_core::redact::redact(folder);
+    match (cwd, folder.as_str()) {
         (CwdClass::Run, "") => {}
         (CwdClass::Run, f) => out.push_str(&format!(" (in {f})")),
         (c, "") => out.push_str(&format!(" (in {})", c.as_str())),

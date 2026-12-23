@@ -2133,7 +2133,9 @@ impl AwkParser {
 /// environment (`env`, `$ENV`, `strenv`, `envsubst`, `$__prog_args`), another file (`import`,
 /// `include`, `load`/`load_str`/`load_xml`/`load_props`/`load_base64`, `input_filename`,
 /// `$__loc__`), or a module path. A word is a run of letters, digits, `_` and `$`, wherever it
-/// sits, strings included: a filter that only mentions such a word in a string asks too.
+/// sits, strings included: a filter that only mentions such a word in a string asks too. A
+/// filter that is only `e` or `eval` is `yq`'s subcommand, never a filter: the words after it
+/// are read by the `yq e` forms.
 pub fn jq_filter_is_safe(filter: &str) -> bool {
     const REFUSED: &[&str] = &[
         "env",
@@ -2155,6 +2157,7 @@ pub fn jq_filter_is_safe(filter: &str) -> bool {
     ];
     !filter.trim().is_empty()
         && !filter.starts_with('-')
+        && !matches!(filter.trim(), "e" | "eval")
         && filter
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
             .all(|word| !REFUSED.contains(&word))

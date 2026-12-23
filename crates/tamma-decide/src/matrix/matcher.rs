@@ -25064,13 +25064,18 @@ mod tests {
     fn a_program_built_in_this_run_is_a_local_run() {
         let root = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(root.path()).unwrap();
-        let ok = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
+        // A project git tracks files in: with no index at all, what git tracks is unknown,
+        // and unknown counts as tracked.
+        std::fs::write(root.join("README.md"), "x\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "README.md"][..]] {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
         let scratch = tempfile::tempdir().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::create_dir_all(root.join("target/debug")).unwrap();

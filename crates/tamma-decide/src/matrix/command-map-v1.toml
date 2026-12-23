@@ -5281,8 +5281,24 @@ options = [
   { names = ["-r", "--unwrapExpressions", "-P", "--prettyPrint", "-e", "--exit-status", "-N", "--no-doc", "-M", "-C"], arity = "flag" },
   { names = ["-o", "--output-format", "-p", "--input-format"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["yaml", "y", "json", "j", "props", "p", "xml", "x", "toml", "t", "csv", "c", "tsv"] } },
 ]
-positionals = { any = [{ kind = { kind = "literal_one_of", values = ["e", "eval"] }, repeat = { type = "optional" } }, { kind = { kind = "jq_filter" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["yq '.services' compose.yaml", "yq e '.version' chart/Chart.yaml", "yq -o json '.' config.yaml"], not_match = ["yq -i '.a = 1' x.yaml", "yq 'strenv(HOME)' x.yaml", "yq 'load(\"/etc/x\")' x.yaml", "yq . /etc/x.yaml"] }
+positionals = { any = [{ kind = { kind = "jq_filter" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["yq '.services' compose.yaml", "yq -o json '.' config.yaml", "yq -r '.name'"], not_match = ["yq -i '.a = 1' x.yaml", "yq 'strenv(HOME)' x.yaml", "yq 'load(\"/etc/x\")' x.yaml", "yq . /etc/x.yaml", "yq e 'strenv(HOME)' x.yaml"] }
+
+# `yq e` / `yq eval`: the same read, with the subcommand first (an optional slot before the
+# filter would always take the filter's word, so it is a form of its own).
+[[form]]
+id = "yq.eval.read"
+command = "yq"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-r", "--unwrapExpressions", "-P", "--prettyPrint", "-e", "--exit-status", "-N", "--no-doc", "-M", "-C"], arity = "flag" },
+  { names = ["-o", "--output-format", "-p", "--input-format"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["yaml", "y", "json", "j", "props", "p", "xml", "x", "toml", "t", "csv", "c", "tsv"] } },
+]
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["e", "eval"] }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "jq_filter" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["yq e '.version' chart/Chart.yaml", "yq eval -o json '.' config.yaml"], not_match = ["yq e 'strenv(HOME)' x.yaml", "yq eval . /etc/x.yaml", "yq e -i '.a = 1' x.yaml"] }
 
 [[form]]
 id = "yq.inplace"
