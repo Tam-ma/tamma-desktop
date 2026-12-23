@@ -42,8 +42,10 @@ waited too long, or a revoked device asked for it. One whose project is gone is 
 however it would have ended. A paired device's start whose device cannot be told yet (remote
 access still opening, or its record unreadable) stays kept, never dropped as not allowed. It
 is asked about again when remote access opens (`SaqrHost::on_opened`, on a tracked blocking
-thread the drain waits for, nothing once shutdown is asked) and at each check of the flow
-store, which gives the workflows the flows again. Nothing is made before the host provided
+thread the drain waits for, nothing once shutdown is asked or the workflows are gone) and at
+each check of the flow store, which gives the workflows the flows again; while one waits on
+its asker the next check comes within a minute. A pass over the kept starts stops between
+starts once the daemon stops: the rest stay kept for after the restart. Nothing is made before the host provided
 the flows once: with none yet, every flow would read as not offered.
 Code floors, safety only: 64 kept per project and 64 KiB each (refused with
 `WORKFLOW.HELD_START.TOO_MANY` / `TOO_LARGE`). A kept start has no age limit unless its flow's

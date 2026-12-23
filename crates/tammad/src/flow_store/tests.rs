@@ -1268,20 +1268,58 @@ fn a_waiting_run_retries_within_a_minute_unless_only_an_update_helps() {
     for failures in [1, 3, 8] {
         for random in [0.0, 0.5, 0.999] {
             let normal = wait_after(failures, random);
-            let soon = retry_wait(failures, random, true, Some(PromptStoreLink::Offline));
+            let soon = retry_wait(
+                failures,
+                random,
+                true,
+                false,
+                Some(PromptStoreLink::Offline),
+            );
             assert!(soon <= FIRST_RETRY, "{soon:?}");
             assert_eq!(soon, normal.min(FIRST_RETRY.mul_f64(0.75 + random / 4.0)));
             assert_eq!(
-                retry_wait(failures, random, true, Some(PromptStoreLink::UpdateNeeded)),
+                retry_wait(
+                    failures,
+                    random,
+                    true,
+                    false,
+                    Some(PromptStoreLink::UpdateNeeded)
+                ),
                 normal
             );
             assert_eq!(
-                retry_wait(failures, random, false, Some(PromptStoreLink::Offline)),
+                retry_wait(
+                    failures,
+                    random,
+                    false,
+                    false,
+                    Some(PromptStoreLink::Offline)
+                ),
                 normal
             );
         }
     }
-    assert_eq!(retry_wait(0, 0.5, true, None), wait_after(0, 0.5));
+    assert_eq!(retry_wait(0, 0.5, true, false, None), wait_after(0, 0.5));
+}
+
+/// Review of #1124 (round 5 L3): a kept store flow start that waits on its asker (a paired
+/// device whose record could not be read) is asked about again within a minute, spread, after
+/// a check that went well too, and whatever the store's link says.
+#[test]
+fn a_kept_start_waiting_on_its_asker_is_tried_again_within_a_minute() {
+    for failures in [0, 1, 8] {
+        for random in [0.0, 0.5, 0.999] {
+            let normal = wait_after(failures, random);
+            let soon = FIRST_RETRY.mul_f64(0.75 + random / 4.0);
+            for link in [None, Some(PromptStoreLink::UpdateNeeded)] {
+                for waiting in [false, true] {
+                    let wait = retry_wait(failures, random, waiting, true, link);
+                    assert_eq!(wait, normal.min(soon), "{failures} {random} {link:?}");
+                    assert!(wait <= FIRST_RETRY);
+                }
+            }
+        }
+    }
 }
 
 /// The index entries and files of `prompts` (`(role, action, text)`), in the hashed path form
@@ -1636,9 +1674,14 @@ async fn a_kept_start_whose_device_could_not_be_read_runs_at_the_next_check() {
     flows.check().await;
     assert_eq!(*lock(&reads), 1);
     assert_eq!(runs_and_kept(), (0, 1));
+    // It waits on its asker: the next check comes within a minute (round 5 L3), not in an hour.
+    assert!(wf.kept_start_waits_on_its_asker());
+    let next = retry_wait(0, 0.5, wf.waits_for_prompts(), true, wf.prompt_store_link());
+    assert!(next <= FIRST_RETRY);
     flows.check().await;
     assert_eq!(*lock(&reads), 2);
     assert_eq!(runs_and_kept(), (1, 0));
+    assert!(!wf.kept_start_waits_on_its_asker());
     flows.check().await;
     assert_eq!(runs_and_kept(), (1, 0));
 }

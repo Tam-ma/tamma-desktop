@@ -1648,3 +1648,29 @@ fn kept_starts_are_not_made_before_the_host_provides_flows() {
         tamma_workflows::prompt_wait::HELD_START_STARTED
     );
 }
+
+/// Review of #1124 (round 5 L2): once the daemon stops, a pass over the kept starts makes no
+/// more of them: asked to stop after the first of two, one runs and the other stays kept.
+#[test]
+fn kept_starts_stop_being_made_once_the_daemon_stops() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let provided = (*wf.shared_flows()).clone();
+    let stop = Arc::new(Mutex::new(false));
+    let asked = stop.clone();
+    wf.set_kept_starts_stopping(Arc::new(move || *asked.lock().unwrap()));
+    // The daemon is asked to stop as the first start is made.
+    let first = stop.clone();
+    wf.on_held_start_for_tests(Arc::new(move |point: &str, _: &str| {
+        if point == "before_start" {
+            *first.lock().unwrap() = true;
+        }
+    }));
+    wf.set_shared_flows(not_fetched());
+    kept_start_in(&wf, "a", "person-request", "local:test");
+    kept_start_in(&wf, "b", "person-request", "local:test");
+    wf.set_shared_flows(provided);
+    assert_eq!(held_lines(&h), Vec::<String>::new());
+    assert_eq!(sample_runs_and_kept(&h), (1, 1));
+}

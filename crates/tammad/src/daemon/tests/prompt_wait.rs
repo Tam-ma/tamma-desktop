@@ -159,7 +159,12 @@ fn keep_start(wf: &tamma_workflows::Workflows, principal: &str) {
 /// How many runs of the sample flow there are, how many starts are kept, and how many lines
 /// about kept starts were said.
 fn runs_kept_and_lines(wf: &tamma_workflows::Workflows) -> (i64, i64, i64) {
-    let db = rusqlite::Connection::open(wf.config().dir.join("workflows.sqlite")).unwrap();
+    runs_kept_and_lines_in(&wf.config().dir)
+}
+
+/// [`runs_kept_and_lines`] of the workflows whose folder is `dir`.
+fn runs_kept_and_lines_in(dir: &std::path::Path) -> (i64, i64, i64) {
+    let db = rusqlite::Connection::open(dir.join("workflows.sqlite")).unwrap();
     let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     (
         count("SELECT COUNT(*) FROM workflows WHERE definition_id = 'sample.kept'"),
@@ -257,9 +262,30 @@ async fn a_devices_kept_start_runs_once_remote_access_opens() {
     open_remote_access(&host, &kept_starts).await;
     assert_eq!(*asked.lock().unwrap(), ["d-1"]);
     assert_eq!(runs_kept_and_lines(&wf), (1, 0, 0));
-    // Opened again, and the flows again: nothing more.
+    // Opened again, with a second hook (remote access being open, it runs as it is put in
+    // place), and the flows again: nothing more.
+    let again = asked.clone();
+    wire_kept_starts(
+        &wf,
+        &host,
+        Arc::new(
+            move |_: &tamma_saqr::Saqr, device: &str| -> tamma_saqr::Result<bool> {
+                again.lock().unwrap().push(device.to_owned());
+                Ok(true)
+            },
+        ),
+        CancellationToken::new(),
+        kept_starts.clone(),
+    );
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = ran.clone();
+    host.on_opened(Arc::new(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
     open_remote_access(&host, &kept_starts).await;
     wf.set_shared_flows(kept_flow());
+    assert_eq!(*asked.lock().unwrap(), ["d-1"]);
     assert_eq!(runs_kept_and_lines(&wf), (1, 0, 0));
     store.shutdown();
 }
@@ -292,5 +318,38 @@ async fn remote_access_opening_after_shutdown_makes_no_kept_start() {
     stop.cancel();
     open_remote_access(&host, &kept_starts).await;
     assert_eq!(runs_kept_and_lines(&wf), (0, 1, 0));
+    store.shutdown();
+}
+
+/// Review of #1124 (round 5 L1): remote access that opens once the workflows are gone (the
+/// daemon stopping) makes nothing, and nothing panics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_access_opening_after_the_workflows_are_gone_makes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(temp.path()).unwrap();
+    let store = Store::open(&root, Default::default()).unwrap();
+    let folder = temp.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let wf = kept_workflows(&root, &store, &folder);
+    let host = Arc::new(crate::ipc::SaqrHost::new(
+        DaemonConfig::new(root.clone()).saqr_config(),
+        store.clone(),
+    ));
+    let kept_starts = TaskTracker::new();
+    wire_kept_starts(
+        &wf,
+        &host,
+        Arc::new(|_: &tamma_saqr::Saqr, _: &str| -> tamma_saqr::Result<bool> { Ok(true) }),
+        CancellationToken::new(),
+        kept_starts.clone(),
+    );
+    wf.set_shared_flows(not_fetched());
+    keep_start(&wf, "device:d-1");
+    wf.set_shared_flows(kept_flow());
+    let dir = wf.config().dir.clone();
+    assert_eq!(runs_kept_and_lines_in(&dir), (0, 1, 0));
+    drop(wf);
+    open_remote_access(&host, &kept_starts).await;
+    assert_eq!(runs_kept_and_lines_in(&dir), (0, 1, 0));
     store.shutdown();
 }

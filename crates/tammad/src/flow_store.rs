@@ -419,7 +419,7 @@ impl Flows {
     /// every [`FIRST_RETRY`] while a run waits for prompts, and at once when a run starts to.
     /// Each check gives the workflows the flows again ([`Self::publish`]), which makes each kept
     /// store flow start that may be made now: one whose asker could not be told at the check
-    /// before (its device's record unreadable) is made at the next one.
+    /// before (its device's record unreadable) is asked about again within [`FIRST_RETRY`].
     /// The task ends once nothing here writes any more.
     pub fn start(self: Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
@@ -432,10 +432,16 @@ impl Flows {
                 };
                 failures = if checked { 0 } else { failures + 1 };
                 let workflows = self.workflows.clone();
-                let (waiting, link) = self
-                    .run(move || (workflows.waits_for_prompts(), workflows.prompt_store_link()))
+                let (waiting, asker, link) = self
+                    .run(move || {
+                        (
+                            workflows.waits_for_prompts(),
+                            workflows.kept_start_waits_on_its_asker(),
+                            workflows.prompt_store_link(),
+                        )
+                    })
                     .await;
-                let wait = retry_wait(failures, random(), waiting, link);
+                let wait = retry_wait(failures, random(), waiting, asker, link);
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
@@ -554,8 +560,9 @@ impl Flows {
     async fn publish(&self) -> Chosen {
         let chosen = self.with_store(|s| s.choose()).await;
         self.log(&chosen);
-        // Setting the flows only swaps them today. With #965 it also starts the clean-up runs
-        // that waited for one, so no lock is held here and it is off the async threads.
+        // Setting the flows also starts the clean-up runs that waited for one (#965) and makes
+        // the kept store flow starts that may be made now, so no lock is held here and it is off
+        // the async threads.
         let (workflows, loaded, prompts) = (
             self.workflows.clone(),
             chosen.loaded.clone(),
@@ -677,18 +684,21 @@ fn next_prompt(
         .or_else(|| wanted.iter().position(untried))
 }
 
-/// How long until the next check after `failures` failed ones in a row: [`wait_after`], or,
-/// while a run is `waiting` for prompts, within [`FIRST_RETRY`] still spread by `random`;
-/// not when the store's `link` says only an update gets them, where asking sooner changes
-/// nothing.
+/// How long until the next check after `failures` failed ones in a row: [`wait_after`], or
+/// within [`FIRST_RETRY`] still spread by `random`: after a failure while a run is `waiting`
+/// for prompts (not when the store's `link` says only an update gets them, where asking sooner
+/// changes nothing), and while a kept store flow start waits on its `asker` (a paired device
+/// whose record could not be read: the next check asks again).
 fn retry_wait(
     failures: u32,
     random: f64,
     waiting: bool,
+    asker: bool,
     link: Option<PromptStoreLink>,
 ) -> Duration {
     let wait = wait_after(failures, random);
-    if failures > 0 && waiting && link != Some(PromptStoreLink::UpdateNeeded) {
+    let prompts = failures > 0 && waiting && link != Some(PromptStoreLink::UpdateNeeded);
+    if prompts || asker {
         wait.min(FIRST_RETRY.mul_f64(0.75 + random / 4.0))
     } else {
         wait

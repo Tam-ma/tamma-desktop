@@ -87,6 +87,9 @@ impl PromptStoreLink {
 /// Called when a run starts to wait, so the host checks the store now.
 pub type PromptWaitHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Whether the daemon is stopping: kept starts are made no more once it is.
+pub type KeptStartsStopping = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Whether who asked for a kept start (its principal) may still have it made.
 pub type PrincipalCheck = Arc<dyn Fn(&str) -> Asker + Send + Sync>;
 
@@ -167,6 +170,10 @@ pub(crate) struct PromptWaits {
     /// no flow is known as missing, so [`Workflows::make_kept_starts`] makes nothing; the
     /// first flows make the kept starts themselves.
     flows_provided: std::sync::atomic::AtomicBool,
+    /// Whether the last pass over the kept starts left one whose asker could not be told yet.
+    asker_not_known: std::sync::atomic::AtomicBool,
+    /// Whether the daemon is stopping; none: it never is.
+    stopping: Mutex<Option<KeptStartsStopping>>,
     /// Called at named points of a kept start (`before_hold`, `before_start`), for tests that
     /// change things in between.
     #[cfg(feature = "test-fixtures")]
@@ -468,7 +475,10 @@ impl Workflows {
             Ok(()) => {
                 said.insert(entry);
             }
-            Err(e) => tracing::warn!(error = %e, "why a stage waits for prompts was not said"),
+            Err(e) => {
+                let code = e.stable_code().unwrap_or("internal");
+                tracing::warn!(code, "why a stage waits for prompts was not said");
+            }
         }
     }
 
@@ -574,7 +584,16 @@ impl Workflows {
                 return;
             }
         };
+        self.prompt_waits
+            .asker_not_known
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let stopping = lock(&self.prompt_waits.stopping).clone();
         for id in ids {
+            // The daemon is stopping: the rest stay kept, to be made after the restart.
+            if stopping.as_ref().is_some_and(|stopping| stopping()) {
+                tracing::info!("the daemon is stopping; the other kept flow starts stay kept");
+                break;
+            }
             self.held_hook("before_start", &id);
             if let Err(e) = self.start_held(&id) {
                 let code = e.stable_code().unwrap_or("internal");
@@ -621,6 +640,9 @@ impl Workflows {
         let asker = self.asker(&principal);
         if asker == Asker::NotKnownYet {
             tracing::info!(flow = %flow, "who asked for a kept flow start cannot be told yet");
+            self.prompt_waits
+                .asker_not_known
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return Ok(());
         }
         let max_age = flows
@@ -745,6 +767,20 @@ impl Workflows {
         {
             self.start_held_shared_flows();
         }
+    }
+
+    /// Whether the last pass over the kept starts left one kept because who asked for it could
+    /// not be told yet (a paired device's record unreadable): the host asks again soon.
+    pub fn kept_start_waits_on_its_asker(&self) -> bool {
+        self.prompt_waits
+            .asker_not_known
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Installs what says the daemon is stopping: from then on, a pass over the kept starts
+    /// makes no more of them (they stay kept, and are made after the restart).
+    pub fn set_kept_starts_stopping(&self, stopping: KeptStartsStopping) {
+        *lock(&self.prompt_waits.stopping) = Some(stopping);
     }
 
     /// Records that the host provided the flows, once they are in place.

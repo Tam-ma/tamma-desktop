@@ -751,6 +751,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     }
     if let Some(wf) = &server_state.workflows {
         read_chat_queues(wf, shutdown.clone(), server_state.chat_queues.clone());
+        // Once the daemon stops, a pass over the kept store flow starts (the flows checked, or
+        // remote access opening) makes no more: the rest stay kept for after the restart.
+        let stopping = shutdown.clone();
+        wf.set_kept_starts_stopping(Arc::new(move || stopping.is_cancelled()));
         // Sub-agents' tool approvals are recorded by their project's Tamma (agent channel).
         server_state
             .turns
@@ -1479,7 +1483,8 @@ pub(crate) type DeviceActive =
 /// comes (`device_active`). Until remote access opens, or while the device's record cannot be
 /// read, that cannot be told: the start stays kept, and is made again when remote access opens
 /// and at each check of the flow store. What opening starts runs on a blocking thread in
-/// `kept_starts`, which the drain waits for; once `shutdown` is asked for, nothing more starts.
+/// `kept_starts`, which the drain waits for; once `shutdown` is asked for, or the workflows are
+/// gone, it makes nothing.
 pub(crate) fn wire_kept_starts(
     wf: &Arc<tamma_workflows::Workflows>,
     host: &Arc<crate::ipc::SaqrHost>,
@@ -1499,9 +1504,6 @@ pub(crate) fn wire_kept_starts(
     let weak = Arc::downgrade(wf);
     let handle = tokio::runtime::Handle::current();
     host.on_opened(Arc::new(move || {
-        if shutdown.is_cancelled() {
-            return;
-        }
         let (weak, stopping) = (weak.clone(), shutdown.clone());
         let make = move || {
             if let Some(wf) = weak.upgrade().filter(|_| !stopping.is_cancelled()) {
