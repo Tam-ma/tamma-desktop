@@ -947,3 +947,138 @@ async fn outbound_next_step_enforces_for_each_item_invariants() {
         "valid items must pass local validator: {res:?}"
     );
 }
+
+/// A run resumed between two chained `for_each` stages (the second's `from_stage` is the
+/// first) checks the second against the list the first ran on, with each target's recorded
+/// outcomes, exactly as without the restart: the history is kept with the run, never rebuilt
+/// from the first stage's own output.
+#[tokio::test]
+async fn a_run_resumed_between_chained_for_each_stages_uses_the_list_the_first_ran_on() {
+    type SeenCall = (String, String, Vec<(String, ItemOutcome)>);
+    struct TargetExec {
+        seen: Mutex<Vec<SeenCall>>,
+    }
+    impl ExactCallExecutor for TargetExec {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            CallOutcome::default()
+        }
+        fn for_each_targets(&self, _run_id: &str, from_stage: &str) -> ForEachTargetSource {
+            if from_stage == "find" {
+                ForEachTargetSource::Targets(vec!["svc-a".into(), "svc-b".into()])
+            } else {
+                // What `apply` itself left as its output: never a target list.
+                ForEachTargetSource::Targets(vec!["Provider turn summary for apply".into()])
+            }
+        }
+        fn execute_for_target(
+            &self,
+            ctx: &StepContext<'_>,
+            _call: &ExactCall,
+            target: &ForEachTarget<'_>,
+        ) -> CallOutcome {
+            self.seen.lock().unwrap().push((
+                ctx.directive.stage_id.clone(),
+                target.value.to_owned(),
+                target.prior_outcomes.to_vec(),
+            ));
+            CallOutcome::default()
+        }
+    }
+    let spec = |from: &str| ForEachSpec {
+        from_stage: from.into(),
+        max: 5,
+        mode: ForEachMode::Sequential,
+        on_error: ForEachOnError::Stop,
+    };
+    let find_dir = make_directive("find", 1, None);
+    let apply_dir = make_directive("apply", 2, Some(spec("find")));
+    let restore_dir = make_directive("restore", 3, Some(spec("apply")));
+
+    // Before the restart: `find`, then `apply` over its list.
+    let before = ScriptedBrain::start(vec![
+        json!({
+            "protocol_version": "v2",
+            "run_id": "run-fe-resume",
+            "pack_version": "sample@1.0.0",
+            "workflow_version": "1.0.0",
+            "run_token": "tok-1",
+            "directive": find_dir
+        }),
+        json!({
+            "protocol_version": "v2",
+            "run_token": "tok-2",
+            "decision": { "kind": "execute", "body": apply_dir }
+        }),
+    ])
+    .await;
+    let exec = Arc::new(TargetExec {
+        seen: Mutex::new(Vec::new()),
+    });
+    let (dir, driver, store) = new_driver(&before.url, exec.clone());
+    let _ = start_and_drive(&driver, v2_start_req("sample-fe")).await;
+    drop(driver);
+    drop(store);
+    assert_eq!(
+        before.take_requests()[2].1["receipt"]["items"],
+        json!([{"id": "target-0", "status": "succeeded"}, {"id": "target-1", "status": "succeeded"}])
+    );
+
+    // After it: a new driver on the same store, nothing in memory, picks the run up at
+    // `restore`.
+    let after = ScriptedBrain::start(vec![json!({
+        "protocol_version": "v2",
+        "run_token": "tok-4",
+        "decision": {
+            "kind": "not_delivered",
+            "body": { "reason_code": "undo_failed" }
+        }
+    })])
+    .await;
+    let store = Arc::new(BrainStore::open(&dir.path().join("brain.sqlite")).unwrap());
+    let brain = RemoteWorkflowBrain::new(
+        reqwest::Client::builder().build().unwrap(),
+        after.url.clone(),
+        Arc::new(DeviceIdentity::ephemeral().unwrap()),
+        Some(zeroize::Zeroizing::new("h.e30.s".to_owned())),
+        store.clone(),
+    );
+    let resumed = RemoteRunDriver::new(brain, store, exec.clone(), CancellationToken::new())
+        .with_retry(RetryPolicy {
+            attempts: 1,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(5),
+        });
+    let _ = resumed
+        .drive("run-fe-resume".into(), "tok-3".into(), restore_dir, 0)
+        .await;
+
+    let restore_receipt = &after.take_requests()[0].1["receipt"];
+    assert_eq!(
+        restore_receipt["items"],
+        json!([{"id": "target-0", "status": "succeeded"}, {"id": "target-1", "status": "succeeded"}]),
+        "{restore_receipt}"
+    );
+    let seen: Vec<SeenCall> = exec
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(stage, ..)| stage == "restore")
+        .cloned()
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                "restore".into(),
+                "svc-a".into(),
+                vec![("apply".into(), ItemOutcome::succeeded(0))]
+            ),
+            (
+                "restore".into(),
+                "svc-b".into(),
+                vec![("apply".into(), ItemOutcome::succeeded(1))]
+            ),
+        ]
+    );
+}

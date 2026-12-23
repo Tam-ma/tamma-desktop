@@ -20,6 +20,9 @@ A graceful stop cancelled every live Brain run (the driver read Tamma's own shut
 - A 401 is not always the seat's: `run_token_expired` is the run's refusal, and refreshing the seat for it spends the single-use refresh value. Only a seat 401 refreshes.
 - A delivery of an unverified change must not ask for an approval: no answer can make it good, so the person approves the same push over and over. It now reports `needs_revision` with `git_action.unverified_change` and the flow sends it back to its checks; `requires_approval` is only for a verified change. A restart that finds the checkout changed goes on in it as it is, one removed is made again from the run's branch and saved commit without asking, and with the change gone the checks send the work back to be done again. `workflow.status` carries a `notice` saying which, until the new checks pass.
 - A Tamma AI change is a `commit-tree` commit the run branch does not have: a checkout made again from the branch alone does not hold it, so it is made from the saved commit's tree.
+- A stop that cuts off a turn is not a failed turn: it keeps the change's checks (the floors and the restart's checkout check judge any change), or a stop during review makes every restart verify again.
+- A checkout folder a person deleted leaves Git's entry, still under Tamma's `tamma-op:` lock, which `git worktree prune` skips: unlock, then prune, before making it again.
+- What a run keeps in memory across steps is lost on a restart unless it is stored with the run: a `for_each` stage chained to an earlier one read that stage's own output as its target list after a resume. The target-list history (ids, digest, each target's outcomes) is now kept in `brain_runs`.
 
 ## Keep doing
 - Test restarts through the real daemon with `MockBrain` holding a step, and mutation-check the guard (with the ledger check off, the push test never finishes).

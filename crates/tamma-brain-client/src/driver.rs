@@ -710,7 +710,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
 /// is the listing stage or an earlier `for_each` stage itself) preserve original target order,
 /// detect `plan_changed` target-list mutations, and pass each target's prior recorded outcomes
 /// locally to the agent without inferring undo from stage names.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
 struct ForEachStageHistory {
     original_count: usize,
     /// Length-prefixed SHA-256 of the exact ordered original target list.
@@ -1604,7 +1604,15 @@ impl RemoteRunDriver {
             .map(|r| r.workflow_id)
             .unwrap_or_default();
         let is_triage = workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID;
-        let mut for_each_history: HashMap<String, ForEachStageHistory> = HashMap::new();
+        // Kept with the run: a run resumed after a restart checks a `for_each` stage chained to
+        // an earlier one against the list that one ran on, as it would have without the restart.
+        let mut for_each_history: HashMap<String, ForEachStageHistory> =
+            match self.store.for_each_history(run_id)? {
+                Some(kept) => serde_json::from_str(&kept).map_err(|_| {
+                    BrainClientError::Local("the run's for_each history cannot be read".into())
+                })?,
+                None => HashMap::new(),
+            };
         let mut decision = first;
         loop {
             if self.cancel.is_cancelled() {
@@ -2479,6 +2487,7 @@ impl RemoteRunDriver {
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
+        let history_run = run_id.clone();
         let from_stage_key = spec.from_stage.clone();
         let stage_id_key = directive.stage_id.clone();
         let prior_history = for_each_history.get(&from_stage_key).cloned();
@@ -2842,6 +2851,10 @@ impl RemoteRunDriver {
                     for_each_history.insert(from_stage_key, prev_alias);
                 }
             }
+            let kept = serde_json::to_string(&*for_each_history).map_err(|_| {
+                BrainClientError::Local("the run's for_each history cannot be kept".into())
+            })?;
+            self.store.set_for_each_history(&history_run, &kept)?;
         }
         if cancelled {
             return Err(BrainClientError::Cancelled);

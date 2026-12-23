@@ -504,6 +504,29 @@ impl BrainStore {
         Ok(())
     }
 
+    /// The run's `for_each` target-list history (the driver's JSON: each list's ids and
+    /// digest, and what each target's earlier stages recorded), kept with the run so a resumed
+    /// run checks a chained `for_each` stage against the list it ran on.
+    pub fn for_each_history(&self, run_id: &str) -> BrainResult<Option<String>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT for_each_history FROM brain_runs WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_for_each_history(&self, run_id: &str, history: &str) -> BrainResult<()> {
+        self.lock()?.execute(
+            "UPDATE brain_runs SET for_each_history = ?2, updated_at = ?3 WHERE run_id = ?1",
+            params![run_id, history, now()],
+        )?;
+        Ok(())
+    }
+
     /// Runs whose cancel the cell has not confirmed yet.
     pub fn pending_cancels(&self) -> BrainResult<Vec<String>> {
         let c = self.lock()?;
@@ -672,6 +695,10 @@ fn migrate(conn: &Connection) -> BrainResult<()> {
         (
             "cancel_pending",
             "ALTER TABLE brain_runs ADD COLUMN cancel_pending INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "for_each_history",
+            "ALTER TABLE brain_runs ADD COLUMN for_each_history TEXT",
         ),
     ] {
         if !run_cols.iter().any(|c| c == name) {

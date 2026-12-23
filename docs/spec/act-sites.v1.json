@@ -972,6 +972,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "set_for_each_history",
+      "kind": "durable_state",
+      "site": "self.lock()?.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
       "function": "set_registered_for",
       "kind": "durable_state",
       "site": "self.lock()?.execute("
