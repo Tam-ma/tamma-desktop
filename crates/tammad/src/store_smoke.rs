@@ -386,13 +386,18 @@ async fn wait_for_store(cfg: &SmokeConfig) -> Result<Chosen, Failure> {
 
 async fn call(c: &mut Client, method: &str, params: Value) -> Result<Value, Failure> {
     c.call(method, params).await.map_err(|e| {
-        let code = e
-            .rpc()
-            .and_then(|r| r.data.as_ref())
-            .and_then(|d| d["code"].as_str())
-            .unwrap_or("-")
-            .to_owned();
-        Failure::new("ipc.call", format!("{method} failed ({code})"))
+        // The daemon's own error code and message (a frame over the ceiling, say), scrubbed.
+        let why = match e.rpc() {
+            Some(r) => {
+                let code = r.data.as_ref().and_then(|d| d["code"].as_str());
+                format!("{} {}: {}", r.code, code.unwrap_or("-"), r.message)
+            }
+            None => e.to_string(),
+        };
+        Failure::new(
+            "ipc.call",
+            crate::logging::scrub_text(&format!("{method} failed ({why})")),
+        )
     })
 }
 
