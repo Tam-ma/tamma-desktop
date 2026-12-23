@@ -192,6 +192,28 @@ mod tests {
         crate::client::validate_start(&start_request(context(), "req-1")).unwrap();
     }
 
+    /// A start without a run context or without its capabilities is refused before it is
+    /// sent (every start the client builds has both; a hand-built one may not).
+    #[test]
+    fn a_start_needs_its_run_context_and_its_capabilities() {
+        let mut req = start_request(context(), "req-1");
+        req.run_context = None;
+        assert_eq!(
+            crate::client::validate_start(&req),
+            Err(BrainClientError::Invalid(
+                "a start needs a run_context".into()
+            ))
+        );
+        let mut req = start_request(context(), "req-1");
+        req.capabilities = None;
+        assert_eq!(
+            crate::client::validate_start(&req),
+            Err(BrainClientError::Invalid(
+                "a start needs its capabilities".into()
+            ))
+        );
+    }
+
     #[test]
     fn a_run_context_needs_v2_and_bounded_ids() {
         let mut req = start_request(context(), "req-1");

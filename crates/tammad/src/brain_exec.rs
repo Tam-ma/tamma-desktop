@@ -4510,6 +4510,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 &self.service,
                 &w.cloud_run_context(workflow)?,
             )?),
+            // Without the workflow service (own context): goes with the dead chain in #1123.
             _ => None,
         };
         let cached_dc = self
@@ -8902,6 +8903,7 @@ mod tests {
     }
 
     mod check_results;
+    mod continuation_bind;
     mod engine9_fill_open_wait;
     mod file_issue_run;
     mod full_cycle_tools;

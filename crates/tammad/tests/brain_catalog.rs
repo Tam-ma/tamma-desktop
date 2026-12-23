@@ -1328,8 +1328,9 @@ async fn a_repeated_brain_run_start_never_starts_a_second_run() {
         "the first start did not complete"
     );
     let after_first = sent();
+    // `v2-` + sha256("v2-start\nreq-once")[..32].
     assert!(
-        after_first.len() == 1 && after_first[0].starts_with("v2-"),
+        after_first == ["v2-8bd94cf991297d40f82aa64ca35b3ed2"],
         "expected one start under the derived id"
     );
 
@@ -1344,17 +1345,27 @@ async fn a_repeated_brain_run_start_never_starts_a_second_run() {
         "the repeat named another run"
     );
     assert_eq!(
+        again["status"], "completed",
+        "the repeat is not its run's status"
+    );
+    assert_eq!(
         again["local_workflow_id"], first["local_workflow_id"],
         "the repeat named other work"
     );
     assert_eq!(sent(), after_first, "the bound repeat sent a start");
 
     // The same id with other inputs: refused before anything is sent.
-    assert!(
-        c.call("brain.run.start", start("Audit something else"))
-            .await
-            .is_err(),
-        "the same id with other inputs was taken"
+    let reused = match c
+        .call("brain.run.start", start("Audit something else"))
+        .await
+    {
+        Ok(_) => panic!("the same id with other inputs was taken"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        reused.rpc().and_then(|e| e.kind()),
+        Some(tamma_core::ErrorCode::CommandIdReuse),
+        "not refused as a reused id"
     );
     assert_eq!(sent(), after_first, "the conflicting repeat sent a start");
     d.shutdown().await;

@@ -924,7 +924,16 @@ fn handle_with_headers(ctx: &Ctx, req: &Request) -> (u16, Value, Option<String>)
     (status, body, None)
 }
 
+/// An error body as the cell sends it: a conflict's message is its display text,
+/// `conflict: <text>` (tamma-brain-core `Error::Conflict`, sent by `to_wire`). A message
+/// already in that shape (an injected server string) is kept as it is.
 fn err(status: u16, code: ErrorCode, message: &str) -> (u16, Value) {
+    let message = match code {
+        ErrorCode::Conflict if !message.starts_with("conflict: ") => {
+            format!("conflict: {message}")
+        }
+        _ => message.to_owned(),
+    };
     (status, json!({"code": code, "message": message}))
 }
 

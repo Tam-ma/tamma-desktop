@@ -122,13 +122,14 @@ fn turn(role: Role) -> ExactCall {
 }
 
 /// The next start is refused as the server refuses a `client_request_id` it holds for
-/// another request body.
+/// another request body: the server's own wire message, word for word (tamma-brain-core
+/// `Error::Conflict` displays as `conflict: <text>`).
 fn refuse_as_reused(mock: &MockBrain) {
     mock.inject_with_message(
         "/v1/workflows/start",
         409,
         tamma_brain_client::protocol::ErrorCode::Conflict,
-        tamma_brain_client::service::REUSED_REQUEST_ID_MESSAGE,
+        "conflict: client_request_id reused with a different request",
     );
 }
 
@@ -544,11 +545,14 @@ async fn devrun_and_requirements_starts_refused_for_a_reused_request_id_start_un
         .await;
     let bodies = start_bodies(&s.mock);
     assert!(bodies.len() == 2, "expected one accepted start of each");
-    for (b, original) in bodies.iter().zip(["req-reused", "dev-reused"]) {
-        let cid = b["client_request_id"].as_str().unwrap_or_default();
+    // `v2-` + sha256("v2-start\n" + the old id)[..32].
+    for (b, derived) in bodies.iter().zip([
+        "v2-c2228c07997e5c522e8f9a55adc3c789",
+        "v2-67438b8cb9df21b189ffaf9868d21294",
+    ]) {
         assert!(
-            cid != original && cid.starts_with("v2-") && cid.len() == 35,
-            "the retry did not use a derived id"
+            b["client_request_id"] == derived,
+            "the retry did not use the derived id"
         );
         assert_v2_start(b, &[]);
     }
@@ -583,9 +587,10 @@ async fn a_start_refused_for_a_reused_request_id_starts_once_under_a_derived_id(
     let bodies = start_bodies(&s.mock);
     assert!(bodies.len() == 1, "expected one accepted start");
     let cid = bodies[0]["client_request_id"].as_str().unwrap_or_default();
+    // `v2-` + sha256("v2-start\ncid-simple.v1")[..32].
     assert!(
-        cid != "cid-simple.v1" && cid.starts_with("v2-") && cid.len() == 35,
-        "the retry did not use a derived id"
+        cid == "v2-c81bd9703ef5e214adf17cc6ed8d5eef",
+        "the retry did not use the derived id"
     );
     assert_v2_start(&bodies[0], &[]);
 
@@ -647,7 +652,7 @@ async fn another_conflict_on_a_start_is_its_answer_and_not_re_sent() {
         "/v1/workflows/start",
         409,
         ErrorCode::Conflict,
-        "run already placed on another cell",
+        "conflict: needs_newer_cell",
     );
     let e = match s
         .svc
@@ -671,7 +676,7 @@ async fn another_conflict_on_a_start_is_its_answer_and_not_re_sent() {
         "/v1/workflows/start",
         409,
         ErrorCode::Conflict,
-        "run already placed on another cell",
+        "conflict: needs_newer_cell",
     );
     assert!(
         s.svc

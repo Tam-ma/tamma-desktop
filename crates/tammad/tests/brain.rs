@@ -238,8 +238,6 @@ impl Progress {
     }
 }
 
-/// One daemon call in a wait, bounded by [`WAIT`]: `Client::call` has no timeout of its own,
-/// so a call the daemon never answers would otherwise hang the test.
 /// Every start body is v2 with every capability and a run context of bounded opaque ids: no
 /// path separator, no folder or project name (#1087).
 fn assert_v2_start(mock: &MockBrain, names: &[&str]) -> Vec<Value> {
@@ -273,6 +271,8 @@ fn assert_v2_start(mock: &MockBrain, names: &[&str]) -> Vec<Value> {
     bodies
 }
 
+/// One daemon call in a wait, bounded by [`WAIT`]: `Client::call` has no timeout of its own,
+/// so a call the daemon never answers would otherwise hang the test.
 async fn bounded<T>(call: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(WAIT, call).await.ok()
 }

@@ -207,7 +207,9 @@ pub(crate) async fn dispatch(
             .await
             {
                 Ok(v) => Ok(v),
-                Err(BrainClientError::Local(msg)) if msg == "TEST_COMMAND.REQUIRED" => {
+                Err(StartFailure::Brain(BrainClientError::Local(msg)))
+                    if msg == "TEST_COMMAND.REQUIRED" =>
+                {
                     // Server pinned `delivers_changes: true` even though cached catalog said
                     // `false`; pre-drive gate cancelled the start before directive 1. Enforce
                     // the test-command gate now (card/wait or unattended refusal).
@@ -227,7 +229,7 @@ pub(crate) async fn dispatch(
                     }
                     // The person confirmed the test command while waiting; retry now.
                     let retry_p: tamma_brain_client::RunStartParams = params(Some(raw))?;
-                    start_brain_workflow_run(
+                    let retried = start_brain_workflow_run(
                         state,
                         &workflows,
                         &brain,
@@ -236,9 +238,13 @@ pub(crate) async fn dispatch(
                         Some(true),
                         pinned_project,
                     )
-                    .await
+                    .await;
+                    match retried {
+                        Ok(v) => Ok(v),
+                        Err(e) => return Err(e.into_rpc()),
+                    }
                 }
-                Err(e) => Err(e),
+                Err(e) => return Err(e.into_rpc()),
             }
         }
         "brain.run.status" => brain.run_status(params(raw)?),
@@ -441,7 +447,11 @@ async fn test_command_stage(
         )
         .await
         {
-            tracing::warn!(code = %e.stable_code(), "a Tamma AI run waiting on its test command could not start");
+            let code = match &e {
+                StartFailure::Brain(e) => e.stable_code(),
+                StartFailure::Work(e) => format!("{:?}", e.code),
+            };
+            tracing::warn!(code = %code, "a Tamma AI run waiting on its test command could not start");
         }
     });
     Ok(Some(json!({
@@ -511,6 +521,29 @@ fn cached_catalog_roles(brain: &BrainService, workflow_id: &str) -> Option<Vec<S
 /// can never collide with an unrelated request on an idempotent Brain server.
 const RESERVED_GATE_RETRY_PREFIX: &str = "tamma-gate-";
 
+/// Why a `brain.run.start` did not start: Tamma AI's own error, or its work row's, kept with
+/// its code (the same `client_request_id` with other inputs is `COMMAND_ID_REUSE`).
+#[derive(Debug)]
+enum StartFailure {
+    Brain(BrainClientError),
+    Work(tamma_workflows::WorkflowError),
+}
+
+impl From<BrainClientError> for StartFailure {
+    fn from(e: BrainClientError) -> Self {
+        Self::Brain(e)
+    }
+}
+
+impl StartFailure {
+    fn into_rpc(self) -> RpcError {
+        match self {
+            Self::Brain(e) => rpc_error(e),
+            Self::Work(e) => wf_error(e),
+        }
+    }
+}
+
 /// Starts a `brain.run.start` request as a real `tamma-ai.<playbook>` workflow row so every
 /// playbook run gets managed worktree isolation, local step outputs, and standard completion
 /// checks (no standalone workflow-less runs).
@@ -522,20 +555,20 @@ async fn start_brain_workflow_run(
     person: bool,
     cached_dc: Option<bool>,
     pinned_project: Option<(String, PathBuf)>,
-) -> tamma_brain_client::BrainResult<Value> {
+) -> Result<Value, StartFailure> {
     let playbook = p.workflow_id.trim().to_owned();
     if !tamma_workflows::engine::is_valid_cloud_playbook_id(&playbook) {
-        return Err(BrainClientError::Invalid(
+        return Err(StartFailure::Brain(BrainClientError::Invalid(
             "workflow_id must be a server-side playbook id (1-128 of A-Z a-z 0-9 - _ . :)".into(),
-        ));
+        )));
     }
     if p.client_request_id
         .as_deref()
         .is_some_and(|cid| cid.starts_with(RESERVED_GATE_RETRY_PREFIX))
     {
-        return Err(BrainClientError::Invalid(
+        return Err(StartFailure::Brain(BrainClientError::Invalid(
             "client_request_id cannot use the reserved `tamma-gate-` prefix".into(),
-        ));
+        )));
     }
     // Scrub and validate the issue request BEFORE creating any persistent workflow row so raw
     // secrets or invalid oversized inputs never hit `workflows.sqlite`.
@@ -593,7 +626,7 @@ async fn start_brain_workflow_run(
             client_request_id: p.client_request_id.as_deref(),
             seat_scope: seat_scope.as_deref(),
         })
-        .map_err(|e| BrainClientError::Local(e.message))?;
+        .map_err(StartFailure::Work)?;
     // The same work again (same `client_request_id` and request): its run is bound already.
     // Answer from that run. A start would at best replay it, and refused as reused (`409`) it
     // would start a second run for the same work.
@@ -661,7 +694,7 @@ async fn start_brain_workflow_run(
         Ok(c) => c,
         Err(e) => {
             let _ = workflows.fail_unbound_cloud_workflow(&wf_id, &playbook);
-            return Err(e);
+            return Err(e.into());
         }
     };
     let mut out = match brain
@@ -674,7 +707,7 @@ async fn start_brain_workflow_run(
                 let _ = workflows.bump_cloud_gate_attempt(&wf_id);
             }
             let _ = workflows.fail_unbound_cloud_workflow(&wf_id, &playbook);
-            return Err(e);
+            return Err(e.into());
         }
     };
     out["local_workflow_id"] = json!(wf_id);

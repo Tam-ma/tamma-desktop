@@ -37,6 +37,7 @@ After review:
 - A change to the start body breaks the server's idempotency for a start that an older version sent and that crashed before its binding was saved. Plan the `409` path whenever a start body gains a field.
 - "Own context" is right only for a start that has no work behind it. A start with a workflow row must name the row's thread, or every retry of the same work looks like new work to the cell.
 - A recovery that re-sends a start under a new id can start a second run for work that already has one. Check the local binding first, and make the bind itself refuse a different run.
+- Read the server's wire text in its own source before matching on it: a core `Error::Conflict` displays as `conflict: <text>`, so an exact match on the bare text never fires. Make the mock render errors the same way.
 - Key a retry on the server's exact refusal, not on its status code: `409 conflict` also means a cell's own conflict or a concurrent placement.
 - A conversion that returns `Option` on a start path silently changes what the start is: an unpinned hand-off, or a different context than its retry. Make it `Result`.
 

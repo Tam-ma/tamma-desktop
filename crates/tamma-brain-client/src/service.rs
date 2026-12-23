@@ -398,8 +398,9 @@ where
     }
 }
 
-/// The message the full Brain and Lite send with `409 conflict` when a `client_request_id`
-/// comes back with another request body (tamma-brain `routes.rs`, Lite `seat.rs`).
+/// What the full Brain and Lite say with `409 conflict` when a `client_request_id` comes back
+/// with another request body (tamma-brain `routes.rs`, Lite `seat.rs`). On the wire it is the
+/// conflict's display text, `conflict: client_request_id reused with a different request`.
 pub const REUSED_REQUEST_ID_MESSAGE: &str = "client_request_id reused with a different request";
 
 /// The server holds this start's `client_request_id` for another request body. Only that
@@ -412,7 +413,7 @@ fn is_reused_request_id(e: &BrainClientError) -> bool {
             code: Some(crate::protocol::ErrorCode::Conflict),
             message,
             ..
-        } if message == REUSED_REQUEST_ID_MESSAGE
+        } if message.contains(REUSED_REQUEST_ID_MESSAGE)
     )
 }
 
