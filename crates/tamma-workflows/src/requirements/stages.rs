@@ -344,9 +344,10 @@ pub fn wire_text(text: &str, max: usize) -> String {
     clip(scrubbed.trim(), max)
 }
 
-/// A control character other than a newline becomes one space (a run of them, one space; none
-/// before a newline), so "a\tb" or a CRLF message never glues words.
-fn clip(s: &str, max: usize) -> String {
+/// The one normaliser for stored and prompted text, trimmed and cut to `max` characters: a
+/// control character other than a newline becomes one space (a run of them, one space; none
+/// before a newline, so CRLF is `\n`), so "a\tb" or a CRLF message never glues words.
+pub(crate) fn clip(s: &str, max: usize) -> String {
     let mut out = String::new();
     let mut gap = false;
     for c in s.chars() {
@@ -359,7 +360,12 @@ fn clip(s: &str, max: usize) -> String {
         }
         out.push(c);
     }
-    out.chars().take(max).collect::<String>().trim().to_owned()
+    out.trim_start()
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 /// How the prompt heads a change Tamma made at approval on the person's behalf.

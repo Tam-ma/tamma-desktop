@@ -402,6 +402,11 @@
             </li>
           {/each}
         </ul>
+        {#if (detail?.assumptionsNotShown ?? 0) > 0}
+          <p class="mt-1 text-2xs text-faint" data-testid="requirements-assumptions-more">
+            {i18n.t("requirements.assumptions.more", { count: detail?.assumptionsNotShown ?? 0 })}
+          </p>
+        {/if}
       </div>
     {/if}
     {#if !documentReady}

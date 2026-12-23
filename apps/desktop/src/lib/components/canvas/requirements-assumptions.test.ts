@@ -124,4 +124,48 @@ describe("RequirementsCard: Tamma's assumptions are never the person's answers",
     expect(tamma).toHaveTextContent("Tamma's assumption (not your answer)");
     expect(tamma.textContent).not.toContain("Your answer");
   });
+
+  it("never leaves out an assumption that holds the approval, and counts those it leaves out", async () => {
+    const row = approvalRun();
+    const keeps = Array.from({ length: 70 }, (_, i) => ({
+      about: `Keep ${i}`,
+      chose: `Keep rule ${i} as it is`,
+      keeps_existing: true,
+      by: "orchestrator",
+      from: "assumptions",
+    }));
+    const holding = [
+      { about: "Late 1", chose: "Allow late bookings", keeps_existing: false, by: "orchestrator", from: "assumptions" },
+      { about: "Late 2", chose: "Say nothing either way", by: "orchestrator", from: "assumptions" },
+      { about: "", chose: "", by: "tamma", from: "unreadable" },
+    ];
+    const detail = {
+      ...row,
+      questions: [],
+      answers: [],
+      document: "# Requirements\n",
+      assumption_reason: null,
+      assumptions: [...keeps, ...holding],
+      held_messages: [],
+    };
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const { op } = args as { op: DaemonOp };
+      if (op.op === "requirements_get") return detail;
+      return { runs: [] };
+    });
+    render(RequirementsCard, { run: normalizeRun(row)! });
+
+    await screen.findByTestId("requirements-assumptions");
+    const items = screen.getAllByTestId("requirements-assumption");
+    expect(items).toHaveLength(64);
+    const keepsShown = items.filter((i) => i.getAttribute("data-keeps") === "true");
+    expect(keepsShown).toHaveLength(61);
+    expect(items.filter((i) => i.getAttribute("data-keeps") !== "true")).toHaveLength(3);
+    expect(items.some((i) => i.textContent?.includes("Allow late bookings"))).toBe(true);
+    expect(items.some((i) => i.textContent?.includes("Say nothing either way"))).toBe(true);
+    expect(items.some((i) => i.textContent?.includes("could not be read"))).toBe(true);
+    expect(screen.getByTestId("requirements-assumptions-more")).toHaveTextContent(
+      "9 more assumptions that keep existing behaviour are not listed.",
+    );
+  });
 });
