@@ -137,7 +137,8 @@ pub fn route(ask: &Ask<'_>) -> Routing {
 }
 
 /// Whether a part of a shell call matched a form whose action's `when` facts did not hold
-/// ([`crate::matrix::command_map::WHEN_FACT_FAILED`]).
+/// ([`crate::matrix::command_map::WHEN_FACT_FAILED`]), and those facts are ones the model's
+/// list cannot settle ([`unsettled_beyond_targets`]).
 fn when_fact_failed(ask: &Ask<'_>) -> bool {
     ask.shell
         && ask
@@ -145,7 +146,36 @@ fn when_fact_failed(ask: &Ask<'_>) -> bool {
             .shape
             .iter()
             .flat_map(|s| s.parts.iter())
-            .any(|p| p.reason == crate::matrix::command_map::WHEN_FACT_FAILED)
+            .any(|p| {
+                p.reason == crate::matrix::command_map::WHEN_FACT_FAILED
+                    && unsettled_beyond_targets(p)
+            })
+}
+
+/// The `when` facts the engine reads from the paths and hosts a model's list names (where a
+/// path is, whether git tracks it, what a host is, whether a request sends a body): a failed
+/// one is settled by the targets the list names, as for any other part the rules could not
+/// read (`cat` on a path behind `nohup`).
+const TARGET_FACTS: &[&str] = &["path.scope", "path.tracked", "url.host", "request.body"];
+
+/// Whether `part`'s program has a form, for its subcommand, whose action's `when` names a fact
+/// no list of paths and hosts settles: a container's mounts, a database's place, what SQL does
+/// (`docker compose up`, `sqlite3`). Read from the command map and the matrix.
+fn unsettled_beyond_targets(part: &PartDecision) -> bool {
+    let matrix = crate::matrix::shipped_matrix();
+    let Some(forms) = crate::matrix::CommandMap::builtin_ref().forms_for(&part.command) else {
+        return false;
+    };
+    forms
+        .iter()
+        .filter(|f| {
+            part.subcommand.as_deref().map_or(true, |sub| {
+                f.subcommand.first().map(String::as_str) == Some(sub)
+                    || f.subcommand.join(" ") == sub
+            })
+        })
+        .filter_map(|f| matrix.action_by_id(&f.action_id))
+        .any(|a| a.when.keys().any(|k| !TARGET_FACTS.contains(&k.as_str())))
 }
 
 /// [`route`], by the rules alone.
