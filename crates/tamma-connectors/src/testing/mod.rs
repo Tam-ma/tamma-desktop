@@ -257,6 +257,16 @@ impl FakeProviders {
             .refuse_label_removal(repo, number, label, times);
     }
 
+    /// Sets a pull request's head, open or not (a later push the provider then merged).
+    pub fn gh_set_pr_head(&self, repo: &str, number: u64, sha: &str) {
+        self.lock().gh.set_pr_head(repo, number, sha);
+    }
+
+    /// The merge endpoint answers `200` with `"merged": false` and merges nothing.
+    pub fn gh_merge_answers_unmerged(&self, on: bool) {
+        self.lock().gh.merge_answers_unmerged = on;
+    }
+
     /// A snapshot of one pull request.
     pub fn gh_pr(&self, repo: &str, number: u64) -> Option<GhPr> {
         self.lock().gh.pr(repo, number)

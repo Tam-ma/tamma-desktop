@@ -167,6 +167,12 @@ fn undelivered(
             note: Some("git_action.local_branch_ready".into()),
             ..CallOutcome::default()
         },
+        // Nothing merged: the merge step failed, and the person was told which branch holds
+        // the work. Never a `done` the flow would read as delivered.
+        Ok(CloudDelivered::MergeBlocked(why)) => CallOutcome {
+            local_detail: Some(why),
+            ..CallOutcome::failed("git_action.failed")
+        },
         Ok(CloudDelivered::Denied) => CallOutcome {
             action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
             ..CallOutcome::blocked("governance.denied")
@@ -7833,6 +7839,23 @@ mod tests {
             local_ready_out.note.as_deref(),
             Some("git_action.local_branch_ready")
         );
+
+        let blocked_out = undelivered(
+            &wf,
+            &row,
+            &serde_json::json!({}),
+            &mut delivery,
+            Ok(tamma_workflows::engine::CloudDelivered::MergeBlocked(
+                "Not merged. Your work is on branch tamma/wf-1.".into(),
+            )),
+        );
+        assert_eq!(blocked_out.status, CallStatus::Failed);
+        assert_ne!(blocked_out.action_outcome, Some(ActionOutcome::Done));
+        assert_eq!(blocked_out.note.as_deref(), Some("git_action.failed"));
+        assert!(blocked_out
+            .local_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("tamma/wf-1")));
 
         let denied_out = undelivered(
             &wf,

@@ -1313,6 +1313,14 @@ impl Connectors {
             if let Some(replayed) =
                 self.replay_or_validate_forge_command("forge.pr.merge", cid, &params)?
             {
+                // A receipt an earlier version kept for an answer that merged nothing is not
+                // a merge either.
+                if replayed["merged"] != true {
+                    return Err(ConnectorError::conflict(
+                        codes::NOT_MERGEABLE,
+                        "the provider answered without merging the pull request",
+                    ));
+                }
                 return Ok(replayed);
             }
         }
@@ -1325,6 +1333,16 @@ impl Connectors {
             ));
         }
         if pr.merged {
+            // A merge of another head is not the reviewed change landing.
+            if pr.head_sha != expected_head_sha {
+                return Err(ConnectorError::conflict(
+                    codes::HEAD_MISMATCH,
+                    "the pull request was merged at a different head than the one reviewed",
+                )
+                .with_detail(
+                    json!({"expected_head_sha": expected_head_sha, "merged_head_sha": pr.head_sha}),
+                ));
+            }
             // Positive reconciliation: an earlier (possibly lost) merge already landed.
             return Ok(
                 json!({"merged": true, "already_merged": true, "merge_sha": pr.merge_sha, "expected_head_sha": expected_head_sha, "pr": pr_json(&pr)}),
@@ -1378,6 +1396,14 @@ impl Connectors {
             },
             move || {
                 let outcome = self.with_api(account, None, |api| forge.merge(api, &repo_s, number, &expected, strategy))?;
+                // Only the provider's own "merged" counts: an answer that merged nothing is a
+                // refusal, never a settled merge.
+                if !outcome.merged {
+                    return Err(ConnectorError::conflict(
+                        codes::NOT_MERGEABLE,
+                        "the provider answered without merging the pull request",
+                    ));
+                }
                 if self.faults().hit(fault_point) {
                     return Err(ConnectorError::coded(
                         tamma_core::ErrorCode::Internal,
@@ -1674,6 +1700,10 @@ impl Connectors {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| pr.head_sha.clone());
+                // A merge of another head is not this command's merge.
+                if pr.head_sha != expected_head {
+                    return None;
+                }
                 let receipt_response = json!({
                     "merged": true,
                     "already_merged": true,
