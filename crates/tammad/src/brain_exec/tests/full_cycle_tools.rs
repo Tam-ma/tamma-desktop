@@ -149,6 +149,7 @@ fn the_full_brains_tool_names_map_to_the_same_permissions_as_the_lite_ones() {
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
             sandbox_write_roots: Vec::new(),
+            own_folder: false,
         };
         use tamma_providers::driver::ProviderDriver;
         let caps = tamma_providers::drivers::CodexDriver::new().capabilities(&ctx);

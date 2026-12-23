@@ -463,6 +463,10 @@ pub struct DriverContext {
     /// own passes them on as the only extra folders it may write (Codex: its `workspace-write`
     /// sandbox's writable roots).
     pub sandbox_write_roots: Vec<PathBuf>,
+    /// `cwd` is a private folder the hub gave a turn that named none (an advisory turn), not a
+    /// project or worktree: nothing there is the person's to read, and each attempt's folder is
+    /// new, so no session there can be resumed.
+    pub own_folder: bool,
 }
 
 /// A stdio MCP server Tamma injects into a harness session.
@@ -3205,6 +3209,7 @@ mod streaming_tests {
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
             sandbox_write_roots: Vec::new(),
+            own_folder: false,
         };
         (tmp, ctx)
     }

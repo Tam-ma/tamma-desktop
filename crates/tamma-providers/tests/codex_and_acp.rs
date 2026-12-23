@@ -295,6 +295,7 @@ fn fixture_at(
         mcp_servers: vec![McpServerSpec::new("tamma", "tamma").arg("mcp")],
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        own_folder: false,
     };
     Fixture {
         _tmp: tmp,

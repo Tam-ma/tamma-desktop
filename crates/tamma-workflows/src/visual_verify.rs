@@ -7702,10 +7702,11 @@ impl Workflows {
                 // Advisory turn matching `engine.rs` (`size_fix_round`): `cwd: None`, default
                 // approval policy, per-turn stateless `workflow_id`, and `forget_turn` keep it out
                 // of the repo's files and stop multi-turn session history piling up while it
-                // reads untrusted page content. The hub runs a turn with no folder in an empty
-                // folder of its own under the command sandbox (`own_turn_folder` in
-                // `tamma-providers` `hub.rs`), with `TAMMA_SANDBOX_WRITE_ROOTS` when set, so that
-                // confinement, not a tool list, is what keeps it safe. `allowed_tools: None`
+                // reads untrusted page content. On Claude Code the hub runs a turn with no folder
+                // in an empty private folder of its own (`own_turn_folder` in `tamma-providers`
+                // `hub.rs`), under the command sandbox where this computer's sandbox confines
+                // turns (macOS, Linux; `TAMMA_SANDBOX_WRITE_ROOTS` too where the backend holds
+                // them). That confinement, not a tool list, is what keeps it safe. `allowed_tools: None`
                 // avoids failing closed (`restrictions_unenforced`) on drivers without native
                 // tool allowlists (Codex, ACP), and any reply containing tool calls is retried
                 // once before reporting the check as not done.

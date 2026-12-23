@@ -21,7 +21,12 @@ the sandbox's state root (`turn-scratch/`), as both folder and scratch, and remo
 failed judge turn's record now carries the cause. At startup, under the single-instance lock and
 before the hub opens, `tammad` clears the `turn-<uuid7>` entries a daemon that stopped mid-turn
 left behind. Folders are removed without following links, and links are unlinked with their
-targets left alone.
+targets left alone. Review follow-ups: the judge's failure cause goes through the history sanitizer
+(accounts, paths, emails) on one line; a folderless turn never resumes a native session, keeps no
+transcript (`--no-session-persistence`) and is no project for pre-approved reads; a turn naming
+only a temp folder (the Orchestrator chat outside Git) runs there; a folder that cannot be made
+refuses the turn; Windows and hosts without a sandbox still get the private folder, never the
+profile folder; advisory turns get no local servers.
 
 ## What we learned
 
@@ -39,6 +44,11 @@ Linux escape-test job. Its second failure was also Linux-only. bwrap keeps a run
 where there is none it mounts an empty read-only one. That leaves an empty `.git` folder in the
 real folder as the mount point, so after the turn's sandbox check a "new, empty" folder holds
 exactly that one entry.
+
+A new folder per attempt has costs beyond the sandbox. Claude Code keys sessions by folder, so
+a reused route key (`{wf}:fix-size`, `{wf}:settle`) would `--resume` a session from another
+folder. `ctx.cwd.is_some()` was standing in for "has a project folder" in pre-approval and
+setting-source choices, so one flag (`DriverContext::own_folder`) now carries that meaning.
 
 ## Keep doing
 

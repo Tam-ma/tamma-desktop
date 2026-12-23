@@ -4689,6 +4689,9 @@ struct Dispatch {
     /// The empty folder this attempt runs in when its turn names none ([`own_turn_folder`]),
     /// removed when the attempt's dispatch is dropped.
     _own_folder: Option<tamma_core::private_dir::PrivateDirGuard>,
+    /// The turn named no folder and runs in a private one ([`own_turn_folder`]): an advisory
+    /// turn, which never gets local servers.
+    folderless: bool,
 }
 
 impl ProviderHub {
@@ -5334,6 +5337,7 @@ impl ProviderHub {
             mcp_servers: self.default_mcp_servers.clone(),
             agent_pids: self.agent_pids.clone(),
             sandbox_write_roots: Vec::new(),
+            own_folder: false,
         })
     }
 
@@ -8345,6 +8349,23 @@ impl ProviderHub {
         Ok(self.local_test_server())
     }
 
+    /// Where [`own_turn_folder`] makes the folders of turns that name none: the sandbox's state
+    /// root where one confines turns, else Tamma's folder as the providers folder shows it (its
+    /// parent when it is `<state root>/providers`, as in the daemon), the folder the daemon's
+    /// startup sweep clears ([`sweep_own_turn_folders`]).
+    fn own_turn_folders_root(&self) -> PathBuf {
+        if let Some(sb) = self.confining_sandbox() {
+            return sb.state_root().to_path_buf();
+        }
+        let root = self.layout.root();
+        match root.parent() {
+            Some(parent) if root.file_name().is_some_and(|n| n == "providers") => {
+                parent.to_path_buf()
+            }
+            _ => root.to_path_buf(),
+        }
+    }
+
     /// The daemon's startup-verified OS command sandbox, if available on this host.
     pub fn sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
         self.sandbox
@@ -9403,25 +9424,45 @@ impl ProviderHub {
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
                 // A turn that names no folder (the Orchestrator's advisory turns: a judge, the
-                // visual check's flow planner, sizing a fix round) gets an empty one of its own
-                // for this attempt, as both its folder and its scratch folder, so the command
-                // sandbox confines it like any other turn, `TAMMA_SANDBOX_WRITE_ROOTS`
-                // included. It is removed when the attempt ends. Without a sandbox there is no
-                // folder, and a turn with write roots set still refuses to start (fail closed).
-                let own_folder = match (&cwd, &scratch_dir, exec, self.sandbox()) {
-                    (None, None, Some(_), Some(sb)) if caps.supports_command_sandbox => {
-                        own_turn_folder(sb.state_root())
+                // visual check's flow planner, sizing a fix round, a settle vote, a help reply;
+                // and the Orchestrator's chat for a project that is not in Git, which names only
+                // a private temp folder) never runs in the account's profile folder. On a driver
+                // that wraps its commands in Tamma's sandbox it runs in a private folder: the
+                // temp folder it named, or else an empty one made for this attempt and removed
+                // when the attempt ends. That folder is both its folder and its scratch folder,
+                // so where a sandbox confines turns (not Windows) it is confined like any other
+                // turn, `TAMMA_SANDBOX_WRITE_ROOTS` included. A folder that cannot be made
+                // refuses the turn; a turn that then has no sandbox still refuses to start in the
+                // driver when write roots are set.
+                let folderless = cwd.is_none() && caps.supports_command_sandbox;
+                let own_folder = if folderless && scratch_dir.is_none() {
+                    match own_turn_folder(&self.own_turn_folders_root()) {
+                        Some(folder) => Some(folder),
+                        None => {
+                            let _ = inner.attempts.finish(&fence);
+                            inner.state.cost.release(&fence.attempt_id);
+                            self.save(inner)?;
+                            self.emit(events);
+                            return Err(HubError::internal(
+                                "could not make a private folder for this turn; it did not start",
+                            ));
+                        }
                     }
-                    _ => None,
+                } else {
+                    None
                 };
-                let (turn_root, scratch_dir) = match &own_folder {
-                    Some(folder) => {
+                let (turn_root, scratch_dir) = match (&own_folder, folderless) {
+                    (Some(folder), _) => {
                         let dir = folder.path().to_path_buf();
-                        ctx.cwd = Some(dir.clone());
                         (Some(dir.clone()), Some(dir))
                     }
-                    None => (cwd.clone(), scratch_dir),
+                    (None, true) => (scratch_dir.clone(), scratch_dir),
+                    (None, false) => (cwd.clone(), scratch_dir),
                 };
+                if folderless {
+                    ctx.cwd = turn_root.clone();
+                    ctx.own_folder = true;
+                }
                 if let Some(dir) = &scratch_dir {
                     ctx.env = ctx.env.with_scratch_dir(dir);
                 }
@@ -9433,7 +9474,7 @@ impl ProviderHub {
                     e.record_claude_config_dir(ctx.env.get("CLAUDE_CONFIG_DIR"));
                 }
                 let sandbox_candidate = if caps.supports_command_sandbox {
-                    match (self.sandbox(), &turn_root, &scratch_dir) {
+                    match (self.confining_sandbox(), &turn_root, &scratch_dir) {
                         (Some(sb), Some(run_root), Some(scratch)) => {
                             Some((sb, run_root.clone(), scratch.clone()))
                         }
@@ -9585,10 +9626,13 @@ impl ProviderHub {
                         local_server,
                         &spec.input,
                     ),
+                    // A folderless turn runs in a new folder each attempt, and Claude Code finds a
+                    // session by its folder: it never resumes one.
                     native_thread_id: handoff
                         .target_native_thread_id
                         .clone()
-                        .or(continued_native_thread),
+                        .or(continued_native_thread)
+                        .filter(|_| !folderless),
                     handoff: handoff.has_prompt().then_some(handoff),
                     max_output_tokens: spec.max_output_tokens,
                     mcp_servers: spec.mcp_servers.clone(),
@@ -9687,6 +9731,7 @@ impl ProviderHub {
                     weak,
                     executed_role,
                     sandbox_candidate,
+                    folderless,
                     _own_folder: own_folder,
                 }
             };
@@ -9708,7 +9753,9 @@ impl ProviderHub {
                                     spawn_id = receipt.spawn_id(),
                                     "turn sandbox verified for dispatch"
                                 );
-                                let local_server = self.local_test_server_enabled();
+                                // An advisory turn runs no servers: it only answers.
+                                let local_server =
+                                    self.local_test_server_enabled() && !dispatch.folderless;
                                 e.sandbox_controller().set_prepared(
                                     crate::sandbox::PreparedTurnSandbox {
                                         sandbox: sb,
@@ -12478,14 +12525,14 @@ fn sanitize_catalog(models: &[String]) -> Vec<String> {
 
 /// The owner supplies its authorized canonical root. Reject a removed root, a file,
 /// or a new symlink redirecting the launch outside that root.
-/// Where turns that name no folder get theirs ([`own_turn_folder`]), under the sandbox's state
-/// root (the only place outside a run a turn policy accepts as a run or scratch folder).
+/// Where turns that name no folder get theirs ([`own_turn_folder`]), under Tamma's folder (the
+/// state root: the only place outside a run a turn policy accepts as a run or scratch folder).
+/// The daemon clears it at startup ([`sweep_own_turn_folders`]).
 const OWN_TURN_FOLDERS: &str = "turn-scratch";
 
 /// A new, empty, private (`0700` on Unix) folder for one attempt of a turn that names none, so
 /// the command sandbox can confine it. Removed, with whatever the turn left in it, when the
-/// returned guard drops. `None` (logged) when it cannot be made: the turn then runs without a
-/// sandbox, exactly as before, and with write roots set the driver refuses it.
+/// returned guard drops. `None` (logged) when it cannot be made: the turn then does not start.
 fn own_turn_folder(
     state_root: &std::path::Path,
 ) -> Option<tamma_core::private_dir::PrivateDirGuard> {
@@ -12499,7 +12546,7 @@ fn own_turn_folder(
     match made {
         Ok(guard) => Some(guard),
         Err(err) => {
-            tracing::warn!(error = %err, "could not make a folder for a turn that names none; it runs unconfined");
+            tracing::warn!(error = %err, "could not make a folder for a turn that names none; it does not start");
             None
         }
     }
@@ -12638,6 +12685,28 @@ mod own_turn_folder_tests {
             "the link is gone"
         );
         assert!(outside.join("keep").is_file(), "its target is untouched");
+    }
+
+    /// `turn-scratch` itself a link (here, to a folder holding a turn folder's name): the sweep
+    /// cannot list it without following the link, so it touches nothing and reports none.
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_scratch_link_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let state = base.join("state");
+        let outside = base.join("outside");
+        let theirs = outside.join(turn_name());
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::os::unix::fs::symlink(&outside, state.join(OWN_TURN_FOLDERS)).unwrap();
+
+        assert_eq!(sweep_own_turn_folders(&state), 0);
+        assert!(theirs.is_dir(), "nothing behind the link is removed");
+        assert!(std::fs::symlink_metadata(state.join(OWN_TURN_FOLDERS))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     /// The folder a dispatch makes is one the sweep would clear: the sweep only runs before

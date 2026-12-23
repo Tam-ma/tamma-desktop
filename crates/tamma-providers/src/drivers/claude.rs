@@ -1843,6 +1843,12 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
 ///   stdio before Claude Code's default-mode / `CLAUDE_CONFIG_DIR` auto-allow or `--allowedTools`,
 ///   so Tamma's gate can allow ONLY the active turn's own `tool-results/` read-only while refusing
 ///   everything else at level 101.
+/// The turn runs in a project or worktree folder: not the profile fallback, and not a private
+/// folder the hub gave a turn that named none ([`DriverContext::own_folder`]).
+fn project_folder(ctx: &DriverContext) -> bool {
+    ctx.cwd.is_some() && !ctx.own_folder
+}
+
 fn claude_projects_permissions(ctx: &DriverContext) -> Value {
     let mut prefixes = vec!["~/.claude*/projects".to_owned()];
     if let Some(raw_dir) = ctx.env.get("CLAUDE_CONFIG_DIR") {
@@ -1950,9 +1956,12 @@ impl ClaudeDriver {
     ) -> Result<Launch, ProviderError> {
         let transport = ClaudeTransport::from_config(&ctx.instance.config)?;
         let model = super::harness::optional_model(&req.model)?;
+        // A turn in a folder the hub made for it alone never resumes: Claude Code keeps a
+        // session with its folder, and each attempt's folder is new.
         let resume = req
             .native_thread_id
             .as_deref()
+            .filter(|_| !ctx.own_folder)
             .map(|t| safe_token("native thread id", t))
             .transpose()?;
         if req.fork_session && resume.is_none() {
@@ -1974,6 +1983,11 @@ impl ClaudeDriver {
                     "--include-partial-messages".into(),
                     "--permission-prompt-tool=stdio".into(),
                 ];
+                if ctx.own_folder {
+                    // Nothing to resume later (see `resume`), so no transcript folder
+                    // (`projects/<folder>`) is left in the account's Claude folder per attempt.
+                    args.push("--no-session-persistence".into());
+                }
                 if let Some(model) = model {
                     args.push(format!("--model={model}"));
                 }
@@ -2014,9 +2028,10 @@ impl ClaudeDriver {
                     args.push("--tools".into());
                     args.push(list.clone());
                     // Mutating tools always go through the local argument approval handler.
-                    // Never pre-approve even read-only tools when there is no explicit project
-                    // working directory, because `spawn_peer` falls back to `ctx.profile_root`.
-                    let read_only = if ctx.cwd.is_some() {
+                    // Never pre-approve even read-only tools without a project working
+                    // directory: `spawn_peer` falls back to `ctx.profile_root`, and a folder the
+                    // hub gave a folderless turn is no project either.
+                    let read_only = if project_folder(ctx) {
                         tools
                             .iter()
                             .filter(|name| {
@@ -2036,7 +2051,7 @@ impl ClaudeDriver {
                         args.push("--strict-mcp-config".into());
                     }
                     // Keep host permission rules out of restricted turns while retaining CLI login.
-                    let sources = if ctx.cwd.is_some()
+                    let sources = if project_folder(ctx)
                         && read_only.len() == tools.len()
                         && ctx.instance.account_home == crate::registry::AccountHome::Isolated
                     {
@@ -2118,7 +2133,7 @@ impl ClaudeDriver {
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
                     start["allowedTools"] = json!(tools);
-                    if (ctx.cwd.is_none() && !tools.is_empty())
+                    if (!project_folder(ctx) && !tools.is_empty())
                         || tools
                             .iter()
                             .any(|t| !matches!(t.as_str(), "Read" | "read" | "Grep" | "Glob"))

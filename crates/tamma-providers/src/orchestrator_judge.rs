@@ -323,6 +323,14 @@ pub fn replay(
 /// How much of a failed judge turn's error its record keeps.
 const JUDGE_FAILURE_BUDGET: usize = 300;
 
+/// A failed judge turn's error as its record keeps it, on one line: an account list, a local or
+/// home path, an email or a secret in it is replaced (it reaches the deny's message and audit),
+/// and so are control characters.
+fn failure_cause(cause: &str) -> String {
+    let cleaned = tamma_core::redact::sanitize_history_text(cause, JUDGE_FAILURE_BUDGET);
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Runs one turn of `attached`'s model on `prompt` on a background thread, on a key of its own
 /// ([`judge_key`]), and waits at most the deadline, or until `cancelled` says the asking turn
 /// ended. `Err` holds the outcome and the engine's reason when no reply came: `Busy`,
@@ -392,11 +400,7 @@ pub(crate) fn model_turn(
             Ok(Err(cause)) => {
                 return Err((
                     JudgeOutcome::Failed,
-                    format!(
-                        "the judge turn failed: {}",
-                        tamma_core::redact::sanitize(&cause, JUDGE_FAILURE_BUDGET)
-                    )
-                    .into(),
+                    format!("the judge turn failed: {}", failure_cause(&cause)).into(),
                 ));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
