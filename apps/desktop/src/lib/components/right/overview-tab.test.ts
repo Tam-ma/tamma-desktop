@@ -1109,7 +1109,7 @@ describe("Overview: a run waiting on its own coding run (benchmark s1, run wf-01
     }
     applyStoredEvents(daemon.state, events, false, []);
   }
-  const model = (subThreads?: SubThread[]) => buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false, subThreads });
+  const model = (subThreads?: SubThread[]) => buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false, ...(subThreads ? { subThreads } : {}) });
 
   /** The stage, its subway station, its story and its epic. */
   function shown(m: Model, stageId = "implement") {
