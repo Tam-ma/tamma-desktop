@@ -216,6 +216,10 @@ mod tests {
             "Is this approved?",
             "is this the plan?",
             "هل هذه الخطة؟ تمام؟",
+            // What is approved, named alone (Fable L-d).
+            "are these the requirements?",
+            "هل هذه الخطة؟",
+            "هل هذه المتطلبات؟",
         ]
         .into_iter()
         .enumerate()

@@ -7341,8 +7341,8 @@ fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
     let out = wf.orc_wake("proj", &wake).unwrap();
     assert_eq!(
         out["tool_results"][0]["status"], "completed",
-        "{}",
-        out["tool_results"][0]["reason"]
+        "code {}",
+        out["tool_results"][0]["code"]
     );
     let asked =
         f.h.events_of("ORC.MESSAGE.APPENDED")
@@ -7371,11 +7371,11 @@ fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
         )
         .unwrap();
     let result = &out["tool_results"][0];
-    assert_eq!(result["status"], "completed", "{}", result["reason"]);
+    assert_eq!(result["status"], "completed", "code {}", result["code"]);
     assert_eq!(
         result["result"]["answered_by"], "person",
-        "{}",
-        result["reason"]
+        "code {}",
+        result["code"]
     );
 }
 
@@ -13468,9 +13468,14 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
         .iter()
         .filter(|t| t["tool"] == "chat.ask")
         .collect();
-    assert_eq!(asks.len(), 2, "{}", out["tool_results"]);
+    assert_eq!(
+        asks.len(),
+        2,
+        "tool results: {}",
+        out["tool_results"].as_array().map_or(0, Vec::len)
+    );
     for (refused, why) in asks.iter().zip(["name the wait", "issue filing"]) {
-        assert_eq!(refused["status"], "failed", "{}", refused["reason"]);
+        assert_eq!(refused["status"], "failed", "code {}", refused["code"]);
         assert!(
             refused["reason"].as_str().unwrap_or_default().contains(why),
             "expected {why:?}"

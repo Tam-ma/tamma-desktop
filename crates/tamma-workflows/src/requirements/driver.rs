@@ -467,29 +467,30 @@ enum Plan {
     NotFirst,
 }
 
-/// Whether the person's message `message_id` is not their first reply to `row`'s open wait
-/// ([`crate::orc::asks::not_first_reply`]). It fails closed: a wait with no record of being
-/// shown is never approved from chat (the card stays).
+/// Whether the person's approval word `message_id` in the requirements thread may not approve
+/// `row`'s open wait: the same gate as a reply the Orchestrator passes on
+/// ([`crate::orc::asks::verify_person_reply`]): shown in chat, the person's first reply after
+/// it, this wait the only one open when they wrote and now, and the version they saw. It
+/// fails closed: a refusal, or no open wait, leaves the card.
 fn not_first(tx: &Connection, row: &RequirementsRunRow, message_id: &str) -> Result<bool> {
-    let wait = row
-        .wait
-        .as_ref()
-        .ok_or_else(|| WorkflowError::internal("an approval route on a run with no open wait"))?;
-    let Some(shown_seq) = crate::orc::asks::first_shown_seq(
+    let Some(wait) = row.wait.as_ref() else {
+        return Ok(true);
+    };
+    let sha = approval_document_sha256(tx, &row.run_id)?;
+    match crate::orc::asks::verify_person_reply(
         tx,
         crate::orc::asks::REQUIREMENTS,
         &row.run_id,
         &wait.wait_id,
-    )?
-    else {
-        return Ok(true);
-    };
-    let msg_seq: i64 = tx.query_row(
-        "SELECT seq FROM orc_messages WHERE message_id = ?1",
-        [message_id],
-        |r| r.get(0),
-    )?;
-    Ok(crate::orc::asks::not_first_reply(tx, &row.project_id, shown_seq, msg_seq)?.is_some())
+        &row.project_id,
+        message_id,
+        crate::orc::asks::PersonReplyIntent::RequirementsApprove,
+        sha.as_deref(),
+    ) {
+        Ok(_) => Ok(false),
+        Err(e) if e.code == tamma_core::ErrorCode::InvalidParams => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 /// "No held message with that id": already routed, dismissed, or never held. The code lets

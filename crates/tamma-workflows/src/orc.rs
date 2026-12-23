@@ -4601,6 +4601,9 @@ impl Workflows {
                 if !over {
                     *used += 1;
                 }
+                // A wait note or card this call shows belongs to this turn: only this turn's own
+                // closing words may follow it before the person's reply (asks::not_first_reply).
+                let before_call = self.read(asks::last_seq)?;
                 let r = if over {
                     json!({"tool":call.tool,"status":"denied","reason":format!("This reply reached its limit for {what}, so this call did not run. Say so in your answer.")})
                 } else if t_wake.must_ask
@@ -4655,6 +4658,7 @@ impl Workflows {
                         root.as_ref(),
                     )
                 };
+                self.tx(|tx| asks::stamp_showings(tx, before_call, &message_id))?;
                 req.prompt.push_str(&format!(
                     "Tool request: {}\nResult: {}\n",
                     serde_json::to_string(call)?,

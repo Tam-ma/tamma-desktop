@@ -607,42 +607,44 @@ pub(crate) const HOW_TO_ANSWER: [&str; 2] = ["not_exact", "ask"];
 
 /// Why the person's message at `msg_seq` is not their first reply to a decision shown at
 /// `shown_seq`, if it is not: a decision is taken only from the reply right after it.
-/// - Tamma wrote anything in chat in between, in a turn that started after the decision was
-///   shown: a later question (`chat.ask`) or plain words ("Open a PR?"), the message may answer
-///   it. The closing words of a turn that started before it (the one that asked it, or whose
-///   answer moved the run on to it) are no new question.
+/// - Tamma asked anything in chat in between: a `chat.ask` or a start proposal's card. The
+///   message may answer that.
+/// - Tamma wrote anything in chat in between, in any turn but `excused_turn` (the one that made
+///   the showing, [`excused_turn`]): plain words ("Open a PR?") may ask something too. That
+///   turn's own words are excused only when they carry no question mark (`?`, `؟`); a question
+///   written without one is a known limit.
 /// - The person wrote anything else in between: Tamma's reply to that may have asked them
 ///   something in plain words. Only a message the requirements thread answered with how to
 ///   answer the approval ([`HOW_TO_ANSWER`]: how to approve, or the card asking where a held
 ///   message goes) does not count. Any other reply, the run's own included (a change it took),
-///   leaves it counting. A held message the person sends on to Tamma (a new request) is
-///   caught by the first rule: Tamma's turn on it writes in chat before the next message.
+///   leaves it counting.
 pub(crate) fn not_first_reply(
     tx: &Connection,
     project_id: &str,
     shown_seq: i64,
+    excused_turn: Option<&str>,
     msg_seq: i64,
 ) -> Result<Option<&'static str>> {
+    // `?4` (the excused turn) is bound only for the filter that reads it.
     let between = |direction: &str, filter: &str| -> Result<bool> {
-        Ok(tx.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM orc_messages m
-                 WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = '{direction}'
-                   AND {filter} AND m.seq > ?2 AND m.seq < ?3)"
-            ),
-            params![project_id, shown_seq, msg_seq],
-            |r| r.get(0),
-        )?)
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages m
+             WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = '{direction}'
+               AND {filter} AND m.seq > ?2 AND m.seq < ?3)"
+        );
+        Ok(if filter.contains("?4") {
+            tx.query_row(
+                &sql,
+                params![project_id, shown_seq, msg_seq, excused_turn],
+                |r| r.get(0),
+            )?
+        } else {
+            tx.query_row(&sql, params![project_id, shown_seq, msg_seq], |r| r.get(0))?
+        })
     };
-    // A turn that started before the decision was shown (its trigger is older) wrote its
-    // closing words around it: the turn that asked it, or the one whose answer moved the run
-    // on to it. Only a turn that started after the showing can have asked something else.
-    // A trigger not found counts as after the showing.
-    let same_turn = "m.causation_id IS NOT NULL AND
-        COALESCE((SELECT c.seq FROM orc_messages c WHERE c.message_id = m.causation_id), ?3) < ?2";
     if between(
         "outbound",
-        &format!("m.kind = 'orc' AND json_extract(m.body, '$.asks') = 1 AND NOT ({same_turn})"),
+        "((m.kind = 'orc' AND json_extract(m.body, '$.asks') = 1) OR m.kind = 'start.proposal')",
     )? {
         return Ok(Some(
             "Tamma asked another question in chat after this one, so that chat message answers the later question, not this decision. Give the person the card with workflow.ask_person.",
@@ -650,7 +652,10 @@ pub(crate) fn not_first_reply(
     }
     if between(
         "outbound",
-        &format!("m.kind IN ('orc', 'orc.unavailable') AND NOT ({same_turn})"),
+        "m.kind IN ('orc', 'orc.unavailable')
+         AND NOT (?4 IS NOT NULL AND m.causation_id = ?4
+             AND instr(COALESCE(json_extract(m.body, '$.text'), ''), '?') = 0
+             AND instr(COALESCE(json_extract(m.body, '$.text'), ''), '؟') = 0)",
     )? {
         return Ok(Some(
             "Tamma wrote something else in chat after this question, so that chat message may answer what Tamma wrote, not this decision. Give the person the card with workflow.ask_person.",
@@ -678,16 +683,54 @@ pub(crate) fn not_first_reply(
     Ok(None)
 }
 
-/// When wait `wait_id` of `(kind, id)` was first shown to the person (its message's `seq`).
-pub(crate) fn first_shown_seq(
-    tx: &Connection,
-    kind: &str,
-    id: &str,
-    wait_id: &str,
-) -> Result<Option<i64>> {
-    Ok(crate::inputs::kept(tx, SHOWN_SCOPE, &key(kind, id))?
-        .filter(|e| e["wait_id"].as_str() == Some(wait_id))
-        .and_then(|e| e["shown_seq"].as_i64()))
+/// The turn that made the showing `shown` (a `SHOWN_SCOPE` record): the turn that asked it in
+/// chat (its message's cause), or the one whose tool call made the run's own note show it
+/// ([`stamp_showings`]). None: no turn's words are excused.
+pub(crate) fn excused_turn(tx: &Connection, shown: &Value) -> Result<Option<String>> {
+    if let Some(turn) = shown["turn_message_id"].as_str() {
+        return Ok(Some(turn.to_owned()));
+    }
+    let cause: Option<Option<String>> = tx
+        .query_row(
+            "SELECT causation_id FROM orc_messages WHERE message_id = ?1",
+            [shown["shown_message_id"].as_str().unwrap_or_default()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(cause.flatten())
+}
+
+/// The last chat message's `seq` (0 when there is none).
+pub(crate) fn last_seq(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM orc_messages", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// A tool call of turn `turn_message_id` ran after `after_seq`: each wait it made a run's own
+/// note show (a showing with no cause of its own) is that turn's showing, so its closing words
+/// are no later question ([`excused_turn`]).
+pub(crate) fn stamp_showings(tx: &Connection, after_seq: i64, turn_message_id: &str) -> Result<()> {
+    for (k, mut e) in crate::inputs::kept_all(tx, SHOWN_SCOPE)? {
+        if e["shown_seq"].as_i64().is_none_or(|s| s <= after_seq) || !e["turn_message_id"].is_null()
+        {
+            continue;
+        }
+        let cause: Option<Option<String>> = tx
+            .query_row(
+                "SELECT causation_id FROM orc_messages WHERE message_id = ?1",
+                [e["shown_message_id"].as_str().unwrap_or_default()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if cause.flatten().is_none() {
+            e["turn_message_id"] = json!(turn_message_id);
+            crate::inputs::keep(tx, SHOWN_SCOPE, &k, &e)?;
+        }
+    }
+    Ok(())
 }
 
 /// What kind of wait decision a forwarded person chat message is being used to authorize.
@@ -855,12 +898,18 @@ pub(crate) fn only_agreeing_words(text: &str) -> bool {
     !words.is_empty()
 }
 
-/// Whether `text` says any agreeing word ([`AGREEING_WORDS`]): a question that does ("Is this
-/// approved?", "Is this the plan?") is held as a question, never taken as a change.
+/// What an approval is about ("the plan", «المتطلبات»): a question naming one asks about the
+/// approval. A word list in code for now; tamma-desktop#1157 moves it, with [`AGREEING_WORDS`],
+/// into flows.
+pub(crate) const APPROVAL_SUBJECTS: [&str; 4] = ["plan", "requirements", "الخطة", "المتطلبات"];
+
+/// Whether `text` says any agreeing word ([`AGREEING_WORDS`]) or names what is approved
+/// ([`APPROVAL_SUBJECTS`]): a question that does ("Is this approved?", "Is this the plan?") is
+/// held as a question, never taken as a change.
 pub(crate) fn mentions_agreement(text: &str) -> bool {
     plain_alef(&text.to_lowercase())
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| AGREEING_WORDS.contains(&w) || w == "plan" || w == "requirements")
+        .any(|w| AGREEING_WORDS.contains(&w) || APPROVAL_SUBJECTS.contains(&w))
 }
 
 /// Whether `text` reads as an approval without being the exact word: it starts with an
@@ -1051,6 +1100,53 @@ pub(crate) fn verify_and_consume_person_reply(
     intent: PersonReplyIntent,
     required_document_sha256: Option<&str>,
 ) -> Result<String> {
+    let person_text = verify_person_reply(
+        tx,
+        kind,
+        id,
+        wait_id,
+        project_id,
+        message_id,
+        intent,
+        required_document_sha256,
+    )?;
+    let msg_id = message_id.trim();
+    // Preserve the person's exact unmodified words in the local audit record alongside the
+    // decision, and return a separately sanitized projection for the outward tool receipt.
+    crate::inputs::keep(
+        tx,
+        USED_PERSON_REPLY_SCOPE,
+        msg_id,
+        &json!({
+            "kind": kind,
+            "id": id,
+            "wait_id": wait_id,
+            "choice": choice,
+            "project_id": project_id,
+            "message_id": msg_id,
+            "person_words": person_text,
+        }),
+    )?;
+    Ok(tamma_core::redact::sanitize_history_text(
+        &person_text,
+        MAX_TEXT,
+    ))
+}
+
+/// Every check of [`verify_and_consume_person_reply`], consuming nothing: the person's words
+/// when chat message `message_id` may decide `(kind, id, wait_id)` for `intent`. The
+/// requirements thread reads the same gate before it takes an approval word.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_person_reply(
+    tx: &Connection,
+    kind: &str,
+    id: &str,
+    wait_id: &str,
+    project_id: &str,
+    message_id: &str,
+    intent: PersonReplyIntent,
+    required_document_sha256: Option<&str>,
+) -> Result<String> {
     let msg_id = message_id.trim();
     if msg_id.is_empty() {
         return Err(WorkflowError::invalid(
@@ -1117,7 +1213,9 @@ pub(crate) fn verify_and_consume_person_reply(
         ));
     }
     if intent.requires_unambiguous_decision() {
-        if let Some(why) = not_first_reply(tx, project_id, shown_seq, msg_seq)? {
+        let excused = excused_turn(tx, &shown)?;
+        if let Some(why) = not_first_reply(tx, project_id, shown_seq, excused.as_deref(), msg_seq)?
+        {
             return Err(WorkflowError::invalid(why));
         }
     }
@@ -1165,26 +1263,7 @@ pub(crate) fn verify_and_consume_person_reply(
             "That chat message was already used to answer a question.",
         ));
     }
-    // Preserve the person's exact unmodified words in the local audit record alongside the
-    // decision, and return a separately sanitized projection for the outward tool receipt.
-    crate::inputs::keep(
-        tx,
-        USED_PERSON_REPLY_SCOPE,
-        msg_id,
-        &json!({
-            "kind": kind,
-            "id": id,
-            "wait_id": wait_id,
-            "choice": choice,
-            "project_id": project_id,
-            "message_id": msg_id,
-            "person_words": person_text,
-        }),
-    )?;
-    Ok(tamma_core::redact::sanitize_history_text(
-        person_text,
-        MAX_TEXT,
-    ))
+    Ok(person_text.to_owned())
 }
 
 /// Open requirements and devrun questions of `workflow_id` that are already with the person
@@ -1835,9 +1914,10 @@ mod first_reply_tests {
         Option<&'static str>,
     );
 
-    /// The decision shown (`shown`, caused by `shown_cause`), then `rows`, then the person's
-    /// "approve": whether `not_first_reply` refuses it.
-    fn refused(shown_cause: Option<&str>, rows: Vec<Row>) -> bool {
+    /// The decision shown (`shown`, caused by `shown_cause`; `stamped`: the turn whose tool
+    /// call made a run's note show it), then `rows`, then the person's "approve": whether
+    /// `not_first_reply` refuses it.
+    fn refused_stamped(shown_cause: Option<&str>, stamped: Option<&str>, rows: Vec<Row>) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
         let add = |id: &str, direction: &str, kind: &str, body: Value, cause: Option<&str>| {
@@ -1874,9 +1954,18 @@ mod first_reply_tests {
             json!({"text": "approve", "person": true}),
             None,
         );
-        not_first_reply(&conn, "p", shown, approve)
+        let mut record = json!({"shown_message_id": "shown", "shown_seq": shown});
+        if let Some(turn) = stamped {
+            record["turn_message_id"] = json!(turn);
+        }
+        let excused = excused_turn(&conn, &record).unwrap();
+        not_first_reply(&conn, "p", shown, excused.as_deref(), approve)
             .unwrap()
             .is_some()
+    }
+
+    fn refused(shown_cause: Option<&str>, rows: Vec<Row>) -> bool {
+        refused_stamped(shown_cause, None, rows)
     }
 
     fn person(id: &'static str) -> Row {
@@ -1923,41 +2012,160 @@ mod first_reply_tests {
         assert!(refused(None, vec![person("between")]), "no reply at all");
     }
 
-    /// Fable H1 and M1: anything Tamma writes in chat after the question, in a turn that
-    /// started after it, leaves the next message no first reply: its answer to a held message
-    /// the person sent on ("Shall I start a second run?"), or a wake-up's "Open a PR?". The
-    /// closing words of a turn that started before it (the one that asked it, or the one whose
-    /// answer moved the run on to it) are no new question.
+    fn tamma(cause: &'static str, text: &str) -> Row {
+        (
+            "tamma",
+            "outbound",
+            "orc",
+            json!({"text": text}),
+            Some(cause),
+        )
+    }
+
+    /// Fable H1, M1 and H-A: anything Tamma writes in chat after the question, in any turn but
+    /// the one that made the showing, leaves the next message no first reply: its answer to a
+    /// held message the person sent on ("Shall I start a second run?"), or a wake-up's "Open a
+    /// PR?", even when that turn started before the question.
     #[test]
     fn tamma_writing_in_another_turn_after_the_question_leaves_no_first_reply() {
         let held = run_reply(json!({"text": "-", "run_id": "r", "reply_kind": "ask"}));
-        let tamma = |cause: &'static str| -> Row {
-            (
-                "tamma",
-                "outbound",
-                "orc",
-                json!({"text": "Shall I start a second run?"}),
-                Some(cause),
-            )
-        };
         assert!(
-            refused(None, vec![person("between"), held, tamma("between")]),
+            refused(
+                None,
+                vec![
+                    person("between"),
+                    held,
+                    tamma("between", "Shall I start a second run?")
+                ]
+            ),
             "Tamma's turn on the held message"
         );
+        // The trigger came before the showing, but this turn did not make it.
         assert!(
-            refused(Some("trigger"), vec![tamma("wake")]),
+            refused(Some("trigger"), vec![tamma("wake", "All set.")]),
             "another turn's plain words"
         );
         assert!(
-            !refused(Some("trigger"), vec![tamma("trigger")]),
-            "the asking turn's own closing words"
+            refused(None, vec![tamma("trigger", "All set.")]),
+            "a run's note showed it, and no turn's tool call made that"
         );
-        // A run's own note shows the next wait in the turn that answered the last one: that
-        // turn's closing words come after it, and ask nothing new.
+        // Another run's wake-up asks in plain words and ends before the reply.
         assert!(
-            !refused(None, vec![tamma("trigger")]),
-            "the closing words of the turn that moved the run on"
+            refused_stamped(
+                None,
+                Some("trigger"),
+                vec![tamma("wake-other-run", "Open a PR?")]
+            ),
+            "another run's wake-up"
         );
+        let unavailable: Row = (
+            "tamma",
+            "outbound",
+            "orc.unavailable",
+            json!({"text": "Tamma is not available."}),
+            Some("wake"),
+        );
+        assert!(
+            refused(Some("trigger"), vec![unavailable]),
+            "orc.unavailable"
+        );
+    }
+
+    /// Fable H-A and M-A: the turn that made the showing may close with words after it, unless
+    /// they carry a question mark (`?`, `؟`); a question written without one is a known limit.
+    #[test]
+    fn only_the_showing_turns_words_without_a_question_mark_are_excused() {
+        assert!(
+            !refused(
+                Some("trigger"),
+                vec![tamma("trigger", "The requirements are above.")]
+            ),
+            "the asking turn's closing words"
+        );
+        // Shell-stop: a run's own note showed it, in the turn whose tool call answered the last
+        // wait (stamped by that call).
+        assert!(
+            !refused_stamped(None, Some("trigger"), vec![tamma("trigger", "Moved on.")]),
+            "the stamped turn's closing words"
+        );
+        for (case, text) in ["Open a PR?", "هل أفتح طلب دمج؟"].into_iter().enumerate()
+        {
+            assert!(
+                refused(Some("trigger"), vec![tamma("trigger", text)]),
+                "asking turn, case {case}"
+            );
+            assert!(
+                refused_stamped(None, Some("trigger"), vec![tamma("trigger", text)]),
+                "stamped turn, case {case}"
+            );
+        }
+    }
+
+    /// Any question in chat after the showing, the showing turn's own included, and a start
+    /// proposal's card leave the next message no first reply.
+    #[test]
+    fn a_later_question_or_proposal_card_leaves_no_first_reply() {
+        let ask: Row = (
+            "ask2",
+            "outbound",
+            "orc",
+            json!({"text": "Which format?", "asks": true}),
+            Some("trigger"),
+        );
+        assert!(
+            refused(Some("trigger"), vec![ask]),
+            "the same turn's chat.ask"
+        );
+        let card: Row = (
+            "card",
+            "outbound",
+            "start.proposal",
+            json!({"proposal_id": "x"}),
+            None,
+        );
+        assert!(
+            refused(Some("trigger"), vec![card]),
+            "a start proposal's card"
+        );
+    }
+
+    /// A tool call stamps its turn only on the showings it made with no cause of their own (a
+    /// run's note): an older showing, and one a turn asked itself, keep theirs.
+    #[test]
+    fn a_tool_call_stamps_only_the_causeless_showings_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let add = |id: &str, cause: Option<&str>| {
+            conn.execute(
+                "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body,
+                     causation_id, state, created_at)
+                 VALUES (?1, 'chat', 'outbound', 'p', 'devrun', '{}', ?2, 'handled', '2026-01-01')",
+                params![id, cause],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let show = |run: &str, msg: &str, seq: i64| {
+            let e = json!({"wait_id": "w", "project_id": "p", "shown_message_id": msg, "shown_seq": seq});
+            crate::inputs::keep(&conn, SHOWN_SCOPE, &key("devrun", run), &e).unwrap();
+        };
+        let old = add("old", None);
+        show("old", "old", old);
+        let before = last_seq(&conn).unwrap();
+        let note = add("note", None);
+        show("note", "note", note);
+        let asked = add("asked", Some("other-turn"));
+        show("asked", "asked", asked);
+        stamp_showings(&conn, before, "turn").unwrap();
+        let turn = |run: &str| {
+            let e = crate::inputs::kept(&conn, SHOWN_SCOPE, &key("devrun", run))
+                .unwrap()
+                .unwrap();
+            excused_turn(&conn, &e).unwrap()
+        };
+        assert_eq!(turn("note").as_deref(), Some("turn"), "the call's note");
+        assert_eq!(turn("old"), None, "an older showing");
+        assert_eq!(turn("asked").as_deref(), Some("other-turn"), "an asked one");
     }
 }
 

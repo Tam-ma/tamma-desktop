@@ -2707,6 +2707,65 @@ fn an_approval_in_the_thread_after_the_person_wrote_tamma_something_else_approve
     assert_eq!(get(&wf, &run)["status"], "completed");
 }
 
+/// Fable H-B: the thread takes an approval word through the same gate as a reply the
+/// Orchestrator passes on. Another run's questions reach the person after this document and
+/// before their "approve": two decisions were open when they wrote, so it approves neither.
+#[test]
+fn an_approval_in_the_thread_while_another_run_waits_on_the_person_approves_nothing() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let run = thread_document_posted(&wf, &model);
+    let thread = thread_of(&wf, &run);
+    model.push("assess", vague());
+    let other = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Invoice import",
+                "brief": "Let people import invoices",
+                "input": {"original_request": "Let people import invoices"},
+                "requirements": {"origin": "chat", "request_id": "msg-2"}}),
+            "local:test",
+        )
+        .unwrap();
+    let other = run_of(&wf, other["workflow_id"].as_str().unwrap());
+    assert_eq!(
+        other["waiting_for_you"], true,
+        "the other run asks the person"
+    );
+    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED").len();
+    let r = person_says_on(&wf, &thread, "approve");
+    assert_eq!(r["requirements"]["route"], "not_first");
+    let at = get(&wf, &run);
+    assert_eq!(at["status"], "active");
+    assert_eq!(at["waiting_for_you"], true, "the card stays");
+    assert_eq!(
+        h.events_of("REQUIREMENTS.RUN.ANSWERED").len(),
+        answered,
+        "nothing was answered from chat"
+    );
+}
+
+/// Fable L-b: an approval word with no open wait to check it against approves nothing and
+/// fails no one: the thread says to use the card.
+#[test]
+fn an_approval_in_the_thread_with_no_open_wait_approves_nothing() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let run = thread_document_posted(&wf, &model);
+    let thread = thread_of(&wf, &run);
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_runs SET wait = NULL WHERE run_id = ?1",
+        [&run],
+    )
+    .unwrap();
+    drop(db);
+    let r = person_says_on(&wf, &thread, "approve");
+    assert_eq!(r["requirements"]["route"], "not_first");
+    assert_eq!(get(&wf, &run)["status"], "active");
+}
+
 /// A run in its own sub-thread that waits for the person's approval of its document. The
 /// dial stays below the approval level (55): at or above it, a document with nothing open
 /// is approved by the dial before anyone writes (CI on fff8fc887).
