@@ -828,7 +828,9 @@ fn migrate_24(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
 
 /// Makes the table of kept store flow starts if it is not there. Run by its migration and again
 /// on every open, so it does not hang on its migration's number: a file another build stamped
-/// with that number for something else still gets it.
+/// with that number for something else still gets it. One start is kept per flow, project,
+/// trigger, asker and the asker's request id (a build before the asker was part of it made
+/// `held_flow_starts_one`, which goes).
 fn held_flow_starts(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS held_flow_starts (
@@ -841,8 +843,9 @@ fn held_flow_starts(conn: &Connection) -> Result<()> {
             principal TEXT NOT NULL,
             held_at TEXT NOT NULL
         );
-        CREATE UNIQUE INDEX IF NOT EXISTS held_flow_starts_one
-            ON held_flow_starts (flow_id, project_id, trigger, request_id);
+        DROP INDEX IF EXISTS held_flow_starts_one;
+        CREATE UNIQUE INDEX IF NOT EXISTS held_flow_starts_one_asker
+            ON held_flow_starts (flow_id, project_id, trigger, principal, request_id);
         CREATE INDEX IF NOT EXISTS held_flow_starts_project ON held_flow_starts (project_id);",
     )?;
     Ok(())
@@ -998,8 +1001,13 @@ mod tests {
             (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
             VALUES (?1, 'f', 'p', 't', ?2, '{}', 'local:test', 'now')";
         conn.execute(insert, ["held-1", "ask-1"]).unwrap();
-        // One kept start per flow, project, trigger and the caller's request id.
+        // One kept start per flow, project, trigger, asker and the asker's request id.
         assert!(conn.execute(insert, ["held-2", "ask-1"]).is_err());
+        // Another asker's same request id is its own start.
+        let device = "INSERT INTO held_flow_starts
+            (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
+            VALUES (?1, 'f', 'p', 't', ?2, '{}', 'device:d1', 'now')";
+        conn.execute(device, ["held-5", "ask-1"]).unwrap();
         // A start with no request id is its own, however many there are.
         let own = "INSERT INTO held_flow_starts
             (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
@@ -1012,7 +1020,48 @@ mod tests {
         let kept: i64 = conn
             .query_row("SELECT COUNT(*) FROM held_flow_starts", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(kept, 3);
+        assert_eq!(kept, 4);
+    }
+
+    /// A file a build before the asker was part of a kept start's key opened (its index
+    /// `held_flow_starts_one`) gets the index with the asker, and keeps its rows.
+    #[test]
+    fn a_file_with_the_kept_starts_index_without_the_asker_gets_the_one_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        conn.execute_batch(
+            "DROP INDEX held_flow_starts_one_asker;
+             CREATE UNIQUE INDEX held_flow_starts_one
+                 ON held_flow_starts (flow_id, project_id, trigger, request_id);
+             INSERT INTO held_flow_starts
+                 (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
+                 VALUES ('held-1', 'f', 'p', 't', 'ask-1', '{}', 'local:test', 'now');",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        let index = |name: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(index("held_flow_starts_one"), 0);
+        assert_eq!(index("held_flow_starts_one_asker"), 1);
+        conn.execute(
+            "INSERT INTO held_flow_starts
+                 (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
+                 VALUES ('held-2', 'f', 'p', 't', 'ask-1', '{}', 'device:d1', 'now')",
+            [],
+        )
+        .unwrap();
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM held_flow_starts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 2);
     }
 
     /// A file at schema 6 (the release before alert triage) with one intake row.

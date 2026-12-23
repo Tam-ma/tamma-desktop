@@ -597,7 +597,12 @@ pub struct SaqrHost {
     /// The person's own name for this computer (`remote.host_label`), shown to paired devices
     /// and computers. `None`: the generic default. The OS computer name is never sent.
     host_label: Mutex<Option<String>>,
+    /// Called once the runtime is open ([`Self::on_opened`]).
+    opened_hooks: Mutex<Vec<OpenedHook>>,
 }
+
+/// Called once the Saqr runtime is open.
+pub(crate) type OpenedHook = Arc<dyn Fn() + Send + Sync>;
 
 impl std::fmt::Debug for SaqrHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -621,6 +626,18 @@ impl SaqrHost {
             pending_peer_pairs: Mutex::new(HashMap::new()),
             warming: Mutex::new(None),
             host_label: Mutex::new(None),
+            opened_hooks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Calls `hook` once the runtime is open: at once if it is open already, else when it opens.
+    pub(crate) fn on_opened(&self, hook: OpenedHook) {
+        if let Ok(mut hooks) = self.opened_hooks.lock() {
+            hooks.push(hook.clone());
+        }
+        // Opened before the hook was in place: the open did not call it.
+        if self.opened().is_some() {
+            hook();
         }
     }
 
@@ -734,6 +751,14 @@ impl SaqrHost {
         let svc = Arc::new(svc);
         *slot = Some(svc.clone());
         let _ = self.published.set(svc.clone());
+        let hooks = self
+            .opened_hooks
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook();
+        }
         Ok(svc)
     }
 
@@ -746,15 +771,27 @@ impl SaqrHost {
 
 /// Whether a kept flow start that `principal` asked for may still be made when its flow comes:
 /// a paired device's (`device:<id>`) only while that device is paired and not revoked; this
-/// computer's and Tamma's own always. A device's is not while remote access is closed (`opened`
-/// gives none) or its record cannot be read: no device acts on this computer then.
+/// computer's and Tamma's own always. `device_active` asks the open Saqr runtime about a device;
+/// `None`: remote access is not open yet. A device's cannot be told then, or when its record
+/// cannot be read: the start stays kept, and is made once remote access opens
+/// ([`SaqrHost::on_opened`]), never dropped as not allowed.
 pub(crate) fn kept_start_allowed(
     principal: &str,
-    opened: impl FnOnce() -> Option<Arc<Saqr>>,
-) -> bool {
-    match principal.strip_prefix(tamma_saqr::pty_guard::REMOTE_PRINCIPAL_PREFIX) {
-        None => true,
-        Some(device) => opened().is_some_and(|saqr| saqr.device_active(device).unwrap_or(false)),
+    device_active: impl FnOnce(&str) -> Option<tamma_saqr::Result<bool>>,
+) -> tamma_workflows::prompt_wait::Asker {
+    use tamma_workflows::prompt_wait::Asker;
+    let Some(device) = principal.strip_prefix(tamma_saqr::pty_guard::REMOTE_PRINCIPAL_PREFIX)
+    else {
+        return Asker::May;
+    };
+    match device_active(device) {
+        None => Asker::NotKnownYet,
+        Some(Ok(true)) => Asker::May,
+        Some(Ok(false)) => Asker::MayNot,
+        Some(Err(e)) => {
+            tracing::warn!(code = e.code, "a paired device's record could not be read");
+            Asker::NotKnownYet
+        }
     }
 }
 
@@ -1722,10 +1759,56 @@ mod tests {
     /// made. (A revoked device reads as not active: tamma-saqr's lifecycle test.)
     #[test]
     fn a_kept_start_from_a_device_needs_remote_access_open() {
+        use tamma_workflows::prompt_wait::Asker;
         for principal in ["local:desktop", "local:cli", "agent:orc"] {
-            assert!(super::kept_start_allowed(principal, || None), "{principal}");
+            let asker = super::kept_start_allowed(principal, |_| None);
+            assert_eq!(asker, Asker::May, "{principal}");
         }
-        assert!(!super::kept_start_allowed("device:d-1", || None));
+        let asked = |answer: Option<tamma_saqr::Result<bool>>| {
+            let mut device = String::new();
+            let asker = super::kept_start_allowed("device:d-1", |d| {
+                device = d.to_owned();
+                answer
+            });
+            assert_eq!(device, "d-1");
+            asker
+        };
+        // Remote access not open yet, or the record unreadable: it cannot be told, and the
+        // start stays kept (review of #1124, round 3 M2).
+        assert_eq!(asked(None), Asker::NotKnownYet);
+        let unreadable = SaqrError::internal("the device record could not be read");
+        assert_eq!(asked(Some(Err(unreadable))), Asker::NotKnownYet);
+        assert_eq!(asked(Some(Ok(false))), Asker::MayNot);
+        assert_eq!(asked(Some(Ok(true))), Asker::May);
+    }
+
+    /// Review of #1124 (round 3 M2): what waits for remote access to open is called when it
+    /// opens, and at once when it is open already.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_waits_for_remote_access_is_called_when_it_opens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let cfg = crate::DaemonConfig::new(root).saqr_config();
+        let host = super::SaqrHost::new(cfg, store.clone());
+        let before = Arc::new(AtomicUsize::new(0));
+        let counted = before.clone();
+        host.on_opened(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(before.load(Ordering::SeqCst), 0);
+        host.runtime().expect("open");
+        assert_eq!(before.load(Ordering::SeqCst), 1);
+        host.runtime().expect("already open");
+        assert_eq!(before.load(Ordering::SeqCst), 1);
+        let after = Arc::new(AtomicUsize::new(0));
+        let counted = after.clone();
+        host.on_opened(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(after.load(Ordering::SeqCst), 1);
+        store.shutdown();
     }
 
     /// The start-up open in the background: the drain's wait leaves the runtime open (or the

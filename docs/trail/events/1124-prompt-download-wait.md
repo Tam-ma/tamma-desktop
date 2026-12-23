@@ -29,19 +29,23 @@ run waits for nothing.
 
 A store flow start the person or the Orchestrator asks for (`shared_flow_start`) while its flow
 may still come is kept in the database (`held_flow_starts`, migration 24). Each start is kept
-on its own; the caller's same `command_id` for the same flow, project and trigger is the one
-kept (Desktop's and the daemon's repository search send one), never the same input. It starts
+on its own; the same caller's same `command_id` for the same flow, project and trigger is the
+one kept (Desktop's and the daemon's repository search send one), never the same input, and
+never another caller's (a paired device and the person never share one). It starts
 once when the flow comes, also across a restart: its `held-` id is the start's `command_id`,
 and a start whose receipt is there is let go without starting again or saying anything.
 `workflow.cancel` takes the id; Desktop shows a kept repository search with Cancel. Keeping
 and cancelling record `WORKFLOW.HELD_START.KEPT` and `.CANCELLED`, ids only. One that ends
 without a run says why in its project's chat, in the same transaction that lets it go: not
 offered, a definition that did not load, a flow that does not take the start, a recent run,
-waited too long, or a revoked device asked for it. One whose project is gone is only logged.
+waited too long, or a revoked device asked for it. One whose project is gone is only logged,
+however it would have ended. A paired device's start whose device cannot be told yet (remote
+access still opening, or its record unreadable) stays kept and is made when remote access
+opens; it is never dropped as not allowed.
 Code floors, safety only: 64 kept per project and 64 KiB each (refused with
 `WORKFLOW.HELD_START.TOO_MANY` / `TOO_LARGE`). A kept start has no age limit unless its flow's
-trigger sets one (`held_start_max_age_secs`, engine 3, at most 30 days, refused at load past
-that); the most a flow may set is never a default. With no flow store on this
+trigger sets one (`held_start_max_age_secs`, engine 3, at least 1 s); Tamma sets no most and
+no default: the flow decides. With no flow store on this
 computer the daemon calls `set_shared_flows_off`: nothing is kept, and those kept end. Tamma's
 own starts are not kept, and schedules never start store flows.
 
@@ -68,6 +72,11 @@ own starts are not kept, and schedules never start store flows.
   size, an age only when the flow sets one (a ruled "no limit" default stands), and a line for
   every way it ends.
 - `&self.db()?` does not coerce a `MutexGuard` to `&Connection`: `?` fixes the type first.
+- A check that cannot answer yet is not a "no". Make it three-way (yes, no, cannot tell yet),
+  keep what waits on "cannot tell", and look again when the answer can come; a wrong refusal
+  that drops the work is the fail-silent kind of error.
+- A test of a bound must fail when the comparison is turned around or made inclusive: test
+  each side and the bound itself, by id, not only by counts.
   Bind the guard (`let conn = self.db()?;`), as the file's other callers do.
 - A test clock gives every row the same `held_at`: order kept rows by `rowid`, never by a
   random id, or "in the order made" is flaky.

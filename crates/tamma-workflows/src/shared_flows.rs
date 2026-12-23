@@ -288,9 +288,8 @@ pub struct TriggerRule {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each_start_runs: bool,
     /// How long a start on this trigger may be kept while the flow downloads, in seconds; past
-    /// it, the start ends without a run when the flow comes. Not given: no limit. At most
-    /// [`crate::prompt_wait::HELD_START_MAX_AGE_SECS`]; a definition asking for more is refused
-    /// when it loads.
+    /// it, the start ends without a run when the flow comes. Not given: no limit. The flow
+    /// decides how long (at least 1 s); Tamma sets no most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_start_max_age_secs: Option<u64>,
 }

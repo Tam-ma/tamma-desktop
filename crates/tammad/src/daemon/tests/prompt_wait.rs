@@ -88,6 +88,6 @@ async fn a_daemon_with_no_prompt_store_answers_a_missing_prompt_not_found() {
     let ask = serde_json::json!({"flow_id": "sample.not.here", "project_id": "p",
                                  "trigger": "person-request"});
     let answer = wf.shared_flow_start(ask, "local:test").unwrap();
-    assert_eq!(answer["skipped"], true, "{answer}");
-    assert!(answer.get("held").is_none(), "{answer}");
+    assert_eq!(answer["skipped"], true, "reason: {}", answer["reason"]);
+    assert!(answer.get("held").is_none(), "held: {}", answer["held"]);
 }

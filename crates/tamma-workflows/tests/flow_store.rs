@@ -846,7 +846,7 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
         )
         .unwrap();
     assert_eq!(own["reason"], "flows_not_fetched");
-    assert!(own.get("held").is_none(), "{own}");
+    assert!(own.get("held").is_none(), "held: {}", own["held"]);
     store.take_index(&p.index(), None).unwrap();
     wf.set_shared_flows(store.choose().loaded);
     let waiting = start(ONE);
@@ -864,7 +864,7 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
     // The index does not list this one: it will not come, so nothing is kept.
     let absent = start(TWO);
     assert_eq!(absent["reason"], "flow_unavailable");
-    assert!(absent.get("held").is_none(), "{absent}");
+    assert!(absent.get("held").is_none(), "held: {}", absent["held"]);
 
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
     let runs_of = |flow: &str| {
@@ -1502,7 +1502,7 @@ fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
         let ask = json!({"flow_id": OWN, "project_id": "proj", "trigger": "person-request",
                          "input": {"q": q}});
         let answer = wf.shared_flow_start(ask, "local:test").unwrap();
-        assert_eq!(answer["held"], true, "{answer}");
+        assert_eq!(answer["held"], true, "reason: {}", answer["reason"]);
         answer["held_id"].as_str().unwrap().to_owned()
     };
 
@@ -1694,14 +1694,14 @@ fn kept_starts_are_listed_and_cancelled_after_a_restart() {
     let k = Kept::new(true);
     let wf = k.opened();
     let first = k.start(&wf, "person-request", "a");
-    assert_eq!(first["held"], true, "{first}");
+    assert_eq!(first["held"], true, "reason: {}", first["reason"]);
     let asked = first["held_id"].as_str().unwrap().to_owned();
     assert_eq!(first["held_ids"], json!([asked]));
     drop(wf);
 
     let wf = k.opened();
     let again = k.start(&wf, "project-opened", "a");
-    assert_eq!(again["held"], true, "{again}");
+    assert_eq!(again["held"], true, "reason: {}", again["reason"]);
     let opened = again["held_id"].as_str().unwrap().to_owned();
     assert_ne!(opened, asked);
     assert_eq!(again["held_ids"], json!([asked, opened]));
@@ -1753,7 +1753,7 @@ fn a_flow_that_arrives_while_its_start_is_kept_still_starts_it() {
         }
     }));
     let answer = k.start(&wf, "person-request", "a");
-    assert_eq!(answer["held"], false, "{answer}");
+    assert_eq!(answer["held"], false, "held_ids: {}", answer["held_ids"]);
     assert_eq!(answer["held_ids"], json!([]));
     assert_eq!(asked_of(&k.h, OWN), [json!("a")]);
     assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());

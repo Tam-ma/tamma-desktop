@@ -404,8 +404,12 @@ fn a_coding_run_started_during_the_download_waits_then_goes_on_by_itself() {
     common::drive_kicked(&wf, &kicks);
     assert!(agent.turns().is_empty(), "no turn without its prompt");
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
-    assert_eq!(run["status"], "active", "{run}");
-    assert!(run["last_error"].is_null(), "not stalled: {run}");
+    assert_eq!(run["status"], "active", "stage: {}", run["stage"]);
+    assert!(
+        run["last_error"].is_null(),
+        "not stalled: {}",
+        run["status"]
+    );
     assert_eq!(common::prompt_lines(&h), Vec::<(String, String)>::new());
     let link = tamma_workflows::prompt_wait::PromptStoreLink::Downloading;
     wf.set_prompt_store_link(link);
@@ -424,11 +428,10 @@ fn a_coding_run_started_during_the_download_waits_then_goes_on_by_itself() {
         turns[0]
             .prompt
             .starts_with("ROLE PROMPT developer/implement-tdd"),
-        "{}",
-        turns[0].prompt
+        "the turn's prompt is another"
     );
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["status"], "completed", "stage: {}", run["stage"]);
     assert_eq!(common::prompt_lines(&h), downloading);
 }
 

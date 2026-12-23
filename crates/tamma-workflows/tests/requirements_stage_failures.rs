@@ -685,8 +685,8 @@ fn requirements_started_during_the_download_wait_then_go_on_by_themselves() {
     assert_eq!(turns(&script), 0, "no requirements turn without its prompt");
     let req = req_of(&wf, &work);
     let state = wf.requirements_get(json!({"run_id": req})).unwrap();
-    assert_eq!(state["status"], "active", "{state}");
-    assert!(state["last_error"].is_null(), "{state}");
+    assert_eq!(state["status"], "active", "phase: {}", state["phase"]);
+    assert!(state["last_error"].is_null(), "status: {}", state["status"]);
     assert!(wf.waits_for_prompts());
     assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
     let said = [(
@@ -700,8 +700,8 @@ fn requirements_started_during_the_download_wait_then_go_on_by_themselves() {
     assert_eq!(drive_kicked(&wf, &kicks)[0], req);
     assert_eq!(*script.turns.lock().unwrap(), expected);
     let state = wf.requirements_get(json!({"run_id": req})).unwrap();
-    assert_eq!(state["status"], here, "{state}");
-    assert!(state["last_error"].is_null(), "{state}");
+    assert_eq!(state["status"], here, "phase: {}", state["phase"]);
+    assert!(state["last_error"].is_null(), "status: {}", state["status"]);
     assert!(!wf.waits_for_prompts());
     // Nothing more is said when it goes on.
     assert_eq!(prompt_lines(&h), said);

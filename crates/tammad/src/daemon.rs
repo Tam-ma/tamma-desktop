@@ -986,10 +986,20 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             tokio::runtime::Handle::current(),
         )));
         // A start a paired device asked for, kept while its flow downloads, is made only if
-        // that device is still paired (not revoked) when the flow comes.
+        // that device is still paired (not revoked) when the flow comes. Until remote access
+        // opens that cannot be told: the start stays kept, and the kept starts are made again
+        // once it opens.
         let host = saqr_host.clone();
         wf.set_principal_check(Arc::new(move |principal: &str| {
-            crate::ipc::kept_start_allowed(principal, || host.opened())
+            crate::ipc::kept_start_allowed(principal, |device| {
+                host.opened().map(|saqr| saqr.device_active(device))
+            })
+        }));
+        let kept = wf.clone();
+        let runtime = tokio::runtime::Handle::current();
+        saqr_host.on_opened(Arc::new(move || {
+            let kept = kept.clone();
+            drop(runtime.spawn_blocking(move || kept.make_kept_starts()));
         }));
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));

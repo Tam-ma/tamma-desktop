@@ -286,7 +286,7 @@ fn refused_and_downloading_entries_each_explain_only_their_own_prompt() {
     // with, or only for the `_system` it falls back to.
     let waits = |action: &str| match role_prompts::render(&layers, "tester", action) {
         Err(PromptError::Downloading { keys, .. }) => keys,
-        other => panic!("{action}: {other:?}"),
+        other => panic!("{action}: not downloading (an answer: {})", other.is_ok()),
     };
     assert_eq!(
         waits("write-tests"),
@@ -378,7 +378,7 @@ fn a_refused_action_uses_the_general_prompt_and_says_why_and_a_downloading_one_w
         tests.data.as_ref().unwrap()["keys"],
         json!(["tester/write-tests"])
     );
-    assert!(!tests.message.contains(TESTER), "{}", tests.message);
+    assert!(!tests.message.contains(TESTER));
     let layers = Layers::load(None, &[], t.store_prompts().to_role_map()).with_store(StoreStatus {
         downloaded: true,
         listed: 4,
@@ -409,7 +409,7 @@ fn a_refused_action_uses_the_general_prompt_and_says_why_and_a_downloading_one_w
         .lines()
         .filter(|l| l.contains("general prompt"))
         .collect();
-    assert_eq!(lines.len(), 1, "{logs}");
+    assert_eq!(lines.len(), 1);
     assert!(
         lines.iter().any(|l| l.contains("role=architect")
             && l.contains("action=plan-work")

@@ -135,7 +135,12 @@ fn assert_went_on(h: &Harness, wf: &Workflows, id: &str) {
     );
     let run = wf.workflow_status(json!({"workflow_id": id})).unwrap();
     common::assert_ended(&run);
-    assert_eq!(how_it_ended(&run), ended_with_prompts_here(), "{run}");
+    assert_eq!(
+        how_it_ended(&run),
+        ended_with_prompts_here(),
+        "status: {}",
+        run["status"]
+    );
     assert_eq!(h.events_of("WORKFLOW.RUN.FAILED"), Vec::<Value>::new());
     assert_eq!(wf.wanted_prompts(), BTreeSet::new());
     assert!(!wf.waits_for_prompts());
@@ -267,12 +272,49 @@ fn a_run_that_waited_across_a_restart_waits_again_then_goes_on() {
     let wf = h.open();
     let kicks = record_kicks(&wf);
     let store = DownloadingStore::install(&wf, &PLAN_KEYS);
-    let _ = wf.drive(&id);
+    // Recovery drives it again, as the daemon's does after a restart.
+    wf.recover().unwrap();
     drive_kicked(&wf, &kicks);
     assert_waits(&h, &wf, &id);
     store.arrive(&wf, &PLAN_KEYS);
     assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_went_on(&h, &wf, &id);
+}
+
+/// Review of #1124 (round 3 L5): prompts published while a stage looks for them (after its
+/// lookup answered they are still downloading, before the run is kept as waiting) are seen as
+/// the run is kept: it is driven again at once, nothing is said, and it goes on.
+#[test]
+fn prompts_that_come_while_a_stage_looks_for_them_are_not_waited_for() {
+    use std::sync::{Arc, Mutex};
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let kicks = record_kicks(&wf);
+    let checks = count_checks(&wf);
+    let store = DownloadingStore::install(&wf, &PLAN_KEYS);
+    // The first lookup answers "still downloading", and the prompts come before it returns.
+    let racing = Arc::new(Mutex::new(true));
+    let (source, publisher, first) = (store.clone(), wf.clone(), racing.clone());
+    wf.set_role_prompts(Arc::new(move |_, role, action| {
+        let answer = source.resolve(role, action);
+        if std::mem::take(&mut *first.lock().unwrap()) {
+            source.arrive(&publisher, &PLAN_KEYS);
+        }
+        answer
+    }));
+    let id = plan(&wf, &repo);
+    assert!(!*racing.lock().unwrap());
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
+    assert_went_on(&h, &wf, &id);
+    assert_eq!(*checks.lock().unwrap(), 0);
+    assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
+    // The lookup holds the service: let it go.
+    let source = store.clone();
+    wf.set_role_prompts(Arc::new(move |_, role, action| {
+        source.resolve(role, action)
+    }));
 }
 
 #[test]
@@ -328,7 +370,7 @@ fn a_run_whose_prompt_and_general_prompt_are_both_unlisted_fails_with_not_found(
     assert_eq!(status(&wf, &id), "failed");
     assert_eq!(plan_turns(&h), Vec::<Option<String>>::new());
     let failed = h.events_of("WORKFLOW.RUN.FAILED");
-    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["error_code"], "PROMPT.NOT_FOUND");
     assert_eq!(wf.wanted_prompts(), BTreeSet::new());
     assert!(!wf.waits_for_prompts());
@@ -341,7 +383,7 @@ fn a_run_waiting_when_no_store_answers_any_more_goes_on_with_what_answers() {
     assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
     assert_eq!(status(&wf, &id), "failed");
     let failed = h.events_of("WORKFLOW.RUN.FAILED");
-    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["error_code"], "PROMPT.NOT_FOUND");
     assert!(!wf.waits_for_prompts());
 }
@@ -382,7 +424,12 @@ fn a_second_wait_in_the_same_project_is_told_again() {
     assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&first));
     let run = wf.workflow_status(json!({"workflow_id": first})).unwrap();
     common::assert_ended(&run);
-    assert_eq!(how_it_ended(&run), ended_with_prompts_here(), "{run}");
+    assert_eq!(
+        how_it_ended(&run),
+        ended_with_prompts_here(),
+        "status: {}",
+        run["status"]
+    );
 
     // A new index lists the plan's prompts again, still to come: the next plan waits.
     store.relist(&wf, &PLAN_KEYS);
@@ -478,7 +525,7 @@ fn a_schedule_ticking_while_its_prompts_download_keeps_one_waiting_run() {
         }
         drive_kicked(&wf, &kicks);
     }
-    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs.len(), 1);
     let id = runs[0].clone();
     assert_waits(&h, &wf, &id);
     let history = wf

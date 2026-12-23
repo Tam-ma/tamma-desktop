@@ -944,7 +944,7 @@ impl DownloadingStore {
     /// As the threads resolver answers a stage: it waits while the action's prompt or the
     /// role's general one (`_system`) may still come; then the action's answers, else the
     /// role's general one, else `PROMPT.NOT_FOUND`.
-    fn resolve(&self, role: &str, action: &str) -> tamma_workflows::Result<String> {
+    pub fn resolve(&self, role: &str, action: &str) -> tamma_workflows::Result<String> {
         let state = self.state.lock().unwrap();
         let needed = [format!("{role}/{action}"), format!("{role}/_system")];
         let coming = |k: &String| !state.off && (state.no_index || state.downloading.contains(k));

@@ -19,7 +19,7 @@
 //! Kept starts have code floors, for safety only: at most [`MAX_HELD_STARTS_PER_PROJECT`] for a
 //! project and [`MAX_HELD_START_BYTES`] each (a start past one is refused with its code, never
 //! dropped). A kept start waits with no limit unless its flow's trigger says how long
-//! (`held_start_max_age_secs`, at most [`HELD_START_MAX_AGE_SECS`]).
+//! (`held_start_max_age_secs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -88,7 +88,20 @@ impl PromptStoreLink {
 pub type PromptWaitHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Whether who asked for a kept start (its principal) may still have it made.
-pub type PrincipalCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+pub type PrincipalCheck = Arc<dyn Fn(&str) -> Asker + Send + Sync>;
+
+/// What is known now about who asked for a kept start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    /// It may have the start made.
+    May,
+    /// It may no longer (a paired device since revoked): the start ends without a run.
+    MayNot,
+    /// It cannot be told yet (remote access still opening, or the device's record could not be
+    /// read): the start stays kept, and is made when it can be told
+    /// ([`Workflows::make_kept_starts`]).
+    NotKnownYet,
+}
 
 /// Called with a point and an id as a kept flow start reaches it (tests only).
 #[cfg(feature = "test-fixtures")]
@@ -115,10 +128,6 @@ pub const HELD_START_KEPT_EVENT: &str = "WORKFLOW.HELD_START.KEPT";
 
 /// A kept start was cancelled; it never runs (ids only).
 pub const HELD_START_CANCELLED_EVENT: &str = "WORKFLOW.HELD_START.CANCELLED";
-
-/// The most a flow's trigger may set as `held_start_max_age_secs`: 30 days. A definition asking
-/// for more is refused when it loads. Not a default: with no value a kept start never ages out.
-pub const HELD_START_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// The most starts kept at once for one project.
 pub const MAX_HELD_STARTS_PER_PROJECT: u32 = 64;
@@ -161,7 +170,7 @@ pub(crate) struct PromptWaits {
 }
 
 /// What a kept flow start that ended without a run says in its project's chat. One whose
-/// project is gone says nothing: there is no chat of it to say it in.
+/// project is gone says nothing, however it ended: there is no chat of it to say it in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeldStartEnd {
     /// The store does not offer the flow.
@@ -466,8 +475,8 @@ impl Workflows {
     }
 
     /// Keeps a store flow start whose flow may still come, to make it when the flow is here.
-    /// A start whose caller gives the same `command_id` for the same flow, project and trigger
-    /// as one kept already is that one; a start without one is kept on its own, whatever its
+    /// A start whose caller (`principal`) gives the same `command_id` for the same flow, project
+    /// and trigger as one it has kept already is that one (another caller's never is); a start without one is kept on its own, whatever its
     /// input. Its id. Refused past the floors: [`HELD_START_TOO_MANY`], [`HELD_START_TOO_LARGE`].
     pub(crate) fn hold_shared_flow_start(&self, raw: &Value, principal: &str) -> Result<String> {
         let field = |k: &str| raw[k].as_str().unwrap_or_default().to_owned();
@@ -484,8 +493,8 @@ impl Workflows {
                     .query_row(
                         "SELECT held_id FROM held_flow_starts
                          WHERE flow_id = ?1 AND project_id = ?2 AND trigger = ?3
-                           AND request_id = ?4",
-                        params![flow, project, trigger, request],
+                           AND principal = ?4 AND request_id = ?5",
+                        params![flow, project, trigger, principal, request],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -568,10 +577,11 @@ impl Workflows {
         }
     }
 
-    /// Makes kept start `id` if it is still kept and its flow no longer may come: unless it
-    /// waited longer than its flow's trigger allows (no value: no limit), or who asked may no
-    /// longer. It is let go in the transaction that says
-    /// how it ended, so a line that could not be written leaves it kept, to end again.
+    /// Makes kept start `id` if it is still kept and its flow no longer may come: unless its
+    /// project is gone (it is let go, saying nothing), it waited longer than its flow's trigger
+    /// allows (no value: no limit), or who asked may no longer. One whose asker cannot be told
+    /// yet stays kept. It is let go in the transaction that says how it ended, so a line that
+    /// could not be written leaves it kept, to end again.
     fn start_held(&self, id: &str) -> Result<()> {
         let _one = lock(&self.prompt_waits.held_starts);
         // Cancelled once the list was read.
@@ -595,6 +605,16 @@ impl Workflows {
         if still_coming(&flows, &flow) {
             return Ok(());
         }
+        // Its project is gone: there is no chat of it to say how it ended in.
+        if self.hygiene_folder(&project)?.is_none() {
+            tracing::info!(flow = %flow, "a kept flow start's project is gone");
+            return self.end_held(id, &project, None);
+        }
+        let asker = self.asker(&principal);
+        if asker == Asker::NotKnownYet {
+            tracing::info!(flow = %flow, "who asked for a kept flow start cannot be told yet");
+            return Ok(());
+        }
         let max_age = flows
             .startable(&flow)
             .and_then(|f| f.triggers.get(&trigger))
@@ -604,7 +624,7 @@ impl Workflows {
         {
             tracing::info!(flow = %flow, ?max_age, "a kept flow start waited too long");
             Some(HeldStartEnd::Expired)
-        } else if !self.principal_allowed(&principal) {
+        } else if asker == Asker::MayNot {
             tracing::info!(flow = %flow, "who asked for a kept flow start may no longer");
             Some(HeldStartEnd::NotAllowed)
         } else {
@@ -614,7 +634,7 @@ impl Workflows {
                 .hit("flows.held_start")
                 .and_then(|()| self.shared_flow_run_holding(&flows, raw, &principal, false));
             match &answer {
-                // Its project is gone: there is no chat of it to say this in.
+                // Its project went since it was looked for: there is no chat of it to say this in.
                 Ok(a) if a["skipped"] == true && a["reason"] == "no_project" => {
                     tracing::info!(flow = %flow, "a kept flow start's project is gone");
                     None
@@ -626,7 +646,9 @@ impl Workflows {
                     HeldStartEnd::of(&answer)
                 }
                 Err(e) => {
-                    tracing::warn!(flow = %flow, error = %e, "a kept flow start failed");
+                    // Its code only: a failed start's message may carry what a tool answered.
+                    let code = e.stable_code().unwrap_or("internal");
+                    tracing::warn!(flow = %flow, code, "a kept flow start failed");
                     HeldStartEnd::of(&answer)
                 }
             }
@@ -696,10 +718,17 @@ impl Workflows {
         })
     }
 
-    /// Whether `principal` may still have a start it asked for made.
-    fn principal_allowed(&self, principal: &str) -> bool {
+    /// What is known now about `principal`, who asked for a kept start; with no check
+    /// installed, every one may.
+    fn asker(&self, principal: &str) -> Asker {
         let check = lock(&self.prompt_waits.principal_check).clone();
-        check.is_none_or(|check| check(principal))
+        check.map_or(Asker::May, |check| check(principal))
+    }
+
+    /// Makes each kept start whose flow is here, as when the flows change: the host calls it
+    /// when who asked for one can be told now (remote access opened).
+    pub fn make_kept_starts(&self) {
+        self.start_held_shared_flows();
     }
 
     /// The ids of the starts of `flow_id` kept for `project_id`, oldest first.
