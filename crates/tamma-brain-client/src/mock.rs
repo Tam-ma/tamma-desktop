@@ -2671,7 +2671,7 @@ fn req_wait(
         for o in options {
             if o["id"]
                 .as_str()
-                .is_some_and(|id| marks.iter().any(|m| m == id))
+                .is_some_and(|id| marks.contains(&id.to_owned()))
             {
                 o["orchestrator"] = json!(true);
             }
@@ -2733,7 +2733,7 @@ fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16
     let run_id = format!("run-{}", st.next_run);
     let declares_marks = body["capabilities"]
         .as_array()
-        .is_some_and(|c| c.iter().any(|v| v == "marked_answers"));
+        .is_some_and(|c| c.contains(&json!("marked_answers")));
     let mut r = ReqRun {
         client_request_id: client_request_id.to_owned(),
         context: body["run_context"].clone(),
@@ -2867,7 +2867,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
     // The engine-20 rule: only a marked option takes an answer that is not the person's.
     if r.marked
         && req.answered_by != Some(crate::protocol::AnsweredBy::User)
-        && !r.wait_marks.iter().any(|m| *m == choice)
+        && !r.wait_marks.contains(&choice)
     {
         return err(
             400,

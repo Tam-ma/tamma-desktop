@@ -15771,3 +15771,191 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
         "{last_error}"
     );
 }
+
+/// Who may answer a debug or coding run's wait on Tamma AI (`marked_answers`, tamma #867): an
+/// older cell takes the Orchestrator's answer as 0.1.70 did; an engine-20 cell refuses it for
+/// an option it did not mark (`400 approval_requires_user`), and the wait is then the person's
+/// for good, with no second answer sent, after a restart too; a marked option is taken.
+#[test]
+fn a_devrun_wait_takes_an_automatic_answer_only_as_the_cell_allows() {
+    use tamma_workflows::devruns::{DevAdvance, DevBackend, DevDecision, StartSpec, StepReceipt};
+    use tamma_workflows::requirements::{ReqWait, RunContext, WaitChoice};
+    use tamma_workflows::{Result, WorkflowError};
+
+    /// One wait (`proceed` or `abort`); an answer it takes ends the run.
+    #[derive(Debug)]
+    struct MarkedDevBrain {
+        engine_20: bool,
+        marks: Vec<&'static str>,
+        /// `(choice, answered_by)` of every answer sent, in order.
+        responds: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl DevBackend for MarkedDevBrain {
+        fn kind(&self) -> Kind {
+            Kind::Debug
+        }
+        fn workflow_id(&self) -> &'static str {
+            "desktop-debug"
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(&self, _: &str, _: &RunContext, _: &StartSpec, _: i64) -> Result<DevAdvance> {
+            let choice = |id: &'static str| {
+                WaitChoice::new(id, id).for_orchestrator(self.marks.contains(&id))
+            };
+            Ok(DevAdvance {
+                token: "tok-marked".into(),
+                decision: DevDecision::Await(ReqWait {
+                    wait_id: "w-marked-1".into(),
+                    stage_id: "intake".into(),
+                    kind: "question".into(),
+                    reason_code: None,
+                    question: "Go on with the debugging?".into(),
+                    options: vec![choice("proceed"), choice("abort")],
+                    questions: vec![],
+                    action_key: None,
+                    assumed: false,
+                    assumption_reason: None,
+                    person_only: false,
+                    expires_at_ms: None,
+                }),
+                remote_run_id: Some("remote-marked".into()),
+                stale: false,
+            })
+        }
+        fn next_step(
+            &self,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &StepReceipt,
+            _: i64,
+        ) -> Result<DevAdvance> {
+            unreachable!("the run never runs a step")
+        }
+        fn respond(
+            &self,
+            token: &str,
+            _: &str,
+            choice: &str,
+            _: Option<&str>,
+            answered_by: Option<&str>,
+            _: i64,
+        ) -> Result<DevAdvance> {
+            self.responds
+                .lock()
+                .unwrap()
+                .push((choice.to_owned(), answered_by.map(str::to_owned)));
+            if self.engine_20 && answered_by != Some("person") && !self.marks.contains(&choice) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    tamma_workflows::inputs::APPROVAL_REQUIRES_USER,
+                    "Tamma AI could not take this step. Tamma tries again.",
+                ));
+            }
+            Ok(DevAdvance {
+                token: token.to_owned(),
+                decision: DevDecision::Halt {
+                    code: "answered".into(),
+                    message: "Answered.".into(),
+                },
+                remote_run_id: None,
+                stale: false,
+            })
+        }
+        fn cancel(&self, _: &str) -> Result<DevAdvance> {
+            unreachable!("the run is never cancelled")
+        }
+    }
+
+    let sent = |b: &MarkedDevBrain| b.responds.lock().unwrap().clone();
+    let pair = |c: &str, by: &str| (c.to_owned(), Some(by.to_owned()));
+    let orchestrator_proceeds = |wf: &Workflows, id: &str| {
+        wf.devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": id, "wait_id": "w-marked-1", "choice": "proceed"}),
+        )
+    };
+
+    // An older cell, and an engine-20 cell that marked `proceed`: the answer is taken.
+    for (engine_20, marks) in [(false, vec![]), (true, vec!["proceed"])] {
+        let f = fx();
+        let brain = Arc::new(MarkedDevBrain {
+            engine_20,
+            marks,
+            responds: Mutex::new(Vec::new()),
+        });
+        let wf = f.open();
+        wf.set_dev_brain(brain.clone());
+        let id = wf
+            .devrun_start(&start_spec(
+                &f,
+                Kind::Debug,
+                Some(vec!["cargo".into(), "test".into()]),
+            ))
+            .unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["wait"]["wait_id"], "w-marked-1");
+        orchestrator_proceeds(&wf, &id).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(sent(&brain), vec![pair("proceed", "orchestrator")]);
+        assert_ne!(get(&wf, &id)["status"], "active", "engine 20: {engine_20}");
+        assert!(f.h.events_of("DEVRUN.RUN.ANSWER_REFUSED").is_empty());
+    }
+
+    // An engine-20 cell that marked nothing refuses it.
+    let f = fx();
+    let brain = Arc::new(MarkedDevBrain {
+        engine_20: true,
+        marks: vec![],
+        responds: Mutex::new(Vec::new()),
+    });
+    let wf = f.open();
+    wf.set_dev_brain(brain.clone());
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Debug,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    orchestrator_proceeds(&wf, &id).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(sent(&brain), vec![pair("proceed", "orchestrator")]);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active");
+    assert_eq!(r["waiting_for_you"], true);
+    assert_eq!(r["wait"]["wait_id"], "w-marked-1");
+    assert_eq!(r["wait"]["person_only"], true);
+    let refused = f.h.events_of("DEVRUN.RUN.ANSWER_REFUSED");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["waitId"], "w-marked-1");
+    assert_eq!(refused[0]["code"], "TAMMA_AI.APPROVAL_REQUIRES_USER");
+    // No second automatic answer, now or on the next drive.
+    assert!(orchestrator_proceeds(&wf, &id).is_err());
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(sent(&brain).len(), 1);
+
+    // A restart: the wait is still the person's, and nothing is sent again.
+    drop(wf);
+    let wf = f.open();
+    wf.set_dev_brain(brain.clone());
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(sent(&brain).len(), 1);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active");
+    assert_eq!(r["wait"]["person_only"], true);
+    assert!(orchestrator_proceeds(&wf, &id).is_err());
+
+    // The person's answer is taken.
+    respond(&wf, &id, "proceed");
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        sent(&brain),
+        vec![pair("proceed", "orchestrator"), pair("proceed", "person")]
+    );
+    assert_ne!(get(&wf, &id)["status"], "active");
+}

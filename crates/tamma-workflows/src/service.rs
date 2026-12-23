@@ -952,6 +952,28 @@ impl Workflows {
         )
     }
 
+    /// Test harnesses only: [`Self::requirements_answer_as_orchestrator_for_tests`] with the
+    /// tool's arguments (`answers`, as `workflow.answer` takes them) and note (a `change`'s
+    /// text).
+    #[cfg(feature = "test-fixtures")]
+    pub fn requirements_answer_as_orchestrator_with_for_tests(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        choice: &str,
+        args: &serde_json::Value,
+        note: Option<&str>,
+    ) -> crate::error::Result<serde_json::Value> {
+        self.requirements_answer_by(
+            run_id,
+            wait_id,
+            choice,
+            args,
+            note.map(str::to_owned),
+            crate::orc::asks::BY,
+        )
+    }
+
     /// The policy's decision for `action_key` (a test harness may have blocked it).
     pub(crate) fn action_decision(
         &self,

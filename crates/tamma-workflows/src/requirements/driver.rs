@@ -729,6 +729,48 @@ const CHANGES_SCOPE: &str = "requirements.changes";
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
 
+/// What an answer not given by the person is about to change in a run's local data: kept
+/// until Tamma AI takes or refuses that answer (see [`keep_undo`], [`undo_refused_answer`]).
+const UNDO_SCOPE: &str = "requirements.answer_undo";
+
+/// Keeps the local data an answer not given by the person (the Orchestrator's, the dial's, a
+/// late change) is about to change at `wait_id`: its answer rounds, change, held message and
+/// the run's change list. Written in the same transaction as the answer.
+fn keep_undo(tx: &Connection, run_id: &str, wait_id: &str, data: &store::LocalData) -> Result<()> {
+    crate::inputs::keep(
+        tx,
+        UNDO_SCOPE,
+        run_id,
+        &json!({
+            "waitId": wait_id,
+            "answers": data.answers,
+            "changeRequest": data.change_request,
+            "heldMessage": data.held_message,
+            "changes": changes(tx, run_id)?,
+        }),
+    )
+}
+
+/// Tamma AI never took the refused answer at `wait_id`: the local data it changed goes back
+/// to what it was before, so nothing of it stays recorded as an answer, a change or an
+/// assumption. Nothing to undo when the person's answer was the one sent.
+fn undo_refused_answer(tx: &Connection, run_id: &str, wait_id: &str) -> Result<()> {
+    let Some(undo) = crate::inputs::kept(tx, UNDO_SCOPE, run_id)? else {
+        return Ok(());
+    };
+    crate::inputs::forget(tx, UNDO_SCOPE, run_id)?;
+    if undo["waitId"] != wait_id {
+        return Ok(());
+    }
+    let mut data = store::data(tx, run_id)?;
+    data.answers = serde_json::from_value(undo["answers"].clone())?;
+    data.change_request = undo["changeRequest"].as_str().map(str::to_owned);
+    data.held_message = Some(undo["heldMessage"].clone()).filter(|v| !v.is_null());
+    store::save_data(tx, run_id, &data)?;
+    let before: Vec<String> = serde_json::from_value(undo["changes"].clone())?;
+    crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(before))
+}
+
 /// The changes the person asked for at approval of requirements run `run_id`, oldest first.
 fn changes(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
     Ok(crate::inputs::kept(conn, CHANGES_SCOPE, run_id)?
@@ -1375,6 +1417,7 @@ impl Workflows {
             };
             wait.person_only = true;
             let wait_id = wait.wait_id.clone();
+            undo_refused_answer(tx, &r.run_id, &wait_id)?;
             r.phase = phase::HUMAN.into();
             r.waiting_for = "human".into();
             r.pending_choice = None;
@@ -2184,6 +2227,7 @@ impl Workflows {
                         }
                     }
                     if late {
+                        keep_undo(tx, run_id, &wait_id, &data)?;
                         // The late messages, as the change the writer applies. When the late
                         // rewrite budget is spent (`unwritten && !late`), keep `unwritten` set
                         // so neither automation nor the orchestrator can approve without them.
@@ -2813,6 +2857,9 @@ impl Workflows {
                         cid,
                     )?;
                 }
+            }
+            if by != crate::orc::asks::PERSON {
+                keep_undo(tx, run_id, wait_id, &data)?;
             }
             let approve_note = note.clone();
             let count = answers.len() + usize::from(note.is_some());

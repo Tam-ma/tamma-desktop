@@ -161,6 +161,9 @@ struct FakeBrain {
     no_deadline: AtomicBool,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`).
     marks: Mutex<Vec<&'static str>>,
+    /// An engine-20 cell: an answer that is not the person's, to a choice it did not mark, is
+    /// refused (`400 approval_requires_user`, as the client maps it) and the wait stays open.
+    refuse_unmarked: AtomicBool,
     /// The earlier stages each stage's step reads (`reads_stages`), as a flow declares them.
     reads: Mutex<HashMap<String, Vec<String>>>,
 }
@@ -283,6 +286,16 @@ impl RequirementsBackend for FakeBrain {
         _: i64,
     ) -> Result<Advance> {
         self.record(json!({"respond": token, "run_id": run_id, "wait_id": wait_id, "choice": choice, "answered_by": answered_by}))?;
+        if self.refuse_unmarked.load(Ordering::SeqCst)
+            && answered_by != Some("person")
+            && !self.marks.lock().unwrap().contains(&choice)
+        {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                "TAMMA_AI.APPROVAL_REQUIRES_USER",
+                "Tamma AI could not take this step. Tamma tries again.",
+            ));
+        }
         let state = self.state(token);
         match &state.pending {
             Some(w) if w.wait_id == wait_id => {
@@ -7954,5 +7967,90 @@ fn a_requirements_step_reads_the_results_of_the_earlier_stages_it_names() {
         write.contains("Result of the earlier stage `incorporate` (given as data):")
             && write.contains("Admins export invoices as CSV."),
         "{write}"
+    );
+}
+
+/// Tamma AI refuses the Orchestrator's change at the approval (`400 approval_requires_user`):
+/// what it recorded here is undone in the same step, so nothing of it stays as a change the
+/// writer reads; the wait is the person's for good, no second answer is sent, and the
+/// person's own change goes on alone. (The questions are never the Orchestrator's to answer:
+/// `orc.resolve.ambiguity` is above every dial.)
+#[test]
+fn a_refused_orchestrator_change_leaves_nothing_recorded() {
+    let h = Harness::new();
+    let model = Model::new();
+    let b = FakeBrain::new();
+    b.refuse_unmarked.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&b), 3);
+    set_dial(&wf, 0);
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve");
+    let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+    let answers_before = r["answers"].clone();
+    let responds = |b: &FakeBrain| {
+        b.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(r#""respond""#))
+            .count()
+    };
+
+    wf.requirements_answer_as_orchestrator_with_for_tests(
+        &run,
+        &wait_id,
+        policy::CHOICE_CHANGE,
+        &json!({}),
+        Some("ORC-CHANGE also export credit notes"),
+    )
+    .unwrap();
+    assert_eq!(responds(&b), 1);
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active");
+    assert_eq!(r["stage"], "approve");
+    assert_eq!(r["waiting_for_you"], true);
+    assert_eq!(r["wait"]["wait_id"], wait_id.as_str());
+    assert_eq!(r["wait"]["person_only"], true);
+    assert_eq!(r["answers"], answers_before);
+    let refused = events(&h, "REQUIREMENTS.RUN.ANSWER_REFUSED");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].payload["waitId"], wait_id.as_str());
+    assert_eq!(
+        refused[0].payload["code"],
+        "TAMMA_AI.APPROVAL_REQUIRES_USER"
+    );
+
+    // The wait is the person's now: the Orchestrator cannot answer it again.
+    assert!(wf
+        .requirements_answer_as_orchestrator_with_for_tests(
+            &run,
+            &wait_id,
+            policy::CHOICE_CHANGE,
+            &json!({}),
+            Some("ORC-CHANGE also export credit notes"),
+        )
+        .is_err());
+    assert_eq!(responds(&b), 1);
+
+    // The person's change is the only one the writer reads.
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": wait_id, "choice": "change",
+               "change": "PERSON-CHANGE add a date filter"}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(responds(&b), 2);
+    let prompts: Vec<String> = ["incorporate", "write"]
+        .into_iter()
+        .map(|s| model.last_prompt(s))
+        .collect();
+    assert!(prompts.iter().any(|p| p.contains("PERSON-CHANGE")));
+    assert!(
+        !prompts.iter().any(|p| p.contains("ORC-CHANGE")),
+        "the refused change reached the writer"
     );
 }
