@@ -28,7 +28,15 @@ Fixes #1153 for 0.1.71, stacked on #1135.
   - Flow runs now record the base commit, the changed files and their snapshot once, before the first model turn or verify, as the native path does before red.
   - With no base commit, an editing step's floors and verify fail closed, as #1135 rules. HEAD is no stand-in.
 
-- A flow run already past its first step when Tamma is upgraded has no recorded baseline. If any test differs from the base, it stops at a card (`unrecorded_test_changes`) that lists the files: keep them as the person's, or restore them. If nothing differs, it records the baseline silently. This is the supervisor's ruling: never adopt a possible earlier edit as the person's (false done).
+- A flow run in flight when Tamma is upgraded has no recorded baseline. In flight means `step_seq > 1`, or any turn already taken. If any test differs from the base, it stops at a card (`unrecorded_test_changes`) that lists the files: keep them as the person's, restore them, or stop. If nothing differs, it records the baseline silently. This is the supervisor's ruling: never adopt a possible earlier edit as the person's (false done).
+
+- Fable's review (not approved at 2351a9807) found the following, all fixed in one push with tests first:
+  - Only the person may answer the card; the Orchestrator could.
+  - An edit committed in the turn left `git status` clean and slipped past the floors. Changes are now measured from the base commit to the worktree.
+  - Restore could delete the person's new test file. It now copies every file into git first, restores only files the base tracks, and keeps the rest.
+  - A run in flight could take HEAD as its base. It now never does.
+  - Refusals were sent as measured failures (`tests_passed: false`). They are not anymore.
+  - A native red's baseline still raised the card at a later verify. It no longer does.
 
 ## What we learned
 - A floor that runs only when the worktree changed misses what an earlier step left behind. A refusal that doesn't put the change back must be checked again on the next turn.
@@ -37,7 +45,10 @@ Fixes #1153 for 0.1.71, stacked on #1135.
 
 - Before adding a step that writes files back, check where its baseline comes from on every path. A restore built on a missing baseline erases the person's work.
 - Every refusal code needs the same check: does a no-change retry clear it, and does verify measure it again?
+- `git status` is no measure of what a run changed: an agent can commit. Measure from the base commit to the worktree.
+- A card that decides whose work something is belongs to the person alone. Check every answer path: respond, the Orchestrator's target, and chat.
+- A restore must keep a copy first, and must never delete a file the base lacks.
 
 ## Open
-- "Already had a step" is `step_seq > 1`. A new run whose first step was blocked before it recorded (a missing stage input) asks at its next step when the person had test changes before the run. That is a needless question, not a false done.
+- "In flight" is `step_seq > 1` or a turn taken. A new run whose first step was blocked before it recorded (a missing stage input) asks at its next step when the person had test changes before the run. That is a needless question, not a false done.
 - Verify's new-test proof runs a base checkout on every verify that has new tests, cache hit or not. It could be cached by worktree fingerprint later.
