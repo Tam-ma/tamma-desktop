@@ -931,7 +931,8 @@ mod tests {
             enabled: true,
             issue,
             code: None,
-            resets_at_ms: issue.map(|_| 1_000),
+            // As the hub gives it: only an account that is out has a reset time.
+            resets_at_ms: (issue == Some(HealthIssue::Out)).then_some(1_000),
             other_ready: issue.is_some(),
         }
     }
@@ -2855,15 +2856,17 @@ mod tests {
     fn a_switch_back_to_the_first_choice_ends_the_move_told() {
         use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow, WindowKind};
         let r = Recorded::new();
-        r.rank(
-            "desktop-reviewer",
-            "reviewer",
-            None,
-            &json!([
-                {"instance_id": "kimi-code", "model": ""},
-                {"instance_id": "claude", "model": "sonnet"},
-            ]),
-        );
+        // A ranking that returns to an account once it recovers.
+        r.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "desktop-reviewer", "scope": {"role": "reviewer"},
+                "entries": [
+                    {"instance_id": "kimi-code", "model": ""},
+                    {"instance_id": "claude", "model": "sonnet"},
+                ],
+                "policy": {"auto_return_on_recovery": true},
+            }})))
+            .unwrap();
         let resets = r.now() + 24 * HOUR;
         let out = || {
             tamma_providers::driver::ProviderError::quota(
