@@ -344,27 +344,6 @@ fn current_document_sha256(data: &store::LocalData) -> Option<String> {
 /// Why an answer with words the person did not give is refused.
 const NOT_THE_PERSONS_ANSWER: &str = "`answers` carry only the person's own words, passed on with person_message_id. Give your own choices in `assumptions` ({about, chose, keeps_existing, why}, with ask_id set to the question id): Tamma shows them as its assumptions, never as the person's answers.";
 
-/// Whether `answer` is the person's: their message `words` says it (letters, digits and
-/// spaces compared, case ignored).
-fn gave(words: &str, answer: &str) -> bool {
-    let plain = |s: &str| {
-        s.chars()
-            .map(|c| {
-                if c.is_alphanumeric() {
-                    c.to_lowercase().next().unwrap_or(c)
-                } else {
-                    ' '
-                }
-            })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let answer = plain(answer);
-    !answer.is_empty() && format!(" {} ", plain(words)).contains(&format!(" {answer} "))
-}
-
 /// What the Orchestrator's `workflow.answer` gives a requirements wait.
 struct OrcAnswer {
     answers: Vec<Answer>,
@@ -2904,7 +2883,16 @@ impl Workflows {
                     required_doc_sha.as_deref(),
                 )?;
                 // What is passed on as the person's answer must be their words.
-                if answers.iter().any(|a| !gave(&words, &a.answer)) {
+                let options = |q: &str| {
+                    wait.questions
+                        .iter()
+                        .find(|w| w.id == q)
+                        .map(|w| w.options.clone())
+                        .unwrap_or_default()
+                };
+                if answers.iter().any(|a| {
+                    !super::assumed::persons_words(&words, &a.answer, &options(&a.question_id))
+                }) {
                     return Err(WorkflowError::invalid(NOT_THE_PERSONS_ANSWER));
                 }
                 person_words = Some(words);

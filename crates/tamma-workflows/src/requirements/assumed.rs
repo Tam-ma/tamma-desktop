@@ -215,6 +215,44 @@ impl Assumed {
     }
 }
 
+/// Whether `answer`, passed on as the person's answer to a question with `options`, is what
+/// their message `words` says: its letters and digits appear in their words, in order (any
+/// script, case ignored, combining marks such as Arabic harakat left out; nothing is folded to
+/// ASCII), or the person picked the option it names, by its text or its number.
+pub(crate) fn persons_words(words: &str, answer: &str, options: &[String]) -> bool {
+    let answer = plain(answer);
+    if answer.is_empty() {
+        return false;
+    }
+    let said = plain(words);
+    if format!(" {said} ").contains(&format!(" {answer} ")) {
+        return true;
+    }
+    options.iter().enumerate().any(|(n, option)| {
+        let option = plain(option);
+        !option.is_empty() && option == answer && (said == option || said == (n + 1).to_string())
+    })
+}
+
+/// `s` as words of letters and digits: NFKC, lower case, combining marks and the Arabic
+/// tatweel left out, anything else a space.
+fn plain(s: &str) -> String {
+    use unicode_normalization::char::is_combining_mark;
+    use unicode_normalization::UnicodeNormalization;
+    let mut out = String::new();
+    for c in s.nfkc() {
+        if is_combining_mark(c) || c == '\u{0640}' {
+            continue;
+        }
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Whether `by` is the person: only then are an answer's words theirs.
 pub(crate) fn is_person(by: Option<&str>) -> bool {
     matches!(by, None | Some(crate::orc::asks::PERSON))
@@ -289,6 +327,39 @@ mod tests {
         for e in got {
             assert!(Assumed::of_entry(e, "tamma", "document").may_change_existing());
         }
+    }
+
+    #[test]
+    fn the_persons_words_match_in_any_script_and_never_fold_to_nothing() {
+        assert!(persons_words("CSV please", "csv", &[]));
+        assert!(!persons_words("CSV please", "CSV only", &[]));
+        // Arabic: the same answer, with or without harakat and tatweel.
+        assert!(persons_words(
+            "المسؤولون فقط، من فضلك",
+            "المسؤولون فقط",
+            &[]
+        ));
+        assert!(persons_words("المسؤولُون فقط", "المسـؤولون فقط", &[]));
+        // A different Arabic answer is not the person's.
+        assert!(!persons_words("المسؤولون فقط", "الجميع", &[]));
+        assert!(!persons_words("المسؤولون فقط", "المسؤولون والمحاسبون", &[]));
+        // Text with no letters or digits never matches, in any script.
+        assert!(!persons_words("المسؤولون فقط", "؟", &[]));
+        assert!(!persons_words("", "", &[]));
+    }
+
+    #[test]
+    fn a_picked_option_is_the_persons_answer() {
+        let options = vec!["Admins".to_owned(), "Everyone".to_owned()];
+        // The person sent the option's text, or its number, and typed nothing else.
+        assert!(persons_words("Admins", "Admins", &options));
+        assert!(persons_words("2", "Everyone", &options));
+        assert!(!persons_words("2", "Admins", &options));
+        assert!(!persons_words("3", "Everyone", &options));
+        // An option they did not pick is not theirs.
+        assert!(!persons_words("Admins", "Everyone", &options));
+        let arabic = vec!["المسؤولون".to_owned(), "الجميع".to_owned()];
+        assert!(persons_words("1", "المسؤولون", &arabic));
     }
 
     #[test]

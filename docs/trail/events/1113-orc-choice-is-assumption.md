@@ -17,11 +17,12 @@ Now every round and change keeps its author. Tamma's text becomes `SourceKind::A
 - Attribution has to be stored with the text. An `answeredBy` on the event does not reach the ledger, the brief or the writer prompt, which each rebuilt "the person's words" from bare strings.
 - Every approval path (held wait, Orchestrator approve, the dial's auto-approve) already goes through `approval_on_assumptions`. Putting the floor there covered all three without touching each path.
 - `criteria_asks` reads `[asks …]` with `rsplit_once` and trims trailing `]`, so a new tag must go before `[asks …]`, never after.
+- ENGINE_API_VERSION went to 4 here, once for all of 0.1.71 (structured assumptions, criterion `source`, `workflow.answer` `assumptions`, #1086's step report and hash locks, #1109's `restates`). Flows gate on `requires.engine: ">=4"`.
+- Matching forwarded answers against the person's words has to work in any script: NFKC, case folded, combining marks (Arabic harakat) and tatweel left out, never folded to ASCII. A picked option counts by its text or its number.
 - 0.1.70 reads the writer's assumptions as a string or `x["description"]`. Keeping `description` accepted lets the stored flows send one shape to both engines.
 
 ## Keep doing
 - Decide attribution in the app from what it recorded (card, verified person message). Never take a step's own label for its text.
 
 ## Open
-- ENGINE_API_VERSION is still 3. The contract adds a step-result shape and a `workflow.answer` field, so the supervisor decides the bump.
-- The flows thread is to confirm the criterion source key (`source` for now, `CRITERION_SOURCE_KEY`).
+- The criterion source key is `source` (`request | answer | existing | assumption`), as flows confirmed.
