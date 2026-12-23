@@ -80,6 +80,10 @@ impl PromptStoreLink {
 /// Called when a run starts to wait, so the host checks the store now.
 pub type PromptWaitHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Called with a point and an id as a kept flow start reaches it (tests only).
+#[cfg(feature = "test-fixtures")]
+pub type HeldStartHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// What a kept store flow start's id starts with: `workflow.cancel` takes it.
 pub const HELD_PREFIX: &str = "held-";
 
@@ -119,7 +123,7 @@ pub(crate) struct PromptWaits {
     /// Called at named points of a kept start (`before_hold`, `before_start`), for tests that
     /// change things in between.
     #[cfg(feature = "test-fixtures")]
-    held_hook: Mutex<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>>,
+    held_hook: Mutex<Option<HeldStartHook>>,
 }
 
 /// What a kept flow start that ended without a run says in its project's chat.
@@ -565,7 +569,7 @@ impl Workflows {
     /// Calls `hook` with the point and the flow (`before_hold`) or kept start (`before_start`)
     /// as a kept flow start reaches it.
     #[cfg(feature = "test-fixtures")]
-    pub fn on_held_start_for_tests(&self, hook: Arc<dyn Fn(&str, &str) + Send + Sync>) {
+    pub fn on_held_start_for_tests(&self, hook: HeldStartHook) {
         *lock(&self.prompt_waits.held_hook) = Some(hook);
     }
 
