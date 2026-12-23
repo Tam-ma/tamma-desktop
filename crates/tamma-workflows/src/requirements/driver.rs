@@ -985,10 +985,9 @@ pub(crate) fn approved_requirements(
     }
     // An open point that restates a question of the run (`restates`) is settled by the
     // person's answer to that question, also one that left it to Tamma.
-    let links: Vec<(String, String)> =
-        crate::inputs::kept(conn, OPEN_POINT_LINKS_SCOPE, run_id)?
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+    let links: Vec<(String, String)> = crate::inputs::kept(conn, OPEN_POINT_LINKS_SCOPE, run_id)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     for round in &data.answers {
         for question in data.questions.iter().filter(|q| {
             q.id.starts_with(&format!("r{}q", round.round))
