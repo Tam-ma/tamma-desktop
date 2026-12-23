@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tamma_brain_client::mock::MockBrain;
-use tamma_brain_client::protocol::ExactCall;
+use tamma_brain_client::protocol::{ErrorCode, ExactCall, HaltCode};
 use tamma_brain_client::{
-    BrainConfig, BrainService, CallOutcome, ConfigureParams, ExactCallExecutor, RegisterParams,
-    ResumeOutcome, RetryPolicy, RunIdParams, RunPendingParams, RunStartParams, SetSessionParams,
-    StepContext,
+    BrainClientError, BrainConfig, BrainService, CallOutcome, ConfigureParams, ExactCallExecutor,
+    RegisterParams, ResumeOutcome, RetryPolicy, RunIdParams, RunPendingParams, RunRespondParams,
+    RunStartParams, SetSessionParams, StepContext,
 };
 
 const MARKER: &str = "SENTINEL-resume-BRIEF";
@@ -202,12 +202,307 @@ async fn a_wait_that_expired_while_tamma_was_stopped_ends_the_run_as_the_cell_en
         svc.resume_run(&run, Arc::new(Counting::default()))
             .await
             .unwrap(),
-        ResumeOutcome::Resumed
+        ResumeOutcome::Ended(HaltCode::WaitExpired)
     );
     until("the run ended", || status(&svc, &run)["status"] == "halted").await;
     let ended = status(&svc, &run);
     assert_eq!(ended["escalation_code"], "wait_expired", "{ended}");
     assert!(pending(&svc, &run).is_empty());
     assert_eq!(mock.resumes(&run), 0, "nothing asked the cell to resume");
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+fn respond(run: &str, wait: &Value, choice: &str, by: &str) -> RunRespondParams {
+    serde_json::from_value(json!({
+        "run_id": run, "wait_id": wait["wait_id"], "choice": choice, "answered_by": by,
+    }))
+    .unwrap()
+}
+
+/// Starts `await-human.v1` and stops Tamma at its question: the run is left `interrupted`.
+async fn stopped_at_question(dir: &std::path::Path, mock: &MockBrain) -> String {
+    let svc = paid(dir, mock, Arc::new(Counting::default())).await;
+    let started = svc.run_start(start_params("await-human.v1")).await.unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the question", || !pending(&svc, &run).is_empty()).await;
+    svc.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(status(&svc, &run)["status"], "interrupted");
+    run
+}
+
+/// A hard stop (the process killed) leaves the run as it was, still live in the store; the
+/// next start marks it `interrupted`, and it goes on from the step it was at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hard_stop_leaves_a_live_run_that_goes_on_after_the_restart() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let stopped = Arc::new(Counting {
+        stop_first: 1,
+        ..Default::default()
+    });
+    let svc = paid(dir.path(), &mock, stopped).await;
+    let started = svc.run_start(start_params("provider_turn.v1")).await.unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the step stopped", || status(&svc, &run)["status"] == "interrupted").await;
+    drop(svc);
+    // What a killed process leaves: the row still says the run is running, with no code.
+    let db = rusqlite::Connection::open(dir.path().join("brain/brain.sqlite")).unwrap();
+    db.execute(
+        "UPDATE brain_runs SET status = 'running', last_error_code = NULL WHERE run_id = ?1",
+        [&run],
+    )
+    .unwrap();
+    drop(db);
+
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    assert_eq!(status(&svc, &run)["status"], "interrupted", "marked at the start");
+    let exec = Arc::new(Counting::default());
+    assert_eq!(
+        svc.resume_run(&run, exec.clone()).await.unwrap(),
+        ResumeOutcome::Resumed
+    );
+    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    assert_eq!(exec.ran.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.resumes(&run), 1);
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// The stop's code goes with the stop: a run that goes on and then ends some other way
+/// (here the cell escalates it after the answer) ends as the cell ended it, never as stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_ends_after_a_resume_carries_no_code_from_the_stop() {
+    for (how, ended) in [("escalate", "escalated"), ("halt", "halted")] {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let run = stopped_at_question(dir.path(), &mock).await;
+        let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+        assert_eq!(
+            status(&svc, &run)["last_error_code"],
+            tamma_brain_client::STOPPING,
+            "the stop said so"
+        );
+        mock.end_on_answer(how);
+        assert_eq!(
+            svc.resume_run(&run, Arc::new(Counting::default()))
+                .await
+                .unwrap(),
+            ResumeOutcome::Resumed
+        );
+        until("the question again", || !pending(&svc, &run).is_empty()).await;
+        assert!(
+            status(&svc, &run)["last_error_code"].is_null(),
+            "cleared when it went on"
+        );
+        let wait = pending(&svc, &run)[0].clone();
+        svc.run_respond(respond(&run, &wait, "reject", "user"))
+            .await
+            .unwrap();
+        until("the run ended", || status(&svc, &run)["status"] == ended).await;
+        let row = status(&svc, &run);
+        assert!(row["last_error_code"].is_null(), "{how}: {row}");
+        svc.shutdown(Duration::from_secs(1)).await;
+    }
+}
+
+/// An approval shown again after a restart cannot be checked against the plan it was for (the
+/// cell's list of open waits does not carry it): it may be declined, never approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_shown_again_after_a_restart_can_only_be_declined() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    svc.resume_run(&run, Arc::new(Counting::default()))
+        .await
+        .unwrap();
+    until("the question again", || !pending(&svc, &run).is_empty()).await;
+    let wait = pending(&svc, &run)[0].clone();
+    assert_eq!(wait["kind"], "plan_decision");
+    assert_eq!(wait["approval_unchecked"], true, "{wait}");
+    let e = svc
+        .run_respond(respond(&run, &wait, "approve", "user"))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+    assert_eq!(mock.count("/v1/workflows/respond"), 0, "refused here");
+    svc.run_respond(respond(&run, &wait, "reject", "user"))
+        .await
+        .unwrap();
+    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A cell (or a seat) that cannot be asked at the restart leaves the run `interrupted`, to try
+/// again: never "cannot go on", which would start the work afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cell_that_cannot_be_asked_at_the_restart_leaves_the_run_to_try_again() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    for (status_code, code) in [
+        (503, ErrorCode::Unavailable),
+        (500, ErrorCode::Internal),
+        (401, ErrorCode::Unauthorized),
+    ] {
+        mock.inject("/v1/workflows/active", status_code, code);
+        assert_eq!(
+            svc.resume_run(&run, Arc::new(Counting::default()))
+                .await
+                .unwrap(),
+            ResumeOutcome::Retry,
+            "{status_code}"
+        );
+        assert_eq!(status(&svc, &run)["status"], "interrupted");
+    }
+    assert_eq!(mock.resumes(&run), 0);
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed,
+        "the next try goes on"
+    );
+    until("the question again", || !pending(&svc, &run).is_empty()).await;
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A person's cancel stays a cancel when Tamma stops at the same time, and reaches the cell
+/// even when Tamma stopped before it could send it: the run is never picked up again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_then_a_stop_leaves_the_run_cancelled_and_the_cell_gets_the_cancel() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    let started = svc.run_start(start_params("await-human.v1")).await.unwrap();
+    let run = started["run_id"].as_str().unwrap().to_owned();
+    until("the question", || !pending(&svc, &run).is_empty()).await;
+    // The cell cannot take the cancel now.
+    mock.inject("/v1/workflows/cancel", 503, ErrorCode::Unavailable);
+    let v = svc.run_cancel(RunIdParams { run_id: run.clone() }).unwrap();
+    assert_eq!(v["cancelled"], true);
+    svc.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(status(&svc, &run)["status"], "cancelled", "a cancel, not a stop");
+    drop(svc);
+
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    assert_eq!(status(&svc, &run)["status"], "cancelled");
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::NotResumable
+    );
+    let before = mock.count("/v1/workflows/cancel");
+    svc.send_pending_cancels().await;
+    assert_eq!(mock.count("/v1/workflows/cancel"), before + 1, "sent at the start");
+    svc.send_pending_cancels().await;
+    assert_eq!(mock.count("/v1/workflows/cancel"), before + 1, "and only once");
+    assert_eq!(mock.resumes(&run), 0);
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A cancel of a run Tamma's stop left (nothing drives it yet) ends it on the cell too, and it
+/// is never picked up again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_of_a_run_the_stop_left_ends_it_on_the_cell() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    let v = svc.run_cancel(RunIdParams { run_id: run.clone() }).unwrap();
+    assert_eq!(v["cancelled"], true, "a stopped run can be cancelled: {v}");
+    until("the cell got the cancel", || mock.count("/v1/workflows/cancel") == 1).await;
+    assert_eq!(status(&svc, &run)["status"], "cancelled");
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::NotResumable
+    );
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A cancel while the resumed run waits again ends it here and on the cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_after_a_resume_ends_the_run_on_the_cell() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    svc.resume_run(&run, Arc::new(Counting::default()))
+        .await
+        .unwrap();
+    until("the question again", || !pending(&svc, &run).is_empty()).await;
+    svc.run_cancel(RunIdParams { run_id: run.clone() }).unwrap();
+    until("cancelled", || status(&svc, &run)["status"] == "cancelled").await;
+    until("the cell got the cancel", || mock.count("/v1/workflows/cancel") == 1).await;
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// Tamma stopping while it would resume a run leaves the run for the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_while_tamma_stops_leaves_the_run_for_the_restart() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    svc.shutdown(Duration::from_secs(1)).await;
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Stopping
+    );
+    assert_eq!(status(&svc, &run)["status"], "interrupted");
+    assert_eq!(mock.count("/v1/workflows/active"), 0);
+}
+
+/// A run that ran past its time while Tamma was stopped ends here as the cell ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_ran_past_its_time_while_tamma_was_stopped_ends_as_the_cell_ended_it() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    mock.expire_run(&run);
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    assert_eq!(
+        svc.resume_run(&run, Arc::new(Counting::default()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Ended(HaltCode::RunExpired)
+    );
+    until("the run ended", || status(&svc, &run)["status"] == "halted").await;
+    assert_eq!(status(&svc, &run)["escalation_code"], "run_expired");
+    svc.shutdown(Duration::from_secs(1)).await;
+}
+
+/// The cell's list of open waits leaves out `expires_at_ms` for a wait with no deadline: shown
+/// again, it still has none, so only a person may answer it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_with_no_deadline_shown_again_after_a_restart_still_needs_a_person() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.waits_without_deadline();
+    let dir = tempfile::tempdir().unwrap();
+    let run = stopped_at_question(dir.path(), &mock).await;
+    let svc = paid(dir.path(), &mock, Arc::new(Counting::default())).await;
+    svc.resume_run(&run, Arc::new(Counting::default()))
+        .await
+        .unwrap();
+    until("the question again", || !pending(&svc, &run).is_empty()).await;
+    let wait = pending(&svc, &run)[0].clone();
+    assert_eq!(wait["expires_at_ms"], 0, "{wait}");
+    assert_eq!(wait["requires_user_answer"], true, "{wait}");
+    let e = svc
+        .run_respond(respond(&run, &wait, "reject", "auto"))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+    svc.run_respond(respond(&run, &wait, "reject", "user"))
+        .await
+        .unwrap();
+    until("the run finished", || status(&svc, &run)["status"] == "completed").await;
     svc.shutdown(Duration::from_secs(1)).await;
 }

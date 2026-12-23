@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS brain_runs (
     delivers_changes   INTEGER,
     next_flow_id       TEXT,
     next_flow_version  TEXT,
+    cancel_pending     INTEGER NOT NULL DEFAULT 0,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
@@ -177,6 +178,10 @@ pub struct RunRecord {
     pub next_flow: Option<crate::protocol::NextFlowOffer>,
     pub created_at: String,
     pub updated_at: String,
+    /// A person cancelled the run and the cell has not confirmed the cancel yet: it is sent
+    /// again (at the next start too), and the run is never picked up again.
+    #[serde(skip)]
+    pub cancel_pending: bool,
 }
 
 /// Cached server playbook catalog entry (per origin and engine).
@@ -213,6 +218,9 @@ pub struct RunUpdate<'a> {
     pub escalation: Option<(&'a str, &'a str)>,
     pub last_error_code: Option<&'a str>,
     pub next_flow: Option<&'a crate::protocol::NextFlowOffer>,
+    /// Clears `last_error_code` (a run that goes on after a stop no longer carries the stop's
+    /// code). Wins over `last_error_code`.
+    pub clear_error: bool,
 }
 
 /// Called after the GitHub App state was reset (see [`BrainStore::gh_reset`]).
@@ -417,7 +425,7 @@ impl BrainStore {
                 receipt_chain_hash = COALESCE(?6, receipt_chain_hash),
                 escalation_code = COALESCE(?7, escalation_code),
                 escalation_message = COALESCE(?8, escalation_message),
-                last_error_code = COALESCE(?9, last_error_code),
+                last_error_code = CASE WHEN ?13 THEN NULL ELSE COALESCE(?9, last_error_code) END,
                 next_flow_id = COALESCE(?10, next_flow_id),
                 next_flow_version = COALESCE(?11, next_flow_version),
                 updated_at = ?12
@@ -435,6 +443,7 @@ impl BrainStore {
                 next_flow_id,
                 next_flow_version,
                 now(),
+                u.clear_error,
             ],
         )?;
         Ok(())
@@ -475,15 +484,48 @@ impl BrainStore {
     }
 
     /// Marks runs that were live when the process stopped as `interrupted` (restart recovery).
+    /// A person's cancel of `run_id`: the run is `cancelled` here at once, and the cancel stays
+    /// to send until the cell confirms it ([`Self::cancel_sent`]).
+    pub fn mark_cancel_pending(&self, run_id: &str) -> BrainResult<()> {
+        self.lock()?.execute(
+            "UPDATE brain_runs SET status = ?2, cancel_pending = 1, updated_at = ?3
+             WHERE run_id = ?1",
+            params![run_id, status::CANCELLED, now()],
+        )?;
+        Ok(())
+    }
+
+    /// The cell confirmed (or for good refused) the cancel of `run_id`.
+    pub fn cancel_sent(&self, run_id: &str) -> BrainResult<()> {
+        self.lock()?.execute(
+            "UPDATE brain_runs SET cancel_pending = 0, updated_at = ?2 WHERE run_id = ?1",
+            params![run_id, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Runs whose cancel the cell has not confirmed yet.
+    pub fn pending_cancels(&self) -> BrainResult<Vec<String>> {
+        let c = self.lock()?;
+        let mut st = c.prepare("SELECT run_id FROM brain_runs WHERE cancel_pending = 1")?;
+        let ids = st
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn interrupt_live_runs(&self) -> BrainResult<usize> {
         Ok(self.lock()?.execute(
-            "UPDATE brain_runs SET status = ?1, updated_at = ?2 WHERE status IN (?3, ?4, ?5)",
+            "UPDATE brain_runs
+             SET status = CASE WHEN cancel_pending = 1 THEN ?6 ELSE ?1 END, updated_at = ?2
+             WHERE status IN (?3, ?4, ?5)",
             params![
                 status::INTERRUPTED,
                 now(),
                 status::RUNNING,
                 status::AWAITING_CHILDREN,
-                status::AWAITING_HUMAN
+                status::AWAITING_HUMAN,
+                status::CANCELLED,
             ],
         )?)
     }
@@ -551,7 +593,7 @@ impl BrainStore {
 const SELECT_RUN: &str = "SELECT run_id, parent_run_id, depth, workflow_id, pack_version,
     workflow_version, status, stage_id, step_seq, run_token, receipt_chain_hash,
     escalation_code, escalation_message, last_error_code, delivers_changes,
-    next_flow_id, next_flow_version, created_at, updated_at FROM brain_runs";
+    next_flow_id, next_flow_version, created_at, updated_at, cancel_pending FROM brain_runs";
 
 fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     let next_flow = match (
@@ -586,6 +628,7 @@ fn row_to_run(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
         next_flow,
         created_at: r.get(17)?,
         updated_at: r.get(18)?,
+        cancel_pending: r.get::<_, i64>(19)? != 0,
     })
 }
 
@@ -625,6 +668,10 @@ fn migrate(conn: &Connection) -> BrainResult<()> {
         (
             "next_flow_version",
             "ALTER TABLE brain_runs ADD COLUMN next_flow_version TEXT",
+        ),
+        (
+            "cancel_pending",
+            "ALTER TABLE brain_runs ADD COLUMN cancel_pending INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if !run_cols.iter().any(|c| c == name) {

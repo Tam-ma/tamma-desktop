@@ -358,10 +358,19 @@ async fn a_run_stopped_at_a_question_asks_it_again_after_a_restart_and_finishes_
         ] {
             assert_eq!(again[key], asked[key], "{key}: {again} vs {asked}");
         }
+        // The plan it approves cannot be checked again here: it can only be declined.
+        assert_eq!(again["approval_unchecked"], true, "{again}");
+        c.call(
+            "brain.run.respond",
+            json!({"run_id": run, "wait_id": again["wait_id"], "choice": "approve",
+                   "answered_by": "user"}),
+        )
+        .await
+        .unwrap_err();
         call(
             &mut c,
             "brain.run.respond",
-            json!({"run_id": run, "wait_id": again["wait_id"], "choice": "approve",
+            json!({"run_id": run, "wait_id": again["wait_id"], "choice": "reject",
                    "answered_by": "user"}),
         )
         .await;
@@ -541,10 +550,225 @@ async fn a_run_stopped_right_after_a_push_never_pushes_again_and_finishes_once()
             .1;
         assert_eq!(
             push_receipt["receipt"]["status"], "succeeded",
-            "{push_receipt}"
+            "the push receipt says it succeeded: {}",
+            push_receipt["receipt"]
         );
         assert_one_resumed_line(&mut c, &run).await;
         d.shutdown().await;
     })
     .await;
+}
+
+/// Stops at `await-human.v1`'s question and starts Tamma again (nothing answered yet).
+async fn restarted_at_question(
+    mock: &MockBrain,
+    home: &Home,
+) -> (RunningDaemon, Client, String, String) {
+    mock.set_start_delivers_changes("await-human.v1", Some(false));
+    let repo = project(home);
+    let rules = json!([
+        {"match": "## plan", "reply": {"summary": "planned", "tasks": ["One"]}},
+        {"match": "## implement", "reply": {"summary": "implemented"}}
+    ]);
+    let (d, mut c, id) = first_boot(home, mock, &repo, rules).await;
+    let workflow = start(&mut c, &id, "await-human.v1").await;
+    let run = until_bound(&mut c, &workflow).await;
+    until_pending(&mut c, &workflow, &run).await;
+    d.shutdown().await;
+    let (d, c) = boot(home, mock).await;
+    (d, c, workflow, run)
+}
+
+/// A run that goes on after a restart and is then escalated by the cell escalates the work, as
+/// any escalated run does: the stop left no code behind that would fail it instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_the_cell_escalates_after_a_restart_escalates_the_work() {
+    bounded(async {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        let home = Home::new();
+        mock.end_on_answer("escalate");
+        let (d, mut c, workflow, run) = restarted_at_question(&mock, &home).await;
+        let again = until_pending(&mut c, &workflow, &run).await;
+        call(
+            &mut c,
+            "brain.run.respond",
+            json!({"run_id": run, "wait_id": again["wait_id"], "choice": "reject",
+                   "answered_by": "user"}),
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ended = loop {
+            let wf = status(&mut c, &workflow).await;
+            if !matches!(wf["status"].as_str(), Some("running" | "waiting")) {
+                break wf;
+            }
+            assert!(Instant::now() < deadline, "never ended: {wf}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(ended["status"], "escalated", "{ended}");
+        assert_eq!(ended["escalation"]["source"], "tamma_ai", "{ended}");
+        assert_eq!(ended["escalation"]["run_id"], run.as_str());
+        let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
+        assert_eq!(brain["status"], "escalated", "{brain}");
+        assert!(brain["last_error_code"].is_null(), "{brain}");
+        assert_eq!(mock.count("/v1/workflows/start"), 1);
+        assert_one_resumed_line(&mut c, &run).await;
+        d.shutdown().await;
+    })
+    .await;
+}
+
+/// A question that expired while Tamma was stopped ends the run as the cell ended it, and the
+/// chat says that, not that the work went on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_that_expired_while_tamma_was_stopped_says_so_in_the_chat() {
+    bounded(async {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        let home = Home::new();
+        mock.set_start_delivers_changes("await-human.v1", Some(false));
+        let repo = project(&home);
+        let rules = json!([{"match": "## plan", "reply": {"summary": "planned", "tasks": ["One"]}}]);
+        let (d, mut c, id) = first_boot(&home, &mock, &repo, rules).await;
+        let workflow = start(&mut c, &id, "await-human.v1").await;
+        let run = until_bound(&mut c, &workflow).await;
+        until_pending(&mut c, &workflow, &run).await;
+        d.shutdown().await;
+        mock.expire_waits();
+        let (d, mut c) = boot(&home, &mock).await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let brain = call(&mut c, "brain.run.status", json!({"run_id": run})).await;
+            if brain["status"] == "halted" {
+                assert_eq!(brain["escalation_code"], "wait_expired", "{brain}");
+                assert!(brain["last_error_code"].is_null(), "{brain}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "never ended: {brain}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let lines = loop {
+            let lines = chat_lines(&mut c, RESUMED, &run).await;
+            if !lines.is_empty() {
+                break lines;
+            }
+            assert!(Instant::now() < deadline, "no chat line");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let text = lines[0]["payload"]["text"].as_str().unwrap();
+        assert!(text.contains("expired"), "{text}");
+        assert!(!text.contains("went on"), "{text}");
+        assert!(!text.contains('?'), "{text}");
+        d.shutdown().await;
+    })
+    .await;
+}
+
+/// A cell that cannot be asked at the restart is asked again a little later: the same run goes
+/// on, never a fresh one that repeats its finished steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cell_that_cannot_be_asked_at_the_restart_is_asked_again_and_the_same_run_goes_on() {
+    bounded(async {
+        let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+        let home = Home::new();
+        mock.set_start_delivers_changes("await-human.v1", Some(false));
+        let repo = project(&home);
+        let rules = json!([
+            {"match": "## plan", "reply": {"summary": "planned", "tasks": ["One"]}},
+            {"match": "## implement", "reply": {"summary": "implemented"}}
+        ]);
+        let (d, mut c, id) = first_boot(&home, &mock, &repo, rules).await;
+        let workflow = start(&mut c, &id, "await-human.v1").await;
+        let run = until_bound(&mut c, &workflow).await;
+        let asked = until_pending(&mut c, &workflow, &run).await;
+        d.shutdown().await;
+        mock.inject(
+            "/v1/workflows/active",
+            503,
+            tamma_brain_client::protocol::ErrorCode::Unavailable,
+        );
+        let (d, mut c) = boot(&home, &mock).await;
+        let again = until_pending(&mut c, &workflow, &run).await;
+        assert_eq!(again["wait_id"], asked["wait_id"]);
+        assert!(mock.count("/v1/workflows/active") >= 2, "asked again");
+        assert_eq!(mock.count("/v1/workflows/start"), 1, "never started afresh");
+        assert_eq!(turns_for(&home, "plan"), 1);
+        d.shutdown().await;
+    })
+    .await;
+}
+
+/// The run stops while its review runs (`during`) or after the review but before its receipt
+/// reached the cell (`after`). The review runs again on the same change, and the push goes
+/// once, with the change, checks and approval it had: nothing asks for them again.
+async fn stopped_around_review(during: bool) {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.set_playbook("resume-review.v1", push_playbook(), MARKER);
+    if !during {
+        mock.hold_next_step("review");
+    }
+    let home = Home::new();
+    let repo = project(&home);
+    origin(&home, &repo);
+    let implement = json!({"match": "## implement", "files": {"change.txt": "after"}});
+    let approve = json!({"match": "## review", "reply": {"verdict": "approve"}});
+    let first = if during {
+        json!({"match": "## review", "approval": "Bash", "command": "cat change.txt", "hang": true})
+    } else {
+        approve.clone()
+    };
+    let (d, mut c, id) = first_boot(&home, &mock, &repo, json!([implement, first])).await;
+    let workflow = start(&mut c, &id, "resume-review.v1").await;
+    let run = until_bound(&mut c, &workflow).await;
+    if during {
+        drive_cards(&mut c, &mock, &workflow, || turns_for(&home, "review") == 1).await;
+    } else {
+        drive_cards(&mut c, &mock, &workflow, || mock.held_hits() == 1).await;
+    }
+    assert_eq!(receipts_for(&mock, "verify"), 1, "verified before the stop");
+    assert_eq!(push_effects(&mut c, &workflow).await, 0);
+
+    d.shutdown().await;
+    set_rules(&home, json!([implement, approve]));
+    let (d, mut c) = boot(&home, &mock).await;
+    let ended = drive_cards(&mut c, &mock, &workflow, || false).await;
+    common::assert_ended(&ended);
+    assert_eq!(run_id(&ended), run, "the same run: {ended}");
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    assert_eq!(mock.resumes(&run), 1);
+    assert_eq!(push_effects(&mut c, &workflow).await, 1, "pushed once");
+    assert_eq!(
+        mock.count("/v1/workflows/respond") - mock.resumes(&run),
+        0,
+        "nothing asked for an approval again: {:?}",
+        brain_trail(&mock)
+    );
+    for stage in ["implement", "verify", "review", "push"] {
+        assert_eq!(receipts_for(&mock, stage), 1, "{stage}: {:?}", brain_trail(&mock));
+    }
+    assert_eq!(turns_for(&home, "implement"), 1);
+    assert_eq!(turns_for(&home, "review"), 2, "the review ran again");
+    // The review that ran again had the change to review.
+    let review = fake_provider::calls(home.dir.path())
+        .into_iter()
+        .filter(|c| c["prompt"].as_str().is_some_and(|p| p.contains("## review")))
+        .last()
+        .unwrap();
+    assert!(
+        review["prompt"].as_str().unwrap().contains("change.txt"),
+        "the review saw the change"
+    );
+    assert_one_resumed_line(&mut c, &run).await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_stopped_during_its_review_reviews_the_same_change_and_pushes_once() {
+    bounded(stopped_around_review(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_stopped_between_its_checks_and_its_push_pushes_once_without_asking_again() {
+    bounded(stopped_around_review(false)).await;
 }

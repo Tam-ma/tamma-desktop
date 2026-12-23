@@ -1978,7 +1978,7 @@ async fn open_brain(
                     }
                 }
             }));
-            Some(Arc::new(svc.with_standalone_observer(Arc::new(
+            let svc = Arc::new(svc.with_standalone_observer(Arc::new(
                 move |id, status| {
                     // Every standalone run gets Tamma's own check when it ends, a run the
                     // server marked completed included: it is shown and reported as done
@@ -1998,7 +1998,11 @@ async fn open_brain(
                         }
                     }
                 },
-            ))))
+            )));
+            // A person's cancel Tamma stopped before sending reaches the cell now.
+            let pending = svc.clone();
+            tokio::spawn(async move { pending.send_pending_cancels().await });
+            Some(svc)
         }
         Ok(Err(e)) => {
             tracing::warn!(code = %e.stable_code(), "tamma ai brain client disabled");
@@ -2220,7 +2224,8 @@ async fn serve(
     if let Some(g) = state.github.clone() {
         g.shutdown(config.drain_timeout).await;
     }
-    // Remote Brain runs stop at their next await point and record `cancelled`.
+    // Remote Brain runs stop at their next await point and are left `interrupted`: each goes on
+    // after the restart (a person's cancel stays a cancel).
     if let Some(b) = state.brain.clone() {
         b.shutdown(config.drain_timeout).await;
     }

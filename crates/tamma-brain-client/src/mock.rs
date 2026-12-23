@@ -203,6 +203,11 @@ struct State {
     held_stages: HashSet<String>,
     /// How many `next-step` requests were held.
     held_hits: usize,
+    /// How a generic run's next answered wait ends it instead of going on (see
+    /// [`MockBrain::end_on_answer`]).
+    end_on_answer: Option<String>,
+    /// `await-human.v1`'s question has no deadline (`expires_at_ms: 0`).
+    waits_without_deadline: bool,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -623,8 +628,36 @@ impl MockBrain {
         if let Ok(mut s) = self.state.lock() {
             for r in s.runs.values_mut() {
                 if let Some((_, expires)) = r.waiting.as_mut() {
-                    *expires = 0;
+                    *expires = 1;
                 }
+            }
+        }
+    }
+
+    /// The next answer to a generic run's wait ends the run: `escalate` (the cell escalates
+    /// it) or `halt` (the cell halts it), instead of going on to `implement`.
+    pub fn end_on_answer(&self, how: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.end_on_answer = Some(how.to_owned());
+        }
+    }
+
+    /// `await-human.v1`'s question has no deadline from now on: only a person may answer it.
+    pub fn waits_without_deadline(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.waits_without_deadline = true;
+        }
+    }
+
+    /// `run_id` runs past its time limit now: the cell ends it (`run.finished` with outcome
+    /// `run_expired`) and lists it no more.
+    pub fn expire_run(&self, run_id: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(r) = s.runs.get_mut(run_id) {
+                r.waiting = None;
+                r.event(json!({"kind": "run.finished", "outcome": "run_expired"}));
+                r.current = Some(json!({"kind": "halt",
+                    "body": {"code": "run_expired", "message": "The run expired."}}));
             }
         }
     }
@@ -1618,6 +1651,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         Some(r) => (r.phase, r.scenario_full, r.parent.clone()),
         None => return err(401, ErrorCode::InvalidRunToken, "invalid run token"),
     };
+    let no_deadline = st.waits_without_deadline;
     if let Some(r) = st.runs.get_mut(&run_id) {
         if r.waiting.is_some() {
             return err(409, ErrorCode::Conflict, "run is waiting for an answer");
@@ -1775,6 +1809,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             r.human_asked = true;
             let expires_at_ms = if r.human_scenario == 2 {
                 now_ms() + 100
+            } else if no_deadline {
+                0
             } else {
                 now_ms() + 600_000
             };
@@ -2223,14 +2259,32 @@ fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         json!({"kind": "run.resumed", "wait_id": wait_id, "choice": choice,
                    "answered_by": req.answered_by}),
     );
+    let stage = r
+        .current
+        .as_ref()
+        .and_then(|c| c["body"]["stage_id"].as_str())
+        .unwrap_or("plan")
+        .to_owned();
+    let ends = st.end_on_answer.take();
     let token = mint(st, &run_id);
-    let d = Decision::Execute(directive(
-        &ctx.marker,
-        3,
-        "implement",
-        Role::Implementer,
-        vec![],
-    ));
+    let d = match ends.as_deref() {
+        Some("escalate") => Decision::Escalate(crate::protocol::EscalationDirective {
+            stage_id: stage,
+            reason_code: "plan.rejected".into(),
+            message: "The plan was turned down.".into(),
+        }),
+        Some(_) => Decision::Halt(crate::protocol::HaltReason {
+            code: crate::protocol::HaltCode::PolicyViolation,
+            message: "The cell stopped the run.".into(),
+        }),
+        None => Decision::Execute(directive(
+            &ctx.marker,
+            3,
+            "implement",
+            Role::Implementer,
+            vec![],
+        )),
+    };
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
@@ -2253,7 +2307,7 @@ fn run_events(st: &mut State, body: &Value) -> (u16, Value) {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
     if let Some((wait_id, expires)) = r.waiting.clone() {
-        if now_ms() >= expires {
+        if expires != 0 && now_ms() >= expires {
             r.waiting = None;
             r.event(json!({"kind": "run.human_wait_expired", "wait_id": wait_id}));
             r.event(json!({"kind": "run.finished", "outcome": "wait_expired"}));
@@ -2702,7 +2756,7 @@ fn generic_active(st: &mut State, body: &Value) -> Vec<Value> {
             continue;
         };
         if let Some((wait_id, expires)) = r.waiting.clone() {
-            if now_ms() >= expires {
+            if expires != 0 && now_ms() >= expires {
                 r.waiting = None;
                 r.event(json!({"kind": "run.human_wait_expired", "wait_id": wait_id}));
                 r.event(json!({"kind": "run.finished", "outcome": "wait_expired"}));
@@ -2719,11 +2773,14 @@ fn generic_active(st: &mut State, body: &Value) -> Vec<Value> {
         let (waiting_for, stage, wait) = match current["kind"].as_str() {
             Some("await_human") if r.waiting.is_some() => {
                 let w = &current["body"];
+                // As the gateway lists it: no `expires_at_ms` for a wait with no deadline.
                 let mut wait = json!({
                     "wait_id": w["wait_id"], "stage_id": w["stage_id"], "kind": w["kind"],
                     "question": w["question"], "options": w["options"],
-                    "expires_at_ms": w["expires_at_ms"],
                 });
+                if w["expires_at_ms"].as_u64().is_some_and(|e| e > 0) {
+                    wait["expires_at_ms"] = w["expires_at_ms"].clone();
+                }
                 for k in [
                     "reason_code",
                     "questions",

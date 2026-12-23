@@ -18,6 +18,7 @@ use std::time::Duration;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tamma_brain_client::protocol::{CanonicalRole, DocumentKind, ExactCall, Role};
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
@@ -284,7 +285,7 @@ impl Delivery {
 
 /// Single-use action approval recorded when the person explicitly approves an `action_approval`
 /// human wait, optionally bound to the exact SHA-256 of the local plan shown at approval time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum ApprovedActionGrant {
     /// Parameterless `action_approval` with no plan evidence shown and none required.
     Unbound,
@@ -297,10 +298,30 @@ enum ApprovedActionGrant {
 
 /// Exact local stage output hash bound when the person explicitly approves a `binds`-tagged
 /// human wait (`plan_decision` or `action_approval`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ApprovedPlanHash {
     stage_id: String,
     sha256: String,
+}
+
+/// What a run's delivery had reached, kept in the workflow row after every call so a run that
+/// goes on after a restart has it again: the recorded change, who wrote it, whether it was
+/// verified and approved, and the person's approvals. The checks' output stays in memory.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct KeptDelivery {
+    run_id: String,
+    change: Option<Value>,
+    authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
+    author_vendors: std::collections::BTreeSet<String>,
+    captured_author_ids: std::collections::BTreeSet<String>,
+    unknown_author_vendor: bool,
+    verified: bool,
+    last_verify_passed: Option<bool>,
+    approved: bool,
+    refused: bool,
+    checked_tree: Option<String>,
+    approved_actions: Vec<(String, ApprovedActionGrant)>,
+    approved_plan_hashes: Vec<(String, ApprovedPlanHash)>,
 }
 
 /// One seat's local output and open review issues buffered until all seats in the panel finish.
@@ -339,6 +360,8 @@ pub(crate) struct DaemonExecutor {
     approved_plan_hashes: Mutex<std::collections::HashMap<(String, String), ApprovedPlanHash>>,
     /// Buffered outputs of an in-flight Engine 10 multi-seat review panel.
     pending_seat_outputs: Mutex<Option<PendingSeatPanel>>,
+    /// The delivery state last kept in the workflow row (written again only when it changed).
+    kept_delivery: Mutex<Option<KeptDelivery>>,
 }
 
 impl std::fmt::Debug for DaemonExecutor {
@@ -373,6 +396,190 @@ impl DaemonExecutor {
             approved_actions: Mutex::default(),
             approved_plan_hashes: Mutex::default(),
             pending_seat_outputs: Mutex::default(),
+            kept_delivery: Mutex::default(),
+        }
+    }
+
+    /// Records the person's approval of a wait: the plan hash it was for, and the single-use
+    /// grant for its action.
+    fn record_wait_approval(&self, run_id: &str, binding: &tamma_brain_client::ApprovedWaitBinding) {
+
+        let requires_evidence = binding.binds.is_some() || binding.evidence_stage_id.is_some();
+        let has_plan_hash = binding.plan_stage_id.is_some()
+            && binding
+                .plan_sha256
+                .as_deref()
+                .is_some_and(tamma_brain_client::protocol::is_valid_sha256_hex);
+        // Fail closed when the plan shown was truncated, failed integrity verification, or
+        // explicit evidence (`binds` or `evidence_stage_id`) could not be satisfied: never
+        // record a bound plan hash, and if this wait targeted an action, force explicit human
+        // approval at execution time even at high governance dials.
+        if binding.plan_truncated || binding.plan_invalid || (requires_evidence && !has_plan_hash) {
+            if let Some(canonical) = binding
+                .action_key
+                .as_deref()
+                .and_then(resolve_tracker_matrix_id)
+            {
+                if let Ok(mut map) = self.approved_actions.lock() {
+                    map.insert(
+                        (run_id.to_owned(), canonical.to_owned()),
+                        ApprovedActionGrant::RequireHuman,
+                    );
+                }
+            }
+            return;
+        }
+        if let (Some(bind_key), Some(stage_id), Some(sha256)) = (
+            binding.binds.as_deref(),
+            binding.plan_stage_id.as_deref(),
+            binding.plan_sha256.as_deref(),
+        ) {
+            if has_plan_hash {
+                if let Ok(mut map) = self.approved_plan_hashes.lock() {
+                    map.insert(
+                        (run_id.to_owned(), bind_key.to_owned()),
+                        ApprovedPlanHash {
+                            stage_id: stage_id.to_owned(),
+                            sha256: sha256.to_owned(),
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(action_key) = binding.action_key.as_deref() {
+            let Some(canonical) = resolve_tracker_matrix_id(action_key) else {
+                return;
+            };
+            let grant = match (
+                has_plan_hash,
+                binding.plan_stage_id.clone(),
+                binding.plan_sha256.clone(),
+            ) {
+                (true, Some(stage_id), Some(sha256)) => {
+                    ApprovedActionGrant::BoundPlan { stage_id, sha256 }
+                }
+                _ => ApprovedActionGrant::Unbound,
+            };
+            if let Ok(mut map) = self.approved_actions.lock() {
+                map.insert((run_id.to_owned(), canonical.to_owned()), grant);
+            }
+        }
+    }
+
+    /// Keeps `run_id`'s delivery state in its workflow row (see [`KeptDelivery`]) when it
+    /// changed since last kept. A run with no workflow row keeps nothing.
+    fn keep_delivery(&self, run_id: &str) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        let snapshot = {
+            let d = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+            let of_run = |k: &(String, String)| (k.0 == run_id).then(|| k.1.clone());
+            KeptDelivery {
+                run_id: run_id.to_owned(),
+                change: d.change.clone(),
+                authors: d.authors.clone(),
+                author_vendors: d.author_vendors.clone(),
+                captured_author_ids: d.captured_author_ids.clone(),
+                unknown_author_vendor: d.unknown_author_vendor,
+                verified: d.verified,
+                last_verify_passed: d.last_verify_passed,
+                approved: d.approved,
+                refused: d.refused,
+                checked_tree: d.checked_tree.clone(),
+                approved_actions: self
+                    .approved_actions
+                    .lock()
+                    .map(|m| {
+                        let mut v: Vec<_> = m
+                            .iter()
+                            .filter_map(|(k, g)| of_run(k).map(|a| (a, g.clone())))
+                            .collect();
+                        v.sort_by(|a, b| a.0.cmp(&b.0));
+                        v
+                    })
+                    .unwrap_or_default(),
+                approved_plan_hashes: self
+                    .approved_plan_hashes
+                    .lock()
+                    .map(|m| {
+                        let mut v: Vec<_> = m
+                            .iter()
+                            .filter_map(|(k, h)| of_run(k).map(|b| (b, h.clone())))
+                            .collect();
+                        v.sort_by(|a, b| a.0.cmp(&b.0));
+                        v
+                    })
+                    .unwrap_or_default(),
+            }
+        };
+        let mut kept = self.kept_delivery.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref() == Some(&snapshot) {
+            return;
+        }
+        let Ok(value) = serde_json::to_value(&snapshot) else {
+            return;
+        };
+        match w.keep_cloud_delivery(wf, &value) {
+            Ok(()) => *kept = Some(snapshot),
+            Err(e) => tracing::warn!(
+                code = e.stable_code().unwrap_or("unknown"),
+                "could not keep a Tamma AI run's delivery state"
+            ),
+        }
+    }
+
+    /// Gives a run that goes on after a restart the delivery state it had reached (see
+    /// [`KeptDelivery`]). Only `run_id`'s own state is taken; with a recorded change the
+    /// checkout must still hold it, or its verification and approvals are dropped (the change
+    /// is checked and approved again).
+    pub(crate) fn restore_delivery(&self, run_id: &str) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        let Some(kept) = w
+            .cloud_delivery(&wf.workflow_id)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value::<KeptDelivery>(v).ok())
+            .filter(|k| k.run_id == run_id)
+        else {
+            return;
+        };
+        let holds_change = match &kept.change {
+            Some(change) => w.cloud_checkout_matches(wf, change),
+            None => kept.checked_tree.is_none(),
+        };
+        {
+            let mut d = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+            d.authors = kept.authors.clone();
+            d.author_vendors = kept.author_vendors.clone();
+            d.captured_author_ids = kept.captured_author_ids.clone();
+            d.unknown_author_vendor = kept.unknown_author_vendor;
+            d.refused = kept.refused;
+            if holds_change {
+                d.change = kept.change.clone();
+                d.verified = kept.verified;
+                d.last_verify_passed = kept.last_verify_passed;
+                d.approved = kept.approved;
+                d.checked_tree = kept.checked_tree.clone();
+            }
+        }
+        if holds_change {
+            if let Ok(mut m) = self.approved_actions.lock() {
+                for (action, grant) in &kept.approved_actions {
+                    m.insert((run_id.to_owned(), action.clone()), grant.clone());
+                }
+            }
+            if let Ok(mut m) = self.approved_plan_hashes.lock() {
+                for (bind, hash) in &kept.approved_plan_hashes {
+                    m.insert((run_id.to_owned(), bind.clone()), hash.clone());
+                }
+            }
+        }
+        // Kept as read: the first call after the resume writes only what changes.
+        if holds_change {
+            *self.kept_delivery.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
         }
     }
 
@@ -1824,18 +2031,17 @@ Return a JSON object with:
             return None;
         }
         let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
-        let done = |stage: &str| match w.cloud_already_delivered(wf, stage) {
-            Ok(found) => found,
+        let (change, done) = match w.cloud_delivery_ledger(wf) {
+            Ok(found) => found?,
             Err(e) => {
-                tracing::warn!(error = %e, "could not read what this run already delivered");
-                None
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not read what this run already delivered"
+                );
+                return None;
             }
         };
-        let delivered = already_delivered(key, done)?;
-        let change = w
-            .workflow_row(&wf.workflow_id)
-            .ok()
-            .and_then(|fresh| fresh.outputs.get("implement").cloned())?;
+        let delivered = already_delivered(key, |stage| done.get(stage).cloned())?;
         Some(undelivered(&w, wf, &change, delivery, Ok(delivered)))
     }
 
@@ -2428,66 +2634,8 @@ impl ExactCallExecutor for DaemonExecutor {
     }
 
     fn on_wait_approved(&self, run_id: &str, binding: &tamma_brain_client::ApprovedWaitBinding) {
-        let requires_evidence = binding.binds.is_some() || binding.evidence_stage_id.is_some();
-        let has_plan_hash = binding.plan_stage_id.is_some()
-            && binding
-                .plan_sha256
-                .as_deref()
-                .is_some_and(tamma_brain_client::protocol::is_valid_sha256_hex);
-        // Fail closed when the plan shown was truncated, failed integrity verification, or
-        // explicit evidence (`binds` or `evidence_stage_id`) could not be satisfied: never
-        // record a bound plan hash, and if this wait targeted an action, force explicit human
-        // approval at execution time even at high governance dials.
-        if binding.plan_truncated || binding.plan_invalid || (requires_evidence && !has_plan_hash) {
-            if let Some(canonical) = binding
-                .action_key
-                .as_deref()
-                .and_then(resolve_tracker_matrix_id)
-            {
-                if let Ok(mut map) = self.approved_actions.lock() {
-                    map.insert(
-                        (run_id.to_owned(), canonical.to_owned()),
-                        ApprovedActionGrant::RequireHuman,
-                    );
-                }
-            }
-            return;
-        }
-        if let (Some(bind_key), Some(stage_id), Some(sha256)) = (
-            binding.binds.as_deref(),
-            binding.plan_stage_id.as_deref(),
-            binding.plan_sha256.as_deref(),
-        ) {
-            if has_plan_hash {
-                if let Ok(mut map) = self.approved_plan_hashes.lock() {
-                    map.insert(
-                        (run_id.to_owned(), bind_key.to_owned()),
-                        ApprovedPlanHash {
-                            stage_id: stage_id.to_owned(),
-                            sha256: sha256.to_owned(),
-                        },
-                    );
-                }
-            }
-        }
-        if let Some(action_key) = binding.action_key.as_deref() {
-            let Some(canonical) = resolve_tracker_matrix_id(action_key) else {
-                return;
-            };
-            let grant = match (
-                has_plan_hash,
-                binding.plan_stage_id.clone(),
-                binding.plan_sha256.clone(),
-            ) {
-                (true, Some(stage_id), Some(sha256)) => {
-                    ApprovedActionGrant::BoundPlan { stage_id, sha256 }
-                }
-                _ => ApprovedActionGrant::Unbound,
-            };
-            if let Ok(mut map) = self.approved_actions.lock() {
-                map.insert((run_id.to_owned(), canonical.to_owned()), grant);
-            }
-        }
+        self.record_wait_approval(run_id, binding);
+        self.keep_delivery(run_id);
     }
 
     fn takes_child(&self, workflow_id: &str) -> bool {
@@ -2583,7 +2731,9 @@ impl ExactCallExecutor for DaemonExecutor {
         call: &ExactCall,
         target: &tamma_brain_client::ForEachTarget<'_>,
     ) -> CallOutcome {
-        self.execute_inner(ctx, call, Some(target))
+        let out = self.execute_inner(ctx, call, Some(target));
+        self.keep_delivery(ctx.run_id);
+        out
     }
 
     fn execute_seat_review(
@@ -2593,7 +2743,9 @@ impl ExactCallExecutor for DaemonExecutor {
         seat_index: usize,
         call: &ExactCall,
     ) -> tamma_brain_client::SeatReviewOutcome {
-        self.execute_seat_review_inner(ctx, seat_role, seat_index, call)
+        let out = self.execute_seat_review_inner(ctx, seat_role, seat_index, call);
+        self.keep_delivery(ctx.run_id);
+        out
     }
 
     fn finish_seat_review(
@@ -2602,13 +2754,17 @@ impl ExactCallExecutor for DaemonExecutor {
         passed: bool,
         votes: tamma_brain_client::protocol::ReviewVotes,
     ) -> Result<(), &'static str> {
-        self.finish_seat_review_inner(ctx, passed, votes)
+        let out = self.finish_seat_review_inner(ctx, passed, votes);
+        self.keep_delivery(ctx.run_id);
+        out
     }
 
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
     // through that role's ranking on this computer (Settings → AI accounts → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
-        self.execute_inner(ctx, call, None)
+        let out = self.execute_inner(ctx, call, None);
+        self.keep_delivery(ctx.run_id);
+        out
     }
 }
 
@@ -4383,6 +4539,8 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 run_id: run_id.into(),
             })
             .map_err(workflow_error)?;
+        // A run nothing drives (one Tamma's stop left) is cancelled on the cell from here.
+        self.runtime.block_on(self.service.send_pending_cancels());
         Ok(())
     }
 
@@ -4416,13 +4574,16 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         use tamma_workflows::service::CloudResume;
         // The same executor a start builds: the run's own checkout and workflow row, so the
         // step runs again on the work already there.
-        let exec = Arc::new(DaemonExecutor::new(
+        let exec = DaemonExecutor::new(
             self.hub.clone(),
             workflow.params["repo_path"].as_str().map(PathBuf::from),
             self.workflows.clone(),
             Some(workflow.clone()),
             self.agent_pids.clone(),
-        ));
+        );
+        // What its delivery had reached: the change, its checks and approvals, its authors.
+        exec.restore_delivery(run_id);
+        let exec = Arc::new(exec);
         let outcome = self
             .runtime
             .block_on(self.service.resume_run(run_id, exec))
@@ -4431,6 +4592,10 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             ResumeOutcome::Resumed | ResumeOutcome::AlreadyDriven => CloudResume::Resumed,
             ResumeOutcome::NotResumable => CloudResume::NotResumable,
             ResumeOutcome::Stopping => CloudResume::Stopping,
+            ResumeOutcome::Retry => CloudResume::Retry,
+            ResumeOutcome::Ended(code) => CloudResume::Ended {
+                reason: code.as_str().to_owned(),
+            },
         })
     }
 }

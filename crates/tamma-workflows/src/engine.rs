@@ -7794,12 +7794,55 @@ impl Workflows {
         })
     }
 
-    /// Says in the project's chat, in one line, that the Tamma AI run `run_id` went on after
-    /// Tamma restarted. It asks nothing: the run just goes on (an open question shows again
-    /// under the waiting message, which is not posted twice).
-    fn note_cloud_resumed(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
+    /// Waits before asking again to resume `run_id` (1 s, doubling to 5 minutes): the run stays
+    /// bound, so the next drive tries the resume again instead of starting a fresh run.
+    fn cloud_resume_later(&self, wf: &WorkflowRow, playbook: &str, run_id: &str) -> Result<Step> {
+        let latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let field = |name: &str| {
+            latest
+                .outputs
+                .get("cloud_binding")
+                .and_then(|b| b.get(name))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let tries = field("resume_retries");
+        let backoff_ms = (1_000_i64 << tries.min(9)).min(300_000);
+        self.save_cloud_binding_state(
+            &wf.workflow_id,
+            playbook,
+            &json!({
+                "run_id": run_id,
+                "playbook": playbook,
+                "continuations": field("continuations"),
+                "consecutive_restarts": field("consecutive_restarts"),
+                "resume_retries": tries + 1,
+                "retry_after_ms": self.now_ms().saturating_add(backoff_ms),
+            }),
+            None,
+        )?;
+        Ok(Step::Waiting {
+            bookmark_id: run_id.to_owned(),
+            kind: "cloud_backoff".into(),
+        })
+    }
+
+    /// Says in the project's chat, in one line, that Tamma restarted and what became of the
+    /// Tamma AI run `run_id`. `ended`: the reason the cell had ended the run while Tamma was
+    /// stopped (`None`: it went on). It asks nothing: an open question shows again under the
+    /// waiting message, which is not posted twice.
+    fn note_cloud_resumed(&self, wf: &WorkflowRow, run_id: &str, ended: Option<&str>) -> Result<()> {
         const KIND: &str = "tamma_ai.resumed";
-        const TEXT: &str = "Tamma restarted, and this work went on from where it stopped.";
+        let text = match ended {
+            None => "Tamma restarted, and this work went on from where it stopped.",
+            Some("wait_expired") => {
+                "Tamma restarted. The question this work waited on expired while Tamma was stopped, so the work ended."
+            }
+            Some("run_expired") => {
+                "Tamma restarted. This work ran past its time limit while Tamma was stopped, so it ended."
+            }
+            Some(_) => "Tamma restarted. This work had ended while Tamma was stopped.",
+        };
         let project = if wf.project_id.is_empty() {
             crate::orc::DEFAULT_PROJECT
         } else {
@@ -7815,7 +7858,7 @@ impl Workflows {
                     direction: "outbound",
                     project_id: project,
                     kind: KIND,
-                    body: json!({"text": TEXT, "run_id": run_id, "workflow_id": wf.workflow_id}),
+                    body: json!({"text": text, "run_id": run_id, "workflow_id": wf.workflow_id}),
                     correlation_id: Some(run_id),
                     causation_id: None,
                 },
@@ -7823,7 +7866,7 @@ impl Workflows {
             )?;
             ev(
                 "ORC.MESSAGE.APPENDED",
-                json!({"projectId": project, "text": TEXT, "author": "orc", "messageId": id,
+                json!({"projectId": project, "text": text, "author": "orc", "messageId": id,
                     "kind": KIND, "runId": run_id, "workflowId": wf.workflow_id}),
             )
             .tag("projectId", project)
@@ -8165,17 +8208,33 @@ impl Workflows {
                     // Tamma stopped while the run was live: the same run goes on where the
                     // cell says it is, before any fresh run would repeat its finished steps.
                     resume_tried_for = Some(id.clone());
-                    match cloud.resume(wf, &id) {
-                        Ok(crate::service::CloudResume::Resumed) => {
-                            if let Err(e) = self.note_cloud_resumed(wf, &id) {
-                                tracing::warn!(error = %e, "could not say that Tamma AI went on");
-                            }
-                        }
+                    let said = match cloud.resume(wf, &id) {
+                        Ok(crate::service::CloudResume::Resumed) => Some(None),
+                        Ok(crate::service::CloudResume::Ended { reason }) => Some(Some(reason)),
                         Ok(crate::service::CloudResume::Stopping) => {
                             return Err(crate::machine::shutting_down())
                         }
-                        Ok(crate::service::CloudResume::NotResumable) => {}
-                        Err(e) => tracing::warn!(error = %e, "could not resume the Tamma AI run"),
+                        Ok(crate::service::CloudResume::NotResumable) => None,
+                        // The cell or the seat could not be asked now: wait and ask again,
+                        // never start a fresh run that would repeat the finished steps.
+                        Ok(crate::service::CloudResume::Retry) => {
+                            return self.cloud_resume_later(wf, playbook, &id);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                code = e.stable_code().unwrap_or("unknown"),
+                                "could not resume the Tamma AI run"
+                            );
+                            return self.cloud_resume_later(wf, playbook, &id);
+                        }
+                    };
+                    if let Some(ended) = said {
+                        if let Err(e) = self.note_cloud_resumed(wf, &id, ended.as_deref()) {
+                            tracing::warn!(
+                                code = e.stable_code().unwrap_or("unknown"),
+                                "could not say that Tamma AI went on"
+                            );
+                        }
                     }
                 }
                 _ => {
@@ -10413,16 +10472,27 @@ impl Workflows {
         }
     }
 
-    /// What a Tamma AI delivery step already did for this run's recorded change before Tamma
-    /// stopped: the stored result of its `stage_name` effect (`push`, `pr` or `merge`, as
-    /// [`Self::cloud_deliver_effects`] names them) in the run's current generation, read from
-    /// the effect ledger. `None` when that effect never finished or the checkout no longer holds
-    /// the change, so the step runs (and asks) as usual.
-    pub fn cloud_already_delivered(
+    /// Keeps a Tamma AI run's delivery state (`outputs.cloud_delivery`, written by the
+    /// executor after every call) so the run has it again when it goes on after a restart.
+    pub fn keep_cloud_delivery(&self, wf: &WorkflowRow, state: &Value) -> Result<()> {
+        self.save_stage_state(&wf.workflow_id, "cloud_delivery", state)
+    }
+
+    /// The delivery state [`Self::keep_cloud_delivery`] kept last, if any.
+    pub fn cloud_delivery(&self, workflow_id: &str) -> Result<Option<Value>> {
+        let wf = self.read(|c| load_workflow(c, workflow_id))?;
+        Ok(wf.outputs.get("cloud_delivery").cloned())
+    }
+
+    /// What the Tamma AI delivery steps already did for this run's recorded change before Tamma
+    /// stopped: the change, and the stored result of each of its `push`, `pr` and `merge`
+    /// effects (as [`Self::cloud_deliver_effects`] names them) that finished in the run's
+    /// current generation, read from the effect ledger. `None` when no change is recorded or
+    /// the checkout no longer holds it, so every step runs (and asks) as usual.
+    pub fn cloud_delivery_ledger(
         &self,
         wf: &WorkflowRow,
-        stage_name: &str,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<(Value, BTreeMap<String, Value>)>> {
         let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
         let Some(change) = fresh.outputs.get("implement") else {
             return Ok(None);
@@ -10433,24 +10503,27 @@ impl Workflows {
         if !self.cloud_checkout_matches(&fresh, change) {
             return Ok(None);
         }
-        let key = format!(
-            "{}:cloud-{stage_name}-{head}:g{}",
-            wf.workflow_id, fresh.generation
-        );
-        let row: Option<(String, Option<String>)> = self.read(|c| {
-            Ok(c.query_row(
-                "SELECT state, result FROM effects WHERE effect_key = ?1",
-                [&key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-        })?;
-        match row {
-            Some((state, Some(result))) if state == "done" => {
-                Ok(Some(serde_json::from_str(&result)?))
+        let mut done = BTreeMap::new();
+        for stage in ["push", "pr", "merge"] {
+            let key = format!(
+                "{}:cloud-{stage}-{head}:g{}",
+                wf.workflow_id, fresh.generation
+            );
+            let row: Option<(String, Option<String>)> = self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT state, result FROM effects WHERE effect_key = ?1",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+            })?;
+            if let Some((state, Some(result))) = row {
+                if state == "done" {
+                    done.insert(stage.to_owned(), serde_json::from_str(&result)?);
+                }
             }
-            _ => Ok(None),
         }
+        Ok(Some((change.clone(), done)))
     }
 
     /// Check the files about to be tested against the tree that will be reviewed and delivered.

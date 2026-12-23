@@ -698,6 +698,7 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
     matches!(
         choice.to_ascii_lowercase().as_str(),
         "reject"
+            | "decline"
             | "no"
             | "cancel"
             | "abort"
@@ -1000,6 +1001,10 @@ pub struct PendingHuman {
     /// missing, truncated, or mismatched. Local only.
     #[serde(skip)]
     pub has_structured_bind: bool,
+    /// An approval shown again after a restart whose locked plan cannot be checked again: it
+    /// may be declined (or the run cancelled), never approved.
+    #[serde(skip_serializing_if = "is_false")]
+    pub approval_unchecked: bool,
 }
 
 impl std::fmt::Debug for PendingHuman {
@@ -1062,6 +1067,7 @@ impl PendingHuman {
             plan_truncated: false,
             plan_invalid: false,
             has_structured_bind,
+            approval_unchecked: false,
         }
     }
 
@@ -1224,6 +1230,12 @@ impl HumanWaits {
                     "this wait has no timeout and requires a person to answer".into(),
                 ));
             }
+            if slot.pending.approval_unchecked && !is_plan_rejection_choice(&answer.choice) {
+                return Err(BrainClientError::Invalid(
+                    "this approval was asked before Tamma restarted and its plan cannot be checked again; decline it or cancel the run"
+                        .into(),
+                ));
+            }
             if slot.pending.is_structured_bind_unapprovable()
                 && !is_plan_rejection_choice(&answer.choice)
             {
@@ -1295,6 +1307,9 @@ pub struct RemoteRunDriver {
     /// Cancelled when Tamma stops: a run `cancel` stops then is left `interrupted` for the
     /// restart to pick up, never `cancelled` as a person's cancel leaves it.
     stopping: Option<CancellationToken>,
+    /// The wait a run resumed at whose locked plan cannot be checked again (the cell's list
+    /// of open waits did not carry it): an approval of it is refused.
+    unchecked_wait: Option<String>,
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -1322,7 +1337,15 @@ impl RemoteRunDriver {
             event_poll: DEFAULT_EVENT_POLL,
             run_inputs: Arc::new(Mutex::new(HashMap::new())),
             stopping: None,
+            unchecked_wait: None,
         }
+    }
+
+    /// Marks `wait_id` as a wait whose locked plan this computer cannot check again: it can be
+    /// declined or the run cancelled, never approved (see [`PendingHuman::approval_unchecked`]).
+    pub fn with_unchecked_wait(mut self, wait_id: Option<String>) -> Self {
+        self.unchecked_wait = wait_id;
+        self
     }
 
     /// The token Tamma cancels when it stops (the parent of this driver's `cancel`): a run it
@@ -1443,7 +1466,21 @@ impl RemoteRunDriver {
                 g.remove(&run_id);
             }
             let stopping = self.stopping.as_ref().is_some_and(|t| t.is_cancelled());
+            // A person's cancel stays one even when Tamma stops at the same time (a child's
+            // stop ends its cancelled root as cancelled too).
+            let cancel_pending = matches!(
+                result,
+                Err(BrainClientError::Cancelled | BrainClientError::Stopping)
+            ) && self
+                .store
+                .run(&run_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.cancel_pending);
             let result = match result {
+                Err(BrainClientError::Cancelled | BrainClientError::Stopping) if cancel_pending => {
+                    Err(BrainClientError::Cancelled)
+                }
                 Err(BrainClientError::Cancelled) if stopping => Err(BrainClientError::Stopping),
                 other => other,
             };
@@ -2875,9 +2912,10 @@ impl RemoteRunDriver {
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
         let explicit_evidence_stage_id = wait.evidence_stage_id.clone();
-        let pending = PendingHuman::from_directive(run_id, wait)
+        let mut pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
+        pending.approval_unchecked = self.unchecked_wait.as_deref() == Some(&pending.wait_id);
         let wait_id = pending.wait_id.clone();
         let wait_kind = pending.kind;
         let bind_unapprovable = pending.is_structured_bind_unapprovable();

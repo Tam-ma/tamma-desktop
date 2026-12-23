@@ -37,7 +37,8 @@ use crate::error::{BrainClientError, BrainResult};
 use crate::oidc::{IssuerClient, IssuerVault};
 use crate::protocol::{
     limits, ActiveWait, AnsweredBy, AutonomyLevel, AwaitHumanDirective, Decision, ErrorCode,
-    EvaluateKind, EvaluateRequest, HaltCode, HaltReason, IssueContext, RunEvent, RunEventsRequest,
+    EvaluateKind, EvaluateRequest, HaltCode, HaltReason, HumanWaitKind, IssueContext, RunEvent,
+    RunEventsRequest,
     SeatTier, StartRunRequest, WaitingFor, WorkflowCatalogResponse,
 };
 use crate::scrub::scrub_request_text;
@@ -1756,10 +1757,12 @@ impl BrainService {
         }
         let active = self.active.clone();
         let id = run_id.clone();
+        let (store, client) = (self.store.clone(), self.client()?);
         let handle = self.tasks.spawn(async move {
             let outcome = driver
                 .drive(id.clone(), started.run_token, started.directive, 0)
                 .await;
+            send_pending_cancel(&store, &client, &id).await;
             if let Some(observer) = observer {
                 observer(&id, outcome.status());
             }
@@ -1818,19 +1821,52 @@ impl BrainService {
             }
             a.insert(run_id.to_owned(), cancel.clone());
         }
+        let release = || {
+            if let Ok(mut a) = self.active.lock() {
+                a.remove(run_id);
+            }
+        };
         let picked = self.resume_decision(run_id).await;
         let (token, decision) = match picked {
-            Ok(Some(found)) => found,
-            other => {
-                if let Ok(mut a) = self.active.lock() {
-                    a.remove(run_id);
-                }
-                return match other {
-                    Ok(_) if self.shutdown.is_cancelled() => Ok(ResumeOutcome::Stopping),
-                    Ok(_) => Ok(ResumeOutcome::NotResumable),
-                    Err(e) => Err(e),
-                };
+            _ if self.shutdown.is_cancelled() => {
+                release();
+                return Ok(ResumeOutcome::Stopping);
             }
+            Ok(Pick::Go(token, decision)) => (token, decision),
+            Ok(Pick::Not) => {
+                release();
+                return Ok(ResumeOutcome::NotResumable);
+            }
+            Ok(Pick::Later) => {
+                release();
+                return Ok(ResumeOutcome::Retry);
+            }
+            Err(e) => {
+                release();
+                return Err(e);
+            }
+        };
+        let client = match self.client() {
+            Ok(c) => c,
+            Err(e) => {
+                release();
+                return Err(e);
+            }
+        };
+        // The open list carries no locked plan: an approval shown again cannot be checked
+        // against it, so it can only be declined.
+        let unchecked = match &decision {
+            Decision::AwaitHuman(w)
+                if w.binds.is_none()
+                    && matches!(w.kind, HumanWaitKind::PlanDecision | HumanWaitKind::ActionApproval) =>
+            {
+                Some(w.wait_id.clone())
+            }
+            _ => None,
+        };
+        let ended = match &decision {
+            Decision::Halt(h) => Some(h.code),
+            _ => None,
         };
         let resumed_status = match &decision {
             Decision::AwaitHuman(_) => status::AWAITING_HUMAN,
@@ -1841,80 +1877,93 @@ impl BrainService {
             &RunUpdate {
                 status: Some(resumed_status),
                 run_token: Some(&token),
+                clear_error: true,
                 ..Default::default()
             },
         ) {
-            if let Ok(mut a) = self.active.lock() {
-                a.remove(run_id);
-            }
+            release();
             return Err(e);
         }
-        let driver = RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel)
+        let driver = RemoteRunDriver::new(client.clone(), self.store.clone(), exec, cancel)
             .with_retry(self.cfg.retry)
             .with_human_waits(self.waits.clone())
             .with_event_poll(self.cfg.event_poll)
-            .with_stopping(self.shutdown.clone());
+            .with_stopping(self.shutdown.clone())
+            .with_unchecked_wait(unchecked);
         let active = self.active.clone();
         let id = run_id.to_owned();
+        let store = self.store.clone();
         self.tasks.spawn(async move {
             let outcome = driver.drive_from(id.clone(), token, decision, 0).await;
+            send_pending_cancel(&store, &client, &id).await;
             if let Ok(mut a) = active.lock() {
                 a.remove(&id);
             }
             outcome
         });
         tracing::info!(run_id, "brain run picked up again after a restart");
-        Ok(ResumeOutcome::Resumed)
+        Ok(match ended {
+            Some(code) => ResumeOutcome::Ended(code),
+            None => ResumeOutcome::Resumed,
+        })
     }
 
-    /// The token and decision to go on with for an `interrupted` root run, or `None` when the
-    /// run cannot go on here.
-    async fn resume_decision(&self, run_id: &str) -> BrainResult<Option<(String, Decision)>> {
+    /// The token and decision to go on with for an `interrupted` root run: [`Pick::Not`] when
+    /// it cannot go on here for good, [`Pick::Later`] when the cell or the seat could not be
+    /// asked right now (a timeout, a 5xx, a refused or locked seat, an unreadable answer).
+    async fn resume_decision(&self, run_id: &str) -> BrainResult<Pick> {
         let Some(record) = self.store.run(run_id)? else {
-            return Ok(None);
+            return Ok(Pick::Not);
         };
         let Some(token) = record.run_token.clone() else {
-            return Ok(None);
+            return Ok(Pick::Not);
         };
-        if record.status != status::INTERRUPTED || record.depth != 0 {
-            return Ok(None);
+        if record.status != status::INTERRUPTED || record.depth != 0 || record.cancel_pending {
+            return Ok(Pick::Not);
         }
-        if self.check_can_continue(Some(&token)).is_err() {
-            return Ok(None);
+        if let Err(e) = self.check_can_continue(Some(&token)) {
+            tracing::info!(run_id, error_code = %e.stable_code(), "a brain run waits to go on");
+            return Ok(Pick::Later);
         }
         let client = self.client()?;
-        // What the cell says the run waits for. Lite (and an older cell) has no such list: the
-        // run then resumes at its step, and the cell refuses that for a run that waits.
-        let listed = client
+        // What the cell says the run waits for. Lite (and an older cell) has no such list
+        // (404): the run then resumes at its step, and the cell refuses that for a run that
+        // waits.
+        let listed = match client
             .active_runs(&crate::protocol::ActiveRunsRequest::default())
             .await
-            .ok()
-            .map(|r| r.runs.into_iter().find(|r| r.run_id == run_id));
+        {
+            Ok(r) => Some(r.runs.into_iter().find(|r| r.run_id == run_id)),
+            Err(e) if e.http_status() == Some(404) => None,
+            Err(e) => {
+                tracing::info!(run_id, error_code = %e.stable_code(), "a brain run waits to go on");
+                return Ok(Pick::Later);
+            }
+        };
         match listed {
             Some(Some(run)) => match (run.waiting_for, run.wait) {
-                (WaitingFor::Human, Some(wait)) => Ok(Some((
+                (WaitingFor::Human, Some(wait)) => Ok(Pick::Go(
                     token,
                     Decision::AwaitHuman(resumed_wait(wait, record.step_seq)),
-                ))),
+                )),
                 (WaitingFor::Step, _) => self.resume_at_step(&client, token).await,
                 // A run at its children's fan-in, or a listed wait without its question.
-                _ => Ok(None),
+                _ => Ok(Pick::Not),
             },
             // The cell no longer lists it: it ended while Tamma was stopped.
-            Some(None) => Ok(self
-                .ended_on_cell(&client, &token)
-                .await
-                .map(|halt| (token, Decision::Halt(halt)))),
+            Some(None) => match self.ended_on_cell(&client, &token).await {
+                Ok(Some(halt)) => Ok(Pick::Go(token, Decision::Halt(halt))),
+                Ok(None) => Ok(Pick::Not),
+                Err(()) => Ok(Pick::Later),
+            },
             None => self.resume_at_step(&client, token).await,
         }
     }
 
-    /// `respond {run_token, resume_state: interrupted}`: the step the run is at.
-    async fn resume_at_step(
-        &self,
-        client: &RemoteWorkflowBrain,
-        token: String,
-    ) -> BrainResult<Option<(String, Decision)>> {
+    /// `respond {run_token, resume_state: interrupted}`: the step the run is at. The cell's
+    /// own refusals (the run waits, ended, or is unknown to it) end the try for good; anything
+    /// else is tried again later.
+    async fn resume_at_step(&self, client: &RemoteWorkflowBrain, token: String) -> BrainResult<Pick> {
         let req = crate::protocol::RespondRequest {
             run_token: token,
             wait_id: None,
@@ -1926,44 +1975,68 @@ impl BrainService {
             client_request_id: None,
         };
         match client.respond(&req).await {
-            Ok(resp) => Ok(Some((resp.run_token, resp.decision))),
+            Ok(resp) => Ok(Pick::Go(resp.run_token, resp.decision)),
             Err(e) => {
                 tracing::info!(
                     error_code = %e.stable_code(),
                     "the cell did not resume the brain run"
                 );
-                Ok(None)
+                let for_good = matches!(
+                    e.code(),
+                    Some(
+                        ErrorCode::Conflict
+                            | ErrorCode::InstanceFinished
+                            | ErrorCode::UnknownInstance
+                            | ErrorCode::NotFound
+                            | ErrorCode::StaleStep
+                    )
+                ) || matches!(e.http_status(), Some(404 | 409));
+                Ok(if for_good { Pick::Not } else { Pick::Later })
             }
         }
     }
 
     /// How the cell ended a run that it no longer lists, from its events: only an ending the
     /// cell itself makes (an expired wait or run) is followed here.
-    async fn ended_on_cell(&self, client: &RemoteWorkflowBrain, token: &str) -> Option<HaltReason> {
-        let page = client
+    async fn ended_on_cell(
+        &self,
+        client: &RemoteWorkflowBrain,
+        token: &str,
+    ) -> Result<Option<HaltReason>, ()> {
+        let page = match client
             .run_events(&RunEventsRequest {
                 run_token: token.to_owned(),
                 after_seq: 0,
             })
             .await
-            .ok()?;
-        let finished = page
+        {
+            Ok(page) => page,
+            // The cell no longer knows the run: nothing to follow.
+            Err(e) if matches!(e.code(), Some(ErrorCode::UnknownInstance | ErrorCode::NotFound)) => {
+                return Ok(None)
+            }
+            Err(_) => return Err(()),
+        };
+        let Some(finished) = page
             .events
             .iter()
             .rev()
-            .find(|e| e.kind == crate::protocol::event_kind::RUN_FINISHED)?;
-        let (code, message) = match finished.outcome.as_deref()? {
-            "wait_expired" => (
+            .find(|e| e.kind == crate::protocol::event_kind::RUN_FINISHED)
+        else {
+            return Ok(None);
+        };
+        let (code, message) = match finished.outcome.as_deref() {
+            Some("wait_expired") => (
                 HaltCode::WaitExpired,
                 "Nobody answered before the wait expired.",
             ),
-            "run_expired" => (HaltCode::RunExpired, "The run ran past its time limit."),
-            _ => return None,
+            Some("run_expired") => (HaltCode::RunExpired, "The run ran past its time limit."),
+            _ => return Ok(None),
         };
-        Some(HaltReason {
+        Ok(Some(HaltReason {
             code,
             message: message.into(),
-        })
+        }))
     }
 
     fn run_json(&self, r: &RunRecord) -> Value {
@@ -2234,19 +2307,32 @@ impl BrainService {
             .and_then(|a| a.get(&root.run_id).cloned());
         // A finished child never cancels the root it belonged to.
         let token = token.filter(|_| root.run_id == r.run_id || !status::is_terminal(&r.status));
+        // A run Tamma's stop left `interrupted` is still live on the cell: cancelling it ends it
+        // there too, and it is never picked up again.
+        let live = !status::is_terminal(&r.status) || r.status == status::INTERRUPTED;
         let cancelled = match token {
             Some(t) => {
+                // Kept before the run sees it, so a stop at the same time cannot turn the
+                // person's cancel into a pause.
+                if root.depth == 0 {
+                    self.store.mark_cancel_pending(&root.run_id)?;
+                }
                 t.cancel();
                 true
             }
-            None if !status::is_terminal(&r.status) => {
-                self.store.update_run(
-                    &r.run_id,
-                    &RunUpdate {
-                        status: Some(status::CANCELLED),
-                        ..Default::default()
-                    },
-                )?;
+            None if live => {
+                if r.depth == 0 {
+                    self.store.mark_cancel_pending(&r.run_id)?;
+                    self.spawn_pending_cancels();
+                } else {
+                    self.store.update_run(
+                        &r.run_id,
+                        &RunUpdate {
+                            status: Some(status::CANCELLED),
+                            ..Default::default()
+                        },
+                    )?;
+                }
                 true
             }
             None => false,
@@ -2256,6 +2342,42 @@ impl BrainService {
             v["root_run_id"] = json!(root.run_id);
         }
         Ok(v)
+    }
+
+    /// Sends the cell every person's cancel it has not confirmed (one Tamma stopped before
+    /// sending, or one the cell could not take then). Each stays to send until the cell
+    /// answers; a cell that refuses one for good (the run is gone) ends it too.
+    pub async fn send_pending_cancels(&self) {
+        let Ok(ids) = self.store.pending_cancels() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(client) = self.client() else {
+            return;
+        };
+        for id in ids {
+            send_pending_cancel(&self.store, &client, &id).await;
+        }
+    }
+
+    /// [`Self::send_pending_cancels`] in the background, when there is a runtime to run it on
+    /// (otherwise the next start sends it).
+    fn spawn_pending_cancels(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (Ok(client), store) = (self.client(), self.store.clone()) else {
+            return;
+        };
+        self.tasks.spawn(async move {
+            if let Ok(ids) = store.pending_cancels() {
+                for id in ids {
+                    send_pending_cancel(&store, &client, &id).await;
+                }
+            }
+        });
     }
 
     /// Checks whether a Brain cell run still exists or has been purged/expired by the cell.
@@ -2340,6 +2462,49 @@ pub enum ResumeOutcome {
     NotResumable,
     /// Tamma is stopping: the restart picks it up.
     Stopping,
+    /// The cell or the seat could not be asked right now: it stays `interrupted` and is tried
+    /// again later, never started afresh.
+    Retry,
+    /// The cell had ended it while Tamma was stopped (its question or its time ran out): it
+    /// ends here the same way.
+    Ended(HaltCode),
+}
+
+/// What [`BrainService::resume_decision`] found.
+enum Pick {
+    Go(String, Decision),
+    Not,
+    Later,
+}
+
+/// Sends the cell the pending cancel of `run_id` with the run's newest token (a cancel is
+/// idempotent on the cell: an ended run answers with how it ended).
+async fn send_pending_cancel(store: &BrainStore, client: &RemoteWorkflowBrain, run_id: &str) {
+    let Ok(Some(r)) = store.run(run_id) else {
+        return;
+    };
+    if !r.cancel_pending {
+        return;
+    }
+    let Some(run_token) = r.run_token else {
+        let _ = store.cancel_sent(run_id);
+        return;
+    };
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.cancel_run(&crate::protocol::CancelRunRequest { run_token }),
+    )
+    .await;
+    match sent {
+        Ok(Ok(_)) => {
+            let _ = store.cancel_sent(run_id);
+        }
+        Ok(Err(e)) if !e.is_transient() && !e.is_unauthorized() => {
+            tracing::info!(run_id, error_code = %e.stable_code(), "the cell refused a cancel");
+            let _ = store.cancel_sent(run_id);
+        }
+        _ => tracing::info!(run_id, "a cancel waits to be sent to the cell"),
+    }
 }
 
 /// The question a run waits on, as the cell lists it (`/workflows/active`), to show again.

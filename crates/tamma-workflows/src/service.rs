@@ -350,7 +350,7 @@ pub trait CloudPlanner: Send + Sync {
 }
 
 /// What [`CloudPlanner::resume`] did with an `interrupted` remote run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudResume {
     /// The same run goes on (or was already going on).
     Resumed,
@@ -358,6 +358,11 @@ pub enum CloudResume {
     NotResumable,
     /// Tamma is stopping: the restart picks it up.
     Stopping,
+    /// The cell or the seat could not be asked now: tried again later, never started afresh.
+    Retry,
+    /// The run had ended on the cell while Tamma was stopped, for `reason` (`wait_expired`,
+    /// `run_expired`): it ends here the same way.
+    Ended { reason: String },
 }
 
 /// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
