@@ -1457,9 +1457,11 @@ fn gate_cargo_test_until(
 /// R3-4, both sides of the deadline, with the deadline given rather than raced: on the clean
 /// 15k checkout an expired gate deadline stops the checkout verification and the pinned
 /// `cargo test` fails closed (`shell.run.local`), and a generous one lets it finish, so the
-/// same call stays `test.run`. The 5 s bound guards only against a gross regression in the
-/// full verification: about 0.5 s on macOS, so 10x that, which covers a shared runner several
-/// times slower (a Windows runner has run 7x slow).
+/// same call stays `test.run`. Its time is measured against the walk of the same checkout it
+/// makes (`ProjectChecks::live_until`), timed beside it on the same machine, each the fastest
+/// of three: the gate is that walk and a little more, so a gross regression (the checkout
+/// walked again and again, work per file) shows as many walks, however slow or busy the runner
+/// is. A clock limit did not: a busy Windows runner took 21 s for what macOS does in 0.5 s.
 ///
 /// The command comes through `Bash`, read with the POSIX grammar on every OS, so this holds on
 /// Windows too. A generic `shell` on Windows (PowerShell, cmd) is never split into parts: no
@@ -1486,18 +1488,30 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
     let expired = gate_cargo_test_until(&repo_root, &pin, bash, Instant::now());
     assert_eq!(expired, Some(("shell.run.local".to_owned(), 85)));
 
-    const REGRESSION_BOUND: Duration = Duration::from_secs(5);
-    let started = Instant::now();
-    let generous = gate_cargo_test_until(&repo_root, &pin, bash, started + Duration::from_secs(60));
-    let took = started.elapsed();
-    assert_eq!(
-        generous.as_ref().map(|(id, _)| id.as_str()),
-        Some(TEST_RUN),
-        "a clean checkout verified in time keeps its pinned check: {generous:?}"
-    );
+    // The gate's time, in walks of the checkout: each the fastest of three, interleaved so a
+    // busy spell slows both.
+    const MAX_WALKS: u32 = 4;
+    let mut walk = Duration::MAX;
+    let mut took = Duration::MAX;
+    for _ in 0..3 {
+        let started = Instant::now();
+        let live =
+            tamma_providers::project_checks::ProjectChecks::live_until(&repo_root, true, None);
+        walk = walk.min(started.elapsed());
+        assert!(live.is_some(), "the checkout walk finished");
+        let started = Instant::now();
+        let generous =
+            gate_cargo_test_until(&repo_root, &pin, bash, started + Duration::from_secs(120));
+        took = took.min(started.elapsed());
+        assert_eq!(
+            generous.as_ref().map(|(id, _)| id.as_str()),
+            Some(TEST_RUN),
+            "a clean checkout verified in time keeps its pinned check: {generous:?}"
+        );
+    }
     assert!(
-        took <= REGRESSION_BOUND,
-        "the full verification of the 15k checkout took {took:?}"
+        took <= walk * MAX_WALKS,
+        "the gate on the 15k checkout took {took:?}, more than {MAX_WALKS} walks of it ({walk:?} each)"
     );
 }
 
