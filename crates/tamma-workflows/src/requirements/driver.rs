@@ -2743,7 +2743,7 @@ impl Workflows {
             }
             let rounds = choice == policy::CHOICE_ANSWER || choice == "retry";
             let author = tamma_by.as_deref().unwrap_or(crate::orc::asks::BY);
-            let mut assumed: Vec<super::assumed::Assumed> = assumptions
+            let assumed: Vec<super::assumed::Assumed> = assumptions
                 .into_iter()
                 .map(|e| super::assumed::Assumed::of_entry(e, author, "assumptions"))
                 .collect();
