@@ -4053,6 +4053,43 @@ verb     = ["write"]
 where    = ["remote"]
 
 [[action]]
+id       = "cloud.cli"
+level    = 90
+about    = "Run a cloud or hosting provider's command-line tool in a form no more specific action matches: it can create, change or delete hosted resources."
+examples = ["aws s3 sync . s3://bucket", "kubectl get pods", "gcloud compute instances delete vm", "wrangler kv key put k v"]
+match    = [
+            "Bash(aws:*)",
+            "Bash(gcloud:*)",
+            "Bash(az:*)",
+            "Bash(kubectl:*)",
+            "Bash(helm:*)",
+            "Bash(heroku:*)",
+            "Bash(firebase:*)",
+            "Bash(netlify:*)",
+            "Bash(vercel:*)",
+            "Bash(fly:*)",
+            "Bash(flyctl:*)",
+            "Bash(terraform:*)",
+            "Bash(pulumi:*)",
+            "Bash(wrangler deploy*)",
+            "Bash(wrangler publish*)",
+            "Bash(wrangler secret *)",
+            "Bash(wrangler kv *)",
+            "Bash(wrangler r2 *)",
+            "Bash(wrangler d1 *)",
+            "Bash(wrangler pages *)",
+            "Bash(wrangler versions *)",
+            "Bash(wrangler rollback*)",
+            "Bash(wrangler delete*)",
+            "Bash(wrangler queues *)",
+        ]
+traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "medium", flags = ["command", "network"] }
+app      = "cloud"
+verb     = ["write"]
+where    = ["remote"]
+note     = "The command map lists no form of these tools but `wrangler --version`, so every other form was ACTION.MISSING and went to the Orchestrator's model. A deploy, an apply or a delete matches its own action above this one (deploy.production, infra.apply, infra.destroy). Wrangler lists its remote commands, so its listed version check keeps its own action."
+
+[[action]]
 id       = "cloud.env.set.nonprod"
 level    = 90
 about    = "Set environment variables or secrets in a non-production environment."
@@ -4829,6 +4866,17 @@ match    = [
             "Bash(vercel --prod*)",
             "Bash(vercel deploy*)",
             "Bash(fly deploy*)",
+            "Bash(flyctl deploy*)",
+            "Bash(netlify deploy*)",
+            "Bash(gcloud run deploy*)",
+            "Bash(gcloud app deploy*)",
+            "Bash(gcloud functions deploy*)",
+            "Bash(az webapp up*)",
+            "Bash(az webapp deploy*)",
+            "Bash(heroku container:release*)",
+            "Bash(firebase deploy*)",
+            "Bash(wrangler deploy*)",
+            "Bash(wrangler publish*)",
             "Bash(terraform apply:*)",
             "Bash(kubectl apply:*)",
             "Bash(pulumi up:*)",

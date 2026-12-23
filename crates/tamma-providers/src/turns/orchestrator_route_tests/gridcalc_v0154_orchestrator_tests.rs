@@ -734,15 +734,16 @@ fn a_redirect_never_reaches_a_remembered_shape() {
     }
 }
 
-/// Only a judge's list of reads is kept: an allowed write, delete or program run is mapped
-/// again every time, never replayed as a read.
+/// Only a judge's list of reads is kept: an allowed write, delete or change to Tamma's records
+/// is mapped again every time, never replayed as a read. (A program run the model names for a
+/// program the rules do not know is never allowed at all.)
 #[test]
 fn only_a_list_of_reads_is_remembered() {
     let g = GitRun::new();
     for (tag, action) in [
         ("write", "fs.write"),
         ("delete", "fs.delete.untracked"),
-        ("run", "shell.run.local"),
+        ("schedule", "schedule.create"),
     ] {
         let (asked, answered, kept) = remembered_then(
             &g,

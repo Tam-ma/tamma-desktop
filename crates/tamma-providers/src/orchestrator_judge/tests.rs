@@ -1993,28 +1993,25 @@ fn a_guard_beyond_reading_keeps_an_unclear_call_from_the_judge() {
     assert!(bad.is_empty(), "sent to the judge: {bad:?}");
 }
 
-/// Finding 2, as gridcalc v0.1.54 moved it. A read-only step may make the local runs the
-/// rules' own read-only answer allows (`test.run`, `shell.run.local`, `shell.run.sandboxed`:
-/// `OrchestratorAnswer::LocalRun`), so the model's list naming one is classed like any other.
-/// Any other program run (a server, a container, a build) still goes to the person, whatever
-/// paths the list gives.
+/// Finding 2, as gridcalc v0.1.54 moved it, and as the read-only local run hole closed it. A
+/// program the rules do not know runs at their own level for it (`shell.run`, 85) or above,
+/// whatever the model calls it: within the dial in a step with edit tools, and still the
+/// person's in a read-only step. A local run, a server or a build is the rules' to name
+/// ([`a_program_run_only_the_rules_name_is_held_from_the_model`]).
 #[test]
 fn a_program_run_in_a_read_only_step_goes_to_the_person() {
     let mut f = Fixture::new();
-    let local = list(&[&[("shell.run.local", &[], &[])]]);
-    let server = list(&[&[("process.server", &[], &[])]]);
-    let build = list(&[&[("xcode.build", &[], &[])]]);
-    for run in [&local, &server, &build] {
-        let mapped = f.map(&bash(UNKNOWN_PROGRAM), run);
-        assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
-    }
-    f.policy.worktree_edits = false;
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &local);
+    f.policy.dial = 85;
+    let run = list(&[&[("shell.run", &[], &[])]]);
+    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &run);
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
-    for run in [&server, &build] {
-        let mapped = f.map(&bash(UNKNOWN_PROGRAM), run);
-        assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
-    }
+    f.policy.worktree_edits = false;
+    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &run);
+    assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
+    assert_eq!(
+        mapped.reason.as_deref(),
+        Some("shell.run runs a program in a read-only step")
+    );
 }
 
 /// Finding 2. Past the project's spend limit, an action that costs money goes to the person,
@@ -2022,7 +2019,7 @@ fn a_program_run_in_a_read_only_step_goes_to_the_person() {
 #[test]
 fn a_paid_action_past_the_spend_limit_goes_to_the_person() {
     let mut f = Fixture::new();
-    let paid = list(&[&[("process.long", &[], &[])]]);
+    let paid = list(&[&[("schedule.create", &[], &[])]]);
     let mapped = f.map(&bash(UNKNOWN_PROGRAM), &paid);
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
     f.policy.spend_over_limit = true;
@@ -2736,4 +2733,46 @@ fn a_runner_is_known_whatever_its_case() {
         }
     }
     assert!(bad.is_empty(), "shown the model: {bad:?}");
+}
+
+/// Only the rules name a program run that vouches for the program itself: one the command map
+/// lists (`shell.run.local`, `process.server`), the project's confirmed test command
+/// (`test.run`), a verified sandbox's run (`shell.run.sandboxed`). The model maps a part the
+/// rules could not read, so its list naming one is held, in a step with edit tools or
+/// without and inside a verified sandbox or not: a deploy CLI is never a local run on its word.
+#[test]
+fn a_program_run_only_the_rules_name_is_held_from_the_model() {
+    let mut f = Fixture::new();
+    let mut cleared = Vec::new();
+    for command in ["flyctl deploy", UNKNOWN_PROGRAM] {
+        for action in [
+            "shell.run.local",
+            "shell.run.sandboxed",
+            "test.run",
+            "process.server",
+            "xcode.build",
+            "container.run",
+        ] {
+            for (edits, sandbox) in [(true, false), (true, true), (false, false), (false, true)] {
+                f.policy.worktree_edits = edits;
+                f.policy.sandbox_verified = sandbox;
+                let mapped = f.map(&bash(command), &list(&[&[(action, &[], &[])]]));
+                if mapped.outcome == JudgeOutcome::Allowed {
+                    cleared.push((command, action, edits, sandbox));
+                }
+                // Held by this rule, not by the action's level or the step.
+                assert!(
+                    mapped
+                        .reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("only the rules name")),
+                    "{command} {action}: {mapped:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        cleared.is_empty(),
+        "cleared on the model's word: {cleared:?}"
+    );
 }

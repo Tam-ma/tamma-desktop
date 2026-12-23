@@ -395,6 +395,9 @@ fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<
     }
     let matrix = shipped_matrix();
     let dial = ask.rules.dial;
+    // The rules' own level for a program they do not know (`shell.run`, the shell fallback):
+    // the least a part they could not read runs at ([`unread_run_floor`]).
+    let unread_run = unread_run_floor();
     // Each path is also classed as a write to it, as a step that may edit would class it: a
     // program the rules could not read may change what it names, so a file only a person may
     // change (the agent's permissions, git hooks, a dependency's programs) is never cleared by
@@ -440,8 +443,24 @@ fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<
                     matches!(verb, ActionVerb::Write | ActionVerb::Delete)
                         && *place == ActionWhere::Tamma
                 });
-                if !ask.policy.worktree_edits()
-                    && entry.verb.contains(&ActionVerb::Execute)
+                let runs = entry.verb.contains(&ActionVerb::Execute);
+                // A program run only the rules name: one the command map lists (a local run,
+                // a server, a build), or, in a shell call, any run below the level of a program
+                // they do not know. The model maps a part the rules could not read, so the
+                // program in it is not one they know, in any step: a deploy CLI is never a
+                // local run on the model's word. With the folder unknown the rules read every
+                // word of the call themselves, and the list must match their levels.
+                if runs
+                    && !folder_unknown
+                    && (entry.command_map || (ask.shell && level < unread_run))
+                {
+                    held = Some(format!(
+                        "{} {level} is a program run only the rules name, and the program the \
+                         call runs is not one they know",
+                        entry.id
+                    ));
+                } else if !ask.policy.worktree_edits()
+                    && runs
                     && !READ_ONLY_LOCAL_RUNS.contains(&entry.id.as_str())
                 {
                     held = Some(format!("{} runs a program in a read-only step", entry.id));
@@ -1175,10 +1194,23 @@ pub fn cannot_place(ask: &Ask<'_>) -> bool {
 
 /// The runs a read-only step may make, as the rules' own read-only answer allows a local run
 /// (`OrchestratorAnswer::LocalRun`): the project's confirmed test or lint command, or a program
-/// run locally or in the sandbox. Each runs only in the run's folder; what it writes is classed
-/// from the paths the model names, in the step's scope. Any other program run (a server, a
-/// container, a build, an agent) stays held in a read-only step.
+/// run locally or in the sandbox. The model names one only where the rules read the program
+/// themselves (a call whose `cd` goes back to a folder the turn does not know), or `test.run`
+/// for a tool that is not the shell. Each runs only in the run's folder; what it writes is
+/// classed from the paths the model names, in the step's scope. Any other program run (a
+/// server, a container, a build, an agent) stays held in a read-only step.
 const READ_ONLY_LOCAL_RUNS: &[&str] = &["test.run", "shell.run.local", "shell.run.sandboxed"];
+
+/// The level the rules give a shell program they do not know: the matrix's shell fallback
+/// (`shell.run`), at its effective level. A model's list may not run such a program at less.
+/// Fails closed to always asking when the matrix has no fallback.
+fn unread_run_floor() -> u8 {
+    let matrix = shipped_matrix();
+    matrix
+        .fallback_action("Bash")
+        .and_then(|a| matrix.effective_level(&a.id))
+        .map_or(ALWAYS_HUMAN, |(level, _)| level)
+}
 
 /// The list the engine stands in for the model's when the Orchestrator remembered a judge's
 /// allow for the call's exact shape (Layer 3): the read actions that judge's list named
