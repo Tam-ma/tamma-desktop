@@ -25,13 +25,10 @@
   };
 
   // Every reason a search is off has its words.
-  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanNotFetched" | "repos.scanDownloading" | "repos.scanDisabled" | "repos.scanHeld"> = {
+  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanDisabled"> = {
     "": "",
     unavailable: "repos.scanOff",
-    not_fetched: "repos.scanNotFetched",
-    downloading: "repos.scanDownloading",
     disabled: "repos.scanDisabled",
-    held: "repos.scanHeld",
   };
 
   /** A state this panel does not know is shown as missing: nothing is offered for it. */
@@ -45,6 +42,8 @@
   /** Why this computer cannot search, from opening a project or "Scan again": it is said in
    *  place of "No repositories found", since nothing was looked for. */
   const scanOff = $derived(OFF[daemon.state.repoSearchOff]);
+  /** A search kept until it arrives: it starts by itself then, unless cancelled here. */
+  const held = $derived((daemon.state.repoSearchHeld[projectId] ?? []).length > 0);
   /** A search that is still going or waits on the person: never shown as nothing. It follows
    *  the run's events, so it clears when the run ends, and the list is read again then. */
   const run = $derived(repoDiscoveryPending(daemon.state, projectId));
@@ -128,6 +127,13 @@
     }
   }
 
+  async function cancelHeld() {
+    error = "";
+    try {
+      await daemon.cancelHeldSearch(projectId);
+    } catch (e) { error = message(e); }
+  }
+
   async function remove(name: string) {
     const id = projectId;
     error = "";
@@ -159,11 +165,17 @@
   {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
   {#if limited}<p class="text-warn" data-testid="project-repos-limited">{i18n.t("repos.limited")}</p>{/if}
   {#if scanOff}<p class="text-muted" role="status" data-testid="project-repos-scan-off">{i18n.t(scanOff)}</p>{/if}
+  {#if held}
+    <p class="flex items-center gap-2 text-muted" role="status" data-testid="project-repos-held">
+      <span class="flex-1">{i18n.t("repos.scanHeld")}</span>
+      <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void cancelHeld()} data-testid="project-repos-held-cancel">{i18n.t("repos.scanHeldCancel")}</button>
+    </p>
+  {/if}
   {#if pending}<p class="text-warn" role="status" data-testid="project-repos-pending">{i18n.t(pending)}</p>{/if}
   {#if unavailable}<p class="text-muted" data-testid="project-repos-unavailable">{i18n.t("repos.unavailable")}</p>
   {:else if !loaded}<p class="text-muted">{i18n.t("repos.loading")}</p>
   {:else if !repos.length}
-    {#if !scanOff && !pending}<p class="text-muted" data-testid="project-repos-empty">{i18n.t(empty)}</p>{/if}
+    {#if !scanOff && !pending && !held}<p class="text-muted" data-testid="project-repos-empty">{i18n.t(empty)}</p>{/if}
   {:else}
     <ul class="flex flex-col gap-1">
       {#each repos as repo (repo.name)}

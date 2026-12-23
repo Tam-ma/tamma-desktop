@@ -51,3 +51,35 @@ async fn the_prompt_bridge_carries_a_download_waits_keys() {
         Some(tamma_threads::error::codes::PROMPT_NOT_FOUND)
     );
 }
+
+/// A daemon with no prompt store (none is set up here) says so to the workflows as it starts,
+/// and the threads behind the real bridge then answer a missing prompt `PROMPT.NOT_FOUND`:
+/// nothing waits for a download that never comes.
+#[tokio::test]
+async fn a_daemon_with_no_prompt_store_answers_a_missing_prompt_not_found() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(temp.path()).unwrap();
+    let mut cfg = DaemonConfig::new(root.clone());
+    cfg.schedule_tick = None;
+    cfg.workflow_ports_injected = true;
+    assert!(cfg.flow_store.is_none());
+    let daemon = crate::start(cfg).await.unwrap();
+    let wf = daemon.state.workflows.as_ref().unwrap().clone();
+    let threads = daemon.state.threads.as_ref().unwrap().clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !threads.store_prompts().store_off {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the store was never said to be off"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(wf.store_prompts().store_off);
+    let err = role_prompts(threads)(None, "architect", "plan-work").unwrap_err();
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_threads::error::codes::PROMPT_NOT_FOUND)
+    );
+    assert_eq!(err.code, tamma_core::ErrorCode::Internal);
+    assert!(!wf.waits_for_prompts());
+}

@@ -161,6 +161,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "workflow.failed.remove",
     "orc.queue.settle",
     "orc.tool.before_record",
+    "flows.held_start",
 ];
 
 impl Faults {

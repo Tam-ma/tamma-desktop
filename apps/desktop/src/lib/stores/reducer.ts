@@ -126,6 +126,11 @@ export interface DaemonState {
   /** Why this computer cannot search for repositories, from the last search's answer. */
   repoSearchOff: RepoSearchOff;
   /**
+   * Per project, the repository searches kept until the search arrives (their `held_ids`): each
+   * starts by itself then, or is cancelled. Cleared when the search's run starts.
+   */
+  repoSearchHeld: Record<string, string[]>;
+  /**
    * Bumped per project on each `PROJECT.JEV_REASONING.CHANGED`, so an open Settings page reads
    * the switch again (it never trusts the event's value: the daemon's answer is the truth).
    */
@@ -202,6 +207,7 @@ export function initialDaemonState(): DaemonState {
     commitPush: {},
     repoDiscovery: {},
     repoSearchOff: "",
+    repoSearchHeld: {},
     jevReasoningRevision: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
@@ -329,27 +335,31 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
 export type RepoDiscoveryState = { workflowId: string; status: string; failed: boolean };
 
 /**
- * Why a search cannot run: the store has no such flow ("unavailable"), no flows were downloaded
- * yet ("not_fetched"), its version is still downloading ("downloading"), or it did not load
- * ("disabled"). A search kept until its flow arrives ("held") starts by itself then. About the
- * computer, so it holds for every project.
+ * Why a search cannot run: the store has no such flow ("unavailable"), or it did not load
+ * ("disabled"). About the computer, so it holds for every project. A search whose flow is still
+ * coming is not refused: it is kept ([`DaemonState.repoSearchHeld`]).
  */
-export type RepoSearchOff = "" | "unavailable" | "not_fetched" | "downloading" | "disabled" | "held";
+export type RepoSearchOff = "" | "unavailable" | "disabled";
 
 /** The reasons `workflow.shared.run` gives when there is no flow to start. */
 const SEARCH_OFF: Record<string, RepoSearchOff> = {
   flow_unavailable: "unavailable",
-  flows_not_fetched: "not_fetched",
-  flow_downloading: "downloading",
 };
+
+/** The flow Desktop starts to look for a project's repositories. */
+export const REPOS_DISCOVER_FLOW = "project.repos.discover";
 
 /**
  * Records the run a `project_repos_discover` answer names (started, joined or recent), and
  * whether this computer can search at all. An answer that names no run leaves the last one.
  */
 export function recordRepoDiscovery(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
-  state.repoSearchOff =
-    raw["held"] === true ? "held" : (typeof raw["reason"] === "string" && SEARCH_OFF[raw["reason"]]) || "";
+  const held = raw["held"] === true && Array.isArray(raw["held_ids"])
+    ? raw["held_ids"].filter((id): id is string => typeof id === "string")
+    : [];
+  if (held.length) state.repoSearchHeld[projectId] = held;
+  else delete state.repoSearchHeld[projectId];
+  state.repoSearchOff = held.length ? "" : (typeof raw["reason"] === "string" && SEARCH_OFF[raw["reason"]]) || "";
   const workflowId = raw["workflow_id"];
   const status = raw["status"];
   if (typeof workflowId !== "string" || typeof status !== "string") return;

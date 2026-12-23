@@ -1549,8 +1549,229 @@ fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
     wf.set_shared_flows(fetch(&store, &p).loaded);
     assert_eq!(asked_of(&h, OWN), [json!("a"), json!("b")]);
     assert!(kept_rows(&h).is_empty());
-    // A kept start that was made is no longer one to cancel.
-    assert!(wf
+    // A kept start that was made is no longer one to cancel: the answer names its run.
+    let made = wf
         .workflow_cancel(json!({"workflow_id": a}), "local:test")
-        .is_err());
+        .unwrap_err();
+    assert_eq!(
+        made.stable_code(),
+        Some(tamma_workflows::prompt_wait::HELD_START_STARTED)
+    );
+    let first: String = db
+        .query_row(
+            "SELECT workflow_id FROM workflows WHERE definition_id = ?1 ORDER BY rowid LIMIT 1",
+            [OWN],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(made.data.as_ref().unwrap()["workflow_id"], json!(first));
+}
+
+/// A store flow, kept, and the flow its store will bring; `folder`: the project has one.
+struct Kept {
+    h: Harness,
+    _root: tempfile::TempDir,
+    p: Publisher,
+    store: FlowStore,
+    folder: Option<PathBuf>,
+}
+
+impl Kept {
+    fn new(folder: bool) -> Kept {
+        let root = tempfile::tempdir().unwrap();
+        let h = Harness::new();
+        let folder = folder.then(|| {
+            let folder = h.base.join("project");
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        });
+        let mut p = Publisher::new();
+        p.add(
+            OWN,
+            "1.0.0",
+            &own_run_flow("1.0.0"),
+            json!({"engine": ">=1"}),
+        );
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), None).unwrap();
+        Kept {
+            h,
+            _root: root,
+            p,
+            store,
+            folder,
+        }
+    }
+
+    /// The app opened, the store's index here and the flow's file still downloading.
+    fn opened(&self) -> tamma_workflows::Workflows {
+        let wf = self.h.open();
+        let folder = self.folder.clone();
+        wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(folder.clone())));
+        wf.set_shared_flows(self.store.choose().loaded);
+        wf
+    }
+
+    fn start(&self, wf: &tamma_workflows::Workflows, trigger: &str, q: &str) -> Value {
+        let ask = json!({"flow_id": OWN, "project_id": "proj", "trigger": trigger,
+                         "input": {"q": q}});
+        wf.shared_flow_start(ask, "local:test").unwrap()
+    }
+
+    fn arrive(&self, wf: &tamma_workflows::Workflows) {
+        wf.set_shared_flows(fetch(&self.store, &self.p).loaded);
+    }
+
+    /// The lines said in the chat about kept starts, as `(kind, text)`.
+    fn lines(&self) -> Vec<(String, String)> {
+        self.h
+            .events_of("ORC.MESSAGE.APPENDED")
+            .into_iter()
+            .filter(|p| {
+                p["kind"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("flows.held"))
+            })
+            .map(|p| {
+                (
+                    p["kind"].as_str().unwrap().to_owned(),
+                    p["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Review of #1124: a kept start cancelled after the kept starts were read, before its turn
+/// came, never runs; the cancel says it was cancelled.
+#[test]
+fn a_kept_start_cancelled_while_the_others_are_made_never_runs() {
+    let k = Kept::new(true);
+    let wf = k.opened();
+    let a = k.start(&wf, "person-request", "a")["held_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = k.start(&wf, "person-request", "b")["held_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(a, b);
+    let cancels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (hook_wf, said) = (wf.clone(), cancels.clone());
+    let (hook_a, hook_b) = (a.clone(), b.clone());
+    wf.on_held_start_for_tests(std::sync::Arc::new(move |point: &str, id: &str| {
+        // As the first is made, the other one (read already) is cancelled.
+        if point == "before_start" && said.lock().unwrap().is_empty() {
+            let other = if id == hook_a { &hook_b } else { &hook_a };
+            let answer = hook_wf
+                .workflow_cancel(json!({"workflow_id": other}), "local:test")
+                .unwrap();
+            said.lock().unwrap().push(answer["status"].clone());
+        }
+    }));
+    k.arrive(&wf);
+    assert_eq!(*cancels.lock().unwrap(), [json!("cancelled")]);
+    // The first made is `a`, the older start.
+    assert_eq!(asked_of(&k.h, OWN), [json!("a")]);
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+    assert_eq!(k.lines(), Vec::<(String, String)>::new());
+}
+
+/// Supervisor ruling on #1124: a kept start can be seen and cancelled the whole time it waits.
+/// After a restart, asking again (the project opened) answers with every start kept for the
+/// flow and project, and cancelling those means none runs when the flow comes.
+#[test]
+fn kept_starts_are_listed_and_cancelled_after_a_restart() {
+    let k = Kept::new(true);
+    let wf = k.opened();
+    let first = k.start(&wf, "person-request", "a");
+    assert_eq!(first["held"], true, "{first}");
+    let asked = first["held_id"].as_str().unwrap().to_owned();
+    assert_eq!(first["held_ids"], json!([asked]));
+    drop(wf);
+
+    let wf = k.opened();
+    let again = k.start(&wf, "project-opened", "a");
+    assert_eq!(again["held"], true, "{again}");
+    let opened = again["held_id"].as_str().unwrap().to_owned();
+    assert_ne!(opened, asked);
+    assert_eq!(again["held_ids"], json!([asked, opened]));
+    for id in [&asked, &opened] {
+        let answer = wf
+            .workflow_cancel(json!({"workflow_id": id}), "local:test")
+            .unwrap();
+        assert_eq!(answer["status"], "cancelled");
+    }
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+    k.arrive(&wf);
+    assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
+    // Cancelled, it is not one to cancel again.
+    let gone = wf
+        .workflow_cancel(json!({"workflow_id": asked}), "local:test")
+        .unwrap_err();
+    assert_eq!(gone.code, tamma_core::ErrorCode::NotFound);
+    assert_eq!(
+        gone.stable_code(),
+        Some(tamma_workflows::prompt_wait::HELD_START_GONE)
+    );
+}
+
+/// Review of #1124: the flow arriving while a start is being kept (after the start found it
+/// missing, before it was kept) still makes the start, once.
+#[test]
+fn a_flow_that_arrives_while_its_start_is_kept_still_starts_it() {
+    let k = Kept::new(true);
+    let wf = k.opened();
+    let arrived = fetch(&k.store, &k.p).loaded;
+    let (hook_wf, once) = (
+        wf.clone(),
+        std::sync::Arc::new(std::sync::Mutex::new(Some(arrived))),
+    );
+    wf.on_held_start_for_tests(std::sync::Arc::new(move |point: &str, _: &str| {
+        if point == "before_hold" {
+            if let Some(flows) = once.lock().unwrap().take() {
+                hook_wf.set_shared_flows(flows);
+            }
+        }
+    }));
+    let answer = k.start(&wf, "person-request", "a");
+    assert_eq!(answer["held"], false, "{answer}");
+    assert_eq!(answer["held_ids"], json!([]));
+    assert_eq!(asked_of(&k.h, OWN), [json!("a")]);
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+    k.arrive(&wf);
+    assert_eq!(asked_of(&k.h, OWN), [json!("a")]);
+}
+
+/// Review of #1124: a kept start that ends without a run says why in its project's chat, one
+/// line by its reason, with no ids or paths: skipped (its project is gone) and failed.
+#[test]
+fn a_kept_start_that_ends_without_a_run_says_why() {
+    use tamma_workflows::prompt_wait::HeldStartEnd;
+    let line = |end: HeldStartEnd| (end.kind().to_owned(), end.text().to_owned());
+
+    // Skipped: the project is no longer on this computer.
+    let k = Kept::new(false);
+    let wf = k.opened();
+    let id = k.start(&wf, "person-request", "a")["held_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    k.arrive(&wf);
+    assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
+    assert_eq!(k.lines(), [line(HeldStartEnd::NoProject)]);
+    assert!(!k.lines()[0].1.contains(&id) && !k.lines()[0].1.contains("proj"));
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+
+    // Failed: the start itself failed.
+    let k = Kept::new(true);
+    let wf = k.opened();
+    k.start(&wf, "person-request", "a");
+    k.h.faults.arm("flows.held_start", 1);
+    k.arrive(&wf);
+    assert_eq!(k.h.faults.remaining("flows.held_start"), 0);
+    assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
+    assert_eq!(k.lines(), [line(HeldStartEnd::Failed)]);
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
 }

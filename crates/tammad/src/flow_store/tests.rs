@@ -1260,3 +1260,26 @@ fn every_request_and_every_saved_file_is_recorded() {
     // The first version went when the second took its place.
     assert!(of("ACT.STATE.REMOVED").any(|a| a.payload["status"] == "ok"));
 }
+
+/// While a run waits for prompts a failed check is tried again within a minute, spread; not
+/// when only an update gets the prompts, nor with nothing waiting.
+#[test]
+fn a_waiting_run_retries_within_a_minute_unless_only_an_update_helps() {
+    for failures in [1, 3, 8] {
+        for random in [0.0, 0.5, 0.999] {
+            let normal = wait_after(failures, random);
+            let soon = retry_wait(failures, random, true, Some(PromptStoreLink::Offline));
+            assert!(soon <= FIRST_RETRY, "{soon:?}");
+            assert_eq!(soon, normal.min(FIRST_RETRY.mul_f64(0.75 + random / 4.0)));
+            assert_eq!(
+                retry_wait(failures, random, true, Some(PromptStoreLink::UpdateNeeded)),
+                normal
+            );
+            assert_eq!(
+                retry_wait(failures, random, false, Some(PromptStoreLink::Offline)),
+                normal
+            );
+        }
+    }
+    assert_eq!(retry_wait(0, 0.5, true, None), wait_after(0, 0.5));
+}

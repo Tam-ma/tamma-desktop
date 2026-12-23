@@ -998,6 +998,17 @@ impl DownloadingStore {
         wf.set_store_prompts(self.loaded());
     }
 
+    /// A new index lists `keys` again, with new files still to come.
+    pub fn relist(&self, wf: &Workflows, keys: &[&str]) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state
+                .downloading
+                .extend(keys.iter().map(|k| (*k).to_owned()));
+        }
+        wf.set_store_prompts(self.loaded());
+    }
+
     /// A new index no longer lists `keys`: they will not come.
     pub fn unlist(&self, wf: &Workflows, keys: &[&str]) {
         {

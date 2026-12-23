@@ -88,6 +88,7 @@ import {
   recordCommitPush,
   recordRemoteRouteSelected,
   placeNewRow,
+  REPOS_DISCOVER_FLOW,
   type DaemonState,
   type Effect,
 } from "./reducer";
@@ -1696,15 +1697,21 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // So do the messages that no flow can run: none was downloaded yet, or Tamma is too old.
       const notice = p["kind"];
       const flows = orc && (notice === "flows.missing" || notice === "flows.unusable") ? i18n.t(notice) : null;
-      // And why a request waits for Tamma's prompts: they are coming, the computer seems offline,
-      // or the prompt store is not answering.
+      // And why a request waits for Tamma's prompts (they are coming, the computer seems
+      // offline, the prompt store is not answering, only an update or free disk space helps), or
+      // why one that waited for its flow ended without a run.
       const prompts =
         orc &&
         (notice === "prompts.downloading" ||
           notice === "prompts.offline" ||
           notice === "prompts.failing" ||
           notice === "prompts.update_needed" ||
-          notice === "prompts.cannot_save")
+          notice === "prompts.cannot_save" ||
+          notice === "flows.held_unavailable" ||
+          notice === "flows.held_no_project" ||
+          notice === "flows.held_off" ||
+          notice === "flows.held_recent" ||
+          notice === "flows.held_failed")
           ? i18n.t(notice)
           : null;
       const updateNotice = orc && notice === "run.update_required" ? i18n.t("tammaAi.guide.updateRequired") : null;
@@ -2558,6 +2565,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "WORKFLOW.RUN.STARTED": {
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
+      // A kept repository search started: its line gives way to the search that is going.
+      if (p["definition_id"] === REPOS_DISCOVER_FLOW && state.repoSearchHeld[run.projectId]) {
+        delete state.repoSearchHeld[run.projectId];
+        state.repoDiscovery[run.projectId] = { workflowId: run.workflowId, status: "running", failed: false };
+      }
       run.status = "running";
       markCompletionClosed(state, run.workflowId);
       delete run.failure;

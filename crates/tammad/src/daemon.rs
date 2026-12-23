@@ -1227,11 +1227,17 @@ fn role_prompts(
                 .stable_code()
                 .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
                 .to_owned();
-            // The code stays; what else the error carries (the keys a download wait is for)
-            // goes along with it.
+            // The code stays, and what else the error carries (the keys a download wait is
+            // for). Only a download wait keeps its class (a conflict, which waits); any other
+            // lookup failure is an internal error, as it always was.
+            let class = if code == tamma_threads::error::codes::PROMPT_DOWNLOADING {
+                e.code
+            } else {
+                tamma_core::ErrorCode::Internal
+            };
             let mut data = e.data.unwrap_or_else(|| serde_json::json!({}));
             data["code"] = serde_json::json!(code);
-            tamma_workflows::WorkflowError::new(e.code, e.message).with_data(data)
+            tamma_workflows::WorkflowError::new(class, e.message).with_data(data)
         })
     })
 }

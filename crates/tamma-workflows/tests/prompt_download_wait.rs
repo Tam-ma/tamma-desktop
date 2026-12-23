@@ -303,3 +303,130 @@ fn a_prompt_already_here_waits_for_nothing() {
     wf.set_prompt_store_link(PromptStoreLink::Downloading);
     assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
 }
+
+/// Review of #1124: a line is said to each wait, not once per process: a later request that
+/// waits too is told again, after the first went on.
+#[test]
+fn a_second_wait_in_the_same_project_is_told_again() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install(&wf, &PLAN_KEYS);
+    let first = plan(&wf, &repo);
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    let downloading = line(PromptStoreLink::Downloading);
+    wf.set_prompt_store_link(PromptStoreLink::Downloading);
+    assert_eq!(prompt_lines(&h), std::slice::from_ref(&downloading));
+    store.arrive(&wf, &PLAN_KEYS);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&first));
+    assert_eq!(status(&wf, &first), "completed");
+
+    // A new index lists the plan's prompts again, still to come: the next plan waits.
+    store.relist(&wf, &PLAN_KEYS);
+    let second = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISSUE-9",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "title": "Plan another thing",
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert_eq!(status(&wf, &second), "running");
+    assert_eq!(wf.wanted_prompts(), keys(&PLAN_KEYS));
+    wf.set_prompt_store_link(PromptStoreLink::Downloading);
+    assert_eq!(prompt_lines(&h), [downloading.clone(), downloading]);
+}
+
+/// Review of #1124: a run of no project waits as any other, and no chat is told.
+#[test]
+fn a_run_of_no_project_waits_without_a_line() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install(&wf, &PLAN_KEYS);
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISSUE-9",
+                "repo_path": repo.to_string_lossy(),
+                "title": "Plan a thing",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert_waits(&h, &wf, &id);
+    wf.set_prompt_store_link(PromptStoreLink::Offline);
+    assert_eq!(prompt_lines(&h), Vec::<(String, String)>::new());
+    assert_eq!(h.events_of("ORC.MESSAGE.APPENDED"), Vec::<Value>::new());
+    store.arrive(&wf, &PLAN_KEYS);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
+    assert_went_on(&h, &wf, &id);
+}
+
+/// Supervisor ruling on #1124: a repeating schedule keeps one waiting run, not one per tick.
+/// A schedule's start is never held (a store flow does not start from a schedule); its run
+/// waits for its prompts like any other and stays running, so the next ticks overlap it and
+/// are skipped. When the prompts come, that one run goes on.
+#[test]
+fn a_schedule_ticking_while_its_prompts_download_keeps_one_waiting_run() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install(&wf, &PLAN_KEYS);
+    wf.schedule_create(
+        json!({"schedule_id": "plan-often", "project_id": "proj", "definition_id": "adl.plan",
+               "trigger": {"kind": "cron", "expr": "* * * * *"},
+               "input": {"title": "Plan a thing", "issue_id": "ISSUE-8",
+                         "repo_path": repo.to_string_lossy()},
+               "command_id": "create-plan-often"}),
+        "local:test",
+    )
+    .unwrap();
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        h.clock.advance(60_000);
+        let tick = wf.schedule_tick().unwrap();
+        for fired in tick["fired"].as_array().unwrap() {
+            if let Some(id) = fired["workflow_id"].as_str() {
+                runs.push(id.to_owned());
+                let _ = wf.drive(id);
+            }
+        }
+        drive_kicked(&wf, &kicks);
+    }
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let id = runs[0].clone();
+    assert_waits(&h, &wf, &id);
+    let history = wf
+        .schedule_history(json!({"schedule_id": "plan-often", "limit": 10}))
+        .unwrap();
+    let mut states: Vec<String> = history["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["state"].as_str().unwrap().to_owned())
+        .collect();
+    states.sort();
+    assert_eq!(states, ["dispatched", "skipped_overlap", "skipped_overlap"]);
+
+    store.arrive(&wf, &PLAN_KEYS);
+    assert_eq!(drive_kicked(&wf, &kicks), std::slice::from_ref(&id));
+    assert_went_on(&h, &wf, &id);
+}

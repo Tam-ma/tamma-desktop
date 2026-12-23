@@ -269,6 +269,7 @@ cases! {
     ProjectReposRemove "project_repos_remove" => "project.repos.remove", r#"{"project_id":"p","name":"web"}"#;
     ProjectReposDiscover "project_repos_discover" => "workflow.shared.run", r#"{"project_id":"p","trigger":"person-request"}"#
         => r#"{"project_id":"p","trigger":"person-request","flow_id":"project.repos.discover","wait":true}"#;
+    HeldFlowStartCancel "held_flow_start_cancel" => "workflow.cancel", r#"{"workflow_id":"held-1"}"#;
     ProjectJevReasoningGet "project_jev_reasoning_get" => "project.jev_reasoning.get", r#"{"project_id":"p"}"#;
     ProjectJevReasoningSet "project_jev_reasoning_set" => "project.jev_reasoning.set", r#"{"project_id":"p","enabled":true}"#;
     SecretHookStatus "secret_hook_status" => "secret_hook.status", "{}";

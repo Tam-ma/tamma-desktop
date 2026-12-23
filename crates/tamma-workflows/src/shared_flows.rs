@@ -55,6 +55,8 @@ pub const DISABLED_EVENT: &str = "SHARED_FLOW.DEFINITION.DISABLED";
 pub const UNAVAILABLE_EVENT: &str = "SHARED_FLOW.DEFINITION.UNAVAILABLE";
 /// Why a start of a flow with no definition ran nothing.
 pub const UNAVAILABLE: &str = "flow_unavailable";
+/// The stable code of a start refused because its flow is off.
+pub const FLOW_DISABLED: &str = "WORKFLOW.SHARED_FLOW.DISABLED";
 /// Why a start ran nothing when no flow index has been fetched yet.
 pub const NOT_FETCHED: &str = "flows_not_fetched";
 /// Why a start ran nothing while the flow's chosen version is still downloading.
@@ -1479,11 +1481,25 @@ impl Workflows {
 
     /// [`Self::shared_flow_run`] for a start the person or the Orchestrator asked for: when the
     /// flow is not here yet and the store may still bring it, the start is kept (`held`, with its
-    /// `held_id`) and made when the flow comes, instead of being refused. Tamma's own starts (a
-    /// stop of leftover processes) do not wait like this.
+    /// `held_id`, and `held_ids`: every start of the flow kept for the project, which a cancel
+    /// of each stops) and made when the flow comes, instead of being refused. Tamma's own starts
+    /// (a stop of leftover processes) do not wait like this.
     pub fn shared_flow_start(&self, raw: Value, principal: &str) -> Result<Value> {
         let flows = self.shared_flows();
-        self.shared_flow_run_holding(&flows, raw, principal, true)
+        let flow_id = raw["flow_id"].as_str().unwrap_or_default().to_owned();
+        let project_id = raw["project_id"].as_str().unwrap_or_default().to_owned();
+        let mut answer = self.shared_flow_run_holding(&flows, raw, principal, true)?;
+        if answer["held"] == true {
+            // The flow may have come while this start was kept: what came then saw no kept
+            // start, so it is made now.
+            if !crate::prompt_wait::still_coming(&self.shared_flows(), &flow_id) {
+                self.start_held_shared_flows();
+            }
+            let kept = self.held_starts_of(&flow_id, &project_id)?;
+            answer["held"] = json!(!kept.is_empty());
+            answer["held_ids"] = json!(kept);
+        }
+        Ok(answer)
     }
 
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
@@ -1765,7 +1781,7 @@ impl Workflows {
         }
         Err(WorkflowError::coded(
             tamma_core::ErrorCode::InvalidParams,
-            "WORKFLOW.SHARED_FLOW.DISABLED",
+            FLOW_DISABLED,
             format!("The shared flow {} is off: {}", off.id, off.reason),
         ))
     }

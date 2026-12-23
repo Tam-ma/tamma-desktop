@@ -83,6 +83,13 @@ pub type PromptWaitHook = Arc<dyn Fn() + Send + Sync>;
 /// What a kept store flow start's id starts with: `workflow.cancel` takes it.
 pub const HELD_PREFIX: &str = "held-";
 
+/// `workflow.cancel` of a kept start that already started: its `workflow_id` is the run.
+pub const HELD_START_STARTED: &str = "WORKFLOW.HELD_START.STARTED";
+
+/// `workflow.cancel` of a kept start that is no longer kept (cancelled, or it ended without a
+/// run).
+pub const HELD_START_GONE: &str = "WORKFLOW.HELD_START.GONE";
+
 /// Whether `id` names a kept store flow start.
 pub fn is_held_id(id: &str) -> bool {
     id.starts_with(HELD_PREFIX)
@@ -101,9 +108,83 @@ pub(crate) struct PromptWaits {
     runs: Mutex<BTreeMap<String, Wait>>,
     /// How the store answered last; `None` before it answered.
     link: Mutex<Option<PromptStoreLink>>,
-    /// The lines said, one per project and state while this process runs.
+    /// The lines said to projects with a run waiting now, one per project and state; a
+    /// project's are forgotten when its last waiting run goes on or is let go, so a later wait
+    /// is told again.
     said: Mutex<BTreeSet<(String, PromptStoreLink)>>,
     hook: Mutex<Option<PromptWaitHook>>,
+    /// Taken by each kept flow start as it is made and by its cancel, so a start cancelled
+    /// once its row was read never runs, and a cancel after it ran says so.
+    held_starts: Mutex<()>,
+    /// Called at named points of a kept start (`before_hold`, `before_start`), for tests that
+    /// change things in between.
+    #[cfg(feature = "test-fixtures")]
+    held_hook: Mutex<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>>,
+}
+
+/// What a kept flow start that ended without a run says in its project's chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldStartEnd {
+    /// The store does not offer the flow.
+    Unavailable,
+    /// The project is no longer on this computer.
+    NoProject,
+    /// The flow came and is off in this version of Tamma.
+    Off,
+    /// A run a moment ago already did it; its result stands.
+    Recent,
+    /// It could not start.
+    Failed,
+}
+
+impl HeldStartEnd {
+    /// What a start's answer or error says about how it ended, when no run came of it.
+    fn of(answer: &Result<Value>) -> Option<HeldStartEnd> {
+        match answer {
+            Ok(a) if a["skipped"] == true => Some(match a["reason"].as_str() {
+                Some("no_project") => HeldStartEnd::NoProject,
+                Some("recent") => HeldStartEnd::Recent,
+                _ => HeldStartEnd::Unavailable,
+            }),
+            Ok(_) => None,
+            Err(e) if e.stable_code() == Some(crate::shared_flows::FLOW_DISABLED) => {
+                Some(HeldStartEnd::Off)
+            }
+            Err(_) => Some(HeldStartEnd::Failed),
+        }
+    }
+
+    /// The chat message's kind, which Desktop shows in the person's language.
+    pub fn kind(self) -> &'static str {
+        match self {
+            HeldStartEnd::Unavailable => "flows.held_unavailable",
+            HeldStartEnd::NoProject => "flows.held_no_project",
+            HeldStartEnd::Off => "flows.held_off",
+            HeldStartEnd::Recent => "flows.held_recent",
+            HeldStartEnd::Failed => "flows.held_failed",
+        }
+    }
+
+    /// The chat message's text, in English.
+    pub fn text(self) -> &'static str {
+        match self {
+            HeldStartEnd::Unavailable => {
+                "A request that waited for Tamma's flows didn't start: the flow store no longer offers what it needs."
+            }
+            HeldStartEnd::NoProject => {
+                "A request that waited for Tamma's flows didn't start: its project is no longer on this computer."
+            }
+            HeldStartEnd::Off => {
+                "A request that waited for Tamma's flows didn't start: the flow it needs is off in this version of Tamma."
+            }
+            HeldStartEnd::Recent => {
+                "A request that waited for Tamma's flows didn't run again: it ran a moment ago, and that result stands."
+            }
+            HeldStartEnd::Failed => {
+                "A request that waited for Tamma's flows couldn't start. Please ask for it again."
+            }
+        }
+    }
 }
 
 /// The store keys a `PROMPT.DOWNLOADING` error waits for.
@@ -208,6 +289,7 @@ impl Workflows {
             (new, came)
         };
         if came {
+            self.forget_said(BTreeSet::from([project_id.to_owned()]));
             self.kick(run_id);
             return;
         }
@@ -222,61 +304,89 @@ impl Workflows {
 
     /// Run `run_id` waits for no prompt any more (it was cancelled).
     pub(crate) fn forget_prompt_wait(&self, run_id: &str) {
-        lock(&self.prompt_waits.runs).remove(run_id);
+        let gone = lock(&self.prompt_waits.runs).remove(run_id);
+        self.forget_said(gone.into_iter().map(|w| w.project_id).collect());
     }
 
-    /// Drives again each run whose prompts all came with `loaded`; one that ended meanwhile is
-    /// only let go.
+    /// Forgets the lines said to each of `projects` that has no run waiting any more.
+    fn forget_said(&self, projects: BTreeSet<String>) {
+        if projects.is_empty() {
+            return;
+        }
+        let waiting: BTreeSet<String> = lock(&self.prompt_waits.runs)
+            .values()
+            .map(|w| w.project_id.clone())
+            .collect();
+        lock(&self.prompt_waits.said)
+            .retain(|(project, _)| waiting.contains(project) || !projects.contains(project));
+    }
+
+    /// Drives again each run whose prompts all came with `loaded` (a run that ended meanwhile
+    /// does nothing when driven).
     pub(crate) fn release_prompt_waits(&self, loaded: &LoadedPrompts) {
-        let ready: Vec<String> = {
+        let ready: Vec<(String, Wait)> = {
             let mut runs = lock(&self.prompt_waits.runs);
             let ready: Vec<String> = runs
                 .iter()
                 .filter(|(_, w)| arrived(loaded, &w.keys))
                 .map(|(id, _)| id.clone())
                 .collect();
-            for id in &ready {
-                runs.remove(id);
-            }
             ready
+                .into_iter()
+                .filter_map(|id| runs.remove(&id).map(|w| (id, w)))
+                .collect()
         };
-        for id in ready {
-            if self.run_is_live(&id).unwrap_or(false) {
-                tracing::info!(run_id = %id, "the prompts a stage waited for are here");
-                self.kick(&id);
-            }
+        self.forget_said(ready.iter().map(|(_, w)| w.project_id.clone()).collect());
+        for (id, _) in ready {
+            tracing::info!(run_id = %id, "the prompts a stage waited for are here");
+            self.kick(&id);
         }
     }
 
-    /// The waits of runs still going; those of runs cancelled or ended are dropped.
+    /// The waits of runs still going; those of runs read as cancelled or ended are dropped (a
+    /// run that could not be read keeps its wait).
     fn live_waits(&self) -> BTreeMap<String, Wait> {
         let mut waits = lock(&self.prompt_waits.runs).clone();
         let ended: Vec<String> = waits
             .keys()
-            .filter(|id| !self.run_is_live(id).unwrap_or(false))
+            .filter(|id| matches!(self.run_is_live(id), Ok(false)))
             .cloned()
             .collect();
         if !ended.is_empty() {
+            let mut projects = BTreeSet::new();
             let mut runs = lock(&self.prompt_waits.runs);
             for id in &ended {
                 runs.remove(id);
-                waits.remove(id);
+                if let Some(w) = waits.remove(id) {
+                    projects.insert(w.project_id);
+                }
             }
+            drop(runs);
+            self.forget_said(projects);
         }
         waits
     }
 
-    /// Says `link`'s line in `project_id`'s chat, once per project and state.
+    /// Says `link`'s line in `project_id`'s chat, once per project and state while a run of it
+    /// waits. A line that could not be written is tried again at the next answer.
     fn say_prompt_line(&self, project_id: &str, link: PromptStoreLink) {
-        if project_id.is_empty() {
+        let mut said = lock(&self.prompt_waits.said);
+        let entry = (project_id.to_owned(), link);
+        if project_id.is_empty() || said.contains(&entry) {
             return;
         }
-        let first = lock(&self.prompt_waits.said).insert((project_id.to_owned(), link));
-        if !first {
-            return;
+        match self.say_line(project_id, link.kind(), link.text()) {
+            Ok(()) => {
+                said.insert(entry);
+            }
+            Err(e) => tracing::warn!(error = %e, "why a stage waits for prompts was not said"),
         }
-        let (kind, text, now) = (link.kind(), link.text(), self.now());
-        let said = self.tx(|tx| {
+    }
+
+    /// Says `text` (of `kind`) in `project_id`'s chat, from the Orchestrator.
+    fn say_line(&self, project_id: &str, kind: &str, text: &str) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
             let orc_id = ensure_orc(tx, project_id, &now)?;
             let id = record_message(
                 tx,
@@ -299,10 +409,7 @@ impl Workflows {
             .tag("projectId", project_id)
             .tag("orcId", &orc_id)
             .emit(tx)
-        });
-        if let Err(e) = said {
-            tracing::warn!(error = %e, "why a stage waits for prompts was not said");
-        }
+        })
     }
 
     /// Keeps a store flow start whose flow may still come, to make it when the flow is here.
@@ -313,6 +420,7 @@ impl Workflows {
         let (flow, project, trigger) = (field("flow_id"), field("project_id"), field("trigger"));
         let input = raw["input"].to_string();
         let now = self.now();
+        self.held_hook("before_hold", &flow);
         self.tx(|tx| {
             let kept: Option<String> = tx
                 .query_row(
@@ -350,62 +458,150 @@ impl Workflows {
         })
     }
 
-    /// Makes each kept store flow start whose flow no longer may come: it starts, or says why it
-    /// cannot, as a start now would. Each is made once.
+    /// Makes each kept store flow start whose flow no longer may come: it starts, or its
+    /// project's chat says why it did not. Each is made once; one cancelled meanwhile never.
     pub(crate) fn start_held_shared_flows(&self) {
-        let flows = self.shared_flows();
-        let kept = self.read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT held_id, flow_id, raw, principal FROM held_flow_starts
-                 ORDER BY held_at, held_id",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
+        let ids = self.read(|c| {
+            let mut stmt =
+                c.prepare("SELECT held_id FROM held_flow_starts ORDER BY held_at, rowid")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         });
-        let kept = match kept {
-            Ok(kept) => kept,
+        let ids = match ids {
+            Ok(ids) => ids,
             Err(e) => {
                 tracing::warn!(error = %e, "kept flow starts were not read");
                 return;
             }
         };
-        for (id, flow, raw, principal) in kept {
-            if still_coming(&flows, &flow) {
-                continue;
-            }
-            let raw: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            match self.shared_flow_run_holding(&flows, raw, &principal, false) {
-                Ok(answer) if answer["skipped"] == true => {
-                    tracing::info!(flow = %flow, reason = %answer["reason"], "a kept flow start did not start");
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(flow = %flow, error = %e, "a kept flow start failed"),
-            }
-            // After the start: one made again after a restart before this is the same run.
-            let dropped = self.tx(|tx| {
-                tx.execute("DELETE FROM held_flow_starts WHERE held_id = ?1", [&id])?;
-                Ok(())
-            });
-            if let Err(e) = dropped {
-                tracing::warn!(error = %e, "a kept flow start was not dropped");
+        for id in ids {
+            self.held_hook("before_start", &id);
+            if let Err(e) = self.start_held(&id) {
+                tracing::warn!(error = %e, "a kept flow start was not made");
             }
         }
     }
 
+    /// Makes kept start `id` if it is still kept and its flow no longer may come.
+    fn start_held(&self, id: &str) -> Result<()> {
+        let _one = lock(&self.prompt_waits.held_starts);
+        let kept = self.read(|c| {
+            let row = c
+                .query_row(
+                    "SELECT flow_id, project_id, raw, principal FROM held_flow_starts
+                     WHERE held_id = ?1",
+                    [id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            row.map(|(flow, project, raw, principal)| {
+                let raw: Value = serde_json::from_str(&raw)?;
+                Ok::<_, WorkflowError>((flow, project, raw, principal))
+            })
+            .transpose()
+        })?;
+        // Cancelled once the list was read.
+        let Some((flow, project, raw, principal)) = kept else {
+            return Ok(());
+        };
+        let flows = self.shared_flows();
+        if still_coming(&flows, &flow) {
+            return Ok(());
+        }
+        let answer = self
+            .cfg
+            .faults
+            .hit("flows.held_start")
+            .and_then(|()| self.shared_flow_run_holding(&flows, raw, &principal, false));
+        // After the start: one made again after a restart before this is the same run.
+        self.tx(|tx| {
+            tx.execute("DELETE FROM held_flow_starts WHERE held_id = ?1", [id])?;
+            Ok(())
+        })?;
+        if let Some(end) = HeldStartEnd::of(&answer) {
+            match &answer {
+                Ok(a) => {
+                    tracing::info!(flow = %flow, reason = %a["reason"], "a kept flow start did not start")
+                }
+                Err(e) => tracing::warn!(flow = %flow, error = %e, "a kept flow start failed"),
+            }
+            if !project.is_empty() {
+                self.say_line(&project, end.kind(), end.text())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ids of the starts of `flow_id` kept for `project_id`, oldest first.
+    pub(crate) fn held_starts_of(&self, flow_id: &str, project_id: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT held_id FROM held_flow_starts WHERE flow_id = ?1 AND project_id = ?2
+                 ORDER BY held_at, rowid",
+            )?;
+            let rows = stmt.query_map([flow_id, project_id], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn held_hook(&self, point: &str, id: &str) {
+        let hook = lock(&self.prompt_waits.held_hook).clone();
+        if let Some(hook) = hook {
+            hook(point, id);
+        }
+    }
+
+    #[cfg(not(feature = "test-fixtures"))]
+    fn held_hook(&self, _point: &str, _id: &str) {}
+
+    /// Calls `hook` with the point and the flow (`before_hold`) or kept start (`before_start`)
+    /// as a kept flow start reaches it.
+    #[cfg(feature = "test-fixtures")]
+    pub fn on_held_start_for_tests(&self, hook: Arc<dyn Fn(&str, &str) + Send + Sync>) {
+        *lock(&self.prompt_waits.held_hook) = Some(hook);
+    }
+
     /// `workflow.cancel` of a kept store flow start: it never starts.
+    /// One that was made already is not cancelled: the answer says it started, and the run it
+    /// started, which a cancel of its own stops.
     pub(crate) fn cancel_held_start(&self, id: &str) -> Result<Value> {
+        let _one = lock(&self.prompt_waits.held_starts);
         let dropped =
             self.tx(|tx| Ok(tx.execute("DELETE FROM held_flow_starts WHERE held_id = ?1", [id])?))?;
-        if dropped == 0 {
-            return Err(WorkflowError::not_found(format!("no kept flow start {id}")));
+        if dropped > 0 {
+            return Ok(json!({"workflow_id": id, "status": "cancelled", "tasks_cancelled": 0}));
         }
-        Ok(json!({"workflow_id": id, "status": "cancelled", "tasks_cancelled": 0}))
+        let started: Option<String> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT response FROM receipts WHERE scope = 'workflow.start' AND command_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })?;
+        match started {
+            Some(response) => {
+                let run: Value = serde_json::from_str(&response)?;
+                Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    HELD_START_STARTED,
+                    "This request already started when its flow arrived; cancel its run instead.",
+                )
+                .with_data(json!({"code": HELD_START_STARTED, "workflow_id": run["workflow_id"]})))
+            }
+            None => Err(WorkflowError::coded(
+                tamma_core::ErrorCode::NotFound,
+                HELD_START_GONE,
+                format!("no kept flow start {id}"),
+            )),
+        }
     }
 }

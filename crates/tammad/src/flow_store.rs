@@ -428,12 +428,11 @@ impl Flows {
                     checked = self.check() => checked,
                 };
                 failures = if checked { 0 } else { failures + 1 };
-                let random = random();
-                let mut wait = wait_after(failures, random);
-                // A run waits for prompts: tried again within a minute, still spread.
-                if failures > 0 && self.workflows.waits_for_prompts() {
-                    wait = wait.min(FIRST_RETRY.mul_f64(0.75 + random / 4.0));
-                }
+                let workflows = self.workflows.clone();
+                let (waiting, link) = self
+                    .run(move || (workflows.waits_for_prompts(), workflows.prompt_store_link()))
+                    .await;
+                let wait = retry_wait(failures, random(), waiting, link);
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
@@ -480,7 +479,8 @@ impl Flows {
                 }
                 continue;
             }
-            let needed = self.workflows.wanted_prompts();
+            let workflows = self.workflows.clone();
+            let needed = self.run(move || workflows.wanted_prompts()).await;
             if let Some(next) = next_prompt(&chosen.wanted_prompts, &tried_prompts, &needed) {
                 let wanted = chosen.wanted_prompts.swap_remove(next);
                 tried_prompts.insert(wanted.clone());
@@ -672,6 +672,24 @@ fn next_prompt(
         .iter()
         .position(|w| untried(w) && needs.contains(&w.key))
         .or_else(|| wanted.iter().position(untried))
+}
+
+/// How long until the next check after `failures` failed ones in a row: [`wait_after`], or,
+/// while a run is `waiting` for prompts, within [`FIRST_RETRY`] still spread by `random`;
+/// not when the store's `link` says only an update gets them, where asking sooner changes
+/// nothing.
+fn retry_wait(
+    failures: u32,
+    random: f64,
+    waiting: bool,
+    link: Option<PromptStoreLink>,
+) -> Duration {
+    let wait = wait_after(failures, random);
+    if failures > 0 && waiting && link != Some(PromptStoreLink::UpdateNeeded) {
+        wait.min(FIRST_RETRY.mul_f64(0.75 + random / 4.0))
+    } else {
+        wait
+    }
 }
 
 /// How long to wait after a check, with `failures` failed ones in a row and `random` in 0..=1.

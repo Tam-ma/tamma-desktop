@@ -19,9 +19,21 @@ offline) took a different path in each engine:
 
 Now the resolver returns `PROMPT.DOWNLOADING` with the store keys it waits for. Every engine
 stops its drive and leaves the run as it is (`tamma_workflows::prompt_wait`).
-`set_store_prompts` drives each run again once its keys are here, and kept flow starts are
-made when their flow comes. There is no wait limit. The chat says one line per project while
-runs wait: the prompts are coming, the computer seems offline, or the store is failing.
+`set_store_prompts` drives each run again once its keys are here. There is no wait limit. Only
+the stage path waits: Settings and `config.prompt_set` show what answers now. With no store on
+this computer (none set up, or nothing checks it) the daemon calls `set_prompt_store_off`, and a
+missing prompt is `PROMPT.NOT_FOUND` again. Once the store answers, the chat says one line per
+project and state while a run of it waits: the prompts are coming, the computer seems offline,
+the store is failing, only an update helps, or a prompt cannot be saved. A cancelled or ended
+run waits for nothing.
+
+A store flow start the person or the Orchestrator asks for (`shared_flow_start`) while its flow
+may still come is kept in the database (`held_flow_starts`, migration 24), one per flow,
+project, trigger and input. It starts once when the flow comes, also across a restart: its
+`held-` id is the start's `command_id`, so the receipt replays a start made before a crash.
+`workflow.cancel` takes the id; Desktop shows a kept repository search with Cancel. One that
+ends without a run says why in its project's chat. Tamma's own starts are not kept, and
+schedules never start store flows.
 
 ## What we learned
 - One error code reached four engines, and each handled it its own way. A silent `warn` and a
@@ -34,9 +46,16 @@ runs wait: the prompts are coming, the computer seems offline, or the store is f
 - The prompts' store hook feeds the threads' copy of the prompts. Waits are released after it
   runs, or a woken run reads the old copy and waits again.
 
+- Two PRs took migration 24 at once (#1111 too). The table is made with `IF NOT EXISTS` by its
+  migration and again on every open, so it never hangs on its number: a file stamped 24 by the
+  other change still gets it.
+- A test clock gives every row the same `held_at`: order kept rows by `rowid`, never by a
+  random id, or "in the order made" is flaky.
+
 ## Keep doing
 - One in-memory wait list keyed by run id, woken through `kick`. Recovery drives the runs again
-  after a restart, so no new run status or database column was needed.
+  after a restart, so runs need no new status or column; only kept flow starts, which have no
+  run yet, are stored.
 
 ## Open
 - The red runs on main and the green local runs are still owed. They wait for the benchmark
