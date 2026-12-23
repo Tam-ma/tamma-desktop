@@ -1,0 +1,65 @@
+name: "Scratch: prove release.yml's live store smoke call"
+
+# Throwaway (closed with its PR): packages tammad as release.yml's build-cli does, then calls
+# live-store-smoke.yml exactly as release.yml does, with the same permissions.
+
+on: pull_request
+
+permissions: {}
+
+jobs:
+  build-cli:
+    name: CLI & Daemon (${{ matrix.platform }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-latest
+            ext: tar.gz
+          - platform: windows-x64
+            os: windows-latest
+            ext: zip
+          - platform: linux-x64
+            os: ubuntu-latest
+            ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and package as release.yml does
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCHIVE_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p tamma-cli -p tammad
+          mkdir -p dist/cli stage
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            cp target/release/tamma.exe target/release/tammad.exe stage/
+            7z a "dist/cli/tamma-cli-${PLATFORM}.zip" ./stage/*
+          else
+            cp target/release/tamma target/release/tammad stage/
+            tar -C stage -czf "dist/cli/tamma-cli-${PLATFORM}.tar.gz" tamma tammad
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.platform }}
+          path: dist/cli/*
+          if-no-files-found: error
+          retention-days: 1
+
+  live-store-smoke:
+    name: Live store smoke
+    needs: [build-cli]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/live-store-smoke.yml
+    with:
+      release-artifacts: true
