@@ -7541,7 +7541,10 @@ pub fn shell_parts(
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd, env)
+    // Each command as written: a caller of this reads a script it runs itself, with its own
+    // bounds (a link out of the repository, depth, file count) and record of the files read.
+    let super::normalize::Split::Parts(flat) =
+        super::normalize::without_script_files(|| super::normalize::split(command, None, cwd, env))
     else {
         return None;
     };

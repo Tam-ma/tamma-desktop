@@ -70,6 +70,16 @@ thread_local! {
     static SCRIPT_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Runs `f` with no script file read as its body ([`State::script_body`],
+/// [`State::interpreted`]): for a caller that reads each script itself, with its own bounds
+/// and record of what it read (`hook_commands`), and wants each command as written.
+pub(crate) fn without_script_files<T>(f: impl FnOnce() -> T) -> T {
+    let kept = SCRIPT_TRIALS.with(|t| t.replace(MAX_SCRIPT_TRIALS));
+    let out = f();
+    SCRIPT_TRIALS.with(|t| t.set(kept));
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     /// A word as written, quotes kept.
@@ -4956,6 +4966,9 @@ impl State {
     /// is that program with the same words; otherwise its interpreter runs the file (`node`,
     /// `python3`). `None` for anything else: the call stays as written and asks.
     fn interpreted(&self, program: &str, args: &[&str]) -> Option<String> {
+        if SCRIPT_TRIALS.with(std::cell::Cell::get) >= MAX_SCRIPT_TRIALS {
+            return None;
+        }
         if !program.contains('/')
             || program.starts_with(['/', '-', '+', '~', '\\'])
             || program.split('/').any(|seg| seg == "..")
