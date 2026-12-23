@@ -1362,6 +1362,35 @@ fn mint(st: &mut State, run_id: &str) -> String {
     String::new()
 }
 
+/// Most `inputs` a start gives (`tamma-brain-protocol` `MAX_START_INPUTS`).
+const MAX_START_INPUTS: usize = 16;
+
+/// A start's `inputs` as the server refuses them (tamma-brain `a475184`): the field is a
+/// string-to-string map, so any other shape fails to parse (`400 bad_request`); then
+/// `inputs_ok` takes at most [`MAX_START_INPUTS`] entries, each name and value an id
+/// (`receipt_result_ok`), and refuses anything else with `400 bad_request` `invalid_inputs`.
+fn start_inputs_refused(inputs: Option<&Value>) -> Option<(u16, Value)> {
+    let inputs = match inputs {
+        None | Some(Value::Null) => return None,
+        Some(Value::Object(m)) if m.values().all(Value::is_string) => m,
+        Some(_) => return Some(err(400, ErrorCode::BadRequest, "inputs: invalid type")),
+    };
+    let id = |s: &str| {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && b.len() <= 32
+            && b[0].is_ascii_lowercase()
+            && b[1..]
+                .iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+    };
+    let ok = inputs.len() <= MAX_START_INPUTS
+        && inputs
+            .iter()
+            .all(|(k, v)| id(k) && v.as_str().is_some_and(id));
+    (!ok).then(|| err(400, ErrorCode::BadRequest, "invalid_inputs"))
+}
+
 fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value) {
     // A v2 server takes `protocol_version` and `run_context` in the body; a v1-only one
     // refuses every field it does not know.
@@ -1384,6 +1413,9 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
     {
         return err(400, ErrorCode::BadRequest, "unknown field");
+    }
+    if let Some(refused) = start_inputs_refused(body.get("inputs")) {
+        return refused;
     }
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");

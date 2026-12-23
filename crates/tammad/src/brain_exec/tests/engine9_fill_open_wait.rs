@@ -150,6 +150,25 @@ fn bodies(w: &World, path: &str) -> Vec<Value> {
         .collect()
 }
 
+/// `r`'s value. A failure panics with `what` only: errors from the service or the server are
+/// never printed.
+fn ok<T, E>(r: Result<T, E>, what: &str) -> T {
+    match r {
+        Ok(v) => v,
+        Err(_) => panic!("{what} failed"),
+    }
+}
+
+/// Whether the provider turn at `index` ran with the brief of stage `stage` (its unfilled
+/// brief, which only that step carries).
+fn turn_ran(seen: &Mutex<Vec<String>>, index: usize, stage: &str) -> bool {
+    let brief = format!("Unfilled brief of {stage}.");
+    seen.lock()
+        .unwrap()
+        .get(index)
+        .is_some_and(|input| input.contains(&brief))
+}
+
 /// Starts `p` as Desktop starts a run it can run engine 9 on: v2, with its capabilities
 /// (`calls_and_fill` among them) and a run context.
 async fn start_v2(
@@ -158,32 +177,38 @@ async fn start_v2(
     exec: Arc<DaemonExecutor>,
 ) -> Value {
     // A hand-off start runs on the full Brain, which a paid seat reaches.
-    w.svc
-        .set_session(serde_json::from_value(json!({"seat_jwt": SEAT, "seat_tier": "pro"})).unwrap())
-        .await
-        .unwrap();
-    w.svc
-        .register_device(tamma_brain_client::RegisterParams { label: None })
-        .await
-        .unwrap();
+    let pro = serde_json::from_value(json!({"seat_jwt": SEAT, "seat_tier": "pro"})).unwrap();
+    ok(w.svc.set_session(pro).await, "signing in as a pro seat");
+    ok(
+        w.svc
+            .register_device(tamma_brain_client::RegisterParams { label: None })
+            .await,
+        "registering the device on the full Brain",
+    );
     let context = tamma_brain_client::protocol::RunContext {
-        device_id: w.svc.device_id().unwrap(),
+        device_id: w.svc.device_id().expect("a registered device"),
         thread_id: "thread-made-up-e9".into(),
         project_id: None,
         request_id: None,
         origin: tamma_brain_client::protocol::RunOrigin::Chat,
     };
-    let out = w.svc.run_in_context(p, context, exec).await.unwrap();
+    let out = ok(w.svc.run_in_context(p, context, exec).await, "the v2 start");
     let start = bodies(w, "/v1/workflows/start");
-    assert_eq!(start[0]["protocol_version"], "v2", "{}", start[0]);
+    assert!(start.len() == 1, "expected one start request");
+    assert!(
+        start[0]["protocol_version"] == "v2",
+        "the start is not protocol v2"
+    );
     assert!(
         start[0]["capabilities"]
             .as_array()
             .is_some_and(|c| c.iter().any(|v| v == "calls_and_fill")),
-        "{}",
-        start[0]
+        "the start does not declare calls_and_fill"
     );
-    assert_eq!(start[0]["inputs"], json!({"size": "large"}));
+    assert!(
+        start[0]["inputs"] == json!({"size": "large"}),
+        "the start does not carry the run input"
+    );
     out
 }
 
@@ -205,20 +230,24 @@ async fn until_pending(svc: &BrainService, run_id: &str) -> Value {
     panic!("the run never showed its wait");
 }
 
-async fn until_status(svc: &BrainService, run_id: &str, want: &str) -> Value {
-    let mut last = Value::Null;
+fn status_of(svc: &BrainService, run_id: &str) -> String {
+    let v = ok(
+        svc.run_status(RunIdParams {
+            run_id: run_id.to_owned(),
+        }),
+        "reading the run's status",
+    );
+    v["status"].as_str().unwrap_or_default().to_owned()
+}
+
+async fn until_status(svc: &BrainService, run_id: &str, want: &str) {
     for _ in 0..400 {
-        last = svc
-            .run_status(RunIdParams {
-                run_id: run_id.to_owned(),
-            })
-            .unwrap();
-        if last["status"] == want {
-            return last;
+        if status_of(svc, run_id) == want {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("the run never reached {want}: {last}");
+    panic!("the run never reached the expected status");
 }
 
 fn respond(run_id: &str, wait_id: &str, choice: &str) -> tamma_brain_client::RunRespondParams {
@@ -227,6 +256,35 @@ fn respond(run_id: &str, wait_id: &str, choice: &str) -> tamma_brain_client::Run
                                   "answered_by": "user"}),
     )
     .unwrap()
+}
+
+/// None of `local` (text filled or read on this computer) is in any request to the server.
+fn nothing_local_on_the_wire(w: &World, local: &[&str]) {
+    let wire = serde_json::to_string(&w.mock.request_bodies()).unwrap();
+    for (i, text) in local.iter().enumerate() {
+        assert!(!wire.contains(text), "local text #{i} reached the server");
+    }
+}
+
+/// The one answer the server received: `(wait_id, choice, answered_by, reason_code)`, each
+/// `None` when absent.
+fn the_answer(w: &World) -> [Option<String>; 4] {
+    let answers = bodies(w, "/v1/workflows/respond");
+    assert!(
+        answers.len() == 1,
+        "expected exactly one answer to the server"
+    );
+    let field = |k: &str| answers[0][k].as_str().map(str::to_owned);
+    [
+        field("wait_id"),
+        field("choice"),
+        field("answered_by"),
+        field("reason_code"),
+    ]
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_owned())
 }
 
 // ── A. brief_fill, after_calls and filled tracker params ──────────────────────────────────
@@ -267,60 +325,69 @@ async fn brief_fill_after_calls_and_filled_file_issue_params_run_through_the_dri
 
     let exec = w.executor("acme/app#9");
     let out = start_v2(&w, start_params("made-up-e9-fill", true), exec).await;
-    assert_eq!(out["outcome"], "completed", "{out}");
+    assert!(out["outcome"] == "completed", "the run did not complete");
 
     // The model got the filled brief, not the template.
     let inputs = seen.lock().unwrap().clone();
-    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert!(inputs.len() == 2, "expected two provider turns");
     assert!(
         inputs[1].contains("Build the widget in 3 files for large."),
-        "{}",
-        inputs[1]
+        "the build turn did not get the filled brief"
     );
-    assert!(!inputs[1].contains("{plan.files}") && !inputs[1].contains("Unfilled brief"));
+    assert!(
+        !inputs[1].contains("{plan.files}") && !inputs[1].contains("Unfilled brief"),
+        "the build turn got the template or the unfilled brief"
+    );
 
     // Both trailing calls ran, in order, with their params filled on this computer.
     let creates = w.issues.creates();
-    assert_eq!(creates.len(), 2, "{creates:?}");
-    assert_eq!(creates[0].issue.title, "Follow up: Tidy the parser");
+    assert!(creates.len() == 2, "expected two filed issues");
+    assert!(
+        creates[0].issue.title == "Follow up: Tidy the parser",
+        "first issue title not filled"
+    );
     assert!(
         creates[0].issue.body.starts_with("Made 3 files for large."),
-        "{}",
-        creates[0].issue.body
+        "first issue body not filled"
     );
-    assert_eq!(creates[1].issue.title, "Second made-up follow-up");
-    assert!(creates[1]
-        .issue
-        .body
-        .starts_with("Check the 3 files again."));
+    assert!(
+        creates[1].issue.title == "Second made-up follow-up",
+        "second issue title changed"
+    );
+    assert!(
+        creates[1]
+            .issue
+            .body
+            .starts_with("Check the 3 files again."),
+        "second issue body not filled"
+    );
 
-    // The receipt reports each trailing call by position.
+    // The receipt reports each trailing call by position, and only the build step has `calls`.
     let receipts = w.mock.receipts();
-    let build_receipt = receipts
+    let with_calls: Vec<&Value> = receipts
         .iter()
-        .find(|r| r.get("calls").is_some())
-        .unwrap_or_else(|| panic!("no receipt with calls: {receipts:?}"));
-    assert_eq!(build_receipt["status"], "succeeded", "{build_receipt}");
-    assert_eq!(
-        build_receipt["calls"],
-        json!([{"id": "call-0", "status": "done"}, {"id": "call-1", "status": "done"}])
+        .filter(|r| r.get("calls").is_some())
+        .collect();
+    assert!(with_calls.len() == 1, "expected one receipt with calls");
+    assert!(
+        with_calls[0]["status"] == "succeeded",
+        "the build receipt did not succeed"
     );
-    // Only the build step carries `calls`.
-    assert_eq!(
-        receipts.iter().filter(|r| r.get("calls").is_some()).count(),
-        1
+    assert!(
+        with_calls[0]["calls"]
+            == json!([{"id": "call-0", "status": "done"}, {"id": "call-1", "status": "done"}]),
+        "the build receipt's calls are not call-0 and call-1 done"
     );
 
-    // Filled text stayed here: no request to the server carries it.
-    let wire = serde_json::to_string(&w.mock.request_bodies()).unwrap();
-    for local in [
-        "Tidy the parser",
-        "Build the widget in 3",
-        "Made 3 files",
-        "large.",
-    ] {
-        assert!(!wire.contains(local), "{local} reached the server");
-    }
+    nothing_local_on_the_wire(
+        &w,
+        &[
+            "Tidy the parser",
+            "Build the widget in 3",
+            "Made 3 files",
+            "large.",
+        ],
+    );
 }
 
 /// The server refuses an engine 9 flow (`422 client_update_required`) unless the start
@@ -333,19 +400,21 @@ async fn a_plain_start_declares_calls_and_fill() {
     let w = world().await;
     w.mock
         .set_playbook_directives("made-up-e9-caps", vec![plan_step()]);
-    let _seen = script_turns(&w, &[PLAN_REPLY]);
+    let _turns = script_turns(&w, &[PLAN_REPLY]);
     let exec = w.executor("acme/app#10");
-    w.svc
-        .run_from_chat(start_params("made-up-e9-caps", true), exec)
-        .await
-        .unwrap();
+    ok(
+        w.svc
+            .run_from_chat(start_params("made-up-e9-caps", true), exec)
+            .await,
+        "the plain start",
+    );
     let start = bodies(&w, "/v1/workflows/start");
-    let caps = &start[0]["capabilities"];
+    assert!(start.len() == 1, "expected one start request");
     assert!(
-        caps.as_array()
+        start[0]["capabilities"]
+            .as_array()
             .is_some_and(|c| c.iter().any(|v| v == "calls_and_fill")),
-        "start body: {}",
-        start[0]
+        "the plain start does not declare calls_and_fill"
     );
 }
 
@@ -364,7 +433,7 @@ async fn a_filled_wait_shows_the_filled_question_and_earlier_questions_then_goes
         .set_playbook_directives("made-up-e9-wait", vec![plan_step(), after]);
     w.mock
         .set_playbook_waits("made-up-e9-wait", vec![("plan", ask)]);
-    let _seen = script_turns(&w, &[PLAN_REPLY, "Tidied."]);
+    let seen = script_turns(&w, &[PLAN_REPLY, "Tidied."]);
 
     let exec = w.executor("acme/app#11");
     let started = start_v2(&w, start_params("made-up-e9-wait", false), exec).await;
@@ -372,41 +441,50 @@ async fn a_filled_wait_shows_the_filled_question_and_earlier_questions_then_goes
 
     // The card: the filled question, then the earlier stage's questions, deduplicated.
     let card = until_pending(&w.svc, &run_id).await;
-    assert_eq!(card["wait_id"], "wait-filled");
-    assert_eq!(
-        card["question"], "Tidy 3 files for large?\n\n- Keep the old API?\n- Split the module?",
-        "{card}"
+    assert!(
+        card["wait_id"] == "wait-filled",
+        "the card is not the filled wait"
+    );
+    assert!(
+        card["question"] == "Tidy 3 files for large?\n\n- Keep the old API?\n- Split the module?",
+        "the card's question is not the filled question with the earlier questions"
     );
     let options: Vec<&str> = card["options"]
         .as_array()
-        .unwrap()
-        .iter()
-        .map(|o| o["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(options, ["yes", "no"]);
+        .map(|o| o.iter().filter_map(|o| o["id"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(options == ["yes", "no"], "the card's options changed");
+    assert!(
+        !turn_ran(&seen, 1, "tidy"),
+        "the next step ran before the answer"
+    );
 
-    w.svc
-        .run_respond(respond(&run_id, "wait-filled", "yes"))
-        .await
-        .unwrap();
+    ok(
+        w.svc
+            .run_respond(respond(&run_id, "wait-filled", "yes"))
+            .await,
+        "answering the wait",
+    );
     until_status(&w.svc, &run_id, "completed").await;
+    assert!(
+        turn_ran(&seen, 1, "tidy"),
+        "the step after the answer did not run"
+    );
 
     // The answer reached the server as ids only; no filled text left this computer.
-    let answers = bodies(&w, "/v1/workflows/respond");
-    assert_eq!(answers.len(), 1, "{answers:?}");
-    assert_eq!(answers[0]["wait_id"], "wait-filled");
-    assert_eq!(answers[0]["choice"], "yes");
-    assert_eq!(answers[0]["answered_by"], "user");
-    assert!(answers[0].get("reason_code").is_none_or(Value::is_null));
-    let wire = serde_json::to_string(&w.mock.request_bodies()).unwrap();
-    for local in [
-        "Tidy 3 files",
-        "Keep the old API",
-        "Split the module",
-        "Tidy the parser",
-    ] {
-        assert!(!wire.contains(local), "{local} reached the server");
-    }
+    assert!(
+        the_answer(&w) == [some("wait-filled"), some("yes"), some("user"), None],
+        "the answer is not wait-filled / yes / user without a reason_code"
+    );
+    nothing_local_on_the_wire(
+        &w,
+        &[
+            "Tidy 3 files",
+            "Keep the old API",
+            "Split the module",
+            "Tidy the parser",
+        ],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -420,17 +498,25 @@ async fn a_wait_whose_fill_has_no_stage_output_is_answered_not_shown() {
         .set_playbook_directives("made-up-e9-unfilled", vec![plan_step(), after]);
     w.mock
         .set_playbook_waits("made-up-e9-unfilled", vec![("plan", ask)]);
-    let _seen = script_turns(&w, &[PLAN_REPLY, "Tidied."]);
+    let seen = script_turns(&w, &[PLAN_REPLY, "Tidied."]);
 
     let exec = w.executor("acme/app#12");
     let out = start_v2(&w, start_params("made-up-e9-unfilled", true), exec).await;
-    assert_eq!(out["outcome"], "completed", "{out}");
-    let answers = bodies(&w, "/v1/workflows/respond");
-    assert_eq!(answers.len(), 1, "{answers:?}");
-    assert_eq!(answers[0]["wait_id"], "wait-unfillable");
-    assert_eq!(answers[0]["answered_by"], "auto");
-    assert_eq!(answers[0]["reason_code"], "missing_stage_output");
-    assert!(answers[0].get("choice").is_none_or(Value::is_null));
+    assert!(out["outcome"] == "completed", "the run did not complete");
+    assert!(
+        the_answer(&w)
+            == [
+                some("wait-unfillable"),
+                None,
+                some("auto"),
+                some("missing_stage_output")
+            ],
+        "the answer is not an automatic answer_not_shown with missing_stage_output"
+    );
+    assert!(
+        turn_ran(&seen, 1, "tidy"),
+        "the step after the answer did not run"
+    );
 }
 
 // ── B. open wait ──────────────────────────────────────────────────────────────────────────
@@ -452,12 +538,12 @@ fn install_open_flow(w: &World) {
         .set_playbook_waits(OPEN_FLOW, vec![("plan", open_wait())]);
 }
 
-fn expired_events(w: &World, run_id: &str) -> Vec<Value> {
+/// Whether the server reported the run's wait expired or the run finished.
+fn closed_by_the_server(w: &World, run_id: &str) -> bool {
     w.mock
         .events(run_id)
-        .into_iter()
-        .filter(|e| e["kind"] == "run.human_wait_expired" || e["kind"] == "run.finished")
-        .collect()
+        .iter()
+        .any(|e| e["kind"] == "run.human_wait_expired" || e["kind"] == "run.finished")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -465,15 +551,21 @@ async fn an_open_wait_stays_open_across_many_event_reads_then_takes_the_answer()
     let poll = Duration::from_millis(20);
     let w = world_with_event_poll(poll).await;
     install_open_flow(&w);
-    let _seen = script_turns(&w, &[PLAN_REPLY, "Applied."]);
+    let seen = script_turns(&w, &[PLAN_REPLY, "Applied."]);
     let exec = w.executor("acme/app#13");
     let started = start_v2(&w, start_params(OPEN_FLOW, false), exec).await;
     let run_id = started["run_id"].as_str().unwrap().to_owned();
 
     let card = until_pending(&w.svc, &run_id).await;
-    assert_eq!(card["wait_id"], "wait-open");
-    assert_eq!(card["expires_at_ms"], 0, "{card}");
-    assert_eq!(card["requires_user_answer"], true, "{card}");
+    assert!(
+        card["wait_id"] == "wait-open",
+        "the card is not the open wait"
+    );
+    assert!(card["expires_at_ms"] == 0, "the open wait has a deadline");
+    assert!(
+        card["requires_user_answer"] == true,
+        "the open wait does not require a person's answer"
+    );
 
     // Many event reads later it is still open, never expired.
     let reads_before = w.mock.count("/v1/workflows/events");
@@ -482,25 +574,38 @@ async fn an_open_wait_stays_open_across_many_event_reads_then_takes_the_answer()
         w.mock.count("/v1/workflows/events") >= reads_before + 10,
         "the paused run did not keep reading its events"
     );
-    let status = w
-        .svc
-        .run_status(RunIdParams {
-            run_id: run_id.clone(),
-        })
-        .unwrap();
-    assert_eq!(status["status"], "awaiting_human", "{status}");
-    assert_eq!(pending_of(&w.svc, &run_id).await.len(), 1);
-    assert!(expired_events(&w, &run_id).is_empty());
+    assert!(
+        status_of(&w.svc, &run_id) == "awaiting_human",
+        "the run stopped waiting"
+    );
+    assert!(
+        pending_of(&w.svc, &run_id).await.len() == 1,
+        "the wait is no longer pending"
+    );
+    assert!(
+        !closed_by_the_server(&w, &run_id),
+        "the server closed the open wait"
+    );
+    assert!(
+        !turn_ran(&seen, 1, "apply"),
+        "the next step ran before the answer"
+    );
 
-    w.svc
-        .run_respond(respond(&run_id, "wait-open", "yes"))
-        .await
-        .unwrap();
+    ok(
+        w.svc
+            .run_respond(respond(&run_id, "wait-open", "yes"))
+            .await,
+        "answering the wait",
+    );
     until_status(&w.svc, &run_id, "completed").await;
-    let answers = bodies(&w, "/v1/workflows/respond");
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0]["choice"], "yes");
-    assert_eq!(answers[0]["answered_by"], "user");
+    assert!(
+        turn_ran(&seen, 1, "apply"),
+        "the step after the answer did not run"
+    );
+    assert!(
+        the_answer(&w) == [some("wait-open"), some("yes"), some("user"), None],
+        "the answer is not wait-open / yes / user"
+    );
 }
 
 /// Tamma stops (the daemon's shutdown, as at an app quit or update) while the run waits on an
@@ -511,7 +616,7 @@ async fn an_open_wait_survives_a_restart_and_takes_the_answer_after_it() {
     let poll = Duration::from_millis(20);
     let w = world_with_event_poll(poll).await;
     install_open_flow(&w);
-    let _seen = script_turns(&w, &[PLAN_REPLY, "Applied."]);
+    let seen = script_turns(&w, &[PLAN_REPLY, "Applied."]);
     let exec = w.executor("acme/app#14");
     let started = start_v2(&w, start_params(OPEN_FLOW, false), exec).await;
     let run_id = started["run_id"].as_str().unwrap().to_owned();
@@ -519,9 +624,8 @@ async fn an_open_wait_survives_a_restart_and_takes_the_answer_after_it() {
 
     // Stop.
     w.svc.shutdown(Duration::from_secs(5)).await;
-    assert_eq!(
-        w.mock.count("/v1/workflows/cancel"),
-        0,
+    assert!(
+        w.mock.count("/v1/workflows/cancel") == 0,
         "a stop must not cancel the run on the server"
     );
 
@@ -533,34 +637,41 @@ async fn an_open_wait_survives_a_restart_and_takes_the_answer_after_it() {
         None,
         tamma_core::agent_pids::AgentPidRegistry::new(),
     ));
-    let svc2 = BrainService::open(brain_config(w._dir.path(), Some(poll)), idle).unwrap();
-    svc2.configure(ConfigureParams {
-        tamma_ai_enabled: Some(true),
-        brain_url: Some(w.mock.url()),
-        engine: None,
-    })
-    .unwrap();
-    svc2.set_session(
-        serde_json::from_value(json!({"seat_jwt": SEAT, "seat_tier": "pro"})).unwrap(),
-    )
-    .await
-    .unwrap();
-
-    let after = svc2
-        .run_status(RunIdParams {
-            run_id: run_id.clone(),
-        })
-        .unwrap();
-    let pending = pending_of(&svc2, &run_id).await;
-    assert_eq!(
-        (after["status"].as_str(), pending.len()),
-        (Some("awaiting_human"), 1),
-        "after the restart: status {after}, pending {pending:?}"
+    let svc2 = ok(
+        BrainService::open(brain_config(w._dir.path(), Some(poll)), idle),
+        "opening the service again",
     );
-    assert!(expired_events(&w, &run_id).is_empty());
+    ok(
+        svc2.configure(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: Some(w.mock.url()),
+            engine: None,
+        }),
+        "configuring the service again",
+    );
+    let pro = serde_json::from_value(json!({"seat_jwt": SEAT, "seat_tier": "pro"})).unwrap();
+    ok(svc2.set_session(pro).await, "signing in again");
 
-    svc2.run_respond(respond(&run_id, "wait-open", "yes"))
-        .await
-        .unwrap();
+    assert!(
+        status_of(&svc2, &run_id) == "awaiting_human",
+        "after the restart the run is not awaiting_human"
+    );
+    assert!(
+        pending_of(&svc2, &run_id).await.len() == 1,
+        "after the restart the wait is not pending"
+    );
+    assert!(
+        !closed_by_the_server(&w, &run_id),
+        "the server closed the open wait"
+    );
+
+    ok(
+        svc2.run_respond(respond(&run_id, "wait-open", "yes")).await,
+        "answering the wait after the restart",
+    );
     until_status(&svc2, &run_id, "completed").await;
+    assert!(
+        turn_ran(&seen, 1, "apply"),
+        "the step after the answer did not run"
+    );
 }

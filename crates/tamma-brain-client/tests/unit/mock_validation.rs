@@ -252,3 +252,60 @@ fn an_unlisted_target_keeps_its_own_name() {
     assert_eq!(ids(&ran)[..3], ["fix", "check", "merge_local"]);
     assert_eq!(ran[0].role, Role::Repairer);
 }
+
+/// A start's `inputs` are refused as the server refuses them: not a string-to-string map,
+/// more than 16 entries, or a name or value that is not an id.
+#[test]
+fn start_inputs_are_refused_as_the_server_refuses_them() {
+    let ctx = Ctx {
+        ledger: SeatLedger::default(),
+        marker: Arc::new("M".into()),
+        state: Arc::new(Mutex::new(State::default())),
+    };
+    let start_with = |inputs: Value| {
+        let mut st = State::default();
+        let body = json!({"workflow_id": "made-up-flow", "issue": {"title": "t"},
+                          "protocol_version": "v2", "inputs": inputs});
+        let (status, v) = start(&ctx, &mut st, &body, true);
+        (
+            status,
+            v["code"].clone(),
+            v["message"].clone(),
+            st.runs.len(),
+        )
+    };
+    let parse = |m: &str| (400, json!("bad_request"), json!(m), 0);
+    let invalid = (400, json!("bad_request"), json!("invalid_inputs"), 0);
+    assert_eq!(
+        start_with(json!({"size": 3})),
+        parse("inputs: invalid type")
+    );
+    assert_eq!(
+        start_with(json!({"fast": true})),
+        parse("inputs: invalid type")
+    );
+    assert_eq!(start_with(json!(["size"])), parse("inputs: invalid type"));
+    assert_eq!(
+        start_with(json!("size=large")),
+        parse("inputs: invalid type")
+    );
+    assert_eq!(start_with(json!({"size": "Large"})), invalid);
+    assert_eq!(start_with(json!({"Size": "large"})), invalid);
+    assert_eq!(start_with(json!({"size": ""})), invalid);
+    assert_eq!(start_with(json!({"size": "a".repeat(33)})), invalid);
+    let seventeen: serde_json::Map<String, Value> =
+        (0..17).map(|i| (format!("k{i}"), json!("v"))).collect();
+    assert_eq!(start_with(Value::Object(seventeen)), invalid);
+
+    let sixteen: serde_json::Map<String, Value> =
+        (0..16).map(|i| (format!("k{i}"), json!("v"))).collect();
+    for ok in [
+        json!(null),
+        json!({}),
+        json!({"size": "large", "mode": "fast-path"}),
+        Value::Object(sixteen),
+    ] {
+        let (status, _, _, runs) = start_with(ok);
+        assert_eq!((status, runs), (200, 1));
+    }
+}
