@@ -15967,7 +15967,7 @@ fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
     assert_eq!(task["kind"], "escalation", "{task}");
     // Coding is turned off before the continuation the answer asks for starts.
     wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
-    respond(
+    common::respond(
         &wf,
         &task,
         "request_revision",
