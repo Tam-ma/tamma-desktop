@@ -118,12 +118,20 @@ impl From<std::io::Error> for Refused {
     }
 }
 
+/// Version requirement on the Desktop release, sitting beside `requires` in the signed index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MinDesktop {
+    Version(FlowVersion),
+    Invalid,
+}
+
 /// One published version as the index lists it.
 #[derive(Debug, Clone, PartialEq)]
 struct Listed {
     sha256: String,
     size: u64,
     requires: Value,
+    min_desktop: Option<MinDesktop>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -339,12 +347,21 @@ fn is_valid_prompt_ident(s: &str) -> bool {
         && !s.starts_with('-')
 }
 
+/// The running Desktop release version (`major.minor.patch`, ignoring any pre-release or build
+/// metadata suffix).
+pub fn current_app_version() -> FlowVersion {
+    let raw = env!("CARGO_PKG_VERSION");
+    let core = raw.split(['-', '+']).next().unwrap_or(raw);
+    FlowVersion::try_from(core.to_owned()).expect("CARGO_PKG_VERSION starts with major.minor.patch")
+}
+
 /// The saved store of one address.
 #[derive(Debug)]
 pub struct FlowStore {
     dir: PathBuf,
     channel: String,
     keys: Vec<TrustedKey>,
+    app_version: FlowVersion,
     trusted: Option<Trusted>,
     index: Option<Index>,
 }
@@ -358,11 +375,18 @@ impl FlowStore {
             dir: root.join(&hex_sha256(address.as_bytes())[..16]),
             channel: channel.to_owned(),
             keys,
+            app_version: current_app_version(),
             trusted: None,
             index: None,
         };
         store.reload();
         store
+    }
+
+    /// Overrides the Desktop release version used when evaluating `min_desktop` entries.
+    pub fn with_app_version(mut self, version: FlowVersion) -> Self {
+        self.app_version = version;
+        self
     }
 
     /// Reads and verifies the saved index again; whether it is usable. One that is not leaves
@@ -530,29 +554,57 @@ impl FlowStore {
     }
 
     fn choose_one(&self, id: &str, entry: &Entry, out: &mut Chosen) {
-        for (version, listed) in entry.versions.range(..=entry.active).rev() {
+        enum TryResult {
+            Done,
+            Skip(String),
+        }
+        let try_version = |version: FlowVersion, listed: &Listed, out: &mut Chosen| -> TryResult {
             let reason = match unmet(&listed.requires) {
                 Some(reason) => reason,
                 None => {
-                    let Some(bytes) = self.read_version(id, *version, listed) else {
+                    let Some(bytes) = self.read_version(id, version, listed) else {
                         out.loaded.downloading.insert(id.to_owned());
                         out.wanted.push(Wanted {
                             id: id.to_owned(),
-                            version: *version,
+                            version,
                             sha256: listed.sha256.clone(),
                             size: listed.size,
                         });
-                        return;
+                        return TryResult::Done;
                     };
                     out.used.insert((id.to_owned(), version.to_string()));
-                    match load_version(id, *version, &bytes) {
+                    match load_version(id, version, &bytes) {
                         Ok(flow) => {
                             out.loaded.flows.push(flow);
-                            return;
+                            return TryResult::Done;
                         }
                         Err(reason) => reason,
                     }
                 }
+            };
+            TryResult::Skip(reason)
+        };
+
+        // Primary pass (newest listed version first):
+        // - An entry with `min_desktop` fits iff `min_desktop <= self.app_version`.
+        // - An entry without `min_desktop` counts as fitting ONLY if it is `entry.active`.
+        for (version, listed) in entry.versions.iter().rev() {
+            let reason = match listed.min_desktop {
+                Some(MinDesktop::Version(min_ver)) if min_ver <= self.app_version => {
+                    match try_version(*version, listed, out) {
+                        TryResult::Done => return,
+                        TryResult::Skip(reason) => reason,
+                    }
+                }
+                Some(MinDesktop::Version(min_ver)) => {
+                    format!("it needs Tamma {min_ver} or newer")
+                }
+                Some(MinDesktop::Invalid) => "its min_desktop version is not valid".to_owned(),
+                None if *version == entry.active => match try_version(*version, listed, out) {
+                    TryResult::Done => return,
+                    TryResult::Skip(reason) => reason,
+                },
+                None => continue,
             };
             out.skipped.push(Skipped {
                 id: id.to_owned(),
@@ -560,6 +612,23 @@ impl FlowStore {
                 sha256: listed.sha256.clone(),
                 reason,
             });
+        }
+
+        // Fallback pass: when no fitting `min_desktop` version or `active` version could run,
+        // fall back through older versions below `active` that omit `min_desktop`, as before.
+        for (version, listed) in entry.versions.range(..entry.active).rev() {
+            if listed.min_desktop.is_some() {
+                continue;
+            }
+            match try_version(*version, listed, out) {
+                TryResult::Done => return,
+                TryResult::Skip(reason) => out.skipped.push(Skipped {
+                    id: id.to_owned(),
+                    version: *version,
+                    sha256: listed.sha256.clone(),
+                    reason,
+                }),
+            }
         }
         out.loaded.broken.push(Broken {
             id: id.to_owned(),
@@ -806,12 +875,21 @@ fn entry(id: &str, e: &Value) -> Option<Entry> {
         if v["path"] != version_path(id, number).as_str() || !v["requires"].is_object() {
             return None;
         }
+        let min_desktop = match v.get("min_desktop") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match FlowVersion::try_from(s.clone()) {
+                Ok(ver) => Some(MinDesktop::Version(ver)),
+                Err(_) => Some(MinDesktop::Invalid),
+            },
+            Some(_) => Some(MinDesktop::Invalid),
+        };
         versions.insert(
             number,
             Listed {
                 sha256: v["sha256"].as_str()?.to_owned(),
                 size: v["size"].as_u64()?,
                 requires: v["requires"].clone(),
+                min_desktop,
             },
         );
     }

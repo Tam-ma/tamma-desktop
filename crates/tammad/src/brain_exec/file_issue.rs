@@ -14,11 +14,64 @@
 //!   `file_issue.no_token`, `file_issue.failed`); the tracker's message stays here.
 //! * Filing never touches the worktree, so the reviewed change is still the one delivered.
 
+use serde_json::Value;
 use tamma_brain_client::protocol::{file_issue, ActionOutcome, FileIssueCall, FiledIssue};
 use tamma_brain_client::{CallOutcome, StepContext};
-use tamma_workflows::deferred_issue::{command_id, DeferredIssue, Filing};
+use tamma_workflows::deferred_issue::{command_id, DeferredIssue, Filing, TrackerFileIssue};
 
 use super::DaemonExecutor;
+
+/// Validates and parses Engine 12 `tracker_action` (`action: "file_issue"`) parameters.
+///
+/// Requires an object with `title` (1..=200 chars), `body` (1..=4,000 chars), and optional
+/// `labels` from `tech-debt`, `known-issue`, `tamma:p0`..`tamma:p3` (no unknown keys, no
+/// duplicates). Returns the scrubbed [`TrackerFileIssue`] ready for approval display and filing.
+pub(super) fn parse_tracker_file_issue_params(
+    params: Option<&Value>,
+) -> Result<TrackerFileIssue, &'static str> {
+    let Some(map) = params.and_then(Value::as_object) else {
+        return Err("file_issue.invalid_call");
+    };
+    if map
+        .keys()
+        .any(|k| !matches!(k.as_str(), "title" | "body" | "labels"))
+    {
+        return Err("file_issue.invalid_call");
+    }
+    let Some(title) = map.get("title").and_then(Value::as_str) else {
+        return Err("file_issue.invalid_call");
+    };
+    let Some(body) = map.get("body").and_then(Value::as_str) else {
+        return Err("file_issue.invalid_call");
+    };
+    let labels = match map.get("labels") {
+        None => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err("file_issue.invalid_call");
+                };
+                out.push(s.to_owned());
+            }
+            out
+        }
+        Some(_) => return Err("file_issue.invalid_call"),
+    };
+    let raw = TrackerFileIssue {
+        title: title.to_owned(),
+        body: body.to_owned(),
+        labels,
+    };
+    if !raw.is_valid() {
+        return Err("file_issue.invalid_call");
+    }
+    let scrubbed = raw.scrubbed();
+    if !scrubbed.is_valid() {
+        return Err("file_issue.invalid_call");
+    }
+    Ok(scrubbed)
+}
 
 /// The deferral the call carries, in the filing module's terms, scrubbed for posting.
 pub(crate) fn deferred_issue(call: &FileIssueCall) -> DeferredIssue {

@@ -38,6 +38,7 @@ struct ContractFixture {
     cell_errors: Vec<CellErrorExample>,
     start_requests: Vec<Value>,
     lite: LiteSection,
+    full: FullSection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +51,12 @@ struct CellErrorExample {
 struct LiteSection {
     workflow_catalog: Value,
     start_run_response: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct FullSection {
+    workflow_catalog: Value,
+    cell_start_response: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -461,4 +468,63 @@ fn lite_catalog_and_start_run_response_round_trip_verbatim() {
         serde_json::to_value(&started).unwrap(),
         f.lite.start_run_response
     );
+}
+
+#[test]
+fn full_catalog_and_cell_start_response_match_contract() {
+    use tamma_brain_client::protocol::WorkflowCatalogTier;
+
+    let f = load_fixture();
+    let catalog: WorkflowCatalogResponse = serde_json::from_value(f.full.workflow_catalog.clone())
+        .expect("parse full.workflow_catalog");
+    assert_eq!(
+        serde_json::to_value(&catalog).unwrap(),
+        f.full.workflow_catalog
+    );
+    assert_eq!(catalog.pack_version.as_deref(), Some("tamma-elsa@1.0.0"));
+    assert_eq!(catalog.workflows.len(), 2);
+    assert_eq!(catalog.workflows[0].id, "sample-review");
+    assert_eq!(catalog.workflows[0].tier, WorkflowCatalogTier::Full);
+    assert!(!catalog.workflows[0].delivers_changes);
+    assert!(!catalog.workflows[0].available);
+    assert!(catalog.workflows[0].unavailable_reason.is_some());
+    assert_eq!(catalog.workflows[1].id, "sample-tidy");
+    assert_eq!(catalog.workflows[1].tier, WorkflowCatalogTier::Full);
+    assert!(catalog.workflows[1].delivers_changes);
+    assert!(catalog.workflows[1].available);
+
+    // Cell start answer carries `delivers_changes` and a cell `execute` step body that the
+    // gateway projects into Desktop's `StepDirective` (renaming `brief` -> `compiled_brief` and
+    // attaching envelope fields).
+    assert_eq!(
+        f.full.cell_start_response["delivers_changes"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        f.full.cell_start_response["decision"]["kind"].as_str(),
+        Some("execute")
+    );
+    let mut projected = f.full.cell_start_response["decision"]["body"].clone();
+    let obj = projected.as_object_mut().unwrap();
+    let brief = obj.remove("brief").expect("cell start step has brief");
+    obj.insert("compiled_brief".into(), brief);
+    obj.insert("step_id".into(), json!("step-cell-start"));
+    obj.insert("step_seq".into(), json!(1));
+    obj.insert(
+        "pack_version".into(),
+        f.full.cell_start_response["pack_version"].clone(),
+    );
+    obj.insert(
+        "workflow_version".into(),
+        f.full.cell_start_response["workflow_version"].clone(),
+    );
+    obj.insert(
+        "directive_hash".into(),
+        json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    );
+    obj.insert("expires_at_ms".into(), json!(1_800_000_000_000_u64));
+    obj.insert("watermark_id".into(), json!("wm-sample"));
+    let step: StepDirective =
+        serde_json::from_value(projected.clone()).expect("parse projected cell start step");
+    assert_eq!(serde_json::to_value(&step).unwrap(), projected);
 }

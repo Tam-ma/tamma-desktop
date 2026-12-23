@@ -1073,6 +1073,7 @@ impl DevBackend for RecoveryDevBackend {
                     brain_role: None,
                     file_issue: None,
                     reads_stages: Vec::new(),
+                    step_meta: None,
                 },
             })
         } else {
@@ -1777,6 +1778,7 @@ impl DevBackend for PersistentUnknownInstanceDevBackend {
                 brain_role: None,
                 file_issue: None,
                 reads_stages: Vec::new(),
+                step_meta: None,
             },
         })
     }

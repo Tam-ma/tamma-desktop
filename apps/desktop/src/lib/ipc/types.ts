@@ -265,6 +265,8 @@ export interface MessageItem {
   brainRunId?: string | null;
   /** Generated run.fixing notice. Keep the source text for locale changes. */
   repairNotice?: boolean;
+  /** True when the notice tells the person Tamma needs an update (shows Update button). */
+  updateRequired?: boolean;
   id: string;
   role: "user" | "orc" | "system";
   author: string;

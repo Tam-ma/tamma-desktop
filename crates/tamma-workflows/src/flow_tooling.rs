@@ -46,6 +46,7 @@ const SCHEMA_TEXT: &str = include_str!("../flows/shared-flow.schema.json");
 /// [`TRIGGERS`]. A definition must declare at least the highest one it uses.
 const FEATURES: &[(&str, u32)] = &[
     ("kind:action", 1),
+    ("kind:model", 3),
     ("action:repos.find", 1),
     ("action:repos.record", 1),
     ("action:repos.report", 1),
@@ -64,8 +65,12 @@ const FEATURES: &[(&str, u32)] = &[
     ("action:status.reconcile", 2),
     ("action:status.answer", 2),
     ("action:status.fix_stale", 2),
+    ("action:verify_gate", 3),
     ("field:deliverable", 2),
     ("field:needs_project_folder", 2),
+    ("field:bounds", 3),
+    ("field:stage.when", 3),
+    ("field:stage.on", 3),
     ("trigger_option:each_start_runs", 2),
 ];
 
@@ -224,7 +229,23 @@ const INPUTS: &[(&str, Inputs)] = &[
     ("worktree.status", status_inputs),
     ("worktree.reuse", reuse_inputs),
     ("worktree.create", create_inputs),
+    ("verify_gate", verify_gate_inputs),
 ];
+
+fn verify_gate_inputs() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "checks": {
+                "type": "array",
+                "maxItems": 16,
+                "items": { "enum": ["test", "tests", "lint", "build"] },
+                "description": "Which confirmed project checks to run (defaults to test + lint when omitted)."
+            }
+        }
+    })
+}
 
 fn empty_inputs() -> Value {
     json!({"type": "object", "additionalProperties": false})
@@ -634,6 +655,7 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
             .map(|_| "field:deliverable".to_owned()),
         doc.get("needs_project_folder")
             .map(|_| "field:needs_project_folder".to_owned()),
+        doc.get("bounds").map(|_| "field:bounds".to_owned()),
     ];
     let trigger_opts = doc["triggers"]
         .as_object()
@@ -647,6 +669,8 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
             [
                 s["kind"].as_str().map(|k| format!("kind:{k}")),
                 s["action"].as_str().map(|a| format!("action:{a}")),
+                s.get("when").map(|_| "field:stage.when".to_owned()),
+                s.get("on").map(|_| "field:stage.on".to_owned()),
             ]
         })
         .flatten()
@@ -891,6 +915,9 @@ pub fn needed_bump(old: &SharedFlow, new: &SharedFlow) -> Bump {
                 crate::engine::StageDef::Action {
                     stage_id, action, ..
                 } => Some((stage_id.clone(), action.clone())),
+                crate::engine::StageDef::Model { stage_id, role, .. } => {
+                    Some((stage_id.clone(), format!("model:{role}")))
+                }
                 _ => None,
             })
             .collect()
@@ -1322,14 +1349,49 @@ pub fn read_definition_for_engine(
     let stages = doc["stages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut started: Vec<(String, String)> = Vec::new();
     let mut step_ids = BTreeSet::new();
+    let (max_steps_cap, max_rounds_cap, max_review_cap, max_attempts_cap) =
+        shared_flows::FLOW_BOUNDS_CEILINGS;
+    if let Some(bounds) = doc.get("bounds").and_then(Value::as_object) {
+        for (field, cap) in [
+            ("max_steps", max_steps_cap),
+            ("max_rounds", max_rounds_cap),
+            ("max_review_rounds", max_review_cap),
+        ] {
+            if bounds
+                .get(field)
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v > cap as u64)
+            {
+                out.push(problem(
+                    "floor",
+                    Some(format!("/bounds/{field}")),
+                    Some(format!("<={cap}")),
+                ));
+            }
+        }
+    }
     for (i, stage) in stages.iter().enumerate() {
-        let action = stage["action"].as_str().unwrap_or_default();
-        let params = &stage["params"];
-        let base = format!("/stages/{i}/params");
         if !step_ids.insert(stage["stage_id"].as_str()) {
             let at = format!("/stages/{i}/stage_id");
             out.push(problem("step_twice", Some(at), None));
         }
+        if stage["kind"].as_str() == Some("model") {
+            if stage
+                .get("max_attempts")
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v > max_attempts_cap as u64)
+            {
+                out.push(problem(
+                    "floor",
+                    Some(format!("/stages/{i}/max_attempts")),
+                    Some(format!("<={max_attempts_cap}")),
+                ));
+            }
+            continue;
+        }
+        let action = stage["action"].as_str().unwrap_or_default();
+        let params = &stage["params"];
+        let base = format!("/stages/{i}/params");
         if let Some(flow) = params["flow"].as_str() {
             started.push((flow.to_owned(), format!("{base}/flow")));
         }
@@ -1436,12 +1498,15 @@ fn check_file(file: &mut File, bytes: &[u8], features: &BTreeMap<String, u32>) -
             needs: None,
         })]
     };
-    if shared_flows::built_in(&file.id) {
+    if shared_flows::built_in(&file.id) && !shared_flows::is_store_owned_devrun(&file.id) {
         return only("built_in");
     }
     let Ok(doc) = parse_json(bytes) else {
         return only("json");
     };
+    if shared_flows::built_in_for(&file.id, shared_flows::doc_has_model_stages(&doc)) {
+        return only("built_in");
+    }
     if doc["id"].as_str() != Some(file.id.as_str())
         || doc["version"].as_str() != Some(file.version.to_string().as_str())
     {

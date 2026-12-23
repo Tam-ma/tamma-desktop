@@ -501,6 +501,7 @@ impl State {
                 brain_role: None,
                 file_issue: None,
                 reads_stages: self.sent_back_by.iter().cloned().collect(),
+                step_meta: None,
             },
         }
     }
