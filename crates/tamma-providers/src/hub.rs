@@ -4339,6 +4339,7 @@ impl HubState {
                                             "from": from.instance_id, "to": to.instance_id,
                                             "reason": reason.wire(), "kind": reason, "task": e.task,
                                             "workflowId": wf, "model": to.model,
+                                            "role": crate::roles::recorded_role(e.role.as_deref()),
                                         }),
                                     )
                                     .tag(ev::TAG_WORKFLOW, wf)

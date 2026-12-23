@@ -619,6 +619,8 @@ export const ar: Record<MessageKey, string> = {
   "providerHealth.chat.toolsBack": "عادت أدوات Tamma تصل إلى {account}.",
   "providerHealth.chat.useMeanwhile": "{what}؛ سأستخدم {to} في الأثناء.",
   "providerHealth.chat.useUntilBack": "{what}؛ سأستخدم {to} حتى يعود.",
+  "providerHealth.chat.useMeanwhileRole": "{what}؛ سأستخدم {to} لخطوات {role} في الأثناء.",
+  "providerHealth.chat.useUntilBackRole": "{what}؛ سأستخدم {to} لخطوات {role} حتى يعود.",
   "providerHealth.chat.useAnotherReady": "{what}؛ سأستخدم حسابًا آخر جاهزًا إن احتاج العمل إليه.",
   "providerHealth.chat.noFallback": "{what}، ولا يوجد حساب آخر جاهز في الترتيب، لذا ينتظر العمل حتى يعود. يمكنك تسجيل الدخول إلى حساب آخر من الإعدادات ← حسابات الذكاء الاصطناعي.",
   "providerHealth.chat.noFallbackSignIn": "{what}، ولا يوجد حساب آخر جاهز في الترتيب، لذا ينتظر العمل حتى تسجّل الدخول مجددًا (الإعدادات ← حسابات الذكاء الاصطناعي).",

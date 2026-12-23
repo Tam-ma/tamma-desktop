@@ -16,5 +16,12 @@ In benchmark run s1 (orch-claude-opus), the chat said "kimi-code needs sign-in; 
 - The notice store dedupes on the last state per account, and restarts restore the issue from that state. A new notice about an account with an issue must keep the issue readable in its state, or "back" is lost after a restart.
 - Notices stored with the old `fallback` field are still rendered from the event log. The Desktop treats that field as "another account is ready" and never shows the name.
 
+- Running out of usage never sends `FAILOVER_SWITCHED`: the hub sends `QUOTA_EXHAUSTED` and `QUOTA_FELL_BACK`, and routing that passes over a used-up account sends only `QUOTA_FELL_BACK`. The notifier ignored it until review found that.
+- A move belongs to one role's ranking. Reviewer and developer turns can move to different accounts on every turn, so moves are deduped per account and role, against the last posted destination (A → B → A tells the return to A).
+- A move queued before the first chat must be checked again before it is posted. The retries were posted before the batch looked at accounts again, so a recovered account still got "needs sign-in … meanwhile".
+- A Rust closure is not generic: one `spec` closure used for `RegisterSpec`, `ChainSetSpec` and `TurnSpec` does not compile.
+- CodeQL counts a test's assert message that prints notice text or payloads as cleartext logging.
+
 ## Keep doing
-- Put an account in a chat message only when an event says work actually ran there, and take the model from that event.
+- Put an account in a chat message only when an event says work actually ran there, and take the model and role from that event.
+- Feed the hub's real events through `signals()` and `decide()` in component tests. A hand-built `Signal` hid the missing `QUOTA_FELL_BACK` mapping.

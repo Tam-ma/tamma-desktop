@@ -564,6 +564,8 @@ export const en = {
   "providerHealth.chat.toolsBack": "Tamma's tools reach {account} again.",
   "providerHealth.chat.useMeanwhile": "{what}; I'll use {to} meanwhile.",
   "providerHealth.chat.useUntilBack": "{what}; I'll use {to} until it's back.",
+  "providerHealth.chat.useMeanwhileRole": "{what}; I'll use {to} for {role} steps meanwhile.",
+  "providerHealth.chat.useUntilBackRole": "{what}; I'll use {to} for {role} steps until it's back.",
   "providerHealth.chat.useAnotherReady": "{what}; I'll use another ready account if work needs one.",
   "providerHealth.chat.noFallback": "{what}, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts.",
   "providerHealth.chat.noFallbackSignIn": "{what}, and no other ranked account is ready, so work waits until you sign in again (Settings → AI accounts).",

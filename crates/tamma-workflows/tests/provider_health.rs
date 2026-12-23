@@ -10,7 +10,7 @@ use common::Harness;
 use serde_json::json;
 use tamma_providers::health::{AccountHealth, HealthIssue, NamedAccount};
 use tamma_workflows::ports::ChatReply;
-use tamma_workflows::provider_health::ProviderNotice;
+use tamma_workflows::provider_health::{ProviderNotice, WorkStop};
 use tamma_workflows::Workflows;
 
 fn named(id: &str) -> NamedAccount {
@@ -75,9 +75,13 @@ fn the_notice_goes_to_the_chat_the_person_last_used_and_names_where_work_moved()
     chat(&h, &wf, "proj-now");
     let id = wf
         .post_provider_notice(&ProviderNotice::MovedOff {
-            health: kimi_out(),
+            account: named("kimi-code"),
+            issue: WorkStop::Out,
+            code: None,
+            resets_at_ms: Some(1_797_620_400_000),
             to: named("claude-msd"),
             model: "sonnet".into(),
+            role: "reviewer".into(),
         })
         .unwrap()
         .expect("posted");
@@ -89,14 +93,15 @@ fn the_notice_goes_to_the_chat_the_person_last_used_and_names_where_work_moved()
     assert_eq!(m["messageId"], id.as_str());
     assert_eq!(
         m["text"],
-        "kimi-code is out until Dec 18 19:00; I'll use claude-msd (sonnet) meanwhile."
+        "kimi-code is out until Dec 18 19:00; I'll use claude-msd (sonnet) for reviewer steps meanwhile."
     );
     assert_eq!(m["providerHealth"]["event"], "out");
     assert_eq!(m["providerHealth"]["to"]["accountId"], "claude-msd");
     assert_eq!(m["providerHealth"]["toModel"], "sonnet");
+    assert_eq!(m["providerHealth"]["role"], "reviewer");
     assert_eq!(
         wf.provider_notice_last("KIMI-CODE").unwrap().as_deref(),
-        Some("out:moved:claude-msd:sonnet")
+        Some("out:moved:reviewer:claude-msd:sonnet")
     );
 }
 

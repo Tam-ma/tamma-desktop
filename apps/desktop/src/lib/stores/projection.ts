@@ -357,8 +357,13 @@ export function providerHealthText(v: unknown): string | null {
           : i18n.t(`providerHealth.chat.${issue}`, { account });
     if (movedTo) {
       const to = movedModel ? `${movedTo} (${movedModel})` : movedTo;
-      const key = issue === "out" && resetsAt === null ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile";
-      return i18n.t(key, { what, to });
+      // Each role has its own ranking: the move is for that role's steps.
+      const role = str(h, "role");
+      const untilBack = issue === "out" && resetsAt === null;
+      if (role) {
+        return i18n.t(untilBack ? "providerHealth.chat.useUntilBackRole" : "providerHealth.chat.useMeanwhileRole", { what, to, role });
+      }
+      return i18n.t(untilBack ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile", { what, to });
     }
     // Notices stored before 0.1.71 carry a guessed `fallback` account: it is not named.
     const otherReady = h["otherReady"] === true || healthAccount(h["fallback"]) !== null;

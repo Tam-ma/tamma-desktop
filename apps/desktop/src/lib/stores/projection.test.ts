@@ -774,7 +774,7 @@ describe("live projection", () => {
     applyStoredEvents(
       s,
       [
-        notice("m-out", { event: "out", account: kimi, resetsAt: resets, to: claude, toModel: "sonnet" }),
+        notice("m-out", { event: "out", account: kimi, resetsAt: resets, to: claude, toModel: "sonnet", role: "reviewer" }),
         notice("m-sign", { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "codex" }, otherReady: true }),
         notice("m-down", { event: "unreachable", account: { accountId: "gemini", provider: "Gemini", account: "Ultra" }, otherReady: false }),
         notice("m-back", { event: "back", account: kimi, switchedBack: true }),
@@ -785,7 +785,7 @@ describe("live projection", () => {
       fx,
     );
     const texts = (s.threads["shop"] ?? []).flatMap((i) => (i.kind === "message" && i.role === "orc" ? [i.text] : []));
-    expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd (sonnet) meanwhile.");
+    expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd (sonnet) for reviewer steps meanwhile.");
     expect(texts.slice(1)).toEqual([
       "codex needs sign-in; I'll use another ready account if work needs one.",
       "Gemini Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts.",

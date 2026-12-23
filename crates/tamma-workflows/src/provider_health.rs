@@ -27,12 +27,19 @@ pub enum ProviderNotice {
     /// The account has an issue. No account is named: which one takes a turn depends on its
     /// role and ranking, so it is named once work really moves ([`Self::MovedOff`]).
     Issue(AccountHealth),
-    /// The account has an issue and Tamma moved its work to `to`, running `model` (empty: the
-    /// account's default model). Reported as the issue's state, so a restart still knows it.
+    /// The account has an issue that stops work, and Tamma moved its `role` work to `to`,
+    /// running `model` (empty: that account's default model). Its state starts with the issue,
+    /// so a restart still knows it.
     MovedOff {
-        health: AccountHealth,
+        account: NamedAccount,
+        issue: WorkStop,
+        /// Why a [`WorkStop::CannotRun`] account can't run, when known.
+        code: Option<String>,
+        /// When an [`WorkStop::Out`] account comes back, when known.
+        resets_at_ms: Option<i64>,
         to: NamedAccount,
         model: String,
+        role: String,
     },
     /// The account is back. `switched_back`: Tamma moved work back to it.
     Back {
@@ -42,11 +49,13 @@ pub enum ProviderNotice {
     /// Tamma's tools reach the account's model again, after it was reported hiding them
     /// ([`HealthIssue::ToolsHidden`]). Reported as the state `back`, like [`Self::Back`].
     ToolsVisible { account: NamedAccount },
-    /// Tamma moved work from one account to another (`reason`: `preemptive` or `error`).
+    /// Tamma moved `role` work from one account to another (`reason`: `preemptive` or
+    /// `error`).
     Switched {
         from: NamedAccount,
         to: NamedAccount,
         reason: String,
+        role: String,
     },
     /// A higher-ranked chosen account/model was skipped for a role because its driver cannot
     /// enforce the turn's required tool allowlist or turn limit; Tamma used another ranked
@@ -70,45 +79,81 @@ fn account_with_model(account: &NamedAccount, model: &str) -> String {
     }
 }
 
-/// What happened to an account with an issue, in English ("kimi-code needs sign-in").
-fn issue_what(h: &AccountHealth) -> String {
-    let name = h.account.display_name();
-    match h.issue {
-        Some(HealthIssue::Out) => match h.resets_at_ms {
+/// An issue that stops an account taking work ([`HealthIssue::blocks_work`]): the ones Tamma
+/// moves work off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkStop {
+    Out,
+    SignIn,
+    Unreachable,
+    CannotRun,
+}
+
+impl WorkStop {
+    /// `None` for [`HealthIssue::ToolsHidden`]: Tamma keeps using that account.
+    pub fn of(issue: HealthIssue) -> Option<WorkStop> {
+        match issue {
+            HealthIssue::Out => Some(WorkStop::Out),
+            HealthIssue::SignIn => Some(WorkStop::SignIn),
+            HealthIssue::Unreachable => Some(WorkStop::Unreachable),
+            HealthIssue::CannotRun => Some(WorkStop::CannotRun),
+            HealthIssue::ToolsHidden => None,
+        }
+    }
+
+    pub fn issue(self) -> HealthIssue {
+        match self {
+            WorkStop::Out => HealthIssue::Out,
+            WorkStop::SignIn => HealthIssue::SignIn,
+            WorkStop::Unreachable => HealthIssue::Unreachable,
+            WorkStop::CannotRun => HealthIssue::CannotRun,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.issue().as_str()
+    }
+}
+
+/// What happened to an account that can't take work, in English ("kimi-code needs sign-in").
+fn issue_what(
+    account: &NamedAccount,
+    issue: WorkStop,
+    code: Option<&str>,
+    resets_at_ms: Option<i64>,
+) -> String {
+    let name = account.display_name();
+    match issue {
+        WorkStop::Out => match resets_at_ms {
             Some(at) => format!(
                 "{name} is out until {}",
                 tamma_providers::limits::local_time_label(at)
             ),
             None => format!("{name} is out of usage"),
         },
-        Some(HealthIssue::SignIn) => format!("{name} needs sign-in"),
-        Some(HealthIssue::Unreachable) => format!("{name} isn't responding"),
-        Some(HealthIssue::CannotRun) => match h.code.as_deref() {
+        WorkStop::SignIn => format!("{name} needs sign-in"),
+        WorkStop::Unreachable => format!("{name} isn't responding"),
+        WorkStop::CannotRun => match code {
             // Its own tool refused the turn for the account's billing.
-            Some("billing_past_due") => {
-                format!("{name} can't run: a payment is past due")
-            }
-            Some("subscription_unusable") => {
-                format!("{name} can't use its subscription")
-            }
+            Some("billing_past_due") => format!("{name} can't run: a payment is past due"),
+            Some("subscription_unusable") => format!("{name} can't use its subscription"),
             _ => format!("{name} can't run with the installed tool"),
         },
-        // Hidden tools are told by their own text, and an account with no issue has no notice.
-        Some(HealthIssue::ToolsHidden) | None => format!("{name} is ready"),
     }
 }
 
-/// Between an issue and where its work moved, in [`ProviderNotice::state`].
+/// Between an issue and where its work moved, in [`ProviderNotice::state`]:
+/// `<issue>:moved:<role>:<to>:<model>`.
 pub const MOVED: &str = ":moved:";
 
 impl ProviderNotice {
     /// The account the notice is about.
     pub fn account(&self) -> &NamedAccount {
         match self {
-            ProviderNotice::Issue(h) | ProviderNotice::MovedOff { health: h, .. } => &h.account,
-            ProviderNotice::Back { account, .. } | ProviderNotice::ToolsVisible { account } => {
-                account
-            }
+            ProviderNotice::Issue(h) => &h.account,
+            ProviderNotice::MovedOff { account, .. }
+            | ProviderNotice::Back { account, .. }
+            | ProviderNotice::ToolsVisible { account } => account,
             ProviderNotice::Switched { from, .. }
             | ProviderNotice::RestrictionsSkipped { from, .. } => from,
         }
@@ -119,16 +164,27 @@ impl ProviderNotice {
     pub fn state(&self) -> String {
         match self {
             ProviderNotice::Issue(h) => h.issue.map_or("ok", HealthIssue::as_str).to_owned(),
-            ProviderNotice::MovedOff { health, to, model } => format!(
-                "{}{MOVED}{}:{}",
-                health.issue.map_or("ok", HealthIssue::as_str),
+            ProviderNotice::MovedOff {
+                issue,
+                to,
+                model,
+                role,
+                ..
+            } => format!(
+                "{}{MOVED}{}:{}:{}",
+                issue.as_str(),
+                role.trim().to_ascii_lowercase(),
                 to.account_id.to_ascii_lowercase(),
                 model.trim().to_ascii_lowercase()
             ),
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => "back".to_owned(),
-            ProviderNotice::Switched { to, reason, .. } => {
-                format!("switched:{reason}:{}", to.account_id.to_ascii_lowercase())
-            }
+            ProviderNotice::Switched {
+                to, reason, role, ..
+            } => format!(
+                "switched:{reason}:{}:{}",
+                role.trim().to_ascii_lowercase(),
+                to.account_id.to_ascii_lowercase()
+            ),
             ProviderNotice::RestrictionsSkipped {
                 from_model,
                 to,
@@ -151,12 +207,15 @@ impl ProviderNotice {
                 h.account.display_name()
             ),
             ProviderNotice::Issue(h) => {
-                let what = issue_what(h);
-                match h.issue {
+                let Some(issue) = h.issue.and_then(WorkStop::of) else {
+                    return format!("{} is ready.", h.account.display_name());
+                };
+                let what = issue_what(&h.account, issue, h.code.as_deref(), h.resets_at_ms);
+                match issue {
                     _ if h.other_ready => {
                         format!("{what}; I'll use another ready account if work needs one.")
                     }
-                    Some(HealthIssue::SignIn) => format!(
+                    WorkStop::SignIn => format!(
                         "{what}, and no other ranked account is ready, so work waits until you sign in again (Settings → AI accounts)."
                     ),
                     _ => format!(
@@ -164,13 +223,27 @@ impl ProviderNotice {
                     ),
                 }
             }
-            ProviderNotice::MovedOff { health, to, model } => {
-                let what = issue_what(health);
+            ProviderNotice::MovedOff {
+                account,
+                issue,
+                code,
+                resets_at_ms,
+                to,
+                model,
+                role,
+            } => {
+                let what = issue_what(account, *issue, code.as_deref(), *resets_at_ms);
                 let to = account_with_model(to, model);
-                if health.issue == Some(HealthIssue::Out) && health.resets_at_ms.is_none() {
-                    format!("{what}; I'll use {to} until it's back.")
+                let role = role.trim();
+                let steps = if role.is_empty() {
+                    String::new()
                 } else {
-                    format!("{what}; I'll use {to} meanwhile.")
+                    format!(" for {role} steps")
+                };
+                if *issue == WorkStop::Out && resets_at_ms.is_none() {
+                    format!("{what}; I'll use {to}{steps} until it's back.")
+                } else {
+                    format!("{what}; I'll use {to}{steps} meanwhile.")
                 }
             }
             ProviderNotice::Back {
@@ -184,7 +257,7 @@ impl ProviderNotice {
                 "Tamma's tools reach {} again.",
                 account.display_name()
             ),
-            ProviderNotice::Switched { from, to, reason } => {
+            ProviderNotice::Switched { from, to, reason, .. } => {
                 let (from, to) = (from.display_name(), to.display_name());
                 if reason == "preemptive" {
                     format!("{from} is nearly used up, so I moved work to {to}.")
@@ -225,13 +298,22 @@ impl ProviderNotice {
                 "resetsAt": h.resets_at_ms,
                 "otherReady": h.other_ready,
             }),
-            ProviderNotice::MovedOff { health, to, model } => json!({
-                "event": health.issue.map_or("ok", HealthIssue::as_str),
-                "account": health.account,
-                "code": health.code,
-                "resetsAt": health.resets_at_ms,
+            ProviderNotice::MovedOff {
+                account,
+                issue,
+                code,
+                resets_at_ms,
+                to,
+                model,
+                role,
+            } => json!({
+                "event": issue.as_str(),
+                "account": account,
+                "code": code,
+                "resetsAt": resets_at_ms,
                 "to": to,
                 "toModel": model,
+                "role": role,
             }),
             ProviderNotice::Back {
                 account,
@@ -240,8 +322,13 @@ impl ProviderNotice {
             ProviderNotice::ToolsVisible { account } => {
                 json!({"event": "tools_back", "account": account})
             }
-            ProviderNotice::Switched { from, to, reason } => {
-                json!({"event": "switched", "account": from, "to": to, "reason": reason})
+            ProviderNotice::Switched {
+                from,
+                to,
+                reason,
+                role,
+            } => {
+                json!({"event": "switched", "account": from, "to": to, "reason": reason, "role": role})
             }
             ProviderNotice::RestrictionsSkipped {
                 from,
@@ -394,11 +481,15 @@ mod tests {
         ProviderNotice::Issue(health(issue, resets, other_ready))
     }
 
-    fn moved(issue: HealthIssue, resets: Option<i64>, model: &str) -> ProviderNotice {
+    fn moved(issue: WorkStop, resets: Option<i64>, model: &str, role: &str) -> ProviderNotice {
         ProviderNotice::MovedOff {
-            health: health(issue, resets, true),
+            account: named("kimi", "kimi", "kimi-code"),
+            issue,
+            code: None,
+            resets_at_ms: resets,
             to: named("claude-msd", "claude", "claude-msd"),
             model: model.into(),
+            role: role.into(),
         }
     }
 
@@ -418,19 +509,20 @@ mod tests {
         );
         // Once work moved, the notice names the account and model that took it.
         assert_eq!(
-            moved(HealthIssue::Out, Some(at), "sonnet").text(),
-            "kimi-code is out until Dec 18 19:00; I'll use claude-msd (sonnet) meanwhile."
+            moved(WorkStop::Out, Some(at), "sonnet", "reviewer").text(),
+            "kimi-code is out until Dec 18 19:00; I'll use claude-msd (sonnet) for reviewer steps meanwhile."
         );
         assert_eq!(
-            moved(HealthIssue::Out, None, "sonnet").text(),
-            "kimi-code is out of usage; I'll use claude-msd (sonnet) until it's back."
+            moved(WorkStop::Out, None, "sonnet", "reviewer").text(),
+            "kimi-code is out of usage; I'll use claude-msd (sonnet) for reviewer steps until it's back."
         );
         assert_eq!(
-            moved(HealthIssue::SignIn, None, "sonnet").text(),
-            "kimi-code needs sign-in; I'll use claude-msd (sonnet) meanwhile."
+            moved(WorkStop::SignIn, None, "sonnet", "developer").text(),
+            "kimi-code needs sign-in; I'll use claude-msd (sonnet) for developer steps meanwhile."
         );
+        // A move with no role or model says only the account.
         assert_eq!(
-            moved(HealthIssue::Unreachable, None, "").text(),
+            moved(WorkStop::Unreachable, None, "", "").text(),
             "kimi-code isn't responding; I'll use claude-msd meanwhile."
         );
         assert!(issue(HealthIssue::Out, Some(at), false)
@@ -440,12 +532,14 @@ mod tests {
             .text()
             .contains("work waits until you sign in again"));
         // An account its own tool refused for billing says so, with the code for the Desktop.
-        let mut refused = health(HealthIssue::CannotRun, None, true);
-        refused.code = Some("billing_past_due".into());
         let refused = ProviderNotice::MovedOff {
-            health: refused,
+            account: named("kimi", "kimi", "kimi-code"),
+            issue: WorkStop::CannotRun,
+            code: Some("billing_past_due".into()),
+            resets_at_ms: None,
             to: named("claude-msd", "claude", "claude-msd"),
             model: "opus".into(),
+            role: String::new(),
         };
         assert_eq!(
             refused.text(),
@@ -465,7 +559,8 @@ mod tests {
             ProviderNotice::Switched {
                 from: kimi,
                 to: named("claude-msd", "claude", "claude-msd"),
-                reason: "preemptive".into()
+                reason: "preemptive".into(),
+                role: "developer".into(),
             }
             .text(),
             "kimi-code is nearly used up, so I moved work to claude-msd."
@@ -500,13 +595,14 @@ mod tests {
         assert!(p.get("to").is_none() && p.get("fallback").is_none());
         assert_eq!(n.state(), "out");
 
-        let n = moved(HealthIssue::Out, Some(5), "Sonnet");
+        let n = moved(WorkStop::Out, Some(5), "Sonnet", "Reviewer");
         let p = n.payload();
         assert_eq!(p["event"], "out");
         assert_eq!(p["to"]["accountId"], "claude-msd");
         assert_eq!(p["toModel"], "Sonnet");
-        // Still the issue, with where its work went.
-        assert_eq!(n.state(), "out:moved:claude-msd:sonnet");
+        assert_eq!(p["role"], "Reviewer");
+        // Still the issue, with which role's work went where.
+        assert_eq!(n.state(), "out:moved:reviewer:claude-msd:sonnet");
         assert_eq!(n.account().account_id, "kimi");
     }
 }
