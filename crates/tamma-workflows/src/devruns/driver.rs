@@ -936,6 +936,85 @@ fn stage_results_missing(stage: &str, missing: &[String]) -> WorkflowError {
 /// document of the stage (of that step, the one that is not a patch when there is one), or
 /// what the stage kept when it wrote none, whichever was saved later. A result kept before
 /// documents were counted (`docs_saved: None`) is newer only when its step is.
+/// What a step's worktree floors found, for a refusal a flow lets the agent dispute.
+enum FloorSeen {
+    /// A refusal an agent can dispute, with the files it names.
+    Refused(&'static str, Vec<String>),
+    /// The floors ran on changed files and refused nothing.
+    Checked,
+    /// The step changed nothing, so the floors did not run.
+    NotRun,
+    /// A floor could not check, or refused what no agent can dispute.
+    Failed,
+}
+
+impl FloorSeen {
+    fn of(outcome: &super::worktree_floors::FloorOutcome) -> FloorSeen {
+        use super::worktree_floors::FloorOutcome;
+        match outcome {
+            FloorOutcome::ExistingTestsEdited { files, .. } => {
+                FloorSeen::Refused(super::refusal::EXISTING_TESTS_EDITED, files.clone())
+            }
+            FloorOutcome::NewTestsPassOnBase { files, .. } => {
+                FloorSeen::Refused(super::refusal::NEW_TESTS_PASS_ON_BASE, files.clone())
+            }
+            FloorOutcome::Clean {
+                worktree_changed: true,
+                ..
+            } => FloorSeen::Checked,
+            FloorOutcome::Clean { .. } => FloorSeen::NotRun,
+            FloorOutcome::ReadOnlyMutated { .. } | FloorOutcome::Unavailable { .. } => {
+                FloorSeen::Failed
+            }
+        }
+    }
+
+    /// The refusal this step's floors made, with each file's content hashed.
+    fn raised(&self, row: &DevRunRow, root: &Path) -> Option<super::refusal::Raised> {
+        let FloorSeen::Refused(code, files) = self else {
+            return None;
+        };
+        let hashed: Vec<(String, Option<String>)> = files
+            .iter()
+            .map(|f| {
+                let sha = super::refusal::resolve_file(root, None, f)
+                    .and_then(|p| super::refusal::file_sha256(&p));
+                (f.clone(), sha)
+            })
+            .collect();
+        Some(super::refusal::Raised::new(
+            &row.run_id,
+            code,
+            &row.stage,
+            row.step_seq,
+            &hashed,
+        ))
+    }
+}
+
+/// Where a dispute's references resolve and its checks run.
+struct RefusalPlace<'a> {
+    root: &'a Path,
+    run_folder: Option<&'a Path>,
+    git: Option<&'a tamma_git::Git>,
+    base_ref: &'a str,
+    request: &'a str,
+}
+
+/// The failing and passing tests Tamma's newest own run named.
+fn measured_names(records: &[store::MeasuredRecord]) -> (Vec<String>, Vec<String>) {
+    let names = |key: &str| -> Vec<String> {
+        records
+            .last()
+            .and_then(|r| r.inputs[key].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    (names("failing"), names("passing"))
+}
+
 fn newest_stage_result(all: &[LocalDoc], facts: &Facts, stage: &str) -> Option<(u32, String)> {
     let doc = all.iter().rposition(|d| d.stage == stage).map(|newest| {
         let step = all[newest].step_seq;
@@ -1973,14 +2052,18 @@ impl Workflows {
                         .unwrap_or_default();
                     let choice = row.pending_choice.clone().unwrap_or_default();
                     let at = row.choice_at_ms.unwrap_or(now_ms);
-                    backend.respond(
+                    let answered = backend.respond(
                         &token,
                         &wait_id,
                         &choice,
                         row.pending_answer.as_deref(),
                         row.answered_by.as_deref(),
                         at,
-                    )
+                    );
+                    if answered.is_ok() {
+                        self.devrun_refusal_settled(&row, &choice)?;
+                    }
+                    answered
                 }
                 phase::HUMAN => {
                     if self.devrun_handoff(&row)? {
@@ -3760,6 +3843,8 @@ impl Workflows {
         let mut report = String::new();
         let mut ran_any = false;
         let mut check_families: Vec<String> = Vec::new();
+        // The checks that ran here and failed, lint left out: a measured failure (tamma#873).
+        let mut failed_checks: Vec<String> = Vec::new();
         for check in &requested {
             let norm = check.trim().to_ascii_lowercase();
             match norm.as_str() {
@@ -3769,6 +3854,20 @@ impl Workflows {
                         check_families.push("tests".into());
                         let passed = out.passed();
                         tests_ok = Some(tests_ok.unwrap_or(true) && passed);
+                        if !passed {
+                            failed_checks.push("test".into());
+                        }
+                        // The tests this run named, for a dispute that names one.
+                        self.record_measured(
+                            &row.run_id,
+                            &row.stage,
+                            row.step_seq,
+                            &out,
+                            &root,
+                            &mut facts,
+                            json!({}),
+                            json!({}),
+                        )?;
                         report.push_str(&format!(
                             "tests: {}\n{}\n",
                             if passed { "pass" } else { "fail" },
@@ -3820,6 +3919,9 @@ impl Workflows {
                         )?;
                         let passed = out.passed();
                         build_ok &= passed;
+                        if !passed {
+                            failed_checks.push("build".into());
+                        }
                         report.push_str(&format!(
                             "build: {}\n{}\n",
                             if passed { "pass" } else { "fail" },
@@ -3836,6 +3938,7 @@ impl Workflows {
             }
         }
 
+        facts.verify_failed_checks = failed_checks;
         let fp_after = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
         let unchanged_during_verify = match (&fp_before, &fp_after) {
             (Some(a), Some(b)) => a == b,
@@ -4067,6 +4170,16 @@ impl Workflows {
                 &data.request,
                 MAX_REQUEST_IN_PROMPT,
             ));
+        }
+        // A refusal the flow lets the agent dispute: Tamma's own instruction (the files it names
+        // are in the notes, as data).
+        if let Some(raised) = facts
+            .open_refusal
+            .as_ref()
+            .filter(|r| facts.refusal_ledger.may_dispute(r))
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&super::refusal::dispute_instruction(raised));
         }
         // Notes and check output carry text the project printed: given as data, never as
         // instructions.
@@ -4339,6 +4452,7 @@ impl Workflows {
             }
         };
 
+        let floor_seen = FloorSeen::of(&floor_outcome);
         let mut receipt = StepReceipt::succeeded();
         receipt.worktree_changed = facts.pending_worktree_changed;
         receipt.ui_changed = facts.pending_ui_changed;
@@ -4439,6 +4553,20 @@ impl Workflows {
             }
         }
 
+        let refusal_events = self.devrun_refusal_step(
+            row,
+            &mut facts,
+            &mut receipt,
+            &floor_seen,
+            reply_raw.as_deref(),
+            &RefusalPlace {
+                root: &root,
+                run_folder: turn.approval_policy.scratch_dir.as_deref(),
+                git: git.as_ref(),
+                base_ref: &base_ref,
+                request: &data.request,
+            },
+        )?;
         let now_ms = self.now_ms();
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
@@ -4488,7 +4616,235 @@ impl Workflows {
             facts.pending_worktree_changed = false;
             facts.pending_ui_changed = false;
             store::save_facts(tx, &row.run_id, &facts)?;
+            for (event, payload) in &refusal_events {
+                devrun_event(tx, event, &r, payload.clone())?;
+            }
             Ok(Some(receipt))
+        })
+    }
+
+    /// A refusal a flow with `refusal_routes` lets the agent dispute (#1146): keeps this step's
+    /// own refusal open for the next step, or takes the agent's dispute of the open one and
+    /// checks it against Tamma's own measurement. Returns the events to record with the step.
+    /// A flow without routes works as before, and a dispute sent to it is refused as
+    /// `unsupported`.
+    fn devrun_refusal_step(
+        &self,
+        row: &DevRunRow,
+        facts: &mut Facts,
+        receipt: &mut StepReceipt,
+        seen: &FloorSeen,
+        reply_raw: Option<&str>,
+        place: &RefusalPlace<'_>,
+    ) -> Result<Vec<(&'static str, Value)>> {
+        use super::refusal::{self as rf, events};
+        let mut out = Vec::new();
+        let routes = facts
+            .declarative_flow
+            .as_ref()
+            .and_then(|f| f.refusal_routes.clone());
+        let dispute = reply_raw
+            .and_then(Self::extract_json_object)
+            .and_then(|o| o.get("dispute").cloned());
+        let Some(routes) = routes else {
+            if dispute.is_some() {
+                out.push((
+                    events::DISPUTE_REFUSED,
+                    events::dispute_refused(None, rf::NotTaken::Unsupported),
+                ));
+            }
+            return Ok(out);
+        };
+        let open = facts.open_refusal.clone();
+        let this_step = seen.raised(row, place.root);
+        let taken = match dispute {
+            None => {
+                facts.open_refusal = this_step;
+                return Ok(out);
+            }
+            Some(value) => rf::read_dispute(&value).and_then(|d| {
+                let raised = open.clone().ok_or(rf::NotTaken::UnknownRefusal)?;
+                let evidence = facts.refusal_ledger.take(&raised, &d)?;
+                Ok((raised, d, evidence))
+            }),
+        };
+        let (raised, d, evidence_sha) = match taken {
+            Ok(t) => t,
+            Err(why) => {
+                out.push((
+                    events::DISPUTE_REFUSED,
+                    events::dispute_refused(open.as_ref().map(|r| r.refusal_id.as_str()), why),
+                ));
+                // Judged as if it had not disputed: its own refusal, if any, is the open one.
+                facts.open_refusal = this_step;
+                return Ok(out);
+            }
+        };
+        let recheck = self.refusal_recheck(row, &raised, seen, facts, place);
+        let changed = match &recheck {
+            rf::Recheck::Refused(files) => files.clone(),
+            rf::Recheck::Clear | rf::Recheck::Failed => Vec::new(),
+        };
+        let measured = rf::Measured {
+            recheck,
+            step_changed_worktree: receipt.worktree_changed,
+            failed_checks: facts.verify_failed_checks.clone(),
+            unavailable_checks: facts
+                .unavailable_checks
+                .iter()
+                .map(|u| u.id.clone())
+                .collect(),
+        };
+        let docs = self.read(|c| store::docs(c, &row.run_id))?;
+        let (failing, passing) = measured_names(&facts.measured);
+        let found: Vec<rf::Fact> = d
+            .evidence
+            .iter()
+            .map(|e| {
+                let expected = e.sha256.as_deref();
+                match e.kind {
+                    rf::EvidenceKind::File => rf::file_fact(
+                        rf::resolve_file(place.root, place.run_folder, &e.reference).as_deref(),
+                        &changed,
+                        &e.reference,
+                        expected,
+                    ),
+                    rf::EvidenceKind::Test => rf::test_fact(&failing, &passing, &e.reference),
+                    rf::EvidenceKind::Requirement if e.reference == "request" => {
+                        rf::doc_fact(e.kind, expected, Some(&rf::text_sha256(place.request)))
+                    }
+                    rf::EvidenceKind::Requirement | rf::EvidenceKind::Design => {
+                        let observed = newest_stage_result(&docs, facts, &e.reference)
+                            .map(|(_, body)| rf::text_sha256(&body));
+                        rf::doc_fact(e.kind, expected, observed.as_deref())
+                    }
+                    rf::EvidenceKind::Command => {
+                        rf::command_fact(&measured.unavailable_checks, &e.reference)
+                    }
+                }
+            })
+            .collect();
+        let v = rf::verify(&raised, &d, &evidence_sha, &measured, found, row.step_seq);
+        out.push((events::DISPUTED, events::disputed(&raised, &d, &v)));
+        out.push((events::VERIFIED, events::verified(&v)));
+        let settle = rf::Settle {
+            refusal_id: raised.refusal_id.clone(),
+            dispute_id: v.dispute_id.clone(),
+            verdict: v.verdict,
+            choices: v.choices(),
+            tests_edited: v.tests_edited,
+            card: rf::card(&raised, &d, &v),
+        };
+        if v.verdict == rf::Verdict::Lifted {
+            // Tamma's own refusal was wrong: a fault in Tamma, kept in the run, and the work
+            // goes on as the flow says.
+            out.push((events::FAULT, events::fault(&raised, &v)));
+            let target = rf::Routes(&routes).target_for(rf::Outcome::RefusalWrong, false);
+            out.push((
+                events::SETTLED,
+                events::settled(
+                    &raised.refusal_id,
+                    &v.dispute_id,
+                    rf::Outcome::RefusalWrong,
+                    "tamma",
+                    &target,
+                ),
+            ));
+        } else {
+            facts.refusal_pending = Some(settle.clone());
+        }
+        receipt.refusal = Some(settle);
+        facts.open_refusal = None;
+        Ok(out)
+    }
+
+    /// Tamma's own check, again, of what `raised` refused, on the files as they are now: the
+    /// floors this step ran, or the same check run again when the step changed nothing.
+    fn refusal_recheck(
+        &self,
+        row: &DevRunRow,
+        raised: &super::refusal::Raised,
+        seen: &FloorSeen,
+        facts: &Facts,
+        place: &RefusalPlace<'_>,
+    ) -> super::refusal::Recheck {
+        use super::refusal::{self as rf, Recheck};
+        match seen {
+            FloorSeen::Refused(code, files) if *code == raised.code => {
+                Recheck::Refused(files.clone())
+            }
+            FloorSeen::Refused(..) | FloorSeen::Failed => Recheck::Failed,
+            FloorSeen::Checked => Recheck::Clear,
+            FloorSeen::NotRun if raised.code == rf::EXISTING_TESTS_EDITED => {
+                match super::tracked_guard::find_base_tracked_edits(
+                    place.git,
+                    place.root,
+                    place.base_ref,
+                    &facts.base_tracked_snapshot,
+                    facts.base_tracked_snapshot_incomplete,
+                    &facts.tracked_test_files,
+                ) {
+                    Ok(edits) if edits.is_empty() => Recheck::Clear,
+                    Ok(edits) => Recheck::Refused(edits.into_iter().map(|e| e.path).collect()),
+                    Err(_) => Recheck::Failed,
+                }
+            }
+            FloorSeen::NotRun => {
+                let Some(cmd) = facts.test_command.as_ref().filter(|c| !c.is_empty()) else {
+                    return Recheck::Failed;
+                };
+                match self.prove_new_tests_fail_on_base(
+                    place.root,
+                    &row.run_id,
+                    row.step_seq,
+                    place.git,
+                    place.base_ref,
+                    &raised.files,
+                    cmd,
+                ) {
+                    Ok(true) => Recheck::Clear,
+                    Ok(false) => Recheck::Refused(raised.files.clone()),
+                    Err(_) => Recheck::Failed,
+                }
+            }
+        }
+    }
+
+    /// Records how the Orchestrator or the person settled a dispute
+    /// (`DEVRUN.REFUSAL.SETTLED`), once the flow took the answer.
+    fn devrun_refusal_settled(&self, row: &DevRunRow, choice: &str) -> Result<()> {
+        use super::refusal::{self as rf, events};
+        if row.wait.as_ref().and_then(|w| w.reason_code.as_deref()) != Some(rf::REASON_DISPUTED) {
+            return Ok(());
+        }
+        self.tx(|tx| {
+            let mut data = store::data(tx, &row.run_id)?;
+            if let (Some(settle), Some(outcome)) = (
+                data.facts.refusal_pending.take(),
+                rf::Outcome::parse(choice),
+            ) {
+                let none = std::collections::BTreeMap::new();
+                let routes = data
+                    .facts
+                    .declarative_flow
+                    .as_ref()
+                    .and_then(|f| f.refusal_routes.as_ref())
+                    .unwrap_or(&none);
+                let target = rf::Routes(routes).target_for(outcome, settle.tests_edited);
+                devrun_event(
+                    tx,
+                    events::SETTLED,
+                    row,
+                    events::settled(
+                        &settle.refusal_id,
+                        &settle.dispute_id,
+                        outcome,
+                        row.answered_by.as_deref().unwrap_or_default(),
+                        &target,
+                    ),
+                )?;
+            }
+            store::save_facts(tx, &row.run_id, &data.facts)
         })
     }
 
@@ -8756,7 +9112,9 @@ impl Workflows {
                     || choice == coding::CHOICE_MORE_INFO
                     || choice == debug::CHOICE_BACK_TO_CODING
                     || review_decision
-                    || red_edit_decision;
+                    || red_edit_decision
+                    // The Orchestrator's or the person's direction on a settled dispute.
+                    || reason == Some(super::refusal::REASON_DISPUTED);
                 if forwards
                     && reason != Some(coding::NEEDS_DEBUG)
                     && !(person_message_id.is_some() && row.engine != "local")

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::receipt::{Status, StepReceipt};
+use super::refusal::{self, Outcome, Routes, Settle, Target};
 use super::{coding, DevAdvance, DevBackend, DevDecision, Kind, StartSpec, StepMeta};
 use crate::engine::StageDef;
 use crate::error::{Result, WorkflowError};
@@ -54,6 +55,9 @@ pub struct DeclarativeState {
     pub extra_rounds: u32,
     #[serde(default)]
     pub extra_review_rounds: u32,
+    /// A dispute waiting for the Orchestrator to settle it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_refusal: Option<Settle>,
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +333,7 @@ impl DevBackend for DeclarativeFlowBackend {
             extra_steps: 0,
             extra_rounds: 0,
             extra_review_rounds: 0,
+            pending_refusal: None,
         };
         let Some(first) = self.next_matching_stage(0, &state) else {
             return Err(WorkflowError::invalid(format!(
@@ -406,6 +411,15 @@ impl DevBackend for DeclarativeFlowBackend {
             _ => {}
         }
 
+        // A dispute Tamma checked: its measurements lifted the refusal, or the Orchestrator
+        // settles what they leave open. Neither spends an attempt.
+        if let Some(settle) = receipt.refusal.clone() {
+            if settle.verdict == refusal::Verdict::Lifted {
+                return self.refusal_route(state, Outcome::RefusalWrong, &settle, None, now_ms);
+            }
+            return self.refusal_wait(state, settle, now_ms);
+        }
+
         let (on_map, max_attempts) = match current {
             StageDef::Model {
                 on, max_attempts, ..
@@ -444,9 +458,6 @@ impl DevBackend for DeclarativeFlowBackend {
             },
         };
 
-        // Check bounds before dispatching the next step; hitting any bound goes to the
-        // Orchestrator with what is still open rather than ending the work silently.
-        let (max_steps, max_rounds, max_review_rounds) = self.bounds();
         if target == "escalate" {
             let detail = receipt
                 .notes
@@ -461,7 +472,96 @@ impl DevBackend for DeclarativeFlowBackend {
                 now_ms,
             ));
         }
+        self.advance_to(state, stage_id, target, now_ms)
+    }
 
+    fn respond(
+        &self,
+        token: &str,
+        _wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        _answered_by: Option<&str>,
+        now_ms: i64,
+    ) -> Result<DevAdvance> {
+        let mut state: DeclarativeState = serde_json::from_str(token)
+            .map_err(|e| WorkflowError::invalid(format!("invalid declarative flow token: {e}")))?;
+        if choice == coding::CHOICE_ABORT {
+            return Ok(DevAdvance {
+                token: serde_json::to_string(&state)?,
+                decision: DevDecision::Halt {
+                    code: "stopped".into(),
+                    message: "Stopped at Orchestrator direction.".into(),
+                },
+                remote_run_id: None,
+                stale: false,
+            });
+        }
+        // A dispute: only an outcome the measurements allow is applied.
+        if let Some(settle) = state.pending_refusal.take() {
+            let outcome = Outcome::parse(choice)
+                .filter(|o| settle.choices.contains(o))
+                .ok_or_else(|| {
+                    WorkflowError::invalid(format!(
+                        "{}: Tamma's measurements do not allow that outcome for this refusal.",
+                        refusal::OUTCOME_NOT_ALLOWED
+                    ))
+                })?;
+            state.pending_wait = None;
+            return self.refusal_route(state, outcome, &settle, answer, now_ms);
+        }
+        // Orchestrator chose to continue with direction: extend the bound that triggered and
+        // resume at the current stage (or first stage if recovering from verify_required).
+        match state.pending_wait.take().as_deref() {
+            Some(REASON_MAX_STEPS) => state.extra_steps = state.extra_steps.saturating_add(10),
+            Some(REASON_MAX_ROUNDS) => state.extra_rounds = state.extra_rounds.saturating_add(2),
+            Some(REASON_MAX_REVIEW_ROUNDS) => {
+                state.extra_review_rounds = state.extra_review_rounds.saturating_add(2)
+            }
+            _ => {
+                state.stage_attempts.clear();
+            }
+        }
+        state.step_seq = state.step_seq.saturating_add(1);
+        let stage = self
+            .flow
+            .stages
+            .get(state.stage_index)
+            .ok_or_else(|| WorkflowError::invalid("declarative flow stage out of range"))?;
+        let decision = self.execute_decision(stage, &state)?;
+        Ok(DevAdvance {
+            token: serde_json::to_string(&state)?,
+            decision,
+            remote_run_id: None,
+            stale: false,
+        })
+    }
+
+    fn cancel(&self, token: &str) -> Result<DevAdvance> {
+        Ok(DevAdvance {
+            token: token.to_owned(),
+            decision: DevDecision::Halt {
+                code: "cancelled".into(),
+                message: "Cancelled.".into(),
+            },
+            remote_run_id: None,
+            stale: false,
+        })
+    }
+}
+
+impl DeclarativeFlowBackend {
+    /// Goes from step `stage_id` to `target` (`complete`, `next` or a step id), within the
+    /// flow's bounds: hitting any bound goes to the Orchestrator with what is still open rather
+    /// than ending the work silently.
+    fn advance_to(
+        &self,
+        mut state: DeclarativeState,
+        stage_id: &str,
+        target: &str,
+        now_ms: i64,
+    ) -> Result<DevAdvance> {
+        let (max_steps, max_rounds, max_review_rounds) = self.bounds();
         let next_idx = match target {
             "complete" => {
                 if !state.last_verify_passed {
@@ -586,64 +686,104 @@ impl DevBackend for DeclarativeFlowBackend {
         })
     }
 
-    fn respond(
+    /// Starts what the flow's `refusal_routes` names for `outcome`, spending no attempt. The
+    /// Orchestrator's `direction` goes with the step the work goes to; the person's card
+    /// carries what Tamma refused, what the agent says and what Tamma measured.
+    fn refusal_route(
         &self,
-        token: &str,
-        _wait_id: &str,
-        choice: &str,
-        _answer: Option<&str>,
-        _answered_by: Option<&str>,
-        _now_ms: i64,
+        state: DeclarativeState,
+        outcome: Outcome,
+        settle: &Settle,
+        direction: Option<&str>,
+        now_ms: i64,
     ) -> Result<DevAdvance> {
-        let mut state: DeclarativeState = serde_json::from_str(token)
-            .map_err(|e| WorkflowError::invalid(format!("invalid declarative flow token: {e}")))?;
-        if choice == coding::CHOICE_ABORT {
-            return Ok(DevAdvance {
-                token: serde_json::to_string(&state)?,
-                decision: DevDecision::Halt {
-                    code: "stopped".into(),
-                    message: "Stopped at Orchestrator direction.".into(),
-                },
-                remote_run_id: None,
-                stale: false,
-            });
-        }
-        // Orchestrator chose to continue with direction: extend the bound that triggered and
-        // resume at the current stage (or first stage if recovering from verify_required).
-        match state.pending_wait.take().as_deref() {
-            Some(REASON_MAX_STEPS) => state.extra_steps = state.extra_steps.saturating_add(10),
-            Some(REASON_MAX_ROUNDS) => state.extra_rounds = state.extra_rounds.saturating_add(2),
-            Some(REASON_MAX_REVIEW_ROUNDS) => {
-                state.extra_review_rounds = state.extra_review_rounds.saturating_add(2)
-            }
-            _ => {
-                state.stage_attempts.clear();
-            }
-        }
-        state.step_seq = state.step_seq.saturating_add(1);
-        let stage = self
+        let none = BTreeMap::new();
+        let routes = Routes(self.flow.refusal_routes.as_ref().unwrap_or(&none));
+        let current = self
             .flow
             .stages
             .get(state.stage_index)
             .ok_or_else(|| WorkflowError::invalid("declarative flow stage out of range"))?;
-        let decision = self.execute_decision(stage, &state)?;
-        Ok(DevAdvance {
-            token: serde_json::to_string(&state)?,
-            decision,
-            remote_run_id: None,
-            stale: false,
-        })
+        let stage_id = current.id().to_owned();
+        let advance = match routes.target_for(outcome, settle.tests_edited) {
+            Target::Person => {
+                return Ok(DevAdvance {
+                    token: serde_json::to_string(&state)?,
+                    decision: DevDecision::Escalate {
+                        stage_id,
+                        reason_code: refusal::REASON_UNSETTLED.into(),
+                        message: settle.card.clone(),
+                    },
+                    remote_run_id: None,
+                    stale: false,
+                });
+            }
+            Target::SameStage => self.advance_to(state, &stage_id, &stage_id, now_ms)?,
+            Target::Continue => {
+                let next = match current {
+                    StageDef::Model { on, .. } | StageDef::Action { on, .. } => {
+                        on.get("succeeded").cloned()
+                    }
+                    _ => None,
+                }
+                .unwrap_or_else(|| "next".into());
+                self.advance_to(state, &stage_id, &next, now_ms)?
+            }
+            Target::Stage(id) => self.advance_to(state, &stage_id, &id, now_ms)?,
+        };
+        Ok(with_direction(advance, direction))
     }
 
-    fn cancel(&self, token: &str) -> Result<DevAdvance> {
+    /// Holds the run for the Orchestrator to settle a dispute Tamma checked: its choices are
+    /// the outcomes the measurements allow, and stopping.
+    fn refusal_wait(
+        &self,
+        mut state: DeclarativeState,
+        settle: Settle,
+        now_ms: i64,
+    ) -> Result<DevAdvance> {
+        let stage_id = self
+            .flow
+            .stages
+            .get(state.stage_index)
+            .map(|s| s.id().to_owned())
+            .unwrap_or_else(|| "flow".into());
+        let mut options = refusal::wait_choices(&settle.choices);
+        options.push(WaitChoice::new(coding::CHOICE_ABORT, "Stop"));
+        let wait = ReqWait {
+            wait_id: format!("flow-{}-{}", settle.dispute_id, state.step_seq),
+            stage_id,
+            kind: "question".into(),
+            reason_code: Some(refusal::REASON_DISPUTED.to_owned()),
+            question: settle.card.clone(),
+            options,
+            questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
+            expires_at_ms: Some(
+                now_ms.saturating_add((self.wait_secs as i64).saturating_mul(1_000)),
+            ),
+        };
+        state.pending_wait = Some(refusal::REASON_DISPUTED.to_owned());
+        state.pending_refusal = Some(settle);
         Ok(DevAdvance {
-            token: token.to_owned(),
-            decision: DevDecision::Halt {
-                code: "cancelled".into(),
-                message: "Cancelled.".into(),
-            },
+            token: serde_json::to_string(&state)?,
+            decision: DevDecision::Await(wait),
             remote_run_id: None,
             stale: false,
         })
     }
+}
+
+/// `advance` with the Orchestrator's direction added to the brief of the step it runs next.
+fn with_direction(mut advance: DevAdvance, direction: Option<&str>) -> DevAdvance {
+    if let (DevDecision::Execute { brief, .. }, Some(d)) = (
+        &mut advance.decision,
+        direction.map(str::trim).filter(|d| !d.is_empty()),
+    ) {
+        brief.push_str("\n\nThe Orchestrator's direction for this step: ");
+        brief.push_str(d);
+    }
+    advance
 }

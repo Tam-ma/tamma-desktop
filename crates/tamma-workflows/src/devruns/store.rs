@@ -825,6 +825,19 @@ pub struct Facts {
     /// files. Always ignored by reviews and cleared when a new round begins or a turn fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_session: Option<RoundCodingSession>,
+    /// The refusal of the last step, while it is open (a flow with `refusal_routes`): the next
+    /// step may dispute it ([`super::refusal`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_refusal: Option<super::refusal::Raised>,
+    /// The disputes the run took: one per refusal of the same thing.
+    #[serde(default)]
+    pub refusal_ledger: super::refusal::Ledger,
+    /// The dispute waiting for the Orchestrator or the person to settle it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_pending: Option<super::refusal::Settle>,
+    /// The checks of the last `verify_gate` that failed in Tamma's own run (lint left out).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_failed_checks: Vec<String>,
 }
 
 /// Provider session kept across non-review coding stages of the same round and routing role.

@@ -29,6 +29,7 @@ pub mod file_issue;
 pub mod flow_backend;
 pub mod missing_tool;
 pub mod receipt;
+pub mod refusal;
 pub mod review_loop;
 pub mod runner_report;
 pub mod shell;
@@ -67,6 +68,13 @@ pub const RESPOND_CHOICES: &[&str] = &[
     debug::CHOICE_BACK_TO_CODING,
     file_issue::CHOICE_APPROVE,
     file_issue::CHOICE_SKIP,
+    refusal::CHOICE_REFUSAL_AGREED,
+    refusal::CHOICE_REAL_BUG,
+    refusal::CHOICE_TESTS_CHANGE,
+    refusal::CHOICE_REQUIREMENT_UNCLEAR,
+    refusal::CHOICE_DESIGN_CHANGE,
+    refusal::CHOICE_TOOL_MISSING,
+    refusal::CHOICE_UNSETTLED,
 ];
 pub use store::DevRunRow;
 

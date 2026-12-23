@@ -47,6 +47,13 @@
         "max_review_rounds": { "type": "integer", "minimum": 1 }
       }
     },
+    "refusal_routes": {
+      "description": "What each settled refusal starts (engine >=4): an outcome to `continue`, `same_stage`, `person` or a step of the flow. Without it the agent cannot dispute a refusal. The loader checks each target.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "enum": ["refusal_wrong", "refusal_agreed", "real_bug", "tests_change", "requirement_unclear", "design_change", "tool_missing", "unsettled"] },
+      "additionalProperties": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" }
+    },
     "triggers": {
       "description": "What may start the flow, each with its rule.",
       "type": "object",
