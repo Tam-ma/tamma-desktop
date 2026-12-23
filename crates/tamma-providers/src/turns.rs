@@ -520,28 +520,8 @@ struct TurnState {
     /// The turn's shell commands and the failures at its end, returned with the result (never
     /// in an event) so the caller can tell a broken shell from a failing step.
     shell: crate::shell_tally::ShellTally,
-    /// The step's calls held for the person ([`HeldCall`]), returned with the result (never
-    /// in an event).
-    held: Vec<HeldCall>,
     /// Act-event state: open tool calls, the gate's answers, the checkout's last read.
     act: act_log::ActState,
-}
-
-/// The most calls one turn holds for the person.
-const MAX_HELD: usize = 8;
-/// The most of a held command kept for the person to read (the key pins all of it).
-const MAX_HELD_COMMAND_CHARS: usize = 2000;
-
-/// A workflow step's call of a program the command map does not list, held for the person:
-/// the step's agent is refused and stops, and the run waits while the Orchestrator puts the
-/// command to the person in the main chat. Their answer is kept under `key`, the call's
-/// remembered-decision key (every word and value, in its folder), so the same step goes on and
-/// runs it. The Orchestrator's model can never allow it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct HeldCall {
-    pub request_id: String,
-    pub command: String,
-    pub key: tamma_decide::approval_memory::ShapeKey,
 }
 
 /// The agent shell session's folders, `(PWD, OLDPWD)`, as the turn's own shell calls leave
@@ -1554,7 +1534,6 @@ impl LiveTurn {
     ) -> Result<Reviewed, Box<(AuditEvent, Routing)>> {
         let (_, audit) =
             DecisionModule::with_rules(self.policy.dial).decide_with_audit(&classified.request);
-        let unlisted = audit.reason.code() == ReasonCode::ActionMissing;
         let (audit, routing, person_decided) =
             self.route_to_orchestrator(policy, req, audit, || {
                 self.person_memory_covers(policy, req, classified)
@@ -1563,12 +1542,6 @@ impl LiveTurn {
             || (routing.answer == Some(OrchestratorAnswer::StepHeld) && person_decided)
         {
             return Err(Box::new((audit, routing)));
-        }
-        if unlisted
-            && routing.answer == Some(OrchestratorAnswer::StepHeld)
-            && routing.rule == RouteRule::AlwaysAsk
-        {
-            self.hold_for_person(policy, req, classified);
         }
         self.emit_decision_audit(&audit, Some(&req.request_id), Some(elapsed_ms(asked_at)));
         let mut meta = decision_meta(&classified.request);
@@ -1581,35 +1554,6 @@ impl LiveTurn {
             meta,
             None,
         ))
-    }
-
-    /// Holds a step's call of an unlisted program for the person ([`HeldCall`]): only one
-    /// whose answer can be kept for it alone (no pipe, redirect or substitution, inside the
-    /// project), so the step goes on with the person's answer. Any other stays refused, and
-    /// the Orchestrator decides from the step's report.
-    fn hold_for_person(
-        &self,
-        policy: &crate::approvals::ReadPolicy,
-        req: &ApprovalRequest,
-        classified: &crate::approvals::Classified,
-    ) {
-        if !policy.memory.is_attached() {
-            return;
-        }
-        let Ok(key) = policy.memory_key(self.cwd.as_deref(), req, &classified.request) else {
-            return;
-        };
-        let Some(command) = req.input.get("command").and_then(Value::as_str) else {
-            return;
-        };
-        let mut st = self.lock();
-        if st.held.len() < MAX_HELD && !st.held.iter().any(|h| h.key.key == key.key) {
-            st.held.push(HeldCall {
-                request_id: req.request_id.clone(),
-                command: command.chars().take(MAX_HELD_COMMAND_CHARS).collect(),
-                key,
-            });
-        }
     }
 
     /// Whether the person's own remembered answer for this project covers `req` ("Always allow"
@@ -3259,20 +3203,11 @@ impl ActiveTurnRegistry {
         Self::finish(&turn, &result);
         // The shell tally rides on the returned value only (finish has already recorded the
         // result): a turn that ran no shell command keeps its result as it was.
-        let (shell, held) = {
-            let st = turn.lock();
-            (st.shell.clone(), st.held.clone())
-        };
-        if let Some(o) = result.as_mut().ok().and_then(Value::as_object_mut) {
-            if shell.calls > 0 {
+        let shell = turn.lock().shell.clone();
+        if shell.calls > 0 {
+            if let Some(o) = result.as_mut().ok().and_then(Value::as_object_mut) {
                 if let Ok(v) = serde_json::to_value(&shell) {
                     o.insert("shell".into(), v);
-                }
-            }
-            // The calls held for the person: the run waits for their answer.
-            if !held.is_empty() {
-                if let Ok(v) = serde_json::to_value(&held) {
-                    o.insert("held".into(), v);
                 }
             }
         }
@@ -3467,7 +3402,6 @@ impl ActiveTurnRegistry {
                 finished_at_ms: None,
                 net_watch: HashMap::new(),
                 shell: crate::shell_tally::ShellTally::default(),
-                held: Vec::new(),
                 act: act_log::ActState::default(),
             }),
             answering: Mutex::new(()),

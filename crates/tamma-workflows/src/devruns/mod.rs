@@ -27,7 +27,6 @@ pub mod debug;
 pub(crate) mod driver;
 pub mod file_issue;
 pub mod flow_backend;
-pub mod held;
 pub mod missing_tool;
 pub mod receipt;
 pub mod review_loop;

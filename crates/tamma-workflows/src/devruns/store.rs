@@ -825,16 +825,6 @@ pub struct Facts {
     /// files. Always ignored by reviews and cleared when a new round begins or a turn fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_session: Option<RoundCodingSession>,
-    /// The calls the last step held for the person ([`super::held`]), while the run waits
-    /// for their answer.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub held_commands: Vec<super::held::HeldCommand>,
-    /// The session of the step that held them: the same step goes on in it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held_session: Option<RoundCodingSession>,
-    /// What that step is told when it goes on ([`super::held::answer_note`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held_answer: Option<String>,
 }
 
 /// Provider session kept across non-review coding stages of the same round and routing role.

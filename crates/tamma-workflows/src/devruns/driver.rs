@@ -5144,23 +5144,7 @@ impl Workflows {
                 stage.as_str(),
                 coding::DESIGN | coding::RED | coding::GREEN | coding::REFACTOR | coding::SESSION
             );
-        // A step that held calls for the person goes on in its own session, told their answer.
-        if let Some(answer) = facts.held_answer.as_deref() {
-            prompt.push_str("\n\n");
-            prompt.push_str(answer);
-        }
-        let held_session = facts
-            .held_answer
-            .as_ref()
-            .and(facts.held_session.as_ref())
-            .map(|s| stages::ContinueSession {
-                account_id: s.account_id.clone(),
-                model: s.model.clone(),
-                native_thread_id: s.native_thread_id.clone(),
-            });
-        let continue_session = if held_session.is_some() {
-            held_session
-        } else if stage_continues_round_session {
+        let continue_session = if stage_continues_round_session {
             facts
                 .round_session
                 .as_ref()
@@ -5313,12 +5297,6 @@ impl Workflows {
         if let Some(seen) = shell::broken(&shell_streak).cloned() {
             return self.devrun_shell_stop(row, shell_streak, &seen);
         }
-        // A call held for the person (a program the command map does not list): the turn's
-        // result feeds nothing, and the run waits for their answer. The same step goes on in
-        // the same session once it is given ([`super::held`]).
-        if !stopped && !reply.held.is_empty() {
-            return self.devrun_held_stop(row, &reply, routing_role);
-        }
         let mut parsed = if stopped {
             let mut facts = facts.clone();
             facts.notes = Some(STOPPED_TURN_NOTE.into());
@@ -5340,10 +5318,6 @@ impl Workflows {
         let prior_facts = facts.clone();
         let mut facts = parsed.facts.clone();
         facts.shell_failures = shell_streak;
-        // The held calls were answered, and the step went on with the answer.
-        facts.held_commands.clear();
-        facts.held_session = None;
-        facts.held_answer = None;
         if let Some(id) = reply.provider_instance_id.clone() {
             let author = crate::ports::TurnAuthor {
                 provider_instance_id: id,
@@ -5500,99 +5474,6 @@ impl Workflows {
             facts.pending_work_ms = now_ms.saturating_sub(turn_started_ms).max(0);
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
-        })
-    }
-
-    /// Stops the run at a wait for the person: the step's agent was refused calls only the
-    /// person may allow ([`super::held`]). The wait goes to the Orchestrator first, as its
-    /// run's waits do, which may only refuse it or put it to the person in the main chat; when
-    /// it is not held for the Orchestrator, the person's card and a thread note show it.
-    fn devrun_held_stop(
-        &self,
-        row: &DevRunRow,
-        reply: &stages::DevReply,
-        routing_role: &str,
-    ) -> Result<Option<StepReceipt>> {
-        const NOTE: &str = "The agent needs to run a command Tamma's command map does not list. Only you can allow it: allow exactly that command, or say no and the step goes on without it.";
-        let now_ms = self.now_ms();
-        let now = self.now();
-        self.tx(|tx| {
-            let mut r = store::load(tx, &row.run_id)?;
-            if r.status != status::ACTIVE
-                || r.phase != phase::STEP
-                || r.step_seq != row.step_seq
-                || r.pending_receipt.is_some()
-            {
-                return Ok(None);
-            }
-            let mut data = store::data(tx, &row.run_id)?;
-            data.facts.held_commands = reply.held.clone();
-            data.facts.held_answer = None;
-            data.facts.held_session = match (
-                reply.provider_instance_id.clone(),
-                reply
-                    .native_thread_id
-                    .clone()
-                    .filter(|s| !s.trim().is_empty()),
-            ) {
-                (Some(account_id), Some(native_thread_id)) => Some(store::RoundCodingSession {
-                    round: r.round,
-                    routing_role: routing_role.into(),
-                    account_id,
-                    model: reply
-                        .models
-                        .resolved
-                        .clone()
-                        .or_else(|| reply.models.reported.clone())
-                        .or_else(|| reply.models.requested.clone())
-                        .unwrap_or_default(),
-                    native_thread_id,
-                }),
-                _ => None,
-            };
-            let wait_id = format!("wait-held-{}", r.step_seq);
-            r.phase = phase::HUMAN.into();
-            r.waiting_for = "human".into();
-            r.wait = Some(crate::requirements::ReqWait {
-                wait_id: wait_id.clone(),
-                stage_id: r.stage.clone(),
-                kind: "escalation".into(),
-                reason_code: Some(super::held::HELD_COMMAND.into()),
-                question: super::held::question(&reply.held),
-                options: super::held::options(),
-                questions: Vec::new(),
-                action_key: None,
-                assumed: false,
-                assumption_reason: None,
-                expires_at_ms: None,
-            });
-            r.updated_at_ms = now_ms;
-            store::save(tx, &r)?;
-            store::save_facts(tx, &row.run_id, &data.facts)?;
-            let held = self.hold_devrun_wait(tx, &r, NOTE, &now)?;
-            let mut payload =
-                json!({"waitId": wait_id, "reasonCode": super::held::HELD_COMMAND, "questions": 0});
-            if held {
-                payload["heldFor"] = json!(crate::orc::asks::BY);
-            }
-            devrun_event(tx, "DEVRUN.RUN.WAITING", &r, payload)?;
-            if !held {
-                if let Some(wait_ref) = r.wait.as_ref() {
-                    let chat_note = crate::orc::asks::format_wait_chat_note(NOTE, wait_ref, true);
-                    if let Some(mid) = thread_note(tx, &r, &chat_note, &now)? {
-                        crate::orc::asks::record_wait_shown(
-                            tx,
-                            crate::orc::asks::DEVRUN,
-                            &r.run_id,
-                            &wait_id,
-                            &r.project_id,
-                            &mid,
-                            None,
-                        )?;
-                    }
-                }
-            }
-            Ok(None)
         })
     }
 
@@ -8627,8 +8508,6 @@ impl Workflows {
         } else {
             self.device_of(principal)
         };
-        // The person's allow of held calls ([`super::held`]): kept once the answer commits.
-        let allowed_held = std::cell::RefCell::new((String::new(), Vec::new()));
         let (response, replayed, cancel_root, person_words) = self.tx(|tx| {
             let receipt_entry = match &p.command_id {
                 Some(cid) => {
@@ -8788,10 +8667,6 @@ impl Workflows {
                     )
                 {
                     (crate::orc::asks::PersonReplyIntent::RetryRun, None)
-                } else if choice == super::held::CHOICE_ALLOW
-                    && wait.reason_code.as_deref() == Some(super::held::HELD_COMMAND)
-                {
-                    (crate::orc::asks::PersonReplyIntent::AllowCommand, None)
                 } else {
                     (crate::orc::asks::PersonReplyIntent::Answer, None)
                 };
@@ -8873,26 +8748,6 @@ impl Workflows {
                 row.waiting_for = "step".into();
                 row.wait = None;
                 row.pending_receipt = None;
-            } else if reason == Some(super::held::HELD_COMMAND) {
-                // The same step goes on, in its own session, told the answer. An allow is the
-                // person's (only "no" is the Orchestrator's), kept for each command exactly.
-                let mut d = store::data(tx, &p.run_id)?;
-                let allowed = choice == super::held::CHOICE_ALLOW;
-                d.facts.held_answer =
-                    Some(super::held::answer_note(&d.facts.held_commands, allowed));
-                *allowed_held.borrow_mut() = (
-                    row.project_id.clone(),
-                    if allowed {
-                        d.facts.held_commands.clone()
-                    } else {
-                        Vec::new()
-                    },
-                );
-                store::save_facts(tx, &p.run_id, &d.facts)?;
-                row.phase = phase::STEP.into();
-                row.waiting_for = "step".into();
-                row.wait = None;
-                row.pending_receipt = None;
             } else {
                 row.phase = phase::RESPOND.into();
                 row.pending_choice = Some(choice.clone());
@@ -8922,19 +8777,6 @@ impl Workflows {
             }
             Ok((response, false, cancel_root, person_words))
         })?;
-        let (held_project, allowed) = allowed_held.into_inner();
-        if !replayed && !allowed.is_empty() {
-            let memory = self.approval_memory_for(&held_project);
-            for h in &allowed {
-                let _ = memory.remember(&tamma_decide::approval_memory::NewMemory {
-                    key: &h.key,
-                    decision: tamma_decide::approval_memory::MemoryDecision::Allow,
-                    source: tamma_decide::approval_memory::MemorySource::Person,
-                    decided_by: principal,
-                    source_request_id: Some(&h.request_id),
-                });
-            }
-        }
         if let Some(root) = cancel_root {
             self.devrun_cancel_run(&root, by, false, true)?;
             // A root that had already ended leaves the answered run to end on its own.

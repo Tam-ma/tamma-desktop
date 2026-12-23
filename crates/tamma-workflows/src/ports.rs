@@ -1231,7 +1231,6 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             native_thread_id: v["native_thread_id"].as_str().map(str::to_owned),
             models: TurnModels::read(&v),
             shell: crate::devruns::shell::ShellTally::from_value(&v["shell"]),
-            held: crate::devruns::held::from_value(&v["held"]),
         })
     }
 }
