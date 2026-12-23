@@ -782,3 +782,109 @@ async fn a_run_stopped_during_its_review_reviews_the_same_change_and_pushes_once
 async fn a_run_stopped_between_its_checks_and_its_push_pushes_once_without_asking_again() {
     bounded(stopped_around_review(false)).await;
 }
+
+/// The run's worktrees, as git lists them for the project.
+fn worktrees(repo: &Path) -> Vec<PathBuf> {
+    git(repo, &["worktree", "list", "--porcelain"])
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .map(|p| PathBuf::from(p.trim()))
+        .filter(|p| p != repo)
+        .collect()
+}
+
+/// The checkout the change was kept for is gone (`deleted`) or holds another commit (`moved`)
+/// when Tamma starts again. Nothing of the kept delivery is taken on trust: no tree but the one
+/// checked is reviewed or pushed, no worktree is made without asking, and the push waits for
+/// the checks and approval it no longer has (`git_action.requires_approval`).
+async fn stopped_before_push_and_checkout_lost(deleted: bool) {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.set_playbook("resume-review.v1", push_playbook(), MARKER);
+    mock.hold_next_step("review");
+    let home = Home::new();
+    let repo = project(&home);
+    origin(&home, &repo);
+    let implement = json!({"match": "## implement", "files": {"change.txt": "after"}});
+    let approve = json!({"match": "## review", "reply": {"verdict": "approve"}});
+    let (d, mut c, id) = first_boot(
+        &home,
+        &mock,
+        &repo,
+        json!([implement.clone(), approve.clone()]),
+    )
+    .await;
+    let workflow = start(&mut c, &id, "resume-review.v1").await;
+    let run = until_bound(&mut c, &workflow).await;
+    drive_cards(&mut c, &mock, &workflow, || mock.held_hits() == 1).await;
+    assert_eq!(receipts_for(&mock, "verify"), 1, "verified before the stop");
+    d.shutdown().await;
+
+    let before = worktrees(&repo);
+    assert_eq!(before.len(), 1, "{before:?}");
+    if deleted {
+        git(
+            &repo,
+            &["worktree", "remove", "--force", before[0].to_str().unwrap()],
+        );
+    } else {
+        std::fs::write(before[0].join("other.txt"), "another change").unwrap();
+        git(&before[0], &["add", "other.txt"]);
+        git(&before[0], &["commit", "-m", "another change"]);
+    }
+    let after_edit = worktrees(&repo);
+
+    set_rules(&home, json!([implement, approve]));
+    let (d, mut c) = boot(&home, &mock).await;
+    let ended = drive_cards(&mut c, &mock, &workflow, || {
+        mock.requests()
+            .iter()
+            .any(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "push")
+    })
+    .await;
+    assert_eq!(run_id(&ended), run, "the same run: {ended}");
+    assert_eq!(push_effects(&mut c, &workflow).await, 0, "nothing pushed");
+    let push: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "push")
+        .map(|(_, b)| b["receipt"].clone())
+        .collect();
+    assert!(!push.is_empty(), "{:?}", brain_trail(&mock));
+    for r in &push {
+        assert_eq!(r["status"], "blocked", "{:?}", brain_trail(&mock));
+        assert_eq!(
+            r["notes"],
+            "git_action.requires_approval",
+            "{:?}",
+            brain_trail(&mock)
+        );
+    }
+    assert_eq!(
+        worktrees(&repo),
+        after_edit,
+        "no worktree made without asking"
+    );
+    // The review that ran again had no change of the old checkout to read.
+    let review = fake_provider::calls(home.dir.path())
+        .into_iter()
+        .filter(|c| {
+            c["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("## review"))
+        })
+        .last()
+        .unwrap();
+    let prompt = review["prompt"].as_str().unwrap();
+    assert!(!prompt.contains("other.txt"), "another tree was reviewed");
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_after_the_checkout_was_deleted_pushes_nothing_it_did_not_check() {
+    bounded(stopped_before_push_and_checkout_lost(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_after_the_checkout_moved_pushes_nothing_it_did_not_check() {
+    bounded(stopped_before_push_and_checkout_lost(false)).await;
+}
