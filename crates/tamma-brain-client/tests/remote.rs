@@ -2800,12 +2800,17 @@ async fn a_child_that_reads_its_callers_stages_never_starts_where_they_cannot_be
     assert_eq!(child["last_error_code"], "BRAIN.LOCAL_STATE", "{child}");
 }
 
+/// A child link: caller run, child run, the caller's stages.
+type Link = (String, String, Vec<String>);
+/// A kept child result: caller run, caller's stage, its step, the children.
+type ChildResult = (String, String, u32, Vec<String>);
+
 /// Keeps what the driver hands it about child flows.
 #[derive(Default)]
 struct ChildLinks {
     inner: Recorder,
-    links: Mutex<Vec<(String, String, Vec<String>)>>,
-    results: Mutex<Vec<(String, String, u32, Vec<String>)>>,
+    links: Mutex<Vec<Link>>,
+    results: Mutex<Vec<ChildResult>>,
 }
 
 impl ExactCallExecutor for ChildLinks {

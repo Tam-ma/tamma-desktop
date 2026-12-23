@@ -1064,6 +1064,24 @@ mod plan_binding_tests {
         );
     }
 
+    /// [`test_workflows`] with its row in the store, as a step's inputs read it fresh.
+    fn stored_workflows() -> (tempfile::TempDir, Workflows, WorkflowRow) {
+        let (dir, w, wf) = test_workflows();
+        w.tx(|tx| {
+            tx.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 VALUES (?1, ?2, 1, '#1', 'proj-1', 'corr-1', 'running', 0, 1, 0, '{}',
+                    '[]', '{}', '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                rusqlite::params![wf.workflow_id, wf.definition_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        (dir, w, wf)
+    }
+
     fn child_step<'a>(run_id: &'a str, stage_id: &'a str, mutating: bool) -> CloudStep<'a> {
         CloudStep {
             role: "researcher",
@@ -1160,7 +1178,7 @@ mod plan_binding_tests {
 
     #[test]
     fn a_child_step_reads_the_callers_stages_and_stops_closed_without_them() {
-        let (_dir, w, wf) = test_workflows();
+        let (_dir, w, wf) = stored_workflows();
         w.keep_cloud_output(&wf, "p", "researcher", "gather", 1, "GATHERED")
             .unwrap();
         w.link_cloud_child(&wf, "p", "c", &["gather".into(), "never".into()])
@@ -1231,7 +1249,7 @@ mod plan_binding_tests {
 
     #[test]
     fn a_child_is_told_when_its_callers_stage_was_evicted() {
-        let (_dir, w, wf) = test_workflows();
+        let (_dir, w, wf) = stored_workflows();
         w.keep_cloud_output(&wf, "p", "researcher", "s0", 1, "old")
             .unwrap();
         for i in 1..=MAX_STEPS {
