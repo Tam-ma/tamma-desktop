@@ -222,9 +222,11 @@ pub const DEBUG_ESCALATED: &str = "debug_escalated";
 pub const REPEATING_DEBUG_HANDOFF: &str = "repeating_debug_handoff";
 /// The run spent its [`MAX_DEBUG_ROUNDS`].
 pub const DEBUG_ROUNDS_SPENT: &str = "debug_rounds_spent";
-/// Green spent its budget on a non-debuggable failure (such as `step_failed` while tests pass):
-/// escalated directly to the person instead of looping inside `adl.debug`.
-pub const NON_DEBUGGABLE_FAILURE: &str = "non_debuggable_failure";
+/// Why an attempt failed when Tamma ran the tests itself and saw them fail: on green's budget
+/// the only result that counts toward a debug hand-off. Every other code there is a refusal:
+/// retried in waves, the same one `debug::MAX_SAME_RESULTS` times in a row asks the person, and
+/// any mix is bounded by `MAX_STEPS` and `MAX_WORK_MS`.
+pub const TESTS_NOT_PASSING: &str = "tests_not_passing";
 /// Why an attempt failed when its turn was stopped before it finished.
 pub const TURN_STOPPED: &str = "turn_stopped";
 
@@ -708,11 +710,15 @@ pub struct State {
     /// Cleared by any other result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreasoned_red_tests_sha256: Option<String>,
-    /// Whether Tamma's last run of the suite (at green, the session or verify) passed it, as
-    /// the driver measured it (`None`: it could not tell). A hand-off when it passed has no
-    /// failure for debugging to reproduce.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_tests_passed: Option<bool>,
+    /// Green's attempts whose tests Tamma ran itself and saw fail (at green, the session or
+    /// verify), as stage-prefixed [`TESTS_NOT_PASSING`] codes: only these count toward a debug
+    /// hand-off and reach it, never a refusal. Kept across waves; an answer, a debug round or a
+    /// decision on a red edit starts it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measured_failures: Vec<String>,
+    /// Whether the receipt being judged is such a failure: set and spent within one `advance`.
+    #[serde(skip)]
+    measured_failure: bool,
     /// The hashes of the unreasoned edits restored so far, in order. An edit made again is no
     /// progress: the Orchestrator may restore only an edit not among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -774,16 +780,9 @@ pub const TESTS_NOT_RUN: &str = "tests_not_run";
 const TESTS_NOT_RUN_NOTE: &str = "Tamma could not run the project's tests, so it cannot tell whether they pass. Nothing here says the tests failed; check that the test command can run.";
 pub const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change to the red tests. Restore them and make them pass by changing the code.";
 
-/// The rule behind a refused attempt's code, as a debug hand-off states it.
-fn refusal_rule(code: &str) -> Option<&'static str> {
-    match code {
-        "red_tests_edited" => Some("The failing tests written first are frozen: only the change step may edit them, and only with a stated reason that a reviewer accepts. This attempt edited them without one, so Tamma refused it and restored them."),
-        "red_change_rejected" => Some(RED_CHANGE_REJECTED_NOTE),
-        "tests_not_passing" => Some("Tamma ran the project's test command itself and it did not pass; its output is below."),
-        TESTS_NOT_RUN => Some(TESTS_NOT_RUN_NOTE),
-        _ => None,
-    }
-}
+/// What a measured failure is, as a debug hand-off states it.
+const MEASURED_RULE: &str =
+    "Tamma ran the project's test command itself and it did not pass; its output is below.";
 
 /// The verdict on red's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1025,7 +1024,8 @@ impl State {
             review_orc_directions: 0,
             review_answer_by: None,
             unreasoned_red_tests_sha256: None,
-            last_tests_passed: None,
+            measured_failures: Vec::new(),
+            measured_failure: false,
             red_edit_restored: Vec::new(),
             red_edit_rejected: Vec::new(),
             red_edit_resolutions: Vec::new(),
@@ -1210,6 +1210,7 @@ impl State {
 
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         let mut next = self.advance_inner(receipt, now_ms);
+        next.measured_failure = false;
         if next.stage != self.stage {
             next.sent_back_by = sent_back(&self.stage, &next.stage).then(|| self.stage.clone());
         }
@@ -1260,13 +1261,10 @@ impl State {
                 }
             }
         }
-        if matches!(stage.as_str(), GREEN | SESSION | VERIFY) {
-            if let Some(r) = receipt {
-                // Only Tamma's own run counts; the agent's word or no run at all is no
-                // measurement.
-                next.last_tests_passed = r.tests_passed.filter(|_| r.tests_measured);
-            }
-        }
+        // Only Tamma's own run of the tests failing is a measured failure; the agent's word or
+        // no run at all is none.
+        next.measured_failure = matches!(stage.as_str(), GREEN | SESSION | VERIFY)
+            && receipt.is_some_and(|r| r.tests_measured && r.tests_passed == Some(false));
         let fix_stage = if self.single_session { SESSION } else { GREEN };
         match outcome {
             Outcome::Blocked => {
@@ -1903,6 +1901,9 @@ impl State {
             let key = Self::budget_key(&self.stage).to_owned();
             next.attempts.insert(key.clone(), 0);
             next.failures.remove(&key);
+            if key == GREEN {
+                next.measured_failures.clear();
+            }
             next.is_revision = true;
             return next;
         }
@@ -1923,6 +1924,9 @@ impl State {
                 });
                 next.attempts.insert(key.clone(), 0);
                 next.failures.remove(&key);
+                if key == GREEN {
+                    next.measured_failures.clear();
+                }
                 next.is_revision = true;
                 // Self-review starts over too (its wait leaves the run at green, so the reset
                 // above is green's): a fresh baseline and a full budget, so the guidance is
@@ -2564,6 +2568,17 @@ impl State {
         code: &str,
     ) -> State {
         let key = Self::budget_key(from).to_owned();
+        // On green's budget what Tamma measured names the result, whatever the reply said: a
+        // failed, blocked or revised reply whose tests Tamma saw fail is a failing run, and a
+        // failure Tamma did not see is no measurement.
+        let measured = std::mem::take(&mut self.measured_failure);
+        let code = match code {
+            "step_failed" | "blocked" | "needs_revision" if key == GREEN && measured => {
+                TESTS_NOT_PASSING
+            }
+            TESTS_NOT_PASSING if key == GREEN && !measured => "needs_revision",
+            c => c,
+        };
         // Only an attempt refused for this very edit leaves something to approve, or a blocked
         // or failed one that left it standing (`advance_inner` sets it for those).
         if !matches!(code, RED_TESTS_EDITED | "step_failed" | "blocked") {
@@ -2588,6 +2603,9 @@ impl State {
             return self.terminal(ESCALATE, missing_tool::SAME_AFTER_ANSWER, &m);
         }
         self.answered_result = None;
+        if key == GREEN && code == TESTS_NOT_PASSING {
+            self.measured_failures.push(recorded.clone());
+        }
         self.failures.entry(key.clone()).or_default().push(recorded);
         if let Some(n) = note {
             self.last_notes = Some(n.to_owned());
@@ -2596,14 +2614,16 @@ impl State {
             self.proposed_red_tests_sha256 = None;
             self.proposed_red_change_reason = None;
         }
+        // Only Tamma's own failing runs start debugging, and only a budget of them: refusals in
+        // between spend no part of it.
+        if key == GREEN && self.measured_failures.len() >= self.max_green_attempts as usize {
+            return self.debug_handoff();
+        }
         if used >= self.max_retries_for(from) {
-            if key == GREEN {
-                // The tests passed and only the edit of the red tests stood in the way: a
-                // decision on the edit, never a debug hunt for a failure there is not.
-                if self.unreasoned_red_tests_sha256.is_some() {
-                    return self.red_edit_wait("");
-                }
-                return self.debug_handoff();
+            // The tests passed and only the edit of the red tests stood in the way: a decision
+            // on the edit (a refusal's own decision), never a debug hunt.
+            if key == GREEN && self.unreasoned_red_tests_sha256.is_some() {
+                return self.red_edit_wait("");
             }
             // The same result at every attempt of the wave: another wave would get it again.
             // A failed reply and a turn error are results (`step_failed`); only a turn stopped
@@ -2640,50 +2660,15 @@ impl State {
         self
     }
 
-    /// Whether a green-budget failure code represents a failure that an `adl.debug` hunt can
-    /// investigate. Agent/turn/process failures such as `step_failed`, `receipt_unreadable`,
-    /// `needs_revision`, `review_not_approved`, `blocked`, and `turn_stopped` (e.g. gridcalc
-    /// run 10, where verify returned `step_failed` 3× while all tests passed) cannot be fixed
-    /// by debugging and escalate directly to the person.
-    fn is_debuggable_failure(failure: Option<&str>) -> bool {
-        !matches!(
-            failure,
-            Some(
-                "step_failed"
-                    | "receipt_unreadable"
-                    | "needs_revision"
-                    | "review_not_approved"
-                    | "blocked"
-                    | TURN_STOPPED
-            )
-        )
-    }
-
-    /// Green spent its budget: debugging, unless the failure is non-debuggable, the run already
-    /// spent its debug rounds, or the last round was for this same failure (debugging it again
-    /// would loop).
+    /// Green's budget of measured failures is spent (the last attempt one of them, so there is
+    /// a failure to reproduce): debugging, unless the run already spent its debug rounds or the
+    /// last round was for this same failure (debugging it again would loop).
     fn debug_handoff(mut self) -> State {
-        // Nothing fails: a debug run would look for a failure there is not.
-        if self.last_tests_passed == Some(true) {
-            let m = format!(
-                "{} Tamma's last run of the tests passed every test, so there is no failure for a debug run to reproduce: Tamma escalated to you instead of starting one.",
-                self.green_failures_text(),
-            );
-            return self.terminal(ESCALATE, NON_DEBUGGABLE_FAILURE, &m);
-        }
         let failure = self.dominant_green_failure();
-        if !Self::is_debuggable_failure(failure.as_deref()) {
-            let code = failure.as_deref().unwrap_or("unknown");
-            let m = format!(
-                "{} Tamma escalated to you instead of starting a debug hunt because this failure ({code}) is not a test or verification failure that debugging can reproduce.",
-                self.green_failures_text(),
-            );
-            return self.terminal(ESCALATE, NON_DEBUGGABLE_FAILURE, &m);
-        }
         if self.debug_rounds >= MAX_DEBUG_ROUNDS {
             let m = format!(
                 "{} The run already had {} debug rounds; Tamma stopped instead of debugging again.",
-                self.green_failures_text(),
+                self.measured_failures_text(),
                 self.debug_rounds
             );
             return self.terminal(ESCALATE, DEBUG_ROUNDS_SPENT, &m);
@@ -2691,7 +2676,7 @@ impl State {
         if self.debug_rounds > 0 && failure.is_some() && failure == self.last_debug_failure {
             let m = format!(
                 "{} The last debug round was for this same failure ({}); Tamma stopped instead of debugging it again.",
-                self.green_failures_text(),
+                self.measured_failures_text(),
                 failure.as_deref().unwrap_or_default()
             );
             return self.terminal(ESCALATE, REPEATING_DEBUG_HANDOFF, &m);
@@ -2729,11 +2714,12 @@ impl State {
         (sha != accepted && !reasoned).then(|| sha.clone())
     }
 
-    /// The failure most of green's spent attempts ended with (the latest on a tie), without
-    /// the stage that sent green back (`verify:tests_not_passing` is `tests_not_passing`).
+    /// The failure most of green's measured failures ended with (the latest on a tie), without
+    /// the stage that sent green back (`verify:tests_not_passing` is `tests_not_passing`). A
+    /// refusal is never one of them.
     fn dominant_green_failure(&self) -> Option<String> {
         let bare = |c: &str| -> String { c.split_once(':').map_or(c, |(_, c)| c).to_owned() };
-        let codes: Vec<String> = self.failures.get(GREEN)?.iter().map(|c| bare(c)).collect();
+        let codes: Vec<String> = self.measured_failures.iter().map(|c| bare(c)).collect();
         let count = |c: &String| codes.iter().filter(|x| *x == c).count();
         let top = codes.iter().map(count).max()?;
         codes.iter().rev().find(|c| count(c) == top).cloned()
@@ -2773,7 +2759,7 @@ impl State {
             reason_code: NEEDS_DEBUG.into(),
             question: format!(
                 "{prefix}{} Debug it and retry with the root cause, or stop?",
-                self.green_failures_text()
+                self.measured_failures_text()
             ),
             options: vec![
                 WaitChoice::new(CHOICE_RETRY, "Retry with the root cause"),
@@ -2904,6 +2890,7 @@ impl State {
                 self.last_notes = Some(truncate(&n, MAX_NOTES_CHARS));
                 self.attempts.insert(GREEN.into(), 0);
                 self.failures.remove(GREEN);
+                self.measured_failures.clear();
                 self.stage = if self.single_session { SESSION } else { GREEN }.into();
                 self.is_revision = true;
                 self.rerun = Some(Rerun {
@@ -2929,6 +2916,7 @@ impl State {
                 // A rejected review sends green back on a fresh budget, never to debugging.
                 self.attempts.insert(GREEN.into(), 0);
                 self.failures.remove(GREEN);
+                self.measured_failures.clear();
                 self.is_revision = false;
                 self.go(RED_REVIEW)
             }
@@ -2990,22 +2978,47 @@ impl State {
         )
     }
 
-    /// Why Tamma refused each attempt that spent green's budget, from the recorded codes, with
-    /// the rule the attempt broke where there is one: Tamma's own record, which a debug hand-off
-    /// carries so that nobody asks the person for it.
-    pub fn refusal_record(&self) -> Vec<String> {
-        let codes = self.failures.get(GREEN).cloned().unwrap_or_default();
-        codes
+    /// What a debug hand-off is told failed: only Tamma's own failing runs of the tests, where
+    /// they failed, never a refusal.
+    pub fn measured_failures_text(&self) -> String {
+        let n = self.measured_failures.len();
+        let mut places: Vec<(String, usize)> = Vec::new();
+        for code in &self.measured_failures {
+            let text = self.failure_text(code);
+            match places.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, k)) => *k += 1,
+                None => places.push((text, 1)),
+            }
+        }
+        let places: Vec<String> = places
+            .into_iter()
+            .map(|(t, k)| {
+                if k == 1 {
+                    t
+                } else {
+                    format!("{t} ({k} times)")
+                }
+            })
+            .collect();
+        format!(
+            "The change failed its tests {n} time{} in Tamma's own runs: {}.",
+            if n == 1 { "" } else { "s" },
+            places.join("; ")
+        )
+    }
+
+    /// Tamma's own record of each measured failure, numbered, with what Tamma ran: what a debug
+    /// hand-off carries so that nobody asks the person for it. Refusals are not in it.
+    pub fn measured_record(&self) -> Vec<String> {
+        self.measured_failures
             .iter()
             .enumerate()
             .map(|(i, code)| {
-                let bare = code.split_once(':').map_or(code.as_str(), |(_, c)| c);
-                let mut line = format!("Attempt {}: {}.", i + 1, self.failure_text(code));
-                if let Some(rule) = refusal_rule(bare) {
-                    line.push(' ');
-                    line.push_str(rule);
-                }
-                line
+                format!(
+                    "Failing run {}: {}. {MEASURED_RULE}",
+                    i + 1,
+                    self.failure_text(code)
+                )
             })
             .collect()
     }
@@ -3120,6 +3133,7 @@ impl State {
         self.debug_rounds += 1;
         self.attempts.insert(GREEN.into(), 0);
         self.failures.remove(GREEN);
+        self.measured_failures.clear();
         self
     }
 
@@ -3418,6 +3432,7 @@ mod tests {
         let again = s.advance(
             Some(&StepReceipt {
                 tests_passed: Some(false),
+                tests_measured: true,
                 ..ok(VERIFY, CodingReceipt::default())
             }),
             0,
@@ -3502,9 +3517,11 @@ mod tests {
         r
     }
 
+    /// A green attempt whose tests Tamma ran itself (`passed` or not).
     fn green(passed: bool, sha: &str) -> StepReceipt {
         StepReceipt {
             tests_passed: Some(passed),
+            tests_measured: true,
             ..ok(
                 GREEN,
                 CodingReceipt {
@@ -3961,11 +3978,11 @@ mod tests {
         assert!(!s.failures.contains_key(GREEN));
     }
 
-    /// The record a debug hand-off carries says why each attempt was refused and the rule it
-    /// broke (v0.1.54: the debug run asked the person why an attempt was rejected for editing
-    /// the failing tests).
+    /// The record a debug hand-off carries is Tamma's own failing runs, numbered, with what
+    /// Tamma ran: the refused attempts in between are not in it (the owner's rule: refusals do
+    /// not start debugging and are not what it is given).
     #[test]
-    fn the_refusal_record_names_each_attempt_and_the_rule_it_broke() {
+    fn the_debug_record_holds_only_the_measured_failures() {
         let mut s = State::initial(&[], 0);
         s.failures.insert(
             GREEN.into(),
@@ -3973,25 +3990,27 @@ mod tests {
                 "red_tests_edited".into(),
                 format!("{VERIFY}:tests_not_passing"),
                 "receipt_unreadable".into(),
+                "tests_not_passing".into(),
             ],
         );
-        let record = s.refusal_record();
-        assert_eq!(record.len(), 3, "{record:?}");
+        s.measured_failures = vec![
+            format!("{VERIFY}:tests_not_passing"),
+            "tests_not_passing".into(),
+        ];
+        let record = s.measured_record();
+        assert_eq!(record.len(), 2, "{record:?}");
         assert!(
-            record[0].starts_with("Attempt 1: the failing tests were edited.")
-                && record[0].contains("frozen")
-                && record[0].contains("restored them"),
+            record[0].starts_with("Failing run 1: the tests failed at verification.")
+                && record[0].contains("Tamma ran the project's test command itself"),
             "{record:?}"
         );
-        assert!(
-            record[1].starts_with("Attempt 2: the tests failed at verification.")
-                && record[1].contains("Tamma ran the project's test command itself"),
-            "{record:?}"
-        );
-        assert_eq!(
-            record[2],
-            "Attempt 3: the reply at the change could not be read."
-        );
+        assert!(record[1].starts_with("Failing run 2: the tests failed at the change."));
+        for line in &record {
+            assert!(
+                !line.contains("edited") && !line.contains("could not be read"),
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -4350,31 +4369,31 @@ mod tests {
         assert_eq!(s.stage, DESIGN);
     }
 
+    /// The hand-off is given only Tamma's failing runs: an attempt it could not run the tests
+    /// for spends no part of the debug budget and is not in the question debugging reads.
     #[test]
-    fn the_hand_off_says_what_failed_from_the_recorded_codes() {
+    fn the_hand_off_says_only_what_tamma_saw_fail() {
         let mut s = at_green();
         s = s.advance(Some(&green(false, SHA)), 0);
         let mut not_run = green(true, SHA);
         not_run.tests_passed = None;
         s = s.advance(Some(&not_run), 0);
         s = s.advance(Some(&green(false, SHA)), 0);
+        assert!(s.pending.is_none(), "two failing runs: no hand-off yet");
+        assert_eq!((s.stage.as_str(), s.measured_failures.len()), (GREEN, 2));
+        s = s.advance(Some(&green(false, SHA)), 0);
         let DevDecision::Await(w) = s.decision() else {
             panic!("no wait");
         };
+        assert_eq!(w.reason_code.as_deref(), Some(NEEDS_DEBUG));
         assert!(
-            w.question.contains("Tamma could not run the tests")
+            w.question.contains("failed its tests 3 times")
                 && w.question
-                    .contains("the tests failed at the change (2 times)"),
+                    .contains("the tests failed at the change (3 times)"),
             "{}",
             w.question
         );
-        assert!(!w.question.contains("failed its tests"), "{}", w.question);
-        // Only when every attempt saw the tests fail does it say so.
-        let mut s = at_green();
-        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
-            s = s.advance(Some(&green(false, SHA)), 0);
-        }
-        assert!(s.green_failures_text().contains("failed its tests 3 times"));
+        assert!(!w.question.contains("could not run"), "{}", w.question);
     }
 
     #[test]
@@ -4541,6 +4560,7 @@ mod tests {
     ) -> StepReceipt {
         let mut r = StepReceipt {
             tests_passed: Some(passed),
+            tests_measured: true,
             ..ok(
                 SESSION,
                 CodingReceipt {
@@ -4783,6 +4803,7 @@ mod tests {
             // Verify failure still sends back to green (not weakened).
             let mut v_fail = ok(VERIFY, CodingReceipt::default());
             v_fail.tests_passed = Some(false);
+            v_fail.tests_measured = true;
             let retry = s.advance(Some(&v_fail), 0);
             assert_eq!(retry.stage, GREEN);
             assert_eq!(rerun(&retry), (Some("tests_not_passing"), Some(VERIFY), 1));
@@ -4978,6 +4999,7 @@ mod tests {
             // Failing tests revise SESSION (never fall back to RED).
             let fail = StepReceipt {
                 tests_passed: Some(false),
+                tests_measured: true,
                 coding: Some(CodingReceipt {
                     checks: Some(
                         DIRECT_FIX_SESSION_CHECKS
@@ -5045,11 +5067,10 @@ mod tests {
         }
     }
 
-    /// Gridcalc run 10: when verify or green fails its budget with `step_failed` (even though the
-    /// tests pass), escalate to the person with `NON_DEBUGGABLE_FAILURE` instead of looping inside
-    /// `adl.debug`.
+    /// Gridcalc run 10: verify failed three times with `step_failed` while the tests pass. No
+    /// test failed, so no debug run: the same result throughout asks the person.
     #[test]
-    fn non_debuggable_green_budget_failure_escalates_instead_of_launching_debug() {
+    fn a_failed_verify_with_nothing_failing_asks_the_person_and_starts_no_debug_run() {
         let mut ref_ok = ok(
             REFACTOR,
             CodingReceipt {
@@ -5064,29 +5085,17 @@ mod tests {
         assert_eq!(s.stage, VERIFY);
         for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
             s = s.advance(Some(&StepReceipt::with_status(Status::Failed)), 0);
-            if s.stage == GREEN {
+            if s.pending.is_none() && s.stage == GREEN {
+                // The refactor is done: green goes straight back to verify.
                 s = s.advance(Some(&green(true, SHA)), 0);
-                s = s.advance(Some(&ref_ok), 0);
+                assert_eq!(s.stage, VERIFY);
             }
         }
-        assert!(
-            s.is_terminal(),
-            "expected escalation, got stage={}",
-            s.stage
-        );
-        assert_eq!(s.stage, ESCALATE);
-        assert_eq!(s.reason_code.as_deref(), Some(NON_DEBUGGABLE_FAILURE));
-        assert!(s.pending.is_none());
-        let DevDecision::Escalate {
-            reason_code,
-            message,
-            ..
-        } = s.decision()
-        else {
-            panic!("expected DevDecision::Escalate, got {:?}", s.decision());
-        };
-        assert_eq!(reason_code, NON_DEBUGGABLE_FAILURE);
-        assert!(message.contains("step_failed"), "{message}");
+        assert_eq!(s.failures[GREEN], ["verify:step_failed"; 3]);
+        assert!(s.measured_failures.is_empty());
+        let w = s.pending.as_ref().expect("the person is asked");
+        assert_eq!(w.reason_code, super::super::debug::REPEATING);
+        assert!(w.question.contains("verification failed"), "{}", w.question);
     }
 
     /// A test whose title Tamma cannot read as written (a `${…}` title with little fixed text,
@@ -6149,16 +6158,15 @@ mod tests {
             s.pending.as_ref().map(|w| w.reason_code.as_str()),
             Some(RED_TESTS_EDITED)
         );
-        // Editing twice, then failing: debugging takes it.
+        // Editing twice, then failing: one failing run is no budget of them, so no debugging
+        // yet; green runs again.
         let mut s = at_green();
         s = s.advance(Some(&green(true, SHA2)), 0);
         s = s.advance(Some(&green(true, SHA2)), 0);
         s = s.advance(Some(&green(false, SHA)), 0);
         assert_eq!(s.unreasoned_red_tests_sha256, None);
-        assert_eq!(
-            s.pending.as_ref().map(|w| w.reason_code.as_str()),
-            Some(NEEDS_DEBUG)
-        );
+        assert!(s.pending.is_none() && !s.is_terminal());
+        assert_eq!((s.stage.as_str(), s.measured_failures.len()), (GREEN, 1));
         // A green that gets through leaves nothing to decide.
         let s = at_green()
             .advance(Some(&green(true, SHA2)), 0)
@@ -6250,43 +6258,92 @@ mod tests {
         );
         assert!(!w.question.contains("tdd:"), "the card says it in words");
         assert_eq!(s.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
-        // A failed reply whose tests failed is no edit to decide.
+        // A failed reply whose tests Tamma saw fail is no edit to decide, and one failing run
+        // after two refusals is no debug budget: the session runs again.
         let mut failing = benchmark_session(Status::Failed);
         failing.tests_passed = Some(false);
         let s = refused_twice().advance(Some(&failing), 0);
         assert_eq!(s.unreasoned_red_tests_sha256, None);
-        assert_eq!(
-            s.pending.as_ref().map(|w| w.reason_code.as_str()),
-            Some(NEEDS_DEBUG)
-        );
+        assert_eq!(s.measured_failures, ["tdd:tests_not_passing"]);
+        assert!(s.pending.is_none() && !s.is_terminal());
+        assert_eq!(s.stage, SESSION);
+        assert_eq!(rerun(&s).0, Some(TESTS_NOT_PASSING));
     }
 
+    // The owner's rule (refusals do not start debugging, bugs do): only Tamma's own failing
+    // runs count toward a debug hand-off; refusals keep their own decisions and limits.
+
+    /// Refusals alone, however many, never start debugging: the same refusal throughout asks
+    /// the person (`debug::MAX_SAME_RESULTS`), mixed ones keep the waves going.
     #[test]
-    fn a_hand_off_whose_last_run_passed_every_test_starts_no_debug_run() {
-        // Failing twice, then a failed reply with the suite passing and no edit: the last
-        // measurement is exit 0 with nothing failing.
+    fn refusals_alone_never_start_debugging() {
+        let mut s = at_green();
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            let mut no_hash = green(true, SHA);
+            no_hash.coding.as_mut().unwrap().red_tests_sha256 = None;
+            s = s.advance(Some(&no_hash), 0);
+        }
+        assert_eq!(s.failures[GREEN], ["red_hash_missing"; 3]);
+        assert!(s.measured_failures.is_empty());
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(super::super::debug::REPEATING)
+        );
+        // Mixed refusals: a fresh wave, no hand-off.
+        let mut s = at_green();
+        s = s.advance(Some(&green(true, SHA2)), 0);
+        let mut not_run = green(true, SHA);
+        not_run.tests_passed = None;
+        s = s.advance(Some(&not_run), 0);
+        s = s.advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
+        assert!(s.pending.is_none() && !s.is_terminal(), "{:?}", s.pending);
+        assert_eq!(s.stage, GREEN);
+        assert!(s.measured_failures.is_empty());
+    }
+
+    /// A budget of failing runs with refusals in between: debugging, and it is told only the
+    /// failing runs.
+    #[test]
+    fn a_budget_of_failing_runs_with_refusals_between_starts_debugging() {
+        let mut s = at_green();
+        for r in [
+            green(false, SHA),
+            green(true, SHA2),
+            green(false, SHA),
+            green(true, SHA2),
+        ] {
+            s = s.advance(Some(&r), 0);
+            assert!(s.pending.is_none(), "{:?}", s.pending);
+        }
+        assert_eq!(s.measured_failures.len(), 2);
+        s = s.advance(Some(&green(false, SHA)), 0);
+        let w = s.pending.as_ref().expect("a hand-off");
+        assert_eq!(w.reason_code, NEEDS_DEBUG);
+        assert!(
+            w.question.contains("failed its tests 3 times"),
+            "{}",
+            w.question
+        );
+        assert!(!w.question.contains("edited"), "{}", w.question);
+        assert_eq!(s.measured_record().len(), 3);
+        assert_eq!(s.last_debug_failure.as_deref(), Some(TESTS_NOT_PASSING));
+    }
+
+    /// Failing twice, then a failed reply with the suite passing and no edit: that reply is no
+    /// failing run, so the budget is not spent and no debug run starts (the 0.1.70 benchmark's
+    /// `dbg-01a2a39f` hunted with nothing failing).
+    #[test]
+    fn a_failed_reply_with_nothing_failing_starts_no_debug_run() {
         let mut s = at_green();
         s = s.advance(Some(&green(false, SHA)), 0);
         s = s.advance(Some(&green(false, SHA)), 0);
         let mut passed = green(true, SHA);
         passed.status = Status::Failed;
-        passed.tests_measured = true;
         s = s.advance(Some(&passed), 0);
-        assert!(s.pending.is_none(), "no hand-off wait");
-        assert_eq!(
-            (s.stage.as_str(), s.reason_code.as_deref()),
-            (ESCALATE, Some(NON_DEBUGGABLE_FAILURE)),
-            "the person decides"
-        );
-        assert!(s
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("passed every test")));
-        // Its last run failing, the same budget goes to debugging.
-        let mut s = at_green();
-        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
-            s = s.advance(Some(&green(false, SHA)), 0);
-        }
+        assert!(s.pending.is_none() && !s.is_terminal(), "{:?}", s.pending);
+        assert_eq!((s.stage.as_str(), s.measured_failures.len()), (GREEN, 2));
+        // Its next run failing, the budget is spent: debugging.
+        s = s.advance(Some(&green(false, SHA)), 0);
         assert_eq!(
             s.pending.as_ref().map(|w| w.reason_code.as_str()),
             Some(NEEDS_DEBUG)
@@ -6295,7 +6352,7 @@ mod tests {
 
     /// One session whose red Tamma never judged (every attempt failed): a passing suite with
     /// a hash unlike the unjudged red's is no edit of a record, so no red-edit card. Nothing
-    /// fails, so no debug run either: the person decides.
+    /// fails, so no debug run either: the same result throughout asks the person.
     #[test]
     fn an_unjudged_red_is_no_record_to_edit_and_the_person_decides() {
         let mut s = State::initial_session(&[], 0);
@@ -6305,13 +6362,10 @@ mod tests {
         assert_eq!(s.red_tests_sha256, None, "red was never judged");
         assert_eq!(s.failures[GREEN], ["tdd:step_failed"; 3]);
         assert_eq!(s.unreasoned_red_tests_sha256, None);
-        assert!(
-            s.pending.is_none(),
-            "neither the red-edit card nor a hand-off"
-        );
         assert_eq!(
-            (s.stage.as_str(), s.reason_code.as_deref()),
-            (ESCALATE, Some(NON_DEBUGGABLE_FAILURE))
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(super::super::debug::REPEATING),
+            "neither the red-edit card nor a hand-off"
         );
     }
 
@@ -6345,30 +6399,21 @@ mod tests {
         );
     }
 
-    /// With no test command the agent's word is no measurement: the run never says every test
-    /// passed, and the floor that needs Tamma's own passing run does not apply.
+    /// With no test command the agent's word is no measurement: a failure it reports is no
+    /// failing run (`needs_revision`), so it never spends the debug budget.
     #[test]
-    fn a_pass_tamma_did_not_measure_is_never_called_one() {
+    fn a_failure_tamma_did_not_measure_is_never_called_one() {
         let mut s = at_green();
-        s = s.advance(Some(&green(false, SHA)), 0);
-        s = s.advance(Some(&green(false, SHA)), 0);
-        let mut said = green(true, SHA);
-        said.status = Status::Failed;
-        said.tests_measured = false;
-        s = s.advance(Some(&said), 0);
-        assert_eq!(s.last_tests_passed, None, "nothing Tamma ran");
-        let text = format!(
-            "{} {}",
-            s.message.clone().unwrap_or_default(),
-            s.pending
-                .as_ref()
-                .map(|w| w.question.clone())
-                .unwrap_or_default()
-        );
-        assert!(!text.contains("passed every test"));
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            let mut said = green(false, SHA);
+            said.tests_measured = false;
+            s = s.advance(Some(&said), 0);
+        }
+        assert_eq!(s.failures[GREEN], ["needs_revision"; 3]);
+        assert!(s.measured_failures.is_empty());
         assert_eq!(
             s.pending.as_ref().map(|w| w.reason_code.as_str()),
-            Some(NEEDS_DEBUG)
+            Some(super::super::debug::REPEATING)
         );
     }
 
@@ -6596,7 +6641,8 @@ mod tests {
         };
         let s = a.advance(Some(&no), 0);
         assert_eq!(s.stage, GREEN);
-        assert_eq!(rerun(&s).0, Some("tests_not_passing"));
+        // The reviewer's word that the tests fail is no run Tamma measured.
+        assert_eq!(rerun(&s).0, Some("needs_revision"));
         assert_eq!(s.red_edit_rejected, [SHA2]);
         assert_eq!(s.red_edit_restored, [SHA2]);
         assert!(s.approved_red_changes.is_empty());
@@ -6763,7 +6809,8 @@ mod tests {
             (a.stage.as_str(), a.red_tests_sha256.as_deref()),
             (VERIFY, Some(SHA2))
         );
-        // With no word that the tests passed it is no edit to decide: debugging takes the wave.
+        // With no word that the tests passed it is no edit to decide, and nothing failed: the
+        // same refusal throughout asks the person.
         let mut s = at_verify();
         for i in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
             if i > 0 {
@@ -6773,7 +6820,10 @@ mod tests {
         }
         assert_eq!(s.failures[GREEN], ["verify:red_tests_edited"; 3]);
         assert_eq!(s.unreasoned_red_tests_sha256, None);
-        assert_eq!(s.pending.as_ref().unwrap().reason_code, NEEDS_DEBUG);
+        assert_eq!(
+            s.pending.as_ref().unwrap().reason_code,
+            super::super::debug::REPEATING
+        );
     }
 
     /// A debug hand-off sent the work back to coding with a direction: green runs again with it,

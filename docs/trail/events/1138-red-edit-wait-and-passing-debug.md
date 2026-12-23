@@ -18,8 +18,16 @@ nothing failing.
 
 Now a blocked or failed green or session reply keeps the edit standing when the suite passed
 with it, and the run asks for the red-edit decision. On that card `proceed` is refused with
-its reason. The policy keeps Tamma's last measurement, and a hand-off whose last run passed
-escalates to the person instead of starting a debug run.
+its reason.
+
+The owner then ruled that refusals never trigger debug, only bugs do. Green's budget now
+counts measured failures on their own (`measured_failures`): attempts whose tests Tamma ran
+itself at green, the session or verify and saw fail, recorded as `tests_not_passing`. Only a
+full budget of those starts debugging, and the hand-off is given only them. Every other code
+is a refusal and goes to its own decision: the red-edit card, the same-result question
+(`debug::MAX_SAME_RESULTS`), or the `MAX_STEPS`/`MAX_WORK_MS` backstop. A failure the agent
+reports without Tamma's run is `needs_revision`. The old non-debuggable escalation and the
+passing-run floor could no longer be reached, so they are deleted.
 
 ## What we learned
 - A free-text "missing tool" can name Tamma's own check. When the agent is blocked, look at
@@ -27,4 +35,5 @@ escalates to the person instead of starting a debug run.
 - An answer to a card it was not made for must be refused with the reason. Here the answer
   was accepted and changed nothing Tamma checks.
 - Choosing by "dominant failure code" counted `red_tests_edited` as debuggable. Whether
-  anything failed is the measurement's call, not the failure codes'.
+  anything failed is the measurement's call, not the failure codes'. Keep refusals and
+  measured failures apart from the start, so no list of codes decides it.

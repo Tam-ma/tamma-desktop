@@ -1286,8 +1286,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                 "revision": local.as_ref().is_some_and(|s| s.is_revision_run),
                 "single_session": local.as_ref().is_some_and(|s| s.single_session),
                 // Why the run last handed the change to debugging (the policy's closed code, its
-                // stage dropped: `tests_not_passing`, `step_failed`, …), so the card says that and
-                // not that the tests kept failing.
+                // stage dropped): only a measured failure does, so it is `tests_not_passing`.
                 "handoff_failure": local.as_ref().and_then(|s| s.last_debug_failure.clone()),
             });
             if row.engine == "local" {
@@ -2153,26 +2152,15 @@ impl Workflows {
                 "{}\n\n{what_failed} Find the root cause and fix it. The last test output, from Tamma's own run of the project's tests{ran} in this run's worktree, on its files as they are there (committed or not):\n{failing}",
                 data.request
             );
-            // Tamma's own records of why it refused the attempts: never something to ask the
-            // person for (the v0.1.54 debug run asked them why an attempt was rejected for
-            // editing the failing tests).
-            let mut records: Vec<String> = local_coding_state(row)
-                .map(|s| s.refusal_record())
+            // Tamma's own record of the failing runs it measured: never something to ask the
+            // person for (the v0.1.54 debug run asked them why an attempt was rejected). Only
+            // measured failures reach debugging; a refusal has its own decision.
+            let records: Vec<String> = local_coding_state(row)
+                .map(|s| s.measured_record())
                 .unwrap_or_default();
-            if let Some(restore) = data
-                .facts
-                .red_restored
-                .as_ref()
-                .filter(|r| !r.restored.is_empty())
-            {
-                records.push(format!(
-                    "Tamma put these frozen failing-test files back as they were written, after an attempt edited them: {}.",
-                    restore.restored.join(", ")
-                ));
-            }
             if !records.is_empty() {
                 request.push_str(
-                    "\n\nTamma's own record of why it refused the earlier attempts (Tamma checked these itself; never ask the person about them):\n",
+                    "\n\nTamma's own record of the failing runs (Tamma ran these itself; never ask the person about them):\n",
                 );
                 request.push_str(
                     &records
@@ -8191,7 +8179,6 @@ impl Workflows {
                             coding::DEBUG_ESCALATED
                                 | coding::REPEATING_DEBUG_HANDOFF
                                 | coding::DEBUG_ROUNDS_SPENT
-                                | coding::NON_DEBUGGABLE_FAILURE
                         )
                         && !message.trim().is_empty();
                     // A hand-off sent back to coding: its message is the direction coding

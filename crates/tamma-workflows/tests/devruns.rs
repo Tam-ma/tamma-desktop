@@ -4088,15 +4088,6 @@ fn red_reply() -> Value {
     json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)})
 }
 
-fn park_debug_intake(agent: &ScriptedDevAgent) {
-    agent.on(
-        Kind::Debug,
-        debug::INTAKE,
-        json!({"status": "succeeded", "document": "The change keeps failing.", "environment": "local",
-            "verdict": "clarify", "questions": [{"text": "Is the linter required?", "options": ["Yes", "No"]}]}),
-    );
-}
-
 #[test]
 fn a_broken_agent_shell_stops_the_run_with_its_error_instead_of_feeding_the_loop() {
     let f = fx();
@@ -4183,8 +4174,9 @@ fn stopping_at_a_broken_shell_ends_the_run() {
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
 
-/// Verify failed three times while every test Tamma ran passed: no debug run starts, and the
-/// person is told what failed (verification, with its reasons), never that the tests failed.
+/// Verify failed three times while every test Tamma ran passed: no test failed, so no debug run
+/// starts (a refusal never does), and the person is asked with what failed (verification, with
+/// its reasons), never told that the tests failed.
 #[test]
 fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() {
     let f = fx();
@@ -4229,22 +4221,22 @@ fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() 
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    // Tamma's last run passed every test: no debug run looks for a failure there is not (the
-    // 0.1.70 benchmark's `dbg-01a2a39f`); the person decides, told what failed.
-    assert_eq!(r["status"], "escalated", "{r}");
-    assert_eq!(r["outcome_code"], coding::NON_DEBUGGABLE_FAILURE, "{r}");
+    // Nothing failed: no debug run looks for a failure there is not (the 0.1.70 benchmark's
+    // `dbg-01a2a39f`); the same result three times asks the person, told what failed.
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
     assert_eq!(r["summary"]["tests_passed"], true, "{r}");
     assert!(
         !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
         "no debug run started"
     );
-    let notes = thread_notes(&f.h);
+    let question = r["wait"]["question"].as_str().unwrap();
     assert!(
-        notes.iter().any(|n| n.contains("verification")
-            && n.contains("lint")
-            && n.contains("passed every test")),
-        "{notes:?}"
+        question.contains("verification") && question.contains("lint"),
+        "{question}"
     );
+    assert!(!question.contains("failed its tests"), "{question}");
+    let notes = thread_notes(&f.h);
     for note in &notes {
         assert!(!note.contains("failed its tests"), "{note}");
         assert!(!note.contains("against its tests"), "{note}");
@@ -4970,8 +4962,8 @@ fn tests_that_could_not_run_at_verify_are_not_called_an_edit_of_the_red_tests() 
     );
 }
 
-/// Tamma's test runner could not start: the card does not say the tests passed or failed,
-/// and neither does the hand-off.
+/// Tamma's test runner could not start: the card does not say the tests passed or failed, and
+/// no debug run starts (nothing was measured failing): the same result asks the person.
 #[test]
 fn tests_that_could_not_run_are_never_reported_as_passed_or_failed() {
     let f = fx();
@@ -4988,11 +4980,14 @@ fn tests_that_could_not_run_are_never_reported_as_passed_or_failed() {
         f.runner
             .push_unstarted("spawn failed: operation not permitted");
     }
-    park_debug_intake(&f.agent);
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert!(
+        !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
+        "no debug run started"
+    );
     assert_eq!(r["summary"]["tests_passed"], Value::Null, "{r}");
     assert_eq!(r["summary"]["tests_ran"], false, "{r}");
     let question = r["wait"]["question"].as_str().unwrap();
@@ -7171,8 +7166,8 @@ fn a_debug_hand_off_never_asks_the_person_for_tammas_own_records() {
         "never ask the person",
         "from Tamma's own run of the project's tests (`cargo test`) in this run's worktree",
         GREEN_FAIL,
-        "Tamma's own record of why it refused the earlier attempts",
-        "Attempt 1: the tests failed at the change. Tamma ran the project's test command itself",
+        "Tamma's own record of the failing runs",
+        "Failing run 1: the tests failed at the change. Tamma ran the project's test command itself",
     ] {
         assert!(intake.prompt.contains(want), "{want}: {}", intake.prompt);
     }
