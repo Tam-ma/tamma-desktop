@@ -599,6 +599,31 @@ pub struct SaqrHost {
     host_label: Mutex<Option<String>>,
     /// Called once the runtime is open ([`Self::on_opened`]).
     opened_hooks: Mutex<Vec<OpenedHook>>,
+    /// The last open failed (and nothing opened since): remote access is off until a later
+    /// call opens it.
+    open_failed: std::sync::atomic::AtomicBool,
+}
+
+/// Whether remote access is open, still opening, or known to be off.
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteAccess {
+    /// The runtime is open.
+    Open(Arc<Saqr>),
+    /// Its state is here and its open has not ended yet (a keychain prompt, say).
+    Opening,
+    /// Never set up on this computer (no Saqr state), or its last open failed.
+    Off,
+}
+
+/// What a kept start's device check learned about the device ([`kept_start_allowed`]).
+#[derive(Debug)]
+pub(crate) enum DeviceCheck {
+    /// Remote access is still opening: not known yet.
+    Opening,
+    /// Remote access is off: it can never be told.
+    Off,
+    /// The open runtime's answer: whether the device is still paired.
+    Answer(tamma_saqr::Result<bool>),
 }
 
 /// Called once the Saqr runtime is open.
@@ -627,6 +652,7 @@ impl SaqrHost {
             warming: Mutex::new(None),
             host_label: Mutex::new(None),
             opened_hooks: Mutex::new(Vec::new()),
+            open_failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -721,8 +747,29 @@ impl SaqrHost {
     }
 
     /// The open runtime, opening it (identity, recovery, executor, outbox drain) on first use.
-    /// Blocking: call from a blocking context.
+    /// Blocking: call from a blocking context. A failed open is remembered
+    /// ([`Self::remote_access`] reads off) until one succeeds.
     pub(crate) fn runtime(&self) -> tamma_saqr::Result<Arc<Saqr>> {
+        let opened = self.open_runtime();
+        self.open_failed
+            .store(opened.is_err(), std::sync::atomic::Ordering::SeqCst);
+        opened
+    }
+
+    /// Whether remote access is open, still opening, or known to be off. Never waits.
+    pub(crate) fn remote_access(&self) -> RemoteAccess {
+        if let Some(saqr) = self.opened() {
+            return RemoteAccess::Open(saqr);
+        }
+        let failed = self.open_failed.load(std::sync::atomic::Ordering::SeqCst);
+        if failed || !self.provisioned() {
+            RemoteAccess::Off
+        } else {
+            RemoteAccess::Opening
+        }
+    }
+
+    fn open_runtime(&self) -> tamma_saqr::Result<Arc<Saqr>> {
         let mut slot = self
             .slot
             .lock()
@@ -771,25 +818,27 @@ impl SaqrHost {
 
 /// Whether a kept flow start that `principal` asked for may still be made when its flow comes:
 /// a paired device's (`device:<id>`) only while that device is paired and not revoked; this
-/// computer's and Tamma's own always. `device_active` asks the open Saqr runtime about a device;
-/// `None`: remote access is not open yet. A device's cannot be told then, or when its record
-/// cannot be read: the start stays kept, never dropped as not allowed. It is asked about again
-/// when remote access opens ([`SaqrHost::on_opened`]) and at each check of the flow store
-/// (`crate::flow_store::Flows::start`), which gives the workflows the flows again.
+/// computer's and Tamma's own always. `device_check` asks about a device through remote
+/// access. While it is still opening, or the device's record cannot be read, a device's cannot
+/// be told: the start stays kept, never dropped as not allowed, and is asked about again when
+/// remote access opens ([`SaqrHost::on_opened`]) and at each check of the flow store
+/// (`crate::flow_store::Flows::start`). With remote access known to be off it never can: the
+/// start ends, saying so.
 pub(crate) fn kept_start_allowed(
     principal: &str,
-    device_active: impl FnOnce(&str) -> Option<tamma_saqr::Result<bool>>,
+    device_check: impl FnOnce(&str) -> DeviceCheck,
 ) -> tamma_workflows::prompt_wait::Asker {
     use tamma_workflows::prompt_wait::Asker;
     let Some(device) = principal.strip_prefix(tamma_saqr::pty_guard::REMOTE_PRINCIPAL_PREFIX)
     else {
         return Asker::May;
     };
-    match device_active(device) {
-        None => Asker::NotKnownYet,
-        Some(Ok(true)) => Asker::May,
-        Some(Ok(false)) => Asker::MayNot,
-        Some(Err(e)) => {
+    match device_check(device) {
+        DeviceCheck::Opening => Asker::Opening,
+        DeviceCheck::Off => Asker::CannotTell,
+        DeviceCheck::Answer(Ok(true)) => Asker::May,
+        DeviceCheck::Answer(Ok(false)) => Asker::MayNot,
+        DeviceCheck::Answer(Err(e)) => {
             tracing::warn!(code = e.code, "a paired device's record could not be read");
             Asker::NotKnownYet
         }
@@ -1767,10 +1816,10 @@ mod tests {
     fn a_kept_start_from_a_device_needs_remote_access_open() {
         use tamma_workflows::prompt_wait::Asker;
         for principal in ["local:desktop", "local:cli", "agent:orc"] {
-            let asker = super::kept_start_allowed(principal, |_| None);
+            let asker = super::kept_start_allowed(principal, |_| super::DeviceCheck::Off);
             assert_eq!(asker, Asker::May, "{principal}");
         }
-        let asked = |answer: Option<tamma_saqr::Result<bool>>| {
+        let asked = |answer: super::DeviceCheck| {
             let mut device = String::new();
             let asker = super::kept_start_allowed("device:d-1", |d| {
                 device = d.to_owned();
@@ -1779,13 +1828,16 @@ mod tests {
             assert_eq!(device, "d-1");
             asker
         };
-        // Remote access not open yet, or the record unreadable: it cannot be told, and the
-        // start stays kept (review of #1124, round 3 M2).
-        assert_eq!(asked(None), Asker::NotKnownYet);
+        // Remote access still opening, or the record unreadable: it cannot be told yet, and
+        // the start stays kept (review of #1124, round 3 M2).
+        use super::DeviceCheck::{Answer, Off, Opening};
+        assert_eq!(asked(Opening), Asker::Opening);
         let unreadable = SaqrError::internal("the device record could not be read");
-        assert_eq!(asked(Some(Err(unreadable))), Asker::NotKnownYet);
-        assert_eq!(asked(Some(Ok(false))), Asker::MayNot);
-        assert_eq!(asked(Some(Ok(true))), Asker::May);
+        assert_eq!(asked(Answer(Err(unreadable))), Asker::NotKnownYet);
+        assert_eq!(asked(Answer(Ok(false))), Asker::MayNot);
+        assert_eq!(asked(Answer(Ok(true))), Asker::May);
+        // Remote access known to be off: it never can be told (review of #1124, round 6).
+        assert_eq!(asked(Off), Asker::CannotTell);
     }
 
     /// Review of #1124 (round 3 M2): what waits for remote access to open is called when it

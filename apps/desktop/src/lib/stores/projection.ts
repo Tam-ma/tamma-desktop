@@ -1713,6 +1713,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           notice === "flows.held_recent" ||
           notice === "flows.held_expired" ||
           notice === "flows.held_not_allowed" ||
+          notice === "flows.held_asker_unknown" ||
           notice === "flows.held_failed")
           ? i18n.t(notice)
           : null;

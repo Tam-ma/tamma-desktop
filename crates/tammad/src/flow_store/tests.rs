@@ -623,35 +623,73 @@ fn a_failure_says_whether_the_store_was_reached() {
     assert_eq!(full.link(), PromptStoreLink::CannotSave);
 }
 
-/// A check tells the workflows how the store answered: a prompt the store does not give makes
-/// it failing, a store that cannot be reached offline, and a check that gets everything puts
-/// it back to downloading.
+/// A check tells the workflows how the store answered for the prompts waiting runs need, the
+/// worst of the check (review of #1124, round 6): a needed prompt the store does not give makes
+/// it failing, and a file no run needs that came after it does not take that back; a store that
+/// cannot be reached is offline, and a check that gets what the runs need puts it back to
+/// downloading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_says_how_the_store_answered() {
     let dir = tempfile::tempdir().unwrap();
     let (server, p) = (Server::start(), Publisher::new());
     let text = b"---\nversion: 1\n---\nPlan the work.\n";
     let path = format!("prompts/architect/plan-work/{}.md", sha(text));
+    let other = b"---\nversion: 1\n---\nWrite the tests.\n";
+    let other_path = format!("prompts/tester/write-tests/{}.md", sha(other));
     let index = p.publish_prompts(
         1,
         json!({"architect/plan-work": {"path": path, "sha256": sha(text), "size": text.len(),
-                                       "version": 1}}),
+                                       "version": 1},
+               "tester/write-tests": {"path": other_path, "sha256": sha(other),
+                                      "size": other.len(), "version": 1}}),
     );
     server.put("index.json", 200, None, &index);
     server.put(&path, 503, None, b"");
+    server.put(&other_path, 200, None, other);
     let wf = workflows(dir.path());
     let config = p.config(&server.address);
     let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
     let flows = flows.await.unwrap();
+    // A run waits for the plan prompt.
+    let db =
+        rusqlite::Connection::open(dir.path().join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO workflows
+           (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id,
+            status, stage_index, generation, dry_run, params, graph, accepted, outputs,
+            created_at, updated_at)
+         VALUES ('w', 'adl.plan', 1, 'i', 'proj', 'c', 'running', 0, 1, 0, '{}', '[]', '{}',
+                 '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    wf.wait_for_prompts_for_tests("w", "proj", &["architect/plan-work"]);
+    let lines = || {
+        let mut stmt = db
+            .prepare("SELECT kind FROM orc_messages WHERE kind LIKE 'prompts.%' ORDER BY rowid")
+            .unwrap();
+        let kinds = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        kinds.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
     assert!(!flows.check().await);
+    // The needed one failed; the other came after it, and the run was told once, failing.
     assert_eq!(wf.prompt_store_link(), Some(PromptStoreLink::Failing));
+    assert_eq!(lines(), [PromptStoreLink::Failing.kind()]);
     assert!(wf
         .store_prompts()
         .downloading
         .contains("architect/plan-work"));
+    assert!(!wf
+        .store_prompts()
+        .downloading
+        .contains("tester/write-tests"));
+    // Failing again: nothing more is said.
+    assert!(!flows.check().await);
+    assert_eq!(lines(), [PromptStoreLink::Failing.kind()]);
     server.put(&path, 200, None, text);
     assert!(flows.check().await);
     assert_eq!(wf.prompt_store_link(), Some(PromptStoreLink::Downloading));
+    assert!(!wf.waits_for_prompts());
 
     // Nothing listens there: not reached.
     let closed = {
@@ -1261,65 +1299,95 @@ fn every_request_and_every_saved_file_is_recorded() {
     assert!(of("ACT.STATE.REMOVED").any(|a| a.payload["status"] == "ok"));
 }
 
-/// While a run waits for prompts a failed check is tried again within a minute, spread; not
-/// when only an update gets the prompts, nor with nothing waiting.
+/// While a run waits for prompts a failed check is tried again sooner than the hourly one: the
+/// first [`FAST_RETRIES`] within a minute, spread, then each wait twice the last, up to
+/// [`WAITING_RETRY_CEILING`] (review of #1124, round 6: never every minute forever). Not when
+/// only an update gets the prompts, nor with nothing waiting.
 #[test]
-fn a_waiting_run_retries_within_a_minute_unless_only_an_update_helps() {
-    for failures in [1, 3, 8] {
-        for random in [0.0, 0.5, 0.999] {
+fn a_waiting_run_retries_soon_then_less_often_unless_only_an_update_helps() {
+    for random in [0.0, 0.5, 0.999] {
+        let spread = 0.75 + random / 4.0;
+        let waits: Vec<Duration> = (1..=12)
+            .map(|failures| retry_wait(failures, 0, random, true, Some(PromptStoreLink::Offline)))
+            .collect();
+        for (n, wait) in waits.iter().enumerate() {
+            let failures = u32::try_from(n).unwrap() + 1;
+            assert_eq!(
+                *wait,
+                wait_after(failures, random).min(waiting_retry(failures, random))
+            );
+            assert!(*wait <= WAITING_RETRY_CEILING, "{wait:?}");
+        }
+        // The first ones within a minute, then they grow, never past the ceiling.
+        for wait in &waits[..FAST_RETRIES as usize] {
+            assert_eq!(*wait, FIRST_RETRY.mul_f64(spread));
+        }
+        assert_eq!(waits[3], (FIRST_RETRY * 2).mul_f64(spread));
+        assert_eq!(waits[4], (FIRST_RETRY * 4).mul_f64(spread));
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+        assert_eq!(waits[11], WAITING_RETRY_CEILING.mul_f64(spread));
+        for failures in [1, 3, 8] {
             let normal = wait_after(failures, random);
-            let soon = retry_wait(
-                failures,
-                random,
-                true,
-                false,
-                Some(PromptStoreLink::Offline),
-            );
-            assert!(soon <= FIRST_RETRY, "{soon:?}");
-            assert_eq!(soon, normal.min(FIRST_RETRY.mul_f64(0.75 + random / 4.0)));
-            assert_eq!(
-                retry_wait(
-                    failures,
-                    random,
-                    true,
-                    false,
-                    Some(PromptStoreLink::UpdateNeeded)
-                ),
-                normal
-            );
-            assert_eq!(
-                retry_wait(
-                    failures,
-                    random,
-                    false,
-                    false,
-                    Some(PromptStoreLink::Offline)
-                ),
-                normal
-            );
+            let update = Some(PromptStoreLink::UpdateNeeded);
+            assert_eq!(retry_wait(failures, 0, random, true, update), normal);
+            let offline = Some(PromptStoreLink::Offline);
+            assert_eq!(retry_wait(failures, 0, random, false, offline), normal);
         }
     }
-    assert_eq!(retry_wait(0, 0.5, true, false, None), wait_after(0, 0.5));
+    assert_eq!(retry_wait(0, 0, 0.5, true, None), wait_after(0, 0.5));
+    // A client floor, not flow policy: the numbers the module names.
+    assert_eq!(
+        (FIRST_RETRY, FAST_RETRIES, WAITING_RETRY_CEILING),
+        (Duration::from_secs(60), 3, Duration::from_secs(15 * 60))
+    );
 }
 
-/// Review of #1124 (round 5 L3): a kept store flow start that waits on its asker (a paired
-/// device whose record could not be read) is asked about again within a minute, spread, after
-/// a check that went well too, and whatever the store's link says.
+/// Review of #1124 (round 5 L3, round 6): a kept store flow start that waits on its asker (a
+/// paired device whose record could not be read) is asked about again soon, then less often,
+/// after a check that went well too, and whatever the store's link says.
 #[test]
-fn a_kept_start_waiting_on_its_asker_is_tried_again_within_a_minute() {
+fn a_kept_start_waiting_on_its_asker_is_tried_again_soon_then_less_often() {
     for failures in [0, 1, 8] {
         for random in [0.0, 0.5, 0.999] {
             let normal = wait_after(failures, random);
-            let soon = FIRST_RETRY.mul_f64(0.75 + random / 4.0);
-            for link in [None, Some(PromptStoreLink::UpdateNeeded)] {
-                for waiting in [false, true] {
-                    let wait = retry_wait(failures, random, waiting, true, link);
-                    assert_eq!(wait, normal.min(soon), "{failures} {random} {link:?}");
-                    assert!(wait <= FIRST_RETRY);
+            for rounds in [1, 3, 4, 9, 40] {
+                for link in [None, Some(PromptStoreLink::UpdateNeeded)] {
+                    for waiting in [false, true] {
+                        let wait = retry_wait(failures, rounds, random, waiting, link);
+                        let prompts = (failures > 0
+                            && waiting
+                            && link != Some(PromptStoreLink::UpdateNeeded))
+                        .then(|| waiting_retry(failures, random));
+                        let soon = prompts.map_or(waiting_retry(rounds, random), |p| {
+                            p.min(waiting_retry(rounds, random))
+                        });
+                        assert_eq!(wait, normal.min(soon), "{failures} {rounds} {random}");
+                        assert!(wait <= WAITING_RETRY_CEILING);
+                    }
                 }
             }
+            assert!(retry_wait(failures, 1, random, false, None) <= FIRST_RETRY);
         }
     }
+}
+
+/// Review of #1124 (round 6, 2): within a check the worst answer for the prompts waiting runs
+/// need is what is said; a later file that came does not take it back, and nothing is said
+/// again for the same answer.
+#[test]
+fn the_worst_answer_of_a_check_for_what_runs_need_is_said() {
+    use PromptStoreLink::{CannotSave, Downloading, Failing, Offline};
+    let mut link = Answered::default();
+    assert_eq!(link.take(Downloading), Some(Downloading));
+    assert_eq!(link.take(Downloading), None);
+    assert_eq!(link.take(Failing), Some(Failing));
+    assert_eq!(link.take(Downloading), None);
+    assert_eq!(link.take(Offline), None);
+    assert_eq!(link.take(CannotSave), Some(CannotSave));
+    assert_eq!(link.worst, Some(CannotSave));
+    // A new check starts again.
+    let mut next = Answered::default();
+    assert_eq!(next.take(Offline), Some(Offline));
 }
 
 /// The index entries and files of `prompts` (`(role, action, text)`), in the hashed path form
@@ -1646,7 +1714,7 @@ async fn a_kept_start_whose_device_could_not_be_read_runs_at_the_next_check() {
         crate::ipc::kept_start_allowed(principal, |_| {
             let mut n = lock(&counted);
             *n += 1;
-            Some(if *n == 1 {
+            crate::ipc::DeviceCheck::Answer(if *n == 1 {
                 Err(tamma_saqr::SaqrError::internal(
                     "the record could not be read",
                 ))
@@ -1676,7 +1744,7 @@ async fn a_kept_start_whose_device_could_not_be_read_runs_at_the_next_check() {
     assert_eq!(runs_and_kept(), (0, 1));
     // It waits on its asker: the next check comes within a minute (round 5 L3), not in an hour.
     assert!(wf.kept_start_waits_on_its_asker());
-    let next = retry_wait(0, 0.5, wf.waits_for_prompts(), true, wf.prompt_store_link());
+    let next = retry_wait(0, 1, 0.5, wf.waits_for_prompts(), wf.prompt_store_link());
     assert!(next <= FIRST_RETRY);
     flows.check().await;
     assert_eq!(*lock(&reads), 2);

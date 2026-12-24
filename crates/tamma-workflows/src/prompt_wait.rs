@@ -4,7 +4,9 @@
 //! more is said.
 //!
 //! Every kind of run waits the same way: its drive stops where it is, the run keeps its status,
-//! and the run's id is kept here with the store keys it waits for. Each time the store's
+//! and the run's id is kept here with the store keys it waits for. A run whose caller drives it
+//! itself (a Tamma AI cycle's coding child) is never driven in the background: its caller waits
+//! with it and drives it again when the prompts come, or forgets its wait when it stops. Each time the store's
 //! prompts change ([`Workflows::set_store_prompts`]) the runs whose prompts all came are driven
 //! again. A run that was cancelled or ended waits for nothing. After a restart the recovery
 //! drives the runs again, and they wait again if they must. When no prompt store answers on
@@ -19,10 +21,13 @@
 //! Kept starts have code floors, for safety only: at most [`MAX_HELD_STARTS_PER_PROJECT`] for a
 //! project and [`MAX_HELD_START_BYTES`] each (a start past one is refused with its code, never
 //! dropped). A kept start waits with no limit unless its flow's trigger says how long
-//! (`held_start_max_age_secs`).
+//! (`held_start_max_age_secs`). One whose asker can never be told (remote access, through which
+//! its device asked, is off or failed to open) ends, saying so; so does one whose remote access
+//! is still opening after the flow's age, or [`MAX_REMOTE_OPENING_WAIT_SECS`] without one.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -33,7 +38,8 @@ use crate::flow_store::LoadedPrompts;
 use crate::orc::{ensure_orc, record_message, OrcMessage};
 use crate::service::{lock, new_id, Workflows};
 
-/// How the prompt store answered this computer, as the line in the chat says it.
+/// How the prompt store answered this computer, as the line in the chat says it. Ordered from
+/// the least to the most a person must do: within one check the worst answer is said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PromptStoreLink {
     /// The prompts are coming.
@@ -100,10 +106,19 @@ pub enum Asker {
     May,
     /// It may no longer (a paired device since revoked): the start ends without a run.
     MayNot,
-    /// It cannot be told yet (remote access still opening, or the device's record could not be
-    /// read): the start stays kept, and is made when it can be told
-    /// ([`Workflows::make_kept_starts`]).
+    /// It cannot be told yet (the device's record could not be read): the start stays kept, and
+    /// is made when it can be told ([`Workflows::make_kept_starts`]), unless its flow's age for
+    /// kept starts passes first.
     NotKnownYet,
+    /// It cannot be told yet: remote access, through which the device asked, is still opening.
+    /// The start stays kept as for [`Asker::NotKnownYet`], and ends
+    /// ([`HeldStartEnd::AskerUnknown`]) once it waited its flow's age for kept starts, or
+    /// [`MAX_REMOTE_OPENING_WAIT_SECS`] when the flow sets none.
+    Opening,
+    /// It can never be told: remote access, through which the device asked, is known to be off
+    /// or failed to open. The start ends without a run ([`HeldStartEnd::AskerUnknown`]), never
+    /// kept for a check that cannot come.
+    CannotTell,
 }
 
 /// Called with a point and an id as a kept flow start reaches it (tests only).
@@ -132,6 +147,12 @@ pub const HELD_START_KEPT_EVENT: &str = "WORKFLOW.HELD_START.KEPT";
 /// A kept start was cancelled; it never runs (ids only).
 pub const HELD_START_CANCELLED_EVENT: &str = "WORKFLOW.HELD_START.CANCELLED";
 
+/// How long a kept start waits for remote access to open, to check the device that asked for
+/// it, when its flow sets no age for kept starts (`held_start_max_age_secs`, which wins). A
+/// client safety floor so that a wait never sticks (an open waiting on a keychain prompt nobody
+/// answers), not flow policy.
+pub const MAX_REMOTE_OPENING_WAIT_SECS: u64 = 60 * 60;
+
 /// The most starts kept at once for one project.
 pub const MAX_HELD_STARTS_PER_PROJECT: u32 = 64;
 
@@ -141,6 +162,22 @@ pub const MAX_HELD_START_BYTES: usize = 64 * 1024;
 /// Whether `id` names a kept store flow start.
 pub fn is_held_id(id: &str) -> bool {
     id.starts_with(HELD_PREFIX)
+}
+
+/// How often a caller that drives its own run ([`Workflows::wait_inline`]) looks whether it was
+/// stopped while the run waits for prompts. A client floor for noticing a stop that rings no
+/// bell, not a limit of the wait: the wait ends when the prompts come or the caller stops.
+pub(crate) const INLINE_STOP_POLL: Duration = Duration::from_millis(250);
+
+/// What a caller that drives its own run does after a drive ([`Workflows::wait_inline`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineWait {
+    /// The prompts it waited for came: drive it again.
+    Again,
+    /// It waits for no prompt: the drive stopped for another reason.
+    NotWaiting,
+    /// The caller stopped while it waited; its wait is forgotten.
+    Stopped,
 }
 
 /// A run that waits for prompts.
@@ -154,6 +191,12 @@ struct Wait {
 #[derive(Default)]
 pub(crate) struct PromptWaits {
     runs: Mutex<BTreeMap<String, Wait>>,
+    /// The runs their caller drives itself (a Tamma AI cycle's coding child), and whether the
+    /// prompts they waited for came. Such a run is never driven in the background: its caller
+    /// waits ([`Workflows::wait_inline`]) and drives it again. Taken after `runs` when both are.
+    inline: Mutex<BTreeMap<String, bool>>,
+    /// Rung when an inline run's prompts came or its wait was forgotten.
+    inline_rung: Condvar,
     /// How the store answered last; `None` before it answered.
     link: Mutex<Option<PromptStoreLink>>,
     /// The lines said to projects with a run waiting now, one per project and state; a
@@ -196,6 +239,9 @@ pub enum HeldStartEnd {
     Expired,
     /// Who asked for it (a paired device since revoked) may no longer.
     NotAllowed,
+    /// Who asked for it (a paired device) cannot be checked: remote access is off or failed to
+    /// open.
+    AskerUnknown,
     /// It could not start.
     Failed,
 }
@@ -226,6 +272,7 @@ impl HeldStartEnd {
             HeldStartEnd::Recent => "flows.held_recent",
             HeldStartEnd::Expired => "flows.held_expired",
             HeldStartEnd::NotAllowed => "flows.held_not_allowed",
+            HeldStartEnd::AskerUnknown => "flows.held_asker_unknown",
             HeldStartEnd::Failed => "flows.held_failed",
         }
     }
@@ -250,6 +297,9 @@ impl HeldStartEnd {
             }
             HeldStartEnd::NotAllowed => {
                 "A request that waited for Tamma's flows didn't start: the device that asked for it is no longer allowed."
+            }
+            HeldStartEnd::AskerUnknown => {
+                "A request that waited for Tamma's flows didn't start: remote access is off, so the device that asked for it can't be checked. Turn remote access on and ask again."
             }
             HeldStartEnd::Failed => {
                 "A request that waited for Tamma's flows couldn't start. Please ask for it again."
@@ -340,6 +390,11 @@ impl Workflows {
             .collect()
     }
 
+    /// The runs that wait for prompts now, as kept here (status views read it).
+    pub(crate) fn prompt_waiting_runs(&self) -> BTreeSet<String> {
+        lock(&self.prompt_waits.runs).keys().cloned().collect()
+    }
+
     /// Whether any run still waits for prompts.
     pub fn waits_for_prompts(&self) -> bool {
         !self.live_waits().is_empty()
@@ -379,14 +434,17 @@ impl Workflows {
             // A change published between the stage's lookup and this insert is seen here: its
             // release took this lock after the new prompts were set.
             let came = arrived(&self.store_prompts(), &keys);
-            if came {
+            let inline = came && {
                 runs.remove(run_id);
-            }
-            (new, came)
+                self.mark_inline_ready(run_id)
+            };
+            (new, came.then_some(inline))
         };
-        if came {
+        if let Some(inline) = came {
             self.forget_said(BTreeSet::from([project_id.to_owned()]));
-            self.kick(run_id);
+            if !inline {
+                self.kick(run_id);
+            }
             return;
         }
         if new {
@@ -398,10 +456,88 @@ impl Workflows {
         }
     }
 
+    /// Parks run `run_id` of `project_id` as its stage does when `keys` are still downloading
+    /// (tests only: a host's checks are tested with a run waiting).
+    #[cfg(feature = "test-fixtures")]
+    pub fn wait_for_prompts_for_tests(&self, run_id: &str, project_id: &str, keys: &[&str]) {
+        let e = WorkflowError::coded(
+            tamma_core::ErrorCode::Conflict,
+            crate::ports::PROMPTS_DOWNLOADING,
+            "a prompt is still downloading",
+        )
+        .with_data(json!({"code": crate::ports::PROMPTS_DOWNLOADING, "keys": keys}));
+        self.wait_for_prompts(run_id, project_id, &e);
+    }
+
     /// Run `run_id` waits for no prompt any more (it was cancelled).
     pub(crate) fn forget_prompt_wait(&self, run_id: &str) {
         let gone = lock(&self.prompt_waits.runs).remove(run_id);
         self.forget_said(gone.into_iter().map(|w| w.project_id).collect());
+        // Its caller, if it drives it itself, looks again: it waits for nothing now.
+        let _inline = lock(&self.prompt_waits.inline);
+        self.prompt_waits.inline_rung.notify_all();
+    }
+
+    /// If run `run_id` is driven by its caller, says its prompts came and rings the caller
+    /// (`true`): it is not driven in the background. Called with `runs` held, so the caller
+    /// never sees the wait gone before it is told the prompts came.
+    fn mark_inline_ready(&self, run_id: &str) -> bool {
+        let mut inline = lock(&self.prompt_waits.inline);
+        match inline.get_mut(run_id) {
+            Some(ready) => {
+                *ready = true;
+                self.prompt_waits.inline_rung.notify_all();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Marks run `run_id` as driven by its caller until the guard is dropped: a wait of its for
+    /// prompts is never driven in the background, its caller waits instead
+    /// ([`Self::wait_inline`]).
+    pub(crate) fn drive_inline(&self, run_id: &str) -> InlineDrive<'_> {
+        lock(&self.prompt_waits.inline).insert(run_id.to_owned(), false);
+        InlineDrive {
+            wf: self,
+            run_id: run_id.to_owned(),
+        }
+    }
+
+    /// After a drive of inline run `run_id`: blocks while it waits for prompts, until they came
+    /// ([`InlineWait::Again`]) or `stopped` says its caller stopped ([`InlineWait::Stopped`],
+    /// its wait forgotten, so nothing is left to drive). [`InlineWait::NotWaiting`] when it
+    /// waits for nothing.
+    pub(crate) fn wait_inline(&self, run_id: &str, stopped: &dyn Fn() -> bool) -> InlineWait {
+        loop {
+            {
+                let runs = lock(&self.prompt_waits.runs);
+                let mut inline = lock(&self.prompt_waits.inline);
+                if let Some(ready) = inline.get_mut(run_id).filter(|r| **r) {
+                    *ready = false;
+                    return InlineWait::Again;
+                }
+                if !runs.contains_key(run_id) {
+                    return InlineWait::NotWaiting;
+                }
+            }
+            if stopped() {
+                self.forget_prompt_wait(run_id);
+                return InlineWait::Stopped;
+            }
+            let inline = lock(&self.prompt_waits.inline);
+            if inline.get(run_id).copied().unwrap_or(false) {
+                continue;
+            }
+            // Rung when its prompts come or its wait is forgotten; the poll only notices a stop
+            // that rings nothing.
+            drop(
+                self.prompt_waits
+                    .inline_rung
+                    .wait_timeout(inline, INLINE_STOP_POLL)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
     }
 
     /// Forgets the lines said to each of `projects` that has no run waiting any more.
@@ -420,7 +556,7 @@ impl Workflows {
     /// Drives again each run whose prompts all came with `loaded` (a run that ended meanwhile
     /// does nothing when driven).
     pub(crate) fn release_prompt_waits(&self, loaded: &LoadedPrompts) {
-        let ready: Vec<(String, Wait)> = {
+        let ready: Vec<(String, Wait, bool)> = {
             let mut runs = lock(&self.prompt_waits.runs);
             let ready: Vec<String> = runs
                 .iter()
@@ -429,13 +565,20 @@ impl Workflows {
                 .collect();
             ready
                 .into_iter()
-                .filter_map(|id| runs.remove(&id).map(|w| (id, w)))
+                .filter_map(|id| {
+                    let w = runs.remove(&id)?;
+                    let inline = self.mark_inline_ready(&id);
+                    Some((id, w, inline))
+                })
                 .collect()
         };
-        self.forget_said(ready.iter().map(|(_, w)| w.project_id.clone()).collect());
-        for (id, _) in ready {
+        self.forget_said(ready.iter().map(|(_, w, _)| w.project_id.clone()).collect());
+        for (id, _, inline) in ready {
             tracing::info!(run_id = %id, "the prompts a stage waited for are here");
-            self.kick(&id);
+            // A run its caller drives goes on in its caller, which was rung above.
+            if !inline {
+                self.kick(&id);
+            }
         }
     }
 
@@ -637,26 +780,42 @@ impl Workflows {
             tracing::info!(flow = %flow, "a kept flow start's project is gone");
             return self.end_held(id, &project, None);
         }
-        let asker = self.asker(&principal);
-        if asker == Asker::NotKnownYet {
-            tracing::info!(flow = %flow, "who asked for a kept flow start cannot be told yet");
-            self.prompt_waits
-                .asker_not_known
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            return Ok(());
-        }
         let max_age = flows
             .startable(&flow)
             .and_then(|f| f.triggers.get(&trigger))
             .and_then(|rule| rule.held_start_max_age_secs);
-        let end = if max_age
-            .is_some_and(|max| i128::from(self.secs_since(&held_at)) > i128::from(max))
-        {
+        let waited = i128::from(self.secs_since(&held_at));
+        let asker = self.asker(&principal);
+        // Who asked cannot be told yet: it stays kept, to be asked about again, until its
+        // flow's age for kept starts, if it sets one. Remote access that never ends opening
+        // has an end even without one ([`MAX_REMOTE_OPENING_WAIT_SECS`]): never stuck.
+        if matches!(asker, Asker::NotKnownYet | Asker::Opening) {
+            let limit = match asker {
+                Asker::Opening => Some(max_age.unwrap_or(MAX_REMOTE_OPENING_WAIT_SECS)),
+                _ => max_age,
+            };
+            if !limit.is_some_and(|max| waited > i128::from(max)) {
+                tracing::info!(flow = %flow, "who asked for a kept flow start cannot be told yet");
+                self.prompt_waits
+                    .asker_not_known
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+        let end = if asker == Asker::Opening {
+            let code = HeldStartEnd::AskerUnknown.kind();
+            tracing::info!(flow = %flow, code, "remote access did not open for a kept flow start");
+            Some(HeldStartEnd::AskerUnknown)
+        } else if max_age.is_some_and(|max| waited > i128::from(max)) {
             tracing::info!(flow = %flow, ?max_age, "a kept flow start waited too long");
             Some(HeldStartEnd::Expired)
         } else if asker == Asker::MayNot {
             tracing::info!(flow = %flow, "who asked for a kept flow start may no longer");
             Some(HeldStartEnd::NotAllowed)
+        } else if asker == Asker::CannotTell {
+            let code = HeldStartEnd::AskerUnknown.kind();
+            tracing::info!(flow = %flow, code, "who asked for a kept flow start can never be told");
+            Some(HeldStartEnd::AskerUnknown)
         } else {
             let answer = self
                 .cfg
@@ -721,7 +880,7 @@ impl Workflows {
     }
 
     /// The run kept start `id` made, by its start's receipt, if it made one.
-    fn held_start_run(&self, id: &str) -> Result<Option<Value>> {
+    pub(crate) fn held_start_run(&self, id: &str) -> Result<Option<Value>> {
         let response: Option<String> = self.read(|c| {
             Ok(c.query_row(
                 "SELECT response FROM receipts WHERE scope = 'workflow.start' AND command_id = ?1",
@@ -861,6 +1020,18 @@ impl Workflows {
                 format!("no kept flow start {id}"),
             )),
         }
+    }
+}
+
+/// Marks a run as driven by its caller while it lives ([`Workflows::drive_inline`]).
+pub(crate) struct InlineDrive<'a> {
+    wf: &'a Workflows,
+    run_id: String,
+}
+
+impl Drop for InlineDrive<'_> {
+    fn drop(&mut self) {
+        lock(&self.wf.prompt_waits.inline).remove(&self.run_id);
     }
 }
 

@@ -1498,6 +1498,79 @@ fn a_kept_start_whose_asker_cannot_be_told_yet_stays_kept_until_it_can() {
     );
 }
 
+/// Review of #1124 (round 6): a device's kept start whose remote access never ends opening is
+/// never stuck. It ends, saying the device cannot be checked, after its flow's age for kept
+/// starts when the flow sets one, else after the client floor
+/// (`MAX_REMOTE_OPENING_WAIT_SECS`); not a second sooner. One whose device's record cannot be
+/// read ends at its flow's age too, as waited too long.
+#[test]
+fn a_kept_start_whose_remote_access_never_opens_ends_after_its_age_or_the_floor() {
+    use tamma_workflows::prompt_wait::{Asker, HeldStartEnd, MAX_REMOTE_OPENING_WAIT_SECS};
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let provided = (*wf.shared_flows()).clone();
+    let known: Arc<Mutex<Asker>> = Arc::new(Mutex::new(Asker::Opening));
+    let now = known.clone();
+    wf.set_principal_check(Arc::new(move |_: &str| *now.lock().unwrap()));
+    let floor_ms = i64::try_from(MAX_REMOTE_OPENING_WAIT_SECS).unwrap() * 1000;
+    assert_eq!(floor_ms, 60 * 60 * 1000);
+
+    // The flow sets no age: the floor.
+    wf.set_shared_flows(not_fetched());
+    kept_start_in(&wf, "a", "person-request", "device:d-1");
+    wf.set_shared_flows(provided.clone());
+    assert_eq!(sample_runs_and_kept(&h), (0, 1));
+    h.clock.advance(floor_ms);
+    wf.make_kept_starts();
+    assert_eq!(sample_runs_and_kept(&h), (0, 1), "not a second sooner");
+    assert!(wf.kept_start_waits_on_its_asker());
+    h.clock.advance(1_000);
+    wf.make_kept_starts();
+    assert_eq!(sample_runs_and_kept(&h), (0, 0));
+    assert_eq!(held_lines(&h), [HeldStartEnd::AskerUnknown.kind()]);
+
+    // The flow sets 60 s: that wins.
+    let mut doc = sample_value();
+    doc["requires"]["engine"] = json!(">=3");
+    doc["triggers"]["person-request"]["held_start_max_age_secs"] = json!(60);
+    let sixty = load(&[(SAMPLE, &doc.to_string())]);
+    assert!(sixty.broken.is_empty(), "{:?}", sixty.broken);
+    wf.set_shared_flows(not_fetched());
+    kept_start_in(&wf, "b", "person-request", "device:d-1");
+    wf.set_shared_flows(sixty.clone());
+    h.clock.advance(60_000);
+    wf.make_kept_starts();
+    assert_eq!(sample_runs_and_kept(&h), (0, 1));
+    h.clock.advance(1_000);
+    wf.make_kept_starts();
+    assert_eq!(sample_runs_and_kept(&h), (0, 0));
+    assert_eq!(
+        held_lines(&h),
+        [
+            HeldStartEnd::AskerUnknown.kind(),
+            HeldStartEnd::AskerUnknown.kind()
+        ]
+    );
+
+    // A record that cannot be read: the flow's age ends it as waited too long.
+    *known.lock().unwrap() = Asker::NotKnownYet;
+    wf.set_shared_flows(not_fetched());
+    kept_start_in(&wf, "c", "person-request", "device:d-1");
+    wf.set_shared_flows(sixty);
+    h.clock.advance(61_000);
+    wf.make_kept_starts();
+    assert_eq!(sample_runs_and_kept(&h), (0, 0));
+    assert_eq!(
+        held_lines(&h),
+        [
+            HeldStartEnd::AskerUnknown.kind(),
+            HeldStartEnd::AskerUnknown.kind(),
+            HeldStartEnd::Expired.kind()
+        ]
+    );
+}
+
 /// Review of #1124 (round 3 L1): a kept start whose project is gone ends saying nothing,
 /// however it would have ended (its flow not offered, a definition that did not load, waited
 /// too long, its asker may no longer), also when the project goes between the look for it and

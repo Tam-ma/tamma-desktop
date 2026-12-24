@@ -1535,10 +1535,11 @@ pub(crate) fn wire_kept_starts(
 ) {
     let opened = host.clone();
     wf.set_principal_check(Arc::new(move |principal: &str| {
-        crate::ipc::kept_start_allowed(principal, |device| {
-            opened
-                .opened()
-                .map(|saqr| device_active(saqr.as_ref(), device))
+        use crate::ipc::{DeviceCheck, RemoteAccess};
+        crate::ipc::kept_start_allowed(principal, |device| match opened.remote_access() {
+            RemoteAccess::Open(saqr) => DeviceCheck::Answer(device_active(saqr.as_ref(), device)),
+            RemoteAccess::Opening => DeviceCheck::Opening,
+            RemoteAccess::Off => DeviceCheck::Off,
         })
     }));
     // Weak: the workflows hold the host (the check above), and the host this hook.

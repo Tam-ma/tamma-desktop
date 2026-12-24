@@ -619,6 +619,7 @@ export const ar: Record<MessageKey, string> = {
   "flows.held_recent": "لم يُشغَّل مجددًا طلب كان ينتظر مسارات Tamma: فقد شُغِّل قبل لحظات، وتبقى نتيجته كما هي.",
   "flows.held_expired": "لم يبدأ طلب كان ينتظر مسارات Tamma: انتظر وقتًا طويلًا. اطلبه مجددًا إن كنت لا تزال تحتاجه.",
   "flows.held_not_allowed": "لم يبدأ طلب كان ينتظر مسارات Tamma: الجهاز الذي طلبه لم يعد مسموحًا له.",
+  "flows.held_asker_unknown": "لم يبدأ طلب كان ينتظر مسارات Tamma: الوصول عن بُعد متوقف، فلا يمكن التحقق من الجهاز الذي طلبه. شغّل الوصول عن بُعد واطلبه مجددًا.",
   "flows.held_failed": "تعذّر بدء طلب كان ينتظر مسارات Tamma. اطلبه مجددًا من فضلك.",
   "providerHealth.chat.outUntil": "نفد {account} حتى {time}",
   "providerHealth.chat.out": "نفد استخدام {account}",

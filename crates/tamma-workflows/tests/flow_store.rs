@@ -1766,6 +1766,12 @@ fn a_flow_that_arrives_while_its_start_is_kept_still_starts_it() {
     let answer = k.start(&wf, "person-request", "a");
     assert_eq!(answer["held"], false, "held_ids: {}", answer["held_ids"]);
     assert_eq!(answer["held_ids"], json!([]));
+    // Its answer is the run it made (from its start's receipt), not a skip with no run.
+    assert_eq!(answer["skipped"], false, "{answer}");
+    let run = answer["workflow_id"].as_str().expect("the run it made");
+    let status = wf.workflow_status(json!({"workflow_id": run})).unwrap();
+    assert_eq!(status["definition_id"], OWN, "{status}");
+    assert!(answer["held_id"].as_str().is_some(), "{answer}");
     assert_eq!(asked_of(&k.h, OWN), [json!("a")]);
     assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
     k.arrive(&wf);

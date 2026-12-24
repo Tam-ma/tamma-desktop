@@ -88,6 +88,18 @@ own starts are not kept, and schedules never start store flows.
 - A test clock gives every row the same `held_at`: order kept rows by `rowid`, never by a
   random id, or "in the order made" is flaky.
 
+- A caller that drives a run inline (a Tamma AI cycle's coding child) cannot hand a wait to
+  the background driver: the caller must wait too, and forget the wait when it stops, or the
+  background drives an orphan. Mark such runs at the wait list, not at each call site.
+- A status line driven by "the last file fetched" lies when later files succeed: derive it from
+  what the waiting runs need, worst result of the check wins.
+- A fast retry "while anything waits" polls forever. Keep the fast ones few, then grow to a
+  ceiling, and end any wait whose answer can never come (remote access known off) with a code
+  and a line. One whose answer may never come (remote access still opening) ends too: at the
+  flow's age if it sets one, else at a named client floor.
+- Resolve a stage's prompt before its side effects (dependency check, test baseline, snapshot):
+  a stage that waits must have done nothing.
+
 ## Keep doing
 - One in-memory wait list keyed by run id, woken through `kick`. Recovery drives the runs again
   after a restart, so runs need no new status or column; only kept flow starts, which have no

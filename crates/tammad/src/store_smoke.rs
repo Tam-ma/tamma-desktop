@@ -84,13 +84,22 @@ impl SmokeConfig {
 /// `inner`, keeping each turn once `inner` has answered it: a turn counts as reached when the
 /// agent took it.
 #[derive(Debug)]
-struct Recorded {
+pub(crate) struct Recorded {
     inner: Arc<dyn Agent>,
     calls: Mutex<Vec<AgentRequest>>,
 }
 
 impl Recorded {
-    fn calls(&self) -> Vec<AgentRequest> {
+    /// `inner`, with no turn taken yet.
+    #[cfg(test)]
+    pub(crate) fn new(inner: Arc<dyn Agent>) -> Recorded {
+        Recorded {
+            inner,
+            calls: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn calls(&self) -> Vec<AgentRequest> {
         self.calls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -726,7 +735,7 @@ fn why_stopped(status: &Value, inbox: &Value) -> String {
 }
 
 /// A new Git repository with one commit, for the run's project.
-fn make_repo(dir: &Path) -> Result<PathBuf, Failure> {
+pub(crate) fn make_repo(dir: &Path) -> Result<PathBuf, Failure> {
     std::fs::create_dir_all(dir).map_err(|e| Failure::new("repo.create", e.kind().to_string()))?;
     std::fs::write(dir.join("README.md"), "# Smoke\n")
         .map_err(|e| Failure::new("repo.create", e.kind().to_string()))?;

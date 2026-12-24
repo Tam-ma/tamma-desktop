@@ -48,7 +48,7 @@ pub use native::{ConsentProof, ATTESTATION_FILE, ATTESTATION_PARAM};
 pub(crate) use providers::event_sink as provider_event_sink;
 pub(crate) use providers::store_append as provider_store_append;
 pub use saqr::SaqrHost;
-pub(crate) use saqr::{kept_start_allowed, SaqrPeerTransport};
+pub(crate) use saqr::{kept_start_allowed, DeviceCheck, RemoteAccess, SaqrPeerTransport};
 pub(crate) use secret_hooks::sync_projects as secret_hooks_open_projects;
 pub use secret_hooks::SecretHooks;
 pub(crate) use terminal::event_sink as terminal_event_sink;

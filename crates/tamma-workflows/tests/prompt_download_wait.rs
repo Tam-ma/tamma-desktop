@@ -87,9 +87,15 @@ fn count_checks(wf: &Workflows) -> std::sync::Arc<std::sync::Mutex<usize>> {
     checks
 }
 
-/// Run `id` waits for the plan's prompts: running, no plan turn, not failed.
+/// Run `id` waits for the plan's prompts: running, no plan turn, not failed. Its status says it
+/// waits, with the code, not that it works.
 fn assert_waits(h: &Harness, wf: &Workflows, id: &str) {
     assert_eq!(status(wf, id), "running");
+    let run = wf.workflow_status(json!({"workflow_id": id})).unwrap();
+    assert_eq!(run["waiting_for_prompts"], true, "{run}");
+    assert_eq!(run["waiting_code"], "PROMPT.DOWNLOADING", "{run}");
+    let tree = wf.workflow_tree(id).unwrap();
+    assert_eq!(tree["root"]["work_state"], "waiting", "{tree}");
     assert_eq!(plan_turns(h), Vec::<Option<String>>::new());
     assert_eq!(h.events_of("WORKFLOW.RUN.FAILED"), Vec::<Value>::new());
     assert_eq!(wf.wanted_prompts(), keys(&PLAN_KEYS));
@@ -144,6 +150,7 @@ fn assert_went_on(h: &Harness, wf: &Workflows, id: &str) {
     assert_eq!(h.events_of("WORKFLOW.RUN.FAILED"), Vec::<Value>::new());
     assert_eq!(wf.wanted_prompts(), BTreeSet::new());
     assert!(!wf.waits_for_prompts());
+    assert_eq!(run["waiting_for_prompts"], false, "{run}");
 }
 
 #[test]

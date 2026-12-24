@@ -1504,11 +1504,54 @@ impl Workflows {
             if !crate::prompt_wait::still_coming(&self.shared_flows(), &flow_id) {
                 self.start_held_shared_flows();
             }
+            let held_id = answer["held_id"].as_str().unwrap_or_default().to_owned();
             let kept = self.held_starts_of(&flow_id, &project_id)?;
+            // Made just now: the answer is the run it made, from its start's receipt. One that
+            // ended without a run said why in the project's chat, and stays skipped here.
+            if !kept.contains(&held_id) {
+                if let Some(id) = self
+                    .held_start_run(&held_id)?
+                    .and_then(|run| run["workflow_id"].as_str().map(str::to_owned))
+                {
+                    let flows = self.shared_flows();
+                    answer =
+                        self.shared_flow_reply(flows.startable(&flow_id), &flow_id, &id, None)?;
+                    answer["joined"] = json!(false);
+                    answer["held_id"] = json!(held_id);
+                }
+            }
             answer["held"] = json!(!kept.is_empty());
             answer["held_ids"] = json!(kept);
         }
         Ok(answer)
+    }
+
+    /// The answer to a start of `flow_id` (`flow`, when it is here) that run `workflow_id`
+    /// answers: `skipped` with its reason, or the run it is.
+    fn shared_flow_reply(
+        &self,
+        flow: Option<&SharedFlow>,
+        flow_id: &str,
+        workflow_id: &str,
+        skipped: Option<&str>,
+    ) -> Result<Value> {
+        let run = self.workflow_status(json!({"workflow_id": workflow_id}))?;
+        Ok(json!({
+            "flow_id": flow_id,
+            "skipped": skipped.is_some(),
+            "reason": skipped,
+            "workflow_id": workflow_id,
+            "status": run["status"],
+            // Each step's counts; the steps' own outputs stay in the run.
+            "steps": step_counts(&run["outputs"]),
+            // The one step the flow delivers, scrubbed of anything secret-looking.
+            "deliverable": flow
+                .and_then(|flow| flow.deliverable.as_ref())
+                .map(|step| tamma_core::redact::scrub_history_json(
+                    run["outputs"][step].clone(),
+                    DELIVERABLE_STRING_BUDGET,
+                )),
+        }))
     }
 
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
@@ -1643,23 +1686,12 @@ impl Workflows {
             })
         };
         let reply = |workflow_id: &str, skipped: Option<&str>| -> Result<Value> {
-            let run = self.workflow_status(json!({"workflow_id": workflow_id}))?;
-            Ok(json!({
-                "flow_id": flow_id,
-                "skipped": skipped.is_some(),
-                "reason": skipped,
-                "workflow_id": workflow_id,
-                "status": run["status"],
-                // Each step's counts; the steps' own outputs stay in the run.
-                "steps": step_counts(&run["outputs"]),
-                // The one step the flow delivers, scrubbed of anything secret-looking.
-                "deliverable": startable
-                    .and_then(|(flow, _)| flow.deliverable.as_ref())
-                    .map(|step| tamma_core::redact::scrub_history_json(
-                        run["outputs"][step].clone(),
-                        DELIVERABLE_STRING_BUDGET,
-                    )),
-            }))
+            self.shared_flow_reply(
+                startable.map(|(flow, _)| flow),
+                flow_id,
+                workflow_id,
+                skipped,
+            )
         };
         let (workflow_id, joined) = {
             let _one_start = crate::service::lock(&self.shared_flow_starts);

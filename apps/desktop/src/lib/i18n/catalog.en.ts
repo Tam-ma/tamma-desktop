@@ -550,6 +550,7 @@ export const en = {
   "flows.held_recent": "A request that waited for Tamma's flows didn't run again: it ran a moment ago, and that result stands.",
   "flows.held_expired": "A request that waited for Tamma's flows didn't start: it waited too long. Ask for it again if you still need it.",
   "flows.held_not_allowed": "A request that waited for Tamma's flows didn't start: the device that asked for it is no longer allowed.",
+  "flows.held_asker_unknown": "A request that waited for Tamma's flows didn't start: remote access is off, so the device that asked for it can't be checked. Turn remote access on and ask again.",
   "flows.held_failed": "A request that waited for Tamma's flows couldn't start. Please ask for it again.",
   "usageWidget.title": "Usage & Limits",
   "usageWidget.pinned": "Pinned",

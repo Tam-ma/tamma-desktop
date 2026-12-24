@@ -10,9 +10,11 @@
 //!
 //! A stage whose prompt is still downloading waits for it ([`tamma_workflows::prompt_wait`]):
 //! the prompts waiting runs need are fetched before the others, a new wait starts a check at
-//! once, and while any run waits a failed check is tried again at least every [`FIRST_RETRY`].
-//! Each answer says how the store answers ([`PromptStoreLink`]), which the waiting runs' chats
-//! tell the person.
+//! once, and while any run waits a failed check is tried again sooner than the hourly check:
+//! the first [`FAST_RETRIES`] within [`FIRST_RETRY`], then each wait twice the last, up to
+//! [`WAITING_RETRY_CEILING`]. Each check says how the store answered for the prompts the
+//! waiting runs need ([`PromptStoreLink`], the worst of the check), which their chats tell the
+//! person.
 //!
 //! The request says nothing about the person or the computer: no account, no identifier, and a
 //! `User-Agent` of the app's name and version only.
@@ -47,6 +49,12 @@ const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const CHECK_SPREAD: Duration = Duration::from_secs(10 * 60);
 /// After a failed check the next one comes sooner, each wait twice the last, up to the normal one.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
+/// While a run waits for prompts (or a kept start on its asker), how many retries in a row come
+/// within [`FIRST_RETRY`] before the waits grow, and the longest they grow to. A client safety
+/// floor on how often the store is asked, not flow policy: the flows say nothing about it, and
+/// a waiting run's own limits are its flow's.
+const FAST_RETRIES: u32 = 3;
+const WAITING_RETRY_CEILING: Duration = Duration::from_secs(15 * 60);
 /// The longest one request may take, its body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -466,15 +474,16 @@ impl Flows {
         Some(flows)
     }
 
-    /// Checks now, then about every hour until `shutdown`; sooner after a failure, at least
-    /// every [`FIRST_RETRY`] while a run waits for prompts, and at once when a run starts to.
-    /// Each check gives the workflows the flows again ([`Self::publish`]), which makes each kept
+    /// Checks now, then about every hour until `shutdown`; sooner after a failure, sooner still
+    /// while a run waits for prompts ([`retry_wait`]), and at once when a run starts to. Each
+    /// check gives the workflows the flows again ([`Self::publish`]), which makes each kept
     /// store flow start that may be made now: one whose asker could not be told at the check
-    /// before (its device's record unreadable) is asked about again within [`FIRST_RETRY`].
-    /// The task ends once nothing here writes any more.
+    /// before (its device's record unreadable) is asked about again, soon at first, then less
+    /// often. The task ends once nothing here writes any more.
     pub fn start(self: Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut failures = 0;
+            let mut asker_rounds = 0;
             loop {
                 let checked = tokio::select! {
                     biased;
@@ -492,7 +501,8 @@ impl Flows {
                         )
                     })
                     .await;
-                let wait = retry_wait(failures, random(), waiting, asker, link);
+                asker_rounds = if asker { asker_rounds + 1 } else { 0 };
+                let wait = retry_wait(failures, asker_rounds, random(), waiting, link);
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
@@ -512,7 +522,12 @@ impl Flows {
         if let Err(reason) = &index {
             tracing::warn!(%reason, "the flow index was not updated; the saved flows stay");
         }
-        self.answered(index.as_ref().err()).await;
+        // How the store answered for the prompts waiting runs need, the worst of this check: a
+        // later file that came does not hide a needed one that did not.
+        let mut link = Answered::default();
+        if let Err(failed) = &index {
+            self.answered(&mut link, failed.link()).await;
+        }
         let mut good = index.is_ok();
         // The versions and prompts are fetched even so: the saved index may still lack some.
         let mut tried = BTreeSet::new();
@@ -559,8 +574,17 @@ impl Flows {
                     good = false;
                     tracing::warn!(prompt = %wanted.key, %reason, "a prompt file was not downloaded");
                 }
-                self.answered(taken.as_ref().err()).await;
+                if needed.contains(&wanted.key) {
+                    let got = taken
+                        .as_ref()
+                        .map_or_else(Failed::link, |_| PromptStoreLink::Downloading);
+                    self.answered(&mut link, got).await;
+                }
                 continue;
+            }
+            // Nothing a run needs failed in this check: its prompts are coming.
+            if link.worst.is_none() {
+                self.answered(&mut link, PromptStoreLink::Downloading).await;
             }
             self.tell(&chosen).await;
             if good {
@@ -570,11 +594,14 @@ impl Flows {
         }
     }
 
-    /// Says how the store answered the last request: `failed`, or with the file.
-    async fn answered(&self, failed: Option<&Failed>) {
-        let link = failed.map_or(PromptStoreLink::Downloading, Failed::link);
+    /// Takes `got`, how the store answered a request for what waiting runs need, into this
+    /// check's `link`: the worst so far is said, once it changes.
+    async fn answered(&self, link: &mut Answered, got: PromptStoreLink) {
+        let Some(worst) = link.take(got) else {
+            return;
+        };
         let workflows = self.workflows.clone();
-        self.run(move || workflows.set_prompt_store_link(link))
+        self.run(move || workflows.set_prompt_store_link(worst))
             .await;
     }
 
@@ -722,6 +749,24 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How the store answered, within one check, for the prompts waiting runs need.
+#[derive(Debug, Default)]
+struct Answered {
+    worst: Option<PromptStoreLink>,
+}
+
+impl Answered {
+    /// Takes `got`; the worst answer of the check if it is new (to be said), else `None`.
+    /// Within a check an answer never takes back a worse one.
+    fn take(&mut self, got: PromptStoreLink) -> Option<PromptStoreLink> {
+        let worst = self.worst.map_or(got, |w| w.max(got));
+        (self.worst != Some(worst)).then(|| {
+            self.worst = Some(worst);
+            worst
+        })
+    }
+}
+
 /// Which of `wanted` to fetch next: one not `tried` yet, one a waiting run `needs` first.
 fn next_prompt(
     wanted: &[WantedPrompt],
@@ -736,24 +781,36 @@ fn next_prompt(
 }
 
 /// How long until the next check after `failures` failed ones in a row: [`wait_after`], or
-/// within [`FIRST_RETRY`] still spread by `random`: after a failure while a run is `waiting`
-/// for prompts (not when the store's `link` says only an update gets them, where asking sooner
-/// changes nothing), and while a kept store flow start waits on its `asker` (a paired device
-/// whose record could not be read: the next check asks again).
+/// sooner ([`waiting_retry`], still spread by `random`): after a failure while a run is
+/// `waiting` for prompts (not when the store's `link` says only an update gets them, where
+/// asking sooner changes nothing), and while a kept store flow start has waited on its asker
+/// (a paired device whose record could not be read) for `asker_rounds` checks in a row.
 fn retry_wait(
     failures: u32,
+    asker_rounds: u32,
     random: f64,
     waiting: bool,
-    asker: bool,
     link: Option<PromptStoreLink>,
 ) -> Duration {
-    let wait = wait_after(failures, random);
-    let prompts = failures > 0 && waiting && link != Some(PromptStoreLink::UpdateNeeded);
-    if prompts || asker {
-        wait.min(FIRST_RETRY.mul_f64(0.75 + random / 4.0))
-    } else {
-        wait
+    let mut wait = wait_after(failures, random);
+    if failures > 0 && waiting && link != Some(PromptStoreLink::UpdateNeeded) {
+        wait = wait.min(waiting_retry(failures, random));
     }
+    if asker_rounds > 0 {
+        wait = wait.min(waiting_retry(asker_rounds, random));
+    }
+    wait
+}
+
+/// The wait before retry `n` (from 1) of something that waits: within [`FIRST_RETRY`] for the
+/// first [`FAST_RETRIES`], then each twice the last, up to [`WAITING_RETRY_CEILING`]; spread
+/// by `random` in 0..=1.
+fn waiting_retry(n: u32, random: f64) -> Duration {
+    let doublings = n.saturating_sub(FAST_RETRIES).min(16);
+    FIRST_RETRY
+        .saturating_mul(1 << doublings)
+        .min(WAITING_RETRY_CEILING)
+        .mul_f64(0.75 + random / 4.0)
 }
 
 /// How long to wait after a check, with `failures` failed ones in a row and `random` in 0..=1.
