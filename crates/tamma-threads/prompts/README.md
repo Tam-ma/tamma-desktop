@@ -29,8 +29,14 @@ so only layers Tamma owns can change them:
   project settings). Nothing is written to the repository.
 
 A prompt resolves in this order: the project's edit, then your edit, then the built-in
-action, then the role's `_system` prompt. If none of these exists, the step fails with
-`PROMPT.NOT_FOUND`. If the prompt that answered does not render, the step fails with
+action, then the role's `_system` prompt. When the store's index lists the action but this app refused its
+entry, or its file has not downloaded yet, the `_system` fallback still runs the step, and it
+is never quiet: the daemon logs it once per action and reason, and Settings shows the action as
+using the general prompt, with the reason. If none of these exists, the step fails with
+`PROMPT.NOT_FOUND`, whose message says why: the store was never downloaded (go online once),
+this app refused the signed index's entry for this action or its role's `_system` (each refusal
+is in the log with its reason), one of those two is still downloading, or the store has no such
+prompt. If the prompt that answered does not render, the step fails with
 `PROMPT.TEMPLATE_INVALID`. An edit that would not render is refused when it is saved.
 
 Files a repository commits are never read for role prompts: neither

@@ -226,6 +226,7 @@ pub const METHODS: &[&str] = &[
     "config.provenance",
     "config.mounts",
     "config.prompts",
+    "config.prompt",
     "config.prompt_set",
     "config.prompt_reset",
 ];
@@ -248,6 +249,8 @@ pub struct Threads {
     local_device: Mutex<Option<tamma_core::origin::LocalDeviceId>>,
     /// Verified prompts loaded from the R2 store (installed by the host from `FlowStore`).
     pub(crate) store_prompts: Mutex<Arc<tamma_workflows::flow_store::LoadedPrompts>>,
+    /// The `<role>/<action>\0<reason>` of each general-prompt fallback logged so far.
+    pub(crate) fallback_logged: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for Threads {
@@ -310,6 +313,7 @@ impl Threads {
             config_lock: Mutex::new(()),
             local_device: Mutex::new(None),
             store_prompts: Mutex::default(),
+            fallback_logged: Mutex::default(),
         })
     }
 
@@ -400,6 +404,7 @@ impl Threads {
             "config.provenance" => self.config_provenance(raw),
             "config.mounts" => self.config_mounts(raw),
             "config.prompts" => self.config_prompts(raw),
+            "config.prompt" => self.config_prompt(raw),
             "config.prompt_set" => self.config_prompt_set(raw),
             "config.prompt_reset" => self.config_prompt_reset(raw),
             other => Err(ThreadsError::new(

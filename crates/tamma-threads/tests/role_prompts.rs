@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
-use tamma_threads::config::role_prompts::{Layers, PromptError, Source};
+use tamma_threads::config::role_prompts::{
+    FallbackReason, Layers, PromptError, Source, StoreState, StoreStatus,
+};
 use tamma_threads::config::{self, role_prompts, Inputs};
 use tamma_workflows::flow_store::{LoadedPrompts, StoredPrompt};
 use tamma_workflows::role_prompts::{stage_prompt, STAGE_PROMPTS};
@@ -117,6 +119,8 @@ fn sample_loaded_prompts() -> LoadedPrompts {
         downloading: Default::default(),
         no_index: false,
         seq: Some(42),
+        listed: SAMPLE_STORE_PROMPTS.len(),
+        refused: Default::default(),
     }
 }
 
@@ -124,8 +128,17 @@ fn store_map() -> BTreeMap<String, String> {
     sample_loaded_prompts().to_role_map()
 }
 
+/// What a downloaded index with the sample prompts gives.
+fn downloaded() -> StoreStatus {
+    StoreStatus {
+        downloaded: true,
+        listed: SAMPLE_STORE_PROMPTS.len(),
+        ..StoreStatus::default()
+    }
+}
+
 fn builtin() -> Layers {
-    Layers::load(None, &[], store_map())
+    Layers::load(None, &[], store_map()).with_store(downloaded())
 }
 
 fn threads_with_store(fx: &Fx) -> tamma_threads::Threads {
@@ -152,7 +165,7 @@ fn empty_offline_store_fails_loudly_without_vendored_fallback() {
     assert!(matches!(
         err,
         PromptError::NotFound {
-            store_empty: true,
+            store: StoreState::NotDownloaded,
             ..
         }
     ));
@@ -168,6 +181,297 @@ fn empty_offline_store_fails_loudly_without_vendored_fallback() {
         .unwrap_err();
     assert_eq!(rpc_err.stable_code(), Some("PROMPT.NOT_FOUND"));
     assert!(rpc_err.message.contains("go online once"));
+}
+
+/// Index keys like the live store's: `architect/_system`, `architect/plan-work` and `n` more.
+fn live_keys(n: usize) -> std::collections::BTreeSet<String> {
+    let mut keys: std::collections::BTreeSet<String> =
+        (0..n).map(|i| format!("developer/action-{i}")).collect();
+    keys.extend([
+        "architect/_system".to_owned(),
+        "architect/plan-work".to_owned(),
+    ]);
+    keys
+}
+
+/// The 0.1.70 failure: the signed index downloaded, this app refused all its prompt entries,
+/// and the person was told to go online. Only a failed download says that.
+#[test]
+fn a_downloaded_store_whose_prompts_were_refused_says_so_and_not_go_online() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    t.set_store_prompts(LoadedPrompts {
+        seq: Some(96),
+        listed: 403,
+        refused: live_keys(401),
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.NOT_FOUND"));
+    assert!(!err.message.contains("go online"), "{}", err.message);
+    assert!(
+        err.message.contains("could not use 403 of its 403 prompts"),
+        "{}",
+        err.message
+    );
+    // A role that does not exist gets no update advice, though entries were refused.
+    let err = t.role_prompt(None, "nobody", "plan-work").unwrap_err();
+    assert!(!err.message.contains("could not use"), "{}", err.message);
+}
+
+/// A refusal says "update" only for the prompt that was refused, and "still downloading" only
+/// for one still downloading: with both in one index, each lookup gets its own reason.
+#[test]
+fn refused_and_downloading_entries_each_explain_only_their_own_prompt() {
+    let status = StoreStatus {
+        downloaded: true,
+        listed: 5,
+        refused: ["architect/plan-work".to_owned()].into(),
+        downloading: ["tester/_system".to_owned(), "tester/write-tests".to_owned()].into(),
+    };
+    let layers = Layers::load(None, &[], BTreeMap::new()).with_store(status);
+    // The action's own entry was refused.
+    assert_eq!(
+        layers.store_state(Some("architect"), "plan-work"),
+        StoreState::Refused {
+            refused: 1,
+            listed: 5
+        }
+    );
+    // Another action of a role whose `_system` is fine: the refused entry is not its reason.
+    assert_eq!(
+        layers.store_state(Some("architect"), "review"),
+        StoreState::Loaded
+    );
+    // Still downloading: its action, or its role's `_system` it would fall back to.
+    for action in ["write-tests", "plan-tests"] {
+        assert_eq!(
+            layers.store_state(Some("tester"), action),
+            StoreState::Downloading { missing: 2 },
+            "{action}"
+        );
+    }
+    // A role that does not exist gets no update or download advice.
+    assert_eq!(layers.store_state(None, "plan-work"), StoreState::Loaded);
+
+    let err = role_prompts::resolve(&layers, "tester", "write-tests").unwrap_err();
+    assert!(
+        err.to_string().contains("not been downloaded yet")
+            && !err.to_string().contains("could not use"),
+        "{err}"
+    );
+    let err = role_prompts::resolve(&layers, "nobody", "plan-work").unwrap_err();
+    let text = err.to_string();
+    assert!(
+        !text.contains("could not use") && !text.contains("not been downloaded"),
+        "{text}"
+    );
+}
+
+/// Shepherd ruling on #1105: an action whose store entry was refused, or has not downloaded,
+/// does not stop the work. The stage uses its role's general (`_system`) prompt, and that is
+/// never quiet: the daemon logs it once per action and reason, and Settings shows the action as
+/// using the general prompt with the reason, where the person can give it their own edit.
+#[test]
+fn a_refused_or_downloading_action_uses_the_general_prompt_and_says_why() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const ARCHITECT: &str = "You are the architect. General rules for every action.";
+    const TESTER: &str = "You are the tester. General rules for every action.";
+    let stored = |key: &str, raw: &str| {
+        let (role, action) = key.split_once('/').unwrap();
+        StoredPrompt {
+            key: key.to_owned(),
+            role: role.to_owned(),
+            action: action.to_owned(),
+            sha256: config::sha256_hex(raw.as_bytes()),
+            version: Some(1),
+            variables: Vec::new(),
+            raw: raw.to_owned(),
+        }
+    };
+    let fx = Fx::new();
+    let t = fx.threads();
+    t.set_store_prompts(LoadedPrompts {
+        prompts: BTreeMap::from([
+            (
+                "architect/_system".to_owned(),
+                stored("architect/_system", ARCHITECT),
+            ),
+            (
+                "tester/_system".to_owned(),
+                stored("tester/_system", TESTER),
+            ),
+        ]),
+        downloading: ["tester/write-tests".to_owned()].into(),
+        seq: Some(96),
+        listed: 4,
+        refused: ["architect/plan-work".to_owned()].into(),
+        ..LoadedPrompts::default()
+    });
+
+    // The work goes on with the general prompt; the resolved prompt says why.
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let (plan, again, tests) = tracing::subscriber::with_default(subscriber, || {
+        (
+            t.role_prompt(None, "architect", "plan-work").unwrap(),
+            t.role_prompt(None, "architect", "plan-work").unwrap(),
+            t.role_prompt(None, "tester", "write-tests").unwrap(),
+        )
+    });
+    assert_eq!(plan, ARCHITECT);
+    assert_eq!(again, ARCHITECT);
+    assert_eq!(tests, TESTER);
+    let layers = Layers::load(None, &[], t.store_prompts().to_role_map()).with_store(StoreStatus {
+        downloaded: true,
+        listed: 4,
+        refused: ["architect/plan-work".to_owned()].into(),
+        downloading: ["tester/write-tests".to_owned()].into(),
+    });
+    let p = role_prompts::resolve(&layers, "architect", "plan-work").unwrap();
+    assert!(p.system_fallback);
+    assert_eq!(p.fallback, Some(FallbackReason::Refused));
+    let p = role_prompts::resolve(&layers, "tester", "write-tests").unwrap();
+    assert_eq!(p.fallback, Some(FallbackReason::Downloading));
+    // An action the store does not list falls back as before, with no reason to report.
+    let p = role_prompts::resolve(&layers, "architect", "not-listed").unwrap();
+    assert!(p.system_fallback);
+    assert_eq!(p.fallback, None);
+
+    // Logged once per action and reason, by name and code only.
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = logs
+        .lines()
+        .filter(|l| l.contains("general prompt"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{logs}");
+    assert!(
+        lines.iter().any(|l| l.contains("role=architect")
+            && l.contains("action=plan-work")
+            && l.contains("reason=\"refused\"")),
+        "{logs}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("role=tester")
+            && l.contains("action=write-tests")
+            && l.contains("reason=\"downloading\"")),
+        "{logs}"
+    );
+    assert!(!logs.contains("General rules"), "{logs}");
+
+    // Settings lists each action as using the general prompt, with its reason, and the prompt
+    // status names the refused entry beside the downloading one.
+    let list = ok(&t, "config.prompts", json!({}));
+    let listed = |key: &str| {
+        list["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == key)
+            .cloned()
+    };
+    let plan = listed("roles/architect/plan-work").expect("the refused action is listed");
+    assert_eq!(plan["fallback"], "refused");
+    assert!(plan.get("body").is_none(), "the list has no text");
+    // The editor gets the general prompt that answers for it, under the action's key.
+    let one = ok(
+        &t,
+        "config.prompt",
+        json!({"role": "architect", "action": "plan-work"}),
+    );
+    assert_eq!(
+        (one["key"].as_str(), one["fallback"].as_str()),
+        (Some("roles/architect/plan-work"), Some("refused"))
+    );
+    assert!(one["body"] == ARCHITECT, "the general prompt's text");
+    assert!(one.get("builtin_body").is_none(), "one text only");
+    let tests = listed("roles/tester/write-tests").expect("the downloading action is listed");
+    assert_eq!(tests["fallback"], "downloading");
+    assert!(listed("roles/architect/_system")
+        .unwrap()
+        .get("fallback")
+        .is_none());
+    assert_eq!(list["refused"], json!(["architect/plan-work"]));
+    assert_eq!(list["downloading"], json!(["tester/write-tests"]));
+
+    // The person can give the action its own prompt; then it is theirs, with no fallback.
+    let edited = ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "architect", "action": "plan-work", "body": "My own plan prompt."}),
+    );
+    assert_eq!(edited["source"], "user");
+    assert!(edited.get("fallback").is_none(), "{edited}");
+    assert!(t
+        .role_prompt(None, "architect", "plan-work")
+        .unwrap()
+        .contains("My own plan prompt."));
+    // Reset: back to the general prompt, and Settings says so again.
+    let reset = ok(
+        &t,
+        "config.prompt_reset",
+        json!({"role": "architect", "action": "plan-work"}),
+    );
+    assert_eq!(reset["fallback"], "refused");
+}
+
+#[test]
+fn only_a_failed_download_says_go_online() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    // No index downloaded: go online.
+    t.set_store_prompts(LoadedPrompts {
+        no_index: true,
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert!(err.message.contains("go online once"), "{}", err.message);
+
+    // The index is here; its prompt files did not download: says how many, still needs online.
+    t.set_store_prompts(LoadedPrompts {
+        seq: Some(96),
+        listed: 2,
+        downloading: [
+            "architect/plan-work".to_owned(),
+            "architect/_system".to_owned(),
+        ]
+        .into(),
+        ..LoadedPrompts::default()
+    });
+    let err = t.role_prompt(None, "architect", "plan-work").unwrap_err();
+    assert!(
+        err.message
+            .contains("2 of the prompt store's prompts have not been downloaded yet"),
+        "{}",
+        err.message
+    );
+    assert!(!err.message.contains("could not use"), "{}", err.message);
+
+    // Everything here; the store has no such prompt: neither hint.
+    t.set_store_prompts(sample_loaded_prompts());
+    let err = t.role_prompt(None, "nobody", "plan").unwrap_err();
+    assert!(
+        !err.message.contains("go online") && !err.message.contains("could not use"),
+        "{}",
+        err.message
+    );
 }
 
 #[test]
@@ -205,7 +509,7 @@ fn resolution_order_is_project_then_user_then_store() {
     let fx = Fx::new();
     let at = |runtime: &[(String, Value)]| {
         role_prompts::resolve(
-            &Layers::load(Some(&fx.home), runtime, store_map()),
+            &Layers::load(Some(&fx.home), runtime, store_map()).with_store(downloaded()),
             "developer",
             "implement-feature",
         )
@@ -230,7 +534,7 @@ fn resolution_order_is_project_then_user_then_store() {
     assert_eq!((p.source, p.raw.as_str()), (Source::Project, PROJECT));
 
     // A Desktop role name resolves to the same wire role.
-    let l = Layers::load(Some(&fx.home), &rows, store_map());
+    let l = Layers::load(Some(&fx.home), &rows, store_map()).with_store(downloaded());
     let via_alias = role_prompts::resolve(&l, "implementer", "implement-feature").unwrap();
     assert_eq!(
         (via_alias.role.as_str(), via_alias.source),
@@ -331,7 +635,7 @@ fn a_prompt_that_does_not_render_fails_loud_instead_of_leaking_raw_text() {
             .join("templates/prompts/roles/tester/write-tests.md"),
         "You are a {{role}} with a {{ broken placeholder\n",
     );
-    let l = Layers::load(Some(&fx.home), &[], store_map());
+    let l = Layers::load(Some(&fx.home), &[], store_map()).with_store(downloaded());
     assert!(matches!(
         role_prompts::render(&l, "tester", "write-tests"),
         Err(PromptError::Template { .. })
@@ -349,7 +653,7 @@ fn the_system_prompt_is_rendered_like_the_action() {
         &fx.home.join("templates/prompts/roles/developer/_system.md"),
         "---\nversion: 2\n---\nYou are a careful {{ role }}. {{conventions}}\n",
     );
-    let l = Layers::load(Some(&fx.home), &[], store_map());
+    let l = Layers::load(Some(&fx.home), &[], store_map()).with_store(downloaded());
     let text = role_prompts::render(&l, "developer", "implement-fix").unwrap();
     assert!(
         text.starts_with("You are a careful developer. Follow the repository's own conventions")
@@ -743,12 +1047,349 @@ fn render_fills_placeholders_with_any_inner_whitespace() {
 fn every_store_prompt_has_an_entry_and_user_path_is_stable() {
     let layers = builtin();
     for (role, action, _) in SAMPLE_STORE_PROMPTS {
-        let entry = role_prompts::entry(&layers, role, action)
+        let entry = role_prompts::summary(&layers, role, action)
             .unwrap_or_else(|| panic!("{role}/{action} has no store entry"));
         assert_eq!(entry["source"], json!("builtin"), "{role}/{action}");
     }
     assert_eq!(
         role_prompts::user_dir_rel("tester").join(role_prompts::user_file_name("write-tests")),
         std::path::Path::new("templates/prompts/roles/tester/write-tests.md")
+    );
+}
+
+fn stored(role: &str, action: &str, raw: String) -> StoredPrompt {
+    StoredPrompt {
+        key: format!("{role}/{action}"),
+        role: role.to_owned(),
+        action: action.to_owned(),
+        sha256: config::sha256_hex(raw.as_bytes()),
+        version: Some(1),
+        variables: Vec::new(),
+        raw,
+    }
+}
+
+#[test]
+fn the_list_carries_no_prompt_text_and_one_prompt_comes_with_its_text() {
+    let fx = Fx::new();
+    let t = threads_with_store(&fx);
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["next_after"].is_null(), "one page");
+    for p in list["prompts"].as_array().unwrap() {
+        assert!(
+            p.get("body").is_none() && p.get("builtin_body").is_none(),
+            "{} carries text",
+            p["key"]
+        );
+        assert_eq!(p["front_matter"]["variables"], json!([]), "{}", p["key"]);
+    }
+    let (_, _, raw) = SAMPLE_STORE_PROMPTS
+        .iter()
+        .find(|(r, a, _)| *r == "developer" && *a == "implement-fix")
+        .unwrap();
+    let listed = find(&list, "developer", "implement-fix");
+    assert_eq!(listed["size"], raw.len());
+    assert_eq!(listed["digest"], config::sha256_hex(raw.as_bytes()));
+    assert_eq!(listed["front_matter"]["version"], 3);
+
+    ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "developer", "action": "implement-fix", "body": USER}),
+    );
+    let one = ok(
+        &t,
+        "config.prompt",
+        json!({"role": "developer", "action": "implement-fix"}),
+    );
+    assert!(one["body"] == USER, "the text is your edit");
+    assert!(one.get("builtin_body").is_none(), "one text only");
+    assert_eq!(one["digest"], config::sha256_hex(USER.as_bytes()));
+    assert_eq!(one["source"], "user");
+    assert_eq!(one["size"], USER.len());
+    let store_one = ok(
+        &t,
+        "config.prompt",
+        json!({"role": "developer", "action": "implement-feature"}),
+    );
+    assert_eq!(store_one["front_matter"]["maxTokens"], 16384);
+    // Edits and resets answer with the list entry: the editor asks for the text again.
+    let reset = ok(
+        &t,
+        "config.prompt_reset",
+        json!({"role": "developer", "action": "implement-fix"}),
+    );
+    assert!(reset.get("body").is_none(), "a reset sends no text");
+
+    for bad in [
+        json!({"role": "developer", "action": "made-up"}),
+        json!({"role": "../x", "action": "implement-fix"}),
+    ] {
+        assert_eq!(
+            err_code(&t, "config.prompt", bad),
+            "PROMPT.UNKNOWN_ROLE_ACTION"
+        );
+    }
+}
+
+#[test]
+fn a_store_prompt_for_a_role_tamma_does_not_know_is_neither_listed_nor_sent() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let mut loaded = sample_loaded_prompts();
+    let odd = stored("release_engineer", "ship", "Ship it.\n".to_owned());
+    loaded.prompts.insert(odd.key.clone(), odd);
+    t.set_store_prompts(loaded);
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["role"] != "release_engineer"));
+    assert_eq!(
+        err_code(
+            &t,
+            "config.prompt",
+            json!({"role": "release_engineer", "action": "ship"})
+        ),
+        "PROMPT.UNKNOWN_ROLE_ACTION"
+    );
+}
+
+#[test]
+fn a_prompt_too_large_to_send_is_refused_by_name() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let mut loaded = sample_loaded_prompts();
+    // Six bytes each as JSON: 1.2 MB, more than one frame.
+    let huge = stored("tester", "huge", "\u{1}".repeat(200_000));
+    loaded.prompts.insert(huge.key.clone(), huge);
+    t.set_store_prompts(loaded);
+    let err = t
+        .call(
+            "config.prompt",
+            "test",
+            json!({"role": "tester", "action": "huge"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.TOO_LARGE"));
+    assert_eq!(err.code, tamma_core::ErrorCode::FrameTooLarge);
+    assert!(err.message.contains("tester/huge"), "names the prompt");
+    let list = ok(&t, "config.prompts", json!({}));
+    assert_eq!(find(&list, "tester", "huge")["size"], 200_000);
+}
+
+#[test]
+fn thousands_of_prompts_list_in_pages_under_a_quarter_frame_each() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let roles = role_prompts::KNOWN_WIRE_ROLES;
+    let mut loaded = LoadedPrompts::default();
+    for i in 0..3000 {
+        // Actions of the longest length a name may have (64 bytes), so the entries are as
+        // large as the store can make them.
+        let role = roles[i % roles.len()];
+        let action = format!("{i:04}-{}", "a".repeat(59));
+        let p = stored(role, &action, format!("Prompt {i}.\n"));
+        loaded.prompts.insert(p.key.clone(), p);
+    }
+    t.set_store_prompts(loaded);
+    let mut keys = Vec::new();
+    let (mut after, mut pages) = (None::<String>, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = ok(&t, "config.prompts", params);
+        pages += 1;
+        let entries = page["prompts"].to_string().len();
+        assert!(
+            entries <= tamma_core::MAX_FRAME_BYTES / 4,
+            "page {pages}: {entries} bytes"
+        );
+        assert!(
+            page.to_string().len() < tamma_core::MAX_FRAME_BYTES / 2,
+            "page {pages}"
+        );
+        keys.extend(
+            page["prompts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["key"].as_str().unwrap().to_owned()),
+        );
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!((keys.len(), unique.len()), (3000, 3000), "{pages} pages");
+    assert!(pages > 2, "{pages} pages");
+}
+
+fn store_layers(keys: &[&str]) -> Layers {
+    Layers {
+        builtin: keys
+            .iter()
+            .map(|k| (format!("roles/{k}"), format!("Prompt {k}.\n")))
+            .collect(),
+        ..Layers::default()
+    }
+}
+
+fn page_keys(l: &Layers, after: Option<&str>, budget: usize) -> (Vec<String>, Option<String>) {
+    let (page, next) = role_prompts::list_page(l, after, budget);
+    let keys = page
+        .iter()
+        .map(|e| e["key"].as_str().unwrap().to_owned())
+        .collect();
+    (keys, next)
+}
+
+#[test]
+fn a_page_holds_at_least_one_entry_and_names_the_next_page_by_its_last_key() {
+    let l = store_layers(&["tester/a", "tester/b", "tester/c"]);
+    // A budget below one entry still gives one entry a page.
+    let (keys, next) = page_keys(&l, None, 1);
+    assert_eq!(keys, ["roles/tester/a"]);
+    assert_eq!(next.as_deref(), Some("roles/tester/a"));
+    let (keys, next) = page_keys(&l, next.as_deref(), 1);
+    assert_eq!(keys, ["roles/tester/b"]);
+    let (keys, next) = page_keys(&l, next.as_deref(), 1);
+    assert_eq!((keys, next), (vec!["roles/tester/c".to_owned()], None));
+    // A budget that fits everything is one page.
+    let (keys, next) = page_keys(&l, None, usize::MAX);
+    assert_eq!((keys.len(), next), (3, None));
+}
+
+#[test]
+fn an_empty_store_or_a_cursor_past_the_last_key_is_an_empty_last_page() {
+    assert_eq!(page_keys(&Layers::default(), None, 1024), (vec![], None));
+    let l = store_layers(&["tester/a"]);
+    assert_eq!(page_keys(&l, Some("roles/tester/a"), 1024), (vec![], None));
+    assert_eq!(page_keys(&l, Some("zzz"), 1024), (vec![], None));
+}
+
+#[test]
+fn a_cursor_that_is_not_a_key_starts_after_where_it_would_sort() {
+    let l = store_layers(&["developer/a", "tester/a", "tester/c"]);
+    let (keys, next) = page_keys(&l, Some("roles/tester/b"), 1024);
+    assert_eq!((keys, next), (vec!["roles/tester/c".to_owned()], None));
+    let (keys, _) = page_keys(&l, Some("not a key"), 1024);
+    assert_eq!(keys.len(), 3, "it sorts before every key");
+}
+
+#[test]
+fn a_store_that_changes_between_pages_goes_on_after_the_cursor() {
+    let before = store_layers(&["tester/a", "tester/b", "tester/d"]);
+    let (keys, next) = page_keys(&before, None, 1);
+    assert_eq!(keys, ["roles/tester/a"]);
+    // The next page comes from a newer store: one key before the cursor and the cursor itself
+    // gone, one added after it.
+    let after = store_layers(&["developer/a", "tester/b", "tester/c", "tester/d"]);
+    let (keys, next) = page_keys(&after, next.as_deref(), usize::MAX);
+    assert_eq!(keys, ["roles/tester/b", "roles/tester/c", "roles/tester/d"]);
+    assert_eq!(next, None);
+}
+
+#[test]
+fn a_prompt_for_an_alias_role_answered_by_its_system_prompt_is_neither_listed_nor_sent() {
+    let fx = Fx::new();
+    let t = threads_with_store(&fx);
+    // `reviewer` is a Desktop name for `senior_developer`, which has no `write-notes`: the role's
+    // `_system` prompt would answer, which is not this file's text.
+    write(
+        &fx.home
+            .join("templates/prompts/roles/reviewer/write-notes.md"),
+        "Write the notes.\n",
+    );
+    // The file is in your layer (so the key is known) and resolving it falls back.
+    let mut l = builtin();
+    l.user.insert(
+        "roles/reviewer/write-notes".into(),
+        "Write the notes.\n".into(),
+    );
+    assert!(
+        role_prompts::resolve(&l, "reviewer", "write-notes")
+            .unwrap()
+            .system_fallback
+    );
+    assert!(role_prompts::detail(&l, "reviewer", "write-notes").is_none());
+    let list = ok(&t, "config.prompts", json!({}));
+    assert!(list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["action"] != "write-notes"));
+    assert_eq!(
+        err_code(
+            &t,
+            "config.prompt",
+            json!({"role": "reviewer", "action": "write-notes"})
+        ),
+        "PROMPT.UNKNOWN_ROLE_ACTION"
+    );
+}
+
+/// The first page carries the store's refused and downloading keys, which a signed index can
+/// make most of a frame: that page's entries get only what they leave, so the whole reply still
+/// fits. Without the cut the page would be the keys plus a full quarter frame of entries.
+#[test]
+fn the_first_page_gives_its_entries_only_what_the_store_keys_leave() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let roles = role_prompts::KNOWN_WIRE_ROLES;
+    let mut loaded = LoadedPrompts {
+        seq: Some(7),
+        ..LoadedPrompts::default()
+    };
+    // About 420 KB of entries: more than a quarter frame.
+    for i in 0..1000 {
+        let role = roles[i % roles.len()];
+        let p = stored(
+            role,
+            &format!("{i:04}-{}", "a".repeat(59)),
+            format!("Prompt {i}.\n"),
+        );
+        loaded.prompts.insert(p.key.clone(), p);
+    }
+    // About 900 KB of refused keys.
+    for i in 0..3600 {
+        loaded
+            .refused
+            .insert(format!("refused-{i:06}-{}", "r".repeat(240)));
+    }
+    loaded.listed = loaded.prompts.len() + loaded.refused.len();
+    t.set_store_prompts(loaded);
+
+    let first = ok(&t, "config.prompts", json!({}));
+    let keys = first["refused"].to_string().len();
+    assert!(keys > 880_000, "{keys} bytes of refused keys");
+    let entries = first["prompts"].to_string().len();
+    // The reply with its envelope, as the router frames it.
+    let bytes = json!({"jsonrpc": "2.0", "id": 1, "result": first})
+        .to_string()
+        .len()
+        + 1;
+    assert!(
+        bytes < tamma_core::MAX_FRAME_BYTES,
+        "page 1 is {bytes} bytes"
+    );
+    assert!(
+        entries < tamma_core::MAX_FRAME_BYTES / 4,
+        "page 1 has {entries} bytes of entries"
+    );
+    assert!(
+        entries > 0 && first["next_after"].is_string(),
+        "page 1 goes on"
+    );
+    // The next page is a full one: no keys, a quarter frame of entries.
+    let next = ok(&t, "config.prompts", json!({"after": first["next_after"]}));
+    assert!(next.get("refused").is_none());
+    assert!(
+        next["prompts"].to_string().len() > entries,
+        "page 2 carries more entries"
     );
 }

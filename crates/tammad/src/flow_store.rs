@@ -20,7 +20,8 @@ use std::time::Duration;
 use reqwest::{header, redirect, Client, Error as HttpError, Response, StatusCode};
 use tamma_core::act_own::{self, OwnAct, WebOutcome};
 use tamma_workflows::flow_store::{
-    built_in_keys, Chosen, FlowStore, Refused, Skipped, TrustedKey, CHANNELS, MAX_PROMPT_BYTES,
+    built_in_keys, log_refused_prompts, Chosen, FlowStore, Refused, RefusedPrompt, Skipped,
+    TrustedKey, CHANNELS, MAX_PROMPT_BYTES,
 };
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
 use tamma_workflows::shared_flows::Broken;
@@ -63,6 +64,62 @@ impl FlowStoreConfig {
             request_timeout: REQUEST_TIMEOUT,
         }
     }
+}
+
+/// What a daemon with `config` saved under `root` (`TAMMA_HOME/flows`), read as the daemon
+/// reads it, and the channel it is for. No network, and nothing is written.
+pub fn open_saved(
+    config: &FlowStoreConfig,
+    root: &std::path::Path,
+) -> Result<(FlowStore, &'static str), &'static str> {
+    let (source, channel) = Source::parse(&config.address)?;
+    let store = FlowStore::open(root, &source.name(), channel, config.keys.clone());
+    Ok((store, channel))
+}
+
+/// The client every request to the store goes through: the app's name and version as its
+/// `User-Agent` and nothing else about the person, no redirects, `request_timeout` a request.
+fn http_client(config: &FlowStoreConfig) -> Result<Client, HttpError> {
+    Client::builder()
+        .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
+        .redirect(redirect::Policy::none())
+        .timeout(config.request_timeout)
+        .build()
+}
+
+/// Why [`probe_index`] did not take the store's index. Safe to print: no address, no path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexProbe {
+    /// It came and is not one this app trusts (unsigned, another key, another store, ...): no
+    /// later check takes it either.
+    Refused(String),
+    /// It did not come, or could not be saved: a later check may still bring it.
+    NotTaken(String),
+}
+
+/// Asks for the index at `config`'s address now and checks it as a daemon's check does, saving
+/// it under `scratch` (a folder of its own, never a daemon's). Nothing else is fetched.
+pub async fn probe_index(config: &FlowStoreConfig, scratch: PathBuf) -> Result<(), IndexProbe> {
+    let (source, channel) =
+        Source::parse(&config.address).map_err(|r| IndexProbe::Refused(r.to_owned()))?;
+    let http = http_client(config).map_err(|_| IndexProbe::NotTaken("no HTTP client".into()))?;
+    let file = source
+        .get(&http, INDEX, MAX_INDEX_BYTES)
+        .await
+        .map_err(|e| match e {
+            Failed::Refused(r) => IndexProbe::Refused(r.to_string()),
+            other => IndexProbe::NotTaken(other.to_string()),
+        })?;
+    let (name, keys) = (source.name(), config.keys.clone());
+    blocking(move || {
+        FlowStore::open(&scratch, &name, channel, keys)
+            .take_index(&file.bytes, file.etag.as_deref())
+    })
+    .await
+    .map_err(|r| match r {
+        Refused::Save(_) => IndexProbe::NotTaken(r.to_string()),
+        _ => IndexProbe::Refused(r.to_string()),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,12 +405,7 @@ impl Flows {
                 return None;
             }
         };
-        let http = Client::builder()
-            .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
-            .redirect(redirect::Policy::none())
-            .timeout(config.request_timeout)
-            .build();
-        let http = match http {
+        let http = match http_client(config) {
             Ok(http) => http,
             Err(e) => {
                 tracing::error!(error = %e, "no HTTP client for the flow store; no flows");
@@ -519,6 +571,24 @@ impl Flows {
         for b in broken {
             tracing::warn!(flow = %b.id, reason = %b.reason, "a flow is off");
         }
+        let refused = self.prompts_not_logged(chosen);
+        if !refused.is_empty() {
+            log_refused_prompts(
+                &refused,
+                chosen.prompts.refused.len(),
+                chosen.prompts.listed,
+            );
+        }
+    }
+
+    /// The refused prompt entries this has not returned before, so an hourly check of the same
+    /// index does not log all of them again.
+    fn prompts_not_logged<'c>(&self, chosen: &'c Chosen) -> Vec<&'c RefusedPrompt> {
+        let mut logged = lock(&self.logged);
+        let refused = chosen.refused_prompts.iter();
+        refused
+            .filter(|r| logged.insert((format!("prompt {}", r.key), r.reason.code().to_owned())))
+            .collect()
     }
 
     /// The versions passed over and the flows that are off that this has not returned before.
