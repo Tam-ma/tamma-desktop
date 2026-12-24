@@ -2155,10 +2155,20 @@ impl DaemonExecutor {
         }
         drop(directive);
         let (status, token) = ran.map_err(|e| {
-            BrainClientError::Protocol(format!(
-                "coding child: {}",
-                e.stable_code().unwrap_or("DEVRUN.CHILD.FAILED")
-            ))
+            let code = e.stable_code().unwrap_or("DEVRUN.CHILD.FAILED");
+            // The cycle's cancel token is set (a cancel, a shutdown or a sign-out): a child that
+            // ended short with it (stopped before its row existed) ends the cycle cancelled, not
+            // failed. Its own code is still logged; any other code than the stop's at warn, as
+            // it may be a real error that came with the cancel.
+            if cancel.is_cancelled() {
+                if code == "DEVRUN.CHILD.STOPPED" {
+                    tracing::info!(error_code = code, "coding child stopped: cancel token set");
+                } else {
+                    tracing::warn!(error_code = code, "coding child failed: cancel token set");
+                }
+                return BrainClientError::Cancelled;
+            }
+            BrainClientError::Protocol(format!("coding child: {code}"))
         })?;
         let outcome = match status.as_str() {
             "completed" => ChildOutcome::Completed,
@@ -2495,7 +2505,24 @@ impl ExactCallExecutor for DaemonExecutor {
         child: tamma_brain_client::protocol::SubWorkflowSpawn,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
-        self.run_coding_child(child, cancel)
+        use tamma_brain_client::BrainClientError;
+        match self.run_coding_child(child, cancel) {
+            // The cycle's cancel token is set (a cancel, a shutdown or a sign-out) and the child
+            // did not run (its approval or worktree refused because of it): the cycle ends
+            // cancelled, not failed. The child's own errors are mapped where their code is known
+            // (`run_coding_child`). Any other code than the refusal's is logged at warn, as it
+            // may be a real error that came with the cancel.
+            Err(e) if cancel.is_cancelled() && !matches!(e, BrainClientError::Cancelled) => {
+                let code = e.stable_code();
+                if matches!(e, BrainClientError::NoWorkspace) {
+                    tracing::info!(error_code = %code, "coding child not started: cancel token set");
+                } else {
+                    tracing::warn!(error_code = %code, "coding child failed: cancel token set");
+                }
+                Err(BrainClientError::Cancelled)
+            }
+            other => other,
+        }
     }
 
     fn for_each_targets(
