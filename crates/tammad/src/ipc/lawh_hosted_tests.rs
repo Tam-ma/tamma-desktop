@@ -1228,3 +1228,31 @@ async fn signing_in_as_another_account_directly_closes_the_live_socket() {
     assert_eq!(live.snapshot().remote_tenant, None);
     stop.cancel();
 }
+
+/// #1116 review: hosted Lawh back online is a connection back. It says so once per return (the
+/// flow store is checked at once on it), never on a pass while already online.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coming_back_online_is_said_once_per_return() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    publish(&lawh);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    sync.on_online(Arc::new(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let said = || calls.load(std::sync::atomic::Ordering::SeqCst);
+    fx.mock.lock().unwrap().offline = true;
+    assert!(sync.run_once().await.is_err());
+    assert_eq!(said(), 0);
+    fx.mock.lock().unwrap().offline = false;
+    sync.run_once().await.unwrap();
+    assert_eq!(said(), 1);
+    sync.run_once().await.unwrap();
+    assert_eq!(said(), 1);
+    fx.mock.lock().unwrap().offline = true;
+    assert!(sync.run_once().await.is_err());
+    fx.mock.lock().unwrap().offline = false;
+    sync.run_once().await.unwrap();
+    assert_eq!(said(), 2);
+}

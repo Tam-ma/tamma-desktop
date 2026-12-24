@@ -531,6 +531,121 @@ fn an_etag_that_cannot_be_saved_or_dropped_does_not_fail_the_index() {
     );
 }
 
+/// `enabled: false` is the person's switch: a version under it that fails to load leaves the
+/// flow broken and still off, never back on the built-in path. Coding and debug read only
+/// "turned off" to refuse new work (`devrun_start`), as the explicit-off devruns test pins.
+#[test]
+fn a_flow_turned_off_whose_version_fails_to_load_stays_off() {
+    const CODING: &str = tamma_workflows::devruns::coding::LOCAL_WORKFLOW_ID;
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    p.add_bytes(CODING, "1.0.0", b"{".to_vec(), json!({"engine": ">=1"}));
+    p.payload["flows"][CODING]["enabled"] = json!(false);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert!(versions(&chosen).is_empty());
+    assert_eq!(
+        chosen.loaded.broken(CODING).unwrap().reason,
+        "this app can run none of its published versions"
+    );
+    assert!(chosen.loaded.is_turned_off(CODING));
+    assert_eq!(
+        chosen.loaded.turned_off,
+        BTreeSet::from([CODING.to_owned()])
+    );
+}
+
+/// `enabled` is read before anything else in an entry: an exact JSON `false` keeps the flow off
+/// even when the rest of its entry is unusable (its `active` is not listed, or a path is not the
+/// contract's). The string `"false"` is no switch: that entry is broken, and its switch is
+/// recorded as unreadable (`switch_unreadable`), never as turned off: no one turned it off.
+/// Coding and debug read that as held, like off (`garbled_switch`); every other flow is
+/// broken, so off already.
+#[test]
+fn an_unusable_entry_that_says_false_is_off_and_one_that_says_the_string_is_broken_and_unreadable()
+{
+    const CODING: &str = tamma_workflows::devruns::coding::LOCAL_WORKFLOW_ID;
+    const DEBUG: &str = tamma_workflows::devruns::debug::LOCAL_WORKFLOW_ID;
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::with(&[(CODING, "1.0.0"), (DEBUG, "1.0.0"), (ONE, "1.0.0")]);
+    let flows = &mut p.payload["flows"];
+    flows[CODING]["enabled"] = json!(false);
+    flows[CODING]["active"] = json!("9.0.0");
+    flows[DEBUG]["enabled"] = json!(false);
+    flows[DEBUG]["versions"]["1.0.0"]["path"] = json!("elsewhere.json");
+    flows[ONE]["enabled"] = json!("false");
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+    for id in [CODING, DEBUG, ONE] {
+        assert_eq!(
+            chosen.loaded.broken(id).unwrap().reason,
+            "its entry in the flow index is not usable",
+            "{id}"
+        );
+    }
+    assert_eq!(
+        chosen.loaded.turned_off,
+        BTreeSet::from([CODING.to_owned(), DEBUG.to_owned()])
+    );
+    assert_eq!(
+        chosen.loaded.switch_unreadable,
+        BTreeSet::from([ONE.to_owned()])
+    );
+}
+
+/// Main's ruling on #1116: a switch present but not a boolean (`"false"`, `"yes"`, `0`, `null`,
+/// an object) is unreadable, for coding and debug as for any flow. A missing `enabled` is on,
+/// and an entry broken in another way has a readable switch: neither is recorded. A valid
+/// switch published later clears it.
+#[test]
+fn garbled_switch() {
+    const UNUSABLE_ENTRY: &str = "its entry in the flow index is not usable";
+    const CODING: &str = tamma_workflows::devruns::coding::LOCAL_WORKFLOW_ID;
+    const DEBUG: &str = tamma_workflows::devruns::debug::LOCAL_WORKFLOW_ID;
+    for garbled in [
+        json!("false"),
+        json!("yes"),
+        json!(0),
+        json!(null),
+        json!({}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = Publisher::with(&[(CODING, "1.0.0"), (DEBUG, "1.0.0"), (ONE, "1.0.0")]);
+        p.payload["flows"][CODING]["enabled"] = garbled.clone();
+        // Broken another way, switch absent: not unreadable.
+        p.payload["flows"][DEBUG]["active"] = json!("9.0.0");
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), None).unwrap();
+        let chosen = fetch(&store, &p);
+        assert_eq!(
+            chosen.loaded.switch_unreadable,
+            BTreeSet::from([CODING.to_owned()]),
+            "{garbled}"
+        );
+        assert!(chosen.loaded.turned_off.is_empty(), "{garbled}");
+        assert_eq!(
+            chosen.loaded.broken(CODING).map(|b| b.reason.as_str()),
+            Some(UNUSABLE_ENTRY),
+            "{garbled}"
+        );
+        assert!(chosen.loaded.broken(DEBUG).is_some(), "{garbled}");
+
+        p.payload["seq"] = json!(p.payload["seq"].as_u64().unwrap() + 1);
+        p.payload["flows"][CODING]["enabled"] = json!(true);
+        store.take_index(&p.index(), None).unwrap();
+        let chosen = fetch(&store, &p);
+        assert!(chosen.loaded.switch_unreadable.is_empty(), "{garbled}");
+        // The entry is usable again (what its version loads as is another matter).
+        assert_ne!(
+            chosen.loaded.broken(CODING).map(|b| b.reason.as_str()),
+            Some(UNUSABLE_ENTRY),
+            "{garbled}"
+        );
+    }
+}
+
 #[test]
 fn a_version_that_is_not_text_gives_way_to_the_next_older_one() {
     let root = tempfile::tempdir().unwrap();
@@ -1078,6 +1193,88 @@ fn malformed_min_desktop_is_skipped_and_falls_back_to_active() {
         "{:?}",
         chosen.skipped
     );
+}
+
+/// `enabled`, the store's switch for a whole flow: `false` turns it off, `true` or none written
+/// is on, and anything else makes the entry unusable. Off is not broken: its version is still
+/// downloaded and loaded, a start runs nothing and says so, and the list shows why. Keys this
+/// app does not know yet are not read.
+#[test]
+fn a_flow_the_store_turns_off_is_kept_and_listed_but_never_started() {
+    const THREE: &str = "sample.three";
+    const FOUR: &str = "sample.four";
+    let root = tempfile::tempdir().unwrap();
+    let h = Harness::new();
+    let wf = h.open();
+    let folder = h.base.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+    let start = |id: &str| {
+        let ask = json!({"flow_id": id, "project_id": "proj", "trigger": "person-request"});
+        wf.shared_flow_run(ask, "local:test").unwrap()
+    };
+    let mut p = Publisher::with(&[
+        (ONE, "1.0.0"),
+        (TWO, "1.0.0"),
+        (THREE, "1.0.0"),
+        (FOUR, "1.0.0"),
+    ]);
+    p.payload["flows"][ONE]["enabled"] = json!(false);
+    p.payload["flows"][TWO]["enabled"] = json!(true);
+    p.payload["flows"][TWO]["added_later"] = json!({"any": "thing"});
+    p.payload["flows"][FOUR]["enabled"] = json!("false");
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert_eq!(
+        versions(&chosen),
+        ["sample.one@1.0.0", "sample.three@1.0.0", "sample.two@1.0.0"]
+    );
+    assert_eq!(chosen.loaded.turned_off, BTreeSet::from([ONE.to_owned()]));
+    assert!(chosen.loaded.broken(ONE).is_none());
+    assert_eq!(
+        chosen.loaded.broken(FOUR).unwrap().reason,
+        "its entry in the flow index is not usable"
+    );
+    wf.set_shared_flows(chosen.loaded);
+    assert_eq!(
+        start(ONE),
+        json!({"flow_id": ONE, "skipped": true, "reason": "flow_turned_off", "turned_off": ONE,
+               "why": "turned off in the flow store", "workflow_id": null})
+    );
+    for id in [TWO, THREE] {
+        let started = start(id);
+        assert_eq!(started["skipped"], false, "{id}: {started}");
+    }
+    let list = wf.workflow_list(json!({})).unwrap();
+    let listed: Vec<&str> = list["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert!(
+        !listed.contains(&ONE) && listed.contains(&TWO) && listed.contains(&THREE),
+        "{listed:?}"
+    );
+    assert_eq!(
+        list["unavailable"],
+        json!([
+            {"id": FOUR, "version": null, "reason": "flow_disabled",
+             "text": "its entry in the flow index is not usable"},
+            {"id": ONE, "version": "1.0.0", "reason": "flow_turned_off",
+             "text": "turned off in the flow store"},
+        ])
+    );
+    // Turned on again, the next start runs it.
+    p.payload["flows"][ONE]["enabled"] = json!(true);
+    let p = p.seq(6);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    assert!(chosen.loaded.turned_off.is_empty());
+    wf.set_shared_flows(chosen.loaded);
+    let started = start(ONE);
+    assert_eq!(started["skipped"], false, "{started}");
 }
 
 // Prompts. The live production index (seq 96, 2026-12-23) lists every prompt in the hashed form

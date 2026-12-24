@@ -203,7 +203,12 @@ pub struct HostedSync {
     epoch: std::sync::atomic::AtomicU64,
     state: Mutex<SyncState>,
     principal: Mutex<Option<String>>,
+    /// Called when a pass succeeds after none did ([`Self::on_online`]).
+    on_online: Mutex<Option<OnOnline>>,
 }
+
+/// What hosted Lawh calls once it is online again.
+type OnOnline = Arc<dyn Fn() + Send + Sync>;
 
 impl std::fmt::Debug for HostedSync {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -292,7 +297,15 @@ impl HostedSync {
             epoch: std::sync::atomic::AtomicU64::new(0),
             state: Mutex::new(SyncState::default()),
             principal: Mutex::new(None),
+            on_online: Mutex::new(None),
         }))
+    }
+
+    /// Calls `f` each time a pass succeeds after none did (at start, or after being offline).
+    pub(crate) fn on_online(&self, f: OnOnline) {
+        if let Ok(mut on) = self.on_online.lock() {
+            *on = Some(f);
+        }
     }
 
     /// Wakes the sync loop (a local change, a live hint, a reconnect).
@@ -657,11 +670,18 @@ impl HostedSync {
         };
         let out = self.pass(&principal, epoch, &account).await;
         match &out {
-            Ok(()) => self.set_state(|s| {
-                s.online = true;
-                s.last_sync_at = Some(now_ms());
-                s.last_error = None;
-            }),
+            Ok(()) => {
+                let was_online = self.snapshot().online;
+                self.set_state(|s| {
+                    s.online = true;
+                    s.last_sync_at = Some(now_ms());
+                    s.last_error = None;
+                });
+                let on_online = self.on_online.lock().ok().and_then(|on| on.clone());
+                if let (false, Some(f)) = (was_online, on_online) {
+                    f();
+                }
+            }
             Err(f) => {
                 let code = f.code();
                 if matches!(f, Fail::SignedOut | Fail::NotEnabled) {
