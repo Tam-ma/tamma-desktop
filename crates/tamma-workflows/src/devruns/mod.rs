@@ -505,7 +505,7 @@ impl DevBackend for LocalBackend {
         wait_id: &str,
         choice: &str,
         answer: Option<&str>,
-        _answered_by: Option<&str>,
+        answered_by: Option<&str>,
         now_ms: i64,
     ) -> Result<DevAdvance> {
         match self.kind {
@@ -521,8 +521,14 @@ impl DevBackend for LocalBackend {
             Kind::Coding => {
                 let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 match &s.pending {
+                    // Only the debug hand-off's answer can carry a root cause: the sender
+                    // decides, never the text.
                     Some(w) if w.wait_id == wait_id => {
-                        Self::advance_coding(&s.apply_human(Some(choice), answer, now_ms))
+                        Self::advance_coding(&if answered_by == Some(driver::HANDOFF) {
+                            s.apply_handoff(Some(choice), answer, now_ms)
+                        } else {
+                            s.apply_human(Some(choice), answer, now_ms)
+                        })
                     }
                     _ => Self::advance_coding(&s),
                 }

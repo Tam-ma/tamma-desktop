@@ -1540,6 +1540,8 @@ struct FakeBrain {
     active_calls: Mutex<Vec<Option<String>>>,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
     marks: Mutex<Vec<&'static str>>,
+    /// The deadline this server puts on its waits (none by default, as the cell's flows ask).
+    deadline: Mutex<Option<i64>>,
 }
 
 /// What the fake `/workflows/active` answers.
@@ -1628,6 +1630,7 @@ impl FakeBrain {
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
                 marks: Mutex::new(Vec::new()),
+                deadline: Mutex::new(None),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
@@ -1642,6 +1645,9 @@ impl FakeBrain {
             let marks = self.marks.lock().unwrap();
             for o in &mut w.options {
                 o.orchestrator = marks.contains(&o.id.as_str());
+            }
+            if let Some(at) = *self.deadline.lock().unwrap() {
+                w.expires_at_ms = Some(at);
             }
         }
         a
@@ -2028,6 +2034,104 @@ fn on_tamma_ai_the_orchestrator_answers_a_wait_with_no_deadline_only_as_its_mark
             .unwrap();
         }
     }
+}
+
+/// A deadline never widens who may answer: a Tamma AI wait with marked options takes the
+/// Orchestrator's answer only for a marked choice, with the deadline ahead and after it has
+/// passed. The refused answer reaches nothing, the run stays open on the person's card with
+/// its deadline shown, and the person still answers it.
+#[test]
+fn on_tamma_ai_a_deadline_does_not_let_the_orchestrator_pick_an_unmarked_choice() {
+    for deadline in [1_900_000_000_000_i64, 1] {
+        for (marks, accepted) in [
+            (vec![debug::CHOICE_PROCEED], false),
+            (vec![debug::CHOICE_ESCALATE], true),
+        ] {
+            let f = fx();
+            let (brains, sent) = FakeBrain::pair();
+            *brains[0].marks.lock().unwrap() = marks.clone();
+            *brains[0].deadline.lock().unwrap() = Some(deadline);
+            let (wf, id) = waiting_debug_on_brain(&f, &brains);
+            let r = get(&wf, &id);
+            assert_eq!(r["wait"]["expires_at_ms"], deadline, "{marks:?}: {r}");
+            let sent_before = sent.lock().unwrap().len();
+            let out = wf.devruns_answer_as_orchestrator_for_tests(json!({
+                "run_id": id, "wait_id": r["wait"]["wait_id"], "choice": debug::CHOICE_ESCALATE}));
+            let answered = sent.lock().unwrap()[sent_before..]
+                .iter()
+                .any(|s| s.contains(r#""answered_by":"orchestrator""#));
+            if accepted {
+                assert!(out.is_ok(), "{deadline} {marks:?}: {out:?}");
+                assert!(
+                    answered,
+                    "{deadline} {marks:?}: the answer did not reach Tamma AI"
+                );
+                continue;
+            }
+            assert!(out.is_err(), "{deadline} {marks:?}");
+            assert!(
+                !answered,
+                "{deadline} {marks:?}: a refused answer reached Tamma AI"
+            );
+            let still = get(&wf, &id);
+            assert_eq!(still["status"], "active", "{still}");
+            assert_eq!(still["waiting_for_you"], true, "{still}");
+            assert_eq!(still["wait"]["expires_at_ms"], deadline, "{still}");
+            wf.devruns_respond(
+                json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": debug::CHOICE_ESCALATE}),
+                "local:test",
+            )
+            .unwrap();
+            assert_eq!(get(&wf, &id)["answered_by"], "person");
+        }
+    }
+}
+
+/// Only the person ends a run: the Orchestrator's `abort` on its own run is refused, the run
+/// stays open and its question goes to the person, who may stop it.
+#[test]
+fn the_orchestrator_cannot_stop_its_own_run() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    orc_says(
+        &f,
+        "Stopping it.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "abort"}),
+        )],
+    );
+    orc_says(&f, "Could not.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert!(
+        out.to_string()
+            .contains("Only the person can cancel the run"),
+        "{out}"
+    );
+    let still = get(&wf, &id);
+    assert_eq!(still["status"], "active", "{still}");
+    assert_eq!(still["wait"]["reason_code"], debug::REPEATING, "{still}");
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.ANSWERED")
+        .iter()
+        .all(|e| e["runId"] != id.as_str()));
+    // The wake-up ended with the ask unsettled: the person has the card and may stop the run.
+    assert_eq!(still["waiting_for_you"], true, "{still}");
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": still["wait"]["wait_id"], "choice": "abort"}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["answered_by"], "person");
 }
 
 #[test]
@@ -5784,7 +5888,7 @@ fn turns_that_are_always_stopped_end_at_the_step_backstop() {
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
     assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::STEP_LIMIT_REACHED, "{r}");
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(
         question.contains(&format!("{steps} steps without finishing")),
@@ -6995,7 +7099,7 @@ fn green_that_passes(agent: &ScriptedDevAgent) {
 /// Skipped in coding, the program stays skipped in the debug hand-off: the person is not asked
 /// again (the debug run, blocked by it under another name, escalates), and every later turn of
 /// the chain is told to report its checks as n/a. The debug run ended without a root cause, so
-/// the coding run escalates with it instead of trying green again the same way (#roombook
+/// the coding run waits for the person instead of trying green again the same way (#roombook
 /// v0.1.51: green ⇄ debug went round for 2h18m after a debug run escalated).
 #[test]
 fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
@@ -7035,10 +7139,21 @@ fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
         child["outcome_code"],
         tamma_workflows::devruns::missing_tool::STILL_MISSING
     );
+    // No root cause: the hand-off does not stop the coding run, the person decides.
+    let coding_run = get(&wf, &coding_id);
+    assert_eq!(coding_run["status"], "active", "{coding_run}");
+    assert_eq!(coding_run["waiting_for_you"], true, "{coding_run}");
+    assert_eq!(coding_run["wait"]["reason_code"], coding::NEEDS_DEBUG);
+    let wait_id = coding_run["wait"]["wait_id"].clone();
+    wf.devruns_respond(
+        json!({"run_id": coding_id, "wait_id": wait_id, "choice": coding::CHOICE_ABORT}),
+        "local:test",
+    )
+    .unwrap();
+    let _ = wf.devrun_drive(&coding_id);
     let coding_run = get(&wf, &coding_id);
     assert_eq!(coding_run["status"], "escalated", "{coding_run}");
-    assert_eq!(coding_run["outcome_code"], coding::DEBUG_ESCALATED);
-    assert_eq!(coding_run["answered_by"], "debug_handoff");
+    assert_eq!(coding_run["answered_by"], "person");
     // The card says why the change was handed to debugging: here, the tests kept failing.
     assert_eq!(
         coding_run["summary"]["handoff_failure"], "tests_not_passing",
@@ -7836,6 +7951,84 @@ fn the_orchestrator_cannot_rerun_a_stopped_run_below_its_built_in_level() {
         )
         .unwrap();
     assert_eq!(open, 1, "the card is still the person's");
+}
+
+/// A wait held for the Orchestrator (or given to the person) blocks only its own run: an
+/// unrelated run starts and works meanwhile.
+#[test]
+fn a_held_wait_does_not_block_an_unrelated_run() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let held = red_that_repeats(&f, &work, &wf);
+    assert_eq!(get(&wf, &held)["held_for"], "orchestrator");
+    let before = f.agent.calls().len();
+    design_ok(&f.agent);
+    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = "wf-other".into();
+    let other = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&other).unwrap();
+    assert_ne!(other, held);
+    assert!(
+        f.agent.calls().len() > before,
+        "the unrelated run did no work while the other waited"
+    );
+    let still = get(&wf, &held);
+    assert_eq!(still["status"], "active", "{still}");
+    assert_eq!(still["held_for"], "orchestrator", "{still}");
+}
+
+/// Stopping a run from its stopped card ends the run: the Orchestrator's `reject` (or `stop`,
+/// `abort`) is refused even at the top of the dial, and the card stays the person's.
+#[test]
+fn the_orchestrator_cannot_stop_a_stopped_run_from_its_card_at_any_level() {
+    let f = fx();
+    let wf = f.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let work = orchestrators_run(&f, &wf);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO bookmarks(bookmark_id,workflow_id,generation,gate,subject_id,subject_revision,
+            attempt,request,response_schema,opened_at)
+         VALUES ('bm-stop',?1,1,'escalation','implement:devrun','dev-x',1,
+            '{\"devrun_id\":\"dev-x\"}','escalation-decision/v1','now')",
+        [&work],
+    )
+    .unwrap();
+    for choice in ["reject", "stop", "abort"] {
+        orc_says(
+            &f,
+            "Stopping it.",
+            vec![call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": choice, "note": "not worth it"}),
+            )],
+        );
+        orc_says(&f, "Only you can stop it.", vec![]);
+        let out = wf
+            .orc_chat(
+                json!({"text": "Stop it", "project_id": "proj"}),
+                "local:test",
+            )
+            .unwrap();
+        let result = &out["tool_results"][0];
+        assert_eq!(result["status"], "failed", "{choice}: {out}");
+        assert!(
+            out.to_string()
+                .contains("Only the person can stop this run"),
+            "{choice}: {out}"
+        );
+        let open: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM bookmarks WHERE bookmark_id = 'bm-stop' AND closed_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 1, "{choice}: the card is still the person's");
+    }
 }
 
 /// A held wait keeps its run working on Desktop: the work run's stage sub-thread is not
@@ -12838,8 +13031,11 @@ fn a_stuck_review_goes_to_the_orchestrator_and_its_direction_reaches_the_fix_and
     assert_eq!(d[0]["findings"][0]["id"], "sum-fp", "{}", d[0]);
 }
 
+/// Deferring a stuck review's work as tech debt (or recording a known issue) finishes it as
+/// done: only the person does that, whatever the finding. The Orchestrator's try is refused,
+/// the run stays open, and the person gets the card and may defer it.
 #[test]
-fn the_orchestrator_can_defer_a_stuck_review_as_tech_debt_with_its_reason() {
+fn the_orchestrator_cannot_accept_a_stuck_reviews_work_as_done() {
     let f = fx();
     let wf = f.open();
     let _woken = recording_waker(&wf);
@@ -12850,34 +13046,40 @@ fn the_orchestrator_can_defer_a_stuck_review_as_tech_debt_with_its_reason() {
     orc_says(
         &f,
         "Deferring it.",
-        vec![call(
-            "workflow.answer",
-            json!({"workflow_id": work, "choice": "tech_debt", "note": why}),
-        )],
+        vec![
+            call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "tech_debt", "note": why}),
+            ),
+            call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "known_issue", "note": why}),
+            ),
+        ],
     );
-    orc_says(&f, "Deferred as tech debt.", vec![]);
+    orc_says(&f, "Only the person can.", vec![]);
     let out = wf.orc_wake("proj", &message_id).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
-
-    let r = get(&wf, &id);
-    assert_eq!(r["status"], "completed", "{r}");
-    let c = &r["result"]["coding"];
-    assert_eq!(c["deferred_as"], "tech_debt", "{r}");
-    assert_eq!(c["fix_when"], "backlog");
-    assert_eq!(c["deferred_by"], "orchestrator");
-    assert_eq!(c["priority"], "p1");
-    assert_eq!(c["review_decision"]["reason"], why);
-    assert_eq!(c["review_decision"]["assessment"][0]["probability"], "rare");
-    assert_eq!(c["outcome"], "done_tech_debt", "{r}");
-    let d = resolved(&f, &id);
-    assert_eq!(
-        (
-            d[0]["decidedBy"].as_str(),
-            d[0]["decision"].as_str(),
-            d[0]["priority"].as_str()
-        ),
-        (Some("orchestrator"), Some("tech_debt"), Some("p1"))
+    for n in 0..2 {
+        assert_eq!(out["tool_results"][n]["status"], "failed", "{out}");
+    }
+    assert!(
+        out.to_string()
+            .contains("Only the person can accept this work as done"),
+        "{out}"
     );
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(resolved(&f, &id).is_empty());
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "tech_debt", "note": why}),
+        "local:test",
+    )
+    .unwrap();
+    let done = get(&wf, &id);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["result"]["coding"]["deferred_by"], "person", "{done}");
 }
 
 #[test]
@@ -12910,7 +13112,7 @@ fn a_critical_stuck_review_is_accepted_only_by_the_person() {
     assert!(
         out["tool_results"][0]
             .to_string()
-            .contains("only a person can accept"),
+            .contains("Only the person can accept"),
         "{out}"
     );
     assert!(resolved(&f, &id).is_empty());

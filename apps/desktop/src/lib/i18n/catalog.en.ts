@@ -2483,6 +2483,8 @@ export const en = {
   "devruns.status.no_root_cause": "Debugging — root cause still unconfirmed",
   "devruns.status.handedOff": "Debugging the change before continuing it",
   "devruns.status.repeating": "{name} — the same result keeps coming back: tell Tamma what to change, or stop",
+  "devruns.status.step_limit_reached": "{name} — it reached its step limit without finishing: tell Tamma what to change to go on, or stop",
+  "devruns.status.fix_rounds_reached": "{name} — the fix was sent back as many times as the run allows: tell Tamma what to change and it fixes again, or stop",
   "devruns.status.cannot_run_commands": "{name} — the agent cannot run commands",
   "devruns.status.missing_tool": "{name} — needs a program Tamma could not install: skip the checks that need it, use an alternative, or stop",
   "devruns.status.error": "Tamma will try again: {message}",

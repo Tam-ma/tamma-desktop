@@ -71,6 +71,9 @@ pub(crate) struct Ask<'a> {
     /// `[{id, text, options}]`.
     pub questions: Value,
     pub options: Vec<String>,
+    /// The options only the person may pick (ending the run, going past a cap): named to the
+    /// Orchestrator as such, never offered as its answer.
+    pub person_only: Vec<String>,
     /// What the person is told when the ask reaches them.
     pub note: &'a str,
     /// An escalation's card, created once the ask reaches the person.
@@ -156,10 +159,22 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
             "\nThe drafted requirements are attached below (and also readable via workflow.status under requirements.document). Review them against the person's request and answers before choosing approve or change.",
         );
     }
+    let yours: Vec<&str> = ask
+        .options
+        .iter()
+        .filter(|o| !ask.person_only.contains(o))
+        .map(String::as_str)
+        .collect();
+    if !ask.person_only.is_empty() {
+        text.push_str(&format!(
+            "\nOnly the person may choose {}: never answer with it. Try what you may first (a choice below, with a direction that changes the approach within the run's limits); give it to the person with workflow.ask_person only when that cannot settle it.",
+            ask.person_only.join(", ")
+        ));
+    }
     text.push_str(&format!(
         "\nAnswer it yourself with workflow.answer (workflow_id {wf_id}, choice one of [{options}], and assumptions [{{about, chose, keeps_existing, why, ask_id, changes}}] for each choice you make (with an answer or a change, never with approve), with ask_id set to the open question it answers and keeps_existing false when it changes what the system does today, or note with your guidance; answers [{{question_id, answer}}] only for the person's own words, passed on with person_message_id) whenever the request, the run's documents or your own knowledge settle it; the run goes on at once. When answering any detail the person did not specify, never invent extra blocking or rejection rules that narrow an explicit rule or rejection list in the original request. Only when a decision is genuinely the person's (a product choice only they can make), ask them in chat with chat.ask (passing structured questions and suggested options) and pass their answer on with workflow.answer, or give them the card with workflow.ask_person (workflow_id {wf_id}). Never tell the person to answer a card for you.",
         wf_id = wf.workflow_id,
-        options = ask.options.join(", ")
+        options = yours.join(", ")
     ));
     let draft_document = ask
         .draft_document
@@ -187,6 +202,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         "question": clip(ask.question),
         "questions": ask.questions,
         "options": ask.options,
+        "person_only": ask.person_only,
     });
     if let Some(doc) = draft_document {
         context["draft_document"] = json!(doc);
@@ -1286,7 +1302,8 @@ impl Workflows {
 
     /// `workflow.answer`: the Orchestrator answers a question one of its runs asks (see the
     /// module notes), as the Orchestrator. Args: `workflow_id`; optional `run_id`; `choice`
-    /// (one of the wait's choices; `request_revision` or `reject` for a stopped run's card);
+    /// (one of the wait's choices; `request_revision` for a stopped run's card, whose `reject`
+    /// is the person's);
     /// `answers` `[{question_id, answer}]`; `note` or `feedback` (guidance in its own words).
     /// `written`: what the person could see when they wrote the queued message this turn reads;
     /// it answers nothing put to them later ([`written_before`]).
@@ -1422,7 +1439,7 @@ impl Workflows {
     }
 
     /// The Orchestrator's decision on a stopped coding or debugging run's card: run it again
-    /// with its guidance (`request_revision`), or stop the work (`reject`).
+    /// with its guidance (`request_revision`). Stopping the work (`reject`) is the person's.
     fn answer_escalation(
         &self,
         workflow_id: &str,
@@ -1431,15 +1448,23 @@ impl Workflows {
         feedback: Option<String>,
         principal: &str,
     ) -> Result<Value> {
-        let choice =
-            match choice {
-                "request_revision" | "retry" | "revise" => "request_revision",
-                "reject" | "stop" | "abort" => "reject",
-                _ => return Err(WorkflowError::invalid(
-                    "For a stopped run, choose request_revision (with your guidance) or reject.",
-                )),
-            };
-        if choice == "request_revision" && feedback.is_none() {
+        match choice {
+            "request_revision" | "retry" | "revise" => {}
+            // Stopping the work ends the run: only the person does that, whatever the dial
+            // says (the same floor as `requirements::ENDS_RUN` on a run's own waits).
+            "reject" | "stop" | "abort" => {
+                return Err(WorkflowError::invalid(
+                    "Only the person can stop this run: give it to them with workflow.ask_person.",
+                ))
+            }
+            _ => {
+                return Err(WorkflowError::invalid(
+                    "For a stopped run, choose request_revision (with your guidance), or give it to the person with workflow.ask_person.",
+                ))
+            }
+        }
+        let choice = "request_revision";
+        if feedback.is_none() {
             return Err(WorkflowError::invalid(
                 "Say what the run should change (note) to run it again.",
             ));
