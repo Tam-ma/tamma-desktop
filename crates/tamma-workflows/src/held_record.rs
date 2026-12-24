@@ -333,10 +333,12 @@ impl HeldRecorder {
             return;
         }
         let weak = Arc::downgrade(store);
+        let rec = Arc::clone(&store.held);
         let spawned = std::thread::Builder::new()
             .name("tamma-held-record".into())
             .spawn(move || {
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer(&weak)));
+                let ran =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer(&weak, &rec)));
                 if ran.is_err() {
                     if let Some(store) = weak.upgrade() {
                         store.held.trouble.store(true, Ordering::Release);
@@ -475,20 +477,18 @@ impl Journal {
 /// The writer thread: journals and commits queued records in batches; on a storage failure,
 /// puts the store in trouble and tries again every [`RETRY`] (a probe write when nothing is
 /// queued) until a write succeeds; writes the runs' notes. Ends once the store is gone.
-fn writer(weak: &Weak<WorkflowStore>) {
-    let Some(path) = weak.upgrade().map(|s| s.held.journal_path.clone()) else {
-        return;
-    };
+///
+/// It waits on the recorder alone and holds the store only while it writes, so a store whose
+/// last user dropped it closes at once.
+fn writer(weak: &Weak<WorkflowStore>, rec: &Arc<HeldRecorder>) {
     let mut journal = Journal {
-        path,
+        path: rec.journal_path.clone(),
         file: None,
         append_failures: 0,
     };
     loop {
         // The next batch (cloned: it stays queued, and so findable, until it is written).
         let batch: Option<Vec<(HeldRecord, bool)>> = {
-            let Some(store) = weak.upgrade() else { return };
-            let rec = &store.held;
             let mut q = lock(&rec.queue);
             loop {
                 let owes_notes = {
@@ -517,14 +517,13 @@ fn writer(weak: &Weak<WorkflowStore>) {
                     .wait_timeout(q, Duration::from_millis(500))
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 q = g;
-                if weak.strong_count() <= 1 {
-                    // Only this thread's upgrade keeps the store alive: it is closing.
+                if weak.strong_count() == 0 {
+                    // The store is gone: nothing more to write.
                     return;
                 }
             }
         };
         let Some(store) = weak.upgrade() else { return };
-        let rec = &store.held;
 
         let written = match &batch {
             Some(batch) => {
@@ -636,6 +635,7 @@ fn writer(weak: &Weak<WorkflowStore>) {
         }
 
         tell(&store);
+        drop(store);
         if rec.in_trouble() {
             let q = lock(&rec.queue);
             let _ = rec.wake.wait_timeout(q, RETRY);

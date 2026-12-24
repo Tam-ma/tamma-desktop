@@ -314,7 +314,7 @@ pub(crate) struct WorkflowStore {
     #[cfg(feature = "test-fixtures")]
     durable_commits_for_tests: std::sync::atomic::AtomicU64,
     /// Held tool calls the rules allowed: answered first, recorded after (`held_record`).
-    pub(crate) held: crate::held_record::HeldRecorder,
+    pub(crate) held: Arc<crate::held_record::HeldRecorder>,
 }
 
 /// Outcome of a transaction body that can explicitly roll back without treating rollback as a
@@ -481,7 +481,7 @@ impl Workflows {
                 commit_delay_for_tests: Mutex::new(std::collections::VecDeque::new()),
                 #[cfg(feature = "test-fixtures")]
                 durable_commits_for_tests: std::sync::atomic::AtomicU64::new(0),
-                held: crate::held_record::HeldRecorder::new(&cfg.dir),
+                held: Arc::new(crate::held_record::HeldRecorder::new(&cfg.dir)),
             }),
             cfg,
             driving: Mutex::new(HashMap::new()),
@@ -1021,6 +1021,12 @@ impl Workflows {
 
     /// Delivers committed outbox events to the sink in commit order. Returns how many were
     /// delivered; stops at the first sink failure (retried on the next flush).
+    /// Waits (at most `within`) until every allowed held call's record is written, or storage
+    /// is failing. [`Self::flush`] waits a short, fixed time for them.
+    pub fn settle_held_records(&self, within: Duration) {
+        self.store.held.drain(within);
+    }
+
     pub fn flush(&self) -> usize {
         // Records of held calls the rules allowed are written first (bounded), so their
         // events go out with the rest.

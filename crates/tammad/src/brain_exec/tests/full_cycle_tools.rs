@@ -336,7 +336,9 @@ async fn brain_step_without_max_turns_forwards_none_so_no_turn_cap_is_passed() {
 }
 
 fn held_audit_payloads(w: &super::triage_run::World) -> Vec<Value> {
-    // A clear allow's record is written after the answer: let the writer catch up first.
+    // A clear allow's record is written after the answer: let the writer catch up first (with
+    // room for a loaded machine; flush alone waits only briefly).
+    w.wf.settle_held_records(std::time::Duration::from_secs(30));
     w.wf.flush();
     let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
     let mut stmt = conn
@@ -704,14 +706,28 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
         "multi-target patch touching CI file must use strictest level 70: {dec_patch:?}"
     );
 
+    // The allow's record is written after its answer, the refusals' before theirs: the outbox
+    // order need not be the calls' order, so the records are compared as a set.
     let held_audits = held_audit_payloads(&w);
-    assert_eq!(held_audits.len(), 3, "{held_audits:?}");
-    assert_eq!(held_audits[0]["actionKey"], "fs.write");
-    assert_eq!(held_audits[0]["level"], 25);
-    assert_eq!(held_audits[1]["actionKey"], "fs.write.ci");
-    assert_eq!(held_audits[1]["level"], 70);
-    assert_eq!(held_audits[2]["actionKey"], "fs.write.ci");
-    assert_eq!(held_audits[2]["level"], 70);
+    let mut seen: Vec<(String, u64)> = held_audits
+        .iter()
+        .map(|a| {
+            (
+                a["actionKey"].as_str().unwrap_or_default().to_owned(),
+                a["level"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("fs.write".to_owned(), 25),
+            ("fs.write.ci".to_owned(), 70),
+            ("fs.write.ci".to_owned(), 70),
+        ],
+        "{held_audits:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
