@@ -32,6 +32,10 @@ struct TextRunner {
     calls: Mutex<Vec<Vec<String>>>,
     /// Where each run ran, and whether red's test file was there then.
     cwds: Mutex<Vec<(PathBuf, bool)>>,
+    /// The next run leaves the checkout's git index unreadable ([`TextRunner::fix_index`]
+    /// puts it back), so the `git status` after it fails.
+    break_index: Mutex<bool>,
+    broken_index: Mutex<Option<(PathBuf, Vec<u8>)>>,
 }
 
 impl TextRunner {
@@ -40,7 +44,24 @@ impl TextRunner {
             queue: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
             cwds: Mutex::new(Vec::new()),
+            break_index: Mutex::new(false),
+            broken_index: Mutex::new(None),
         })
+    }
+
+    fn break_index_on_next_run(&self) {
+        *self.break_index.lock().unwrap() = true;
+    }
+
+    /// Puts back the index [`TextRunner::break_index_on_next_run`] broke.
+    fn fix_index(&self) {
+        let (path, bytes) = self
+            .broken_index
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a broken index");
+        std::fs::write(path, bytes).unwrap();
     }
 
     fn push(&self, code: i32, text: &str) {
@@ -63,6 +84,9 @@ impl CommandRunner for TextRunner {
             .lock()
             .unwrap()
             .push((cwd.to_path_buf(), cwd.join("tests/greet_test.rs").exists()));
+        if std::mem::take(&mut *self.break_index.lock().unwrap()) {
+            *self.broken_index.lock().unwrap() = Some(corrupt_index(cwd));
+        }
         let (code, text) = self.queue.lock().unwrap().pop_front().unwrap_or((
             Some(0),
             "test result: ok. 6 passed; 0 failed; 0 ignored".into(),
@@ -75,6 +99,15 @@ impl CommandRunner for TextRunner {
             report: None,
         }
     }
+}
+
+/// Writes over `repo`'s git index, so `git status` there fails; returns where it is and what it
+/// held.
+fn corrupt_index(repo: &Path) -> (PathBuf, Vec<u8>) {
+    let index = repo.join(".git/index");
+    let kept = std::fs::read(&index).unwrap();
+    std::fs::write(&index, b"not an index").unwrap();
+    (index, kept)
 }
 
 const PASS4: &str = "test result: ok. 4 passed; 0 failed; 0 ignored";
@@ -10115,6 +10148,139 @@ fn a_failed_status_at_start_never_turns_red_s_guard_off() {
         OLD_ICS
     );
     assert_eq!(get(&wf, &id)["status"], "completed");
+}
+
+/// The run stopped before `stage`'s model ran: Tamma could not read the working folder.
+fn assert_stopped_unread(f: &Fx, wf: &Workflows, id: &str, stage: &str) {
+    let r = get(wf, id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["phase"], "human", "{r}");
+    assert_eq!(
+        r["wait"]["reason_code"], "base_verification_unavailable",
+        "{r}"
+    );
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("could not read the state of the working folder")
+            && question.contains("Nothing was changed")
+            && !question.contains("were modified"),
+        "{question}"
+    );
+    assert_eq!(
+        f.agent.calls().iter().filter(|c| c.stage == stage).count(),
+        0,
+        "the model ran without a record"
+    );
+}
+
+/// #1158 re-check: `git status` fails at red's record (after the baseline test run). Red stops
+/// before its model with nothing saved; "Try again" records afresh, red adds only new tests,
+/// and green's weakened existing test is still refused and put back.
+#[test]
+fn a_failed_status_at_red_s_record_stops_before_red_and_try_again_goes_on() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(true); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Weakened.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", WEAKENED_ICS)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Fixed properly.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, BASELINE_OUT); // baseline, then the record fails
+    f.runner.push(0, BASELINE_OUT); // baseline again after "Try again"
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT); // green 1 (refused)
+    f.runner.push(0, PASS_OUT); // green 2
+    f.runner.push(0, PASS_OUT); // refactor
+    f.runner.push(0, PASS_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    f.runner.break_index_on_next_run();
+    wf.devrun_drive(&id).unwrap();
+    assert_stopped_unread(&f, &wf, &id, coding::RED);
+
+    f.runner.fix_index();
+    respond(&wf, &id, coding::CHOICE_RETRY);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed", "{}", get(&wf, &id));
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS
+    );
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .count();
+    assert_eq!(greens, 2, "green's weakened test was not refused");
+}
+
+/// #1158 re-check: `git status` fails at a direct fix's record, before green. Green stops before
+/// its model; "Try again" records afresh and a weakened existing test is still refused.
+#[test]
+fn a_failed_status_at_a_direct_fix_s_record_stops_before_green_and_try_again_goes_on() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(true); });\n";
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+    let wf = f.open();
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Weakened.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", WEAKENED_ICS)],
+    );
+    let mut spec = coding_spec(&f);
+    spec.direct_fix_reason = Some(coding::SENDBACK_PERSON_REVISION.into());
+    let id = wf.devrun_start(&spec).unwrap();
+    let (index, kept) = corrupt_index(&f.repo);
+    wf.devrun_drive(&id).unwrap();
+    assert_stopped_unread(&f, &wf, &id, coding::GREEN);
+
+    std::fs::write(index, kept).unwrap();
+    respond(&wf, &id, coding::CHOICE_RETRY);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS,
+        "the weakened test was kept"
+    );
+    assert_ne!(get(&wf, &id)["status"], "completed");
 }
 
 /// Round-3 Finding 2a: citing a valid but UNRELATED AC (AC-8 calendar colour) for an edit to the

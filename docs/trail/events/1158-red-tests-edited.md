@@ -45,6 +45,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
   - The flow's fallback listing is `git status`, as main had, plus `git diff --name-only <base> HEAD`, which is new: it finds a new test committed in the turn.
 
 - Its re-check at cdeda49f1 found that the incomplete record could turn the native guard off: red's own record only replaced it on a dirty tree, and `find_base_tracked_edits` skips every file an incomplete record does not hold. Red's record (and the direct-fix one) now always replaces it, and red stops if its own record is incomplete. A long refusal clips only the edits' summary, never the copies' ids.
+- Its next check at a1303398c found the same hole one step later: a `git status` that failed at red's record (or a one-session run's, or a direct fix's) left the guard off for green, and the new stop could not be recovered from. Now the step stops before its model with nothing saved, so "Try again" records afresh, and `find_base_tracked_edits` refuses (never skips) an edit to a test an incomplete record does not hold.
 
 ## What we learned
 - Putting a whole file back to undo a test edit also undoes the product code beside the test. Restore only what the refusal is about, or leave the file and keep refusing.
@@ -58,6 +59,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - A guard that skips what it cannot read is a guard that is off. Fail closed.
 - A stricter way to read git that refuses some checkouts needs the old way as its fallback. Otherwise those checkouts fail every check, for good.
 - A note the person needs belongs in the step's own record, not only in a channel the run may not write to.
+- A stop that saves half its work can't be retried. Save nothing, so "Try again" starts clean.
 
 ## Open
 - Runs on Tamma AI are not covered: #1176.
@@ -68,3 +70,4 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - If Tamma restarts in the middle of a read-only step's turn, what the turn wrote is not checked as a read-only step's edit after the restart. Filed separately, with the two builders of the no-base stop.
 - The snapshot's copies are unreferenced git objects. A `git gc --prune=now` mid-run would leave every check `floor_unavailable`.
 - Verify's new-test proof runs a base checkout on every verify that has new tests, cache hit or not. It could be cached by worktree fingerprint later.
+- A flow run records only at its start: if one changed file could not be kept then, its editing checks cannot run for the rest of the run (`floor_unavailable`).

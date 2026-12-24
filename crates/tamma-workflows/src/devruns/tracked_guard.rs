@@ -1923,8 +1923,11 @@ fn replace_exact_block(haystack: &str, base_block: &str, now_block: &str) -> Opt
 }
 
 /// Finds all base-tracked test files or tracked test helpers whose pre-existing tests, shared
-/// scaffolding, or helper code differ from the pre-run baseline (`snapshot`, falling back to
-/// `base` only when `!snapshot_incomplete`), using ONE batched `git cat-file --batch` call.
+/// scaffolding, or helper code differ from the pre-run baseline (`snapshot`, else `base`), using
+/// ONE batched `git cat-file --batch` call. With `snapshot_incomplete`, a file the snapshot does
+/// not hold may have been changed before the run: one that is as at `base` is unchanged either
+/// way, and one that differs is an `Err` (its state before the run cannot be told), never
+/// skipped.
 /// Symlinks whose target is unchanged are preserved without false diffs; symlinks overwritten
 /// with regular files or changed targets ARE reported so they can be restored as symlinks.
 pub(crate) fn find_base_tracked_edits(
@@ -1951,6 +1954,8 @@ pub(crate) fn find_base_tracked_edits(
     let mut specs = Vec::new();
     let mut expected_file_blobs: BTreeSet<String> = BTreeSet::new();
     let mut symlink_baselines: BTreeMap<String, String> = BTreeMap::new();
+    // Compared with `base` though the incomplete snapshot may have missed them.
+    let mut unknown_before: BTreeSet<&str> = BTreeSet::new();
     for path in tracked_paths {
         if let Some(snap_val) = snap_map.get(path.as_str()) {
             match snap_val {
@@ -1964,7 +1969,10 @@ pub(crate) fn find_base_tracked_edits(
                 }
                 None => {}
             }
-        } else if !snapshot_incomplete {
+        } else {
+            if snapshot_incomplete {
+                unknown_before.insert(path.as_str());
+            }
             if let Some((mode, oid)) = base_tree.get(path) {
                 if mode == "120000" {
                     specs.push((format!("__sym__:{path}"), oid.clone()));
@@ -2019,6 +2027,15 @@ pub(crate) fn find_base_tracked_edits(
         if diff.is_existing_modified() {
             edits.push(diff);
         }
+    }
+    if let Some(e) = edits
+        .iter()
+        .find(|e| unknown_before.contains(e.path.as_str()))
+    {
+        return Err(format!(
+            "the record of the files before the run is incomplete, so Tamma cannot tell whether `{}` was changed before the run",
+            e.path
+        ));
     }
     Ok(edits)
 }

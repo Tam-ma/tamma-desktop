@@ -3075,7 +3075,8 @@ pub fn changed_paths_since(git: &tamma_git::Git, root: &Path, base: &str) -> Opt
         .into_iter()
         .map(|(p, _)| p)
         .collect();
-    // Two commits' trees: a partial clone has them, so no missing object is ever fetched.
+    // Two commits' trees, never fetched: a blob-less partial clone has them; in a treeless one
+    // the diff cannot read them, fails, and the check fails closed.
     let committed = git
         .cmd(root)
         .env("GIT_NO_LAZY_FETCH", "1")

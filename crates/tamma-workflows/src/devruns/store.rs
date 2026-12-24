@@ -693,6 +693,10 @@ pub struct Facts {
     /// version started has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pre_run_recorded: bool,
+    /// Where the copy of each file the last refusal put back is kept (`<file>: git cat-file -p
+    /// <id>`, or a link's target): the whole list, which the step's note may count instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub put_back_copies: Vec<String>,
     /// Transient escalation reason when a changed existing tracked test cannot be verified
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]

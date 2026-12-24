@@ -726,6 +726,49 @@ fn a_check_that_cannot_run_leaves_the_refusal_standing() {
     r.assert_refused();
 }
 
+/// #1158 re-check: a run an earlier version saved with an incomplete record, whose green then
+/// weakens a test the record does not hold. Its state before the run cannot be told, so the
+/// edit never passes; the run waits for the person, who can stop it.
+#[test]
+fn an_incomplete_record_never_passes_an_edited_test_and_the_run_can_be_stopped() {
+    let weakened = "const test = require('node:test');\ntest('base_0', () => {});\n";
+    let r = staged(
+        &[],
+        |facts, _| {
+            facts["base_tracked_snapshot_incomplete"] = json!(true);
+        },
+        &[(SOURCE_FILE, SOURCE_CHANGED), (TRACKED_TESTS[0], weakened)],
+    );
+    assert_ne!(r.status.as_deref(), Some("completed"));
+    let wf = r.h.open();
+    let run = wf.devruns_get(json!({"run_id": r.id})).unwrap();
+    assert_eq!(run["phase"], "human", "{run}");
+    assert_eq!(
+        run["wait"]["reason_code"], "base_verification_unavailable",
+        "{run}"
+    );
+    let ids: Vec<&str> = run["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [coding::CHOICE_RETRY, coding::CHOICE_ABORT], "{run}");
+    let question = run["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("put nothing back") && !question.contains("restored"),
+        "{question}"
+    );
+    wf.devruns_respond(
+        json!({"run_id": r.id, "wait_id": run["wait"]["wait_id"], "choice": coding::CHOICE_ABORT}),
+        "local:test",
+    )
+    .unwrap();
+    let _ = wf.devrun_drive(&r.id);
+    let after = wf.devruns_get(json!({"run_id": r.id})).unwrap();
+    assert_ne!(after["status"], "active", "{after}");
+}
+
 /// A symlink where a guarded file was, even to a file with the same content, is never read
 /// as unchanged.
 #[cfg(unix)]
