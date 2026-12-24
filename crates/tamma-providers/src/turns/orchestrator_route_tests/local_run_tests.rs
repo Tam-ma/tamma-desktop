@@ -879,6 +879,20 @@ fn an_apps_own_setting_does_not_make_its_local_run_ask() {
         }
     }
     assert!(wrong.is_empty(), "wrong: {wrong:#?}");
+    // In front of anything but a local run it is read as any other name is.
+    let run = Run::new();
+    run.judged_by(FakeJudge::new(LOCAL_RUN), Duration::from_secs(60));
+    for (i, (command, action)) in [
+        ("mkdir data/new", "fs.write"),
+        ("DATA_FILE=data/v.json mkdir data/new", "shell.run"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = bash(&format!("other-{i}"), command);
+        let (_, _, a) = ask_in(&run, &format!("wf-other-{i}"), "implement", true, &req);
+        assert_eq!(a["actionId"], action, "{command}: {a}");
+    }
 }
 
 /// A dependency's program is never read by its body or its name. A dependency can change outside
