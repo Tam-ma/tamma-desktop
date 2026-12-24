@@ -2255,8 +2255,9 @@ mod open_point_regression {
     /// #1109 review (Fable, High 1): the writer links a new point to a question the person
     /// answered (here wrongly). The answer does not settle it: the point becomes Tamma's
     /// assumption, stated with the answer it rests on, and may change existing behaviour, so
-    /// the approval stays with the person. A link to a question nobody answered, or one only
-    /// passed on for them, leaves the point open.
+    /// the approval stays with the person. A link to a question the Orchestrator answered, one
+    /// only passed on for the person, or one whose round does not say who gave it (#1109 Fable
+    /// LOW 6), leaves the point open.
     #[test]
     fn a_point_linked_to_an_answered_question_is_tammas_assumption_never_the_persons_answer() {
         let q = |id: &str, text: &str| ReqQuestion {
@@ -2282,11 +2283,17 @@ mod open_point_regression {
                 ),
                 q("r1q2", "Which calendar client?"),
                 q("r1q3", "Which time zone?"),
+                q("r1q4", "Which day does the week start on?"),
             ],
             answers: vec![
                 round(crate::orc::asks::PERSON, false, "r1q1", "Allow them"),
                 round(crate::orc::asks::BY, false, "r1q2", "Outlook"),
                 round(crate::orc::asks::PERSON, true, "r1q3", "UTC"),
+                // A round kept before rounds named their author: not known to be the person's.
+                AnswerRound {
+                    by: None,
+                    ..round(crate::orc::asks::PERSON, false, "r1q4", "Monday")
+                },
             ],
             ..Default::default()
         };
@@ -2299,13 +2306,14 @@ mod open_point_regression {
                     {"point": purge, "restates": "r1q1"},
                     {"point": "Which client shows the feed?", "restates": "r1q2"},
                     {"point": "Which zone do times show in?", "restates": "r1q3"},
+                    {"point": "When does the booking week begin?", "restates": "r1q4"},
                 ],
             }),
         );
         let doc = output.document.expect("a document");
         let open = open_points(&doc);
         assert!(!open.iter().any(|p| p == purge), "case=open");
-        assert_eq!(open.len(), 2, "case=open_count");
+        assert_eq!(open.len(), 3, "case=open_count");
         let assumed = output.assumptions.expect("the document's assumptions");
         let linked: Vec<_> = assumed
             .into_iter()

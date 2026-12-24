@@ -2305,8 +2305,12 @@ fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0]["text"], "ok");
     assert_eq!(events(&h, "REQUIREMENTS.ROUTE.ASKED").len(), 1);
-    // The one written with the document in view did approve it.
-    assert_eq!(get(&wf, &run)["status"], "completed");
+    // The one written with the document in view comes after a message still held behind the
+    // "where does this go?" card, which may be a change the person waits on (#1109 Fable M2
+    // ruling): it approves nothing, and the card stays with the person.
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active");
+    assert_eq!(r["waiting_for_you"], true, "the card stays");
 }
 
 /// What the person could see now, as the queue tells it to an edit box that opens.
@@ -9029,9 +9033,6 @@ enum RoundBy {
     WholeRound,
     /// The person in chat; the Orchestrator passes the reply on with its reading of it.
     Relayed,
-    /// The person on the card, stored without who gave the round (as written before rounds
-    /// said so).
-    Unrecorded,
 }
 
 /// The s1 roombook run up to the open-points card: the person answers the round (`answer` for
@@ -9153,7 +9154,7 @@ fn roombook_open_points_written(
         tamma_says(&h, "Passed on.", vec![]);
     };
     match by {
-        RoundBy::Card | RoundBy::Unrecorded => {
+        RoundBy::Card => {
             wf.requirements_respond(
                 json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
                 "local:test",
@@ -9201,25 +9202,6 @@ fn roombook_open_points_written(
             // The person's own words go on with the round.
             assert!(model.last_prompt("incorporate").contains(LEFT_TO_TAMMA));
         }
-    }
-    if by == RoundBy::Unrecorded {
-        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-        let rounds: String = db
-            .query_row(
-                "SELECT answers FROM requirements_data WHERE run_id = ?1",
-                [&run],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let mut rounds: Value = serde_json::from_str(&rounds).unwrap();
-        for round in rounds.as_array_mut().unwrap() {
-            round.as_object_mut().unwrap().remove("by");
-        }
-        db.execute(
-            "UPDATE requirements_data SET answers = ?2 WHERE run_id = ?1",
-            rusqlite::params![run, rounds.to_string()],
-        )
-        .unwrap();
     }
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve");
@@ -9305,15 +9287,6 @@ fn linked_open_points_stay_open_after_answers_that_are_not_the_persons_own() {
     let left = |_: &str| Some(LEFT_TO_TAMMA);
     asks_both_linked_points(&roombook_open_points(RoundBy::Orchestrator, left));
     asks_both_linked_points(&roombook_open_points(RoundBy::WholeRound, left));
-}
-
-/// #1109 review (Fable, LOW 6): a round that does not say who gave it settles nothing, even
-/// the person's own card answers stored before rounds said so: the card asks both points.
-#[test]
-fn a_round_that_does_not_say_who_gave_it_settles_nothing() {
-    asks_both_linked_points(&roombook_open_points(RoundBy::Unrecorded, |_| {
-        Some(LEFT_TO_TAMMA)
-    }));
 }
 
 /// #1109 review: when the Orchestrator passes the person's chat reply on, the per-question
