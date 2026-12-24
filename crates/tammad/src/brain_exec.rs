@@ -2647,6 +2647,28 @@ impl ExactCallExecutor for DaemonExecutor {
             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 
+    fn settle_hash_lock(
+        &self,
+        run_id: &str,
+        name: &str,
+        succeeded: bool,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(());
+        };
+        w.settle_hash_lock(wf, run_id, name, succeeded)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn drop_hash_locks(&self, run_id: &str) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        if let Err(e) = w.drop_hash_locks(wf, run_id) {
+            tracing::warn!(run_id, error = %e, "could not drop the ended run's hash locks");
+        }
+    }
+
     fn hash_lock(&self, run_id: &str, name: &str) -> Option<tamma_brain_client::SavedRow> {
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return None;

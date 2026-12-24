@@ -489,8 +489,21 @@ async fn drive_after_a_restart(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lock_outlives_its_driver_and_a_new_driver_runs_the_matching_step() {
     let w = world().await;
+    let wf = w.wf.clone();
+    let mut at_the_stop = None;
     let (outcome, receipts, drafted) =
-        approve_after_a_restart(&w, "acme/ledger#26", |_, _| {}).await;
+        approve_after_a_restart(&w, "acme/ledger#26", |run_id, row| {
+            let kept = wf.hash_lock(&row.workflow_id, run_id, "proposal").unwrap();
+            assert!(kept.is_some(), "a run that stopped with Tamma keeps it");
+            at_the_stop = Some((run_id.to_owned(), row.workflow_id.clone()));
+        })
+        .await;
+    let (run_id, workflow_id) = at_the_stop.unwrap();
+    assert_eq!(
+        w.wf.hash_lock(&workflow_id, &run_id, "proposal").unwrap(),
+        None,
+        "the run ended"
+    );
     assert_eq!(outcome.status(), "completed", "{outcome:?} {receipts:?}");
     assert_eq!(receipts.len(), 2, "{receipts:?}");
     assert_eq!(receipts[1]["status"], "succeeded", "{receipts:?}");

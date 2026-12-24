@@ -10,7 +10,8 @@
 //! * a repair turn on a `match` step rechecks the hash first;
 //! * a step gets one repair turn in all (unless its flow names another number), and any
 //!   report that does not fit makes the step's report invalid and stops its later calls;
-//! * so does saved output that cannot be hashed for the report or for the lock;
+//! * so does saved output that cannot be hashed for the report or for the lock, and a lock that
+//!   cannot be kept; a step that fails after it locked takes the lock back;
 //! * a review the executor sends back keeps the progress it computed, for the cell to route on.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -23,9 +24,9 @@ use serde_json::{json, Value};
 use tamma_brain_client::mock::{CatalogStage, MockBrain};
 use tamma_brain_client::protocol::{ActionOutcome, DocumentKind, ExactCall, StepDirective};
 use tamma_brain_client::{
-    Artifact, BrainConfig, BrainResult, BrainService, CallOutcome, CallStatus, ConfigureParams,
-    ExactCallExecutor, LocalStageOutput, RegisterParams, ReportValue, RetryPolicy, RunStartParams,
-    SavedRow, StepContext,
+    Artifact, BrainClientError, BrainConfig, BrainResult, BrainService, CallOutcome, CallStatus,
+    ConfigureParams, ExactCallExecutor, LocalStageOutput, RegisterParams, ReportValue, RetryPolicy,
+    RunStartParams, SavedRow, StepContext,
 };
 use zeroize::Zeroizing;
 
@@ -57,6 +58,13 @@ struct Scripted {
     reads_script: Mutex<HashMap<String, Vec<String>>>,
     reads: Mutex<HashMap<String, usize>>,
     locks: Mutex<HashMap<(String, String), SavedRow>>,
+    /// The store refuses every lock.
+    refuses_locks: bool,
+    /// How each step that locked ended, and each run whose locks went.
+    settled: Mutex<Vec<bool>>,
+    ended: Mutex<Vec<String>>,
+    /// The `git_action` that fails.
+    failing_git: Option<&'static str>,
     on_turn: Mutex<Option<OnTurn>>,
     calls: Mutex<usize>,
     /// The key of every `git_action`, in order. Each one is done.
@@ -101,6 +109,9 @@ impl ExactCallExecutor for Scripted {
         let stage = ctx.directive.stage_id.clone();
         if let ExactCall::GitAction { action_key, .. } = call {
             self.git_actions.lock().unwrap().push(action_key.clone());
+            if self.failing_git == Some(action_key.as_str()) {
+                return CallOutcome::failed("git_action.failed");
+            }
             return CallOutcome {
                 action_outcome: Some(ActionOutcome::Done),
                 ..Default::default()
@@ -190,7 +201,19 @@ impl ExactCallExecutor for Scripted {
         }
     }
 
+    fn settle_hash_lock(&self, _run_id: &str, _name: &str, succeeded: bool) -> BrainResult<()> {
+        self.settled.lock().unwrap().push(succeeded);
+        Ok(())
+    }
+
+    fn drop_hash_locks(&self, run_id: &str) {
+        self.ended.lock().unwrap().push(run_id.to_owned());
+    }
+
     fn keep_hash_lock(&self, run_id: &str, name: &str, row: &SavedRow) -> BrainResult<()> {
+        if self.refuses_locks {
+            return Err(BrainClientError::Local("no store".into()));
+        }
         self.locks
             .lock()
             .unwrap()
@@ -466,7 +489,9 @@ async fn a_step_gets_one_repair_turn_in_all_and_any_invalid_report_spoils_it() {
     let (result, receipts) = run(two_turns(), exec.clone()).await;
     assert_eq!(exec.turns().len(), 2, "{:?}", exec.stages());
     assert_eq!(result["status"], "escalated", "{result}");
-    assert!(result.to_string().contains("output_invalid"), "{result}");
+    // A step whose later call did not run failed, and its receipt says why.
+    assert_eq!(receipts[0]["status"], "failed", "{receipts:?}");
+    assert_eq!(receipts[0]["notes"], "output_invalid", "{receipts:?}");
     assert!(receipts[0].get("report").is_none(), "{receipts:?}");
 }
 
@@ -772,7 +797,7 @@ async fn output_that_cannot_be_hashed_stops_the_steps_later_calls() {
             }
 
             // Kept whole, the step goes on, and reports the hash of what the turn saved.
-            let exec = Scripted::replying(&[reply.clone()]);
+            let exec = Scripted::replying(std::slice::from_ref(&reply));
             let (result, receipts) = run(flow(), exec.clone()).await;
             assert_eq!(result["status"], "completed", "{case}: {result}");
             assert_eq!(*exec.git_actions.lock().unwrap(), ["commit", "push"]);
@@ -788,4 +813,58 @@ async fn output_that_cannot_be_hashed_stops_the_steps_later_calls() {
             }
         }
     }
+}
+
+/// The lock is kept before the step's later calls: a store that refuses it means no commit and no
+/// push, as own calls or as `after_calls`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_that_cannot_be_kept_stops_the_steps_later_calls() {
+    for after in [0, 2] {
+        let exec = Arc::new(Scripted {
+            replies: Mutex::new(["the plan".to_owned()].into()),
+            refuses_locks: true,
+            ..Default::default()
+        });
+        let (result, receipts) = run(locking_then_git(after), exec.clone()).await;
+        assert!(exec.git_actions.lock().unwrap().is_empty(), "after {after}");
+        assert_eq!(receipts[0]["status"], "failed", "{receipts:?}");
+        assert_eq!(receipts[0]["notes"], "hash_missing", "{receipts:?}");
+        assert!(receipts[0].get("hashes").is_none(), "{receipts:?}");
+        assert!(exec.settled.lock().unwrap().is_empty(), "nothing to undo");
+        assert_ne!(result["status"], "completed", "{result}");
+    }
+}
+
+/// A later call that fails takes the lock back. However the run ends, its locks go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_step_locks_nothing_and_a_run_that_ended_keeps_no_locks() {
+    for after in [0, 2] {
+        for failing_git in [None, Some("push")] {
+            let exec = Arc::new(Scripted {
+                replies: Mutex::new(["the plan".to_owned()].into()),
+                failing_git,
+                ..Default::default()
+            });
+            let (result, receipts) = run(locking_then_git(after), exec.clone()).await;
+            let case = format!("after {after}, failing {failing_git:?}");
+            let works = failing_git.is_none();
+            assert_eq!(*exec.git_actions.lock().unwrap(), ["commit", "push"]);
+            assert_eq!(*exec.settled.lock().unwrap(), [works], "{case}");
+            assert_eq!(receipts[0].get("hashes").is_some(), works, "{case}");
+            assert_eq!(result["status"] == "completed", works, "{case}: {result}");
+            assert_eq!(exec.ended.lock().unwrap().len(), 1, "{case}");
+        }
+    }
+}
+
+/// `[turn, commit, push]` that locks the turn's output, with the last `after` as `after_calls`.
+fn locking_then_git(after: u32) -> Vec<CatalogStage> {
+    let git = |key: &str| json!({"type": "git_action", "action_key": key});
+    let mut extra = json!({
+        "exact_calls": [turn(), git("commit"), git("push")], "hash": {"lock": "proposal"},
+    });
+    if after > 0 {
+        extra["after_calls"] = json!(after);
+    }
+    vec![CatalogStage::Step(Box::new(step("draft", extra)))]
 }
