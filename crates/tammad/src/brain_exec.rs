@@ -4497,9 +4497,22 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             Some(workflow.clone()),
             self.agent_pids.clone(),
         ));
-        let context = handoff
+        // Every start sends its thread's opaque run context; only the hand-off is pinned to the
+        // full Brain. Without the workflow service, the client makes a context of its own.
+        // A context that cannot be made fails the start: the hand-off never goes out unpinned
+        // and a start never goes out with another context than its retry would.
+        let handoff_context = handoff
             .as_ref()
-            .and_then(|h| crate::brain_requirements::handoff_context(&self.service, &h.context));
+            .map(|h| crate::brain_requirements::start_context(&self.service, &h.context))
+            .transpose()?;
+        let thread_context = match (&handoff_context, &workflows) {
+            (None, Some(w)) => Some(crate::brain_requirements::start_context(
+                &self.service,
+                &w.cloud_run_context(workflow)?,
+            )?),
+            // Without the workflow service (own context): goes with the dead chain in #1123.
+            _ => None,
+        };
         let cached_dc = self
             .service
             .cached_workflow_catalog()
@@ -4523,23 +4536,32 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                             ));
                         }
                     }
+                    // A continuation replaces the run the row was bound to when it started.
+                    let replaces = wf_clone
+                        .outputs
+                        .get("cloud_binding")
+                        .and_then(|b| b["run_id"].as_str());
                     w.bind_cloud_workflow_run(
                         &wf_clone.workflow_id,
                         &playbook_owned,
                         run_id,
                         effective_dc,
+                        replaces,
                     )
                     .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))
                 }) as tamma_brain_client::service::RunStartedObserver
             });
-        let run = match context {
+        let run = match handoff_context {
             Some(ctx) => self.runtime.block_on(
                 self.service
                     .run_in_context_gated(params, ctx, exec, on_started),
             ),
-            None => self
-                .runtime
-                .block_on(self.service.run_from_chat_gated(params, exec, on_started)),
+            None => self.runtime.block_on(self.service.run_from_chat_gated(
+                params,
+                thread_context,
+                exec,
+                on_started,
+            )),
         }
         .map_err(|e| match &e {
             tamma_brain_client::BrainClientError::Local(msg) if msg == "TEST_COMMAND.REQUIRED" => {
@@ -8881,6 +8903,7 @@ mod tests {
     }
 
     mod check_results;
+    mod continuation_bind;
     mod engine9_fill_open_wait;
     mod file_issue_run;
     mod full_cycle_tools;

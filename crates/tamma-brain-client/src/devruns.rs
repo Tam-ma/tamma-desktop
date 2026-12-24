@@ -72,13 +72,7 @@ pub fn start_request(
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
-        // A step sent back reads the newest saved result of each stage it names
-        // (`reads_stages`), read on this computer.
-        capabilities: Some(vec![
-            crate::protocol::CAPABILITY_FILE_ISSUE.to_owned(),
-            crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
-            crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
-        ]),
+        capabilities: Some(crate::protocol::start_capabilities()),
         follow_up_of: None,
         client_facts: None,
         inputs: std::collections::BTreeMap::new(),
@@ -400,14 +394,14 @@ impl BrainService {
                 "the run context has an empty or overlong id".into(),
             ));
         }
-        self.client()?
-            .start_run(&start_request(
-                workflow_id,
-                context,
-                labels,
-                client_request_id,
-            ))
-            .await
+        let client = self.client()?;
+        let client = &client;
+        let req = start_request(workflow_id, context, labels, client_request_id);
+        crate::service::start_once_more_if_reused(
+            &req,
+            |r| async move { client.start_run(&r).await },
+        )
+        .await
     }
 
     /// `POST /v1/workflows/next-step` with a stage's receipt. A receipt part with a value

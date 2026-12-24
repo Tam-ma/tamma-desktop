@@ -660,3 +660,89 @@ fn orchestrator_commands_read_the_records_the_workflow_services_persist() {
         "The reviewer requested an additional check."
     );
 }
+
+/// A row bound to a run is never bound to another behind its back: binding again names the
+/// run the caller read on the row (a continuation's previous run), or the same run (#1099).
+#[test]
+fn a_bound_row_is_never_bound_to_another_run_behind_its_back() {
+    let (_h, _, wf, row) = cloud_run();
+    let id = row.workflow_id.as_str();
+    let bound = |wf: &tamma_workflows::Workflows| {
+        wf.workflow_row(id).unwrap().outputs["cloud_binding"]["run_id"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let before = bound(&wf);
+    wf.bind_cloud_workflow_run(id, "issue-to-pr", "run-a", true, before.as_deref())
+        .unwrap();
+    // The same run again: a replay, kept.
+    wf.bind_cloud_workflow_run(id, "issue-to-pr", "run-a", true, None)
+        .unwrap();
+    // Another run, without naming the one it replaces: refused, the row keeps its run.
+    let e = wf
+        .bind_cloud_workflow_run(id, "issue-to-pr", "run-b", true, None)
+        .unwrap_err();
+    assert_eq!(e.code, tamma_core::ErrorCode::Conflict);
+    // Naming a run the row is not bound to is refused too.
+    let e = wf
+        .bind_cloud_workflow_run(id, "issue-to-pr", "run-b", true, Some("run-x"))
+        .unwrap_err();
+    assert_eq!(e.code, tamma_core::ErrorCode::Conflict);
+    assert_eq!(bound(&wf).as_deref(), Some("run-a"));
+    // A continuation names the run it replaces.
+    wf.bind_cloud_workflow_run(id, "issue-to-pr", "run-b", true, Some("run-a"))
+        .unwrap();
+    assert_eq!(bound(&wf).as_deref(), Some("run-b"));
+}
+
+/// A Tamma AI start of work sends the origin, thread and request its requirements came from,
+/// or else the origin its start had; never `chat` for an issue or a connector, and only salted
+/// ids (#1099).
+#[test]
+fn a_cloud_start_sends_the_origin_of_its_work_and_only_salted_ids() {
+    let (h, _, wf, mut row) = cloud_run();
+    let salted = |ctx: &tamma_workflows::requirements::RunContext| {
+        for (v, prefix) in [
+            (Some(&ctx.thread_id), "t-"),
+            (ctx.project_id.as_ref(), "p-"),
+            (ctx.request_id.as_ref(), "r-"),
+        ] {
+            let v = v.expect("a salted id");
+            assert!(v.starts_with(prefix) && v.len() == 34, "not a salted id");
+            assert!(
+                !v.contains("shop") && !v.contains("billing"),
+                "a name leaked"
+            );
+        }
+    };
+    // Started by `brain.run.start` (also when its run is started again): an issue.
+    row.params["started_by"] = json!("brain.run.start");
+    row.params["input"] = json!({"original_request": "Add greeting."});
+    let ctx = wf.cloud_run_context(&row).unwrap();
+    assert_eq!(ctx.origin, "issue");
+    salted(&ctx);
+    let own = ctx.thread_id.clone();
+    // Proposed by the Orchestrator in chat: chat.
+    row.params["started_by"] = json!("orc:shop:orc-1");
+    let ctx = wf.cloud_run_context(&row).unwrap();
+    assert_eq!(ctx.origin, "chat");
+    assert_eq!(ctx.thread_id, own, "the same flow thread, the same id");
+    // Requirements gathered from a connector: their origin, thread and request.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO requirements_runs
+        (run_id, workflow_id, engine, project_id, thread_id, wire_thread_id, origin, request_id,
+         status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
+        VALUES ('req-c','desktop-requirements','local','shop','billing','opaque-thread','connector',
+         'ticket-7','completed','done','approve','none',1,0,0);",
+    )
+    .unwrap();
+    row.params["requirements"] = json!({"state":"accepted","run_id":"req-c","engine":"local"});
+    let ctx = wf.cloud_run_context(&row).unwrap();
+    assert_eq!(ctx.origin, "connector");
+    assert_ne!(
+        ctx.thread_id, own,
+        "the requirements' thread, not the flow's"
+    );
+    salted(&ctx);
+}

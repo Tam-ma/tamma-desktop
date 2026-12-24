@@ -110,6 +110,19 @@ fn narrates_to_project(row: &RequirementsRunRow) -> bool {
         || row.thread_id.starts_with("wf-")
 }
 
+/// Where a work run with no requirements of its own was started from: `brain.run.start` (an
+/// issue, also when its run is started again), the Orchestrator's chat, or else an issue (as a
+/// debug or coding run of such work starts).
+fn cloud_origin(work: &WorkflowRow) -> &'static str {
+    // A `brain.run.start` row also keeps the request (`input.original_request`), which
+    // `orc_run` reads as the Orchestrator's.
+    if work.params["started_by"] != "brain.run.start" && crate::orc::orc_run(work) {
+        "chat"
+    } else {
+        "issue"
+    }
+}
+
 /// A salted, one-way id for the server: the same local id always maps to the same wire id,
 /// and the wire id says nothing about the local one (`t-…`, `p-…`, `r-…`).
 pub(crate) fn wire_id(salt: &str, kind: &str, value: &str) -> String {
@@ -1116,6 +1129,37 @@ impl Workflows {
                 next_workflow_id: next.to_owned(),
                 context: wire_context(c, &row)?,
             }))
+        })
+    }
+
+    /// The run context a Tamma AI start of `work` sends: the thread, request and origin its
+    /// requirements came from ([`Self::requirements_source`], as a debug or coding run of the
+    /// work starts), else the work's flow thread and id with the origin its start had
+    /// ([`cloud_origin`]). Salted one-way ids (`t-…`, `p-…`, `r-…`), never a path or a name
+    /// (`device_id` is filled in by the backend).
+    pub fn cloud_run_context(&self, work: &WorkflowRow) -> Result<RunContext> {
+        let source = self.requirements_source(work)?;
+        let (thread, request, origin) = match &source {
+            Some(s) => (
+                s.thread_id.as_str(),
+                s.request_id.as_str(),
+                s.origin.clone(),
+            ),
+            None => (
+                work.flow_thread_id(),
+                work.workflow_id.as_str(),
+                cloud_origin(work).to_owned(),
+            ),
+        };
+        self.read(|c| {
+            let salt = salt(c)?;
+            Ok(RunContext {
+                device_id: "local".into(),
+                thread_id: wire_id(&salt, "t", thread),
+                project_id: Some(wire_id(&salt, "p", &work.project_id)),
+                request_id: Some(wire_id(&salt, "r", request)),
+                origin,
+            })
         })
     }
 

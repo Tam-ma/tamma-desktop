@@ -353,7 +353,10 @@ impl World {
             "wait": true,
         }))
         .unwrap();
-        self.svc.run_from_chat(params, exec).await.unwrap()
+        self.svc
+            .run_from_chat_gated(params, None, exec, None)
+            .await
+            .unwrap()
     }
 
     /// Nothing the issue holds, nor a local path, ever reached the Brain.
@@ -521,7 +524,11 @@ async fn a_triage_turn_without_the_runs_worktree_never_runs() {
         "wait": true,
     }))
     .unwrap();
-    let result = w.svc.run_from_chat(params, exec).await.unwrap();
+    let result = w
+        .svc
+        .run_from_chat_gated(params, None, exec, None)
+        .await
+        .unwrap();
     assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(
         result["last_error_code"],
@@ -1293,7 +1300,11 @@ async fn ct3_full_mode_failure_run_records_zero_desktop_jev_fork_invocations() {
         "wait": true,
     }))
     .unwrap();
-    let _ = w.svc.run_from_chat(params, exec).await.unwrap();
+    let _ = w
+        .svc
+        .run_from_chat_gated(params, None, exec, None)
+        .await
+        .unwrap();
     assert!(
         jev.states.lock().unwrap().is_empty(),
         "Full-mode coding/review/repair run must invoke zero Desktop Jev forks: {:?}",

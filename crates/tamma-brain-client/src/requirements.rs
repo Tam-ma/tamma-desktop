@@ -33,12 +33,7 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
-        // Requirements runs defer no review findings. A step reads the saved results of the
-        // run's own stages it names (`reads_stages`).
-        capabilities: Some(vec![
-            crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
-            crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
-        ]),
+        capabilities: Some(crate::protocol::start_capabilities()),
         follow_up_of: None,
         client_facts: None,
         inputs: std::collections::BTreeMap::new(),
@@ -90,9 +85,12 @@ impl BrainService {
                     .into(),
             ));
         }
-        let started = client
-            .start_run_on(route, &start_request(context, client_request_id))
-            .await?;
+        let client_ref = &client;
+        let req = start_request(context, client_request_id);
+        let started = crate::service::start_once_more_if_reused(&req, |r| async move {
+            client_ref.start_run_on(route, &r).await
+        })
+        .await?;
         self.report_engine(
             DESKTOP_REQUIREMENTS_WORKFLOW_ID,
             route,
@@ -186,12 +184,34 @@ mod tests {
                 "issue": {"title": "Desktop request", "summary": "", "labels": []},
                 "client_request_id": "req-1",
                 "protocol_version": "v2",
-                "capabilities": ["optional_max_turns", "reads_stages"],
+                "capabilities": crate::protocol::START_CAPABILITIES,
                 "run_context": {"device_id": "dev-1", "thread_id": "t-0123",
                     "project_id": "p-4567", "request_id": "r-89ab", "origin": "chat"},
             })
         );
         crate::client::validate_start(&start_request(context(), "req-1")).unwrap();
+    }
+
+    /// A start without a run context or without its capabilities is refused before it is
+    /// sent (every start the client builds has both; a hand-built one may not).
+    #[test]
+    fn a_start_needs_its_run_context_and_its_capabilities() {
+        let mut req = start_request(context(), "req-1");
+        req.run_context = None;
+        assert_eq!(
+            crate::client::validate_start(&req),
+            Err(BrainClientError::Invalid(
+                "a start needs a run_context".into()
+            ))
+        );
+        let mut req = start_request(context(), "req-1");
+        req.capabilities = None;
+        assert_eq!(
+            crate::client::validate_start(&req),
+            Err(BrainClientError::Invalid(
+                "a start needs its capabilities".into()
+            ))
+        );
     }
 
     #[test]

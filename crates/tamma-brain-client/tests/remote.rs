@@ -660,7 +660,7 @@ async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
         .await
         .is_err());
     assert!(service
-        .run_from_chat(start_params("bugfix-fast", true), exec.clone())
+        .run_from_chat_gated(start_params("bugfix-fast", true), None, exec.clone(), None)
         .await
         .is_err());
     assert!(service
@@ -677,7 +677,7 @@ async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
     let service = BrainService::open(config(dir.path()), exec.clone()).unwrap();
     assert_eq!(service.status().unwrap()["workflow_consent"], true);
     service
-        .run_from_chat(start_params("bugfix-fast", true), exec)
+        .run_from_chat_gated(start_params("bugfix-fast", true), None, exec, None)
         .await
         .unwrap();
     assert_eq!(mock.count("/v1/workflows/start"), 1);
@@ -1715,15 +1715,19 @@ async fn await_human_pauses_the_run_and_the_answer_resumes_it() {
         0
     );
 
-    // The start asked for protocol v2 in a header, never in the body (a v1-only server refuses
-    // unknown body fields); respond carried the ids, the choice and the answer.
+    // The start asked for protocol v2 in its body, with a run context; respond carried the
+    // ids, the choice and the answer.
     let requests = mock.requests();
     let start = &requests
         .iter()
         .find(|(p, _)| p == "/v1/workflows/start")
         .unwrap()
         .1;
-    assert!(start.get("protocol_version").is_none(), "{start}");
+    assert!(start["protocol_version"] == "v2", "the start is not v2");
+    assert!(
+        start.get("run_context").is_some(),
+        "the start has no run_context"
+    );
     let responds: Vec<_> = requests
         .iter()
         .filter(|(p, _)| p == "/v1/workflows/respond")
@@ -2111,27 +2115,6 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
     assert!(!events.to_string().contains(EMAIL));
 }
 
-/// A v1-only server never saw the v2 header: the same workflow runs straight through without
-/// a question, and the start body carries nothing a strict v1 server would refuse.
-#[tokio::test]
-async fn a_v1_only_server_runs_the_workflow_without_waits() {
-    let fixture = "h.e30.s";
-    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
-    mock.set_v1_only();
-    let dir = tempfile::tempdir().unwrap();
-    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
-    let v = svc
-        .run_start(start_params("await-human.v1", true))
-        .await
-        .unwrap();
-    assert_eq!(v["status"], "completed", "{v}");
-    assert_eq!(mock.count("/v1/workflows/respond"), 0);
-    assert_eq!(
-        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
-        0
-    );
-}
-
 /// A child run's question that nobody answers fails the child (and so the parent): the child
 /// has no server-signed final token, so nothing is sent to the fan-in as a completion proof.
 #[tokio::test]
@@ -2283,9 +2266,15 @@ async fn direct_driver_start_persists_the_directive_cursor_and_device_identity()
         Arc::new(Recorder::default()),
         Default::default(),
     );
-    let request =
-        serde_json::from_value(json!({"workflow_id":"feature.v1","issue":{"title":"fixture"}}))
-            .unwrap();
+    // Every start is v2 with a run context and its capabilities (`validate_start`).
+    let request = serde_json::from_value(json!({
+        "workflow_id": "feature.v1",
+        "issue": {"title": "fixture"},
+        "protocol_version": "v2",
+        "run_context": {"device_id": device.device_id(), "thread_id": "t-fixture", "origin": "issue"},
+        "capabilities": tamma_brain_client::protocol::START_CAPABILITIES,
+    }))
+    .unwrap();
     let (started, inserted) = driver.start(&request).await.unwrap();
     assert!(inserted);
     let row = store.run(&started.run_id).unwrap().unwrap();

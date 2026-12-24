@@ -1232,6 +1232,145 @@ async fn brain_run_start_idempotency_retry_conflict_and_secret_scrubbing() {
     d.shutdown().await;
 }
 
+/// A `brain.run.start` repeated for the same work never starts a second run (#1099):
+/// - in the upgrade window (an older version's start holds the id), it starts once under the
+///   derived id;
+/// - repeated once its row is bound, even if the server would refuse the id as reused, it is
+///   answered from that run and sends no start;
+/// - the same id with other inputs is refused before anything is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_brain_run_start_never_starts_a_second_run() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let seat = format!("h.{claims}.s");
+    let mock = MockBrain::start(&seat, MARKER).await.unwrap();
+    mock.set_catalog(vec![entry(
+        "repo-audit",
+        "Audit repository",
+        WorkflowCatalogTier::Lite,
+        false,
+        vec![Role::Researcher],
+        true,
+        None,
+    )]);
+    mock.set_playbook(
+        "repo-audit",
+        vec![(
+            "audit",
+            Role::Researcher,
+            vec![ExactCall::ProviderTurn {
+                role: Role::Researcher,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                skill: None,
+                timeout_ms: None,
+            }],
+        )],
+        MARKER,
+    );
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = start_daemon(&home, &mock, &factory, None).await;
+    let mut c = client(&d).await;
+    let repo = init_git_repo(&home.dir.path().join("shop"), &[("README.md", "hi\n")]);
+    c.call("project.add", json!({"path": repo})).await.unwrap();
+    setup_seat_and_accounts(&mut c, &seat, "lite").await;
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    c.call("brain.catalog", json!({"refresh": true}))
+        .await
+        .unwrap();
+    let start_path = "/v1/lite/workflows/start";
+    let refuse_as_reused = || {
+        mock.inject_with_message(
+            start_path,
+            409,
+            ErrorCode::Conflict,
+            tamma_brain_client::service::REUSED_REQUEST_ID_MESSAGE,
+        )
+    };
+    let sent = || {
+        mock.requests()
+            .into_iter()
+            .filter(|(p, _)| p.ends_with(start_path))
+            .map(|(_, b)| {
+                b["client_request_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let start = |title: &str| {
+        json!({
+            "workflow_id": "repo-audit",
+            "client_request_id": "req-once",
+            "issue": {"title": title},
+            "wait": true,
+        })
+    };
+
+    // The upgrade window: refused as reused, it starts once under the derived id.
+    refuse_as_reused();
+    factory
+        .account("ranked")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "Audited once.".into(),
+            ..Default::default()
+        });
+    let first = c
+        .call("brain.run.start", start("Audit once"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first["status"], "completed",
+        "the first start did not complete"
+    );
+    let after_first = sent();
+    // `v2-` + sha256("v2-start\nreq-once")[..32].
+    assert!(
+        after_first == ["v2-8bd94cf991297d40f82aa64ca35b3ed2"],
+        "expected one start under the derived id"
+    );
+
+    // Bound: the repeat is answered from its run, even when the id would be refused again.
+    refuse_as_reused();
+    let again = c
+        .call("brain.run.start", start("Audit once"))
+        .await
+        .unwrap();
+    assert_eq!(
+        again["run_id"], first["run_id"],
+        "the repeat named another run"
+    );
+    assert_eq!(
+        again["status"], "completed",
+        "the repeat is not its run's status"
+    );
+    assert_eq!(
+        again["local_workflow_id"], first["local_workflow_id"],
+        "the repeat named other work"
+    );
+    assert_eq!(sent(), after_first, "the bound repeat sent a start");
+
+    // The same id with other inputs: refused before anything is sent.
+    let reused = match c
+        .call("brain.run.start", start("Audit something else"))
+        .await
+    {
+        Ok(_) => panic!("the same id with other inputs was taken"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        reused.rpc().and_then(|e| e.kind()),
+        Some(tamma_core::ErrorCode::CommandIdReuse),
+        "not refused as a reused id"
+    );
+    assert_eq!(sent(), after_first, "the conflicting repeat sent a start");
+    d.shutdown().await;
+}
+
 /// Catalog hygiene: held playbook roles are omitted from `provider.roles.get`, `401` auth
 /// errors never fall back to stale cache, `404` clears any cached catalog for that engine,
 /// and switching seats isolates cached catalogs.
@@ -1617,6 +1756,38 @@ async fn confirmation_retry_avoids_cancelled_replay_structured_digest_and_reserv
                 .iter()
                 .any(|id| id.starts_with("tamma-gate-") && id.ends_with("-g1")),
         "retry must use reserved remote client_request_id `tamma-gate-…-g1`: {sent_cids:?}"
+    );
+    // A start with a workflow row names that row's thread: the gate retry of the same work
+    // sends the same context as the attempt it retries, and other work another thread.
+    let start_context_of = |pick: &dyn Fn(&str) -> bool| -> Vec<Value> {
+        mock.requests()
+            .into_iter()
+            .filter(|(p, _)| p.ends_with("/workflows/start"))
+            .filter(|(_, b)| b["client_request_id"].as_str().is_some_and(pick))
+            .map(|(_, b)| b["run_context"].clone())
+            .collect()
+    };
+    let first = start_context_of(&|id| id == "req-gate-replay");
+    let retry = start_context_of(&|id| id.starts_with("tamma-gate-") && id.ends_with("-g1"));
+    let other = start_context_of(&|id| id == "req-gate-replay:g1");
+    assert!(
+        !first.is_empty() && !retry.is_empty() && !other.is_empty(),
+        "expected the first attempt, its gate retry and the unrelated start"
+    );
+    assert!(
+        first.iter().chain(&retry).all(|ctx| ctx == &first[0]),
+        "the gate retry must send the run context of the work it retries"
+    );
+    assert!(
+        first[0]["origin"] == "issue"
+            && first[0]["thread_id"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("t-")),
+        "a brain.run.start sends its workflow row's salted thread, origin issue"
+    );
+    assert!(
+        other[0]["thread_id"] != first[0]["thread_id"],
+        "other work must name another thread"
     );
 
     // --- 3: Cancelling a reserved-name playbook (`tamma-ai.completion_check`) still cancels remote run. ---

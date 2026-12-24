@@ -382,7 +382,6 @@ impl RemoteWorkflowBrain {
         req: &StartRunRequest,
     ) -> BrainResult<StartRunResponse> {
         let path = route.start_path();
-        let start_caps = req.capabilities.as_ref().map(|caps| caps.join(","));
         if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
             let safe = StartRunRequest {
                 workflow_id: req.workflow_id.clone(),
@@ -395,13 +394,13 @@ impl RemoteWorkflowBrain {
                 client_facts: req.client_facts.clone(),
                 inputs: std::collections::BTreeMap::new(),
             };
-            validate_start(&safe)?;
+            let start_caps = validate_start(&safe)?.join(",");
             return self
-                .post_with_caps(path, &safe, None, start_caps.as_deref())
+                .post_with_caps(path, &safe, None, Some(&start_caps))
                 .await;
         }
-        validate_start(req)?;
-        self.post_with_caps(path, req, None, start_caps.as_deref())
+        let start_caps = validate_start(req)?.join(",");
+        self.post_with_caps(path, req, None, Some(&start_caps))
             .await
     }
 
@@ -595,7 +594,7 @@ impl RemoteWorkflowBrain {
         path: &'static str,
         body: &Req,
         authorizer: Option<String>,
-        explicit_start_caps: Option<&str>,
+        start_caps: Option<&str>,
     ) -> BrainResult<Resp> {
         self.require_consent()?;
         let bearer = self.bearer().await?;
@@ -608,13 +607,7 @@ impl RemoteWorkflowBrain {
             )));
         }
         match self
-            .post_once(
-                path,
-                &payload,
-                &bearer,
-                authorizer.as_deref(),
-                explicit_start_caps,
-            )
+            .post_once(path, &payload, &bearer, authorizer.as_deref(), start_caps)
             .await
         {
             Err(e) if e.is_unauthorized() => {
@@ -634,14 +627,8 @@ impl RemoteWorkflowBrain {
                         Err(e)
                     }
                     Ok(Some(fresh)) => {
-                        self.post_once(
-                            path,
-                            &payload,
-                            &fresh,
-                            authorizer.as_deref(),
-                            explicit_start_caps,
-                        )
-                        .await
+                        self.post_once(path, &payload, &fresh, authorizer.as_deref(), start_caps)
+                            .await
                     }
                     Ok(None) => Err(e),
                     Err(re) => {
@@ -660,7 +647,7 @@ impl RemoteWorkflowBrain {
         payload: &[u8],
         bearer: &Zeroizing<String>,
         authorizer: Option<&str>,
-        explicit_start_caps: Option<&str>,
+        start_caps: Option<&str>,
     ) -> BrainResult<Resp> {
         let proof = self
             .device
@@ -685,13 +672,9 @@ impl RemoteWorkflowBrain {
             v.set_sensitive(true);
             req = req.header(DPOP_AUTHORIZER_HEADER, v);
         }
-        if path == paths::START || path == paths::LITE_START {
-            // Ask for protocol v2 and advertise client capabilities in headers: a v1-only
-            // server ignores unknown headers whereas it rejects unknown start-body fields
-            // (Lite serves v2 only). When the start body already lists explicit capabilities
-            // (such as devruns or requirements, which intentionally omit `reads_stages`),
-            // mirror that exact list so the header never advertises an unsupported capability.
-            let caps = explicit_start_caps.unwrap_or(HEADER_CLIENT_CAPABILITIES);
+        if let Some(caps) = start_caps {
+            // A start repeats its body's version and capability list in the headers, so the
+            // header never advertises a capability the body (its runtime) does not declare.
             req = req
                 .header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2)
                 .header(CLIENT_CAPABILITIES_HEADER, caps);
@@ -977,7 +960,34 @@ pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
     Ok(())
 }
 
-pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
+/// Every start is v2 with a bounded `run_context` and its capability list, and its fields
+/// pass [`validate_start_fields`]. Returns that list.
+pub fn validate_start(req: &StartRunRequest) -> BrainResult<&[String]> {
+    validate_start_fields(req)?;
+    let Some(ctx) = &req.run_context else {
+        return Err(BrainClientError::Invalid(
+            "a start needs a run_context".into(),
+        ));
+    };
+    if !ctx.is_bounded() {
+        return Err(BrainClientError::Invalid(format!(
+            "run_context fields must be 1-{} characters",
+            limits::MAX_RUN_CONTEXT_FIELD_CHARS
+        )));
+    }
+    if req.protocol_version.as_deref() != Some(PROTOCOL_VERSION_V2) {
+        return Err(BrainClientError::Invalid(
+            "a start needs protocol_version v2".into(),
+        ));
+    }
+    req.capabilities
+        .as_deref()
+        .ok_or_else(|| BrainClientError::Invalid("a start needs its capabilities".into()))
+}
+
+/// The start's own fields (workflow id, follow-up, inputs, issue, `client_request_id`), as
+/// `brain.run.start` checks them before it keeps anything.
+pub fn validate_start_fields(req: &StartRunRequest) -> BrainResult<()> {
     let id_ok = |s: &str| {
         !s.is_empty()
             && s.len() <= limits::MAX_ID_CHARS
@@ -1050,19 +1060,6 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
         if cid.is_empty() || cid.len() > 128 {
             return Err(BrainClientError::Invalid(
                 "client_request_id must be 1-128 characters".into(),
-            ));
-        }
-    }
-    if let Some(ctx) = &req.run_context {
-        if !ctx.is_bounded() {
-            return Err(BrainClientError::Invalid(format!(
-                "run_context fields must be 1-{} characters",
-                limits::MAX_RUN_CONTEXT_FIELD_CHARS
-            )));
-        }
-        if req.protocol_version.as_deref() != Some(PROTOCOL_VERSION_V2) {
-            return Err(BrainClientError::Invalid(
-                "a run_context needs protocol_version v2".into(),
             ));
         }
     }

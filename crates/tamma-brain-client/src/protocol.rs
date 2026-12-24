@@ -16,16 +16,16 @@ pub use tamma_core::roles::CanonicalRole;
 pub const PROTOCOL_VERSION: &str = "v1";
 /// Protocol v2 adds the non-terminal `await_human` decision, the delivery stages (`push`,
 /// `open_pull_request`, `merge`), `halt(wait_expired)`, the `not_delivered` run outcome and
-/// `POST /v1/workflows/respond`. The Desktop asks for it on every run it starts, through
-/// [`PROTOCOL_VERSION_HEADER`] (never the start body: a v1-only server rejects unknown body
-/// fields but ignores the header, and runs the v1 cycle).
+/// `POST /v1/workflows/respond`. Every start the Desktop sends is v2: in the body (with a
+/// `run_context` and its capabilities) and in [`PROTOCOL_VERSION_HEADER`].
 pub const PROTOCOL_VERSION_V2: &str = "v2";
-/// Request header negotiating the protocol version on `POST /v1/workflows/start`.
+/// Request header negotiating the protocol version on `POST /v1/workflows/start` and the
+/// catalog.
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
-/// Request header advertising comma-separated client capabilities (such as `optional_max_turns`)
-/// on every `POST /v1/workflows/start` and `POST /v1/lite/workflows/start`. Carried as a header
-/// (like [`PROTOCOL_VERSION_HEADER`]) so plain v1 start bodies stay compatible with strict v1-only
-/// servers that reject unknown body fields.
+/// Request header advertising comma-separated client capabilities on every
+/// `POST /v1/workflows/start` and `POST /v1/lite/workflows/start` (the start body's own list)
+/// and on the catalog ([`HEADER_CLIENT_CAPABILITIES`]). A gateway takes only the tokens it
+/// negotiates by header and ignores the rest.
 pub const CLIENT_CAPABILITIES_HEADER: &str = "x-tamma-client-capabilities";
 
 /// Header carrying the device-bound DPoP proof.
@@ -491,14 +491,15 @@ pub struct StartRunRequest {
     pub issue: IssueContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
-    /// `"v2"` for workflows that need it (`desktop-requirements`, `desktop-issue-cycle`).
+    /// `"v2"`: every start this client sends is v2, with a `run_context` and its capabilities
+    /// ([`crate::client::validate_start`] refuses one without).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<String>,
     /// Where the run comes from on this computer: opaque ids only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
-    /// What this client can do beyond its protocol version (Tamma #732, #745). A v2 start
-    /// declares [`CAPABILITY_FILE_ISSUE`]; the cell ignores values it does not know.
+    /// What this client can do beyond its protocol version (Tamma #732, #745): every start
+    /// declares [`START_CAPABILITIES`]; the cell ignores values it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
     /// This run fixes an issue another run filed with `when: fix_next` (Tamma #745). Sent with
@@ -559,28 +560,33 @@ pub const MAX_STAGE_PROMPT_PARTS: usize = 8;
 pub const MAX_STAGE_PROMPT_PART_BYTES: usize = 65_536;
 /// Maximum combined UTF-8 byte length of all `StagePrompt.parts` texts (128 KiB).
 pub const MAX_STAGE_PROMPT_TOTAL_BYTES: usize = 131_072;
-/// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
-/// start and catalog request.
+/// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on a
+/// catalog request (a start's header names the start body's own list).
 pub const HEADER_CLIENT_CAPABILITIES: &str =
     "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts";
 
-/// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, and `stage_prompts` on v2 runs only
-/// (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
-/// accept it; every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
-/// [`CLIENT_CAPABILITIES_HEADER`]).
-pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
-    (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
-        vec![
-            CAPABILITY_FILE_ISSUE.to_owned(),
-            CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
-            CAPABILITY_READS_STAGES.to_owned(),
-            CAPABILITY_FOR_EACH.to_owned(),
-            CAPABILITY_CALLS_AND_FILL.to_owned(),
-            CAPABILITY_SEATS.to_owned(),
-            CAPABILITY_STAGE_PROMPTS.to_owned(),
-        ]
-    })
+/// The capabilities every start body declares: playbook starts (`brain.run.start`, chat, the
+/// hand-off), `desktop-debug` / `desktop-coding` and `desktop-requirements`. The playbook
+/// driver ([`crate::driver::RemoteRunDriver`]) runs every one of them. The devrun and
+/// requirements runtimes run none of `for_each`, `calls_and_fill`, `seats` or stage `prompt`
+/// parts; they declare the same list because tamma-brain ran their flows to the end with it
+/// on both engines (#1099). Lite refuses none of them and ignores a value it does not know
+/// (tamma-brain `merge_header_capabilities_all`, `new_run_allowed`). The start's
+/// [`CLIENT_CAPABILITIES_HEADER`] names the same list. Never one that needs that header on
+/// next-step, respond and resume as well (tamma-brain #119).
+pub const START_CAPABILITIES: [&str; 7] = [
+    CAPABILITY_FILE_ISSUE,
+    CAPABILITY_OPTIONAL_MAX_TURNS,
+    CAPABILITY_READS_STAGES,
+    CAPABILITY_FOR_EACH,
+    CAPABILITY_CALLS_AND_FILL,
+    CAPABILITY_SEATS,
+    CAPABILITY_STAGE_PROMPTS,
+];
+
+/// [`START_CAPABILITIES`] as the start body's `capabilities` field.
+pub fn start_capabilities() -> Vec<String> {
+    START_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect()
 }
 
 /// A start's link to the run whose deferred issue it fixes.
@@ -3489,10 +3495,29 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_start_declares_file_issue_and_a_v1_start_does_not() {
+    fn no_start_declares_a_capability_that_needs_the_header_on_every_call() {
+        // Gateway rule (tamma-brain #119): a run whose start declares one of these is refused
+        // at its first next-step unless next-step, respond and resume also send the header.
+        // This client sends the header on start and catalog only.
+        const NEEDS_HEADER_ON_EVERY_CALL: [&str; 4] = [
+            "read_only_steps",
+            "pr_delivery",
+            "preview_teardown",
+            "local_flows",
+        ];
+        assert!(
+            START_CAPABILITIES
+                .iter()
+                .all(|cap| !NEEDS_HEADER_ON_EVERY_CALL.contains(cap)),
+            "a start declares a capability that needs the header on every call"
+        );
+    }
+
+    #[test]
+    fn every_start_declares_file_issue() {
         assert_eq!(
-            capabilities_for(Some(PROTOCOL_VERSION_V2)),
-            Some(vec![
+            start_capabilities(),
+            vec![
                 "file_issue".to_owned(),
                 CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
                 CAPABILITY_READS_STAGES.to_owned(),
@@ -3500,10 +3525,8 @@ mod tests {
                 CAPABILITY_CALLS_AND_FILL.to_owned(),
                 CAPABILITY_SEATS.to_owned(),
                 CAPABILITY_STAGE_PROMPTS.to_owned(),
-            ])
+            ]
         );
-        assert_eq!(capabilities_for(Some("v1")), None);
-        assert_eq!(capabilities_for(None), None);
         let req = crate::devruns::start_request(
             crate::devruns::DESKTOP_CODING_WORKFLOW_ID,
             RunContext {
@@ -3517,10 +3540,7 @@ mod tests {
             "r1",
         );
         let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(
-            v["capabilities"],
-            json!(["file_issue", "optional_max_turns", "reads_stages"])
-        );
+        assert_eq!(v["capabilities"], json!(START_CAPABILITIES));
         assert!(v.get("follow_up_of").is_none());
     }
 

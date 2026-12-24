@@ -14,9 +14,9 @@ use tamma_brain_client::driver::{
 };
 use tamma_brain_client::error::BrainClientError;
 use tamma_brain_client::protocol::{
-    capabilities_for, ErrorCode, ExactCall, ForEachMode, ForEachOnError, ForEachSpec, IssueContext,
-    ItemOutcome, ItemStatus, ModelTier, Role, StartRunRequest, StepDirective, CAPABILITY_FOR_EACH,
-    PROTOCOL_VERSION_V2,
+    start_capabilities, ErrorCode, ExactCall, ForEachMode, ForEachOnError, ForEachSpec,
+    IssueContext, ItemOutcome, ItemStatus, ModelTier, Role, StartRunRequest, StepDirective,
+    CAPABILITY_FOR_EACH, PROTOCOL_VERSION_V2,
 };
 use tamma_brain_client::store::BrainStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -204,8 +204,14 @@ fn v2_start_req(workflow_id: &str) -> StartRunRequest {
         },
         client_request_id: Some("req-fe-1".into()),
         protocol_version: Some(PROTOCOL_VERSION_V2.into()),
-        run_context: None,
-        capabilities: capabilities_for(Some(PROTOCOL_VERSION_V2)),
+        run_context: Some(tamma_brain_client::protocol::RunContext {
+            device_id: "dev-1".into(),
+            thread_id: "t-1".into(),
+            project_id: None,
+            request_id: None,
+            origin: tamma_brain_client::protocol::RunOrigin::Chat,
+        }),
+        capabilities: Some(start_capabilities()),
         follow_up_of: None,
         client_facts: None,
         inputs: std::collections::BTreeMap::new(),
@@ -233,12 +239,11 @@ fn parse_for_each_targets_supports_json_fences_and_lists() {
 
 #[test]
 fn capabilities_and_item_outcome_invariants_hold() {
-    let caps = capabilities_for(Some(PROTOCOL_VERSION_V2)).expect("v2 capabilities");
+    let caps = start_capabilities();
     assert!(
         caps.iter().any(|c| c == CAPABILITY_FOR_EACH),
         "v2 start body must declare for_each capability: {caps:?}"
     );
-    assert!(capabilities_for(None).is_none());
 
     // `succeeded` must never carry `reason_code`.
     let ok = ItemOutcome::with_reason(0, ItemStatus::Succeeded, "ignored");

@@ -19,8 +19,8 @@ use tamma_brain_client::driver::{
 use tamma_brain_client::error::BrainClientError;
 use tamma_brain_client::fill::LocalStageOutput;
 use tamma_brain_client::protocol::{
-    capabilities_for, ActionOutcome, AfterCallStatus, AnsweredBy, AwaitHumanDirective, CallResult,
-    ExactCall, HumanWaitKind, IssueContext, ModelTier, NextStepRequest, ReportValue,
+    start_capabilities, ActionOutcome, AfterCallStatus, AnsweredBy, AwaitHumanDirective,
+    CallResult, ExactCall, HumanWaitKind, IssueContext, ModelTier, NextStepRequest, ReportValue,
     RespondRequest, Role, StartRunRequest, StepDirective, StepReceipt, WaitOption,
     CAPABILITY_CALLS_AND_FILL, HEADER_CLIENT_CAPABILITIES, PROTOCOL_VERSION_V2,
 };
@@ -197,8 +197,14 @@ fn start_req(inputs: BTreeMap<String, ReportValue>) -> StartRunRequest {
         },
         client_request_id: Some("req-e9-1".into()),
         protocol_version: Some(PROTOCOL_VERSION_V2.into()),
-        run_context: None,
-        capabilities: capabilities_for(Some(PROTOCOL_VERSION_V2)),
+        run_context: Some(tamma_brain_client::protocol::RunContext {
+            device_id: "dev-1".into(),
+            thread_id: "t-1".into(),
+            project_id: None,
+            request_id: None,
+            origin: tamma_brain_client::protocol::RunOrigin::Chat,
+        }),
+        capabilities: Some(start_capabilities()),
         follow_up_of: None,
         client_facts: None,
         inputs,
@@ -207,8 +213,7 @@ fn start_req(inputs: BTreeMap<String, ReportValue>) -> StartRunRequest {
 
 #[tokio::test]
 async fn brief_fill_param_fill_and_after_calls_execute_and_report_calls_accurately() {
-    assert!(capabilities_for(Some(PROTOCOL_VERSION_V2))
-        .unwrap()
+    assert!(start_capabilities()
         .iter()
         .any(|c| c == CAPABILITY_CALLS_AND_FILL));
     assert!(HEADER_CLIENT_CAPABILITIES.contains(CAPABILITY_CALLS_AND_FILL));

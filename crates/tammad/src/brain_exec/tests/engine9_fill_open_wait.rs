@@ -1,5 +1,5 @@
 //! Engine 9 (`calls_and_fill`) and open waits, run through the real brain-client driver
-//! (`BrainService::run_in_context` → `RemoteRunDriver`, a v2 start that declares
+//! (`BrainService::run_in_context_gated` → `RemoteRunDriver`, a v2 start that declares
 //! `calls_and_fill`, as the server requires) with the daemon's own executor
 //! ([`DaemonExecutor`]) against the mock Brain, on made-up flows in the contract's shapes
 //! (`tamma-brain` `schemas/contract/brain-protocol-contract.v1.json`, `steps[0]`, `steps[13]`,
@@ -193,7 +193,10 @@ async fn start_v2(
         request_id: None,
         origin: tamma_brain_client::protocol::RunOrigin::Chat,
     };
-    let out = ok(w.svc.run_in_context(p, context, exec).await, "the v2 start");
+    let out = ok(
+        w.svc.run_in_context_gated(p, context, exec, None).await,
+        "the v2 start",
+    );
     let start = bodies(w, "/v1/workflows/start");
     assert!(start.len() == 1, "expected one start request");
     assert!(
@@ -402,18 +405,19 @@ async fn brief_fill_after_calls_and_filled_file_issue_params_run_through_the_dri
 /// The server refuses an engine 9 flow (`422 client_update_required`) unless the start
 /// declares `calls_and_fill` (`BrainCellEngine9BridgeTests.A_client_that_does_not_know_a_field_starts_no_run`
 /// at Tam-ma/tamma 5444175). A plain start (`brain.run.start`, a chat or a workflow run that is
-/// not a hand-off) sends v1 with no capabilities at all.
+/// not a hand-off) is v2 with every capability, like the hand-off (#1087).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "#1087: a plain start declares no calls_and_fill, so the server refuses engine 9 flows"]
 async fn a_plain_start_declares_calls_and_fill() {
     let w = world().await;
     w.mock
         .set_playbook_directives("made-up-e9-caps", vec![plan_step()]);
+    w.mock
+        .set_required_capabilities("made-up-e9-caps", &["calls_and_fill"]);
     let _turns = script_turns(&w, &[PLAN_REPLY]);
     let exec = w.executor("acme/app#10");
     ok(
         w.svc
-            .run_from_chat(start_params("made-up-e9-caps", true), exec)
+            .run_from_chat_gated(start_params("made-up-e9-caps", true), None, exec, None)
             .await,
         "the plain start",
     );

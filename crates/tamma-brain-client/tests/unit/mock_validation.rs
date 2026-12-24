@@ -388,7 +388,7 @@ fn a_respond_is_refused_as_the_server_refuses_it() {
         (
             409,
             json!("conflict"),
-            json!("run is awaiting human response; supply wait_id and choice"),
+            json!("conflict: run is awaiting human response; supply wait_id and choice"),
             true
         )
     );
@@ -420,13 +420,18 @@ fn a_respond_is_refused_as_the_server_refuses_it() {
         (
             409,
             json!("conflict"),
-            json!("run is not awaiting human response"),
+            json!("conflict: run is not awaiting human response"),
             false
         )
     );
     assert_eq!(
         answer_on(json!({"choice": "yes", "answered_by": "user"}), true, true),
-        (409, json!("conflict"), json!("run already finished"), true)
+        (
+            409,
+            json!("conflict"),
+            json!("conflict: run already finished"),
+            true
+        )
     );
 
     for ok in [

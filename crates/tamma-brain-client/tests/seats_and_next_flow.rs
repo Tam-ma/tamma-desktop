@@ -14,7 +14,7 @@ use tamma_brain_client::driver::{
     SeatReviewOutcome, StepContext,
 };
 use tamma_brain_client::protocol::{
-    capabilities_for, validate_outbound_votes, ExactCall, IssueContext, ModelTier, NextFlowOffer,
+    start_capabilities, validate_outbound_votes, ExactCall, IssueContext, ModelTier, NextFlowOffer,
     NextStepRequest, ReceiptStatus, ReviewPassRule, ReviewVotes, Role, StartRunRequest,
     StepDirective, StepReceipt, CAPABILITY_SEATS, HEADER_CLIENT_CAPABILITIES, PROTOCOL_VERSION_V2,
 };
@@ -265,8 +265,14 @@ fn start_request(req_id: &str) -> StartRunRequest {
         },
         client_request_id: Some(req_id.into()),
         protocol_version: Some(PROTOCOL_VERSION_V2.into()),
-        run_context: None,
-        capabilities: capabilities_for(Some(PROTOCOL_VERSION_V2)),
+        run_context: Some(tamma_brain_client::protocol::RunContext {
+            device_id: "dev-1".into(),
+            thread_id: "t-1".into(),
+            project_id: None,
+            request_id: None,
+            origin: tamma_brain_client::protocol::RunOrigin::Chat,
+        }),
+        capabilities: Some(start_capabilities()),
         follow_up_of: None,
         client_facts: None,
         inputs: BTreeMap::new(),
@@ -326,10 +332,7 @@ async fn majority_seat_panel_tallies_votes_advertises_capability_and_offers_next
     assert!(matches!(outcome, RunOutcome::Completed { .. }));
 
     // Start capability `seats` advertised on v2 start and header.
-    assert!(capabilities_for(Some(PROTOCOL_VERSION_V2))
-        .unwrap()
-        .iter()
-        .any(|c| c == CAPABILITY_SEATS));
+    assert!(start_capabilities().iter().any(|c| c == CAPABILITY_SEATS));
     assert!(HEADER_CLIENT_CAPABILITIES.contains(CAPABILITY_SEATS));
 
     // Only one `/start` and one `/next-step`: `next_flow` is NEVER auto-started.

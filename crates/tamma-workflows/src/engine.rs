@@ -10152,12 +10152,16 @@ impl Workflows {
 
     /// Binds a remote `run_id` and its pinned `delivers_changes` flag onto `workflow_id`
     /// under the collision-free `outputs.cloud_binding` and `outputs.cloud_runs[run_id]`.
+    /// `replaces` is the run the caller read on the row (a continuation's previous run, else
+    /// `None`): a row bound to any other run is refused, so one piece of work never ends up
+    /// bound to a second run behind its back.
     pub fn bind_cloud_workflow_run(
         &self,
         workflow_id: &str,
         playbook: &str,
         run_id: &str,
         delivers_changes: bool,
+        replaces: Option<&str>,
     ) -> Result<()> {
         let now = self.now();
         self.tx(|tx| {
@@ -10168,6 +10172,12 @@ impl Workflows {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            let bound = binding.get("run_id").and_then(Value::as_str);
+            if bound.is_some_and(|b| b != run_id && Some(b) != replaces) {
+                return Err(WorkflowError::conflict(
+                    "this work is already bound to another Tamma AI run",
+                ));
+            }
             binding.insert("run_id".into(), json!(run_id));
             binding.insert("playbook".into(), json!(playbook));
             let binding_val = Value::Object(binding);

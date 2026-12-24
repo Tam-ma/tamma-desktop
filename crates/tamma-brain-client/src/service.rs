@@ -348,6 +348,93 @@ struct LoginParts<'a> {
 type LocalRunObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub type RunStartedObserver = Arc<dyn Fn(&str, Option<bool>) -> BrainResult<()> + Send + Sync>;
 
+/// A start on `pinned`, or on the seat's route.
+async fn start_on_route(
+    driver: &RemoteRunDriver,
+    pinned: Option<Route>,
+    req: &StartRunRequest,
+) -> BrainResult<(crate::protocol::StartRunResponse, bool, Route)> {
+    match pinned {
+        Some(route) => driver
+            .start_on(route, req)
+            .await
+            .map(|(s, i)| (s, i, route)),
+        None => driver.start_routed(req).await,
+    }
+}
+
+/// Sends `req`. When the server holds its `client_request_id` for another body (a start an
+/// earlier version sent, v1 or with other capabilities, that ended before its run was bound
+/// here), that run cannot be driven by this body: sends it once more under an id derived from
+/// the old one (the same id every time, so a repeat of this start replays). A second refusal
+/// fails the start.
+///
+/// Removal (dated 2026-12-23): the full Brain and Lite keep a request id for 15 minutes
+/// (tamma-brain `IDEMPOTENCY_TTL_MS`), so only a start an older version sent in the 15
+/// minutes before an upgrade can be refused this way. Delete this re-send after 2027-03-31
+/// if no release after 0.1.71 has changed a start body again.
+pub(crate) async fn start_once_more_if_reused<T, F, Fut>(
+    req: &StartRunRequest,
+    mut send: F,
+) -> BrainResult<T>
+where
+    F: FnMut(StartRunRequest) -> Fut,
+    Fut: std::future::Future<Output = BrainResult<T>>,
+{
+    let attempt = send(req.clone()).await;
+    match (&attempt, &req.client_request_id) {
+        (Err(e), Some(cid)) if is_reused_request_id(e) => {
+            let derived = upgraded_request_id(cid);
+            // Only the derived id: the old one may be a caller's.
+            tracing::info!(
+                client_request_id = %derived,
+                "start re-sent under a derived request id after 409 conflict"
+            );
+            let mut again = req.clone();
+            again.client_request_id = Some(derived);
+            send(again).await
+        }
+        _ => attempt,
+    }
+}
+
+/// What the full Brain and Lite say with `409 conflict` when a `client_request_id` comes back
+/// with another request body (tamma-brain `routes.rs`, Lite `seat.rs`). On the wire it is the
+/// conflict's display text, `conflict: client_request_id reused with a different request`.
+pub const REUSED_REQUEST_ID_MESSAGE: &str = "client_request_id reused with a different request";
+
+/// The server holds this start's `client_request_id` for another request body. Only that
+/// `409 conflict`: any other conflict (a cell's, a concurrent placement) is the start's answer.
+fn is_reused_request_id(e: &BrainClientError) -> bool {
+    matches!(
+        e,
+        BrainClientError::Api {
+            status: 409,
+            code: Some(crate::protocol::ErrorCode::Conflict),
+            message,
+            ..
+        } if message.contains(REUSED_REQUEST_ID_MESSAGE)
+    )
+}
+
+/// The id a start retried after [`is_reused_request_id`] goes out with: bounded, opaque and
+/// the same for the same `cid`.
+fn upgraded_request_id(cid: &str) -> String {
+    let digest = crate::device::sha256_hex(format!("v2-start\n{cid}").as_bytes());
+    format!("v2-{}", &digest[..32])
+}
+
+/// The run context a playbook start sends. Every start is v2 with a run context; only a
+/// hand-off is pinned to an engine (the full Brain).
+enum StartContext {
+    /// No thread to name: [`BrainService::own_run_context`].
+    Own,
+    /// The thread the run starts from; the seat's engine.
+    Thread(crate::protocol::RunContext),
+    /// The requirements → issue-cycle hand-off: its run's context, on the full Brain.
+    HandOff(crate::protocol::RunContext),
+}
+
 pub struct BrainService {
     standalone_finished: Option<LocalRunObserver>,
     engine_observer: Option<EngineObserver>,
@@ -1435,15 +1522,17 @@ impl BrainService {
         Ok(json!({"device_id": target, "revoked": resp.revoked, "this_device": own}))
     }
 
-    /// `brain.run.start`. Free mode fails here with `ENTITLEMENT.TAMMA_AI_REQUIRED` before any
-    /// request is built (zero network I/O).
+    /// A run with the service's own executor and no workflow row (the daemon's `brain.run.start`
+    /// always has a row: [`Self::run_in_workflow`]). Free mode fails here with
+    /// `ENTITLEMENT.TAMMA_AI_REQUIRED` before any request is built (zero network I/O). It has
+    /// no thread, so it starts with a run context of its own ([`Self::own_run_context`]).
     pub async fn run_start(&self, p: RunStartParams) -> BrainResult<Value> {
         self.run_with_executor(
             p,
             self.executor(),
             None,
             self.standalone_finished.clone(),
-            None,
+            StartContext::Own,
         )
         .await
     }
@@ -1451,16 +1540,24 @@ impl BrainService {
     /// Starts a run with a workflow-backed executor and lifecycle callbacks (`on_started` runs
     /// before the driver spawns with `(run_id, delivers_changes)`; `on_finish` runs when the
     /// driver ends with `(run_id, outcome_status)`). Used when `brain.run.start` executes
-    /// through a real `WorkflowRow`.
+    /// through a real `WorkflowRow`: `context` is that row's, so every start of the same work
+    /// (a gate retry included) names the same thread.
     pub async fn run_in_workflow(
         &self,
         p: RunStartParams,
+        context: crate::protocol::RunContext,
         exec: Arc<dyn ExactCallExecutor>,
         on_started: Option<RunStartedObserver>,
         on_finish: Option<LocalRunObserver>,
     ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, on_started, on_finish, None)
-            .await
+        self.run_with_executor(
+            p,
+            exec,
+            on_started,
+            on_finish,
+            StartContext::Thread(context),
+        )
+        .await
     }
 
     fn catalog_cache_key(&self, engine: Engine) -> BrainResult<String> {
@@ -1564,40 +1661,25 @@ impl BrainService {
         }
     }
 
-    pub async fn run_from_chat(
-        &self,
-        p: RunStartParams,
-        exec: Arc<dyn ExactCallExecutor>,
-    ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, None, None, None).await
-    }
-
-    /// [`Self::run_from_chat`] with a pre-drive gate/binding callback that runs after start
-    /// and before the first directive executes.
+    /// A chat run started from a thread, with that thread's run context (`None`, without the
+    /// workflow store: a context of its own, [`Self::own_run_context`]) and a pre-drive gate/binding callback that runs
+    /// after start and before the first directive executes. It starts on the seat's engine.
     pub async fn run_from_chat_gated(
         &self,
         p: RunStartParams,
+        context: Option<crate::protocol::RunContext>,
         exec: Arc<dyn ExactCallExecutor>,
         on_started: Option<RunStartedObserver>,
     ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, on_started, None, None)
+        let context = context.map_or(StartContext::Own, StartContext::Thread);
+        self.run_with_executor(p, exec, on_started, None, context)
             .await
     }
 
     /// Starts the workflow a finished `desktop-requirements` run named next
-    /// (`desktop-issue-cycle`) with the same run context, on protocol v2. It starts on the full
-    /// Brain, where the requirements run was, also after the seat chose Lite for new runs.
-    pub async fn run_in_context(
-        &self,
-        p: RunStartParams,
-        context: crate::protocol::RunContext,
-        exec: Arc<dyn ExactCallExecutor>,
-    ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, None, None, Some(context))
-            .await
-    }
-
-    /// [`Self::run_in_context`] with a pre-drive gate/binding callback.
+    /// (`desktop-issue-cycle`) with the same run context, and a pre-drive gate/binding
+    /// callback. It starts on the full Brain, where the requirements run was, also after the
+    /// seat chose Lite for new runs: the only start that is pinned to an engine.
     pub async fn run_in_context_gated(
         &self,
         p: RunStartParams,
@@ -1605,8 +1687,34 @@ impl BrainService {
         exec: Arc<dyn ExactCallExecutor>,
         on_started: Option<RunStartedObserver>,
     ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, on_started, None, Some(context))
+        self.run_with_executor(p, exec, on_started, None, StartContext::HandOff(context))
             .await
+    }
+
+    /// The run context of a start with no work row behind it (a chat start without the
+    /// workflow store; `brain.run.start` and the CLI's `ai run start` always have one): this
+    /// device's id and a thread id of its own, origin `issue`. Opaque ids only: with a `client_request_id` the
+    /// thread id is a hash of it, so a repeated start (a restart, a retry) sends the same
+    /// context and the server replays it; without one it is a new UUID.
+    fn own_run_context(
+        &self,
+        client_request_id: Option<&str>,
+    ) -> BrainResult<crate::protocol::RunContext> {
+        let device_id = self.device()?.device_id().to_owned();
+        let thread = match client_request_id {
+            Some(cid) => {
+                let digest = crate::device::sha256_hex(format!("{device_id}\nt\n{cid}").as_bytes());
+                digest[..32].to_owned()
+            }
+            None => uuid::Uuid::new_v4().simple().to_string(),
+        };
+        Ok(crate::protocol::RunContext {
+            device_id,
+            thread_id: format!("t-{thread}"),
+            project_id: None,
+            request_id: None,
+            origin: crate::protocol::RunOrigin::Issue,
+        })
     }
 
     /// Fails exactly as `brain.run.start` would before contacting Tamma AI: free mode, signed
@@ -1657,14 +1765,18 @@ impl BrainService {
         exec: Arc<dyn ExactCallExecutor>,
         on_started: Option<RunStartedObserver>,
         observer: Option<LocalRunObserver>,
-        context: Option<crate::protocol::RunContext>,
+        context: StartContext,
     ) -> BrainResult<Value> {
-        // A hand-off continues a full-Brain run there.
-        let pinned = context.is_some().then_some(Route::Full);
+        // A hand-off continues a full-Brain run there; every other start takes the seat's route.
+        let pinned = matches!(context, StartContext::HandOff(_)).then_some(Route::Full);
         match pinned {
             Some(route) => self.check_can_use(route.engine())?,
             None => self.check_can_run()?,
         }
+        let context = match context {
+            StartContext::Own => self.own_run_context(p.client_request_id.as_deref())?,
+            StartContext::Thread(c) | StartContext::HandOff(c) => c,
+        };
         let workflow_id = p.workflow_id.trim().to_owned();
         let raw_issue = IssueContext {
             title: scrub_request_text(p.issue.title.trim()),
@@ -1687,18 +1799,12 @@ impl BrainService {
             workflow_id,
             issue,
             client_request_id: p.client_request_id,
-            protocol_version: context
-                .as_ref()
-                .map(|_| crate::protocol::PROTOCOL_VERSION_V2.to_owned()),
-            run_context: context,
-            capabilities: None,
+            protocol_version: Some(crate::protocol::PROTOCOL_VERSION_V2.to_owned()),
+            run_context: Some(context),
+            capabilities: Some(crate::protocol::start_capabilities()),
             follow_up_of: None,
             client_facts: None,
             inputs: p.inputs,
-        };
-        let req = StartRunRequest {
-            capabilities: crate::protocol::capabilities_for(req.protocol_version.as_deref()),
-            ..req
         };
         crate::client::validate_start(&req)?;
         let cancel = self.shutdown.child_token();
@@ -1706,13 +1812,11 @@ impl BrainService {
             .with_retry(self.cfg.retry)
             .with_human_waits(self.waits.clone())
             .with_event_poll(self.cfg.event_poll);
-        let (started, inserted, route) = match pinned {
-            Some(route) => driver
-                .start_on(route, &req)
-                .await
-                .map(|(s, i)| (s, i, route))?,
-            None => driver.start_routed(&req).await?,
-        };
+        let driver_ref = &driver;
+        let (started, inserted, route) = start_once_more_if_reused(&req, |r| async move {
+            start_on_route(driver_ref, pinned, &r).await
+        })
+        .await?;
         // Also on a replay: the event is recorded once per run (a crash between the start and
         // the record is mended by the retry).
         self.report_engine(&req.workflow_id, route, &started.run_id, &started.run_token);
