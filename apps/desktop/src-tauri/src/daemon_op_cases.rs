@@ -268,7 +268,8 @@ cases! {
     ProjectReposAdd "project_repos_add" => "project.repos.add", r#"{"project_id":"p","path":"/work/shop/web"}"#;
     ProjectReposRemove "project_repos_remove" => "project.repos.remove", r#"{"project_id":"p","name":"web"}"#;
     ProjectReposDiscover "project_repos_discover" => "workflow.shared.run", r#"{"project_id":"p","trigger":"person-request"}"#
-        => r#"{"project_id":"p","trigger":"person-request","flow_id":"project.repos.discover","wait":true}"#;
+        => r#"{"project_id":"p","command_id":"project.repos.discover:person-request","trigger":"person-request","flow_id":"project.repos.discover","wait":true}"#;
+    HeldFlowStartCancel "held_flow_start_cancel" => "workflow.cancel", r#"{"workflow_id":"held-1"}"#;
     ProjectJevReasoningGet "project_jev_reasoning_get" => "project.jev_reasoning.get", r#"{"project_id":"p"}"#;
     ProjectJevReasoningSet "project_jev_reasoning_set" => "project.jev_reasoning.set", r#"{"project_id":"p","enabled":true}"#;
     SecretHookStatus "secret_hook_status" => "secret_hook.status", "{}";
@@ -291,7 +292,8 @@ cases! {
     ConfigValidate "config_validate" => "config.validate", r#"{"content":"autonomy = 80","json":true}"#
         => r#"{"content":"autonomy = 80","format":"json"}"#;
     ConfigProvenance "config_provenance" => "config.provenance", r#"{"path":"routing.default"}"#;
-    ConfigPrompts "config_prompts" => "config.prompts", "{}";
+    ConfigPrompts "config_prompts" => "config.prompts", r#"{"after":"roles/tester/write-tests"}"#;
+    ConfigPrompt "config_prompt" => "config.prompt", r#"{"role":"tester","action":"write-tests"}"#;
     ConfigPromptSet "config_prompt_set" => "config.prompt_set", r#"{"role":"senior_developer","action":"code-review","body":"Review it."}"#;
     ConfigPromptReset "config_prompt_reset" => "config.prompt_reset", r#"{"role":"tester","action":"_system"}"#;
     ConfigSetLocal "config_set_local" => "config.set_local", r#"{"path":"agents.messaging.enabled","value":false}"#;

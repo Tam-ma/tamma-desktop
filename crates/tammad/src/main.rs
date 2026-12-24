@@ -6,7 +6,14 @@
 //!                                            start (or attach to) the daemon
 //! tammad status [--home DIR]                 print daemon.status as JSON
 //! tammad stop [--home DIR]                   request a graceful shutdown
+//! tammad store-smoke [--home DIR] [--flow ID] [--store-timeout SECS] [--turn-timeout SECS]
+//!                                            the release gate against the flow store
 //! ```
+//!
+//! `store-smoke` (`tammad::store_smoke`) runs this daemon on a new, empty home (`--home` or
+//! `$TAMMA_HOME`; never `~/.tamma`) against the flow store it would use (`$TAMMA_FLOWS_URL`, else
+//! the built-in one), with a scripted agent, and exits 1 unless every prompt and flow meant for
+//! this version is taken and a planning run's first prompted turn gets the store's prompt.
 //!
 //! `--consent-executable` (or `$TAMMA_CONSENT_EXECUTABLE`) names the Desktop app binary whose
 //! peers may grant human consent for native methods; without it consent-gated calls are refused.
@@ -33,6 +40,8 @@ use tammad::{lock, logging, Client, DaemonConfig, StartError, CONSENT_EXECUTABLE
 const EXIT_USAGE: u8 = 64;
 const EXIT_UNAVAILABLE: u8 = 69;
 const EXIT_SOFTWARE: u8 = 70;
+/// `store-smoke` found the store unfit for this version.
+const EXIT_GATE: u8 = 1;
 
 /// After the daemon stopped, how long work still running on the async runtime (a provider turn
 /// blocked on its tool, say) may keep the process up. The state root is already released.
@@ -48,6 +57,10 @@ struct Args {
     version: bool,
     desktop_child: bool,
     user_session_stdin: bool,
+    /// `store-smoke`: the flow its run starts, and its waits in seconds.
+    smoke_flow: Option<String>,
+    smoke_store_wait: Option<u64>,
+    smoke_turn_wait: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -72,13 +85,22 @@ fn parse_args_from(
         version: false,
         desktop_child: false,
         user_session_stdin: false,
+        smoke_flow: None,
+        smoke_store_wait: None,
+        smoke_turn_wait: None,
     };
     let mut flag_consent = None;
     let mut it = argv.into_iter();
     while let Some(raw) = it.next() {
         let arg = raw.to_string_lossy().into_owned();
         match arg.as_str() {
-            "run" | "status" | "stop" => args.command = arg,
+            "run" | "status" | "stop" | "store-smoke" => args.command = arg,
+            "--flow" => {
+                let flow = it.next().ok_or("--flow needs a workflow definition id")?;
+                args.smoke_flow = Some(flow.to_string_lossy().into_owned());
+            }
+            "--store-timeout" => args.smoke_store_wait = Some(seconds(it.next(), &arg)?),
+            "--turn-timeout" => args.smoke_turn_wait = Some(seconds(it.next(), &arg)?),
             "--home" => args.home = Some(it.next().ok_or("--home needs a directory")?.into()),
             "--consent-executable" => {
                 flag_consent = Some(PathBuf::from(
@@ -107,6 +129,14 @@ fn parse_args_from(
     }
     args.consent_executable = tammad::resolve_consent_executable(flag_consent, consent_env);
     Ok(args)
+}
+
+/// A flag's value as a whole number of seconds above 0.
+fn seconds(value: Option<OsString>, flag: &str) -> Result<u64, String> {
+    value
+        .and_then(|v| v.to_str()?.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .ok_or_else(|| format!("{flag} needs a number of seconds above 0"))
 }
 
 fn print_json(value: serde_json::Value) {
@@ -165,7 +195,7 @@ fn main() -> ExitCode {
                 eprintln_scrubbed!("error: {msg}");
             }
             eprintln_scrubbed!(
-                "usage: tammad [run|status|stop] [--home DIR] [--log-stderr] [--consent-executable PATH]"
+                "usage: tammad [run|status|stop|store-smoke] [--home DIR] [--log-stderr] [--consent-executable PATH]"
             );
             return ExitCode::from(EXIT_USAGE);
         }
@@ -173,6 +203,9 @@ fn main() -> ExitCode {
     if args.version {
         println!("tammad {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if args.command == "store-smoke" {
+        return run_store_smoke(&args, std::env::var_os(tamma_core::paths::TAMMA_HOME_ENV));
     }
     let root = match StateRoot::resolve_from(
         args.home
@@ -299,6 +332,89 @@ fn main() -> ExitCode {
         lock.release();
     }
     code
+}
+
+/// `tammad store-smoke`. `home_env` is `$TAMMA_HOME`; `--home` wins over it. Prints variable
+/// names, never their values: CI logs are public.
+fn run_store_smoke(args: &Args, home_env: Option<OsString>) -> ExitCode {
+    use tammad::flow_store::{FlowStoreConfig, ADDRESS_ENV};
+    use tammad::store_smoke::{self, SmokeConfig};
+
+    let named_by = if args.home.is_some() {
+        "--home".to_owned()
+    } else {
+        tamma_core::paths::TAMMA_HOME_ENV.to_owned()
+    };
+    let Some(home) = args
+        .home
+        .clone()
+        .or_else(|| home_env.filter(|h| !h.is_empty()).map(PathBuf::from))
+        .filter(|h| h.is_absolute())
+    else {
+        eprintln_scrubbed!(
+            "error: store-smoke needs --home or {} naming a new, empty folder by its full path",
+            tamma_core::paths::TAMMA_HOME_ENV
+        );
+        return ExitCode::from(EXIT_USAGE);
+    };
+    if let Err(f) = store_smoke::check_fresh(&home) {
+        eprintln_scrubbed!("error: {f}");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let root = match std::fs::create_dir_all(&home)
+        .map_err(|e| e.to_string())
+        .and_then(|()| StateRoot::open(&home).map_err(|e| e.to_string()))
+    {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln_scrubbed!("error: {e}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    if let Err(e) = logging::init(&root, args.log_stderr) {
+        eprintln_scrubbed!("warning: logging disabled: {e}");
+    }
+    let address = std::env::var(ADDRESS_ENV)
+        .ok()
+        .filter(|a| !a.trim().is_empty());
+    println!(
+        "env: home from {named_by}; {ADDRESS_ENV} {}",
+        if address.is_some() {
+            "set"
+        } else {
+            "not set (the built-in store and keys)"
+        },
+    );
+    let mut cfg = SmokeConfig::new(home, FlowStoreConfig::from_env(address));
+    if let Some(flow) = &args.smoke_flow {
+        cfg.flow = flow.clone();
+    }
+    if let Some(s) = args.smoke_store_wait {
+        cfg.store_wait = Duration::from_secs(s);
+    }
+    if let Some(s) = args.smoke_turn_wait {
+        cfg.turn_wait = Duration::from_secs(s);
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln_scrubbed!("error: {e}");
+            return ExitCode::from(EXIT_SOFTWARE);
+        }
+    };
+    let home = cfg.home.clone();
+    let result = runtime.block_on(store_smoke::run(cfg, &|line| println!("{line}")));
+    runtime.shutdown_timeout(EXIT_GRACE);
+    // Every failure with its detail, and the result line, in one place.
+    if store_smoke::report(&result, &home, &|line| println!("{line}")) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_GATE)
+    }
 }
 
 async fn remote(root: &StateRoot, method: &str) -> ExitCode {
@@ -437,6 +553,34 @@ async fn run(config: DaemonConfig) -> (ExitCode, Option<lock::InstanceLock>) {
 mod tests {
     use super::*;
 
+    /// The smoke never runs on a home that was used: not one named nowhere, not a relative one,
+    /// not one with anything in it.
+    #[test]
+    fn store_smoke_needs_a_new_empty_home_by_its_full_path() {
+        let usage = format!("{:?}", ExitCode::from(EXIT_USAGE));
+        let refused = |code: ExitCode| format!("{code:?}") == usage;
+        let args = |home: Option<&str>| {
+            let mut v = vec!["store-smoke".to_owned()];
+            if let Some(h) = home {
+                v.extend(["--home".to_owned(), h.to_owned()]);
+            }
+            parse_args_from(v.into_iter().map(OsString::from), None).unwrap()
+        };
+        assert!(refused(run_store_smoke(&args(None), None)));
+        assert!(refused(run_store_smoke(&args(Some("relative/home")), None)));
+        let used = tempfile::tempdir().unwrap();
+        std::fs::write(used.path().join("daemon.pid"), "1").unwrap();
+        let home = used.path().to_string_lossy().into_owned();
+        assert!(refused(run_store_smoke(&args(Some(&home)), None)));
+        // `$TAMMA_HOME` names it the same way, and is refused the same way.
+        assert!(refused(run_store_smoke(
+            &args(None),
+            Some(OsString::from(home))
+        )));
+        let names: Vec<_> = std::fs::read_dir(used.path()).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1, "a refused home is left as it was");
+    }
+
     fn argv(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
     }
@@ -484,6 +628,28 @@ mod tests {
         assert!(parse_args_from(argv(&["--consent-executable"]), None).is_err());
         assert!(parse_args_from(argv(&["--bogus"]), None).is_err());
         assert!(parse_args_from(argv(&["-V"]), None).unwrap().version);
+
+        let a = parse_args_from(
+            argv(&[
+                "store-smoke",
+                "--flow",
+                "adl.plan",
+                "--store-timeout",
+                "30",
+                "--turn-timeout",
+                "9",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(a.command, "store-smoke");
+        assert_eq!(a.smoke_flow.as_deref(), Some("adl.plan"));
+        assert_eq!((a.smoke_store_wait, a.smoke_turn_wait), (Some(30), Some(9)));
+        for bad in ["0", "-1", "soon"] {
+            assert!(parse_args_from(argv(&["store-smoke", "--turn-timeout", bad]), None).is_err());
+        }
+        assert!(parse_args_from(argv(&["store-smoke", "--store-timeout"]), None).is_err());
+        assert!(parse_args_from(argv(&["store-smoke", "--flow"]), None).is_err());
 
         // Legacy `--experimental=jev` launch flags stay accepted as a harmless no-op.
         let a = parse_args_from(argv(&["run", "--experimental=jev"]), None).unwrap();

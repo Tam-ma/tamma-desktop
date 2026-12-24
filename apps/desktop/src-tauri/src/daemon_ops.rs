@@ -258,6 +258,8 @@ pub struct RoleRanking {
 
 /// The shared local flow that finds a project's repositories (`tamma_workflows::shared_flows`).
 const REPOS_DISCOVER_FLOW: &str = "project.repos.discover";
+/// What the id of a start kept until its flow arrives starts with.
+const HELD_PREFIX: &str = "held-";
 /// The triggers Desktop fires it with (`tamma_workflows::shared_flows::trigger`).
 const REPOS_DISCOVER_TRIGGERS: [&str; 2] = ["project-opened", "person-request"];
 
@@ -1024,6 +1026,11 @@ pub enum DaemonOp {
         project_id: String,
         trigger: String,
     },
+    /// Cancels a start kept until its flow arrives (`held_id` of a `workflow.shared.run`
+    /// answer); it never runs. Only a kept start's id is taken: no run is cancelled this way.
+    HeldFlowStartCancel {
+        workflow_id: String,
+    },
     /// Whether a project's Tamma may ask Jev while it reasons (`project.jev_reasoning`).
     ProjectJevReasoningGet {
         project_id: String,
@@ -1109,8 +1116,18 @@ pub enum DaemonOp {
         #[serde(default)]
         repo_path: Option<String>,
     },
-    /// Settings → Automation → Prompts: every SaaS role+action prompt and where it comes from.
+    /// Settings → Automation → Prompts: one page of the SaaS role+action prompts and where each
+    /// comes from, without their text; `after` is the page before's `next_after`.
     ConfigPrompts {
+        #[serde(default)]
+        repo_path: Option<String>,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// One role+action prompt with its text, for the editor.
+    ConfigPrompt {
+        role: String,
+        action: String,
         #[serde(default)]
         repo_path: Option<String>,
     },
@@ -2437,6 +2454,10 @@ fn prompt_scope(
         Some(_) => Err(bad("scope must be `user` or `project`")),
     }
 }
+
+/// A `config.prompts` page cursor is a prompt key: `roles/<role>/<action>`, names of at most
+/// 64 bytes each.
+const MAX_PROMPT_CURSOR: usize = 256;
 
 /// A SaaS prompt role or action name (`senior_developer`, `code-review`, `_system`).
 fn prompt_name(field: &str, v: &str) -> Result<String, CommandError> {
@@ -3941,10 +3962,23 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             if !REPOS_DISCOVER_TRIGGERS.contains(&trigger.as_str()) {
                 return Err(bad("trigger must be project-opened or person-request"));
             }
+            // The same ask each time for the project and trigger: asked again while the flow
+            // downloads, it is the one start kept, never another.
+            m.insert(
+                "command_id".into(),
+                json!(format!("{REPOS_DISCOVER_FLOW}:{trigger}")),
+            );
             m.insert("trigger".into(), json!(trigger));
             m.insert("flow_id".into(), json!(REPOS_DISCOVER_FLOW));
             m.insert("wait".into(), json!(true));
             "workflow.shared.run"
+        }
+        DaemonOp::HeldFlowStartCancel { workflow_id } => {
+            if !workflow_id.starts_with(HELD_PREFIX) {
+                return Err(bad("workflow_id must name a kept flow start"));
+            }
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.cancel"
         }
         DaemonOp::ProjectJevReasoningGet { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
@@ -4082,9 +4116,27 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "config.provenance"
         }
-        DaemonOp::ConfigPrompts { repo_path } => {
+        DaemonOp::ConfigPrompts { repo_path, after } => {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            put(
+                &mut m,
+                "after",
+                after
+                    .as_deref()
+                    .map(|a| text("after", a, MAX_PROMPT_CURSOR))
+                    .transpose()?,
+            );
             "config.prompts"
+        }
+        DaemonOp::ConfigPrompt {
+            role,
+            action,
+            repo_path,
+        } => {
+            m.insert("role".into(), json!(prompt_name("role", role)?));
+            m.insert("action".into(), json!(prompt_name("action", action)?));
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            "config.prompt"
         }
         DaemonOp::ConfigPromptSet {
             role,
@@ -5286,7 +5338,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 17] = [
+const SURFACED_CODE_FAMILIES: [&str; 18] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5311,6 +5363,8 @@ const SURFACED_CODE_FAMILIES: [&str; 17] = [
     "LAWH.HOSTED.",
     // The Overview's status check did not finish: it keeps its last answer and offers a retry.
     "STATUS_ANSWER.",
+    // Settings → Prompts: a prompt too large to send, said in the UI's language.
+    "PROMPT.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -5668,6 +5722,21 @@ mod tests {
         // `project-added` is the daemon's own.
         for trigger in ["project-added", "project-opend", ""] {
             assert!(ask(trigger).is_err(), "{trigger}");
+        }
+    }
+
+    /// Desktop cancels only kept flow starts with this op, by the daemon's own prefix.
+    #[test]
+    fn a_kept_start_cancel_takes_only_a_kept_starts_id() {
+        assert_eq!(HELD_PREFIX, tamma_workflows::prompt_wait::HELD_PREFIX);
+        let ask = |id: &str| {
+            plan(&op(json!({"op": "held_flow_start_cancel", "workflow_id": id})).unwrap())
+        };
+        let (method, params) = ask("held-1").unwrap();
+        assert_eq!(method, "workflow.cancel");
+        assert_eq!(params, json!({"workflow_id": "held-1"}));
+        for id in ["wf-1", "req-1", "", "held"] {
+            assert!(ask(id).is_err(), "{id}");
         }
     }
 
@@ -6264,6 +6333,10 @@ mod tests {
             ),
             (json!({"op": "config_prompts"}), "config.prompts"),
             (
+                json!({"op": "config_prompt", "role": "tester", "action": "write-tests"}),
+                "config.prompt",
+            ),
+            (
                 json!({"op": "config_prompt_set", "role": "senior_developer", "action": "code-review", "body": "Review it."}),
                 "config.prompt_set",
             ),
@@ -6629,6 +6702,10 @@ mod tests {
             "WORKFLOW.HELD_MESSAGE_GONE"
         );
         assert_eq!(
+            client_error(rpc(json!({"code": "PROMPT.TOO_LARGE"}))).code,
+            "PROMPT.TOO_LARGE"
+        );
+        assert_eq!(
             client_error(rpc(json!({"code": "LAWH.NOT_FOUND"}))).code,
             "DAEMON.RPC_ERROR"
         );
@@ -6698,6 +6775,9 @@ mod tests {
             json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b", "scope": "repo", "repo_path": "/work/app"}),
             json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b", "scope": "project"}),
             json!({"op": "config_prompt_reset", "role": "tester", "action": "write-tests", "scope": "project"}),
+            json!({"op": "config_prompt", "role": "../x", "action": "write-tests"}),
+            json!({"op": "config_prompts", "after": "x".repeat(257)}),
+            json!({"op": "config_prompts", "after": "roles/tester/a\u{0}b"}),
         ] {
             let o = op(bad_prompt.clone()).unwrap();
             assert!(plan(&o).is_err(), "{bad_prompt}");

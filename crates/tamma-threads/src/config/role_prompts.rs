@@ -8,12 +8,17 @@
 //! 1. the project layer: Tamma's own per-project override (runtime config rows in Tamma's
 //!    state, keyed by project, written by Desktop);
 //! 2. the user layer (`~/.tamma/templates/prompts/roles/<role>/<action>.md`);
-//! 3. the cached R2 store prompt (`prompts/<role>/<action>.md`, verified by sha256);
+//! 3. the cached R2 store prompt (the file the signed index names, verified by sha256);
 //! 4. the role's `_system` prompt (through the same three layers);
-//! 5. otherwise a loud error (no built-in vendored fallback; if offline with no cached store,
-//!    tells the person to connect to the internet once).
+//! 5. otherwise a loud error (no built-in vendored fallback). It says why: no prompt store has
+//!    been downloaded here, this app refused some of its prompt entries (an update may be
+//!    needed), or the store has no such prompt.
+//!
+//! A stage's text ([`render`]) waits instead while the store may still bring a prompt it
+//! needs ([`PromptError::Downloading`]); Settings ([`resolve`], [`entry`]) shows what answers
+//! now.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -82,6 +87,11 @@ pub fn wire_role(role: &str) -> Option<&'static str> {
         .filter(|to| KNOWN_WIRE_ROLES.contains(to))
 }
 
+/// The store index's key of a role+action prompt (`<role>/<action>`).
+fn key_of(role: &str, action: &str) -> String {
+    format!("{role}/{action}")
+}
+
 /// The `prompts` key of a role+action entry.
 pub fn key(role: &str, action: &str) -> String {
     format!("roles/{role}/{action}")
@@ -128,6 +138,53 @@ pub struct Layers {
     pub user: BTreeMap<String, String>,
     /// Verified prompts downloaded from the R2 store (empty until downloaded; no vendored fallback).
     pub builtin: BTreeMap<String, String>,
+    /// What the store's signed index gave, so a missing prompt is explained truthfully.
+    pub store: StoreStatus,
+}
+
+/// What the R2 store's signed index gave this app, beside the prompts in [`Layers::builtin`].
+/// Keys are the index's, `<wire role>/<action>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoreStatus {
+    /// A signed index is here.
+    pub downloaded: bool,
+    /// How many prompt entries the index lists.
+    pub listed: usize,
+    /// The entries this app refused.
+    pub refused: BTreeSet<String>,
+    /// The entries whose files are not downloaded yet.
+    pub downloading: BTreeSet<String>,
+    /// No prompt store answers on this computer: nothing more will come.
+    pub off: bool,
+}
+
+/// Why a stage uses its role's `_system` prompt for an action the store does list: this app
+/// refused its entry. The work goes on; the person is told. (A prompt still downloading is
+/// waited for, never replaced: [`PromptError::Downloading`].)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    Refused,
+}
+
+impl FallbackReason {
+    /// The code a log line and Settings carry.
+    pub fn code(self) -> &'static str {
+        match self {
+            FallbackReason::Refused => "refused",
+        }
+    }
+}
+
+/// Why no layer answered, as the person is told it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreState {
+    /// Nothing from the store is here: it was never downloaded.
+    NotDownloaded,
+    /// The index is here, and this app refused `refused` of its `listed` prompt entries.
+    Refused { refused: usize, listed: usize },
+    /// The store's prompts are here; none answers this.
+    Loaded,
 }
 
 fn body_of(v: &Value) -> Option<String> {
@@ -182,7 +239,72 @@ impl Layers {
             project,
             user,
             builtin,
+            store: StoreStatus::default(),
         }
+    }
+
+    /// These layers, with what the store's index gave.
+    pub fn with_store(mut self, store: StoreStatus) -> Self {
+        self.store = store;
+        self
+    }
+
+    /// Why the store layer lacks the prompt of `wire` role (`None`: no such role) and `action`.
+    /// Only an entry this lookup needs, the action's or the role's `_system`, being refused is
+    /// reported: an unrelated one would send the person the wrong way.
+    pub fn store_state(&self, wire: Option<&str>, action: &str) -> StoreState {
+        let s = &self.store;
+        if !s.downloaded {
+            return StoreState::NotDownloaded;
+        }
+        let Some(wire) = wire else {
+            return StoreState::Loaded;
+        };
+        let needed = [key_of(wire, action), key_of(wire, SYSTEM_ACTION)];
+        if needed.iter().any(|k| s.refused.contains(k)) {
+            StoreState::Refused {
+                refused: s.refused.len(),
+                listed: s.listed,
+            }
+        } else {
+            StoreState::Loaded
+        }
+    }
+
+    /// Why the store lacks `wire`/`action` although its index lists it, if it does.
+    pub fn store_gap(&self, wire: &str, action: &str) -> Option<FallbackReason> {
+        self.store
+            .refused
+            .contains(&key_of(wire, action))
+            .then_some(FallbackReason::Refused)
+    }
+
+    /// Whether the store may still bring `wire`/`action`'s prompt, which no layer has now: a
+    /// store answers here, and its index has not come yet or lists it and its file is still
+    /// downloading.
+    fn may_still_come(&self, wire: &str, action: &str) -> bool {
+        let index_key = key_of(wire, action);
+        !self.store.off
+            && (!self.store.downloaded || self.store.downloading.contains(&index_key))
+            && self.winning(&key(wire, action)).is_none()
+    }
+
+    /// The store's keys (`<wire role>/<action>`) a lookup of `wire`/`action` waits for: the
+    /// action's own prompt when it may still come, else the role's `_system` prompt when the
+    /// lookup needs it (before the action's prompt, or in its place) and it may still come.
+    /// Empty: what answers now is what will answer.
+    pub fn waits_for(&self, wire: &str, action: &str) -> Vec<String> {
+        if self.may_still_come(wire, action) {
+            let mut keys = vec![key_of(wire, action)];
+            if action != SYSTEM_ACTION && self.may_still_come(wire, SYSTEM_ACTION) {
+                keys.push(key_of(wire, SYSTEM_ACTION));
+            }
+            return keys;
+        }
+        if action != SYSTEM_ACTION && self.may_still_come(wire, SYSTEM_ACTION) {
+            return vec![key_of(wire, SYSTEM_ACTION)];
+        }
+        Vec::new()
     }
 
     /// The highest layer holding `key`, and its text.
@@ -263,6 +385,10 @@ pub struct RolePrompt {
     pub source: Source,
     /// The role's `_system` prompt answered because no layer has the action.
     pub system_fallback: bool,
+    /// With `system_fallback`: the store's index lists the action, and this is why its own
+    /// prompt is not here. Logged and shown in Settings, never quiet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackReason>,
     /// The full stored text, front matter included.
     pub raw: String,
     pub front_matter: FrontMatter,
@@ -283,7 +409,15 @@ pub enum PromptError {
     NotFound {
         role: String,
         action: String,
-        store_empty: bool,
+        store: StoreState,
+    },
+    /// The prompt store may still bring a prompt a stage needs (`keys`, the store's
+    /// `<wire role>/<action>`): the stage waits for it, never runs on another one. Only
+    /// [`render`], the stage's text, says this; [`resolve`] answers with what is here now.
+    Downloading {
+        role: String,
+        action: String,
+        keys: Vec<String>,
     },
     /// The prompt that answered does not render (malformed `{{…}}`).
     Template { key: String, message: String },
@@ -295,15 +429,27 @@ impl std::fmt::Display for PromptError {
             PromptError::NotFound {
                 role,
                 action,
-                store_empty: true,
+                store: StoreState::NotDownloaded,
             } => write!(
                 f,
-                "no prompt for role `{role}` action `{action}`: Tamma's prompt store has not been downloaded yet; go online once so Tamma can download its prompts"
+                "no prompt for role `{role}` action `{action}`: Tamma's prompts have not been downloaded on this computer"
             ),
             PromptError::NotFound {
                 role,
                 action,
-                store_empty: false,
+                store: StoreState::Refused { refused, listed },
+            } => write!(
+                f,
+                "no prompt for role `{role}` action `{action}`: Tamma downloaded its prompt store, but this version of Tamma could not use {refused} of its {listed} prompts (Tamma's log names them). If there's an update for Tamma, please install it"
+            ),
+            PromptError::Downloading { role, action, .. } => write!(
+                f,
+                "the prompt for role `{role}` action `{action}` is still downloading from Tamma's prompt store; the stage starts once it is here"
+            ),
+            PromptError::NotFound {
+                role,
+                action,
+                store: StoreState::Loaded,
             } => write!(
                 f,
                 "no prompt for role `{role}` action `{action}`: neither this project's override, your prompts, the prompt store action nor the role's _system prompt has one"
@@ -317,13 +463,13 @@ impl std::fmt::Display for PromptError {
 
 impl std::error::Error for PromptError {}
 
-/// Resolves a role+action prompt through the Tamma-owned layers. `role` may be a Desktop role.
+/// Resolves a role+action prompt through the Tamma-owned layers, as they are now (what Settings
+/// shows and edits). `role` may be a Desktop role.
 pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, PromptError> {
-    let store_empty = l.builtin.is_empty();
     let not_found = || PromptError::NotFound {
         role: role.to_owned(),
         action: action.to_owned(),
-        store_empty,
+        store: l.store_state(wire_role(role), action),
     };
     let wire = wire_role(role).ok_or_else(not_found)?;
     if !valid_name(action) {
@@ -340,12 +486,14 @@ pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, Promp
         }
     };
     let (front_matter, _) = split_front_matter(&raw);
+    let fallback = system_fallback.then(|| l.store_gap(wire, action)).flatten();
     Ok(RolePrompt {
         role: wire.to_owned(),
         action: action.to_owned(),
         key: k,
         source,
         system_fallback,
+        fallback,
         digest: super::sha256_hex(raw.as_bytes()),
         raw,
         front_matter,
@@ -385,7 +533,20 @@ pub fn neutralise_block_closers(value: &str) -> String {
 
 /// The text a Desktop turn receives: the role's `_system` prompt, then the action template,
 /// both rendered the same way (with any `## Standalone input and reply` section cut).
+///
+/// A prompt the store may still bring is waited for ([`PromptError::Downloading`]): the stage
+/// never runs on what answers in its place meanwhile.
 pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptError> {
+    if let Some(wire) = wire_role(role).filter(|_| valid_name(action)) {
+        let keys = l.waits_for(wire, action);
+        if !keys.is_empty() {
+            return Err(PromptError::Downloading {
+                role: wire.to_owned(),
+                action: action.to_owned(),
+                keys,
+            });
+        }
+    }
     let p = resolve(l, role, action)?;
     let rendered = |key: &str, raw: &str| {
         let cut = tamma_workflows::stage_prompts::cut_standalone_section(raw);
@@ -410,30 +571,71 @@ pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptErro
     })
 }
 
-/// One resolved entry for Settings → Automation → Prompts.
-pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
+/// One resolved entry for the Settings → Automation → Prompts list: everything the list shows,
+/// and never a prompt's text, so a list's size does not grow with the prompts' size. The text
+/// comes one prompt at a time from [`detail`]. An action that answers with its role's `_system`
+/// prompt is listed only when the store's index lists the action: then it says so
+/// (`fallback`), keyed by the action, so the person can see why and give it their own edit.
+pub fn summary(l: &Layers, role: &str, action: &str) -> Option<Value> {
     let p = resolve(l, role, action).ok()?;
-    if p.system_fallback {
-        return None;
-    }
-    Some(json!({
-        "role": p.role,
-        "action": p.action,
-        "key": p.key,
-        "source": p.source,
-        "front_matter": p.front_matter,
-        "body": p.raw,
-        "digest": p.digest,
-        "builtin_body": l.builtin.get(&p.key).cloned().unwrap_or_default(),
-        "user_override": l.user.contains_key(&p.key),
-        "project_override": l.project.contains_key(&p.key),
-        "stages": stages_of(&p.role, &p.action),
-    }))
+    listed(l, &p)
 }
 
-/// Every role+action currently present in the R2 prompt store or local override layers, resolved.
-pub fn list(l: &Layers) -> Vec<Value> {
-    let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+/// The list entry of a resolved prompt, or `None` for one answered by its role's `_system`
+/// prompt for an action the store does not list.
+fn listed(l: &Layers, p: &RolePrompt) -> Option<Value> {
+    let key = match (p.system_fallback, p.fallback) {
+        (false, _) => p.key.clone(),
+        (true, Some(_)) => key(&p.role, &p.action),
+        (true, None) => return None,
+    };
+    let mut entry = json!({
+        "role": p.role,
+        "action": p.action,
+        "key": key,
+        "source": p.source,
+        // The variables a prompt names are only in its text, so they come with `detail`.
+        "front_matter": FrontMatter {
+            variables: Vec::new(),
+            ..p.front_matter.clone()
+        },
+        "digest": p.digest,
+        "size": p.raw.len(),
+        "user_override": l.user.contains_key(&key),
+        "project_override": l.project.contains_key(&key),
+        "stages": stages_of(&p.role, &p.action),
+    });
+    if let Some(reason) = p.fallback {
+        entry["fallback"] = json!(reason);
+    }
+    Some(entry)
+}
+
+/// One resolved entry with its text (`body`, front matter included) and the variables it names,
+/// for the prompt editor. For a `fallback` entry the text is the role's `_system` prompt that
+/// answers for it.
+pub fn detail(l: &Layers, role: &str, action: &str) -> Option<Value> {
+    let p = resolve(l, role, action).ok()?;
+    let mut entry = listed(l, &p)?;
+    entry["front_matter"] = json!(p.front_matter);
+    entry["body"] = json!(p.raw);
+    Some(entry)
+}
+
+/// One page of the list: the entries after the key `after` (from the start with none), in key
+/// order, while their JSON fits in `budget` bytes, and the key to pass as `after` for the next
+/// page (`None` on the last). A page always holds at least one entry, so paging always ends.
+pub fn list_page(l: &Layers, after: Option<&str>, budget: usize) -> (Vec<Value>, Option<String>) {
+    // The store's index lists these too, though this app could not use their text. One still
+    // downloading is not listed until it is here: only a stage waits for it.
+    let gaps: BTreeSet<String> = l
+        .store
+        .refused
+        .iter()
+        .filter_map(|k| k.split_once('/'))
+        .map(|(role, action)| key(role, action))
+        .collect();
+    let mut keys: BTreeSet<&str> = gaps.iter().map(String::as_str).collect();
     for k in l
         .builtin
         .keys()
@@ -442,10 +644,23 @@ pub fn list(l: &Layers) -> Vec<Value> {
     {
         keys.insert(k.as_str());
     }
-    keys.into_iter()
-        .filter_map(parse_key)
-        .filter_map(|(role, action)| entry(l, role, action))
-        .collect()
+    let mut page = Vec::new();
+    // The list's brackets.
+    let (mut used, mut last) = (2, None);
+    for k in keys.into_iter().filter(|k| after.is_none_or(|a| *k > a)) {
+        let Some(entry) = parse_key(k).and_then(|(role, action)| summary(l, role, action)) else {
+            continue;
+        };
+        // The entry and the comma before it.
+        let size = entry.to_string().len() + 1;
+        if used + size > budget && last.is_some() {
+            return (page, last.map(str::to_owned));
+        }
+        used += size;
+        last = Some(k);
+        page.push(entry);
+    }
+    (page, None)
 }
 
 /// The stages that use a role+action (shown next to the prompt).

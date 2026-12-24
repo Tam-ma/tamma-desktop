@@ -823,28 +823,65 @@ fn a_start_says_why_there_is_no_flow_and_a_run_keeps_its_version_and_hash() {
     let folder = h.base.join("project");
     std::fs::create_dir_all(&folder).unwrap();
     wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+    // The person's start: kept while its flow may still come.
     let start = |id: &str| {
-        let ask = json!({"flow_id": id, "project_id": "proj", "trigger": "person-request"});
-        wf.shared_flow_run(ask, "local:test").unwrap()
+        let ask = json!({"flow_id": id, "project_id": "proj", "trigger": "person-request",
+                         "command_id": "ask-1"});
+        wf.shared_flow_start(ask, "local:test").unwrap()
     };
     let p = Publisher::with(&[(ONE, "1.0.0")]);
     let mut store = open(root.path(), &p);
     wf.set_shared_flows(store.choose().loaded);
-    assert_eq!(start(ONE)["reason"], "flows_not_fetched");
+    // The store may still bring the flow: the start is kept, not refused.
+    let not_fetched = start(ONE);
+    assert_eq!(not_fetched["reason"], "flows_not_fetched");
+    assert_eq!(not_fetched["held"], true);
+    let held_id = not_fetched["held_id"].as_str().unwrap().to_owned();
+    assert!(held_id.starts_with("held-"), "{held_id}");
+    // Tamma's own start of the same flow is not kept: it says why, as before.
+    let own = wf
+        .shared_flow_run(
+            json!({"flow_id": ONE, "project_id": "proj", "trigger": "person-request"}),
+            "tamma:run-end",
+        )
+        .unwrap();
+    assert_eq!(own["reason"], "flows_not_fetched");
+    assert!(own.get("held").is_none(), "held: {}", own["held"]);
     store.take_index(&p.index(), None).unwrap();
     wf.set_shared_flows(store.choose().loaded);
     let waiting = start(ONE);
     assert_eq!(waiting["reason"], "flow_downloading");
     assert_eq!(
-        (&waiting["skipped"], &waiting["workflow_id"]),
-        (&json!(true), &json!(null))
+        (
+            &waiting["skipped"],
+            &waiting["held"],
+            &waiting["workflow_id"]
+        ),
+        (&json!(true), &json!(true), &json!(null))
     );
-    assert_eq!(start(TWO)["reason"], "flow_unavailable");
-    wf.set_shared_flows(fetch(&store, &p).loaded);
-    assert!(wf.flow_versions_in_use().unwrap().is_empty());
-    let id = start(ONE)["workflow_id"].as_str().unwrap().to_owned();
+    // The same ask again (its caller's same `command_id`) is the one kept.
+    assert_eq!(waiting["held_id"], held_id.as_str());
+    // The index does not list this one: it will not come, so nothing is kept.
+    let absent = start(TWO);
+    assert_eq!(absent["reason"], "flow_unavailable");
+    assert!(absent.get("held").is_none(), "held: {}", absent["held"]);
 
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let runs_of = |flow: &str| {
+        let sql = "SELECT workflow_id FROM workflows WHERE definition_id = ?1";
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map([flow], |r| r.get::<_, String>(0)).unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>()
+    };
+    assert!(runs_of(ONE).is_empty());
+    // The flow came: the kept start is made by itself, once for the two starts it kept.
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    let [id] = <[String; 1]>::try_from(runs_of(ONE)).unwrap();
+    assert!(runs_of(TWO).is_empty());
+    // Kept starts are made once: the next flows start nothing more.
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert_eq!(runs_of(ONE), std::slice::from_ref(&id));
+
     let row = |sql: &str| db.query_row(sql, [&id], |r| r.get::<_, String>(0)).unwrap();
     let params: Value =
         serde_json::from_str(&row("SELECT params FROM workflows WHERE workflow_id = ?1")).unwrap();
@@ -990,6 +1027,16 @@ fn min_desktop_picks_newest_fitting_version_and_falls_back_to_active() {
     store69.take_index(&p.index(), None).unwrap();
     let chosen69 = fetch(&store69, &p);
     assert_eq!(versions(&chosen69), vec![format!("{ONE}@1.0.0")]);
+    // The versions passed over were for a newer app: not ones this app should have run.
+    let newer: Vec<_> = chosen69
+        .skipped
+        .iter()
+        .map(|s| (s.version.to_string(), s.for_newer_app))
+        .collect();
+    assert_eq!(
+        newer,
+        [("2.1.0".to_owned(), true), ("2.0.0".to_owned(), true)]
+    );
 
     // 0.1.70: 2.0.0 fits, 2.1.0 does not, 3.0.0 has no min_desktop and isn't active -> 2.0.0
     let root70 = tempfile::tempdir().unwrap();
@@ -1026,8 +1073,773 @@ fn malformed_min_desktop_is_skipped_and_falls_back_to_active() {
     assert!(
         chosen.skipped.iter().any(|s| s.id == ONE
             && s.version.to_string() == "2.0.0"
-            && s.reason.contains("min_desktop")),
+            && s.reason.contains("min_desktop")
+            && !s.for_newer_app),
         "{:?}",
         chosen.skipped
     );
+}
+
+// Prompts. The live production index (seq 96, 2026-12-23) lists every prompt in the hashed form
+// STORE.md names; 0.1.70 took only the flat form, dropped all 403 without a log line, and told
+// the person to go online. `LIVE_*` is one entry copied from that index, unchanged. Its text is
+// not in this repository (prompts live only in Tam-ma/flows), so its bytes are never fetched here.
+
+const LIVE_KEY: &str = "architect/_system";
+const LIVE_PATH: &str =
+    "prompts/architect/_system/f98eb676c24fd00c2ad153a640b8f43409b602066dc4b33b89454c1e57231f27.md";
+const LIVE_SHA256: &str = "f98eb676c24fd00c2ad153a640b8f43409b602066dc4b33b89454c1e57231f27";
+const LIVE_SIZE: u64 = 2380;
+
+fn live_entry() -> Value {
+    json!({"path": LIVE_PATH, "sha256": LIVE_SHA256, "size": LIVE_SIZE, "version": 5})
+}
+
+/// A made-up prompt text and its entry in `form` ("hashed" or "flat").
+fn prompt_entry(key: &str, text: &[u8], form: &str) -> Value {
+    let sha256 = sha(text);
+    let path = match form {
+        "hashed" => format!("prompts/{key}/{sha256}.md"),
+        _ => format!("prompts/{key}.md"),
+    };
+    json!({"path": path, "sha256": sha256, "size": text.len(), "version": 1,
+           "variables": ["items"]})
+}
+
+fn prompt_files(root: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, base: &Path, out: &mut BTreeSet<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), base, out);
+            } else {
+                let rel = e.path().strip_prefix(base).unwrap().to_owned();
+                out.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let base = saved(root);
+    walk(&base.join("prompts"), &base, &mut out);
+    out
+}
+
+#[test]
+fn prompt_entries_in_the_live_hashed_form_and_the_flat_form_are_taken() {
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let (plan, review) = (b"---\nversion: 1\n---\nPlan {{items}}.\n", b"Review it.\n");
+    p.payload["prompts"] = json!({
+        LIVE_KEY: live_entry(),
+        "architect/plan-work": prompt_entry("architect/plan-work", plan, "hashed"),
+        "senior_developer/code-review": prompt_entry("senior_developer/code-review", review, "flat"),
+    });
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+
+    let chosen = store.choose();
+    assert!(
+        chosen.refused_prompts.is_empty(),
+        "{:?}",
+        chosen.refused_prompts
+    );
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (3, 0)
+    );
+    let wanted: BTreeMap<_, _> = chosen
+        .wanted_prompts
+        .iter()
+        .map(|w| (w.key.as_str(), w))
+        .collect();
+    // The live entry is wanted at the path the index names, with its sha256 and size.
+    let live = wanted[LIVE_KEY];
+    assert_eq!(live.path, LIVE_PATH);
+    assert_eq!((live.sha256.as_str(), live.size), (LIVE_SHA256, LIVE_SIZE));
+    assert_eq!(
+        wanted["architect/plan-work"].path,
+        format!("prompts/architect/plan-work/{}.md", sha(plan))
+    );
+    assert_eq!(
+        wanted["senior_developer/code-review"].path,
+        "prompts/senior_developer/code-review.md"
+    );
+
+    // Bytes other than the entry's are refused; the right ones load, in both forms.
+    let plan_wanted = wanted["architect/plan-work"].clone();
+    assert_eq!(
+        store.take_prompt(&plan_wanted, b"other text"),
+        Err(Refused::WrongBytes)
+    );
+    store.take_prompt(&plan_wanted, plan).unwrap();
+    store
+        .take_prompt(wanted["senior_developer/code-review"], review)
+        .unwrap();
+    let chosen = store.choose();
+    let roles = chosen.prompts.to_role_map();
+    assert_eq!(
+        roles["roles/architect/plan-work"].as_bytes(),
+        plan.as_slice()
+    );
+    assert_eq!(
+        roles["roles/senior_developer/code-review"].as_bytes(),
+        review.as_slice()
+    );
+    assert_eq!(
+        chosen.prompts.prompts["architect/plan-work"].variables,
+        ["items"]
+    );
+    assert_eq!(
+        chosen.prompts.downloading,
+        BTreeSet::from([LIVE_KEY.to_owned()])
+    );
+
+    // A new text of a prompt is a new object beside the old one; pruning keeps only the one in
+    // use, and the flat file too.
+    let plan2 = b"Plan {{items}} again.\n";
+    p.payload["prompts"]["architect/plan-work"] =
+        prompt_entry("architect/plan-work", plan2, "hashed");
+    p.payload["seq"] = json!(6);
+    store.take_index(&p.index(), None).unwrap();
+    let wanted = store.choose().wanted_prompts;
+    let next = wanted
+        .iter()
+        .find(|w| w.key == "architect/plan-work")
+        .unwrap();
+    store.take_prompt(next, plan2).unwrap();
+    let chosen = store.choose();
+    let old = format!("prompts/architect/plan-work/{}.md", sha(plan));
+    let new = format!("prompts/architect/plan-work/{}.md", sha(plan2));
+    let flat = "prompts/senior_developer/code-review.md".to_owned();
+    assert_eq!(
+        prompt_files(root.path()),
+        BTreeSet::from([old, new.clone(), flat.clone()])
+    );
+    store.prune(&chosen, &BTreeSet::new());
+    assert_eq!(prompt_files(root.path()), BTreeSet::from([new, flat]));
+
+    // After a restart the same prompts load from disk.
+    let again = open(root.path(), &p).choose();
+    assert_eq!(again.prompts.to_role_map(), chosen.prompts.to_role_map());
+}
+
+#[test]
+fn a_prompt_entry_whose_path_is_not_built_from_its_key_and_sha256_is_refused_with_its_reason() {
+    use tamma_workflows::flow_store::PromptRefusal as R;
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let text = b"A prompt.\n";
+    let good = sha(text);
+    let other = sha(b"another text");
+    let entry = |path: String| json!({"path": path, "sha256": good, "size": text.len()});
+    p.payload["prompts"] = json!({
+        "architect/ok": entry(format!("prompts/architect/ok/{good}.md")),
+        // The path's sha256 is not the entry's.
+        "architect/other-sha": entry(format!("prompts/architect/other-sha/{other}.md")),
+        // The path's role or action is not the key's.
+        "architect/role": entry(format!("prompts/developer/role/{good}.md")),
+        "architect/action": entry(format!("prompts/architect/plan-work/{good}.md")),
+        // Climbing out, extra segments, absolute or missing paths.
+        "architect/dots": entry(format!("prompts/architect/../dots/{good}.md")),
+        "architect/extra": entry(format!("prompts/architect/extra/more/{good}.md")),
+        "architect/absolute": entry(format!("/prompts/architect/absolute/{good}.md")),
+        "architect/no-md": entry(format!("prompts/architect/no-md/{good}")),
+        "architect/no-path": {"sha256": good, "size": text.len()},
+        // The key itself.
+        "architect/sub/action": entry(format!("prompts/architect/sub/action/{good}.md")),
+        "Architect/upper": entry(format!("prompts/Architect/upper/{good}.md")),
+        "../escape": entry(format!("prompts/../escape/{good}.md")),
+        // Names Windows keeps for devices, as role or action.
+        "con/plan-work": entry(format!("prompts/con/plan-work/{good}.md")),
+        "architect/nul": entry(format!("prompts/architect/nul/{good}.md")),
+        "architect/com1": entry(format!("prompts/architect/com1/{good}.md")),
+        "lpt9/review": entry(format!("prompts/lpt9/review/{good}.md")),
+        // Only a single digit 1-9 makes a device name.
+        "architect/com10": entry(format!("prompts/architect/com10/{good}.md")),
+        "architect/lpt0": entry(format!("prompts/architect/lpt0/{good}.md")),
+        // The other fields.
+        "architect/upper-sha": {"path": format!("prompts/architect/upper-sha/{}.md",
+                                good.to_uppercase()), "sha256": good.to_uppercase(), "size": 10},
+        "architect/empty": {"path": format!("prompts/architect/empty/{good}.md"),
+                            "sha256": good, "size": 0},
+    });
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+
+    let refused: BTreeMap<_, _> = chosen
+        .refused_prompts
+        .iter()
+        .map(|r| (r.key.as_str(), r.reason))
+        .collect();
+    let want = BTreeMap::from([
+        ("../escape", R::Key),
+        ("Architect/upper", R::Key),
+        ("architect/absolute", R::Path),
+        ("architect/com1", R::Key),
+        ("architect/action", R::Path),
+        ("architect/dots", R::Path),
+        ("architect/empty", R::Size),
+        ("architect/extra", R::Path),
+        ("architect/no-md", R::Path),
+        ("architect/no-path", R::Path),
+        ("architect/nul", R::Key),
+        ("architect/other-sha", R::Path),
+        ("architect/role", R::Path),
+        ("architect/sub/action", R::Key),
+        ("architect/upper-sha", R::Sha256),
+        ("con/plan-work", R::Key),
+        ("lpt9/review", R::Key),
+    ]);
+    assert_eq!(refused, want);
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (20, 17)
+    );
+    // Only the good one is wanted; a refused one is never downloaded or offered.
+    let wanted: Vec<_> = chosen
+        .wanted_prompts
+        .iter()
+        .map(|w| w.key.as_str())
+        .collect();
+    assert_eq!(
+        wanted,
+        ["architect/com10", "architect/lpt0", "architect/ok"]
+    );
+}
+
+#[test]
+fn prompts_that_are_not_an_object_are_one_refusal_and_a_missing_one_is_none() {
+    use tamma_workflows::flow_store::PromptRefusal as R;
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+    assert!(chosen.refused_prompts.is_empty());
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (0, 0)
+    );
+
+    p.payload["prompts"] = json!([live_entry()]);
+    p.payload["seq"] = json!(6);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+    let refused: Vec<_> = chosen
+        .refused_prompts
+        .iter()
+        .map(|r| (r.key.as_str(), r.reason))
+        .collect();
+    assert_eq!(refused, [("*", R::NotAnObject)]);
+    assert_eq!(chosen.prompts.refused, BTreeSet::from(["*".to_owned()]));
+}
+
+/// Each refused entry is logged by key and reason code, then one line with the count; never a
+/// prompt's text or a file's bytes.
+#[test]
+fn refused_prompt_entries_are_logged_by_name_and_reason_with_a_count() {
+    use std::sync::{Arc, Mutex};
+    use tamma_workflows::flow_store::log_refused_prompts;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut p = Publisher::new();
+    let secret_text = b"THE PROMPT TEXT ITSELF\n";
+    let mut flat_with_wrong_sha = prompt_entry("developer/implement", secret_text, "hashed");
+    flat_with_wrong_sha["path"] =
+        json!(format!("prompts/developer/implement/{}.md", sha(b"other")));
+    p.payload["prompts"] = json!({
+        LIVE_KEY: live_entry(),
+        "developer/implement": flat_with_wrong_sha,
+        "developer/../x": prompt_entry("developer/x", secret_text, "hashed"),
+    });
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = store.choose();
+    assert_eq!(
+        (chosen.prompts.listed, chosen.prompts.refused.len()),
+        (3, 2)
+    );
+
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let each: Vec<_> = chosen.refused_prompts.iter().collect();
+        log_refused_prompts(&each, chosen.prompts.refused.len(), chosen.prompts.listed);
+    });
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = logs.lines().collect();
+    assert_eq!(lines.len(), 3, "{logs}");
+    let line = |key: &str| lines.iter().find(|l| l.contains(&format!("prompt={key} ")));
+    assert!(
+        line("developer/../x").is_some_and(|l| l.contains("reason=\"key_not_role_action\"")),
+        "{logs}"
+    );
+    assert!(
+        line("developer/implement")
+            .is_some_and(|l| l.contains("reason=\"path_not_for_key_and_sha256\"")),
+        "{logs}"
+    );
+    // The count comes last, once.
+    assert!(
+        lines[2].contains("refused=2") && lines[2].contains("listed=3"),
+        "{logs}"
+    );
+    assert!(line(LIVE_KEY).is_none(), "{logs}");
+    assert!(lines.iter().all(|l| l.contains("WARN")), "{logs}");
+    assert!(!logs.contains("THE PROMPT TEXT"), "{logs}");
+    assert!(!logs.contains(&sha(secret_text)), "{logs}");
+}
+
+/// A folder of the saved store that is a link is never followed by pruning, so nothing outside
+/// the store is deleted, also one level deeper for the hashed prompt form.
+#[cfg(unix)]
+#[test]
+fn pruning_never_follows_a_linked_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("action")).unwrap();
+    let kept = [
+        outside.path().join("1.0.0.json"),
+        outside.path().join("plan.md"),
+        outside
+            .path()
+            .join("action")
+            .join(format!("{}.md", sha(b"x"))),
+    ];
+    for file in &kept {
+        std::fs::write(file, b"not the store's").unwrap();
+    }
+    let p = Publisher::with(&[(ONE, "1.0.0")]);
+    let mut store = open(root.path(), &p);
+    store.take_index(&p.index(), None).unwrap();
+    let chosen = fetch(&store, &p);
+    let saved = saved(root.path());
+    std::fs::create_dir_all(saved.join("prompts")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), saved.join("prompts").join("linked")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), saved.join("flows").join("linked.flow")).unwrap();
+    store.prune(&chosen, &BTreeSet::new());
+    for file in &kept {
+        assert!(file.exists(), "{}", file.display());
+    }
+    // What the store uses is still there.
+    assert!(saved.join("flows").join(ONE).join("1.0.0.json").exists());
+}
+
+const OWN: &str = "sample.own";
+
+/// What a flow whose starts are each their own run requires (`each_start_runs` is engine 2).
+const OWN_REQUIRES: &str = ">=2";
+
+/// A flow each start of which is its own run, with its own input.
+fn own_run_flow(version: &str) -> Value {
+    let mut doc = flow(OWN, version);
+    doc["requires"]["engine"] = json!(OWN_REQUIRES);
+    doc["triggers"] = json!({"person-request": {"each_start_runs": true}});
+    doc
+}
+
+/// What the runs of `flow` were asked, in the order they started.
+fn asked_of(h: &Harness, flow: &str) -> Vec<Value> {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT json_extract(params, '$.input.q') FROM workflows
+             WHERE definition_id = ?1 ORDER BY rowid",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([flow], |r| r.get::<_, Option<String>>(0))
+        .unwrap();
+    rows.map(|q| json!(q.unwrap())).collect()
+}
+
+/// The kept store flow starts, each row's columns in order, `held_id` first (no request id
+/// reads as an empty one).
+fn kept_rows(h: &Harness) -> Vec<Vec<String>> {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT held_id, flow_id, project_id, trigger, COALESCE(request_id, ''), raw,
+                    principal, held_at
+             FROM held_flow_starts ORDER BY held_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| (0..8).map(|i| r.get::<_, String>(i)).collect())
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// Review of #1124: starts the person made while the flow downloaded are kept in the database,
+/// each on its own: each runs once when the flow comes, also across a restart, also when the
+/// restart came after a start was made but before it was let go; a cancelled one never runs.
+#[test]
+fn kept_flow_starts_run_once_each_across_a_restart_and_a_cancelled_one_never() {
+    let root = tempfile::tempdir().unwrap();
+    let h = Harness::new();
+    let folder = h.base.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let opened = |h: &Harness| {
+        let wf = h.open();
+        let folder = folder.clone();
+        wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+        wf
+    };
+    let mut p = Publisher::new();
+    p.add(
+        OWN,
+        "1.0.0",
+        &own_run_flow("1.0.0"),
+        json!({"engine": OWN_REQUIRES}),
+    );
+    let mut store = open(root.path(), &p);
+    let kept = |wf: &tamma_workflows::Workflows, q: &str| {
+        let ask = json!({"flow_id": OWN, "project_id": "proj", "trigger": "person-request",
+                         "input": {"q": q}});
+        let answer = wf.shared_flow_start(ask, "local:test").unwrap();
+        assert_eq!(answer["held"], true, "reason: {}", answer["reason"]);
+        answer["held_id"].as_str().unwrap().to_owned()
+    };
+
+    let wf = opened(&h);
+    wf.set_shared_flows(store.choose().loaded);
+    let a = kept(&wf, "a");
+    let b = kept(&wf, "b");
+    let cancelled = kept(&wf, "c");
+    assert_ne!(a, b);
+    let answer = wf
+        .workflow_cancel(json!({"workflow_id": cancelled}), "local:test")
+        .unwrap();
+    assert_eq!(answer["status"], "cancelled");
+    let ids = |h: &Harness| -> BTreeSet<String> {
+        kept_rows(h).into_iter().map(|r| r[0].clone()).collect()
+    };
+    assert_eq!(ids(&h), BTreeSet::from([a.clone(), b.clone()]));
+    // A restart keeps them, and they are not made before the flow comes.
+    drop(wf);
+    let wf = opened(&h);
+    wf.set_shared_flows(store.choose().loaded);
+    store.take_index(&p.index(), None).unwrap();
+    wf.set_shared_flows(store.choose().loaded);
+    assert!(asked_of(&h, OWN).is_empty());
+    assert_eq!(ids(&h), BTreeSet::from([a.clone(), b.clone()]));
+
+    // The flow comes: each kept start runs once, in the order it was made.
+    let before = kept_rows(&h);
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert_eq!(asked_of(&h, OWN), [json!("a"), json!("b")]);
+    assert!(kept_rows(&h).is_empty());
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert_eq!(asked_of(&h, OWN), [json!("a"), json!("b")]);
+
+    // A restart that came after the starts were made but before they were let go: made again,
+    // they are the runs made before.
+    drop(wf);
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for row in &before {
+        db.execute(
+            "INSERT INTO held_flow_starts
+               (held_id, flow_id, project_id, trigger, request_id, raw, principal, held_at)
+             VALUES (?1, ?2, ?3, ?4, NULLIF(?5, ''), ?6, ?7, ?8)",
+            rusqlite::params_from_iter(row),
+        )
+        .unwrap();
+    }
+    let wf = opened(&h);
+    wf.set_shared_flows(fetch(&store, &p).loaded);
+    assert_eq!(asked_of(&h, OWN), [json!("a"), json!("b")]);
+    assert!(kept_rows(&h).is_empty());
+    // A kept start that was made is no longer one to cancel: the answer names its run.
+    let made = wf
+        .workflow_cancel(json!({"workflow_id": a}), "local:test")
+        .unwrap_err();
+    assert_eq!(
+        made.stable_code(),
+        Some(tamma_workflows::prompt_wait::HELD_START_STARTED)
+    );
+    let first: String = db
+        .query_row(
+            "SELECT workflow_id FROM workflows WHERE definition_id = ?1 ORDER BY rowid LIMIT 1",
+            [OWN],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(made.data.as_ref().unwrap()["workflow_id"], json!(first));
+}
+
+/// The project the kept starts are for: an id no line's words could contain by chance.
+const KEPT_PROJECT: &str = "shop-7f3a";
+
+/// A store flow, kept, and the flow its store will bring; `folder`: the project has one.
+struct Kept {
+    h: Harness,
+    _root: tempfile::TempDir,
+    p: Publisher,
+    store: FlowStore,
+    folder: Option<PathBuf>,
+}
+
+impl Kept {
+    fn new(folder: bool) -> Kept {
+        let root = tempfile::tempdir().unwrap();
+        let h = Harness::new();
+        let folder = folder.then(|| {
+            let folder = h.base.join("project");
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        });
+        let mut p = Publisher::new();
+        p.add(
+            OWN,
+            "1.0.0",
+            &own_run_flow("1.0.0"),
+            json!({"engine": OWN_REQUIRES}),
+        );
+        let mut store = open(root.path(), &p);
+        store.take_index(&p.index(), None).unwrap();
+        Kept {
+            h,
+            _root: root,
+            p,
+            store,
+            folder,
+        }
+    }
+
+    /// The app opened, the store's index here and the flow's file still downloading.
+    fn opened(&self) -> tamma_workflows::Workflows {
+        let wf = self.h.open();
+        let folder = self.folder.clone();
+        wf.set_registered_project_folder(std::sync::Arc::new(move |_| Ok(folder.clone())));
+        wf.set_shared_flows(self.store.choose().loaded);
+        wf
+    }
+
+    fn start(&self, wf: &tamma_workflows::Workflows, trigger: &str, q: &str) -> Value {
+        let ask = json!({"flow_id": OWN, "project_id": KEPT_PROJECT, "trigger": trigger,
+                         "input": {"q": q}});
+        wf.shared_flow_start(ask, "local:test").unwrap()
+    }
+
+    fn arrive(&self, wf: &tamma_workflows::Workflows) {
+        wf.set_shared_flows(fetch(&self.store, &self.p).loaded);
+    }
+
+    /// The lines said in the chat about kept starts, as `(kind, text)`.
+    fn lines(&self) -> Vec<(String, String)> {
+        self.h
+            .events_of("ORC.MESSAGE.APPENDED")
+            .into_iter()
+            .filter(|p| {
+                p["kind"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("flows.held"))
+            })
+            .map(|p| {
+                (
+                    p["kind"].as_str().unwrap().to_owned(),
+                    p["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Review of #1124: a kept start cancelled after the kept starts were read, before its turn
+/// came, never runs; the cancel says it was cancelled.
+#[test]
+fn a_kept_start_cancelled_while_the_others_are_made_never_runs() {
+    let k = Kept::new(true);
+    let wf = k.opened();
+    let a = k.start(&wf, "person-request", "a")["held_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = k.start(&wf, "person-request", "b")["held_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(a, b);
+    let cancels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (hook_wf, said) = (wf.clone(), cancels.clone());
+    let (hook_a, hook_b) = (a.clone(), b.clone());
+    wf.on_held_start_for_tests(std::sync::Arc::new(move |point: &str, id: &str| {
+        // As the first is made, the other one (read already) is cancelled.
+        if point == "before_start" && said.lock().unwrap().is_empty() {
+            let other = if id == hook_a { &hook_b } else { &hook_a };
+            let answer = hook_wf
+                .workflow_cancel(json!({"workflow_id": other}), "local:test")
+                .unwrap();
+            said.lock().unwrap().push(answer["status"].clone());
+        }
+    }));
+    k.arrive(&wf);
+    assert_eq!(*cancels.lock().unwrap(), [json!("cancelled")]);
+    // The first made is `a`, the older start.
+    assert_eq!(asked_of(&k.h, OWN), [json!("a")]);
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+    assert_eq!(k.lines(), Vec::<(String, String)>::new());
+}
+
+/// Supervisor ruling on #1124: a kept start can be seen and cancelled the whole time it waits.
+/// After a restart, asking again (the project opened) answers with every start kept for the
+/// flow and project, and cancelling those means none runs when the flow comes.
+#[test]
+fn kept_starts_are_listed_and_cancelled_after_a_restart() {
+    let k = Kept::new(true);
+    let wf = k.opened();
+    let first = k.start(&wf, "person-request", "a");
+    assert_eq!(first["held"], true, "reason: {}", first["reason"]);
+    let asked = first["held_id"].as_str().unwrap().to_owned();
+    assert_eq!(first["held_ids"], json!([asked]));
+    drop(wf);
+
+    let wf = k.opened();
+    let again = k.start(&wf, "project-opened", "a");
+    assert_eq!(again["held"], true, "reason: {}", again["reason"]);
+    let opened = again["held_id"].as_str().unwrap().to_owned();
+    assert_ne!(opened, asked);
+    assert_eq!(again["held_ids"], json!([asked, opened]));
+    for id in [&asked, &opened] {
+        let answer = wf
+            .workflow_cancel(json!({"workflow_id": id}), "local:test")
+            .unwrap();
+        assert_eq!(answer["status"], "cancelled");
+    }
+    // Each cancel is recorded, by its ids only.
+    let cancelled = k.h.events_of("WORKFLOW.HELD_START.CANCELLED");
+    assert_eq!(
+        cancelled,
+        [
+            json!({"heldId": asked, "flowId": OWN, "projectId": KEPT_PROJECT}),
+            json!({"heldId": opened, "flowId": OWN, "projectId": KEPT_PROJECT}),
+        ]
+    );
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+    k.arrive(&wf);
+    assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
+    // Cancelled, it is not one to cancel again.
+    let gone = wf
+        .workflow_cancel(json!({"workflow_id": asked}), "local:test")
+        .unwrap_err();
+    assert_eq!(gone.code, tamma_core::ErrorCode::NotFound);
+    assert_eq!(
+        gone.stable_code(),
+        Some(tamma_workflows::prompt_wait::HELD_START_GONE)
+    );
+}
+
+/// Review of #1124: the flow arriving while a start is being kept (after the start found it
+/// missing, before it was kept) still makes the start, once.
+#[test]
+fn a_flow_that_arrives_while_its_start_is_kept_still_starts_it() {
+    let k = Kept::new(true);
+    let wf = k.opened();
+    let arrived = fetch(&k.store, &k.p).loaded;
+    let (hook_wf, once) = (
+        wf.clone(),
+        std::sync::Arc::new(std::sync::Mutex::new(Some(arrived))),
+    );
+    wf.on_held_start_for_tests(std::sync::Arc::new(move |point: &str, _: &str| {
+        if point == "before_hold" {
+            if let Some(flows) = once.lock().unwrap().take() {
+                hook_wf.set_shared_flows(flows);
+            }
+        }
+    }));
+    let answer = k.start(&wf, "person-request", "a");
+    assert_eq!(answer["held"], false, "held_ids: {}", answer["held_ids"]);
+    assert_eq!(answer["held_ids"], json!([]));
+    // Its answer is the run it made (from its start's receipt), not a skip with no run.
+    assert_eq!(answer["skipped"], false, "{answer}");
+    let run = answer["workflow_id"].as_str().expect("the run it made");
+    let status = wf.workflow_status(json!({"workflow_id": run})).unwrap();
+    assert_eq!(status["definition_id"], OWN, "{status}");
+    assert!(answer["held_id"].as_str().is_some(), "{answer}");
+    assert_eq!(asked_of(&k.h, OWN), [json!("a")]);
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+    k.arrive(&wf);
+    assert_eq!(asked_of(&k.h, OWN), [json!("a")]);
+}
+
+/// Review of #1124: a kept start that ends without a run says why in its project's chat, one
+/// line by its reason, with no ids or paths (failed); one whose project is gone says nothing,
+/// and makes no chat for that project (L7).
+#[test]
+fn a_kept_start_that_ends_without_a_run_says_why() {
+    use tamma_workflows::prompt_wait::HeldStartEnd;
+    let line = |end: HeldStartEnd| (end.kind().to_owned(), end.text().to_owned());
+
+    // Its project is no longer on this computer: let go, and only logged.
+    let k = Kept::new(false);
+    let wf = k.opened();
+    k.start(&wf, "person-request", "a");
+    k.arrive(&wf);
+    assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
+    assert_eq!(k.lines(), Vec::<(String, String)>::new());
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+    let db = rusqlite::Connection::open(k.h.config().dir.join("workflows.sqlite")).unwrap();
+    for table in ["orc_state", "orc_messages"] {
+        let rows: i64 = db
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE project_id = ?1"),
+                [KEPT_PROJECT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+
+    // Failed: the start itself failed.
+    let k = Kept::new(true);
+    let wf = k.opened();
+    k.start(&wf, "person-request", "a");
+    k.h.faults.arm("flows.held_start", 1);
+    k.arrive(&wf);
+    assert_eq!(k.h.faults.remaining("flows.held_start"), 0);
+    assert_eq!(asked_of(&k.h, OWN), Vec::<Value>::new());
+    assert_eq!(k.lines(), [line(HeldStartEnd::Failed)]);
+    // Neither the kept start's id nor the project's id is in what the person reads.
+    let kept = k.h.events_of("WORKFLOW.HELD_START.KEPT");
+    let id = kept[0]["heldId"].as_str().unwrap();
+    let lines = k.lines();
+    assert!(!lines[0].1.contains(id) && !lines[0].1.contains(KEPT_PROJECT));
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
+}
+
+/// Review of #1124 (L10): starts of a flow whose every start is its own run are kept each on
+/// its own, the same input or not: two asks are two starts, and two runs. Only the caller's
+/// same `command_id` again is the one start kept.
+#[test]
+fn two_same_asks_of_a_flow_whose_starts_are_each_their_own_run_stay_two() {
+    let k = Kept::new(true);
+    let wf = k.opened();
+    let held = |answer: Value| answer["held_id"].as_str().unwrap().to_owned();
+    let first = held(k.start(&wf, "person-request", "a"));
+    let second = held(k.start(&wf, "person-request", "a"));
+    assert_ne!(first, second);
+    let ask = json!({"flow_id": OWN, "project_id": KEPT_PROJECT, "trigger": "person-request",
+                     "input": {"q": "b"}, "command_id": "ask-b"});
+    let b = held(wf.shared_flow_start(ask.clone(), "local:test").unwrap());
+    assert_eq!(held(wf.shared_flow_start(ask, "local:test").unwrap()), b);
+    assert_eq!(kept_rows(&k.h).len(), 3);
+    k.arrive(&wf);
+    assert_eq!(asked_of(&k.h, OWN), [json!("a"), json!("a"), json!("b")]);
+    assert_eq!(kept_rows(&k.h), Vec::<Vec<String>>::new());
 }

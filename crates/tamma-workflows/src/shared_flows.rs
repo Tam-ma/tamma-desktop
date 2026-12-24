@@ -55,6 +55,8 @@ pub const DISABLED_EVENT: &str = "SHARED_FLOW.DEFINITION.DISABLED";
 pub const UNAVAILABLE_EVENT: &str = "SHARED_FLOW.DEFINITION.UNAVAILABLE";
 /// Why a start of a flow with no definition ran nothing.
 pub const UNAVAILABLE: &str = "flow_unavailable";
+/// The stable code of a start refused because its flow is off.
+pub const FLOW_DISABLED: &str = "WORKFLOW.SHARED_FLOW.DISABLED";
 /// Why a start ran nothing when no flow index has been fetched yet.
 pub const NOT_FETCHED: &str = "flows_not_fetched";
 /// Why a start ran nothing while the flow's chosen version is still downloading.
@@ -77,7 +79,9 @@ pub const OWN_RUN: &str = "own_run";
 /// The engine API version: it rises whenever the engine adds or changes an action, a node
 /// kind, an event shape or the definition schema. A definition names the lowest it needs
 /// (`requires.engine`), and a newer one than this engine is refused.
-pub const ENGINE_API_VERSION: u32 = 3;
+/// 4 (0.1.71): structured requirements `assumptions`, a criterion's `source` and
+/// `workflow.answer`'s `assumptions` (other 0.1.71 changes add theirs under the same number).
+pub const ENGINE_API_VERSION: u32 = 4;
 
 /// Prompt cell named by a `kind: "model"` stage in an engine >=3 local flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +289,11 @@ pub struct TriggerRule {
     /// itself): never answered with a run already going. Not with a skip.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each_start_runs: bool,
+    /// How long a start on this trigger may be kept while the flow downloads, in seconds; past
+    /// it, the start ends without a run when the flow comes. Not given: no limit. The flow
+    /// decides how long (at least 1 s); Tamma sets no most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_start_max_age_secs: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -632,6 +641,8 @@ pub struct Loaded {
     pub downloading: std::collections::BTreeSet<String>,
     /// No flow index was ever taken on this computer: every flow is missing, not one.
     pub no_index: bool,
+    /// No flow store answers on this computer: a flow that is not here never comes.
+    pub store_off: bool,
 }
 
 impl Loaded {
@@ -1477,14 +1488,83 @@ impl Workflows {
         self.shared_flow_run_in(&flows, raw, principal)
     }
 
+    /// [`Self::shared_flow_run`] for a start the person or the Orchestrator asked for: when the
+    /// flow is not here yet and the store may still bring it, the start is kept (`held`, with its
+    /// `held_id`, and `held_ids`: every start of the flow kept for the project, which a cancel
+    /// of each stops) and made when the flow comes, instead of being refused. Tamma's own starts
+    /// (a stop of leftover processes) do not wait like this.
+    pub fn shared_flow_start(&self, raw: Value, principal: &str) -> Result<Value> {
+        let flows = self.shared_flows();
+        let flow_id = raw["flow_id"].as_str().unwrap_or_default().to_owned();
+        let project_id = raw["project_id"].as_str().unwrap_or_default().to_owned();
+        let mut answer = self.shared_flow_run_holding(&flows, raw, principal, true)?;
+        if answer["held"] == true {
+            // The flow may have come while this start was kept: what came then saw no kept
+            // start, so it is made now.
+            if !crate::prompt_wait::still_coming(&self.shared_flows(), &flow_id) {
+                self.start_held_shared_flows();
+            }
+            let held_id = answer["held_id"].as_str().unwrap_or_default().to_owned();
+            let kept = self.held_starts_of(&flow_id, &project_id)?;
+            // Made just now: the answer is the run it made, from its start's receipt. One that
+            // ended without a run said why in the project's chat, and stays skipped here.
+            if !kept.contains(&held_id) {
+                if let Some(id) = self
+                    .held_start_run(&held_id)?
+                    .and_then(|run| run["workflow_id"].as_str().map(str::to_owned))
+                {
+                    let flows = self.shared_flows();
+                    answer =
+                        self.shared_flow_reply(flows.startable(&flow_id), &flow_id, &id, None)?;
+                    answer["joined"] = json!(false);
+                    answer["held_id"] = json!(held_id);
+                }
+            }
+            answer["held"] = json!(!kept.is_empty());
+            answer["held_ids"] = json!(kept);
+        }
+        Ok(answer)
+    }
+
+    /// The answer to a start of `flow_id` (`flow`, when it is here) that run `workflow_id`
+    /// answers: `skipped` with its reason, or the run it is.
+    fn shared_flow_reply(
+        &self,
+        flow: Option<&SharedFlow>,
+        flow_id: &str,
+        workflow_id: &str,
+        skipped: Option<&str>,
+    ) -> Result<Value> {
+        let run = self.workflow_status(json!({"workflow_id": workflow_id}))?;
+        Ok(json!({
+            "flow_id": flow_id,
+            "skipped": skipped.is_some(),
+            "reason": skipped,
+            "workflow_id": workflow_id,
+            "status": run["status"],
+            // Each step's counts; the steps' own outputs stay in the run.
+            "steps": step_counts(&run["outputs"]),
+            // The one step the flow delivers, scrubbed of anything secret-looking.
+            "deliverable": flow
+                .and_then(|flow| flow.deliverable.as_ref())
+                .map(|step| tamma_core::redact::scrub_history_json(
+                    run["outputs"][step].clone(),
+                    DELIVERABLE_STRING_BUDGET,
+                )),
+        }))
+    }
+
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
     /// ships none, so until the host provides them every start says the flow is unavailable.
     /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
-    /// ended runs left, once.
+    /// ended runs left, once. A start kept while its flow was downloading is made now that it
+    /// is here.
     pub fn set_shared_flows(&self, mut flows: Loaded) {
         refuse_cycles(&mut flows);
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
+        self.flows_were_provided();
         self.stop_left_processes_when_provided();
+        self.start_held_shared_flows();
     }
 
     /// Records that the engine would have used `flow_id`, and why it cannot (`reason`: one of
@@ -1535,6 +1615,18 @@ impl Workflows {
 
     /// [`Self::shared_flow_run`] over the definitions in `flows`.
     pub fn shared_flow_run_in(&self, flows: &Loaded, raw: Value, principal: &str) -> Result<Value> {
+        self.shared_flow_run_holding(flows, raw, principal, false)
+    }
+
+    /// A start over `flows`; `hold`: kept when the flow may still come
+    /// ([`Self::shared_flow_start`]).
+    pub(crate) fn shared_flow_run_holding(
+        &self,
+        flows: &Loaded,
+        raw: Value,
+        principal: &str,
+        hold: bool,
+    ) -> Result<Value> {
         let word = |field: &str| {
             raw[field]
                 .as_str()
@@ -1594,23 +1686,12 @@ impl Workflows {
             })
         };
         let reply = |workflow_id: &str, skipped: Option<&str>| -> Result<Value> {
-            let run = self.workflow_status(json!({"workflow_id": workflow_id}))?;
-            Ok(json!({
-                "flow_id": flow_id,
-                "skipped": skipped.is_some(),
-                "reason": skipped,
-                "workflow_id": workflow_id,
-                "status": run["status"],
-                // Each step's counts; the steps' own outputs stay in the run.
-                "steps": step_counts(&run["outputs"]),
-                // The one step the flow delivers, scrubbed of anything secret-looking.
-                "deliverable": startable
-                    .and_then(|(flow, _)| flow.deliverable.as_ref())
-                    .map(|step| tamma_core::redact::scrub_history_json(
-                        run["outputs"][step].clone(),
-                        DELIVERABLE_STRING_BUDGET,
-                    )),
-            }))
+            self.shared_flow_reply(
+                startable.map(|(flow, _)| flow),
+                flow_id,
+                workflow_id,
+                skipped,
+            )
         };
         let (workflow_id, joined) = {
             let _one_start = crate::service::lock(&self.shared_flow_starts);
@@ -1627,7 +1708,8 @@ impl Workflows {
                 (id, true)
             } else {
                 let Some((flow, rule)) = startable else {
-                    return self.shared_flow_not_startable(flows, flow_id);
+                    let hold = hold.then_some((&raw, principal));
+                    return self.shared_flow_not_startable(flows, flow_id, hold);
                 };
                 if let (Some(within), Some((id, status, at, outputs))) =
                     (rule.skip_if_completed_within_secs, latest(false)?)
@@ -1672,6 +1754,13 @@ impl Workflows {
                 if flow.needs_project_folder {
                     start["repo_path"] = json!(folder.to_string_lossy());
                 }
+                // A kept start's id: made again after a restart, it is the same run.
+                if let Some(id) = raw["command_id"]
+                    .as_str()
+                    .filter(|id| crate::prompt_wait::is_held_id(id))
+                {
+                    start["command_id"] = json!(id);
+                }
                 // A start that is its own run may name its issue (a chat message's).
                 if let Some(issue) = raw["issue_id"].as_str().filter(|_| rule.each_start_runs) {
                     start["issue_id"] = json!(issue);
@@ -1695,17 +1784,30 @@ impl Workflows {
     }
 
     /// The answer to a start of a flow that cannot start: off, with its reason, or not
-    /// provided.
-    fn shared_flow_not_startable(&self, flows: &Loaded, flow_id: &str) -> Result<Value> {
+    /// provided. With `hold` (the start and who asked), a flow the store may still bring is
+    /// not refused: the start is kept (`held`, `held_id`) and made when the flow comes.
+    fn shared_flow_not_startable(
+        &self,
+        flows: &Loaded,
+        flow_id: &str,
+        hold: Option<(&Value, &str)>,
+    ) -> Result<Value> {
         let Some(off) = flows.broken(flow_id) else {
-            // No definition provided: nothing runs, and the answer says so (never an error, so
-            // a project opening or a person's "Scan again" shows it as a plain line).
-            return Ok(json!({
+            // No definition provided: nothing runs now, and the answer says so (never an
+            // error, so a project opening or a person's "Scan again" shows it as a plain line).
+            let mut answer = json!({
                 "flow_id": flow_id,
                 "skipped": true,
                 "reason": flows.absent(flow_id),
                 "workflow_id": null,
-            }));
+            });
+            if let Some((raw, principal)) =
+                hold.filter(|_| crate::prompt_wait::still_coming(flows, flow_id))
+            {
+                answer["held"] = json!(true);
+                answer["held_id"] = json!(self.hold_shared_flow_start(raw, principal)?);
+            }
+            return Ok(answer);
         };
         // Said once per flow and version while this process runs; every start is refused.
         let first = crate::service::lock(&self.shared_flows_reported_off)
@@ -1721,7 +1823,7 @@ impl Workflows {
         }
         Err(WorkflowError::coded(
             tamma_core::ErrorCode::InvalidParams,
-            "WORKFLOW.SHARED_FLOW.DISABLED",
+            FLOW_DISABLED,
             format!("The shared flow {} is off: {}", off.id, off.reason),
         ))
     }
@@ -2001,6 +2103,26 @@ mod tests {
                 "sample.repos.scan 1.0.0 needs engine >={newer_engine}; this engine is \
                  {ENGINE_API_VERSION}"
             )
+        );
+    }
+
+    /// Engine 4 (0.1.71) still runs what needs an older engine, and refuses what needs 5.
+    #[test]
+    fn engine_4_loads_flows_for_engines_2_and_3_and_refuses_one_for_5() {
+        assert_eq!(ENGINE_API_VERSION, 4);
+        for older in [">=1", ">=2", ">=3", ">=4"] {
+            let text = discover_with(|f| f["requires"]["engine"] = json!(older));
+            let loaded = load(&[(SAMPLE_ID, &text)]);
+            assert!(
+                loaded.flow(SAMPLE_ID).is_some(),
+                "{older}: {:?}",
+                loaded.broken
+            );
+        }
+        let five = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=5")));
+        assert_eq!(
+            five,
+            "sample.repos.scan 1.0.0 needs engine >=5; this engine is 4"
         );
     }
 

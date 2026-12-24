@@ -6498,6 +6498,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "held_flow_starts",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_1",
       "kind": "durable_state",
       "site": "Ok(tx.execute_batch(MIGRATION_1)?)"
@@ -10335,6 +10343,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tammad/src/main.rs",
+      "function": "run_store_smoke",
+      "kind": "fs_write",
+      "site": "let root = match std::fs::create_dir_all(&home)"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tammad/src/mcp_servers.rs",
       "function": "save",
       "kind": "fs_write",
@@ -10579,6 +10595,22 @@
       "function": "truncate_log",
       "kind": "fs_write",
       "site": "let file = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/store_smoke.rs",
+      "function": "make_repo",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir).map_err(|e| Failure::new(\"repo.create\", e.kind().to_string()))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/store_smoke.rs",
+      "function": "make_repo",
+      "kind": "fs_write",
+      "site": "std::fs::write(dir.join(\"README.md\"), \"# Smoke\\n\")"
     }
   ],
   "version": 2

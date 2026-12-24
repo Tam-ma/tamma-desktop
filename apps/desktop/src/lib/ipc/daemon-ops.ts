@@ -249,6 +249,7 @@ export type DaemonOp =
   | { op: "project_repos_add"; project_id: string; path: string }
   | { op: "project_repos_remove"; project_id: string; name: string }
   | { op: "project_repos_discover"; project_id: string; trigger: FlowTrigger }
+  | { op: "held_flow_start_cancel"; workflow_id: string }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
   | { op: "secret_hook_status" }
@@ -269,7 +270,10 @@ export type DaemonOp =
   // Settings → Automation → Prompts: role+action prompts, their source, edit and reset. `scope`
   // "user" (default) is your edit on this computer; "project" (with repo_path) is an edit for
   // that project kept in Tamma's own settings, never in the repository.
-  | { op: "config_prompts"; repo_path?: string }
+  // `config_prompts` is one page of the list, without prompt text (`after`: the page before's
+  // `next_after`); `config_prompt` is one prompt with its text, for the editor.
+  | { op: "config_prompts"; repo_path?: string; after?: string }
+  | { op: "config_prompt"; role: string; action: string; repo_path?: string }
   | { op: "config_prompt_set"; role: string; action: string; body: string; repo_path?: string; scope?: PromptScope }
   | { op: "config_prompt_reset"; role: string; action: string; repo_path?: string; scope?: PromptScope }
   | { op: "config_set_local"; path: string; value: boolean | number | string | import("../config/studio").StudioConfig | DecisionPointPolicyWire; repo_path?: string; scope?: string; expected_generation?: number }

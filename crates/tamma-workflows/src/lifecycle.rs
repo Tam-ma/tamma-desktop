@@ -1985,6 +1985,10 @@ impl Workflows {
             brief.push('\n');
             brief.push_str(line);
         }
+        // The stage's prompt first: a stage that waits for it has done nothing yet, so the
+        // design below is not made twice.
+        let role_prompt =
+            self.stage_role_prompt(ctx.repo_path.as_deref(), &spec.stage_id, ctx.issue_is_bug)?;
         // The design the person allowed on the design step's card runs once, before the
         // turn that follows the answer, and the designer is told it was made.
         if spec.role == crate::ux_design::ROLE {
@@ -2025,11 +2029,7 @@ impl Workflows {
             subject: spec.subject.clone(),
             attempt: run.repair_attempt,
             round: run.round,
-            role_prompt: self.stage_role_prompt(
-                ctx.repo_path.as_deref(),
-                &spec.stage_id,
-                ctx.issue_is_bug,
-            )?,
+            role_prompt,
             may_ask_person: spec.document_type != DocumentTypeKey::AmbiguityAssessment,
             env_facts: Some(
                 ctx.approval_policy

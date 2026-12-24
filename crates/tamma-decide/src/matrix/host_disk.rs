@@ -41,6 +41,7 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     if offline() {
         return absent();
     }
+    super::read_meter::count_disk_call();
     tamma_core::paths::canonicalize(path)
 }
 
@@ -49,6 +50,7 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
     if offline() {
         return absent();
     }
+    super::read_meter::count_disk_call();
     std::fs::metadata(path)
 }
 
@@ -61,6 +63,7 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata>
     }
     let path = path.as_ref();
     tamma_core::paths::looked_once("symlink_metadata", path, || {
+        super::read_meter::count_disk_call();
         std::fs::symlink_metadata(path).map_err(|e| (e.kind(), e.to_string()))
     })
     .map_err(|(kind, text)| io::Error::new(kind, text))
@@ -71,6 +74,7 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<std::fs::ReadDir> {
     if offline() {
         return absent();
     }
+    super::read_meter::count_disk_call();
     std::fs::read_dir(path)
 }
 
@@ -79,6 +83,7 @@ pub fn read_link(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     if offline() {
         return absent();
     }
+    super::read_meter::count_disk_call();
     std::fs::read_link(path)
 }
 
@@ -87,6 +92,7 @@ pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     if offline() {
         return absent();
     }
+    super::read_meter::count_disk_call();
     std::fs::read(path)
 }
 
@@ -108,22 +114,35 @@ pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     if offline() {
         return absent();
     }
+    super::read_meter::count_disk_call();
     std::fs::read_to_string(path)
 }
 
 /// `Path::exists`; offline, false.
 pub fn exists(path: impl AsRef<Path>) -> bool {
-    !offline() && path.as_ref().exists()
+    if offline() {
+        return false;
+    }
+    super::read_meter::count_disk_call();
+    path.as_ref().exists()
 }
 
 /// `Path::is_dir`; offline, false.
 pub fn is_dir(path: impl AsRef<Path>) -> bool {
-    !offline() && path.as_ref().is_dir()
+    if offline() {
+        return false;
+    }
+    super::read_meter::count_disk_call();
+    path.as_ref().is_dir()
 }
 
 /// `Path::is_file`; offline, false.
 pub fn is_file(path: impl AsRef<Path>) -> bool {
-    !offline() && path.as_ref().is_file()
+    if offline() {
+        return false;
+    }
+    super::read_meter::count_disk_call();
+    path.as_ref().is_file()
 }
 
 /// `std::env::var_os`; offline, nothing is set.

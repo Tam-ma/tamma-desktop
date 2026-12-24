@@ -29,9 +29,19 @@ so only layers Tamma owns can change them:
   project settings). Nothing is written to the repository.
 
 A prompt resolves in this order: the project's edit, then your edit, then the built-in
-action, then the role's `_system` prompt. If none of these exists, the step fails with
-`PROMPT.NOT_FOUND`. If the prompt that answered does not render, the step fails with
-`PROMPT.TEMPLATE_INVALID`. An edit that would not render is refused when it is saved.
+action, then the role's `_system` prompt. While the store may still bring a prompt the stage
+needs and no layer has it (no index has come yet, or the index lists it and its file is still
+downloading), the stage waits for it: `PROMPT.DOWNLOADING`, with the store keys it waits for.
+The run keeps its status, the chat says why in one line, and the run goes on by itself when
+the prompts come; there is no limit to the wait, and it never runs on another prompt
+(`tamma_workflows::prompt_wait`). When the store's index lists the action but this app refused
+its entry, the `_system` fallback runs the step, and it is never quiet: the daemon logs it once
+per action and reason, and Settings shows the action as using the general prompt, with the
+reason. If none of these exists, the step fails with `PROMPT.NOT_FOUND`, whose message says
+why: this app refused the signed index's entry for this action or its role's `_system` (each
+refusal is in the log with its reason), or the store has no such prompt. If the prompt that
+answered does not render, the step fails with `PROMPT.TEMPLATE_INVALID`. An edit that would
+not render is refused when it is saved.
 
 Files a repository commits are never read for role prompts: neither
 `<repo>/.tamma/templates/prompts/roles/...` nor a `prompts` entry in `<repo>/.tamma/local.toml`.

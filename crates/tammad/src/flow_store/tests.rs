@@ -1,7 +1,7 @@
 //! The flow check against a server in this test; the live store is never asked.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -209,13 +209,27 @@ impl Publisher {
         };
         let payload = json!({"schema": "tamma.flow-index.v1", "target": "desktop",
             "channel": "production", "seq": seq, "commit": "0", "flows": flows});
-        let payload = serde_json::to_vec(&payload).unwrap();
+        (self.sign(&payload), files)
+    }
+
+    /// An index of no flows and `prompts`, as the index lists them.
+    fn publish_prompts(&self, seq: u64, prompts: Value) -> Vec<u8> {
+        self.sign(
+            &json!({"schema": "tamma.flow-index.v1", "target": "desktop",
+            "channel": "production", "seq": seq, "commit": "0", "flows": {},
+            "prompts": prompts}),
+        )
+    }
+
+    /// The signed envelope of `payload`.
+    fn sign(&self, payload: &Value) -> Vec<u8> {
+        let payload = serde_json::to_vec(payload).unwrap();
         let covered = [b"tamma-flow-index.v1\n".as_slice(), &payload].concat();
         let sig = URL_SAFE_NO_PAD.encode(self.key.sign(&covered).to_bytes());
         let index = json!({"schema": "tamma.signed-flow-index.v1",
             "payload": URL_SAFE_NO_PAD.encode(&payload),
             "signatures": [{"key_id": "test-a", "sig": sig}]});
-        (serde_json::to_vec(&index).unwrap(), files)
+        serde_json::to_vec(&index).unwrap()
     }
 }
 
@@ -459,6 +473,236 @@ async fn a_flow_that_is_off_is_logged_once() {
     let flows = open().await.unwrap();
     assert!(flows.check().await);
     assert_eq!(count(&flows), (0, 0));
+}
+
+/// The 0.1.70 failure through the daemon's own check: a prompt in the hashed path form the live
+/// store uses is downloaded from that path and given to the workflows; one the reader refuses is
+/// never asked for, and its refusal is logged once however many checks see it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hashed_prompt_is_fetched_and_a_refused_one_is_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let text = b"---\nversion: 1\n---\nPlan the work.\n";
+    let path = format!("prompts/architect/plan-work/{}.md", sha(text));
+    let refused_path = format!("prompts/developer/implement/{}.md", sha(b"other"));
+    let index = p.publish_prompts(
+        1,
+        json!({
+            "architect/plan-work": {"path": path, "sha256": sha(text), "size": text.len(),
+                                    "version": 1},
+            "developer/implement": {"path": refused_path, "sha256": sha(text),
+                                    "size": text.len(), "version": 1},
+        }),
+    );
+    server.put("index.json", 200, None, &index);
+    server.put(&path, 200, None, text);
+    server.put(&refused_path, 200, None, text);
+    let wf = workflows(dir.path());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+
+    assert!(flows.check().await);
+    let asked = server.asked();
+    assert!(asked.contains(&format!("/production/{path}")), "{asked:?}");
+    assert!(!asked.iter().any(|a| a.contains("developer")), "{asked:?}");
+    let loaded = wf.store_prompts();
+    assert_eq!(
+        loaded.prompts["architect/plan-work"].raw.as_bytes(),
+        text.as_slice()
+    );
+    assert_eq!(loaded.listed, 2);
+    assert_eq!(
+        loaded.refused,
+        std::collections::BTreeSet::from(["developer/implement".to_owned()])
+    );
+    // Saved where the index names it, one folder per part on every OS (the path is joined with
+    // `/`, which Windows takes as a separator too).
+    let saved = std::fs::read_dir(dir.path().join("flows")).unwrap();
+    let saved: Vec<_> = saved.flatten().map(|e| e.path()).collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let file = saved[0]
+        .join("prompts")
+        .join("architect")
+        .join("plan-work")
+        .join(format!("{}.md", sha(text)));
+    assert_eq!(std::fs::read(&file).unwrap(), text, "{}", file.display());
+
+    // The check logged the refusal: nothing is left to log, after a second check too. As in
+    // `a_flow_that_is_off_is_logged_once`, the log itself is not read (tests in other threads
+    // can switch a log line off).
+    let chosen = flows.with_store(|s| s.choose()).await;
+    assert_eq!(chosen.refused_prompts.len(), 1);
+    assert!(flows.prompts_not_logged(&chosen).is_empty());
+    assert!(flows.check().await);
+    assert!(flows.prompts_not_logged(&chosen).is_empty());
+    // A restart logs it again, once: opening gives the workflows the saved set, and logs it.
+    let again = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let again = again.await.unwrap();
+    let key = (
+        "prompt developer/implement".to_owned(),
+        "path_not_for_key_and_sha256".to_owned(),
+    );
+    assert!(lock(&again.logged).contains(&key));
+    assert!(again.prompts_not_logged(&chosen).is_empty());
+}
+
+/// A run waiting for prompts has its own fetched first; the rest follow in the index's order.
+#[test]
+fn the_prompts_a_waiting_run_needs_are_fetched_first() {
+    let wanted = |key: &str| WantedPrompt {
+        key: key.to_owned(),
+        role: key.split('/').next().unwrap().to_owned(),
+        action: key.split('/').nth(1).unwrap().to_owned(),
+        path: format!("prompts/{key}/{}.md", sha(key.as_bytes())),
+        sha256: sha(key.as_bytes()),
+        size: 1,
+    };
+    let all = [
+        wanted("architect/_system"),
+        wanted("architect/plan-work"),
+        wanted("developer/_system"),
+        wanted("developer/implement-feature"),
+    ];
+    let needs = BTreeSet::from(["developer/implement-feature".to_owned()]);
+    let mut tried = BTreeSet::new();
+    let mut order = Vec::new();
+    while let Some(next) = next_prompt(&all, &tried, &needs) {
+        tried.insert(all[next].clone());
+        order.push(all[next].key.as_str());
+    }
+    assert_eq!(
+        order,
+        [
+            "developer/implement-feature",
+            "architect/_system",
+            "architect/plan-work",
+            "developer/_system"
+        ]
+    );
+    assert_eq!(
+        next_prompt(&all, &BTreeSet::new(), &BTreeSet::new()),
+        Some(0)
+    );
+}
+
+/// What the chat tells a waiting person comes from how the store answered: not reached at all
+/// (the computer may be offline), or reached and not giving the file (the store is failing).
+#[test]
+fn a_failure_says_whether_the_store_was_reached() {
+    for offline in [Lost::Dns, Lost::Timeout, Lost::Refused, Lost::Other] {
+        assert_eq!(
+            Failed::Lost(offline).link(),
+            PromptStoreLink::Offline,
+            "{offline:?}"
+        );
+    }
+    let failing = [
+        Failed::Lost(Lost::Http(503)),
+        Failed::Lost(Lost::Http(404)),
+        Failed::Lost(Lost::TooLarge(10)),
+        Failed::Lost(Lost::Tls),
+        Failed::Read(std::io::ErrorKind::PermissionDenied),
+        Failed::Refused(Refused::WrongBytes),
+        Failed::Refused(Refused::NotAnIndex),
+    ];
+    for failed in failing {
+        assert_eq!(failed.link(), PromptStoreLink::Failing, "{failed:?}");
+    }
+    // An index this version cannot use is refused for good: only an update gets the prompts.
+    for refused in [
+        Refused::UnknownSchema,
+        Refused::Signature,
+        Refused::OtherStore,
+    ] {
+        let failed = Failed::Refused(refused);
+        assert_eq!(failed.link(), PromptStoreLink::UpdateNeeded, "{failed:?}");
+    }
+    // A file that came and could not be saved here (a full disk) is this computer's.
+    let full = Failed::Refused(Refused::Save(std::io::ErrorKind::StorageFull));
+    assert_eq!(full.link(), PromptStoreLink::CannotSave);
+}
+
+/// A check tells the workflows how the store answered for the prompts waiting runs need, the
+/// worst of the check (review of #1124, round 6): a needed prompt the store does not give makes
+/// it failing, and a file no run needs that came after it does not take that back; a store that
+/// cannot be reached is offline, and a check that gets what the runs need puts it back to
+/// downloading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_says_how_the_store_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let text = b"---\nversion: 1\n---\nPlan the work.\n";
+    let path = format!("prompts/architect/plan-work/{}.md", sha(text));
+    let other = b"---\nversion: 1\n---\nWrite the tests.\n";
+    let other_path = format!("prompts/tester/write-tests/{}.md", sha(other));
+    let index = p.publish_prompts(
+        1,
+        json!({"architect/plan-work": {"path": path, "sha256": sha(text), "size": text.len(),
+                                       "version": 1},
+               "tester/write-tests": {"path": other_path, "sha256": sha(other),
+                                      "size": other.len(), "version": 1}}),
+    );
+    server.put("index.json", 200, None, &index);
+    server.put(&path, 503, None, b"");
+    server.put(&other_path, 200, None, other);
+    let wf = workflows(dir.path());
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    // A run waits for the plan prompt.
+    let db =
+        rusqlite::Connection::open(dir.path().join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO workflows
+           (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id,
+            status, stage_index, generation, dry_run, params, graph, accepted, outputs,
+            created_at, updated_at)
+         VALUES ('w', 'adl.plan', 1, 'i', 'proj', 'c', 'running', 0, 1, 0, '{}', '[]', '{}',
+                 '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    wf.wait_for_prompts_for_tests("w", "proj", &["architect/plan-work"]);
+    let lines = || {
+        let mut stmt = db
+            .prepare("SELECT kind FROM orc_messages WHERE kind LIKE 'prompts.%' ORDER BY rowid")
+            .unwrap();
+        let kinds = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        kinds.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    assert!(!flows.check().await);
+    // The needed one failed; the other came after it, and the run was told once, failing.
+    assert_eq!(wf.prompt_store_link(), Some(PromptStoreLink::Failing));
+    assert_eq!(lines(), [PromptStoreLink::Failing.kind()]);
+    assert!(wf
+        .store_prompts()
+        .downloading
+        .contains("architect/plan-work"));
+    assert!(!wf
+        .store_prompts()
+        .downloading
+        .contains("tester/write-tests"));
+    // Failing again: nothing more is said.
+    assert!(!flows.check().await);
+    assert_eq!(lines(), [PromptStoreLink::Failing.kind()]);
+    server.put(&path, 200, None, text);
+    assert!(flows.check().await);
+    assert_eq!(wf.prompt_store_link(), Some(PromptStoreLink::Downloading));
+    assert!(!wf.waits_for_prompts());
+
+    // Nothing listens there: not reached.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let config = p.config(&format!("http://127.0.0.1:{closed}/production/"));
+    let other = tempfile::tempdir().unwrap();
+    let wf = workflows(other.path());
+    let flows = Flows::open(&config, other.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    assert!(!flows.check().await);
+    assert_eq!(wf.prompt_store_link(), Some(PromptStoreLink::Offline));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1053,4 +1297,459 @@ fn every_request_and_every_saved_file_is_recorded() {
     assert_eq!(written(more[paths[0]].len()), 2);
     // The first version went when the second took its place.
     assert!(of("ACT.STATE.REMOVED").any(|a| a.payload["status"] == "ok"));
+}
+
+/// While a run waits for prompts a failed check is tried again sooner than the hourly one: the
+/// first [`FAST_RETRIES`] within a minute, spread, then each wait twice the last, up to
+/// [`WAITING_RETRY_CEILING`] (review of #1124, round 6: never every minute forever). Not when
+/// only an update gets the prompts, nor with nothing waiting.
+#[test]
+fn a_waiting_run_retries_soon_then_less_often_unless_only_an_update_helps() {
+    for random in [0.0, 0.5, 0.999] {
+        let spread = 0.75 + random / 4.0;
+        let waits: Vec<Duration> = (1..=12)
+            .map(|failures| retry_wait(failures, 0, random, true, Some(PromptStoreLink::Offline)))
+            .collect();
+        for (n, wait) in waits.iter().enumerate() {
+            let failures = u32::try_from(n).unwrap() + 1;
+            assert_eq!(
+                *wait,
+                wait_after(failures, random).min(waiting_retry(failures, random))
+            );
+            assert!(*wait <= WAITING_RETRY_CEILING, "{wait:?}");
+        }
+        // The first ones within a minute, then they grow, never past the ceiling.
+        for wait in &waits[..FAST_RETRIES as usize] {
+            assert_eq!(*wait, FIRST_RETRY.mul_f64(spread));
+        }
+        assert_eq!(waits[3], (FIRST_RETRY * 2).mul_f64(spread));
+        assert_eq!(waits[4], (FIRST_RETRY * 4).mul_f64(spread));
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+        assert_eq!(waits[11], WAITING_RETRY_CEILING.mul_f64(spread));
+        for failures in [1, 3, 8] {
+            let normal = wait_after(failures, random);
+            let update = Some(PromptStoreLink::UpdateNeeded);
+            assert_eq!(retry_wait(failures, 0, random, true, update), normal);
+            let offline = Some(PromptStoreLink::Offline);
+            assert_eq!(retry_wait(failures, 0, random, false, offline), normal);
+        }
+    }
+    assert_eq!(retry_wait(0, 0, 0.5, true, None), wait_after(0, 0.5));
+    // A client floor, not flow policy: the numbers the module names.
+    assert_eq!(
+        (FIRST_RETRY, FAST_RETRIES, WAITING_RETRY_CEILING),
+        (Duration::from_secs(60), 3, Duration::from_secs(15 * 60))
+    );
+}
+
+/// Review of #1124 (round 5 L3, round 6): a kept store flow start that waits on its asker (a
+/// paired device whose record could not be read) is asked about again soon, then less often,
+/// after a check that went well too, and whatever the store's link says.
+#[test]
+fn a_kept_start_waiting_on_its_asker_is_tried_again_soon_then_less_often() {
+    for failures in [0, 1, 8] {
+        for random in [0.0, 0.5, 0.999] {
+            let normal = wait_after(failures, random);
+            for rounds in [1, 3, 4, 9, 40] {
+                for link in [None, Some(PromptStoreLink::UpdateNeeded)] {
+                    for waiting in [false, true] {
+                        let wait = retry_wait(failures, rounds, random, waiting, link);
+                        let prompts = (failures > 0
+                            && waiting
+                            && link != Some(PromptStoreLink::UpdateNeeded))
+                        .then(|| waiting_retry(failures, random));
+                        let soon = prompts.map_or(waiting_retry(rounds, random), |p| {
+                            p.min(waiting_retry(rounds, random))
+                        });
+                        assert_eq!(wait, normal.min(soon), "{failures} {rounds} {random}");
+                        assert!(wait <= WAITING_RETRY_CEILING);
+                    }
+                }
+            }
+            assert!(retry_wait(failures, 1, random, false, None) <= FIRST_RETRY);
+        }
+    }
+}
+
+/// Review of #1124 (round 6, 2): within a check the worst answer for the prompts waiting runs
+/// need is what is said; a later file that came does not take it back, and nothing is said
+/// again for the same answer.
+#[test]
+fn the_worst_answer_of_a_check_for_what_runs_need_is_said() {
+    use PromptStoreLink::{CannotSave, Downloading, Failing, Offline};
+    let mut link = Answered::default();
+    assert_eq!(link.take(Downloading), Some(Downloading));
+    assert_eq!(link.take(Downloading), None);
+    assert_eq!(link.take(Failing), Some(Failing));
+    assert_eq!(link.take(Downloading), None);
+    assert_eq!(link.take(Offline), None);
+    assert_eq!(link.take(CannotSave), Some(CannotSave));
+    assert_eq!(link.worst, Some(CannotSave));
+    // A new check starts again.
+    let mut next = Answered::default();
+    assert_eq!(next.take(Offline), Some(Offline));
+}
+
+/// The index entries and files of `prompts` (`(role, action, text)`), in the hashed path form
+/// the live store publishes (`prompts/<role>/<action>/<sha256>.md`, #1105).
+fn prompt_files(prompts: &[(&str, String, String)]) -> (Value, BTreeMap<String, Vec<u8>>) {
+    let mut files = BTreeMap::new();
+    let mut listed = json!({});
+    for (role, action, text) in prompts {
+        let bytes = text.as_bytes().to_vec();
+        let sha256 = sha(&bytes);
+        let path = format!("prompts/{role}/{action}/{sha256}.md");
+        listed[format!("{role}/{action}")] =
+            json!({"path": path, "sha256": sha256, "size": bytes.len(), "version": 1});
+        files.insert(path, bytes);
+    }
+    (listed, files)
+}
+
+/// Saves `prompts` under `root` as an earlier daemon with `config` would have downloaded them.
+fn save_prompts(
+    root: &std::path::Path,
+    p: &Publisher,
+    config: &FlowStoreConfig,
+    prompts: &[(&str, String, String)],
+) {
+    let (listed, files) = prompt_files(prompts);
+    let index = p.publish_prompts(1, listed);
+    let (address, keys) = (&config.address, config.keys.clone());
+    let mut store = FlowStore::open(root, address, "production", keys);
+    store.take_index(&index, None).unwrap();
+    let wanted = store.choose().wanted_prompts;
+    assert_eq!(wanted.len(), prompts.len(), "every prompt is listed");
+    for w in wanted {
+        store.take_prompt(&w, &files[&w.path]).unwrap();
+    }
+}
+
+/// A daemon whose saved prompt store holds `prompts`, and a client of it.
+async fn daemon_with_prompts(
+    dir: &std::path::Path,
+    prompts: &[(&str, String, String)],
+) -> (crate::daemon::RunningDaemon, crate::Client) {
+    let p = Publisher::new();
+    let address = dir.join("gone/production");
+    let config = p.config(&address.to_string_lossy());
+    let root = tamma_core::StateRoot::open(&dir.join("state")).unwrap();
+    save_prompts(&root.path().join("flows"), &p, &config, prompts);
+    start_daemon(root, config, None).await
+}
+
+/// The bytes a reply takes on the wire, as the router frames it.
+fn reply_bytes(result: &Value) -> usize {
+    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+        .unwrap()
+        .len()
+        + 1
+}
+
+/// The live store's prompts made the one-shot list 2.5 MB and the router refused it (#1115):
+/// with 2000 prompts of 700 bytes each, every `config.prompts` page fits well inside one frame,
+/// carries no prompt text, and the pages together list each prompt once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_of_thousands_of_prompts_lists_in_pages_that_fit_the_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES;
+    let prompts: Vec<(&str, String, String)> = (0..2000)
+        .map(|i| {
+            let role = roles[i % roles.len()];
+            let text = format!("Prompt {i} for {{{{role}}}}. {}\n", "x".repeat(700));
+            (role, format!("action-{i:04}"), text)
+        })
+        .collect();
+    let text_bytes: usize = prompts.iter().map(|(_, _, t)| t.len()).sum();
+    assert!(
+        2 * text_bytes > tamma_core::MAX_FRAME_BYTES,
+        "the fixture's text alone is more than one frame"
+    );
+    let (daemon, mut client) = daemon_with_prompts(dir.path(), &prompts).await;
+
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut after, mut pages) = (None::<String>, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = client.call("config.prompts", params).await.unwrap();
+        pages += 1;
+        let bytes = reply_bytes(&page);
+        assert!(
+            bytes < tamma_core::MAX_FRAME_BYTES / 2,
+            "page {pages} is {bytes} bytes"
+        );
+        for entry in page["prompts"].as_array().unwrap() {
+            assert!(
+                entry.get("body").is_none() && entry.get("builtin_body").is_none(),
+                "page {pages} carries prompt text"
+            );
+            assert!(entry["size"].as_u64().unwrap() > 700);
+            assert!(seen.insert(entry["key"].as_str().unwrap().to_owned()));
+        }
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+        assert!(pages < 100, "paging ends");
+    }
+    assert_eq!(
+        seen.len(),
+        prompts.len(),
+        "{} of {} listed",
+        seen.len(),
+        prompts.len()
+    );
+    assert!(pages > 1, "{pages} pages");
+    daemon.shutdown().await;
+}
+
+/// `config.prompt` sends one prompt's text; a text too large to send as one reply is refused by
+/// name, not cut off and not dropped by the router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_prompt_comes_with_its_text_and_one_too_large_to_send_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = "Write the tests for {{role}}.\n".to_owned();
+    // Each control character is six bytes as JSON: 1.2 MB for the text.
+    let huge = "\u{1}".repeat(200_000);
+    let prompts = vec![
+        ("tester", "write-tests".to_owned(), small.clone()),
+        ("tester", "huge".to_owned(), huge),
+    ];
+    let (daemon, mut client) = daemon_with_prompts(dir.path(), &prompts).await;
+
+    let one = client
+        .call(
+            "config.prompt",
+            json!({"role": "tester", "action": "write-tests"}),
+        )
+        .await
+        .unwrap();
+    assert!(one["body"] == small.as_str(), "the text differs");
+    assert!(one.get("builtin_body").is_none(), "one text only");
+    assert_eq!(one["source"], "builtin");
+
+    let err = client
+        .call("config.prompt", json!({"role": "tester", "action": "huge"}))
+        .await
+        .unwrap_err();
+    let crate::ClientError::Rpc(err) = err else {
+        panic!("not a reply error")
+    };
+    assert_eq!(err.code, -32003, "frame too large");
+    assert_eq!(err.data.unwrap()["code"], "PROMPT.TOO_LARGE");
+    assert!(
+        err.message.contains("tester/huge"),
+        "the error names the prompt"
+    );
+
+    // The list still has both, with sizes and no text.
+    let list = client.call("config.prompts", json!({})).await.unwrap();
+    let sizes: Vec<u64> = list["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["size"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sizes, [200_000, small.len() as u64]);
+    assert!(list["next_after"].is_null());
+    daemon.shutdown().await;
+}
+
+/// The store's refused and downloading keys come with the list. A signed index of nearly the
+/// largest size this app reads, mostly long refused keys, with entries still downloading and
+/// prompts saved, gives every `config.prompts` page inside one frame: the key sets come once,
+/// on the first page, and that page's entries take what they leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = tamma_threads::config::role_prompts::KNOWN_WIRE_ROLES;
+    // Saved prompts with names as long as a name may be: about 420 bytes each as list entries,
+    // so 1000 of them are more than one page however much of it the key sets leave. Nothing
+    // here depends on the platform: no path, folder or line ending is in a key or a text.
+    let saved: Vec<(&str, String, String)> = (0..1000)
+        .map(|i| {
+            let role = roles[i % roles.len()];
+            (
+                role,
+                format!("{i:04}-{}", "s".repeat(59)),
+                format!("Prompt {i}.\n"),
+            )
+        })
+        .collect();
+    let (mut listed, files) = prompt_files(&saved);
+    // Entries the index lists whose files never come: downloading.
+    for i in 0..300 {
+        let action = format!("{i:04}-{}", "d".repeat(59));
+        let text = format!("Downloading {i}.\n");
+        let sha256 = sha(text.as_bytes());
+        listed[format!("tester/{action}")] = json!({
+            "path": format!("prompts/tester/{action}/{sha256}.md"),
+            "sha256": sha256, "size": text.len(), "version": 1,
+        });
+    }
+    // Then refused entries, each little more than its long key, in batches of 50 (about 17 KiB
+    // of signed index each): the last batch that keeps the index at least 4 KiB under the
+    // largest this app reads, so it ends within about 21 KiB of it.
+    let p = Publisher::new();
+    let mut refused = 0;
+    let index = loop {
+        for _ in 0..50 {
+            listed[format!("refused-{refused:06}-{}", "r".repeat(240))] = json!(0);
+            refused += 1;
+        }
+        let index = p.publish_prompts(1, listed.clone());
+        if index.len() > MAX_INDEX_BYTES - 4096 {
+            // One batch too many: drop it again.
+            for i in refused - 50..refused {
+                listed
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&format!("refused-{i:06}-{}", "r".repeat(240)));
+            }
+            refused -= 50;
+            break p.publish_prompts(1, listed.clone());
+        }
+    };
+    assert!(
+        index.len() > MAX_INDEX_BYTES - 64 * 1024 && index.len() <= MAX_INDEX_BYTES,
+        "the index is {} bytes",
+        index.len()
+    );
+
+    let address = dir.path().join("gone/production");
+    let config = p.config(&address.to_string_lossy());
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+    let mut store = FlowStore::open(
+        &root.path().join("flows"),
+        &config.address,
+        "production",
+        config.keys.clone(),
+    );
+    store.take_index(&index, None).unwrap();
+    let mut taken = 0;
+    for w in store.choose().wanted_prompts {
+        if let Some(bytes) = files.get(&w.path) {
+            store.take_prompt(&w, bytes).unwrap();
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, saved.len(), "the saved prompts are taken");
+    drop(store);
+    let (daemon, mut client) = start_daemon(root, config, None).await;
+
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut after, mut pages, mut entry_bytes) = (None::<String>, 0, 0);
+    loop {
+        let params = match &after {
+            Some(a) => json!({"after": a}),
+            None => json!({}),
+        };
+        let page = client.call("config.prompts", params).await.unwrap();
+        pages += 1;
+        entry_bytes += page["prompts"].to_string().len();
+        let bytes = reply_bytes(&page);
+        assert!(
+            bytes < tamma_core::MAX_FRAME_BYTES,
+            "page {pages} is {bytes} bytes"
+        );
+        if pages == 1 {
+            let count = |k: &str| page[k].as_array().map_or(0, Vec::len);
+            assert_eq!(
+                (count("refused"), count("downloading")),
+                (refused, 300),
+                "the first page carries both key sets"
+            );
+            assert!(
+                bytes > tamma_core::MAX_FRAME_BYTES / 2,
+                "page 1 is {bytes} bytes"
+            );
+        } else {
+            assert!(
+                page.get("refused").is_none() && page.get("downloading").is_none(),
+                "page {pages} repeats the key sets"
+            );
+        }
+        for entry in page["prompts"].as_array().unwrap() {
+            assert!(seen.insert(entry["key"].as_str().unwrap().to_owned()));
+        }
+        match page["next_after"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+        assert!(pages < 100, "paging ends");
+    }
+    assert!(seen.len() >= saved.len(), "{} listed", seen.len());
+    // The entries alone are more than any one page may carry, so they must be paged.
+    assert!(
+        entry_bytes > tamma_core::MAX_FRAME_BYTES / 4,
+        "{entry_bytes} bytes of entries"
+    );
+    assert!(pages > 1, "{pages} pages");
+    daemon.shutdown().await;
+}
+
+/// Review of #1124 (round 4 M2): a paired device's kept start whose record could not be read
+/// when its flow came stays kept, and the next check of the store makes it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_start_whose_device_could_not_be_read_runs_at_the_next_check() {
+    use tamma_workflows::prompt_wait::Asker;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, p) = (Server::start(), Publisher::new());
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    let wf = workflows(dir.path());
+    let folder = dir.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    // The device's record cannot be read the first time it is asked about.
+    let reads = Arc::new(Mutex::new(0_u32));
+    let counted = reads.clone();
+    wf.set_principal_check(Arc::new(move |principal: &str| -> Asker {
+        crate::ipc::kept_start_allowed(principal, |_| {
+            let mut n = lock(&counted);
+            *n += 1;
+            crate::ipc::DeviceCheck::Answer(if *n == 1 {
+                Err(tamma_saqr::SaqrError::internal(
+                    "the record could not be read",
+                ))
+            } else {
+                Ok(true)
+            })
+        })
+    }));
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone())
+        .await
+        .unwrap();
+    let ask = json!({"flow_id": ONE, "project_id": "p", "trigger": "person-request"});
+    let answer = wf.shared_flow_start(ask, "device:d-1").unwrap();
+    assert_eq!(answer["held"], true, "reason: {}", answer["reason"]);
+
+    let db = rusqlite::Connection::open(wf.config().dir.join("workflows.sqlite")).unwrap();
+    let runs_and_kept = || {
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        (
+            count("SELECT COUNT(*) FROM workflows WHERE definition_id = 'sample.one'"),
+            count("SELECT COUNT(*) FROM held_flow_starts"),
+        )
+    };
+    flows.check().await;
+    assert_eq!(*lock(&reads), 1);
+    assert_eq!(runs_and_kept(), (0, 1));
+    // It waits on its asker: the next check comes within a minute (round 5 L3), not in an hour.
+    assert!(wf.kept_start_waits_on_its_asker());
+    let next = retry_wait(0, 1, 0.5, wf.waits_for_prompts(), wf.prompt_store_link());
+    assert!(next <= FIRST_RETRY);
+    flows.check().await;
+    assert_eq!(*lock(&reads), 2);
+    assert_eq!(runs_and_kept(), (1, 0));
+    assert!(!wf.kept_start_waits_on_its_asker());
+    flows.check().await;
+    assert_eq!(runs_and_kept(), (1, 0));
 }

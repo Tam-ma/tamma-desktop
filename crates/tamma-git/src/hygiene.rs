@@ -1568,6 +1568,100 @@ fn local_pack(git: &Git, empty_hooks: &Path, service: &str) -> String {
     cmd
 }
 
+// ---- The same guard where Tamma itself commits, merges or pushes. ----
+
+/// The stable code of a commit, merge or push the guard stopped.
+pub const BLOCKED_SECRET_CODE: &str = "REPO.BLOCKED_SECRET";
+
+/// Where the guard ran when it stopped something: the contract's step and the counts. Never a
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Blocked {
+    /// `hygiene-check` (a commit or a merge) or `push`.
+    pub step_id: &'static str,
+    pub counts: Counts,
+}
+
+impl Blocked {
+    /// What a stopped site records: the code, the step, `blocked-secret` and the counts, in the
+    /// contract's words.
+    pub fn data(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": BLOCKED_SECRET_CODE,
+            "step_id": self.step_id,
+            "outcome": "blocked-secret",
+            "counts": self.counts,
+        })
+    }
+}
+
+/// What a guarded site is about to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarded {
+    /// Record a commit (a commit, `commit-tree`, or a merge that makes one).
+    Commit,
+    /// Send commits to a remote.
+    Push,
+}
+
+/// The shared check where Tamma commits, merges or pushes `set`: a secret it adds or changes
+/// fails with [`GitError::SecretBlocked`] (deletions never count). Otherwise the counts.
+pub fn guard(set: &ChangeSet, what: Guarded) -> Result<Report> {
+    let (report, _) = set.check(CheckOutcome::SecretStaged);
+    if report.counts.secret > 0 {
+        return Err(GitError::SecretBlocked(Blocked {
+            step_id: match what {
+                Guarded::Commit => "hygiene-check",
+                Guarded::Push => "push",
+            },
+            counts: report.counts,
+        }));
+    }
+    Ok(report)
+}
+
+/// What `git add -A` and a commit would record, by name only and before anything is staged:
+/// what is staged now, tracked files changed in the checkout, and untracked files that aren't
+/// ignored. No file is opened or hashed. Deletions are left out (they never count).
+pub fn pending(git: &Git, repo: &Path) -> Result<ChangeSet> {
+    let mut set = staged(git, repo)?;
+    set.entries.retain(|e| !e.deleted);
+    let mut names = Vec::new();
+    for args in [
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=d",
+            "--no-ext-diff",
+        ][..],
+        &["ls-files", "-z", "--others", "--exclude-standard"][..],
+    ] {
+        let out = cmd(git, repo).args(args).run()?;
+        names.extend(
+            split_nul(&out.stdout)
+                .filter(|n| !n.is_empty())
+                .map(|n| String::from_utf8_lossy(n).into_owned()),
+        );
+    }
+    set.entries
+        .extend(names.into_iter().map(|path| ChangedPath {
+            path,
+            mode: String::new(),
+            blob: String::new(),
+            deleted: false,
+        }));
+    Ok(set)
+}
+
+/// The paths every commit in `from..to` adds or changes, commit by commit: a secret committed
+/// and deleted again still counts. More than [`MAX_PUSH_COMMITS`] commits fails.
+pub fn range_changes(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result<ChangeSet> {
+    let commits = commits_between(git, repo, from, to)?;
+    changes_of(git, repo, &commits)
+}
+
 #[cfg(test)]
 mod transport_tests {
     use super::*;
@@ -1842,98 +1936,4 @@ mod transport_tests {
         .unwrap();
         assert_eq!(dir_proposal.untrack, ["logs/"]);
     }
-}
-
-// ---- The same guard where Tamma itself commits, merges or pushes. ----
-
-/// The stable code of a commit, merge or push the guard stopped.
-pub const BLOCKED_SECRET_CODE: &str = "REPO.BLOCKED_SECRET";
-
-/// Where the guard ran when it stopped something: the contract's step and the counts. Never a
-/// name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Blocked {
-    /// `hygiene-check` (a commit or a merge) or `push`.
-    pub step_id: &'static str,
-    pub counts: Counts,
-}
-
-impl Blocked {
-    /// What a stopped site records: the code, the step, `blocked-secret` and the counts, in the
-    /// contract's words.
-    pub fn data(&self) -> serde_json::Value {
-        serde_json::json!({
-            "code": BLOCKED_SECRET_CODE,
-            "step_id": self.step_id,
-            "outcome": "blocked-secret",
-            "counts": self.counts,
-        })
-    }
-}
-
-/// What a guarded site is about to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Guarded {
-    /// Record a commit (a commit, `commit-tree`, or a merge that makes one).
-    Commit,
-    /// Send commits to a remote.
-    Push,
-}
-
-/// The shared check where Tamma commits, merges or pushes `set`: a secret it adds or changes
-/// fails with [`GitError::SecretBlocked`] (deletions never count). Otherwise the counts.
-pub fn guard(set: &ChangeSet, what: Guarded) -> Result<Report> {
-    let (report, _) = set.check(CheckOutcome::SecretStaged);
-    if report.counts.secret > 0 {
-        return Err(GitError::SecretBlocked(Blocked {
-            step_id: match what {
-                Guarded::Commit => "hygiene-check",
-                Guarded::Push => "push",
-            },
-            counts: report.counts,
-        }));
-    }
-    Ok(report)
-}
-
-/// What `git add -A` and a commit would record, by name only and before anything is staged:
-/// what is staged now, tracked files changed in the checkout, and untracked files that aren't
-/// ignored. No file is opened or hashed. Deletions are left out (they never count).
-pub fn pending(git: &Git, repo: &Path) -> Result<ChangeSet> {
-    let mut set = staged(git, repo)?;
-    set.entries.retain(|e| !e.deleted);
-    let mut names = Vec::new();
-    for args in [
-        &[
-            "diff",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--diff-filter=d",
-            "--no-ext-diff",
-        ][..],
-        &["ls-files", "-z", "--others", "--exclude-standard"][..],
-    ] {
-        let out = cmd(git, repo).args(args).run()?;
-        names.extend(
-            split_nul(&out.stdout)
-                .filter(|n| !n.is_empty())
-                .map(|n| String::from_utf8_lossy(n).into_owned()),
-        );
-    }
-    set.entries
-        .extend(names.into_iter().map(|path| ChangedPath {
-            path,
-            mode: String::new(),
-            blob: String::new(),
-            deleted: false,
-        }));
-    Ok(set)
-}
-
-/// The paths every commit in `from..to` adds or changes, commit by commit: a secret committed
-/// and deleted again still counts. More than [`MAX_PUSH_COMMITS`] commits fails.
-pub fn range_changes(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result<ChangeSet> {
-    let commits = commits_between(git, repo, from, to)?;
-    changes_of(git, repo, &commits)
 }

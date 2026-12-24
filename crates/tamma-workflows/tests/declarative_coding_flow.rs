@@ -101,7 +101,7 @@ fn load_sample(doc: &Value) -> shared_flows::SharedFlow {
 
 #[test]
 fn engine_3_model_flow_passes_schema_and_flow_check_and_enforces_engine_and_floors() {
-    assert_eq!(ENGINE_API_VERSION, 3);
+    assert_eq!(ENGINE_API_VERSION, 4);
     let doc = sample_coding_flow("2.0.0");
     let flow = load_sample(&doc);
     assert!(flow.has_model_stages());
@@ -1521,8 +1521,8 @@ fn mutating_verify_gate_and_added_tests_without_test_command_both_fail_closed() 
         r4_row["wait"]["question"]
             .as_str()
             .unwrap_or_default()
-            .contains("existing_tests_edited"),
-        "deleting all inline tests from tracked source file must trigger existing_tests_edited: {r4_row}"
+            .contains("red_tests_edited"),
+        "deleting all inline tests from tracked source file must refuse with tamma#873's red_tests_edited: {r4_row}"
     );
 }
 
@@ -2555,4 +2555,277 @@ fn a_missing_read_blocks_only_an_editing_step_and_a_filing_is_read_and_listed_on
         .cloned()
         .unwrap_or_default();
     assert_eq!(filed.len(), 1, "one issue is listed once");
+}
+
+/// A declarative run from an older Tamma that recorded no base commit.
+struct DeclarativeNoBase {
+    _dir: tempfile::TempDir,
+    h: Harness,
+    wf: tamma_workflows::Workflows,
+    run_id: String,
+    /// The commit Tamma's record of the worktree says it was made from, when Tamma made it.
+    recorded: Option<String>,
+    agent: Arc<ScriptedDevAgent>,
+    status: String,
+    /// The worktree's HEAD after the run (a later commit, when Tamma made the worktree).
+    head: String,
+}
+
+/// A repository with `app.js` and its tracked test `test/app.test.js`; the run in a worktree
+/// Tamma made from it (`managed`, with a later commit there after it was made) or in the
+/// repository itself, then the base dropped from the run's facts before it is driven, as an
+/// older Tamma kept none. Its build changes `app.js`, and writes `weakened` over the test.
+fn declarative_run_without_a_base(managed: bool, weakened: Option<&str>) -> DeclarativeNoBase {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("test")).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    let run_git = |at: &Path, args: &[&str]| {
+        let out = git.cmd(at).args(args.iter().copied()).run().unwrap();
+        assert_eq!(out.code, Some(0), "git {}", args[0]);
+    };
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["config", "user.email", "t@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    run_git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("app.js"), "exports.a = 1;\n").unwrap();
+    std::fs::write(
+        repo.join("test/app.test.js"),
+        "const test = require('node:test');\nconst assert = require('node:assert');\ntest('a is 2', () => {\n  assert.equal(require('../app').a, 2);\n});\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let ws = Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws"))).unwrap(),
+    );
+    let (worktree, recorded) = if managed {
+        let rec = ws
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: "wf-old".into(),
+                base_ref: "HEAD".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        (
+            std::fs::canonicalize(&rec.worktree_path).unwrap(),
+            Some(rec.resolved_base_oid),
+        )
+    } else {
+        (repo.clone(), None)
+    };
+    if managed {
+        std::fs::write(worktree.join("notes.md"), "A later commit.\n").unwrap();
+        run_git(&worktree, &["add", "."]);
+        run_git(&worktree, &["commit", "-q", "-m", "a later commit"]);
+    }
+    let weakened = weakened.map(str::to_owned);
+
+    let runner = ScriptedRunner::new(Vec::new());
+    let wt_for_agent = worktree.clone();
+    let agent = Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(move |turn: &DevTurn| {
+            if turn.stage == "build" {
+                std::fs::write(wt_for_agent.join("app.js"), "exports.a = 2;\n").unwrap();
+                if let Some(text) = &weakened {
+                    std::fs::write(wt_for_agent.join("test/app.test.js"), text).unwrap();
+                }
+                Ok(DevReply {
+                    raw: r#"{"status":"succeeded","summary":"Updated a"}"#.into(),
+                    provider_instance_id: Some("dev-1".into()),
+                    models: TurnModels::default(),
+                    ..Default::default()
+                })
+            } else {
+                Ok(DevReply {
+                    raw: r#"{"approved":true,"summary":"Looks good","issues":[]}"#.into(),
+                    provider_instance_id: Some("rev-1".into()),
+                    models: TurnModels::default(),
+                    ..Default::default()
+                })
+            }
+        }),
+    });
+    let h = Harness::new();
+    let mut cfg = h.config();
+    cfg.devruns.enabled = true;
+    cfg.ports.dev_agent = Some(agent.clone());
+    cfg.ports.runner = runner;
+    cfg.ports.workspace = Some(ws);
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+    let mut doc = sample_coding_flow("2.0.0");
+    doc["stages"] = json!([
+        {
+            "kind": "model",
+            "stage_id": "build",
+            "role": "developer",
+            "brief": "Implement a.",
+            "tools": "edit",
+            "on": { "succeeded": "verify", "needs_revision": "build", "blocked": "escalate" }
+        },
+        {
+            "kind": "action",
+            "stage_id": "verify",
+            "action": "verify_gate",
+            "params": { "checks": ["test"] },
+            "on": { "passed": "code_review", "failed": "build" }
+        },
+        {
+            "kind": "model",
+            "stage_id": "code_review",
+            "role": "reviewer",
+            "brief": "Review the change.",
+            "tools": "read_only",
+            "review": true,
+            "on": { "approved": "complete", "failed": "escalate", "needs_revision": "build" }
+        }
+    ]);
+    let loaded = shared_flows::load(&[("adl.coding", &doc.to_string())]);
+    assert_eq!(loaded.broken.len(), 0);
+    wf.set_shared_flows(loaded);
+    let run_id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr-1".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Update a".into(),
+            labels: Vec::new(),
+            worktree: worktree.clone(),
+            origin: "chat".into(),
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: None,
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let text: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut facts: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        facts["base_oid"].is_string(),
+        "the run recorded a base at start"
+    );
+    facts["base_oid"] = Value::Null;
+    db.execute(
+        "UPDATE dev_run_data SET facts = ?1 WHERE run_id = ?2",
+        rusqlite::params![facts.to_string(), &run_id],
+    )
+    .unwrap();
+    let status = wf.devrun_drive(&run_id).unwrap();
+    let head = git
+        .cmd(&worktree)
+        .args(["rev-parse", "HEAD"])
+        .run()
+        .unwrap()
+        .text();
+    DeclarativeNoBase {
+        _dir: dir,
+        h,
+        wf,
+        run_id,
+        recorded,
+        agent,
+        status,
+        head,
+    }
+}
+
+fn stages_of(r: &DeclarativeNoBase) -> Vec<String> {
+    r.agent
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| t.stage.clone())
+        .collect()
+}
+
+fn stored_base(r: &DeclarativeNoBase) -> Value {
+    let db = rusqlite::Connection::open(r.h.config().dir.join("workflows.sqlite")).unwrap();
+    let text: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&r.run_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&text).unwrap();
+    facts["base_oid"].clone()
+}
+
+/// With no base kept, a declarative run takes the commit its worktree was made from, as Tamma's
+/// record of the worktree holds it, before its first step, never a later commit in the
+/// worktree: the run goes on against it, and a build that weakens a tracked test is sent back.
+#[test]
+fn a_declarative_run_without_a_base_takes_its_worktree_s_and_refuses_a_weakened_test() {
+    let clean = declarative_run_without_a_base(true, None);
+    assert_ne!(clean.recorded.as_deref(), Some(clean.head.as_str()));
+    assert_eq!(
+        stored_base(&clean).as_str(),
+        clean.recorded.as_deref(),
+        "the base is the worktree's recorded one, saved"
+    );
+    assert_eq!(clean.status, "completed");
+    assert_eq!(stages_of(&clean), ["build", "code_review"]);
+
+    let weakened = declarative_run_without_a_base(
+        true,
+        Some("const test = require('node:test');\ntest('a is 2', () => {});\n"),
+    );
+    assert_eq!(
+        stored_base(&weakened).as_str(),
+        weakened.recorded.as_deref(),
+        "the later commit is not the base"
+    );
+    assert_eq!(
+        stages_of(&weakened)[..2],
+        ["build", "build"],
+        "the build that weakened the test is sent back"
+    );
+}
+
+/// With no base kept and no record of the worktree, a declarative run stops before its first
+/// step and offers only Stop; the Orchestrator cannot get past it.
+#[test]
+fn a_declarative_run_without_a_base_or_a_worktree_record_offers_only_stop() {
+    let r = declarative_run_without_a_base(false, None);
+    assert_eq!(r.status, "active");
+    assert!(r.agent.calls.lock().unwrap().is_empty(), "no step ran");
+    let run = r.wf.devruns_get(json!({"run_id": r.run_id})).unwrap();
+    assert_eq!(run["wait"]["reason_code"], "no_base_commit");
+    let choices: Vec<&str> = run["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["id"].as_str())
+        .collect();
+    assert_eq!(choices, vec!["abort"]);
+    for choice in ["retry", "use_current_commit", "proceed"] {
+        let answered = r.wf.devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": r.run_id, "wait_id": run["wait"]["wait_id"], "choice": choice}),
+        );
+        assert!(answered.is_err(), "{choice}");
+    }
+    assert_eq!(r.wf.devrun_drive(&r.run_id).unwrap(), "active");
+    assert!(
+        r.agent.calls.lock().unwrap().is_empty(),
+        "still no step ran"
+    );
+    assert!(stored_base(&r).is_null());
 }
