@@ -349,6 +349,10 @@ pub struct DepsRecord {
     /// captured when Tamma clones, links, or installs dependencies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dep_bin_pins: BTreeMap<String, String>,
+    /// Unix milliseconds when Tamma finished cloning, linking or installing them. What changed
+    /// in a dependency folder later was not Tamma's install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at_ms: Option<u64>,
     /// Why a pending install is waiting (`"installing"` | `"awaiting_approval"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reason: Option<String>,
@@ -4033,6 +4037,7 @@ pub fn execute_share_bounded(
             project_root: Some(canonical_project),
             linked_targets: Vec::new(),
             dep_bin_pins,
+            ready_at_ms: Some(tamma_core::unix_ms_ceil()),
             pending_reason: None,
             install_gen: None,
         });
@@ -4115,6 +4120,7 @@ pub fn execute_share_bounded(
             project_root: Some(canonical_project),
             linked_targets: Vec::new(),
             dep_bin_pins,
+            ready_at_ms: Some(tamma_core::unix_ms_ceil()),
             pending_reason: None,
             install_gen: None,
         });
@@ -4160,6 +4166,7 @@ pub fn execute_share_bounded(
         project_root: Some(canonical_project),
         linked_targets,
         dep_bin_pins,
+        ready_at_ms: Some(tamma_core::unix_ms_ceil()),
         pending_reason: None,
         install_gen: None,
     })

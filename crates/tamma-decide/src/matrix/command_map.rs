@@ -414,6 +414,11 @@ pub struct CommandMapSpec {
     /// ([`super::dep_bin`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependency_bins: Vec<DependencyBinSpec>,
+    /// Environment names a project's own code reads for where it keeps its data or listens
+    /// (`DATA_FILE`), and what their value must be. Set in front of a local run (`DATA_FILE=x
+    /// npm start`), they leave it the local run it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_env: Vec<AppEnvSpec>,
     /// Programs run by a path that are the project's own wrapper of a listed tool, read by
     /// their own forms (`./gradlew`), never as a program file the rules cannot read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -453,9 +458,31 @@ pub enum DeclaredBy {
     /// `package.json` names the package, a lockfile (`package-lock.json`, `pnpm-lock.yaml`,
     /// `yarn.lock`, `bun.lock`) holds it, and its installed `package.json` lists the program.
     Npm,
-    /// `pyproject.toml` or a `requirements*.txt` names the package the program is named for,
-    /// and a lockfile (`uv.lock`, `poetry.lock`, `pdm.lock`), when the project has one, holds it.
+    /// `pyproject.toml` or a `requirements*.txt` names the package whose `RECORD` lists the
+    /// program, and a lockfile (`uv.lock`, `poetry.lock`, `pdm.lock`), when the project has
+    /// one, holds it.
     Python,
+    /// `composer.json` names the package, `composer.lock` holds it, and its installed
+    /// `composer.json` lists the program.
+    Composer,
+}
+
+/// What the value of an [`AppEnvSpec`] name must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppEnvValue {
+    /// A path an edit in the run could write: in the run folder or its temporary folder.
+    PathInRun,
+    /// This computer's loopback address, by name or number.
+    LoopbackHost,
+}
+
+/// Environment names only a project's own code reads ([`CommandMapSpec::app_env`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppEnvSpec {
+    pub names: Vec<String>,
+    pub value: AppEnvValue,
 }
 
 /// A folder of dependencies' programs at a project's top ([`CommandMapSpec::dependency_bins`]).
@@ -541,6 +568,8 @@ struct RawCommandMapPayload {
     #[serde(default)]
     dependency_bins: Vec<DependencyBinSpec>,
     #[serde(default)]
+    app_env: Vec<AppEnvSpec>,
+    #[serde(default)]
     project_wrappers: Vec<String>,
     #[serde(default)]
     forms: Vec<serde_json::Value>,
@@ -610,6 +639,8 @@ pub struct CommandMap {
     dependency_folders: Vec<Vec<String>>,
     /// [`CommandMapSpec::dependency_bins`].
     dependency_bins: Vec<DependencyBinSpec>,
+    /// [`CommandMapSpec::app_env`].
+    app_env: Vec<AppEnvSpec>,
     /// [`CommandMapSpec::project_wrappers`].
     project_wrappers: Vec<String>,
     dropped_forms: Vec<DroppedForm>,
@@ -2458,6 +2489,7 @@ impl CommandMap {
             launcher_suffixes: Vec::new(),
             dependency_folders: Vec::new(),
             dependency_bins: Vec::new(),
+            app_env: Vec::new(),
             project_wrappers: Vec::new(),
             dropped_forms: Vec::new(),
         }
@@ -2641,6 +2673,7 @@ impl CommandMap {
                 })
                 .collect(),
             dependency_bins: raw.dependency_bins,
+            app_env: raw.app_env,
             project_wrappers: raw.project_wrappers,
             dropped_forms,
         })
@@ -2846,6 +2879,15 @@ impl CommandMap {
     /// [`CommandMapSpec::project_wrappers`] (`./gradlew`).
     pub fn is_project_wrapper(&self, argv0: &str) -> bool {
         self.project_wrappers.iter().any(|w| w == argv0)
+    }
+
+    /// What the value of `name` must be, when it is one of the map's
+    /// [`CommandMapSpec::app_env`] names.
+    pub fn app_env(&self, name: &str) -> Option<AppEnvValue> {
+        self.app_env
+            .iter()
+            .find(|e| e.names.iter().any(|n| n == name))
+            .map(|e| e.value)
     }
 
     /// The map's [`CommandMapSpec::dependency_bins`].

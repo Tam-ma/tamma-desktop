@@ -28,16 +28,17 @@ launcher_suffixes = [".cmd", ".exe", ".ps1", ".bat"]
 # script file in one is the dependency's, not the run's own work: it can change outside the
 # run, so its body is never read to decide the call (`./node_modules/.bin/vitest`): it runs
 # without a question only as a program the project declares (`dependency_bins`).
-dependency_folders = ["node_modules", ".venv", "vendor/bundle", ".yarn/cache", ".yarn/unplugged"]
+dependency_folders = [
+  "node_modules", ".venv", "venv", "vendor/bundle", "vendor/bin", ".yarn/cache", ".yarn/unplugged",
+]
 
 # The folders at a project's top that hold its dependencies' programs. A program there, run
-# by its path where the project's manifest is, is read as the program it is named for
-# (`node_modules/.bin/vitest run` as `vitest run`, `.venv/bin/pytest -q` as `pytest -q`), as
-# `npx --no` reads it, only when the project declares it: an npm program's package in
-# `package.json` and in its lockfile, a Python program's package in `pyproject.toml` or a
-# `requirements*.txt` (and in its lockfile when there is one). It is then never less than a
-# local run, only inside a verified sandbox, and a program the map does not list still asks.
-# Any other program there is a program file the rules cannot read.
+# by its path, is read as the program it is named for (`node_modules/.bin/vitest run` as
+# `vitest run`, `.venv/bin/pytest -q` as `pytest -q`), as `npx --no` reads it, only when it is
+# the installed one: the project's manifest and lockfile name its package, and the agent did
+# not write or change it (dep_bin.rs). It is then never less than a local run, only inside a
+# verified sandbox, and a program the map does not list still asks. Any other program there is
+# a program file the rules cannot read.
 [[dependency_bins]]
 folder = "node_modules/.bin"
 declared_by = "npm"
@@ -49,6 +50,37 @@ declared_by = "python"
 [[dependency_bins]]
 folder = ".venv/Scripts"
 declared_by = "python"
+
+[[dependency_bins]]
+folder = "venv/bin"
+declared_by = "python"
+
+[[dependency_bins]]
+folder = "venv/Scripts"
+declared_by = "python"
+
+[[dependency_bins]]
+folder = "vendor/bin"
+declared_by = "composer"
+
+# Environment names only a project's own code reads: where it keeps its data, and the address
+# it listens on. In front of a local run (`DATA_FILE="$TMPDIR/v.json" npm start`, a test, a
+# server) they leave it a local run, when the value is one the kind allows. A name a runtime,
+# the loader, a shell, git, a package manager or a tool reads (`NODE_OPTIONS`, `PATH`,
+# `npm_config_*`, `HTTPS_PROXY`, `*_CONFIG`) never belongs here: it makes the command ask.
+# Names that are only a plain value to any program need no entry (`DEBUG_RETRIES=1`).
+[[app_env]]
+value = "path_in_run"
+names = [
+  "DATA_FILE", "DATA_PATH", "DATA_DIR", "DB_FILE", "DB_PATH", "DB_DIR",
+  "DATABASE_FILE", "DATABASE_PATH", "SQLITE_FILE", "SQLITE_PATH",
+  "STORE_FILE", "STORE_PATH", "STORAGE_FILE", "STORAGE_PATH", "STORAGE_DIR",
+  "STATE_FILE", "STATE_PATH", "STATE_DIR", "UPLOAD_DIR", "UPLOADS_DIR",
+]
+
+[[app_env]]
+value = "loopback_host"
+names = ["HOST", "BIND_HOST", "SERVER_HOST"]
 
 # The flags a build or package tool takes before its subcommand that change only what it
 # prints (`cargo -q test`, `npm --silent test`, `pnpm -s exec vitest run`). None of them
@@ -5492,3 +5524,174 @@ options = [
   { names = ["--version"], arity = "flag" },
 ]
 examples = { match = ["redis-cli --version"] }
+
+# More of the test, type and style checks a project installs as its own dependencies, so a run
+# of the installed one (`npx --no mocha`, `node_modules/.bin/tsc --noEmit`, `.venv/bin/ruff
+# check`, `vendor/bin/phpunit`) is a local run as `npm test` is. An option that names code or a
+# reporter to load from elsewhere, and every download (`playwright install`), is not listed.
+
+[[form]]
+id = "mocha.run"
+command = "mocha"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--recursive", "--bail", "-b", "--exit", "--parallel", "--check-leaks", "--forbid-only"], arity = "flag" },
+  { names = ["-g", "--grep", "-R", "--reporter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config", "--spec"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--timeout", "-t", "--retries"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["mocha", "mocha --recursive test", "mocha -g money test/a.test.js"], not_match = ["mocha /opt/tests"] }
+
+[[form]]
+id = "ava.run"
+command = "ava"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--serial", "-s", "--fail-fast", "--verbose", "-v", "--tap", "-t"], arity = "flag" },
+  { names = ["-m", "--match", "-T", "--timeout"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["-c", "--concurrency"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["ava", "ava --serial test/a.js"] }
+
+[[form]]
+id = "playwright.test"
+command = "playwright"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--headed", "--list", "--last-failed", "--forbid-only", "--fully-parallel", "--pass-with-no-tests", "-x", "--quiet"], arity = "flag" },
+  { names = ["--project", "-g", "--grep", "--grep-invert", "--shard"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-c", "--config", "--output"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--retries", "--max-failures", "--timeout", "--repeat-each", "-j", "--workers"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["playwright test", "playwright test tests/a.spec.ts --project chromium"], not_match = ["playwright install", "playwright open x"] }
+
+[[form]]
+id = "phpunit.run"
+command = "phpunit"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--testdox", "--stop-on-failure", "--stop-on-error", "--no-coverage", "--no-progress"], arity = "flag" },
+  { names = ["--filter", "--testsuite", "--group", "--exclude-group"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-c", "--configuration"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["phpunit", "phpunit --filter money tests"] }
+
+[[form]]
+id = "tsc.check"
+command = "tsc"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--noEmit", "--pretty", "--skipLibCheck", "--strict", "-b", "--build", "-w", "--watch", "--incremental", "--listFiles", "--traceResolution"], arity = "flag" },
+  { names = ["-p", "--project", "--outDir"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["tsc", "tsc --noEmit", "tsc --noEmit -p tsconfig.json"], not_match = ["tsc -p /opt/tsconfig.json"] }
+
+[[form]]
+id = "eslint.check"
+command = "eslint"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--fix", "--quiet", "--cache", "--no-cache", "--no-error-on-unmatched-pattern"], arity = "flag" },
+  { names = ["--ext"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-c", "--config"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["--max-warnings"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["eslint .", "eslint --fix src", "eslint --max-warnings 0 src"], not_match = ["eslint --rulesdir /opt/rules src"] }
+
+[[form]]
+id = "prettier.check"
+command = "prettier"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--check", "-c", "--write", "-w", "--list-different", "-l", "--ignore-unknown", "-u"], arity = "flag" },
+  { names = ["--log-level"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config", "--ignore-path"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["prettier --check .", "prettier --write src"], not_match = ["prettier --plugin /opt/x.js src"] }
+
+[[form]]
+id = "ruff.check"
+command = "ruff"
+subcommand = ["check"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--fix", "--diff", "--no-cache", "--quiet", "-q", "--watch", "--check", "--unsafe-fixes"], arity = "flag" },
+  { names = ["--select", "--ignore", "--output-format", "--target-version"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["ruff check .", "ruff check --fix src"], not_match = ["ruff server"] }
+
+[[form]]
+id = "ruff.format"
+command = "ruff"
+subcommand = ["format"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--fix", "--diff", "--no-cache", "--quiet", "-q", "--watch", "--check", "--unsafe-fixes"], arity = "flag" },
+  { names = ["--select", "--ignore", "--output-format", "--target-version"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["ruff format --check ."] }
+
+[[form]]
+id = "mypy.check"
+command = "mypy"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--strict", "--ignore-missing-imports", "--no-incremental", "--pretty", "--show-error-codes", "--check-untyped-defs"], arity = "flag" },
+  { names = ["-m", "-p", "--python-version"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--config-file"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["mypy src", "mypy --strict src"], not_match = ["mypy --python-executable /opt/python src", "mypy --install-types"] }

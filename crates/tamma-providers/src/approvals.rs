@@ -317,6 +317,12 @@ pub struct ReadPolicy {
     /// dependency binary revokes `test.run` (30) and requires human review.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dep_bin_pins: BTreeMap<String, String>,
+    /// Unix milliseconds up to which only the person or Tamma wrote the run's dependency
+    /// folders: when Tamma finished installing them, else when the run started. A dependency's
+    /// program written or changed later is not taken as the installed one
+    /// ([`tamma_decide::matrix::InstalledDeps`]). `None`: the turn's own start is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps_installed_by_ms: Option<u64>,
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`, so approval checks
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
@@ -642,6 +648,7 @@ impl ReadPolicy {
         .with_run_commits(self.revisions.clone())
         .with_sandbox_verified(eff_sandbox)
         .with_private_tmp_mounted(private_tmp_active)
+        .with_installed_deps(self.installed_deps())
         // The project's host lists are read (one short database read) only for shell
         // requests, the only ones the secret scan reads.
         .with_net(if matches!(req.tool_name.as_str(), "Bash" | "shell") {
@@ -1257,7 +1264,13 @@ impl ReadPolicy {
                         .as_ref()
                         .zip(validated_cwd.as_ref())
                         .is_some_and(|(r, cwd)| {
-                            shell_mentions_protected_dep_path(r, cwd, command, &self.shell_env())
+                            shell_mentions_protected_dep_path(
+                                &match_ctx,
+                                r,
+                                cwd,
+                                command,
+                                &self.shell_env(),
+                            )
                         });
                 if mutates_protected_dep {
                     let raised = classify_call(
@@ -2774,6 +2787,17 @@ impl ReadPolicy {
             || scratch.is_some_and(|s| scoped_path(s, cwd, arg).is_some())
     }
 
+    /// What tells an installed dependency's program from one the agent wrote or changed.
+    fn installed_deps(&self) -> tamma_decide::matrix::InstalledDeps {
+        tamma_decide::matrix::InstalledDeps {
+            by: self.deps_installed_by_ms.and_then(|ms| {
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
+            }),
+            pins: std::sync::Arc::new(self.dep_bin_pins.clone()),
+            original: self.project_root.clone(),
+        }
+    }
+
     /// Where a shell request runs: the run folder, its scratch folder, its read roots, the
     /// confirmed commands and, when the command names a loopback address, the ports the run's own
     /// processes listen on (B8).
@@ -2801,7 +2825,8 @@ impl ReadPolicy {
             .with_private_tmp_mounted(
                 self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
             )
-            .with_net(self.net.policy());
+            .with_net(self.net.policy())
+            .with_installed_deps(self.installed_deps());
         // What git in the run starts for a diff, read once from its settings, for the map's
         // patch-diff form. Not read, both stay off and that form does not match.
         // Avoid spawning `git config` for non-git commands that merely mention `.git` / `.github`
@@ -3609,23 +3634,37 @@ fn targets_protected_dep_path(root: &Path, cwd: &Path, arg: &str) -> bool {
 }
 
 fn shell_mentions_protected_dep_path(
+    ctx: &MatchContext,
     root: &Path,
     cwd: &Path,
     command: &str,
     env: &InheritedEnv,
 ) -> bool {
-    // A part's program that is a declared program of the project's dependencies
-    // (`node_modules/.bin/vitest run`) runs it, as `npx --no vitest run` does: that word, once
-    // per part it starts, is not a change to the dependency folder. Every other mention is.
+    // A part's program that is an installed program of the project's dependencies
+    // (`node_modules/.bin/vitest run`, `node node_modules/vitest/vitest.mjs`) runs it, as `npx
+    // --no vitest run` does: that word, once per part it starts, is not a change to the
+    // dependency folder. Every other mention is. A plain `cd` before it moves where it is
+    // looked for; the classifier places it itself, so a wrong guess here allows nothing.
     let mut programs: Vec<String> = Vec::new();
     if let Some(argvs) = shell_part_argvs(command, env) {
+        let mut at = cwd.to_path_buf();
         for argv in argvs {
+            if let [cd, dir] = argv.as_slice() {
+                if cd == "cd" {
+                    at = at.join(dir);
+                }
+            }
+            // Past the settings in front (`CI=1 node_modules/.bin/vitest run`).
+            let first = argv
+                .iter()
+                .position(|w| w.split('/').next().is_none_or(|w| !w.contains('=')))
+                .unwrap_or(0);
             for (i, w) in argv.iter().enumerate() {
                 if !targets_protected_dep_path(root, cwd, w) {
                     continue;
                 }
-                if i == 0 && tamma_decide::matrix::declared_dependency_program(w, cwd, root).is_some()
-                {
+                let place = i.checked_sub(first);
+                if place.is_some_and(|p| ctx.runs_installed_dependency(&argv[first], p, w, &at)) {
                     programs.push(w.clone());
                     continue;
                 }

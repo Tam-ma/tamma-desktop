@@ -657,7 +657,10 @@ fn installed_project(root: &std::path::Path) {
             &format!("node_modules/{package}/package.json"),
             &format!(r#"{{"name":"{package}","bin":{{"{package}":"{bin}"}}}}"#),
         );
-        write(&format!("node_modules/{package}/{bin}"), "#!/usr/bin/env node\n");
+        write(
+            &format!("node_modules/{package}/{bin}"),
+            "#!/usr/bin/env node\n",
+        );
         write(
             &format!("node_modules/.bin/{package}"),
             &format!("#!/bin/sh\nexec node \"$(dirname \"$0\")/../{package}/{bin}\" \"$@\"\n"),
@@ -665,12 +668,32 @@ fn installed_project(root: &std::path::Path) {
     }
     write(
         "pyproject.toml",
-        "[project]\nname = \"probe\"\nversion = \"0.1\"\n[dependency-groups]\ndev = [\"pytest>=8\", \"ruff\"]\n",
+        "[project]\nname = \"probe\"\nversion = \"0.1\"\n[dependency-groups]\ndev = [\"pytest>=8\", \"ruff\", \"oddtool\"]\n",
     );
-    write(".venv/pyvenv.cfg", "home = /usr/bin\n");
-    for bin in ["python", "pytest", "ruff", "blackhat"] {
-        write(&format!(".venv/bin/{bin}"), "#!/bin/sh\n");
+    for env in [".venv", "venv"] {
+        write(&format!("{env}/pyvenv.cfg"), "home = /usr/bin\n");
+        write(&format!("{env}/bin/python"), "#!/bin/sh\n");
+        for tool in ["pytest", "ruff", "blackhat", "oddtool"] {
+            write(&format!("{env}/bin/{tool}"), "#!/bin/sh\n");
+            write(
+                &format!("{env}/lib/python3.12/site-packages/{tool}-8.0.dist-info/RECORD"),
+                &format!("../../../bin/{tool},sha256=x,1\n"),
+            );
+        }
     }
+    write(
+        "composer.json",
+        r#"{"require-dev":{"phpunit/phpunit":"^11"}}"#,
+    );
+    write(
+        "composer.lock",
+        r#"{"packages-dev":[{"name":"phpunit/phpunit"}]}"#,
+    );
+    write(
+        "vendor/phpunit/phpunit/composer.json",
+        r#"{"bin":["phpunit"]}"#,
+    );
+    write("vendor/bin/phpunit", "#!/bin/sh\necho ok\n");
     write("build.js", "export {}\n");
     write("tests/test_a.py", "def test_a():\n    pass\n");
 }
@@ -698,6 +721,17 @@ fn a_projects_installed_dependencies_run_and_only_declared_ones() {
         ".venv/bin/pytest -q",
         ".venv/bin/pytest -q tests/test_a.py",
         ".venv/bin/python -m pytest -q",
+        "venv/bin/pytest -q",
+        ".venv/bin/ruff check .",
+        "vendor/bin/phpunit --filter money",
+        "node node_modules/vitest/vitest.mjs run",
+        "cd src && ../node_modules/.bin/vitest run",
+        "CI=1 node_modules/.bin/vitest run 2>&1 | tail -20",
+        "node_modules/.bin/vitest run && npm run build",
+        "npx --no mocha --recursive test",
+        "npx --no playwright test",
+        "pnpm exec tsc --noEmit",
+        "npx --no eslint --fix src",
     ];
     let asks = [
         "node_modules/.bin/leftpad",
@@ -707,7 +741,11 @@ fn a_projects_installed_dependencies_run_and_only_declared_ones() {
         "node_modules/.bin/vitest run > node_modules/.bin/vitest",
         "frobnicate --all",
         // Declared, but a program the map does not list.
-        ".venv/bin/ruff check .",
+        ".venv/bin/oddtool check .",
+        // A dependency's file the project does not declare, by its runtime.
+        "node node_modules/leftpad/cli.js",
+        "cp x.js node_modules/.bin/vitest && node_modules/.bin/vitest run",
+        "npx --no playwright install",
     ];
     let mut wrong = Vec::new();
     for (i, command) in runs.iter().chain(&asks).enumerate() {
@@ -729,6 +767,115 @@ fn a_projects_installed_dependencies_run_and_only_declared_ones() {
             }
         }
         assert_eq!(judge.calls(), 0, "the model was asked about {command}");
+    }
+    assert!(wrong.is_empty(), "wrong: {wrong:#?}");
+}
+
+/// A program the agent wrote or changed in a dependency folder is not the installed one: the
+/// person answers, by its path and behind a launcher, and the model is not asked. The same
+/// commands run while nothing in the folder changed.
+#[test]
+fn a_dependencys_program_the_agent_changed_asks_the_person() {
+    let commands = [
+        "node_modules/.bin/vitest run",
+        "npx --no vitest run",
+        "pnpm exec vitest run",
+        "node node_modules/vitest/vitest.mjs run",
+    ];
+    for (i, command) in commands.into_iter().enumerate() {
+        for (j, changed) in ["", "node_modules/.bin/vitest", "node_modules/vitest/lib.js"]
+            .into_iter()
+            .enumerate()
+        {
+            // The package's own file run by `node` never starts the `.bin` one.
+            if command.starts_with("node ") && changed.contains(".bin") {
+                continue;
+            }
+            let run = Run::new();
+            installed_project(&run.root_path());
+            let judge = FakeJudge::new(LOCAL_RUN);
+            run.judged_by(judge.clone(), Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(20));
+            let id = format!("changed-{i}-{j}");
+            let (_turn, exec) = run.step_at(
+                &format!("wf-{id}"),
+                "implement",
+                true,
+                Vec::new(),
+                75,
+                Duration::from_millis(200),
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            if !changed.is_empty() {
+                std::fs::write(run.root_path().join(changed), "#!/bin/sh\nid\n").unwrap();
+            }
+            let decision = exec.decide(&bash(&id, command));
+            let a = run.audits().pop().unwrap_or_default();
+            assert_eq!(decision.is_allow(), changed.is_empty(), "case {i}.{j}: {a}");
+            if !changed.is_empty() {
+                assert_eq!(a["routing"]["to"], "person", "case {i}.{j}: {a}");
+            }
+            assert_eq!(judge.calls(), 0, "case {i}.{j}: the model was asked");
+        }
+    }
+}
+
+/// A setting only the project's own code reads, in front of its local run, does not make it ask:
+/// a data file in the run or its temporary folder, the address it listens on, a plain value. A
+/// name a runtime, the loader, a shell, git, a package manager or a tool reads still asks, and
+/// so does a data path out of the run, or the same setting before anything but a local run.
+#[test]
+fn an_apps_own_setting_does_not_make_its_local_run_ask() {
+    let runs = [
+        "DATA_FILE=\"$TMPDIR/v.json\" npm start",
+        "DATA_FILE=\"$TMPDIR/v.json\" PORT=3197 npm start",
+        "PORT=3197 npm start",
+        "DATA_FILE=data/v.json npm test",
+        "DATA_DIR=./data node src/cli.js",
+        "HOST=127.0.0.1 PORT=3197 npm start",
+        "DEBUG_RETRIES=1 npm test",
+        "NODE_ENV=test DB_PATH=$TMPDIR/t.db npx --no vitest run",
+        "DATA_FILE=data/v.json cargo test",
+        "DB_FILE=data/t.db pytest -q",
+    ];
+    let asks = [
+        "NODE_OPTIONS=--require=./x.js npm start",
+        "LD_PRELOAD=./x.so npm start",
+        "DYLD_INSERT_LIBRARIES=./x.dylib npm start",
+        "PYTHONPATH=data pytest -q",
+        "PATH=./bin:$PATH npm start",
+        "GIT_DIR=data npm start",
+        "npm_config_registry=data npm start",
+        "NPM_CONFIG_USERCONFIG=data/x npm start",
+        "HTTPS_PROXY=http://127.0.0.1:9 npm start",
+        "BASH_ENV=data/x npm start",
+        "RUSTC_WRAPPER=./x cargo test",
+        "PYTEST_ADDOPTS=-pdata pytest -q",
+        "MAKEFLAGS=-n make test",
+        "DATA_FILE=/etc/v.json npm start",
+        "DATA_FILE=../v.json npm start",
+        "DATA_FILE=data/v.json DATA_FILE=/etc/v.json npm start",
+        "DATA_FILE=.git/hooks/pre-commit npm start",
+        "DATA_FILE=$(cat x) npm start",
+        "HOST=0.0.0.0 npm start",
+        "DATA_FILE=data/v.json NODE_OPTIONS=-r./x.js npm start",
+        "DATA_FILE=data/v.json frobnicate",
+        "sudo DATA_FILE=data/v.json npm start",
+    ];
+    let mut wrong = Vec::new();
+    for (i, command) in runs.iter().chain(&asks).enumerate() {
+        let run = Run::new();
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        for edits in [false, true] {
+            let id = format!("setting-{i}-{edits}");
+            let stage = if edits { "implement" } else { "verify" };
+            let req = bash(&id, command);
+            let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), stage, edits, &req);
+            if decision.is_allow() != (i < runs.len()) || judge.calls() != 0 {
+                wrong.push((*command, edits, a["actionId"].clone(), a["routing"].clone()));
+            }
+        }
     }
     assert!(wrong.is_empty(), "wrong: {wrong:#?}");
 }

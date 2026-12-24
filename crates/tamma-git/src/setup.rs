@@ -479,6 +479,7 @@ impl Workspace {
             project_root: Some(project_root.to_path_buf()),
             linked_targets: Vec::new(),
             dep_bin_pins: std::collections::BTreeMap::new(),
+            ready_at_ms: None,
             pending_reason: Some("awaiting_approval".into()),
             install_gen: None,
         }
@@ -854,6 +855,7 @@ impl Workspace {
             project_root: Some(project_root.clone()),
             linked_targets: Vec::new(),
             dep_bin_pins: std::collections::BTreeMap::new(),
+            ready_at_ms: None,
             pending_reason: None,
             install_gen: None,
         };
@@ -879,6 +881,7 @@ impl Workspace {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
                     record.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                    record.ready_at_ms = Some(tamma_core::unix_ms_ceil());
                 }
             }
             Err(_) => {
@@ -1310,6 +1313,7 @@ fn finalize_deps_install_record(
                 deps.mode = mode_after_install;
                 deps.outcome = DepsOutcome::Ready;
                 deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                deps.ready_at_ms = Some(tamma_core::unix_ms_ceil());
                 deps.pending_reason = None;
                 deps.install_gen = None;
             } else {

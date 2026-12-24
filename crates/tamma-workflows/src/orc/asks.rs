@@ -1758,7 +1758,7 @@ impl Workflows {
             "decision": choice,
             "answered_by": PERSON,
             "message_id": msg_id,
-            "person_words": person_words,
+            "person_words": person_words.receipt,
             "remembered_as": entry_id,
             "resumed": resumed,
         }))

@@ -3564,10 +3564,16 @@ impl ActiveTurnRegistry {
         } else {
             timeout
         };
+        let mut policy = spec.approval_policy.clone();
+        // No run said when its dependencies were installed: what this turn writes is still told
+        // from what was there before it.
+        policy
+            .deps_installed_by_ms
+            .get_or_insert_with(tamma_core::unix_ms_ceil);
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
-            policy: spec.approval_policy.clone(),
+            policy,
             sandbox: sandbox.clone(),
             turn_id: turn_id.clone(),
             turn_token,

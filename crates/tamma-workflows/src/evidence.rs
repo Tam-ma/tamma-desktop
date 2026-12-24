@@ -521,6 +521,21 @@ impl Workflows {
         from_ws.or_else(|| self.run_temp_dir(workflow_id).ok())
     }
 
+    /// When the run's dependency folders were last only the person's or Tamma's to write
+    /// ([`crate::engine::deps_installed_by_ms`]), for a turn's approval policy.
+    pub fn run_deps_installed_by_ms(&self, workflow_id: &str) -> Option<u64> {
+        let wf = self
+            .read(|c| crate::engine::load_workflow(c, workflow_id))
+            .ok()?;
+        let checkout = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .and_then(|ws| crate::engine::existing_checkout(ws, &wf).ok().flatten());
+        crate::engine::deps_installed_by_ms(&wf, checkout.as_ref())
+    }
+
     pub(crate) fn run_temp_dir(&self, run_id: &str) -> std::io::Result<PathBuf> {
         ensure_run_temp_dir(&self.cfg.dir, run_id)
     }

@@ -1437,6 +1437,7 @@ pub fn everyday_fixture_spec() -> CommandMapSpec {
         launcher_suffixes: Vec::new(),
         dependency_folders: Vec::new(),
         dependency_bins: Vec::new(),
+        app_env: Vec::new(),
         project_wrappers: Vec::new(),
         forms,
     }

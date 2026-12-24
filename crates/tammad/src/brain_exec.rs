@@ -451,6 +451,13 @@ impl DaemonExecutor {
         Some(self.worktree.get_or_init(|| path).clone())
     }
 
+    /// When the run's dependency folders were last only the person's or Tamma's to write.
+    fn deps_installed_by_ms(&self) -> Option<u64> {
+        self.workflows
+            .upgrade()?
+            .run_deps_installed_by_ms(&self.workflow.as_ref()?.workflow_id)
+    }
+
     fn root(&self) -> Option<PathBuf> {
         let path = self
             .worktree
@@ -731,6 +738,7 @@ Return a JSON object with:
             // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
+                deps_installed_by_ms: self.deps_installed_by_ms(),
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd.clone()),
@@ -3124,6 +3132,7 @@ Return a JSON object with:
             required_session: None,
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
+                deps_installed_by_ms: self.deps_installed_by_ms(),
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd),

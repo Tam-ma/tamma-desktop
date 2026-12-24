@@ -12,8 +12,8 @@ use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN};
 use crate::state::ToolKind;
 
 use super::command_map::{
-    build_command_shape, ArgKind, CommandMap, CommandShape, FormGuard, FormValidationHost,
-    Launched, MapRejectionReason, SegmentMapOutcome,
+    build_command_shape, AppEnvValue, ArgKind, CommandMap, CommandShape, FormGuard,
+    FormValidationHost, Launched, MapRejectionReason, SegmentMapOutcome,
 };
 use super::git_write::{GitWriteKind, ShellGitWrite};
 use super::inherited_env::InheritedEnv;
@@ -323,6 +323,9 @@ pub struct MatchContext {
     /// when `sandbox_verified == true`, backends that cannot remap `/tmp` (like macOS
     /// Seatbelt) leave this `false` so literal `/tmp` stays outside the run.
     pub private_tmp_mounted: bool,
+    /// What the caller knows of the run's installed dependencies, so a program in one is only
+    /// taken as the installed one when the agent did not write or change it.
+    pub installed: super::dep_bin::InstalledDeps,
     /// Set by the caller after reading the run's git settings: git there starts no external
     /// diff or text conversion program (`diff.external`, `diff.<driver>.command`/`.textconv`,
     /// `GIT_EXTERNAL_DIFF`). Defaults to `false`.
@@ -458,6 +461,7 @@ impl Default for MatchContext {
             net_target: None,
             sandbox_verified: false,
             private_tmp_mounted: false,
+            installed: super::dep_bin::InstalledDeps::default(),
             git_no_diff_program: false,
             git_no_other_program: false,
             git_config_clean: false,
@@ -902,6 +906,28 @@ impl MatchContext {
     pub fn with_net(mut self, net: crate::netscan::NetPolicy) -> Self {
         self.net = net;
         self
+    }
+
+    pub fn with_installed_deps(mut self, installed: super::dep_bin::InstalledDeps) -> Self {
+        self.installed = installed;
+        self
+    }
+
+    /// Whether `word`, at place `at` of a command that starts with `program` and runs from
+    /// `cwd`, is an installed program of the project's dependencies that the command runs
+    /// (`node_modules/.bin/vitest run`, `node node_modules/vitest/vitest.mjs`).
+    pub fn runs_installed_dependency(
+        &self,
+        program: &str,
+        at: usize,
+        word: &str,
+        cwd: &Path,
+    ) -> bool {
+        match at {
+            0 => super::dep_bin::installed_program(word, cwd, self).is_some(),
+            1 => program == "node" && super::dep_bin::installed_script(word, cwd, self),
+            _ => false,
+        }
     }
 
     pub fn with_private_tmp_mounted(mut self, mounted: bool) -> Self {
@@ -4535,6 +4561,29 @@ fn is_inert_runtime_env(name: &str, value: &str) -> bool {
         && !is_git_code_exec_env_var(name)
         && !is_command_value_env_var(name)
 }
+
+/// Whether `name=value` in front of a command is a setting only the project's own code reads: an
+/// [`is_inert_runtime_env`] one, or a name of the map's `app_env` with a value it allows (`DATA_FILE`
+/// with a path in the run or its temporary folder). It leaves a local run what it is; in front
+/// of anything else it disqualifies, as any other name does.
+fn is_app_env(matrix: &ActionMatrix, ctx: &MatchContext, name: &str, value: &str) -> bool {
+    if is_inert_runtime_env(name, value) {
+        return true;
+    }
+    match CommandMap::builtin_ref().app_env(name) {
+        Some(AppEnvValue::PathInRun) => {
+            !value.is_empty()
+                && !value.contains(['`', '(', '*', '?', '['])
+                && classify_edit(matrix, ctx, value, &super::ShippedLevels).action_id == "fs.write"
+        }
+        Some(AppEnvValue::LoopbackHost) => matches!(value, "127.0.0.1" | "localhost" | "::1"),
+        None => false,
+    }
+}
+
+/// The actions that run the project's own code on this computer: its tests, its scripts, its
+/// server.
+const LOCAL_RUNS: &[&str] = &["test.run", "shell.run.local", "process.server"];
 
 /// Git environment variables that redirect config, hooks, diff/pager/editor execution, or repo
 /// location — escalated to `fs.write.git_hooks` (90) at minimum.
@@ -15613,15 +15662,24 @@ fn classify_bash_segment_inner(
     let parsed_unquoted_expands = parsed.argv_unquoted_expands.clone();
     let parsed_starts_with_glob = parsed.argv_starts_with_glob;
     let mut stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
-    // A declared program of the project's dependencies run by its path
+    // An installed program of the project's dependencies run by its path
     // (`node_modules/.bin/vitest run`) is that program, as `npx --no vitest run` runs it
-    // ([`super::dep_bin`]): floored and sandboxed as a launcher's program is. In an `env -C`
-    // folder it is not found here, and stays a path the rules cannot read.
-    if stripped.chdir_override.is_none() {
-        let declared = stripped.argv.first().zip(ctx.run_root.as_deref()).and_then(|(p, root)| {
-            super::dep_bin::declared_program(p, ctx.cwd.as_deref().unwrap_or(root), root)
-        });
-        if let Some(name) = declared {
+    // ([`super::dep_bin`]): floored and sandboxed as a launcher's program is. A launcher's
+    // program the agent wrote or changed is not the installed one: it is that file, a path the
+    // rules cannot read. In an `env -C` folder neither is looked for here.
+    if let (None, Some(root), Some(program)) = (
+        &stripped.chdir_override,
+        ctx.run_root.as_deref(),
+        stripped.argv.first().cloned(),
+    ) {
+        let cwd = ctx.cwd.as_deref().unwrap_or(root);
+        if stripped.npm_exec {
+            if let Some(file) = super::dep_bin::changed_launched_program(&program, cwd, ctx) {
+                stripped.argv[0] = file;
+                stripped.npm_exec = false;
+            }
+        }
+        if let Some(name) = super::dep_bin::installed_program(&stripped.argv[0], cwd, ctx) {
             stripped.argv[0] = name;
             stripped.npm_exec = true;
             stripped.stripped_wrapper = true;
@@ -15648,9 +15706,36 @@ fn classify_bash_segment_inner(
         && !stripped.stripped_wrapper
         && is_local_code_runtime(raw_cmd0_pre)
         && raw_argv0_full == raw_cmd0_pre;
+    // The same before any other local run (`DATA_FILE="$TMPDIR/v.json" npm start`), once its
+    // form says it is one ([`LOCAL_RUNS`], below).
+    let may_run_own_code = ctx.sandbox_verified
+        && !stripped.elevated
+        && !stripped.opaque
+        && (!stripped.stripped_wrapper || stripped.npm_exec)
+        && raw_argv0_full == raw_cmd0_pre;
+    let app_env: BTreeSet<String> = if may_run_own_code {
+        stripped
+            .env_assignments
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|k| {
+                // Every value the line gives the name: the shell keeps the last.
+                !is_harmless_env_var(k)
+                    && stripped
+                        .env_assignments
+                        .iter()
+                        .filter(|(n, _)| n == *k)
+                        .all(|(n, v)| is_app_env(matrix, ctx, n, v))
+            })
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let has_non_harmless_env = stripped.env_assignments.iter().any(|(k, v)| {
         !is_harmless_env_var(k)
             && !(runs_own_code && is_inert_runtime_env(k, v))
+            && !app_env.contains(k)
             && !is_safe_read_ifs_prefix(
                 raw_cmd0_pre,
                 raw_argv0_full,
@@ -16190,7 +16275,7 @@ fn classify_bash_segment_inner(
     };
 
     let mut matched_in_phase_a = false;
-    let phase_a_base: Classification = if map.is_empty() {
+    let mut phase_a_base: Classification = if map.is_empty() {
         let mut fb = bash_fallback(
             matrix,
             eff_ctx,
@@ -16348,6 +16433,23 @@ fn classify_bash_segment_inner(
         }
     };
 
+    // An app's own setting is only its own in front of a local run: before anything else the
+    // command is read as with any other name.
+    let app_env_kept = LOCAL_RUNS.contains(&phase_a_base.action_id.as_str());
+    if !app_env.is_empty() && !app_env_kept && !runs_own_code && matched_in_phase_a {
+        matched_in_phase_a = false;
+        phase_a_base = bash_fallback(matrix, eff_ctx, resolver, stripped.elevated, true, 0, 1);
+        phase_a_base.command_shape = Some(build_command_shape(
+            argv,
+            raw_argv0_full,
+            false,
+            untrusted_command_path,
+            MapRejectionReason::StructuralDisqualifier,
+            &phase_a_base.action_id,
+            phase_a_base.level,
+        ));
+    }
+
     // =========================================================================
     // PHASE B: Strictly monotonic raise-only pass (NEVER lowers below Phase A).
     // =========================================================================
@@ -16413,6 +16515,7 @@ fn classify_bash_segment_inner(
         .filter(|(k, v)| {
             !is_safe_read_ifs_prefix(cmd0, raw_argv0_full, stripped.stripped_wrapper, k, v)
                 && !(runs_own_code && is_inert_runtime_env(k, v))
+                && !(app_env_kept && app_env.contains(k))
         })
         .cloned()
         .collect();

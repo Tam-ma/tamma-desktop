@@ -4,23 +4,13 @@
 //! Embedded from `action-matrix-v2.toml` (schema `tamma.action-matrix/2`).
 
 mod built;
-
-/// The program a path a shell part runs from `cwd` inside the run folder `run_root` is read as,
-/// when it is a declared program of the project's dependencies (`node_modules/.bin/vitest` as
-/// `vitest`; the command map's `dependency_bins`).
-pub fn declared_dependency_program(
-    program: &str,
-    cwd: &std::path::Path,
-    run_root: &std::path::Path,
-) -> Option<String> {
-    dep_bin::declared_program(program, cwd, run_root)
-}
 pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
 mod compose;
 mod db_clients;
 mod dep_bin;
+pub use dep_bin::InstalledDeps;
 pub mod env_facts;
 pub mod git_config_secrets;
 pub mod git_write;

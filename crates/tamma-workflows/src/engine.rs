@@ -899,6 +899,24 @@ pub fn definition_ids() -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// Unix milliseconds up to which only the person or Tamma wrote the dependency folders of
+/// `wf`'s checkout: when Tamma finished installing them, else when the checkout was made, else
+/// (no checkout of its own) when the run was made.
+pub(crate) fn deps_installed_by_ms(
+    wf: &WorkflowRow,
+    checkout: Option<&tamma_git::WorktreeRecord>,
+) -> Option<u64> {
+    let made = checkout.map_or(wf.created_at.as_str(), |r| r.created_at.as_str());
+    checkout
+        .and_then(|r| r.deps.as_ref()?.ready_at_ms)
+        .or_else(|| {
+            let at =
+                time::OffsetDateTime::parse(made, &time::format_description::well_known::Rfc3339)
+                    .ok()?;
+            u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+        })
+}
+
 /// A persisted workflow instance.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WorkflowRow {
@@ -7290,6 +7308,7 @@ impl Workflows {
             memory: self.approval_memory_for(&wf.project_id),
             shared_dep_roots,
             dep_bin_pins,
+            deps_installed_by_ms: deps_installed_by_ms(wf, checkout.as_ref().map(|(_, r)| r)),
             // Every turn on this policy is a workflow step's (stages, the completion check,
             // requirements and dev-run steps), never the Orchestrator's chat: its agent may
             // never put itself to sleep.
