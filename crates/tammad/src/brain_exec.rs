@@ -8892,6 +8892,7 @@ mod tests {
     mod plan_approval_binding;
     mod probe816;
     mod reads_stages;
+    mod refused_test_edit;
     mod review_progress;
     mod role_floor;
     mod seats;
