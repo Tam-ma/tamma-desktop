@@ -625,6 +625,23 @@ export class DaemonStore {
     }
   }
 
+  /**
+   * Cancels the project's repository searches kept until the search arrives: none of them runs.
+   * One that started meanwhile is not cancelled; its run shows as going.
+   */
+  async cancelHeldSearch(projectId: string): Promise<void> {
+    for (const id of this.state.repoSearchHeld[projectId] ?? []) {
+      try {
+        await this.call({ op: "held_flow_start_cancel", workflow_id: id });
+      } catch (e) {
+        const code = toTransportError(e).code;
+        // Already started, or gone: nothing kept is left to cancel.
+        if (code !== "WORKFLOW.HELD_START.STARTED" && code !== "WORKFLOW.HELD_START.GONE") throw e;
+      }
+    }
+    delete this.state.repoSearchHeld[projectId];
+  }
+
   /** Runs the repository check (`project-opened` is skipped after a recent run). */
   async checkRepository(projectId: string, trigger: "project-opened" | "chat-request"): Promise<void> {
     const project = this.state.projects.find((p) => p.id === projectId);
