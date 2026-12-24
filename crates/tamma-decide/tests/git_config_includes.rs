@@ -350,11 +350,114 @@ fn include_paths_count_toward_the_entry_cap() {
         body.push_str(&format!("\tpath = missing-{i}.inc\n"));
     }
     g.write(".gitconfig", &body);
-    assert_eq!(
-        g.fetch_level(),
-        ("git.fetch".to_owned(), 3),
-        "9,990 include paths"
+    let (level, reads) = measure_reads(|| g.fetch_level());
+    assert_eq!(level, ("git.fetch".to_owned(), 3), "9,990 include paths");
+    // Two looks for each include, each of the three times the config is judged, and a few for the
+    // rest: a bound on the work that holds on a slow machine too (#1121).
+    assert!(
+        reads.disk_calls <= 61_000,
+        "9,990 include paths took {} looks at the disk",
+        reads.disk_calls
     );
+}
+
+/// A home config with `n` includes of files that don't exist, named `<dir>missing-<i>.inc`, and
+/// how many looks at the disk judging `git fetch origin` with it takes.
+fn disk_calls_with_missing_includes(n: usize, dir: &str) -> ((String, u8), usize) {
+    let f = Fixture::new("disk-calls");
+    let mut body = String::from("[include]\n");
+    for i in 0..n {
+        body.push_str(&format!("\tpath = {dir}missing-{i}.inc\n"));
+    }
+    f.write(".gitconfig", &body);
+    let (level, reads) = measure_reads(|| f.fetch_level());
+    (level, reads.disk_calls)
+}
+
+#[test]
+fn a_missing_include_costs_two_looks_at_the_disk() {
+    // A repository or home config can name thousands of files that don't exist (#1121): on
+    // Windows each look takes a fraction of a millisecond. The home config is judged three
+    // times for one fetch, and each time an include costs one look when it is read and one when
+    // its place is judged, however deep its folder is and whether that exists. It was 21 to 27
+    // each time.
+    const JUDGED: usize = 3;
+    for dir in ["", "no/such/folder/"] {
+        let (few_level, few) = disk_calls_with_missing_includes(100, dir);
+        let (many_level, many) = disk_calls_with_missing_includes(300, dir);
+        assert_eq!(few_level, ("git.fetch".to_owned(), 3), "{dir:?}");
+        assert_eq!(many_level, few_level, "{dir:?}");
+        assert!(few > 100, "{dir:?}: the meter counts, got {few}");
+        let more = many - few;
+        assert!(
+            more <= 200 * JUDGED * 2,
+            "{dir:?}: 200 more includes took {more} more looks at the disk"
+        );
+    }
+}
+
+#[test]
+fn a_config_past_the_entry_cap_is_not_looked_at_again() {
+    // Read up to the cap, one look for each include; where they are is not judged any more, as
+    // the config has failed closed already.
+    let ((id, lv), calls) = disk_calls_with_missing_includes(10_001, "");
+    assert!(lv >= 85, "got {id} ({lv}), want it to fail closed");
+    assert!(calls <= 10_001 + 200, "{calls} looks at the disk");
+}
+
+#[test]
+fn a_rewrite_read_before_the_entry_cap_still_counts() {
+    // The rules read before a config fails closed still raise the answer (85 to 101), so the
+    // cap is not checked ahead of following the includes.
+    let f = Fixture::new("cap-after-rewrite");
+    f.write("outside.inc", &f.to_outside());
+    let mut body = String::from("[include]\n\tpath = outside.inc\n");
+    for i in 0..10_001 {
+        body.push_str(&format!("\tpath = missing-{i}.inc\n"));
+    }
+    f.write(".gitconfig", &body);
+    let (id, lv) = f.fetch_level();
+    assert_eq!(lv, 101, "got {id} ({lv})");
+}
+
+#[test]
+fn each_include_in_a_shared_folder_is_judged_on_its_own() {
+    // The folder is resolved once for all its files; each file is still looked at.
+    let f = Fixture::new("shared-folder");
+    let shared = f.home.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let names = |last: &str| {
+        let mut body = String::from("[include]\n");
+        for i in 0..20 {
+            body.push_str(&format!("\tpath = shared/missing-{i}.inc\n"));
+        }
+        body.push_str(&format!("\tpath = {last}\n"));
+        body
+    };
+    f.write(".gitconfig", &names("shared/last.inc"));
+    assert_eq!(f.fetch_level(), ("git.fetch".to_owned(), 3));
+
+    // Out of the shared folder and into the run, to a file that isn't there yet.
+    f.write(".gitconfig", &names("shared/../work/repo/later.inc"));
+    assert_fails_closed(&f, "`..` from the shared folder into the run");
+
+    #[cfg(unix)]
+    {
+        // A link in the shared folder to a file in the run that isn't there yet: the read finds
+        // nothing, but the agent can create it.
+        std::os::unix::fs::symlink(f.repo.join("later.inc"), shared.join("last.inc")).unwrap();
+        f.write(".gitconfig", &names("shared/last.inc"));
+        assert_fails_closed(
+            &f,
+            "a link from the shared folder to a missing file in the run",
+        );
+
+        // The shared folder is itself a link into the run.
+        std::fs::remove_dir_all(&shared).unwrap();
+        std::os::unix::fs::symlink(&f.repo, &shared).unwrap();
+        f.write(".gitconfig", &names("shared/last.inc"));
+        assert_fails_closed(&f, "the shared folder is a link into the run");
+    }
 }
 
 #[test]
