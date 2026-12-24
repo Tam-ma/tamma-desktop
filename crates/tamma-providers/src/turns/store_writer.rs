@@ -1314,3 +1314,112 @@ mod review_r3 {
         assert_eq!(*written.lock().unwrap(), vec![1]);
     }
 }
+
+#[cfg(test)]
+mod review_r4 {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn quick() -> Retry {
+        Retry {
+            backoff: vec![Duration::from_millis(1); 3],
+            later: Duration::from_millis(20),
+        }
+    }
+
+    fn quiet() -> StoreFailure {
+        Arc::new(|_, _| {})
+    }
+
+    fn event(n: u64) -> ProviderEvent {
+        ProviderEvent::new("T", json!({ "n": n }))
+    }
+
+    /// R4-3. One append that does not return (the store's lock is held by something else, a
+    /// stuck disk) holds `flush` for as long as it hangs: `flush` waits on the worker with no
+    /// time limit, and the deadline is only read between attempts. The daemon's shutdown
+    /// (`close_store`) and every turn's `finish` call `flush`, so they hang with it. The
+    /// shepherd's call: a flush of about 2 s, after which what is left stays in the journal.
+    #[test]
+    fn r4_3_a_flush_returns_within_its_deadline_when_one_append_hangs() {
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let writer = StoreWriter::spawn(
+            Arc::new(move |_: &StoreRecord| {
+                // Returns only when the test lets go (or after 10 s, so a failing run ends).
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                Ok(())
+            }),
+            None,
+            quick(),
+            quiet(),
+        );
+        writer.send(event(0));
+        let started = Instant::now();
+        writer.flush();
+        let took = started.elapsed();
+        drop(release);
+        assert!(
+            took < FLUSH_DEADLINE + Duration::from_secs(1),
+            "one hung append, FLUSH_DEADLINE is {FLUSH_DEADLINE:?}: flush took {took:?}"
+        );
+    }
+
+    /// R4-4. A store that succeeds but slowly (a busy disk: 1 s per record, a queue of 6 in
+    /// front of the flush) is never given up on: the deadline only ends a flush after a
+    /// failure (`flush_failed`), so the flush takes queue length x latency, with no upper
+    /// bound. The shepherd's call is a deadline of about 2 s after which records are left in
+    /// the journal. (F13's backlog is 3000 records at the store's normal speed: a rule that
+    /// stops at the first attempt slower than the deadline allows leaves it alone.) This
+    /// conflicts with the author's own test
+    /// `a_flush_does_not_cut_off_a_store_that_keeps_taking_records`, whose records take 25 ms.
+    #[test]
+    fn r4_4_a_flush_stops_waiting_for_a_store_that_is_only_slow() {
+        let written = Arc::new(AtomicUsize::new(0));
+        let w = written.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |_: &StoreRecord| {
+                std::thread::sleep(Duration::from_secs(1));
+                w.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            None,
+            quick(),
+            quiet(),
+        );
+        for i in 0..6 {
+            writer.send(event(i));
+        }
+        let started = Instant::now();
+        let left = writer.flush();
+        let took = started.elapsed();
+        assert!(
+            took < FLUSH_DEADLINE + Duration::from_millis(1500),
+            "6 records at 1 s each, FLUSH_DEADLINE is {FLUSH_DEADLINE:?}: flush took {took:?}"
+        );
+        assert!(left > 0, "nothing was left for the journal: {left}");
+    }
+
+    /// R4-5. `open` rewrites the journal (a temporary file beside it, then a rename) before
+    /// anything is replayed. When the temporary file cannot be written (a full disk, a quota;
+    /// a directory stands in for it here so the test is exact) `open` fails as a whole: the
+    /// records it had already read, which were journaled and never stored, are not replayed
+    /// in this run, there is no journal in this run, and the only thing the health check says
+    /// is that records are "not journaled", not that a previous run's records wait. The
+    /// rewrite is only a tidy-up; the file it was going to replace is intact and can still be
+    /// appended to.
+    #[test]
+    fn r4_5_a_journal_whose_rewrite_fails_still_replays_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        let record = StoreRecord::from(event(1));
+        journal.append(&record);
+        drop(journal);
+        std::fs::create_dir(dir.path().join("j.jsonl.tmp")).unwrap();
+        let (_, left) = Journal::open(&path)
+            .expect("the records a previous run left are replayed even when the tidy-up fails");
+        assert_eq!(left, vec![record]);
+    }
+}

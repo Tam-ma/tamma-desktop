@@ -1021,3 +1021,46 @@ fn f12_the_persons_answer_to_an_agent_question_carries_its_routing() {
         answers[0]
     );
 }
+
+// ---- Review round 5 of #578 -------------------------------------------------------------------
+
+/// R5-3. An ask below the dial that a guard other than the read-only step stopped is recorded
+/// with the rule `guard_needs_person` (the shepherd's call) and with no `routing.kind`: on
+/// #578 the kinds are `always_ask` and `agent_question` only.
+#[test]
+fn r5_3_a_guard_ask_is_recorded_as_guard_needs_person_with_no_kind() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-r5-guard", "verify", false);
+    let outside = tempfile::tempdir().unwrap();
+    let req = ApprovalRequest {
+        request_id: "cwd-out".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "ls", "cwd": outside.path()}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+    assert!(carded(&turn, "cwd-out"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
+    assert!(a["routing"].get("kind").is_none(), "{a}");
+}
+
+/// R5-4. The Orchestrator's own refusal of a read-only step's project write is a rule, not a
+/// kind: its record has `routing.rule` and no `routing.kind`.
+#[test]
+fn r5_4_a_read_only_step_refusal_carries_its_rule_and_no_kind() {
+    let run = Run::new();
+    let (_turn, exec) = run.step("wf-r5-readonly", "self_review", false);
+    let req = write(
+        "w-project",
+        &run.root_path().join("src/cli.js"),
+        "changed\n",
+    );
+    assert!(matches!(exec.decide(&req), ApprovalDecision::Deny { .. }));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["rule"], "read_only_step", "{a}");
+    assert!(a["routing"].get("kind").is_none(), "{a}");
+}

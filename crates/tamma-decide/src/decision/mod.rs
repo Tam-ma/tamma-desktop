@@ -1642,4 +1642,46 @@ mod routing_tests {
             assert_eq!(read, routing);
         }
     }
+
+    fn routing_of(rule: &str) -> Routing {
+        serde_json::from_value(serde_json::json!({
+            "to": "person",
+            "rule": rule,
+            "guard": "always_human",
+        }))
+        .unwrap_or_else(|e| panic!("rule {rule:?} is not a route rule: {e}"))
+    }
+
+    /// R5-1. The supervisor's and the shepherd's ruling: `routing.rule` is written for every
+    /// record, and `routing.kind` only for the kinds #578 has (`always_ask`, `agent_question`).
+    /// A read-only step's and an above-dial routing are rules, not kinds; a reader of
+    /// `routing.kind` must not meet them there. (The test above writes `kind` for every rule,
+    /// which is the other reading and has to change with this one.)
+    #[test]
+    fn r5_1_routing_kind_is_written_only_for_always_ask_and_agent_question() {
+        for rule in ["read_only_step", "above_dial"] {
+            let written = serde_json::to_value(routing_of(rule)).unwrap();
+            assert_eq!(written["rule"], rule, "{written}");
+            assert!(
+                written.get("kind").is_none(),
+                "rule {rule} is not a kind, yet it was written as one: {written}"
+            );
+        }
+        for rule in ["always_ask", "agent_question"] {
+            let written = serde_json::to_value(routing_of(rule)).unwrap();
+            assert_eq!(written["rule"], rule, "{written}");
+            assert_eq!(written["kind"], rule, "{written}");
+        }
+    }
+
+    /// R5-2. The shepherd's call: the rule for an ask below the dial that a guard other than the
+    /// read-only step stopped is named `guard_needs_person` (the code names it `unclear`).
+    #[test]
+    fn r5_2_the_guard_rule_is_named_guard_needs_person() {
+        let routing = routing_of("guard_needs_person");
+        let written = serde_json::to_value(&routing).unwrap();
+        assert_eq!(written["rule"], "guard_needs_person", "{written}");
+        // On #578 `kind` is {always_ask, agent_question} only.
+        assert!(written.get("kind").is_none(), "{written}");
+    }
 }
