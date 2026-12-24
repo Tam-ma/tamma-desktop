@@ -18211,9 +18211,6 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
         == RemoteUrlRisk::SafeNetwork
 }
 
-/// M9 + M10 + H19: Byte-safe, fail-closed pure-Rust parser of `.git/index` (v2/v3/v4, capped at
-/// 32 MiB / 200k entries, charged to the shared walk deadline (150 ms), cached per `git_dir`).
-/// Used ONLY for `git diff --cached`/`--staged` and H19 `git push`.
 /// Whether the git index of the repository holding `dir` may contain a secret (the check
 /// behind the `requires_clean_index` guard). `true` when Tamma can't tell; `false` outside a
 /// repository.
@@ -18235,16 +18232,7 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
     {
         return cached;
     }
-    let walk_deadline = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .map(|mut s| {
-            *s.walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now())
-        })
-        .unwrap_or_else(|| ctx.walk_deadline_from_now());
-    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), walk_deadline);
+    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"));
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.git_index_check_cache
             .insert(repo.git_dir.clone(), outcome);
@@ -18252,16 +18240,16 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
     outcome
 }
 
-fn scan_git_index_for_sensitive_paths(
-    index_path: &Path,
-    walk_deadline: std::time::Instant,
-) -> IndexCheckOutcome {
+/// M9 + M10 + H19: Byte-safe, fail-closed pure-Rust parser of `.git/index` (v2/v3/v4).
+///
+/// Bounded by sizes, never by a clock: at most 32 MiB of file, 200k entries, and 32 MiB of names
+/// once a v4 index's shared prefixes are spelled out. Past any of them it fails closed. A clock
+/// made a slow machine answer "may hold secrets" for a clean index, and the cached answer then
+/// held for every later `git diff` on the line.
+fn scan_git_index_for_sensitive_paths(index_path: &Path) -> IndexCheckOutcome {
     const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_INDEX_ENTRIES: u32 = 200_000;
-
-    if std::time::Instant::now() >= walk_deadline {
-        return IndexCheckOutcome::MayContainSensitive;
-    }
+    const MAX_DECODED_NAME_BYTES: usize = 32 * 1024 * 1024;
 
     // Fresh `git init` has no `.git/index` yet -> Clean. Any other I/O error fails closed.
     let meta = match super::host_disk::metadata(index_path) {
@@ -18290,11 +18278,10 @@ fn scan_git_index_for_sensitive_paths(
     // M9: Store previous path as raw bytes (`Vec<u8>`) so v4 prefix-compression never slices a
     // UTF-8 `&str` mid-codepoint on multi-byte filenames (e.g. `è` + `é` sharing `0xC3`).
     let mut prev_path: Vec<u8> = Vec::new();
+    // v2 and v3 spell each name in full, so the file's size bounds their names.
+    let mut decoded_name_bytes = 0usize;
 
-    for entry_idx in 0..count {
-        if (entry_idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
-        }
+    for _ in 0..count {
         let Some(fixed_end) = offset.checked_add(62) else {
             return IndexCheckOutcome::MayContainSensitive;
         };
@@ -18362,6 +18349,10 @@ fn scan_git_index_for_sensitive_paths(
             let Some(new_len) = keep.checked_add(suffix.len()) else {
                 return IndexCheckOutcome::MayContainSensitive;
             };
+            decoded_name_bytes = decoded_name_bytes.saturating_add(new_len);
+            if decoded_name_bytes > MAX_DECODED_NAME_BYTES {
+                return IndexCheckOutcome::MayContainSensitive;
+            }
             let mut full_bytes = Vec::with_capacity(new_len);
             full_bytes.extend_from_slice(&prev_path[..keep]);
             full_bytes.extend_from_slice(suffix);
@@ -18399,9 +18390,6 @@ fn scan_git_index_for_sensitive_paths(
     }
     let ext_limit = data.len() - 20;
     while offset < ext_limit {
-        if std::time::Instant::now() >= walk_deadline {
-            return IndexCheckOutcome::MayContainSensitive;
-        }
         let Some(hdr_end) = offset.checked_add(8) else {
             return IndexCheckOutcome::MayContainSensitive;
         };
