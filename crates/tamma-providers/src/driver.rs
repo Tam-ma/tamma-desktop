@@ -1145,6 +1145,15 @@ pub struct SessionReport {
     /// turn ran as a follow-up in the same process).
     #[serde(default)]
     pub results: u32,
+    /// Each model's figures for the turn's results on their own (Claude's
+    /// `model_usage_since_last_result`), summed over the results; `None` unless every result
+    /// reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_last: Option<Vec<ModelTokenUsage>>,
+    /// The first and last result's `result_index` in its process; `None` unless every result
+    /// had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_indices: Option<(u64, u64)>,
 }
 
 /// A completed turn.

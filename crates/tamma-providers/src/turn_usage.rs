@@ -414,6 +414,11 @@ pub enum SessionTotals {
     /// none was kept as the turn's. The turn is estimated with
     /// [`cost_note::SESSION_BASELINE_UNKNOWN`] and has no cost.
     BaselineUnknown,
+    /// A resumed session whose share of the session totals disagrees with the figures its
+    /// results gave for themselves: the session's counters started over and outgrew the
+    /// previous totals, say. Recorded like [`SessionTotals::BaselineUnknown`], with
+    /// [`cost_note::SESSION_COUNTERS_DISAGREE`] too.
+    CountersDisagree,
     /// A resumed session with known previous totals whose result reported no
     /// `total_cost_usd`: its numbers span earlier turns, so none was kept as the turn's. Its
     /// spend is in the session's next total, which goes to the turn that reports it
@@ -635,6 +640,9 @@ pub mod cost_note {
     /// The turn resumed a session whose previous totals are unknown, so the session-wide numbers
     /// it reported could not be split into this turn's share: its tokens and cost are unknown.
     pub const SESSION_BASELINE_UNKNOWN: &str = "session_baseline_unknown";
+    /// With [`SESSION_BASELINE_UNKNOWN`]: the turn's share of its session's totals disagreed
+    /// with the figures its results gave for themselves, so neither was kept as the turn's.
+    pub const SESSION_COUNTERS_DISAGREE: &str = "session_counters_disagree";
     /// The turn resumed one session and the result named another, so its reported total may
     /// carry history: the cost is its tokens priced per model, an estimate.
     pub const SESSION_CHANGED: &str = "session_changed";
@@ -733,12 +741,18 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
     let mut priced_entries: Vec<PricedModelUsage> = Vec::new();
     let mut all_entries_provider_reported = false;
 
-    if f.session_totals == SessionTotals::SessionChanged {
-        push_unique(&mut notes, cost_note::SESSION_CHANGED);
+    match f.session_totals {
+        SessionTotals::SessionChanged => push_unique(&mut notes, cost_note::SESSION_CHANGED),
+        SessionTotals::CountersDisagree => {
+            push_unique(&mut notes, cost_note::SESSION_COUNTERS_DISAGREE);
+        }
+        _ => {}
     }
     let session_delta = matches!(f.session_totals, SessionTotals::Delta { .. });
     let unsplit_note = match f.session_totals {
-        SessionTotals::BaselineUnknown => Some(cost_note::SESSION_BASELINE_UNKNOWN),
+        SessionTotals::BaselineUnknown | SessionTotals::CountersDisagree => {
+            Some(cost_note::SESSION_BASELINE_UNKNOWN)
+        }
         SessionTotals::TotalNotReported => Some(cost_note::SESSION_TOTAL_NOT_REPORTED),
         _ => None,
     };

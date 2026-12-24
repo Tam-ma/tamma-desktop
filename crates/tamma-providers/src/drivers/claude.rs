@@ -1256,10 +1256,9 @@ impl Default for SessionLimits {
 }
 
 /// Folds a follow-up result (from a steer queued before the first result) into the outcome.
-/// Public so tests can build a multi-result turn the way the driver does.
 /// `reported_cost_is_incremental` distinguishes Claude's running session `total_cost_usd`
 /// (`false`, replace with latest) from incremental assistant/per-model `costUSD` (`true`, sum).
-pub fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
+fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
     let output = match (prev.output.is_empty(), next.output.is_empty()) {
         (_, true) => prev.output,
         (true, false) => next.output,
@@ -1340,14 +1339,45 @@ pub fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         usage_from_session_log: false,
         // Each result reports the session's running totals: the last one has them all.
         session_report: match (prev.session_report, next.session_report) {
-            (Some(prev), Some(next)) => Some(crate::driver::SessionReport {
-                results: prev.results.saturating_add(next.results),
-                ..next
-            }),
+            (Some(prev), Some(next)) => Some(merge_session_reports(prev, next)),
             (prev, next) => next.or(prev),
         },
         single_request: false,
         tool_activity: prev.tool_activity || next.tool_activity,
+    }
+}
+
+/// The session totals are the later result's; each result's own figures are summed, and kept
+/// only while every result reported them.
+fn merge_session_reports(
+    prev: crate::driver::SessionReport,
+    next: crate::driver::SessionReport,
+) -> crate::driver::SessionReport {
+    let since_last = match (prev.since_last, next.since_last) {
+        (Some(mut sum), Some(more)) => {
+            for entry in more {
+                crate::driver::merge_model_usage_with_cost(
+                    &mut sum,
+                    &entry.model,
+                    entry.usage,
+                    entry.reported,
+                    entry.reported_cost_micros,
+                );
+            }
+            sum.sort_by(|a, b| a.model.cmp(&b.model));
+            Some(sum)
+        }
+        _ => None,
+    };
+    crate::driver::SessionReport {
+        cost_micros: next.cost_micros,
+        models: next.models,
+        results: prev.results.saturating_add(next.results),
+        since_last,
+        result_indices: match (prev.result_indices, next.result_indices) {
+            (Some((first, _)), Some((_, last))) => Some((first, last)),
+            _ => None,
+        },
     }
 }
 
@@ -2610,4 +2640,4 @@ impl ProviderDriver for ClaudeDriver {
 
 #[cfg(test)]
 #[path = "claude_tests.rs"]
-mod tests;
+pub(crate) mod tests;

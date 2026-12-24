@@ -1304,6 +1304,45 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
     claude_result_after_with_models(v, rejected, None, None)
 }
 
+/// One model's entry per line of a Claude `modelUsage`-shaped map (also
+/// `model_usage_since_last_result`), sorted by model.
+fn claude_model_usage(map: &serde_json::Map<String, Value>) -> Vec<crate::driver::ModelTokenUsage> {
+    let mut model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+    for (name, u) in map {
+        let Some(norm) = normalize_claude_model(name) else {
+            continue;
+        };
+        let entry_usage = TokenUsage {
+            input_tokens: u64_at(u, "inputTokens"),
+            output_tokens: u64_at(u, "outputTokens"),
+            cached_input_tokens: u64_at(u, "cacheReadInputTokens"),
+            reasoning_tokens: 0,
+            cache_write_input_tokens: u64_at(u, "cacheCreationInputTokens"),
+        };
+        let entry_reported = crate::driver::UsageReported::from_keys(
+            u,
+            "inputTokens",
+            "outputTokens",
+            Some("cacheReadInputTokens"),
+            Some("cacheCreationInputTokens"),
+        );
+        let entry_cost = u
+            .get("costUSD")
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .map(|c| (c * 1_000_000.0).round() as i64);
+        crate::driver::merge_model_usage_with_cost(
+            &mut model_usage,
+            &norm,
+            entry_usage,
+            Some(entry_reported),
+            entry_cost,
+        );
+    }
+    model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+    model_usage
+}
+
 /// Builds the [`TurnOutcome`] usage/model/cost payload from a Claude `result` frame. Shared by
 /// both successful results and error results (e.g. `error_max_turns`) so spend before a failure
 /// is preserved via [`ProviderError::partial_outcome`].
@@ -1322,41 +1361,11 @@ fn claude_result_outcome(
         .map(|c| (c * 1_000_000.0).round() as i64);
     let (model, aux_models) = claude_result_models(v, streamed_primary, launched_model);
     let launched = launched_model.and_then(normalize_claude_model);
-    let mut model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
-    if let Some(map) = v.get("modelUsage").and_then(Value::as_object) {
-        for (name, u) in map {
-            let Some(norm) = normalize_claude_model(name) else {
-                continue;
-            };
-            let entry_usage = TokenUsage {
-                input_tokens: u64_at(u, "inputTokens"),
-                output_tokens: u64_at(u, "outputTokens"),
-                cached_input_tokens: u64_at(u, "cacheReadInputTokens"),
-                reasoning_tokens: 0,
-                cache_write_input_tokens: u64_at(u, "cacheCreationInputTokens"),
-            };
-            let entry_reported = crate::driver::UsageReported::from_keys(
-                u,
-                "inputTokens",
-                "outputTokens",
-                Some("cacheReadInputTokens"),
-                Some("cacheCreationInputTokens"),
-            );
-            let entry_cost = u
-                .get("costUSD")
-                .and_then(Value::as_f64)
-                .filter(|c| c.is_finite() && *c >= 0.0)
-                .map(|c| (c * 1_000_000.0).round() as i64);
-            crate::driver::merge_model_usage_with_cost(
-                &mut model_usage,
-                &norm,
-                entry_usage,
-                Some(entry_reported),
-                entry_cost,
-            );
-        }
-        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
-    }
+    let model_usage = v
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .map(claude_model_usage)
+        .unwrap_or_default();
     let mut total_usage = claude_usage(&usage);
     let mut total_reported = claude_usage_reported(&usage);
     if !model_usage.is_empty() {
@@ -1406,6 +1415,14 @@ fn claude_result_outcome(
                 cost_micros: cost,
                 models: model_usage.clone(),
                 results: 1,
+                since_last: v
+                    .get("model_usage_since_last_result")
+                    .and_then(Value::as_object)
+                    .map(claude_model_usage),
+                result_indices: v
+                    .get("result_index")
+                    .and_then(Value::as_u64)
+                    .map(|index| (index, index)),
             }
         }),
         model_usage,
