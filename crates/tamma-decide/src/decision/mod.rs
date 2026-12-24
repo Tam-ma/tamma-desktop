@@ -1400,6 +1400,30 @@ pub const STEP_HELD_REFUSAL: &str = "the Orchestrator refused it: a workflow ste
      message: what you needed to run, and why. The Orchestrator decides whether to ask the \
      person in the main chat";
 
+/// What a workflow step's agent reads when the person refused its held command in the main
+/// chat ([`Routing::in_main_chat`]). A refusal is no step failure: the agent goes on.
+pub const MAIN_CHAT_REFUSAL: &str = "the person refused this command in the main chat. Do not \
+     run it again: their answer is kept for this exact command. Do the work another way that \
+     stays within this step's scope, or, if the step cannot be finished without it, stop and \
+     report the blocker back to the Orchestrator in your final message";
+
+/// What a workflow step's agent reads when the Orchestrator refused its held command while the
+/// question waits for the person in the main chat: the Orchestrator may refuse a step's
+/// command, never allow it. Nothing is remembered, and the question stays with the person.
+pub const MAIN_CHAT_ORCHESTRATOR_REFUSAL: &str = "the Orchestrator refused this command for \
+     now; it was not run, and nothing is remembered for it. The question stays with the person \
+     in the main chat. Do the work another way that stays within this step's scope, or, if the \
+     step cannot be finished without it, stop and report the blocker back to the Orchestrator \
+     in your final message";
+
+/// What a workflow step's agent reads when its held command waited in the main chat for as
+/// long as the step's bound allows and the person has not answered yet. The question stays
+/// with the person; their answer is kept and answers the next try of this exact command.
+pub const MAIN_CHAT_WAITING: &str = "the person has not answered yet: this command waits for \
+     them in the main chat. Their answer is kept, and your next try of this exact command is \
+     answered from it. Go on with other work in this step; if the step cannot go on without \
+     it, stop and report back to the Orchestrator that it waits on the person's answer";
+
 /// What the Orchestrator answered when it answered an agent's ask itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1626,6 +1650,12 @@ pub struct Routing {
     /// rather than by level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<RouteKind>,
+    /// A workflow step's command the rules held, put to the person in the main chat by the
+    /// Orchestrator (never a card in the agent's chat): the step's call waits for the person's
+    /// answer there, which is remembered for the command's exact key
+    /// ([`crate::approval_memory::shape_key`]). Only a command that may be remembered is put.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_main_chat: bool,
 }
 
 /// The kind of an ask the router tells apart by what it is, not by its level (supervisor's
@@ -2054,6 +2084,7 @@ mod routing_tests {
                 asked_by: AskedBy::default(),
                 judge: None,
                 kind,
+                in_main_chat: false,
             };
             let written = serde_json::to_value(&routing).unwrap();
             assert_eq!(

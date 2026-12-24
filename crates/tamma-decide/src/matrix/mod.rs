@@ -6,6 +6,7 @@
 pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
+mod compose;
 pub mod env_facts;
 pub mod git_config_secrets;
 pub mod git_write;

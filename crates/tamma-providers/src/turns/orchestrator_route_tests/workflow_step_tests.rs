@@ -165,13 +165,13 @@ fn to_the_person() -> Vec<AskPath> {
         ),
         implement(
             "judged, escalated",
-            bash("frob-esc", UNKNOWN_PROGRAM),
+            bash("frob-esc", "nohup cat src/a.txt"),
             Some(ESCALATING),
             "unclear",
         ),
         implement(
             "judged, unreadable",
-            bash("frob-bad", UNKNOWN_PROGRAM),
+            bash("frob-bad", "nohup cat src/a.txt"),
             Some("no"),
             "unclear",
         ),
@@ -403,7 +403,7 @@ fn a_held_step_ask_is_decided_by_the_orchestrators_model() {
 /// A counting in-memory `ApprovalMemorySource` used to verify both person-remembered precedence
 /// and that automatic workflow-step approvals never touch the memory store on the hot path.
 #[derive(Debug)]
-struct CountingMemory {
+pub(super) struct CountingMemory {
     rows: Mutex<
         Vec<(
             String,
@@ -415,7 +415,7 @@ struct CountingMemory {
 }
 
 impl CountingMemory {
-    fn new(
+    pub(super) fn new(
         rows: Vec<(
             String,
             tamma_decide::approval_memory::MemorySource,
@@ -459,7 +459,7 @@ impl tamma_decide::approval_memory::ApprovalMemorySource for CountingMemory {
 }
 
 impl Run {
-    fn workflow_step_with_memory(
+    pub(super) fn workflow_step_with_memory(
         &self,
         workflow: &str,
         stage: &str,

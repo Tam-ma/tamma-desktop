@@ -468,6 +468,47 @@ dev-run policies build on), where it starts a step's turn (`run_provider_turn` i
 on the Tamma AI step's policy (`crates/tammad/src/brain_exec.rs`); the Orchestrator's chat and a person's own turn leave it off,
 and a wake-up there follows the dial (`schedule.create` is 40).
 
+## A workflow step's held command: the person answers in the main chat
+
+A workflow step's ask that the Orchestrator does not allow is refused (`OrchestratorAnswer::StepHeld`,
+`STEP_HELD_REFUSAL`), with one exception: a shell command whose answer can be remembered for
+exactly that command. That means `ReadPolicy::memory_key` gives it a key, the one key from
+`tamma_decide::approval_memory::shape_key`, which pins an unlisted program's whole text and its
+folder and refuses pipes, redirects, substitutions, a variable in front and always-ask actions. It
+also needs a run whose asks go to the Orchestrator (`mediating_run`, the same gate as every other
+held ask) and a turn with a project memory. Such a command is put to the person in the main chat
+(`routing.in_main_chat`, `routing.to: "person"`), never with a card in the agent's chat:
+
+- The step's call is parked with no card: `pending_approvals[]` does not list it, and
+  `provider.turn.approval.respond` refuses it. The turn's stream gets `approval_held`. The
+  project's Tamma gets a `HeldCommandAsk` with the command and folder masked
+  (`tamma_core::redact::redact_command`).
+- Tamma posts the question in the main chat (`ORC.MESSAGE.APPENDED`, `kind: "step_command"`) and
+  wakes the Orchestrator (`run.asks`, held ask kind `step_command`, `orchestrator_may: ["deny"]`).
+  Only the person may allow it. The Orchestrator's `workflow.answer` with choice `allow` works only
+  with the `person_message_id` of the person's own reply. That reply must be an inbound person
+  message, written after the question was shown, that clearly allows or refuses, and is used once.
+  A message the Orchestrator wrote, or one relayed from an agent, is refused.
+- The deny-only mark: the Orchestrator may refuse the command itself (choice `deny`, without
+  `person_message_id`), for example when it is outside what the run should do. The waiting call
+  is refused with `MAIN_CHAT_ORCHESTRATOR_REFUSAL` (`HeldCommandAnswer::OrchestratorRefuses`,
+  decided by `orchestrator`), and `ORC.STEP_COMMAND.REFUSED` is recorded. Nothing is remembered.
+  The question stays with the person: a new try of the same command waits on it again without a
+  second question, and the person's later reply is still remembered as theirs. No answer type
+  lets the Orchestrator allow a command (`HeldCommandAnswer` has no such case).
+- The answer is remembered as the person's decision (`source: person`) for exactly that key, then
+  resumes the parked call (`ActiveTurnRegistry::answer_in_main_chat`). Yes runs exactly that
+  call. No refuses it (`MAIN_CHAT_REFUSAL`), and the agent goes on: that is not a step failure.
+  The next try of the same command is answered from memory at once. Another command asks again.
+- The call waits up to `ReadPolicy::held_command_wait` (spec data `held_command_wait_ms`, 1 s to
+  1 h, default 1 h). That wait is the person's and is never charged to the step. After it, the
+  agent reads `MAIN_CHAT_WAITING` and the question stays open. A later answer is still remembered
+  and answers the next try.
+- The question is kept in the database. After a restart, the same step asking the same command
+  finds it and is bound to it, so it is never asked twice. An answer after the step moved on
+  (the run ended or went to another stage) keeps nothing (`ORC.STEP_COMMAND.ANSWERED` is not
+  recorded), and the command is asked again if a step needs it.
+
 ## For a simulated person (benchmarks)
 
 Watch the main chat's thread (`[data-chat-thread] [data-approval-anchor]`), or `provider.turn.events` →

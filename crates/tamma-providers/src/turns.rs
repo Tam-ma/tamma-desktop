@@ -120,6 +120,66 @@ pub trait AgentChannel: Send + Sync {
     fn project_for(&self, workflow_id: &str) -> Option<String>;
     /// Records one governed tool-approval decision in the requesting project's agent channel.
     fn tool_approval(&self, record: AgentToolApproval);
+    /// Whether the asks of `workflow_id`'s steps go to the project's Orchestrator, which puts
+    /// a held command to the person in the main chat ([`Self::held_command`]). The same gate
+    /// as the Orchestrator's other held asks. `false` (a channel that has no Orchestrator):
+    /// a step's held command is refused as before.
+    fn asks_in_main_chat(&self, _workflow_id: &str) -> bool {
+        false
+    }
+    /// Puts a workflow step's held command to the person in the main chat. `true` when it was
+    /// kept for them; `false`: the call is refused as before.
+    fn held_command(&self, _ask: &HeldCommandAsk) -> bool {
+        false
+    }
+}
+
+/// The answer to a workflow step's held command that waits in the main chat
+/// ([`ActiveTurnRegistry::answer_in_main_chat`]). Only the person may allow it: the
+/// Orchestrator's own answer can only refuse (the deny-only mark), so no answer type lets it
+/// run the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldCommandAnswer {
+    /// The person's yes: exactly the parked call runs.
+    PersonAllows,
+    /// The person's no ([`tamma_decide::decision::MAIN_CHAT_REFUSAL`]).
+    PersonRefuses,
+    /// The Orchestrator's refusal: the call is refused, the question stays with the person
+    /// ([`tamma_decide::decision::MAIN_CHAT_ORCHESTRATOR_REFUSAL`]).
+    OrchestratorRefuses,
+}
+
+impl HeldCommandAnswer {
+    /// Who answered, as the delivered decision records it.
+    pub fn decided_by(self) -> &'static str {
+        match self {
+            Self::PersonAllows | Self::PersonRefuses => "person",
+            Self::OrchestratorRefuses => "orchestrator",
+        }
+    }
+}
+
+/// A workflow step's shell command the rules held and the Orchestrator puts to the person in
+/// the main chat ([`Routing::in_main_chat`]), never with a card in the agent's chat. Carries
+/// the command's remembered-decision key, so the person's answer is kept for exactly this
+/// command ([`crate::approvals::ReadPolicy::memory_key`]), and the command and folder only
+/// masked ([`tamma_core::redact::redact_command`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldCommandAsk {
+    pub project_id: String,
+    pub workflow_id: String,
+    pub turn_id: String,
+    /// The parked call: the person's answer resumes exactly this request.
+    pub request_id: String,
+    /// The workflow stage and the step within it that asked.
+    pub stage_id: Option<String>,
+    pub step_id: Option<String>,
+    /// The command's remembered-decision key.
+    pub key: ShapeKey,
+    /// The command as written, secret values masked.
+    pub command: String,
+    /// Where it runs, relative to the run's folder (empty for its top), masked.
+    pub folder: String,
 }
 
 /// `provider.turn.start` params: [`TurnSpec`] plus interactive options.
@@ -214,6 +274,11 @@ impl TurnStartSpec {
             .unwrap_or(DEFAULT_INTERACTIVE_APPROVAL_TIMEOUT)
     }
 }
+
+/// Why a card answer is refused for a held command: only the person's answer in the main chat
+/// answers it.
+const MAIN_CHAT_ONLY: &str =
+    "this command waits for the person's answer in the main chat, not on a card";
 
 /// The longest deny reason, in UTF-8 bytes, that reaches the agent. The desktop refuses a
 /// longer one before sending. Redaction runs first and can lengthen secret-shaped text
@@ -337,6 +402,10 @@ struct PendingApproval {
     /// card can name it in plain words.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason_code: Option<AskReason>,
+    /// A workflow step's held command, put to the person in the main chat: no card shows it,
+    /// and only [`ActiveTurnRegistry::answer_in_main_chat`] answers it.
+    #[serde(skip)]
+    in_main_chat: bool,
 }
 
 /// What a pending card offers to remember: the shape in words only.
@@ -1297,6 +1366,7 @@ impl LiveTurn {
         req: &ApprovalRequest,
         mut audit: AuditEvent,
         person_covers: impl FnOnce() -> bool,
+        in_main_chat: impl FnOnce() -> bool,
     ) -> (AuditEvent, Routing, bool) {
         let ask = crate::orchestrator_route::Ask::from_rules(
             policy,
@@ -1386,6 +1456,18 @@ impl LiveTurn {
                 }
                 routing.judge = Some(record);
             }
+            // A held shell command the person's answer can be remembered for goes to the
+            // person in the main chat (the Orchestrator asks there, never with a card in the
+            // agent's chat): the step's call waits for their answer. Anything else held stays
+            // refused, with what the agent may do instead.
+            if routing.answer == Some(OrchestratorAnswer::StepHeld)
+                && !person_decided
+                && in_main_chat()
+            {
+                routing.to = RouteTo::Person;
+                routing.answer = None;
+                routing.in_main_chat = true;
+            }
         }
         if judged_remembered.is_some() {
             audit.remembered = judged_remembered;
@@ -1421,9 +1503,10 @@ impl LiveTurn {
     /// engine decides by the levels of the actions it names. `routing` says who answers and how
     /// the model judged it.
     ///
-    /// Layer 3: when the model's allow of a call of this exact shape was remembered for the
-    /// project ([`crate::approvals::ReadPolicy::judge_shape`]), the call is answered from it with
-    /// no model call, the engine classing the same read actions on this call's own paths
+    /// Layer 3: when the model's allow of a call of this exact shape (a tool on an MCP server
+    /// the action map does not know) was remembered for the project
+    /// ([`crate::approvals::ReadPolicy::judge_shape`]), the call is answered from it with no
+    /// model call, the engine classing the same read actions again
     /// ([`crate::orchestrator_judge::replay`]); the entry that answered it comes back. When the
     /// model is asked and allows a call that may be remembered, with a list of reads only, its
     /// allow is kept for the shape, unless an entry for the shape is kept already (nothing is
@@ -1465,10 +1548,7 @@ impl LiveTurn {
             if r.decision != MemoryDecision::Allow || r.source != MemorySource::Orchestrator {
                 continue;
             }
-            let paths = shape.as_ref().map_or(&[][..], |s| s.paths.as_slice());
-            if let Some(record) =
-                crate::orchestrator_judge::replay(ask, &r.entry_id, actions, paths)
-            {
+            if let Some(record) = crate::orchestrator_judge::replay(ask, &r.entry_id, actions) {
                 routing.to = RouteTo::Orchestrator;
                 routing.answer = Some(OrchestratorAnswer::Judged);
                 routing.judge = Some(record);
@@ -1477,18 +1557,17 @@ impl LiveTurn {
         }
         let record = crate::orchestrator_judge::run(judge, ask, project_id, cancelled);
         if record.outcome == JudgeOutcome::Allowed && !kept_deny {
-            // Only a list of reads is kept ([`crate::approvals::JUDGE_MEMORY_ACTIONS`]), and
-            // never over an entry the shape has already.
+            // Only a list of reads is kept ([`crate::approvals::JUDGE_MEMORY_MCP_ACTIONS`]),
+            // and never over an entry the shape has already.
             let named = record
                 .actions
                 .iter()
                 .map(|a| a.action.clone())
                 .collect::<Vec<_>>();
-            // An allow that rests on a folder the turn did not know is this call's alone.
-            let folder_unknown = crate::orchestrator_judge::unknown_folder(ask);
+            // The shape is an MCP tool's (Layer 3): no shell folder for the allow to rest on.
             if let Some(key) = shape
                 .as_ref()
-                .filter(|_| !kept && !folder_unknown)
+                .filter(|_| !kept)
                 .and_then(|s| s.key_for(&named))
             {
                 policy.memory.remember(&NewMemory {
@@ -1537,10 +1616,13 @@ impl LiveTurn {
     ) -> Result<Reviewed, Box<(AuditEvent, Routing)>> {
         let (_, audit) =
             DecisionModule::with_rules(self.policy.dial).decide_with_audit(&classified.request);
-        let (audit, routing, person_decided) =
-            self.route_to_orchestrator(policy, req, audit, || {
-                self.person_memory_covers(policy, req, classified)
-            });
+        let (audit, routing, person_decided) = self.route_to_orchestrator(
+            policy,
+            req,
+            audit,
+            || self.person_memory_covers(policy, req, classified),
+            || self.offers_in_main_chat(policy, req, classified),
+        );
         if orchestrator_disposition(&routing).is_none()
             || (routing.answer == Some(OrchestratorAnswer::StepHeld) && person_decided)
         {
@@ -1557,6 +1639,57 @@ impl LiveTurn {
             meta,
             None,
         ))
+    }
+
+    /// Whether a workflow step's held `req` goes to the person in the main chat
+    /// ([`Routing::in_main_chat`]): a shell command whose answer can be remembered for exactly
+    /// this command ([`crate::approvals::ReadPolicy::memory_key`], the one key), in a run whose
+    /// asks go to the Orchestrator ([`AgentChannel::asks_in_main_chat`]), on a turn with a
+    /// memory to keep the answer in. Never one the rules refuse: that is never asked at all.
+    fn offers_in_main_chat(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        classified: &crate::approvals::Classified,
+    ) -> bool {
+        policy.workflow_step
+            && policy.memory.is_attached()
+            && crate::orchestrator_route::is_shell(req)
+            && policy
+                .memory_key(self.cwd.as_deref(), req, &classified.request)
+                .is_ok()
+            && self
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.asks_in_main_chat(&self.workflow_id))
+    }
+
+    /// Hands the person's question for a parked held command to the project's Orchestrator.
+    /// `false` when it could not be kept: the caller refuses the call.
+    fn hold_in_main_chat(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        key: &ShapeKey,
+    ) -> bool {
+        let Some(agent) = self.agent.as_ref() else {
+            return false;
+        };
+        let command = crate::env_access::command_of(req).unwrap_or_default();
+        let ask = HeldCommandAsk {
+            project_id: self.project_id.clone().unwrap_or_default(),
+            workflow_id: self.workflow_id.clone(),
+            turn_id: self.turn_id.clone(),
+            request_id: req.request_id.clone(),
+            stage_id: self.stage_id.clone(),
+            step_id: self.step_id.clone(),
+            key: key.clone(),
+            command: tamma_core::redact::redact_command(&command),
+            folder: tamma_core::redact::redact_command(
+                &policy.memory_folder(self.cwd.as_deref(), req),
+            ),
+        };
+        agent.held_command(&ask)
     }
 
     /// Whether the person's own remembered answer for this project covers `req` ("Always allow"
@@ -1603,7 +1736,8 @@ impl LiveTurn {
             self.cwd.as_deref(),
             req,
         );
-        let (audit, routing, _) = self.route_to_orchestrator(policy, req, audit, || false);
+        let (audit, routing, _) =
+            self.route_to_orchestrator(policy, req, audit, || false, || false);
         let automatic = orchestrator_disposition(&routing).map(|_| elapsed_ms(asked_at));
         self.emit_decision_audit(&audit, Some(&req.request_id), automatic);
         Some(routing)
@@ -1985,7 +2119,8 @@ impl LiveTurn {
                 let audit = if final_disposition == Disposition::Ask && timeout.is_some() {
                     // Routed already when the Orchestrator was asked first: the same audit.
                     let (audit, routing) = routed.unwrap_or_else(|| {
-                        let (a, r, _) = self.route_to_orchestrator(&policy, req, audit, || false);
+                        let (a, r, _) =
+                            self.route_to_orchestrator(&policy, req, audit, || false, || false);
                         (a, r)
                     });
                     meta.routing = Some(routing);
@@ -2080,10 +2215,15 @@ impl LiveTurn {
         if orchestrator_answer.is_some() {
             return disposition;
         }
-        // A workflow step's ask is never put to a person, whatever path reached here: the
-        // routing above refuses each one for the Orchestrator, and this holds should any path
-        // not. Nothing is parked, recorded as requested, or shown.
-        if policy.workflow_step {
+        // A workflow step's ask is never put to a person with a card, whatever path reached
+        // here: the routing above refuses each one for the Orchestrator, and this holds should
+        // any path not. Nothing is parked, recorded as requested, or shown. The one exception
+        // is a held command the Orchestrator puts to the person in the main chat: it is parked
+        // for their answer there, still with no card.
+        let in_main_chat = policy.workflow_step
+            && disposition == Disposition::Ask
+            && routing.is_some_and(|r| r.in_main_chat);
+        if policy.workflow_step && !in_main_chat {
             return Disposition::Refuse;
         }
         if slot.published {
@@ -2095,6 +2235,16 @@ impl LiveTurn {
             // from a remembered decision: nothing for a person to answer.
             return disposition;
         }
+        let held_key = meta.memory_key.clone().filter(|_| in_main_chat);
+        if in_main_chat && held_key.is_none() {
+            return Disposition::Refuse;
+        }
+        // A held command waits as long as the step's bound for it allows, not a card's.
+        let timeout = if in_main_chat {
+            timeout.map(|_| policy.held_command_wait())
+        } else {
+            timeout
+        };
         if let Some(timeout) = timeout.filter(|_| disposition == Disposition::Ask) {
             let (tx, rx) = mpsc::channel();
             let now = now_ms();
@@ -2114,15 +2264,35 @@ impl LiveTurn {
                         memory_key: meta.memory_key.clone(),
                         routing: routing.cloned(),
                         reason_code: *ask_reason,
+                        in_main_chat,
                     },
                     tx,
                 ),
             );
             state.parked.insert(req.request_id.clone(), rx);
             drop(state);
+            if let Some(key) = &held_key {
+                if !self.hold_in_main_chat(&policy, req, key) {
+                    let mut state = self.lock();
+                    state.pending.remove(&req.request_id);
+                    state.parked.remove(&req.request_id);
+                    return Disposition::Refuse;
+                }
+                // No card: the turn's stream only says the call waits for the person in the
+                // main chat. The command itself is not repeated here.
+                self.push(json!({
+                    "type": "approval_held",
+                    "request_id": req.request_id,
+                    "in_main_chat": true,
+                }));
+                return disposition;
+            }
             self.emit_approval_requested(req, meta, *ask_reason, timeout);
         } else {
             drop(state);
+            if in_main_chat {
+                return Disposition::Refuse;
+            }
         }
         if let Ok(mut event) = serde_json::to_value(TurnEvent::ApprovalRequested(req.clone())) {
             if let Some(hint) = review.hint {
@@ -2626,7 +2796,19 @@ impl ApprovalHandler for RegistryApprovals {
             // The turn already finished (or the slot was consumed): fail closed.
             return ApprovalDecision::deny("the turn is no longer running");
         };
-        let deadline = Instant::now() + self.timeout;
+        // A held command waits for the person in the main chat for the step's bound for it.
+        let in_main_chat = self
+            .turn
+            .lock()
+            .pending
+            .get(&req.request_id)
+            .is_some_and(|(p, _)| p.in_main_chat);
+        let bound = if in_main_chat {
+            self.turn.policy.held_command_wait()
+        } else {
+            self.timeout
+        };
+        let deadline = Instant::now() + bound;
         let wait = self.clock.begin();
         let (decision, cause) = loop {
             match rx.recv_timeout(APPROVAL_POLL) {
@@ -2646,10 +2828,18 @@ impl ApprovalHandler for RegistryApprovals {
                 );
             }
             if Instant::now() >= deadline {
-                break (ApprovalDecision::deny("approval timed out"), "timeout");
+                // The question stays with the person; their later answer answers the next try.
+                let reason = if in_main_chat {
+                    tamma_decide::decision::MAIN_CHAT_WAITING
+                } else {
+                    "approval timed out"
+                };
+                break (ApprovalDecision::deny(reason), "timeout");
             }
         };
-        if cause == "operator" {
+        // A held command's wait is the person's however it ends: it never counts against the
+        // step's own time.
+        if cause == "operator" || in_main_chat {
             wait.answered();
         } else {
             drop(wait);
@@ -3365,6 +3555,15 @@ impl ActiveTurnRegistry {
             Arc::new(Mutex::new(spec.approval_policy.inherited_env.clone()));
         let cli_slot = crate::driver::CliSlot::default();
         let clock = Arc::new(crate::driver::PersonWaitClock::default());
+        // Only a step that may hold a command for the person in the main chat waits longer.
+        let exec_bound = if spec.approval_policy.workflow_step
+            && spec.approval_policy.memory.is_attached()
+            && agent.is_some()
+        {
+            timeout.max(spec.approval_policy.held_command_wait())
+        } else {
+            timeout
+        };
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
@@ -3441,8 +3640,9 @@ impl ActiveTurnRegistry {
             .with_claude_config_dir_slot(claude_dir_slot)
             .with_inherited_env_slot(inherited_env_slot)
             .with_cli_slot(cli_slot)
-            // The registry's own bound fires first so the resolution is recorded.
-            .with_approval_timeout(timeout + Duration::from_secs(2));
+            // The registry's own bound fires first so the resolution is recorded. A workflow
+            // step's held command may wait longer for the person in the main chat.
+            .with_approval_timeout(exec_bound + Duration::from_secs(2));
         if interactive {
             exec = exec.with_approvals(Arc::new(RegistryApprovals {
                 turn: turn.clone(),
@@ -3855,6 +4055,9 @@ impl ActiveTurnRegistry {
         };
         let rememberable = match turn.lock().pending.get(request_id) {
             None => return Err(no_pending()),
+            Some((approval, _)) if approval.in_main_chat => {
+                return Err(HubError::invalid(MAIN_CHAT_ONLY))
+            }
             Some((approval, _)) => approval.memory_key.is_some(),
         };
         if choice.remembers().is_some() && !(rememberable && turn.policy.memory.is_attached()) {
@@ -3870,6 +4073,55 @@ impl ActiveTurnRegistry {
             retract();
         }
         result
+    }
+
+    /// The answer from the main chat to a workflow step's held command
+    /// ([`Routing::in_main_chat`]): the person's yes runs exactly the parked call; the person's
+    /// no, or the Orchestrator's refusal, refuses it with what the agent should do instead
+    /// ([`HeldCommandAnswer`]), and the step goes on. The answer is remembered by whoever
+    /// verified it was the person's (the project's Tamma), never here. Not found when the call
+    /// no longer waits (it waited its bound, or the turn ended): the remembered answer then
+    /// answers the next try.
+    pub fn answer_in_main_chat(
+        &self,
+        turn_id: &str,
+        request_id: &str,
+        answer: HeldCommandAnswer,
+    ) -> Result<Value, HubError> {
+        let turn = self.get(turn_id)?;
+        let _answering = turn.answering.lock().unwrap_or_else(|p| p.into_inner());
+        if !turn
+            .lock()
+            .pending
+            .get(request_id)
+            .is_some_and(|(p, _)| p.in_main_chat)
+        {
+            return Err(HubError::not_found(
+                "no held command waits with that request_id",
+            ));
+        }
+        let (choice, decision) = match answer {
+            HeldCommandAnswer::PersonAllows => {
+                (ApprovalChoice::AllowOnce, ApprovalDecision::AllowOnce)
+            }
+            HeldCommandAnswer::PersonRefuses => (
+                ApprovalChoice::Deny,
+                ApprovalDecision::deny(tamma_decide::decision::MAIN_CHAT_REFUSAL),
+            ),
+            HeldCommandAnswer::OrchestratorRefuses => (
+                ApprovalChoice::Deny,
+                ApprovalDecision::deny(tamma_decide::decision::MAIN_CHAT_ORCHESTRATOR_REFUSAL),
+            ),
+        };
+        Self::deliver(
+            &turn,
+            turn_id,
+            request_id,
+            choice,
+            decision,
+            None,
+            answer.decided_by(),
+        )
     }
 
     /// Consumes the pending approval and hands `decision` to the waiting tool call.
@@ -4031,7 +4283,13 @@ impl ActiveTurnRegistry {
             .last()
             .map_or(after_seq.max(first_seq.saturating_sub(1)), |e| e.seq);
         let has_more = st.events.back().is_some_and(|e| e.seq > next);
-        let mut pending: Vec<&PendingApproval> = st.pending.values().map(|(p, _)| p).collect();
+        // A held command is the main chat's: no card lists it here.
+        let mut pending: Vec<&PendingApproval> = st
+            .pending
+            .values()
+            .map(|(p, _)| p)
+            .filter(|p| !p.in_main_chat)
+            .collect();
         pending.sort_by_key(|p| p.requested_at_ms);
         // Pending approvals carry the raw tool input: cleaned like every transcript event.
         Ok(recordable(json!({

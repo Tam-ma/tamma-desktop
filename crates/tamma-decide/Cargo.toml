@@ -29,6 +29,7 @@ tamma-connectors = { workspace = true, optional = true }
 rand = "0.9"
 regex.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 indexmap = {version="2", features=["serde"]}
 thiserror.workspace = true
 time.workspace = true

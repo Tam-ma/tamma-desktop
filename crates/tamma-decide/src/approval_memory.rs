@@ -77,7 +77,8 @@ pub enum NotRememberable {
     AlwaysAsk,
     /// An action Tamma does not know (`unknown`, `tool:unknown`, `mcp.unclassified`, no level).
     UnknownAction,
-    /// A program or subcommand the command map does not know (`ACTION.MISSING`).
+    /// The rules held it for a program the command map does not know (`ACTION.MISSING`), but
+    /// no part names that program, so no key can pin its words ([`shape_key`]).
     ActionMissing,
     /// A part was raised above its program's usual action (`raised_by`).
     RaisedBy,
@@ -110,6 +111,10 @@ pub enum NotRememberable {
     /// to its stdin (`… | python3 -`): the code is a value the shape can't see, so
     /// `python3 -c 'print(1)'` must not answer any other program.
     InlineCode,
+    /// A program the command map does not list, in a call that pipes, joins, redirects or
+    /// substitutes (`echo prod | acme-cloud apply -`, `acme-cloud apply < b.sql`, `$(…)`):
+    /// what it acts on comes from outside its own words, so the words cannot stand for it.
+    UnlistedCompound,
 }
 
 impl NotRememberable {
@@ -128,6 +133,7 @@ impl NotRememberable {
             Self::Unmapped => "unmapped",
             Self::WideArgument => "wide_argument",
             Self::InlineCode => "inline_code",
+            Self::UnlistedCompound => "unlisted_compound",
         }
     }
 }
@@ -145,8 +151,10 @@ pub struct ShapeKey {
 }
 
 /// Whether memory may answer an ask the deterministic rules escalated with `reason`: only one
-/// that is above the dial, or a read-only step's out-of-scope command. The rules' always-ask and
-/// guard reasons come first and memory never overrides them.
+/// that is above the dial, a read-only step's out-of-scope command, or a program the command
+/// map does not list (`ACTION.MISSING`), which the person answers for the command as written
+/// ([`shape_key`] pins its words). The rules' always-ask and guard reasons come first and memory
+/// never overrides them.
 ///
 /// The rules check unknown actions, level 101, scope guards and policies that name the person
 /// before the dial, so `exceeds_dial` means none of them applied.
@@ -159,6 +167,18 @@ pub fn escalation_is_rememberable(
         ReasonCode::OutOfScope if req.action.primary.read_only_turn => Ok(()),
         ReasonCode::AlwaysHuman => Err(NotRememberable::AlwaysAsk),
         ReasonCode::UnknownAction => Err(NotRememberable::UnknownAction),
+        // Nothing else holds it: an environment floor (`effect:env.*`: a database or cluster
+        // the command names) or any other entry beside the program is the person's each time.
+        ReasonCode::ActionMissing
+            if req.action.additional.is_empty()
+                && req
+                    .action
+                    .parts
+                    .iter()
+                    .any(|p| p.reason == crate::matrix::ACTION_MISSING) =>
+        {
+            Ok(())
+        }
         ReasonCode::ActionMissing => Err(NotRememberable::ActionMissing),
         _ => Err(NotRememberable::GuardNeedsPerson),
     }
@@ -305,7 +325,7 @@ pub fn shape_key(
     // The same normalised shape the audits group by (`matrix::shape_key`), with the levels it
     // leaves out: an action whose level rises must not match a decision made before.
     let levels: Vec<u8> = req.action.parts.iter().map(|p| p.level).collect();
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "v": KEY_VERSION,
         "action": primary.action_id,
         "level": primary.level,
@@ -315,6 +335,14 @@ pub fn shape_key(
         "shape": crate::matrix::shape_key(&primary.action_id, &req.action.parts),
         "part_levels": levels,
     });
+    // A program the command map does not list has no form to say which of its words matter:
+    // `acme-cloud status` and `acme-cloud push` share a shape, and so do `rollback -1` and
+    // `rollback -9`. The person answered the command as written, in its folder (already in the
+    // key), so the key pins its whole text: every word and value, in order. Only the digest
+    // holds it; the shape shown stays value-free. Keys with no such part are as before.
+    if let Some(text) = unlisted_text(&req.action.parts)? {
+        canonical["unlisted_text"] = serde_json::Value::String(text.to_owned());
+    }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     Ok(ShapeKey {
         key: format!("v{KEY_VERSION}:{}", hex::encode(digest)),
@@ -322,6 +350,31 @@ pub fn shape_key(
         action_id: primary.action_id.clone(),
     })
 }
+
+/// The text of a call that runs a program the command map does not list: `Ok(None)` when it
+/// runs none. Such a call is remembered only as one plain command: a pipe or joined command,
+/// a redirect or a substitution brings in what it acts on from outside its own words, so it is
+/// never remembered ([`NotRememberable::UnlistedCompound`]). Quoted operators count too: the
+/// check reads the text, never the shell's quoting.
+fn unlisted_text(parts: &[crate::matrix::PartDecision]) -> Result<Option<&str>, NotRememberable> {
+    if !parts
+        .iter()
+        .any(|p| p.reason == crate::matrix::ACTION_MISSING)
+    {
+        return Ok(None);
+    }
+    let [part] = parts else {
+        return Err(NotRememberable::UnlistedCompound);
+    };
+    match part.text.as_deref() {
+        Some(text) if !text.contains(UNLISTED_COMPOUND_CHARS) => Ok(Some(text)),
+        _ => Err(NotRememberable::UnlistedCompound),
+    }
+}
+
+/// What makes a plain command more than its words: operators, redirects, substitutions,
+/// grouping, backquotes and line breaks.
+const UNLISTED_COMPOUND_CHARS: &[char] = &['|', '&', ';', '<', '>', '(', ')', '$', '`', '\n', '\r'];
 
 fn describe(req: &DecisionRequest, cwd: CwdClass, folder: &str, read_only_turn: bool) -> String {
     let mut out = if req.action.parts.is_empty() {

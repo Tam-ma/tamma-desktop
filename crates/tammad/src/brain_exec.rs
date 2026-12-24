@@ -6192,15 +6192,6 @@ fn escape_invisible(text: &str) -> String {
     out
 }
 
-/// A command with secret-shaped values, personal details and local paths hidden, as history
-/// text hides them, but read from the command as the shell gets it: nothing is stripped first,
-/// so a control character inside a secret cannot split it past the redactor.
-fn redact_command(command: &str) -> String {
-    let redacted = tamma_core::redact::redact(command);
-    let personal = tamma_core::redact::redact_personal(&redacted);
-    tamma_core::redact::redact_local_paths(&personal).into_owned()
-}
-
 /// `text` with each run of spaces and tabs as one space and each run of line breaks as one,
 /// so padding never pushes part of a command out of the person's view. Only ASCII spaces,
 /// tabs and line breaks are left to collapse ([`escape_invisible`] wrote every other).
@@ -6447,7 +6438,11 @@ fn shell_card_summary_from_value(
     confirmed: &[Vec<String>],
 ) -> CardText {
     let local_fmt = format_command_value(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
-    let shared_fmt = format_command_value(command, redact_command, MAX_GATE_COMMAND_CHARS);
+    let shared_fmt = format_command_value(
+        command,
+        tamma_core::redact::redact_command,
+        MAX_GATE_COMMAND_CHARS,
+    );
     CardText {
         local: card_text(
             &local_fmt,
@@ -6460,7 +6455,7 @@ fn shell_card_summary_from_value(
             &shared_fmt,
             action,
             confirmed,
-            redact_command,
+            tamma_core::redact::redact_command,
             "Values that look like secrets, personal details or local folders are hidden.",
         ),
         command_local: local_fmt.display,
@@ -6483,7 +6478,11 @@ fn redact_secrets(command: &str) -> String {
 /// [`FormattedCommand`] so their truncation counts never contradict each other.
 fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> CardText {
     let local_fmt = format_command_display(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
-    let shared_fmt = format_command_display(command, redact_command, MAX_GATE_COMMAND_CHARS);
+    let shared_fmt = format_command_display(
+        command,
+        tamma_core::redact::redact_command,
+        MAX_GATE_COMMAND_CHARS,
+    );
     CardText {
         local: card_text(
             &local_fmt,
@@ -6496,7 +6495,7 @@ fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) ->
             &shared_fmt,
             action,
             confirmed,
-            redact_command,
+            tamma_core::redact::redact_command,
             "Values that look like secrets, personal details or local folders are hidden.",
         ),
         command_local: local_fmt.display,
@@ -6779,7 +6778,11 @@ fn file_tool_target(tool: &str, input: &serde_json::Value) -> Option<String> {
 fn file_tool_card(tool: &str, input: &serde_json::Value) -> Option<CardText> {
     let target = file_tool_target(tool, input)?;
     let local_fmt = format_command_display(&target, redact_secrets, MAX_CARD_COMMAND_CHARS);
-    let shared_fmt = format_command_display(&target, redact_command, MAX_GATE_COMMAND_CHARS);
+    let shared_fmt = format_command_display(
+        &target,
+        tamma_core::redact::redact_command,
+        MAX_GATE_COMMAND_CHARS,
+    );
     Some(CardText {
         local: file_tool_card_text(
             tool,

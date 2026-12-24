@@ -824,6 +824,16 @@ fn inside_any_span(pos: usize, spans: &[(usize, usize)]) -> bool {
     spans.iter().any(|&(start, end)| pos >= start && pos < end)
 }
 
+/// A command with secret-shaped values, personal details and local paths hidden, as history
+/// text hides them, but read from the command as the shell gets it: nothing is stripped first,
+/// so a control character inside a secret cannot split it past the redactor. The one masker
+/// for a command shown to a person (an approval card, a question in the main chat).
+pub fn redact_command(command: &str) -> String {
+    let redacted = redact(command);
+    let personal = redact_personal(&redacted);
+    redact_local_paths(&personal).into_owned()
+}
+
 /// Scrubs non-home local absolute paths (general multi-segment Unix paths such as `/etc/...`,
 /// `/data/team/repo`, Windows `C:\...`, and UNC shares) while leaving relative repo paths
 /// (`src/app.rs`, `vendor/model`), `~/...`, and full `http://` / `https://` URLs (including
