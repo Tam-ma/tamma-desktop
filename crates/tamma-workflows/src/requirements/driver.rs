@@ -861,8 +861,24 @@ fn evaluate_approval_policy_with_warn(
     Ok(Ok(stricter))
 }
 
-/// Where why a requirements write was sent back is kept for its next attempt.
+/// Where why a requirements write was sent back is kept for its next attempt: `{"note", "code",
+/// "codes"}`, `codes` every code since the last written document.
 const RETRY_SCOPE: &str = "requirements.retry";
+
+/// The codes a kept retry record says the write was sent back for. A record saved before
+/// `codes` was kept names only its last `code`.
+fn sent_back_codes(record: &Value) -> Vec<String> {
+    match record["codes"].as_array() {
+        Some(codes) => codes
+            .iter()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect(),
+        None => record["code"]
+            .as_str()
+            .map(|c| vec![c.to_owned()])
+            .unwrap_or_default(),
+    }
+}
 /// The earlier stages the current step reads (`reads_stages`), kept until the next step.
 const READS_SCOPE: &str = "requirements.reads_stages";
 /// Where every change the person asked for at approval is kept, in order (keyed by the
@@ -1730,6 +1746,13 @@ impl Workflows {
             Some(id) => self.read(|c| load_workflow(c, id)).ok(),
             None => None,
         };
+        // Why this write was sent back, and every code it was sent back for since its last
+        // written document.
+        let retry = if row.stage == WRITE {
+            self.read(|c| crate::inputs::kept(c, RETRY_SCOPE, &row.run_id))?
+        } else {
+            None
+        };
         let inp = StageInputs {
             issue_id: work.as_ref().map(|w| w.issue_id.clone()),
             request: data.request.clone(),
@@ -1746,10 +1769,10 @@ impl Workflows {
             round: row.round,
             is_bug: data.is_bug,
             document: data.document.clone(),
-            retry_note: self
-                .read(|c| crate::inputs::kept(c, RETRY_SCOPE, &row.run_id))?
-                .and_then(|v| v["note"].as_str().map(str::to_owned))
-                .filter(|_| row.stage == WRITE),
+            retry_note: retry
+                .as_ref()
+                .and_then(|v| v["note"].as_str().map(str::to_owned)),
+            sent_back: retry.as_ref().map(sent_back_codes).unwrap_or_default(),
             earlier: self.read(|c| earlier_run(c, row))?,
             settled_in_chat: settled_in_chat(work.as_ref()),
             asked_items: if row.stage == WRITE {
@@ -1992,12 +2015,20 @@ impl Workflows {
             // Why a write was sent back reaches the next attempt; a written document clears it.
             if row.stage == WRITE {
                 match &out.retry_note {
-                    Some(note) => crate::inputs::keep(
-                        tx,
-                        RETRY_SCOPE,
-                        &row.run_id,
-                        &json!({"note": note, "code": out.retry_code}),
-                    )?,
+                    Some(note) => {
+                        let mut codes = inp.sent_back.clone();
+                        if let Some(code) = out.retry_code {
+                            if !codes.iter().any(|c| c == code) {
+                                codes.push(code.to_owned());
+                            }
+                        }
+                        crate::inputs::keep(
+                            tx,
+                            RETRY_SCOPE,
+                            &row.run_id,
+                            &json!({"note": note, "code": out.retry_code, "codes": codes}),
+                        )?
+                    }
                     None if out.document.is_some() => {
                         crate::inputs::forget(tx, RETRY_SCOPE, &row.run_id)?
                     }
@@ -4570,6 +4601,22 @@ impl Drop for TurnTemp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1109 re-review, blocker 2: the codes a write was sent back for since its last document.
+    /// A retry record saved before `codes` was kept still names its one code.
+    #[test]
+    fn a_retry_record_names_every_code_and_an_older_one_its_last() {
+        assert_eq!(
+            sent_back_codes(&json!({"note": "n", "code": "linked_open_points"})),
+            ["linked_open_points"]
+        );
+        assert!(sent_back_codes(&json!({"note": "n", "code": null})).is_empty());
+        assert_eq!(
+            sent_back_codes(&json!({"note": "n", "code": "asked_items",
+                "codes": ["deferred_assumptions", "asked_items"]})),
+            ["deferred_assumptions", "asked_items"]
+        );
+    }
 
     #[test]
     fn the_persons_note_and_tammas_in_one_round_have_their_own_ids() {

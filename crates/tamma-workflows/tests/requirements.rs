@@ -1411,6 +1411,115 @@ fn the_round_cap_writes_the_document_on_stated_assumptions() {
     assert!(!doc.contains("most likely reading"), "{doc}");
 }
 
+/// #1109 re-review (Fable, blocker 1): at the round cap the last assessment is still vague, and
+/// its point restates the question the person already answered ("use your judgment"). The
+/// person is not asked it again: Tamma's decision, resting on their answer, stands in the
+/// document, whether the writer moved the point to assumptions or kept it listed with its link
+/// and its decision, as the send-back asks.
+#[test]
+fn at_the_round_cap_an_answered_point_is_tammas_decision_never_asked_again() {
+    const SEED: &str = "Ask who may export.";
+    for listed in [false, true] {
+        let case = if listed { "listed" } else { "moved" };
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 1);
+        set_dial(&wf, 0);
+        model.push("assess", vague());
+        model.push(
+            "incorporate",
+            json!({"phase": "resolution", "clarifiedRequirement": "Export invoices.",
+            "remainingAmbiguities": ["Who may export?"], "resolved": false}),
+        );
+        model.push("assess", vague());
+        let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+        let write = |assumptions: Value, open_points: Value| {
+            json!({"issueId": "local", "summary": "Invoice export.",
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": asks}],
+                "outOfScope": [], "assumptions": assumptions, "openPoints": open_points})
+        };
+        let decision = json!({"about": SEED, "chose": "Admins and accountants may export",
+            "keeps_existing": true, "why": "The person left it to Tamma", "ask_id": "r1q1"});
+        let link = json!([{"point": SEED, "restates": "r1q1", "description": SEED}]);
+        if listed {
+            model.push("write", write(json!([]), link.clone()));
+            model.push("write", write(json!([decision]), link));
+        } else {
+            model.push("write", write(json!([decision]), json!([])));
+        }
+        let (_, run) = start(&wf, "Let people export invoices");
+        answer_all(&wf, &run, "No preference, use your judgment");
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "case={case}");
+        assert_eq!(r["round"], 1, "case={case}");
+        assert_eq!(r["assumption_reason"], "round_cap", "case={case}");
+        let doc = r["document"].as_str().unwrap();
+        assert!(
+            !doc.contains("## Open points"),
+            "case={case}: not asked again"
+        );
+        assert!(
+            doc.contains("Admins and accountants may export (Tamma's decision, resting on the person's answer to"),
+            "case={case}"
+        );
+        let writes = model.stages().iter().filter(|s| *s == "write").count();
+        assert_eq!(writes, if listed { 2 } else { 1 }, "case={case}");
+        if listed {
+            assert!(
+                model
+                    .last_prompt("write")
+                    .contains("Keep each of these points in openPoints as it is"),
+                "case={case}"
+            );
+        }
+    }
+}
+
+/// #1109 re-review (Fable, blocker 2): a writer that gives the same reply every time, which a
+/// deferring assumption and a linked point each send back. Each reason sends it back once: the
+/// third call writes the document, with both points open for the person. Before, the two notes
+/// took turns until the provider gave up (about 32 calls, then "Check the accounts in
+/// Settings").
+#[test]
+fn a_writer_that_repeats_its_reply_is_sent_back_once_per_reason() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let point = "Should admins also export archived invoices?";
+    let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+    let reply = json!({"issueId": "local", "summary": "Invoice export.",
+        "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": asks}],
+        "outOfScope": [], "assumptions": ["The file format is to be decided."],
+        "openPoints": [{"point": point, "restates": "r1q1", "description": point}]});
+    for _ in 0..40 {
+        model.push("write", reply.clone());
+    }
+    let (_, run) = start(&wf, "Let people export invoices");
+    answer_all(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(
+        model.stages().iter().filter(|s| *s == "write").count(),
+        3,
+        "one write, and one again per reason"
+    );
+    let doc = r["document"].as_str().unwrap();
+    assert!(doc.contains("## Open points"), "{doc}");
+    assert!(
+        doc.contains(point) && doc.contains("to be decided"),
+        "both stay open for the person: {doc}"
+    );
+    let sent: Vec<String> = h
+        .events_of("REQUIREMENTS.RUN.STEPPED")
+        .into_iter()
+        .filter(|e| e["runId"] == run.as_str() && e["stage"] == "write")
+        .filter_map(|e| e["sentBack"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(sent, ["deferred_assumptions", "linked_open_points"]);
+}
+
 /// Replay of a run that went to planning without asking anything: the assessment scored the
 /// request below the threshold while listing open decisions that change the tested
 /// behaviour. Those decisions now wait for the person as questions, even at the highest

@@ -174,8 +174,8 @@ fn masking_codes_from_the_verification_reply_reach_the_rejection_reason() {
 
 /// A saved approval takes a requested change, and its card answers it. A generic yes
 /// ("Looks good!") approves nothing under the exact rule: the card stays and the person is told
-/// the word. The exact word in chat approves nothing either when the saved wait has no record
-/// of being shown in chat: the card answers it.
+/// the word. The exact word in chat approves nothing either when the saved run has no document
+/// to name the version it approves: the card answers it.
 #[test]
 fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_the_driver() {
     for (choice, text) in [
@@ -225,10 +225,10 @@ fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_t
                 assert_eq!(queued, None, "nothing is approved");
                 continue;
             }
-            // This saved wait has no record of being shown in chat (waits saved before 0.1.69
-            // have none), so the word in chat approves nothing (#1109: it fails closed). The
-            // card stays, and it answers the recovered wait. With no record, the reason is
-            // `not_taken` (#1109 re-review F: never a reason the app cannot show).
+            // This seeded run has no document, so the word in chat cannot name the version it
+            // approves: it approves nothing (`not_taken`; #1109, it fails closed). Only the card
+            // approves the recovered wait. (With a document, see
+            // `a_saved_approval_never_shown_in_chat_is_not_approved_from_chat`.)
             assert_eq!(
                 reply["requirements"],
                 json!({"run_id":"requirements-invoices","route":"not_taken"})
@@ -290,6 +290,54 @@ fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_t
             (choice == "change").then_some("Export JSON only.")
         );
     }
+}
+
+/// #1109 re-review 5: a saved approval with its document, but no record of being shown in chat
+/// (waits saved before 0.1.69 have none): "approve" in chat approves nothing, and the reason is
+/// that the person was not shown it there (`not_shown`). The card stays.
+#[test]
+fn a_saved_approval_never_shown_in_chat_is_not_approved_from_chat() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    seed_wait(&h, "requirements-invoices", "orc:shop");
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let wait = json!({"wait_id":"review-1","stage_id":"approve","kind":"plan_decision","question":"Use these requirements?",
+        "options":[{"id":"approve","label":"Approve"},{"id":"change","label":"Request changes"}]});
+    db.execute(
+        "UPDATE requirements_runs SET stage='approve', wait=?1",
+        [wait.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE requirements_data SET document = ?1",
+        ["# Requirements\n\n## Acceptance criteria\n\n- AC-1: Admins export invoices.\n"],
+    )
+    .unwrap();
+    let reply = wf
+        .orc_project_chat_from(
+            json!({"project_id":"shop","text":"approve"}),
+            "local-uid:501",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        reply["requirements"],
+        json!({"run_id":"requirements-invoices","route":"not_shown"})
+    );
+    let saved = wf
+        .requirements_get(json!({"run_id":"requirements-invoices"}))
+        .unwrap();
+    assert_eq!(saved["waiting_for_you"], true, "the card is still shown");
+    let queued: Option<String> = db
+        .query_row(
+            "SELECT pending_choice FROM requirements_runs WHERE run_id='requirements-invoices'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, None, "nothing is approved from chat");
 }
 
 #[test]

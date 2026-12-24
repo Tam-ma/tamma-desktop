@@ -177,6 +177,10 @@ pub struct StageInputs {
     pub document: Option<String>,
     /// Why the last attempt of this stage was sent back (it is told before it tries again).
     pub retry_note: Option<String>,
+    /// The codes (`retry_code`) this write was sent back for since its last written document.
+    /// Each gate sends a write back at most once: one whose code is here lets the write through
+    /// on its fallback, so two gates never alternate (#1109 re-review, blocker 2).
+    pub sent_back: Vec<String>,
     /// The earlier request in the same thread that stopped before it was approved (a short
     /// follow-up message starts a new run: it keeps what the earlier one settled).
     pub earlier: Option<Earlier>,
@@ -1339,12 +1343,9 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     let (mut kept, deferred): (Vec<super::assumed::Entry>, Vec<super::assumed::Entry>) =
         entries.into_iter().partition(|a| !defers(&a.line()));
     let deferred: Vec<String> = deferred.iter().map(super::assumed::Entry::line).collect();
-    let mut assumptions: Vec<String> = kept.iter().map(super::assumed::Entry::line).collect();
-    let repairing = inp
-        .retry_note
-        .as_deref()
-        .is_some_and(|n| n.starts_with(DEFERRED_NOTE));
-    if !deferred.is_empty() && !repairing {
+    // Only the engine writes the marker that starts the question and answer a decision quotes.
+    let mut assumptions: Vec<String> = kept.iter().map(|e| unmarked(&e.line())).collect();
+    if !deferred.is_empty() && !sent_back_for(inp, "deferred_assumptions", DEFERRED_NOTE) {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
         out.retry_code = Some("deferred_assumptions");
         out.retry_note = Some(format!(
@@ -1443,6 +1444,23 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         ));
         return out;
     }
+    // Tamma's decisions stated under assumptions for a point (`about`, its exact text) resting on
+    // the person's own answer to a question (`ask_id`).
+    let stated: Vec<(String, String)> = kept
+        .iter()
+        .filter_map(|e| match e {
+            super::assumed::Entry::Named(a) => a
+                .ask_id
+                .clone()
+                .map(|id| (id, policy::question_key(&a.about))),
+            super::assumed::Entry::Unknown(_) => None,
+        })
+        .collect();
+    let decided: std::collections::BTreeSet<&str> = stated
+        .iter()
+        .filter(|(id, _)| persons_answer_to(&inp.answers, &inp.asked, id).is_some())
+        .map(|(_, about)| about.as_str())
+        .collect();
     let skipped = decides_open_points(inp.assumption_reason.as_deref());
     let point_keys = |points: &[String]| {
         points
@@ -1471,16 +1489,33 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
                 .cloned(),
         );
     }
+    // A supplied point the writer states Tamma's decision for, resting on the person's own
+    // answer, is accounted for: it is in the document as that decision (#1109 re-review,
+    // blocker 1: at the round cap the points are the last assessment's, and the person already
+    // answered them).
+    fallback.retain(|p| !decided.contains(policy::question_key(p).as_str()));
     if open.is_empty() {
         open = fallback;
     } else if inp.assumed && !skipped && point_keys(&open).len() < point_keys(&fallback).len() {
-        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
-        out.retry_code = Some("open_points_omitted");
-        out.retry_note = Some(format!(
-            "openPoints omitted unsettled questions. Include one entry per supplied point ({} total), even if you rephrase them.",
-            point_keys(&fallback).len()
-        ));
-        return out;
+        // Sent back once; still short after that, the points it leaves out stay open for the
+        // person, never written again.
+        if sent_back_for(inp, "open_points_omitted", OMITTED_NOTE) {
+            let mut keys = point_keys(&open);
+            open.extend(
+                fallback
+                    .iter()
+                    .filter(|p| keys.insert(policy::question_key(p)))
+                    .cloned(),
+            );
+        } else {
+            let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+            out.retry_code = Some("open_points_omitted");
+            out.retry_note = Some(format!(
+                "{OMITTED_NOTE} Include one entry per supplied point ({} total), even if you rephrase them.",
+                point_keys(&fallback).len()
+            ));
+            return out;
+        }
     }
     let mut keys = point_keys(&open);
     open.extend(
@@ -1499,16 +1534,6 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // lacks it, none of that question's points is dropped and the write goes back below. A
     // dropped point stays in the document as the decision that replaced it (`about: chose`,
     // read below the same way as one written after a send-back).
-    let stated: Vec<(String, String)> = kept
-        .iter()
-        .filter_map(|e| match e {
-            super::assumed::Entry::Named(a) => a
-                .ask_id
-                .clone()
-                .map(|id| (id, policy::question_key(&a.about))),
-            super::assumed::Entry::Unknown(_) => None,
-        })
-        .collect();
     let mut listed: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
         std::collections::BTreeMap::new();
     for (point, id) in &open_point_links {
@@ -1534,15 +1559,11 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         })
         .map(|(_, id)| id.as_str())
         .collect();
-    let linked_repairing = inp
-        .retry_note
-        .as_deref()
-        .is_some_and(|n| n.starts_with(LINKED_NOTE));
-    if !linked_answered.is_empty() && !linked_repairing {
+    if !linked_answered.is_empty() && !sent_back_for(inp, "linked_open_points", LINKED_NOTE) {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
         out.retry_code = Some("linked_open_points");
         out.retry_note = Some(format!(
-            "{LINKED_NOTE} {}. For each, state the concrete decision of what the system does under assumptions, as {{\"about\": the point, \"chose\", \"keeps_existing\", \"why\", \"ask_id\": the question's id}}, taken from the person's answer; when that answer leaves the choice to Tamma, decide it concretely. Keep a point in openPoints only when the answer does not settle it.",
+            "{LINKED_NOTE} {}. Keep each of these points in openPoints as it is, with its \"restates\", and state its concrete decision of what the system does under assumptions, as {{\"about\": the point's exact text, \"chose\", \"keeps_existing\", \"why\", \"ask_id\": the question's id}}, taken from the person's answer; when that answer leaves the choice to Tamma, decide it concretely. A point with no decision of its own stays open for the person.",
             linked_answered.into_iter().collect::<Vec<_>>().join(", ")
         ));
         return out;
@@ -1564,7 +1585,8 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             continue;
         };
         let line = linked_assumption(&entry.line(), &question.text, &answer);
-        if let Some(stated) = assumptions.iter_mut().find(|l| **l == entry.line()) {
+        let written = unmarked(&entry.line());
+        if let Some(stated) = assumptions.iter_mut().find(|l| **l == written) {
             stated.clone_from(&line);
         }
         *entry = super::assumed::Entry::Unknown(line);
@@ -1586,16 +1608,19 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // Every asked item has a criterion, and none is put out of scope or called unsupported.
     // The first time, the document goes back with each one named; still so after that repair,
     // each is proposed for dropping and only the person decides (see `crate::asked`).
+    // The question and answer a decision quotes are the person's words, never what the document
+    // says it leaves out: the scan reads each line up to them.
+    let scanned: String = document
+        .lines()
+        .map(|l| l.split_once(RESTS_ON).map_or(l, |(d, _)| d))
+        .collect::<Vec<_>>()
+        .join("\n");
     let problems = crate::asked::requirements_problems(
         &inp.asked_items,
-        &document,
+        &scanned,
         &strings(&body["outOfScope"]),
     );
-    let asked_repairing = inp
-        .retry_note
-        .as_deref()
-        .is_some_and(|n| n.starts_with(crate::asked::RETRY_NOTE));
-    if !problems.is_empty() && !asked_repairing {
+    if !problems.is_empty() && !sent_back_for(inp, "asked_items", crate::asked::RETRY_NOTE) {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
         out.retry_code = Some("asked_items");
         out.retry_note = Some(crate::asked::retry_note(&problems));
@@ -1659,6 +1684,20 @@ fn persons_answer_to(
         })
 }
 
+/// Whether this write was already sent back for `code` since its last written document, or its
+/// last note (`note`, what that gate's note starts with) says so: a retry record saved before
+/// the codes were kept has only the last one.
+fn sent_back_for(inp: &StageInputs, code: &str, note: &str) -> bool {
+    inp.sent_back.iter().any(|c| c == code)
+        || inp
+            .retry_note
+            .as_deref()
+            .is_some_and(|n| n.starts_with(note))
+}
+
+/// Why a write that left out supplied points is sent back.
+const OMITTED_NOTE: &str = "openPoints omitted unsettled questions.";
+
 /// Why a write that left points the person's answers may settle in openPoints is sent back.
 pub const LINKED_NOTE: &str =
     "these openPoints restate questions the person answered (by question id):";
@@ -1673,17 +1712,22 @@ const RESTS_ON: &str = " (Tamma's decision, resting on the person's answer to \"
 /// person's answer to a question: with the question and answer it rests on, all on one line and
 /// the quotes clipped, so none can start a section of the document nor make it too long.
 fn linked_assumption(decision: &str, question: &str, answer: &str) -> String {
-    let one_line = |t: &str| {
-        clip(t, QUOTE_MAX)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
+    let one_line = |t: &str| unmarked(&t.split_whitespace().collect::<Vec<_>>().join(" "));
     format!(
         "{}{RESTS_ON}{}\": \"{}\")",
-        decision.split_whitespace().collect::<Vec<_>>().join(" "),
-        one_line(question),
-        one_line(answer)
+        one_line(decision),
+        one_line(&clip(question, QUOTE_MAX)),
+        one_line(&clip(answer, QUOTE_MAX))
+    )
+}
+
+/// `text` with no [`RESTS_ON`] of its own (the writer's, the person's or a question's words):
+/// only [`linked_assumption`] writes it, so what follows it is always the quote it starts
+/// (#1109 re-review 4).
+fn unmarked(text: &str) -> String {
+    text.replace(
+        RESTS_ON,
+        " (Tamma's decision resting on the person's answer to \"",
     )
 }
 
@@ -2509,6 +2553,158 @@ mod open_point_regression {
         let output = read_write(&repairing, &linked_reply(None));
         let open = open_points(&output.document.expect("a document"));
         assert!(open.iter().any(|p| p == PURGE), "case=kept_open");
+    }
+
+    /// #1109 re-review (Fable, blocker 1): at the round cap the points are the last assessment's
+    /// (seeds), and the person already answered the question one restates. Tamma's decision for
+    /// the point (`about` its exact text, `ask_id` the question) accounts for it: it is never
+    /// restored from the seeds, nor sent back as omitted. Listed with its link and no decision,
+    /// the write goes back once, told to keep the point listed and add the decision; done so,
+    /// no point is open and nothing sends it back again.
+    #[test]
+    fn at_the_round_cap_a_decided_point_is_never_restored_from_the_seeds() {
+        let mut inp = linked_inputs("No preference, use your judgment");
+        inp.assumed = true;
+        inp.assumption_reason = Some("round_cap".into());
+        inp.seeds = vec![PURGE.to_owned()];
+        let decided = serde_json::json!({"about": PURGE, "chose": "Bookings are kept",
+            "keeps_existing": true, "why": "The person left it to Tamma", "ask_id": "r1q1"});
+        let reply = |assumptions: Value, open: Value| {
+            serde_json::json!({
+                "criteria": [{"id": "AC-1", "statement": "Bookings can cross midnight."}],
+                "assumptions": assumptions,
+                "openPoints": open,
+            })
+        };
+        let linked = serde_json::json!([{"point": PURGE, "restates": "r1q1"}]);
+        // Moved to assumptions, as the note before this fix asked.
+        let out = read_write(
+            &inp,
+            &reply(serde_json::json!([decided.clone()]), serde_json::json!([])),
+        );
+        assert_eq!(out.retry_code, None, "case=moved");
+        let doc = out.document.expect("case=moved");
+        assert!(open_points(&doc).is_empty(), "case=moved");
+        assert!(
+            doc.contains(&format!("{PURGE}: Bookings are kept{RESTS_ON}")),
+            "case=moved"
+        );
+        // Listed with its link and no decision: sent back once, told to keep it listed.
+        let out = read_write(&inp, &reply(serde_json::json!([]), linked.clone()));
+        assert_eq!(out.retry_code, Some("linked_open_points"), "case=listed");
+        let note = out.retry_note.expect("case=listed");
+        assert!(
+            note.contains("Keep each of these points in openPoints as it is"),
+            "case=listed"
+        );
+        // As the note asks: still listed, with its decision.
+        inp.retry_note = Some(note);
+        inp.sent_back = vec!["linked_open_points".into()];
+        let out = read_write(&inp, &reply(serde_json::json!([decided]), linked));
+        assert_eq!(out.retry_code, None, "case=kept_and_decided");
+        let doc = out.document.expect("case=kept_and_decided");
+        assert!(open_points(&doc).is_empty(), "case=kept_and_decided");
+    }
+
+    /// #1109 re-review (Fable, blocker 2): a writer that gives the same reply every time, which a
+    /// deferring assumption, a linked point and a missing asked item each send back. The codes
+    /// since the last written document are kept (as the driver keeps them), so each gate sends
+    /// it back once and the fourth call is written on the fallbacks: both points open for the
+    /// person and the missing item proposed to them. It never alternates.
+    #[test]
+    fn a_writer_that_repeats_its_reply_is_sent_back_once_per_gate() {
+        let mut inp = linked_inputs("Allow them");
+        inp.asked_items = crate::asked::build(&[crate::asked::Source {
+            id: "msg-1".into(),
+            kind: crate::asked::SourceKind::Message,
+            text: "- Export invoices as CSV.\n- Email the export to accounting.\n".into(),
+        }]);
+        let reply = serde_json::json!({
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Export invoices as CSV.", "asks": ["ASK-1"]}],
+            "assumptions": ["Rounding is to be decided."],
+            "openPoints": [{"point": PURGE, "restates": "r1q1"}],
+        });
+        let mut codes: Vec<&str> = Vec::new();
+        for call in 1..=8 {
+            let out = read_write(&inp, &reply);
+            let Some(code) = out.retry_code else {
+                assert_eq!(call, 4, "case=written_on_the_fourth_call");
+                assert_eq!(
+                    codes,
+                    ["deferred_assumptions", "linked_open_points", "asked_items"]
+                );
+                let open = open_points(&out.document.expect("a document"));
+                assert!(open.iter().any(|p| p == PURGE), "case=linked_open");
+                assert!(
+                    open.iter().any(|p| p.contains("to be decided")),
+                    "case=deferred_open"
+                );
+                assert!(!out.asked_proposals.is_empty(), "case=item_proposed");
+                return;
+            };
+            assert!(!codes.contains(&code), "case=sent_back_twice code={code}");
+            codes.push(code);
+            inp.retry_note = out.retry_note;
+            inp.sent_back = codes.iter().map(|c| (*c).to_owned()).collect();
+        }
+        panic!("never written: {codes:?}");
+    }
+
+    /// #1109 re-review 3: the person's answer a decision quotes is never what the document says it
+    /// leaves out: "recurring meetings are out of scope for me" leaves no asked item out. The
+    /// same words in Tamma's own decision still do.
+    #[test]
+    fn an_answer_quoted_in_a_decision_never_leaves_out_an_asked_item() {
+        let mut inp = linked_inputs("Recurring meetings are out of scope for me");
+        inp.asked_items = crate::asked::build(&[crate::asked::Source {
+            id: "msg-1".into(),
+            kind: crate::asked::SourceKind::Message,
+            text: "- Move recurring meetings to another room.\n".into(),
+        }]);
+        let reply = |chose: &str| {
+            serde_json::json!({
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A recurring meeting can be moved to another room.", "asks": ["ASK-1"]}],
+                "assumptions": [{"about": PURGE, "chose": chose, "keeps_existing": true,
+                    "why": "Nothing asks to purge them", "ask_id": "r1q1"}],
+                "openPoints": [],
+            })
+        };
+        let out = read_write(&inp, &reply("Bookings are kept"));
+        assert_eq!(out.retry_code, None, "case=quoted");
+        assert!(
+            out.document
+                .expect("a document")
+                .contains("out of scope for me"),
+            "case=quoted"
+        );
+        assert!(out.asked_proposals.is_empty(), "case=quoted");
+        let out = read_write(
+            &inp,
+            &reply("Bookings are kept; recurring meetings are out of scope"),
+        );
+        assert_eq!(out.retry_code, Some("asked_items"), "case=decision");
+    }
+
+    /// #1109 re-review 4: the writer's own text never carries the marker that starts a quote, so
+    /// it cannot hide that a point is still open behind one.
+    #[test]
+    fn a_writers_marker_never_hides_that_an_assumption_is_still_open() {
+        let line = format!("Rooms: every room{RESTS_ON}x\": \"y\") needs the person");
+        let reply = serde_json::json!({
+            "criteria": [{"id": "AC-1", "statement": "Bookings can cross midnight."}],
+            "assumptions": [line],
+            "openPoints": [],
+        });
+        let out = read_write(&linked_inputs("Allow them"), &reply);
+        assert_eq!(out.retry_code, None);
+        let doc = out.document.expect("a document");
+        assert!(!doc.contains(RESTS_ON), "case=unmarked");
+        assert!(
+            open_points(&doc)
+                .iter()
+                .any(|p| p.contains("needs the person")),
+            "case=still_open"
+        );
     }
 
     /// #1109 re-review D: the question and answer an assumption quotes are one line each and
