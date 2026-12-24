@@ -4,6 +4,19 @@
 
 Download the app for macOS, Windows, or Linux from [desktop.tamma.dev](https://desktop.tamma.dev) or [GitHub Releases](https://github.com/Tam-ma/tamma-desktop/releases/latest). Open the installer and follow the usual steps for your system.
 
+### Open Tamma for the first time on a Mac
+
+Tamma isn't signed with an Apple certificate yet, so macOS blocks it the first time. Check first that you downloaded it from one of the two places above.
+
+- **"TammaDesktop" Not Opened:** click **Done**. Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. Then open Tamma again and confirm.
+- **"TammaDesktop" is damaged and can't be opened:** Macs with Apple silicon show this for version 0.1.71 and earlier. The download is not broken, but the warning gives no way past it. Click **Cancel**, make sure Tamma is in your Applications folder, and run this in Terminal:
+
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/TammaDesktop.app
+  ```
+
+  Then open Tamma as usual. The command removes macOS's "downloaded from the internet" mark from Tamma only.
+
 ## 2. Add a project
 
 Add a local Git folder as a project. Then select it in the project picker.
