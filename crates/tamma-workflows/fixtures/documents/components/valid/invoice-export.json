@@ -1,0 +1,60 @@
+{
+  "description": "Two components with interfaces, data and dependencies.",
+  "input": {
+    "components": [
+      {
+        "id": "C1",
+        "slug": "invoice-exporter",
+        "name": "Invoice exporter",
+        "responsibility": "Reads the invoices of a date range and streams them as CSV rows.",
+        "interfaces": [
+          {
+            "name": "GET /api/invoices/export",
+            "kind": "api",
+            "description": "Streams the CSV for `from`..`to`."
+          }
+        ],
+        "data": [
+          {
+            "name": "invoices",
+            "description": "Read only; no new tables."
+          }
+        ],
+        "dependsOn": [
+          "C2"
+        ],
+        "externalDependencies": [
+          "PostgreSQL"
+        ],
+        "storyIds": [
+          "S1"
+        ],
+        "nfrIds": [
+          "NFR-1"
+        ]
+      },
+      {
+        "id": "C2",
+        "slug": "export-guard",
+        "name": "Export guard",
+        "responsibility": "Lets only admins reach the exporter.",
+        "interfaces": [
+          {
+            "name": "requireAdmin",
+            "kind": "function",
+            "description": "Refuses a non-admin request with 403."
+          }
+        ],
+        "data": [],
+        "dependsOn": [],
+        "externalDependencies": [],
+        "storyIds": [
+          "S2"
+        ],
+        "nfrIds": [
+          "NFR-2"
+        ]
+      }
+    ]
+  }
+}

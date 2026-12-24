@@ -243,6 +243,8 @@ const DOC_TYPE_LABELS: Record<string, string> = {
   "work-brief": "Work brief",
   epic: "Epic",
   stories: "Stories",
+  nfr: "Non-functional requirements",
+  components: "Component designs",
   work_brief: "Work brief",
   plan: "Plan",
   "test-spec": "Test plan",

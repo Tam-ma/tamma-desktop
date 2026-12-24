@@ -65,6 +65,10 @@ pub enum InputKind {
     Epic,
     /// The spec flow's stories, each with its acceptance criteria.
     Stories,
+    /// The design flow's measurable non-functional requirements.
+    Nfr,
+    /// The design flow's component designs.
+    Components,
 }
 
 impl InputKind {
@@ -88,6 +92,8 @@ impl InputKind {
             InputKind::SuppliedContext => "supplied_context",
             InputKind::Epic => "epic",
             InputKind::Stories => "stories",
+            InputKind::Nfr => "nfr",
+            InputKind::Components => "components",
         }
     }
 }
@@ -109,6 +115,8 @@ pub fn of_document(key: crate::documents::DocumentTypeKey) -> InputKind {
         K::Diagnosis | K::TriageDecision | K::ThreatModel | K::Prose => InputKind::StageResult,
         K::Epic => InputKind::Epic,
         K::Stories => InputKind::Stories,
+        K::Nfr => InputKind::Nfr,
+        K::Components => InputKind::Components,
     }
 }
 
@@ -119,7 +127,9 @@ pub fn of_stage(stage: &str) -> Option<InputKind> {
         "ambiguity" => InputKind::Ambiguity,
         "plan" | "brief" => InputKind::Plan,
         "test_spec" => InputKind::TestSpec,
-        "ux_design" => InputKind::Design,
+        "ux_design" | "system_design" => InputKind::Design,
+        "nfr" => InputKind::Nfr,
+        "components" => InputKind::Components,
         "epic" => InputKind::Epic,
         "stories" => InputKind::Stories,
         _ => return None,
@@ -169,7 +179,8 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
         // --- adl.issue-to-pr, adl.plan, adl.triage -------------------------------------
         ("adl", "triage" | "investigation") => &[Request],
         ("adl", "brief") => &[Request, Answers, Requirements, Investigation],
-        ("adl", "research") => &[Request, Answers, Requirements],
+        // A design run's research also reads the epic and stories it designs for.
+        ("adl", "research") => &[Request, Answers, Requirements, Epic, Stories],
         ("adl", "ambiguity") => &[Request, Answers, Requirements, Findings],
         ("adl", "plan") => &[
             Request,
@@ -215,8 +226,74 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
             Stories,
             ReviewHistory,
         ],
+        // --- adl.design: research → system design → NFRs → (interface) → components ------
+        ("adl", "system_design") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Epic,
+            Stories,
+            ReviewHistory,
+        ],
+        ("adl", "system_design:review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Epic,
+            Stories,
+            Design,
+            ReviewHistory,
+        ],
+        ("adl", "nfr") => &[
+            Request,
+            Answers,
+            Requirements,
+            Epic,
+            Stories,
+            Design,
+            ReviewHistory,
+        ],
+        ("adl", "nfr:review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Epic,
+            Stories,
+            Design,
+            Nfr,
+            ReviewHistory,
+        ],
+        ("adl", "components") => &[
+            Request,
+            Answers,
+            Requirements,
+            Stories,
+            Design,
+            Nfr,
+            ReviewHistory,
+        ],
+        ("adl", "components:review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Stories,
+            Design,
+            Nfr,
+            Components,
+            ReviewHistory,
+        ],
         ("adl", "test_spec") => &[Request, Answers, Requirements, Plan, Design],
-        ("adl", "ux_design") => &[Request, Answers, Requirements, Findings, Plan],
+        ("adl", "ux_design") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Plan,
+            Epic,
+            Stories,
+        ],
         ("adl", "implement:red" | "implement:green") => {
             &[Request, Answers, Requirements, Plan, TestSpec, Design]
         }
@@ -1111,6 +1188,28 @@ mod tests {
         assert!(needs("adl.spec", "epic").contains(&Findings));
     }
 
+    /// The design flow reads the spec: system design, NFRs and components each read what they
+    /// are built from, and each review reads what it reviews.
+    #[test]
+    fn the_design_documents_read_the_spec_and_each_other() {
+        use crate::documents::DocumentTypeKey as K;
+        assert_eq!(of_document(K::Nfr), Nfr);
+        assert_eq!(of_document(K::Components), Components);
+        assert_eq!(of_stage("system_design"), Some(Design));
+        assert_eq!(of_stage("nfr"), Some(Nfr));
+        assert_eq!(of_stage("components"), Some(Components));
+        for k in [Epic, Stories] {
+            assert!(needs("adl.design", "research").contains(&k));
+            assert!(needs("adl.design", "system_design").contains(&k));
+            assert!(needs("adl.design", "ux_design").contains(&k));
+        }
+        assert!(needs("adl.design", "nfr").contains(&Design));
+        assert!(needs("adl.design", "components").contains(&Nfr));
+        assert!(needs("adl.design", "system_design:review").contains(&Design));
+        assert!(needs("adl.design", "nfr:review").contains(&Nfr));
+        assert!(needs("adl.design", "components:review").contains(&Components));
+    }
+
     /// For one stage: with every needed input available, leaving any one of them out of the
     /// turn stops it, and naming them all lets it run.
     fn each_needed_input_is_enforced(workflow: &str, stage: &str) {
@@ -1158,6 +1257,12 @@ mod tests {
         spec_epic_review: "adl.spec", "epic:review";
         spec_stories: "adl.spec", "stories-r2";
         spec_stories_review: "adl.spec", "stories:review";
+        design_system: "adl.design", "system_design";
+        design_system_review: "adl.design", "system_design:review";
+        design_nfr: "adl.design", "nfr-r2";
+        design_nfr_review: "adl.design", "nfr:review";
+        design_components: "adl.design", "components";
+        design_components_review: "adl.design", "components:review";
         adl_test_spec: "adl.issue-to-pr", "test_spec";
         adl_ux_design: "adl.issue-to-pr", "ux_design";
         adl_implement_red: "adl.issue-to-pr", "implement:red";

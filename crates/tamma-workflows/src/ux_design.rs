@@ -305,8 +305,35 @@ pub(crate) fn can_run_in(graph: &[StageDef]) -> bool {
     graph.iter().any(|stage| {
         stage.id() == STAGE_ID
             || stage.id() == "test_spec"
+            || stage.id() == "components"
             || matches!(stage, StageDef::Implement { .. })
     })
+}
+
+/// The design flow's interface step: when the accepted epic touches the interface, the
+/// interface design goes before the component designs. It reads the epic, the stories, the
+/// system design and the NFRs, and the components read it. Returns whether it was added.
+pub(crate) fn ensure_for_epic(graph: &mut Vec<StageDef>, epic: &Value) -> bool {
+    if epic["touchesUi"] != true || graph.iter().any(|s| s.id() == STAGE_ID) {
+        return false;
+    }
+    let Some(index) = graph.iter().position(|s| s.id() == "components") else {
+        return false;
+    };
+    let mut design = stage();
+    if let StageDef::Lifecycle { spec, .. } = &mut design {
+        spec.input_stages = ["research", "epic", "stories", "system_design", "nfr"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    }
+    graph.insert(index, design);
+    if let Some(StageDef::Lifecycle { spec, .. }) = graph.get_mut(index + 1) {
+        if !spec.input_stages.iter().any(|id| id == STAGE_ID) {
+            spec.input_stages.push(STAGE_ID.into());
+        }
+    }
+    true
 }
 
 /// Why a run has no design step although its request sounds like interface work.

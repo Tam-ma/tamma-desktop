@@ -55,6 +55,8 @@ fn raw_valid(key: DocumentTypeKey) -> &'static str {
         K::WorkBrief => "",
         K::Epic => desktop_fixture!("epic/valid/invoice-export.json"),
         K::Stories => desktop_fixture!("stories/valid/two-stories.json"),
+        K::Nfr => desktop_fixture!("nfr/valid/invoice-export.json"),
+        K::Components => desktop_fixture!("components/valid/invoice-export.json"),
     }
 }
 
@@ -124,6 +126,8 @@ fn raw_invalid(key: DocumentTypeKey) -> &'static str {
         K::WorkBrief => "",
         K::Epic => desktop_fixture!("epic/invalid/scope-overlap.json"),
         K::Stories => desktop_fixture!("stories/invalid/unresolved-dependency.json"),
+        K::Nfr => desktop_fixture!("nfr/invalid/duplicate-id.json"),
+        K::Components => desktop_fixture!("components/invalid/unresolved-dependency.json"),
     }
 }
 

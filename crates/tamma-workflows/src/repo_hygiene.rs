@@ -66,7 +66,8 @@ pub enum LocalOp {
     CommitRun,
     CommitPush,
     CommitReport,
-    /// The spec flow writes its accepted documents as files (see [`crate::spec_docs`]).
+    /// A spec or design flow writes its accepted documents as files (see [`crate::spec_docs`]
+    /// and [`crate::design_docs`]).
     WriteDocs,
 }
 
@@ -186,7 +187,7 @@ impl Workflows {
             LocalOp::HygieneApprove => self.hygiene_approve(wf, stage_id),
             LocalOp::HygieneApply => self.hygiene_apply(wf),
             LocalOp::HygieneReport => self.hygiene_report(wf, stage_id),
-            LocalOp::WriteDocs => self.write_spec_docs(wf, stage_id),
+            LocalOp::WriteDocs => self.write_docs(wf, stage_id),
             _ => self.run_commit_push(wf, stage_id, op),
         }
     }

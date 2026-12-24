@@ -20,9 +20,9 @@ fn fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/document-contracts/fixtures")
 }
 
-/// Desktop-only kinds (`epic`, `stories`) are not in the SaaS contract; their golden fixtures
+/// Desktop-only kinds (`epic`, `stories`, `nfr`, `components`) are not in the SaaS contract; their golden fixtures
 /// live in this crate and are checked the same way.
-const DESKTOP_ONLY: &[&str] = &["epic", "stories"];
+const DESKTOP_ONLY: &[&str] = &["epic", "stories", "nfr", "components"];
 
 fn desktop_fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/documents")

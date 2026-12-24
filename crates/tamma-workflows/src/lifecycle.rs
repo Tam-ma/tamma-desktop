@@ -2130,7 +2130,23 @@ impl Workflows {
                     validate_work_brief(b, &spec.refs, ctx.cwd.as_deref())
                 }
                 Some(b) => {
-                    let r = validate_body(spec.document_type, b, &spec.refs);
+                    let mut r = validate_body(spec.document_type, b, &spec.refs);
+                    // NFRs and components are checked against the accepted stories (and NFRs)
+                    // the run gave them.
+                    let inputs: Vec<(DocumentTypeKey, &Value)> = ctx
+                        .inputs
+                        .iter()
+                        .map(|d| (d.envelope.document_type, &d.envelope.body))
+                        .collect();
+                    let cross = crate::documents::semantic::cross_check(
+                        spec.document_type,
+                        b,
+                        &inputs,
+                    );
+                    if !cross.is_empty() {
+                        r.violations.extend(cross);
+                        r = ValidationReport::from_violations(r.violations);
+                    }
                     crate::documents::with_prompt_budget(r, spec.document_type, b)
                 }
                 None => ValidationReport::from_violations(vec![output_violation(
@@ -4760,6 +4776,8 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::WorkBrief => "work brief",
         DocumentTypeKey::Epic => "epic",
         DocumentTypeKey::Stories => "stories",
+        DocumentTypeKey::Nfr => "non-functional requirements",
+        DocumentTypeKey::Components => "component designs",
     }
 }
 

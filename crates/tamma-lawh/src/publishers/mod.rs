@@ -386,6 +386,52 @@ const REGISTRY: &[DocType] = &[
             true,
         )],
     },
+    DocType {
+        wire: "nfr",
+        name: "Non-functional requirements",
+        surface: "Measurable non-functional requirements",
+        sections: &[s(
+            "requirements",
+            "Requirements",
+            Items(
+                "id",
+                &[
+                    "category",
+                    "statement",
+                    "metric",
+                    "comparator",
+                    "target",
+                    "unit",
+                    "measurement",
+                    "storyIds",
+                ],
+            ),
+            true,
+        )],
+    },
+    DocType {
+        wire: "components",
+        name: "Component designs",
+        surface: "Each component's responsibility, interfaces, data and dependencies",
+        sections: &[s(
+            "components",
+            "Components",
+            Items(
+                "id",
+                &[
+                    "name",
+                    "responsibility",
+                    "interfaces",
+                    "data",
+                    "dependsOn",
+                    "externalDependencies",
+                    "storyIds",
+                    "nfrIds",
+                ],
+            ),
+            true,
+        )],
+    },
 ];
 
 /// Every supported wire key (contract order).
@@ -900,9 +946,9 @@ mod tests {
         assert!(matches!(descriptor.kind, Items("id", &["source"])));
         assert!(!descriptor.required);
         let types = document_types();
-        assert_eq!(types.len(), 20);
+        assert_eq!(types.len(), 22);
         let set: std::collections::BTreeSet<_> = types.iter().collect();
-        assert_eq!(set.len(), 20);
+        assert_eq!(set.len(), 22);
     }
 
     #[test]

@@ -704,12 +704,24 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         1,
         "{result}"
     );
-    // The spec flow commits the epic and story files: WORKFLOW.SPEC_DOCS.WRITTEN.
+    // The spec flow commits the epic and story files: WORKFLOW.SPEC_DOCS.WRITTEN. Its epic
+    // touches no interface (this repository has none to design for).
+    let mut epic = tamma_workflows::documents::examples::valid_example(K::Epic);
+    epic["touchesUi"] = json!(false);
+    h.agent.push_body(K::Epic, epic);
     let spec = wf.workflow_start(json!({"definition_id": "adl.spec", "issue_id": "ISSUE-SPEC", "project_id": "proj", "repo_path": repo_s, "title": "Invoice export"}), "local:test").unwrap();
     assert_eq!(
         h.events_of(tamma_workflows::spec_docs::WRITTEN_EVENT).len(),
         1,
         "{spec}"
+    );
+    // The design flow reads them (WORKFLOW.INPUTS.CARRIED) and commits its files
+    // (WORKFLOW.DESIGN_DOCS.WRITTEN).
+    let design = wf.workflow_start(json!({"definition_id": "adl.design", "issue_id": "ISSUE-SPEC", "project_id": "proj", "repo_path": repo_s, "title": "Invoice export"}), "local:test").unwrap();
+    assert_eq!(
+        h.events_of(tamma_workflows::design_docs::WRITTEN_EVENT).len(),
+        1,
+        "{design}"
     );
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
@@ -1038,6 +1050,9 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // A start refused while the thread's requirements run is open, carried
                         // in ORC.TOOL.DENIED (#529).
                         "WORKFLOW.START.REQUIREMENTS_OPEN",
+                        // A run that builds on documents an earlier run has not accepted
+                        // yet does not start (see tests/design_flow.rs).
+                        "WORKFLOW.START.INPUTS_MISSING",
                     ]
                     .contains(&ty.as_str())
                 {

@@ -2427,7 +2427,7 @@ traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", af
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-aliases  = ["document-type:design"]
+aliases  = ["document-type:design", "document-type:nfr", "document-type:components"]
 
 [[action]]
 id       = "doc.accept.ux_spec"

@@ -86,6 +86,8 @@ const PLAIN_STAGE_SUBJECTS: Record<string, string> = {
   "work-brief": "work brief",
   epic: "epic",
   stories: "stories",
+  nfr: "non-functional requirements",
+  components: "component designs",
   work_brief: "work brief",
   workbrief: "work brief",
   plan: "plan",

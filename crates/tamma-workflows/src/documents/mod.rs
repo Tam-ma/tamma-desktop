@@ -72,10 +72,12 @@ document_types! {
     WorkBrief => "work-brief",
     Epic => "epic",
     Stories => "stories",
+    Nfr => "nfr",
+    Components => "components",
 }
 
 /// Pinned registry size; changing it requires a conscious contract update.
-pub const DOCUMENT_TYPE_COUNT: usize = 20;
+pub const DOCUMENT_TYPE_COUNT: usize = 22;
 
 impl DocumentTypeKey {
     /// Case-sensitive parse; unknown keys fail with `DOCUMENT.TYPE.UNKNOWN`.
@@ -888,6 +890,18 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
             "Every story has at least one acceptance criterion; criterion ids (AC-1, AC-2, …) are unique within the story (STORIES.DUPLICATE_CRITERION_ID).",
             "Every dependsOn entry is the id of a listed story (STORIES.UNRESOLVED_DEPENDENCY), never the story's own id (STORIES.SELF_DEPENDENCY), and dependencies form no cycle (STORIES.DEPENDENCY_CYCLE).",
         ],
+        K::Nfr => &[
+            "Every requirement is measurable: a metric, a comparator, a numeric target with its unit, and how it is measured. Never a requirement without a number.",
+            "Requirement ids (NFR-1, NFR-2, …) are unique (NFR.DUPLICATE_ID).",
+            "A target in % is between 0 and 100 (NFR.TARGET_OUT_OF_RANGE).",
+            "Every storyIds entry is the id of an accepted story (NFR.UNKNOWN_STORY).",
+        ],
+        K::Components => &[
+            "Component ids (COMPONENTS.DUPLICATE_ID) and slugs (COMPONENTS.DUPLICATE_SLUG) are unique; a slug is lower-case words joined by single hyphens (it names the component's file).",
+            "Each component states its responsibility, its interfaces (names unique within it, COMPONENTS.DUPLICATE_INTERFACE), the data it owns and its dependencies.",
+            "Every dependsOn entry is the id of a listed component (COMPONENTS.UNRESOLVED_DEPENDENCY), never its own id (COMPONENTS.SELF_DEPENDENCY); outside systems go in externalDependencies.",
+            "storyIds name accepted stories (COMPONENTS.UNKNOWN_STORY) and nfrIds accepted NFRs (COMPONENTS.UNKNOWN_NFR); every story (COMPONENTS.STORY_UNCOVERED) and every NFR (COMPONENTS.NFR_UNCOVERED) is served by at least one component.",
+        ],
         K::WorkBrief => &[
             "findings, ambiguity, plan and testSpec are required objects; ux is required whenever plan.tasks[].files touches frontend files (WORK_BRIEF.UX_MISSING).",
             "Each part follows the same rules as its standalone document (findings, ambiguity-assessment, plan, test-spec and ux-spec), with pointers prefixed (/findings/..., /ambiguity/..., /plan/..., /testSpec/..., /ux/...).",
@@ -1076,6 +1090,72 @@ mod tests {
             !codes(K::Stories, &empty).is_empty(),
             "a story without criteria"
         );
+    }
+
+    /// The design flow's kinds: an NFR is measurable or it is sent back, a component names
+    /// only listed components, and both link to the accepted stories (and NFRs) they serve.
+    #[test]
+    fn nfrs_are_measurable_and_components_cover_the_stories_and_nfrs() {
+        use DocumentTypeKey as K;
+        for key in [K::Nfr, K::Components] {
+            assert!(
+                codes(key, &examples::valid_example(key)).is_empty(),
+                "{key}"
+            );
+            let (bad, code) = examples::invalid_example(key);
+            assert!(codes(key, &bad).contains(&code), "{key}: {code}");
+        }
+        let mut nfr = examples::valid_example(K::Nfr);
+        nfr["requirements"][0]["target"] = json!("fast");
+        assert!(codes(K::Nfr, &nfr).contains(&"SHAPE.INVALID_TYPE".to_owned()));
+        let mut nfr = examples::valid_example(K::Nfr);
+        nfr["requirements"][1]["target"] = json!(120);
+        assert!(codes(K::Nfr, &nfr).contains(&"NFR.TARGET_OUT_OF_RANGE".to_owned()));
+
+        let mut comps = examples::valid_example(K::Components);
+        comps["components"][1]["slug"] = json!("invoice-exporter");
+        comps["components"][1]["dependsOn"] = json!(["C2"]);
+        let iface = comps["components"][0]["interfaces"][0].clone();
+        comps["components"][0]["interfaces"] = json!([iface, iface]);
+        let found = codes(K::Components, &comps);
+        for code in [
+            "COMPONENTS.DUPLICATE_SLUG",
+            "COMPONENTS.SELF_DEPENDENCY",
+            "COMPONENTS.DUPLICATE_INTERFACE",
+        ] {
+            assert!(found.contains(&code.to_owned()), "{code} in {found:?}");
+        }
+
+        // Cross-checks against the accepted stories and NFRs.
+        let stories = examples::valid_example(K::Stories);
+        let nfrs = examples::valid_example(K::Nfr);
+        let inputs = [(K::Stories, &stories), (K::Nfr, &nfrs)];
+        let cross = |key, body: &Value| -> Vec<String> {
+            semantic::cross_check(key, body, &inputs)
+                .into_iter()
+                .map(|v| v.code)
+                .collect()
+        };
+        assert!(cross(K::Nfr, &nfrs).is_empty());
+        assert!(cross(K::Components, &examples::valid_example(K::Components)).is_empty());
+        let mut unknown = examples::valid_example(K::Nfr);
+        unknown["requirements"][0]["storyIds"] = json!(["S9"]);
+        assert_eq!(cross(K::Nfr, &unknown), ["NFR.UNKNOWN_STORY"]);
+        let mut gaps = examples::valid_example(K::Components);
+        gaps["components"][0]["storyIds"] = json!(["S1", "S9"]);
+        gaps["components"][1]["storyIds"] = json!([]);
+        gaps["components"][1]["nfrIds"] = json!(["NFR-7"]);
+        let found = cross(K::Components, &gaps);
+        for code in [
+            "COMPONENTS.UNKNOWN_STORY",
+            "COMPONENTS.UNKNOWN_NFR",
+            "COMPONENTS.STORY_UNCOVERED",
+            "COMPONENTS.NFR_UNCOVERED",
+        ] {
+            assert!(found.contains(&code.to_owned()), "{code} in {found:?}");
+        }
+        // Without the accepted stories (a body checked on its own), nothing is cross-checked.
+        assert!(semantic::cross_check(K::Components, &gaps, &[]).is_empty());
     }
 
     /// Every document type's prompt carries an example body, and that example, sent back as a

@@ -505,6 +505,17 @@ const EPIC_BRIEF: &str = "Write the epic for the request: the goal in one senten
 
 const STORIES_BRIEF: &str = "Split the accepted epic into user stories, ordered so each builds on the ones before it (dependsOn names earlier stories). Each story is one shippable slice in the form as a … I want … so that …, with its own acceptance criteria AC-1, AC-2, … that a test can check: a statement and the outcome someone can observe. Cover every in-scope item of the epic and nothing out of scope. Give each story a short file-name slug (lower-case words joined by hyphens).";
 
+/// The design flow: research → reviewed system design → reviewed measurable NFRs →
+/// (interface design when the epic touches the interface) → reviewed component designs →
+/// their files → governed push / PR / merge. It reads the spec run's accepted epic and stories.
+pub const DESIGN: &str = "adl.design";
+
+const SYSTEM_DESIGN_BRIEF: &str = "Design the system that delivers the accepted epic and its stories. State the context (the existing code and constraints the research found, citing files), compare at least two real alternatives with their pros and cons, and recommend one with its rationale. Name the components the recommendation needs and how they talk to each other; keep it to what the stories need.";
+
+const NFR_BRIEF: &str = "Write the non-functional requirements the accepted epic, stories and system design need. Every requirement is measurable: a metric, a comparator, a numeric target with its unit, and how it is measured (a test, a benchmark, a check). Never a requirement without a number. Tie each one to the stories it constrains (storyIds). Cover only the categories this work really needs.";
+
+const COMPONENTS_BRIEF: &str = "Design each component of the accepted system design: its responsibility, its interfaces (name, kind and what it does), the data it owns, the components it depends on (dependsOn, by id) and outside systems (externalDependencies). Name the stories (storyIds) and NFRs (nfrIds) each one serves: every story and every NFR is served by at least one component. Give each component a short file-name slug (lower-case words joined by hyphens).";
+
 /// The shipped ADL catalog.
 pub fn catalog() -> Vec<WorkflowDefinition> {
     use DocumentTypeKey as K;
@@ -588,6 +599,52 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         ),
         Settle::Team,
     );
+    // A design run's research reads the epic and stories it designs for.
+    let design_research = lc(
+        "research",
+        K::Findings,
+        "researcher",
+        "research-context",
+        "Gather concise, evidence-cited findings for the design of the accepted epic and stories: the existing modules, data and interfaces they touch, and the constraints the design must respect. Batch repository inspection into 1–2 parallel reads rather than one file per turn, and keep findings compact (3–5 crisp bullets citing key files and behaviors).",
+        &["epic", "stories"],
+        0,
+    );
+    let system_design = settled(
+        lc(
+            "system_design",
+            K::Design,
+            "architect",
+            "plan-system-design",
+            SYSTEM_DESIGN_BRIEF,
+            &["research", "epic", "stories"],
+            1,
+        ),
+        Settle::Team,
+    );
+    let nfr = settled(
+        lc(
+            "nfr",
+            K::Nfr,
+            "architect",
+            "define-nfr",
+            NFR_BRIEF,
+            &["epic", "stories", "system_design"],
+            1,
+        ),
+        Settle::Team,
+    );
+    let components = settled(
+        lc(
+            "components",
+            K::Components,
+            "architect",
+            "design-components",
+            COMPONENTS_BRIEF,
+            &["stories", "system_design", "nfr"],
+            1,
+        ),
+        Settle::Team,
+    );
     let delivery = || {
         [
             StageDef::Effect {
@@ -640,6 +697,23 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
                 epic,
                 stories,
                 StageDef::Local { stage_id: crate::spec_docs::STAGE_ID.into(), op: crate::repo_hygiene::LocalOp::WriteDocs },
+            ]
+            .into_iter()
+            .chain(delivery())
+            .collect(),
+            deliverable_stage: None,
+        },
+        WorkflowDefinition {
+            id: DESIGN.into(),
+            version: 1,
+            title: "Design the system".into(),
+            description: "Reads the accepted epic and stories → research → reviewed system design → reviewed measurable NFRs → interface design when the epic touches the interface → reviewed component designs → their files in the repository → governed push / PR / merge.".into(),
+            stages: [
+                design_research,
+                system_design,
+                nfr,
+                components,
+                StageDef::Local { stage_id: crate::design_docs::STAGE_ID.into(), op: crate::repo_hygiene::LocalOp::WriteDocs },
             ]
             .into_iter()
             .chain(delivery())
@@ -1754,6 +1828,101 @@ pub fn work_request_text(params: &Value) -> String {
         .join("\n")
 }
 
+/// Documents a flow reads from an earlier run of the same issue, by the stage key that
+/// produced them: the spec flow's epic and stories.
+const CARRIED: &[(&str, DocumentTypeKey)] = &[
+    ("epic", DocumentTypeKey::Epic),
+    ("stories", DocumentTypeKey::Stories),
+];
+
+/// A run that reads documents an earlier run accepted starts without them.
+pub const INPUTS_MISSING_CODE: &str = "WORKFLOW.START.INPUTS_MISSING";
+/// A run started from documents an earlier run accepted (ids only).
+pub const CARRIED_EVENT: &str = "WORKFLOW.INPUTS.CARRIED";
+
+/// The carried stage keys `graph` reads (a lifecycle stage names it as an input) but no stage
+/// of it produces.
+fn carried_needs(graph: &[StageDef]) -> Vec<(&'static str, DocumentTypeKey)> {
+    CARRIED
+        .iter()
+        .copied()
+        .filter(|(key, _)| {
+            !graph.iter().any(|s| s.id() == *key)
+                && graph.iter().any(|s| {
+                    matches!(s, StageDef::Lifecycle { spec, .. }
+                        if spec.input_stages.iter().any(|i| i == key))
+                })
+        })
+        .collect()
+}
+
+/// The latest accepted document of `kind` for the issue, among the project's runs.
+fn latest_accepted(
+    c: &Connection,
+    project_id: &str,
+    issue_id: &str,
+    kind: DocumentTypeKey,
+) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT d.document_id FROM documents d JOIN workflows w ON w.workflow_id = d.workflow_id
+          WHERE d.issue_id = ?1 AND w.project_id = ?2 AND d.document_type = ?3 AND d.state = ?4
+          ORDER BY d.ord DESC LIMIT 1",
+        params![
+            issue_id,
+            project_id,
+            kind.wire(),
+            crate::documents::DocumentState::Accepted.as_str()
+        ],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+impl Workflows {
+    /// The documents a new run reads from earlier runs of its issue (see [`CARRIED`]), by
+    /// stage key. A real run without one of them does not start; a dry run lists its stages
+    /// anyway. An accepted epic that touches the interface adds the interface design.
+    fn carried_inputs(
+        &self,
+        stages: &mut Vec<StageDef>,
+        p: &StartParams,
+    ) -> Result<BTreeMap<String, String>> {
+        let needed = carried_needs(stages);
+        let mut carried = BTreeMap::new();
+        if needed.is_empty() {
+            return Ok(carried);
+        }
+        let project_id = p.project_id.as_deref().unwrap_or("default");
+        if let Some(issue_id) = p.issue_id.as_deref() {
+            for (key, kind) in &needed {
+                if let Some(id) = self.read(|c| latest_accepted(c, project_id, issue_id, *kind))? {
+                    carried.insert((*key).to_owned(), id);
+                }
+            }
+        }
+        let missing: Vec<&str> = needed
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| !carried.contains_key(*key))
+            .collect();
+        if !missing.is_empty() && !p.dry_run.unwrap_or(false) {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                INPUTS_MISSING_CODE,
+                format!(
+                    "This flow builds on the accepted {} for this issue, and there are none yet. Write the spec first.",
+                    missing.join(" and ")
+                ),
+            ));
+        }
+        if let Some(id) = carried.get("epic") {
+            let epic = self.read(|c| require_document(c, id))?.envelope.body;
+            crate::ux_design::ensure_for_epic(stages, &epic);
+        }
+        Ok(carried)
+    }
+}
+
 /// Splits an accepted `WorkBrief` document into its separate per-stage accepted documents
 /// (`research`, `ambiguity`, `plan`, `test_spec`, and optionally `ux_design`) and populates
 /// `outputs["ux_design"]` with either the grounded artifact or the non-UI skip record so every
@@ -1867,6 +2036,10 @@ pub(crate) fn stage_title(stage_id: &str) -> &str {
         "epic" => "Write the epic",
         "stories" => "Write the stories",
         "docs" => "Write the spec files",
+        "system_design" => "Design the system",
+        "nfr" => "Set measurable requirements",
+        "components" => "Design the components",
+        "design_docs" => "Write the design files",
         "test_spec" => "Plan tests",
         "ux_design" => "Design the interface",
         "implement" => "Implement",
@@ -2507,6 +2680,9 @@ impl Workflows {
             false
         };
         let design_skip = if fast_path_active { None } else { design_skip };
+        // A flow that reads documents an earlier run accepted (the design flow reads the spec's
+        // epic and stories) starts from the latest ones accepted for the issue in the project.
+        let carried = self.carried_inputs(&mut stages, &p)?;
         // Every stage with a review cap says who settles it; a run never starts without.
         for stage in &stages {
             require_stage_settle_declared(stage)?;
@@ -2670,15 +2846,18 @@ impl Workflows {
                 "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
                     correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs,
                     occurrence_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?13, 0, 1, ?7, ?8, ?9, '{}', ?10, ?11, ?12, ?12)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?13, 0, 1, ?7, ?8, ?9, ?14, ?10, ?11, ?12, ?12)",
                 params![
                     workflow_id, def.id, def.version, issue_id, project_id, new_id(),
                     i64::from(p.dry_run.unwrap_or(false)), serde_json::to_string(&params)?,
                     serde_json::to_string(&stages)?, serde_json::to_string(&initial_outputs)?,
-                    p.occurrence_id, now, initial_status
+                    p.occurrence_id, now, initial_status, serde_json::to_string(&carried)?
                 ],
             )?;
             let wf = load_workflow(tx, &workflow_id)?;
+            if !carried.is_empty() && !wf.dry_run {
+                wf_event(tx, CARRIED_EVENT, &wf, initial_status, json!({"stages": carried}))?;
+            }
             // A run started again after a failure keeps what the person asked for, item by item.
             if let Some(from) = wf.params["input"]["asked_from"].as_str() {
                 crate::asked::carry(tx, &wf, from)?;
@@ -10365,7 +10544,7 @@ impl Workflows {
     /// row `dispatched`. Recovery reconciles with the forge under the same effect key.
     fn run_effect(&self, wf: &WorkflowRow, stage_id: &str, action_key: &str) -> Result<Step> {
         // The change to deliver: the implement stage's, or in a flow without one the commit
-        // of the step that wrote the spec files.
+        // of the last step that wrote documents' files (it is built on any earlier one).
         let implement = wf
             .graph
             .iter()
@@ -10374,7 +10553,7 @@ impl Workflows {
                 _ => None,
             })
             .unwrap_or_else(|| {
-                wf.graph.iter().find_map(|s| match s {
+                wf.graph.iter().rev().find_map(|s| match s {
                     StageDef::Local {
                         stage_id,
                         op: crate::repo_hygiene::LocalOp::WriteDocs,
@@ -11564,6 +11743,108 @@ mod tests {
         assert_eq!(stage_title("epic"), "Write the epic");
         assert_eq!(stage_title("stories"), "Write the stories");
         assert_eq!(stage_title("docs"), "Write the spec files");
+    }
+
+    #[test]
+    fn design_flow_reads_the_spec_and_reviews_each_design_document() {
+        use crate::repo_hygiene::LocalOp;
+        let def = definition(DESIGN).expect("listed in the catalog");
+        assert_eq!(def.title, "Design the system");
+        let ids: Vec<&str> = def.stages.iter().map(StageDef::id).collect();
+        assert_eq!(
+            ids,
+            [
+                "research",
+                "system_design",
+                "nfr",
+                "components",
+                "design_docs",
+                "push",
+                "pr",
+                "merge"
+            ]
+        );
+        let spec_of = |i: usize| match &def.stages[i] {
+            StageDef::Lifecycle { spec, .. } => spec.clone(),
+            other => panic!("{other:?} is not a lifecycle stage"),
+        };
+        let research = spec_of(0);
+        assert_eq!(research.document_type, DocumentTypeKey::Findings);
+        assert_eq!(research.input_stages, ["epic", "stories"]);
+        for (i, kind, inputs) in [
+            (
+                1,
+                DocumentTypeKey::Design,
+                &["research", "epic", "stories"][..],
+            ),
+            (
+                2,
+                DocumentTypeKey::Nfr,
+                &["epic", "stories", "system_design"],
+            ),
+            (
+                3,
+                DocumentTypeKey::Components,
+                &["stories", "system_design", "nfr"],
+            ),
+        ] {
+            let spec = spec_of(i);
+            assert_eq!(spec.document_type, kind);
+            assert_eq!(spec.role, "architect");
+            assert_eq!(spec.input_stages, inputs, "{kind}");
+            assert!(spec.reviewers > 0, "{kind} is reviewed");
+            assert_eq!(spec.settle, Some(Settle::Team), "{kind}");
+        }
+        assert!(matches!(
+            def.stages[4],
+            StageDef::Local {
+                op: LocalOp::WriteDocs,
+                ..
+            }
+        ));
+        assert_eq!(def.stages[4].action_key(), "effect:repo.commit");
+        assert_eq!(
+            def.stages[5..],
+            definition("adl.issue-to-pr").unwrap().stages[7..],
+            "delivery is the coding run's"
+        );
+        assert!(def.writes_repo());
+        assert_eq!(
+            carried_needs(&def.stages)
+                .iter()
+                .map(|(k, _)| *k)
+                .collect::<Vec<_>>(),
+            ["epic", "stories"],
+            "the design flow reads the spec run's epic and stories"
+        );
+        assert!(carried_needs(&definition(SPEC).unwrap().stages).is_empty());
+        assert!(carried_needs(&definition("adl.issue-to-pr").unwrap().stages).is_empty());
+
+        // An epic that touches the interface adds the interface design before the components.
+        let mut graph = def.stages.clone();
+        assert!(!crate::ux_design::ensure_for_epic(
+            &mut graph,
+            &json!({"touchesUi": false})
+        ));
+        assert!(crate::ux_design::ensure_for_epic(
+            &mut graph,
+            &json!({"touchesUi": true})
+        ));
+        let ids: Vec<&str> = graph.iter().map(StageDef::id).collect();
+        assert_eq!(ids[3..5], ["ux_design", "components"]);
+        match (&graph[3], &graph[4]) {
+            (StageDef::Lifecycle { spec: ux, .. }, StageDef::Lifecycle { spec: comps, .. }) => {
+                assert!(ux.input_stages.iter().any(|s| s == "system_design"));
+                assert!(comps.input_stages.iter().any(|s| s == "ux_design"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            !crate::ux_design::ensure_for_epic(&mut graph, &json!({"touchesUi": true})),
+            "added once"
+        );
+        assert_eq!(stage_title("system_design"), "Design the system");
+        assert_eq!(stage_title("design_docs"), "Write the design files");
     }
 
     #[test]

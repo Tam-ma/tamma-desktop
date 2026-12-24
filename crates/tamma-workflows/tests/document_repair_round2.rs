@@ -42,6 +42,11 @@ fn duplicate_fields(key: K) -> &'static [(&'static str, &'static str, &'static s
             ("stories", "slug", "STORIES.DUPLICATE_SLUG"),
         ],
         K::TriageDecision | K::Prose | K::WorkBrief | K::Epic => &[],
+        K::Nfr => &[("requirements", "id", "NFR.DUPLICATE_ID")],
+        K::Components => &[
+            ("components", "id", "COMPONENTS.DUPLICATE_ID"),
+            ("components", "slug", "COMPONENTS.DUPLICATE_SLUG"),
+        ],
     }
 }
 

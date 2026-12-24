@@ -1,0 +1,38 @@
+{
+  "description": "NFR ids are unique.",
+  "layer": "semantic",
+  "expect": {
+    "code": "NFR.DUPLICATE_ID",
+    "pointer": "/requirements/1/id"
+  },
+  "input": {
+    "requirements": [
+      {
+        "id": "NFR-1",
+        "category": "performance",
+        "statement": "Exporting a month of invoices is fast enough to wait for.",
+        "metric": "p95 time to export 10,000 invoices",
+        "comparator": "<=",
+        "target": 5,
+        "unit": "s",
+        "measurement": "A CI load test exports 10,000 seeded invoices twenty times and records the p95.",
+        "storyIds": [
+          "S1"
+        ]
+      },
+      {
+        "id": "NFR-1",
+        "category": "security",
+        "statement": "Only admins can download an export.",
+        "metric": "share of non-admin export requests refused",
+        "comparator": "=",
+        "target": 100,
+        "unit": "%",
+        "measurement": "An integration test sends export requests as every non-admin role.",
+        "storyIds": [
+          "S2"
+        ]
+      }
+    ]
+  }
+}

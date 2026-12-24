@@ -413,6 +413,57 @@ pub fn check_semantics(key: DocumentTypeKey, d: &Value) -> Vec<Violation> {
                 );
             }
         }
+        K::Nfr => {
+            let reqs = a(d, "requirements");
+            c.unique(reqs.iter().map(|x| s(x, "id")), "NFR.DUPLICATE_ID", |i| {
+                p("requirements", i, "id")
+            });
+            for (i, r) in reqs.iter().enumerate() {
+                let target = f(r, "target");
+                if s(r, "unit").trim() == "%" && !(0.0..=100.0).contains(&target) {
+                    c.v(
+                        "NFR.TARGET_OUT_OF_RANGE",
+                        format!(
+                            "a percentage target must be 0 to 100, found {}",
+                            ecma_number(target)
+                        ),
+                        p("requirements", i, "target"),
+                    );
+                }
+            }
+        }
+        K::Components => {
+            let comps = a(d, "components");
+            let ids = c.unique(
+                comps.iter().map(|x| s(x, "id")),
+                "COMPONENTS.DUPLICATE_ID",
+                |i| p("components", i, "id"),
+            );
+            c.unique(
+                comps.iter().map(|x| s(x, "slug")),
+                "COMPONENTS.DUPLICATE_SLUG",
+                |i| p("components", i, "slug"),
+            );
+            for (i, comp) in comps.iter().enumerate() {
+                c.unique(
+                    a(comp, "interfaces").iter().map(|x| s(x, "name")),
+                    "COMPONENTS.DUPLICATE_INTERFACE",
+                    |j| p("components", i, "interfaces").idx(j).key("name"),
+                );
+                let deps = strs(a(comp, "dependsOn"));
+                c.refs(&deps, &ids, "COMPONENTS.UNRESOLVED_DEPENDENCY", |j| {
+                    p("components", i, "dependsOn").idx(j)
+                });
+                let id = s(comp, "id");
+                if deps.contains(&id) {
+                    c.v(
+                        "COMPONENTS.SELF_DEPENDENCY",
+                        format!("component '{id}' depends on itself"),
+                        p("components", i, "dependsOn"),
+                    );
+                }
+            }
+        }
         K::Review => {
             let issues = a(d, "issues");
             c.unique(
@@ -728,6 +779,77 @@ pub fn check_semantics(key: DocumentTypeKey, d: &Value) -> Vec<Violation> {
 }
 
 /// Prefixes each violation's JSON pointer with `/{prefix}`.
+/// Checks a design-flow document against the accepted documents it was written from: NFRs
+/// and components name only accepted stories (and NFRs), and every story and NFR is served by
+/// a component. `inputs` are the run's accepted input bodies by kind; a kind that is not among
+/// them is not checked (a body validated on its own).
+pub fn cross_check(
+    key: DocumentTypeKey,
+    d: &Value,
+    inputs: &[(DocumentTypeKey, &Value)],
+) -> Vec<Violation> {
+    use DocumentTypeKey as K;
+    let ids_of = |kind: K, list: &str| -> Option<HashSet<String>> {
+        inputs.iter().find(|(k, _)| *k == kind).map(|(_, body)| {
+            a(body, list)
+                .iter()
+                .map(|x| s(x, "id").to_owned())
+                .collect()
+        })
+    };
+    let stories = ids_of(K::Stories, "stories");
+    let nfrs = ids_of(K::Nfr, "requirements");
+    let mut c = Ctx { out: Vec::new() };
+    let (list, refs): (&str, &[(&str, &Option<HashSet<String>>, &str, &str)]) = match key {
+        K::Nfr => (
+            "requirements",
+            &[("storyIds", &stories, "NFR.UNKNOWN_STORY", "")],
+        ),
+        K::Components => (
+            "components",
+            &[
+                (
+                    "storyIds",
+                    &stories,
+                    "COMPONENTS.UNKNOWN_STORY",
+                    "COMPONENTS.STORY_UNCOVERED",
+                ),
+                (
+                    "nfrIds",
+                    &nfrs,
+                    "COMPONENTS.UNKNOWN_NFR",
+                    "COMPONENTS.NFR_UNCOVERED",
+                ),
+            ],
+        ),
+        _ => return Vec::new(),
+    };
+    let items = a(d, list);
+    for (field, known, unknown, uncovered) in refs {
+        let Some(known) = known else {
+            continue;
+        };
+        let mut served = HashSet::new();
+        for (i, item) in items.iter().enumerate() {
+            let named = strs(a(item, field));
+            c.refs(&named, known, unknown, |j| p(list, i, field).idx(j));
+            served.extend(named.into_iter().map(str::to_owned));
+        }
+        if !uncovered.is_empty() {
+            let mut missing: Vec<&String> = known.difference(&served).collect();
+            missing.sort();
+            for id in missing {
+                c.v(
+                    uncovered,
+                    format!("'{id}' is served by no component"),
+                    root().key(list),
+                );
+            }
+        }
+    }
+    c.out
+}
+
 pub(crate) fn prefix_violations(prefix: &str, vs: Vec<Violation>) -> Vec<Violation> {
     vs.into_iter()
         .map(|mut v| {

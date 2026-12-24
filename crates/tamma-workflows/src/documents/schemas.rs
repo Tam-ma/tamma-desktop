@@ -321,6 +321,94 @@ fn stories() -> Shape {
     )])
 }
 
+/// Desktop-only (the design flow): measurable non-functional requirements.
+fn nfr() -> Shape {
+    obj(vec![req(
+        "requirements",
+        arr(
+            obj(vec![
+                req("id", stable_id()),
+                req(
+                    "category",
+                    Shape::Enum(&[
+                        "performance",
+                        "reliability",
+                        "availability",
+                        "scalability",
+                        "security",
+                        "privacy",
+                        "accessibility",
+                        "usability",
+                        "maintainability",
+                        "observability",
+                        "compatibility",
+                        "cost",
+                    ]),
+                ),
+                req("statement", short_text()),
+                req("metric", text(500)),
+                req("comparator", Shape::Enum(&["<=", "<", ">=", ">", "="])),
+                req("target", number(None, None)),
+                req("unit", text(50)),
+                req("measurement", short_text()),
+                req("storyIds", id_list()),
+            ]),
+            1,
+            64,
+        ),
+    )])
+}
+
+/// Desktop-only (the design flow): one design per component, each written to its own file.
+fn components() -> Shape {
+    obj(vec![req(
+        "components",
+        arr(
+            obj(vec![
+                req("id", stable_id()),
+                req("slug", slug()),
+                req("name", title()),
+                req("responsibility", long_text()),
+                req(
+                    "interfaces",
+                    arr(
+                        obj(vec![
+                            req("name", text(200)),
+                            req(
+                                "kind",
+                                Shape::Enum(&[
+                                    "api", "event", "function", "ui", "cli", "file", "queue",
+                                    "other",
+                                ]),
+                            ),
+                            req("description", short_text()),
+                        ]),
+                        1,
+                        64,
+                    ),
+                ),
+                req(
+                    "data",
+                    arr(
+                        obj(vec![
+                            req("name", text(200)),
+                            req("description", short_text()),
+                        ]),
+                        0,
+                        64,
+                    ),
+                ),
+                req("dependsOn", id_list()),
+                req("externalDependencies", arr(text(200), 0, 64)),
+                req("storyIds", id_list()),
+                req("nfrIds", id_list()),
+            ]),
+            1,
+            64,
+        ),
+    )])
+}
+
 fn review() -> Shape {
     obj(vec![
         req(
@@ -830,6 +918,8 @@ pub fn body_shape(key: DocumentTypeKey) -> &'static Shape {
                 DocumentTypeKey::WorkBrief => work_brief(),
                 DocumentTypeKey::Epic => epic(),
                 DocumentTypeKey::Stories => stories(),
+                DocumentTypeKey::Nfr => nfr(),
+                DocumentTypeKey::Components => components(),
             })
             .collect()
     });
