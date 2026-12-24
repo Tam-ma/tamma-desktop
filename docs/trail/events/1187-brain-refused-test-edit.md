@@ -32,6 +32,9 @@ Fixes #1176 for 0.1.72, stacked on #1158.
 - What a sync merges it must also record as the base. Merging a commit it does not record leaves an honest run refused for good. Which commits those are follows from where the run lands: on the remote, only the tip just fetched; on the local base branch, that branch, because the work has to fast-forward it. A git remote alone does not mean the run lands there: that takes a GitHub account bound to the project.
 - When the new base and the one the run has parted (it started from unpushed commits, or the local and the remote branch both moved), the sync merges the two first and records that commit. Either one alone makes the other's test changes look like the run's.
 - A cached pass needs the same guard as a fresh one: the verify cache is keyed by `git status`, and `assume-unchanged` or `skip-worktree` keeps an edited test out of that.
+- An approval says only what its review saw: the change from where that coding run started. A weakening already there, committed or just left on disk, is in no diff the reviewer reads, so an approval counts only when that start was the compared version or an earlier version that counts. The start is the file as the run found it on disk, not as its base commit has it.
+- A merge-base check between a commit and something that descends from it always passes: the merge-base is that commit.
+- A sync that only moves the base must move the recorded change's base too, or the review reads the base branch's commits as the run's work.
 - The servers act on a receipt's status, not its note. A `blocked` step asks the person only on current-protocol runs; v1 runs, child runs and older catalog flows end or undo instead.
 
 ## Open
@@ -43,3 +46,4 @@ Fixes #1176 for 0.1.72, stacked on #1158.
 - #1190: a protected git setting changed in the middle of a run makes its commit fail.
 - An agent's own commit of a weakened test stays in the branch history under the delivered commit.
 - A refused file outside the test folders (a source file with inline tests, a helper, a barrel tests import) is left as it is.
+- A helper only a newer, parted base commit guards, and that the recorded base changed too, is not compared with that commit: a correct merge of the two would be refused.
