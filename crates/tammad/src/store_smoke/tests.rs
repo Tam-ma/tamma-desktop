@@ -397,6 +397,7 @@ fn the_report_of_a_pass_is_one_result_line() {
             prompts_taken: 403,
             prompts_refused: 0,
             flows: vec!["project.repos.discover@1.0.0".into()],
+            turned_off: Vec::new(),
         },
         turn: Turn {
             stage: "plan".into(),
