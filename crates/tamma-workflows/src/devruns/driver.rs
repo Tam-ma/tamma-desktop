@@ -4864,6 +4864,13 @@ impl Workflows {
             // cell settles it and this computer only passes the answer on.
             let local_review = review_decision && row.engine == "local";
             let by_orchestrator = by == crate::orc::asks::BY;
+            // On Tamma AI the cell cannot tell who answers, so the Orchestrator's limits cannot
+            // be kept: a stuck review there is the person's.
+            if review_decision && !local_review && by_orchestrator {
+                return Err(WorkflowError::invalid(
+                    "This stuck review runs on Tamma AI: only the person answers it. Give it to them with workflow.ask_person.",
+                ));
+            }
             // A re-design is the Orchestrator's choice only; it is not on the person's card.
             let orc_replan = local_review && by_orchestrator && choice == coding::CHOICE_REPLAN;
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
@@ -5038,9 +5045,11 @@ impl Workflows {
         };
         // A stuck review the Orchestrator can do nothing with (its one direction given, and the
         // findings only a person may accept) goes to the person at once.
-        if row.kind == "coding"
-            && coding::is_review_decision(wait.reason_code.as_deref())
-            && local_coding_state(row).is_some_and(|s| !s.orchestrator_can_settle())
+        // So does one on Tamma AI (the Orchestrator's limits are kept only here).
+        if coding::is_review_decision(wait.reason_code.as_deref())
+            && (row.engine != "local"
+                || (row.kind == "coding"
+                    && local_coding_state(row).is_some_and(|s| !s.orchestrator_can_settle())))
         {
             return Ok(false);
         }

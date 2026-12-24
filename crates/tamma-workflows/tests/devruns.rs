@@ -9140,3 +9140,91 @@ fn cancelling_at_a_capped_review_ends_the_run() {
     let r = get(&wf, &id);
     assert_eq!(r["status"], "cancelled", "{r}");
 }
+
+/// On Tamma AI the cell cannot tell who answers a stuck review, so the Orchestrator's limits
+/// cannot be kept: the card is not held for it, it cannot answer it, and nothing is passed on.
+#[test]
+fn the_orchestrator_never_answers_a_stuck_review_on_tamma_ai() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::requirements::{ReqWait, WaitChoice};
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let _woken = recording_waker(&wf);
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export crashes.",
+            "environment": "target_runtime", "verdict": "clarify",
+            "questions": [{"text": "Which export format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-9",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Fix crash on export",
+                "brief": SECRET_TASK,
+                "input": {"labels": [tamma_workflows::devruns::CAUSE_UNKNOWN_LABEL, "tamma:backend-bug"]},
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, "debug");
+    assert_eq!(run["engine"], "brain", "{run}");
+    assert_eq!(run["held_for"], "orchestrator", "{run}");
+    let id = run["run_id"].as_str().unwrap().to_owned();
+    let question = run["wait"]["questions"][0]["id"].clone();
+    brains[0]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(DevDecision::Await(ReqWait {
+            wait_id: "wait-review-1".into(),
+            stage_id: "review".into(),
+            kind: "escalation".into(),
+            reason_code: Some(coding::REVIEW_STUCK.into()),
+            question: "Self-review is stuck.".into(),
+            options: vec![
+                WaitChoice::new("retry", "Continue with my direction"),
+                WaitChoice::new("known_issue", "Done with a known issue"),
+                WaitChoice::new("abort", "Cancel the run"),
+            ],
+            questions: Vec::new(),
+            expires_at_ms: None,
+        }));
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    // It answers the debug question (its own to answer); the cell then asks the stuck review.
+    // Its answer to that is refused.
+    orc_says(
+        &f,
+        "Answering.",
+        vec![
+            call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "answer",
+                    "answers": [{"question_id": question, "answer": "CSV"}]}),
+            ),
+            call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "known_issue", "note": "fine"}),
+            ),
+        ],
+    );
+    orc_says(&f, "Done.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_ne!(out["tool_results"][1]["status"], "completed", "{out}");
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_ne!(r["held_for"], "orchestrator", "{r}");
+    assert!(
+        !sent.lock().unwrap().iter().any(|s| s.contains("known_issue")),
+        "nothing passed on"
+    );
+}
