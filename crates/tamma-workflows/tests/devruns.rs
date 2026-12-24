@@ -2625,17 +2625,18 @@ fn on_tamma_ai_the_benchmark_layout_sends_green_red_s_own_hash() {
             .filter_map(|e| e.as_str().or_else(|| e[0].as_str()).map(str::to_owned))
             .collect()
     };
+    // Green's change to tracked source runs base discovery, which reaches the data file the
+    // tracked tests read; the guarded list stays the one red recorded, so it is not wider.
     assert!(
-        names(&facts["guarded_test_files"])
+        names(&facts["tracked_test_files"])
             .iter()
             .any(|p| p == "data/rooms.json"),
-        "base discovery guards the data file"
+        "base discovery reaches the data file"
     );
-    assert!(
-        names(&facts["red_snapshots"][0]["files"])
-            .iter()
-            .any(|p| p == "data/rooms.json"),
-        "red's record has it too"
+    assert_eq!(
+        names(&facts["guarded_test_files"]),
+        names(&facts["red_snapshots"][0]["files"]),
+        "one list: green's is red's record"
     );
 
     let receipts: Vec<Value> = sent

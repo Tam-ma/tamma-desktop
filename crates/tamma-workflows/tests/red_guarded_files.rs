@@ -772,7 +772,12 @@ fn a_product_change_in_a_file_with_inline_tests_goes_on() {
     let after = "pub fn slots() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one_slot() {\n        assert_eq!(super::slots(), 1);\n    }\n}\n";
     let r = staged(
         &[(INLINE, before)],
-        |facts, _| guard_too(facts, INLINE),
+        // Base discovery may guard the inline-test file already: the committed notes file widen
+        // the list past red's record either way, so the files are checked.
+        |facts, _| {
+            guard_too(facts, INLINE);
+            guard_too(facts, NOTES_FILE);
+        },
         &[(SOURCE_FILE, SOURCE_CHANGED), (INLINE, after)],
     );
     r.assert_went_on();
