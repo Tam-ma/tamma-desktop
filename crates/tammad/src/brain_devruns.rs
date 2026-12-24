@@ -83,10 +83,12 @@ impl BrainDev {
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
 /// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
 /// `turn_stopped`, `tests_measured` and the coding receipt's `already_passing`,
-/// `head_red_tests_sha256` and `na_refused`, which are cleared first (none is serialized when cleared), so the
-/// conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
-/// `tests_passed` goes only when Tamma measured it (ran the test command itself): the agent's
-/// word about its tests is no result for the cell to count.
+/// `head_red_tests_sha256`, `na_refused` and `red_edit_unconfirmed`, which are cleared first (none
+/// is serialized when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
+/// A `false` `tests_passed` goes only when Tamma measured it (ran the test command itself): the
+/// agent's word that its tests fail is no result for the cell to count. A `true` goes as it is:
+/// with no test command the agent's word is all there is, and the cell requires `true` at green,
+/// refactor and verify (as the local policy accepts it).
 ///
 /// An `n/a` Tamma did not accept (`na_refused`) is kept locally as a failed item; it goes as
 /// `n/a` with no evidence, which the cell reads as an evidence gap: a refusal, never a measured
@@ -97,7 +99,7 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
     let r = StepReceipt {
         turn_stopped: false,
         tests_measured: false,
-        tests_passed: r.tests_passed.filter(|_| r.tests_measured),
+        tests_passed: r.tests_passed.filter(|passed| *passed || r.tests_measured),
         coding: r.coding.clone().map(|mut c| {
             let refused = c.na_refused.take().unwrap_or_default();
             for x in c.checks.iter_mut().flatten() {
@@ -709,10 +711,29 @@ mod tests {
         assert_eq!(v["documents"][0]["kind"], "test_report");
         assert!(v["documents"][0].get("summary").is_none());
         assert_eq!(v["coding"]["tests_failed"], 2);
-        // The agent's word about its tests is no result: only Tamma's own run goes.
+        // The agent's word that its tests fail is no result: only Tamma's own run goes.
         assert_eq!(wire.tests_passed, None);
         r.tests_measured = true;
         assert_eq!(wire_receipt(&r).tests_passed, Some(false));
+    }
+
+    /// A green that passes with no test command: Tamma ran nothing, so it goes on the agent's
+    /// word, as the local policy takes it. The cell requires `tests_passed: true` at green,
+    /// refactor and verify, so it must go, or such a run could never pass green on Tamma AI.
+    #[test]
+    fn a_green_pass_with_no_test_command_goes_as_passed() {
+        let mut r = StepReceipt::with_status(Status::Succeeded);
+        r.tests_passed = Some(true);
+        r.tests_measured = false;
+        r.coding = Some(CodingReceipt {
+            red_tests_sha256: Some("b".repeat(64)),
+            ..CodingReceipt::default()
+        });
+        let wire = wire_receipt(&r);
+        assert_eq!(wire.tests_passed, Some(true));
+        assert!(wire.coding.as_ref().unwrap().is_closed());
+        let json = serde_json::to_value(&wire).unwrap().to_string();
+        assert!(!json.contains("tests_measured"), "{json}");
     }
 
     /// `wire_receipt`'s invariant: every field and every enum variant converts. The struct

@@ -540,10 +540,7 @@ impl State {
         next.is_revision = false;
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         if outcome == Outcome::Blocked {
-            if let Some(t) = receipt
-                .and_then(|r| r.missing_tool.as_ref())
-                .filter(|t| missing_tool::is_program(t))
-            {
+            if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
                 return next.missing_tool(t);
             }
             return next.retry(Vec::new(), WHY_BLOCKED);

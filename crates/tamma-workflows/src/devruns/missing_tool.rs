@@ -60,17 +60,6 @@ fn one_line(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// Whether the reply's missing "tool" is a program at all: Tamma's own records and checks
-/// (the benchmark run `cod-01a2a395` named "read access to Tamma's red-test record") are not
-/// programs anyone installs, and are never asked about as one. The step is blocked by Tamma's
-/// check, and that check's own way out applies.
-pub fn is_program(t: &MissingTool) -> bool {
-    !t.tool
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| w == "tamma")
-}
-
 /// The program a name means: `npx wrangler dev`, `pnpm dlx wrangler`, `wrangler@4` and
 /// `./node_modules/.bin/wrangler` are all `wrangler` (a runner, flags, a path, a version and
 /// arguments dropped).
@@ -192,18 +181,6 @@ pub fn same_after_answer_message(stage_label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tamma_s_own_record_or_check_is_not_a_program() {
-        let t = |tool: &str| MissingTool {
-            tool: tool.into(),
-            why: "w".into(),
-        };
-        assert!(!is_program(&t("read access to Tamma's red-test record")));
-        assert!(!is_program(&t("TAMMA red-edit comparison")));
-        assert!(is_program(&t("npx wrangler dev")));
-        assert!(is_program(&t("tammany-cli")), "a word, not a part of one");
-    }
 
     #[test]
     fn a_reply_without_a_program_name_names_no_missing_program() {

@@ -89,3 +89,18 @@ The server's list for tamma #873 settled what counts toward debugging and what d
   verify failure. `wire_receipt` now sends it as `n/a` with empty evidence, which the
   engine reads as an evidence gap (a refusal), with no wire change. A real failure, a build
   Tamma ran included, still goes as `failed`.
+
+## Review round (Fable, 8411cc4)
+- Dropping every unmeasured `tests_passed` from the wire left Tamma AI runs with no test
+  command unable to pass green: the cell requires `true` at green, refactor and verify. Only
+  an unmeasured `false` is dropped now; the agent's `true` goes, as the local policy takes it.
+  Check what the other side requires before removing a field from the wire.
+- A hash kept "while the edit stands" must be set from each attempt, not left from an earlier
+  one: after Tamma restored the tests, two evidence gaps opened the red-edit card for an edit
+  that was gone. The gap branches set it from this attempt alone, and a code `revise` renames
+  clears it.
+- A session attempt is recorded under its stage's name (`tdd:red_tests_edited`), so the
+  restore answer arms that name in a one-session run. Compare recorded forms with recorded
+  forms.
+- The "tamma" word check in `is_program` was a string heuristic in code. The standing-edit
+  branch comes first and already decides the benchmark case, so the check is gone.

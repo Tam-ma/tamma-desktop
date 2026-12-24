@@ -1390,10 +1390,7 @@ impl State {
                     next.red_edit_missing = Some("The step reported that it is blocked.".into());
                     return next.red_edit_wait("The step reported that it is blocked. ");
                 }
-                if let Some(t) = receipt
-                    .and_then(|r| r.missing_tool.as_ref())
-                    .filter(|t| missing_tool::is_program(t))
-                {
+                if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
                     return next.missing_tool(t);
                 }
                 return next.blocked_wait();
@@ -1505,11 +1502,12 @@ impl State {
             );
             if !gaps.is_empty() {
                 // With the red tests edited and no reason, the edit stands in the way too, and the
-                // evidence stays open after an approval.
-                if let Some(sha) = next.standing_red_edit(&stage, Some(receipt)) {
+                // evidence stays open after an approval. Set from this attempt alone: an edit an
+                // earlier attempt made and Tamma since restored is no longer there.
+                next.unreasoned_red_tests_sha256 = next.standing_red_edit(&stage, Some(receipt));
+                if next.unreasoned_red_tests_sha256.is_some() {
                     next.red_edit_missing =
                         Some(format!("The evidence is missing for: {}.", gaps.join(", ")));
-                    next.unreasoned_red_tests_sha256 = Some(sha);
                 }
                 return next.evidence_missing(&stage, gaps);
             }
@@ -2614,6 +2612,13 @@ impl State {
                 false,
             );
             if !gaps.is_empty() {
+                // As at any attempt missing evidence: only an edit this attempt left standing.
+                self.unreasoned_red_tests_sha256 =
+                    self.standing_red_edit(SELF_REVIEW, Some(receipt));
+                if self.unreasoned_red_tests_sha256.is_some() {
+                    self.red_edit_missing =
+                        Some(format!("The evidence is missing for: {}.", gaps.join(", ")));
+                }
                 return self.evidence_missing(SELF_REVIEW, gaps);
             }
             self.merge_checks(SELF_REVIEW, receipt.coding.as_ref());
@@ -2821,6 +2826,7 @@ impl State {
         // failing run; a blocked one never comes here), and a failure Tamma did not see is no
         // measurement. A turn stopped before it finished is neither.
         let measured = std::mem::take(&mut self.measured_failure).filter(|_| key == GREEN);
+        let given = code;
         let code = match (code, measured) {
             (TURN_STOPPED, _) => TURN_STOPPED,
             (_, Some(m)) => m,
@@ -2830,10 +2836,14 @@ impl State {
         let measured = measured.filter(|_| code != TURN_STOPPED);
         // Only an attempt refused for this very edit leaves something to approve, or a failed,
         // revised or unevidenced one that left it standing (`advance_inner` sets it for those).
-        if !matches!(
-            code,
-            RED_TESTS_EDITED | "step_failed" | "needs_revision" | "evidence_missing"
-        ) {
+        // A code this function renamed (a failure Tamma did not see is a revision) was not the
+        // one the hash was set for.
+        if code != given
+            || !matches!(
+                code,
+                RED_TESTS_EDITED | "step_failed" | "needs_revision" | "evidence_missing"
+            )
+        {
             self.unreasoned_red_tests_sha256 = None;
         }
         if self.unreasoned_red_tests_sha256.is_none() {
@@ -3170,8 +3180,14 @@ impl State {
                 self.refusals.clear();
                 self.red_edit_missing = None;
                 // The result answered: an unexplained edit of the red tests right after the
-                // restore is the same result again, asked at once (tamma #873).
-                self.answered_result = Some(RED_TESTS_EDITED.into());
+                // restore is the same result again, asked at once (tamma #873). It is recorded
+                // as the attempt after the restore records it: a session attempt spends green's
+                // budget under its own stage's name.
+                self.answered_result = Some(if self.single_session {
+                    format!("{SESSION}:{RED_TESTS_EDITED}")
+                } else {
+                    RED_TESTS_EDITED.into()
+                });
                 self.stage = if self.single_session { SESSION } else { GREEN }.into();
                 self.is_revision = true;
                 self.rerun = Some(Rerun {
@@ -6509,6 +6525,61 @@ mod tests {
             assert_eq!(failed.measured_failures.len(), 1, "{by}");
             assert_eq!(failed.answered_result, None, "{by}");
         }
+    }
+
+    /// An edit refused, then gone (Tamma restored the red tests), then two attempts missing
+    /// evidence with the red tests as red wrote them: the third refusal asks about the
+    /// refusals, never the red-edit card for an edit that is no longer there (whose approval
+    /// would hold the run to a hash no file matches).
+    #[test]
+    fn an_edit_since_restored_opens_no_red_edit_card_after_evidence_gaps() {
+        let mut s = at_green().advance(Some(&green(true, SHA2)), 0);
+        assert_eq!(s.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
+        for _ in 0..2 {
+            let mut gap = green(true, SHA);
+            gap.coding.as_mut().unwrap().checks = None;
+            s = s.advance(Some(&gap), 0);
+        }
+        assert_eq!(
+            s.failures[GREEN],
+            [RED_TESTS_EDITED, "evidence_missing", "evidence_missing"]
+        );
+        assert_eq!(s.unreasoned_red_tests_sha256, None);
+        assert_eq!(s.red_edit_missing, None);
+        let w = s.pending.as_ref().expect("the person is asked");
+        assert_eq!(w.reason_code, RETRIES_EXHAUSTED, "not the red-edit card");
+    }
+
+    /// The restore answer in a one-session run (the benchmark's): the same edit right after it
+    /// is the same result again, asked at once, as at green. A session attempt is recorded under
+    /// its stage's name (`tdd:`), so the answered result is too.
+    #[test]
+    fn in_a_session_an_edit_right_after_a_restore_asks_its_card_again_at_once() {
+        let mut s = State::initial_session(&[], 0);
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            s = s.advance(Some(&benchmark_session(Status::Succeeded)), 0);
+        }
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(RED_TESTS_EDITED)
+        );
+        let restored = decide(&s, BY_PERSON, CHOICE_RESTORE_RED_TESTS, None);
+        assert_eq!(restored.stage, SESSION);
+        assert_eq!(
+            restored.answered_result.as_deref(),
+            Some("tdd:red_tests_edited")
+        );
+        let again = restored.advance(Some(&benchmark_session(Status::Succeeded)), 0);
+        let w = again.pending.as_ref().expect("asked again");
+        assert_eq!(w.reason_code, RED_TESTS_EDITED);
+        assert!(
+            w.question
+                .starts_with("The same result again after the answer."),
+            "{}",
+            w.question
+        );
+        assert_eq!(again.attempts.get(GREEN).copied().unwrap_or(0), 0);
+        assert!(again.refusals.is_empty());
     }
 
     /// Tamma's check of the files found no guarded file that differs from red's record, though
