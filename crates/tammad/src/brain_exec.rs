@@ -1397,6 +1397,23 @@ Return a JSON object with:
         }
     }
 
+    /// [`Self::guard_tests`] before the checks, which pass on a weakened test. The repairer
+    /// reads why nothing ran.
+    fn guard_before_checks(
+        &self,
+        ctx: &StepContext<'_>,
+        delivery: &mut Delivery,
+    ) -> Result<Option<GuardedTests>, Box<CallOutcome>> {
+        self.guard_tests(&ctx.directive.stage_id, delivery)
+            .inspect_err(|rejected| {
+                if let Some(note) = &delivery.refused_tests {
+                    if rejected.note.as_deref() == Some(EXISTING_TESTS_EDITED) {
+                        delivery.check_output = note.clone();
+                    }
+                }
+            })
+    }
+
     fn verify_gate(
         &self,
         ctx: &StepContext<'_>,
@@ -1415,6 +1432,12 @@ Return a JSON object with:
                 tamma_workflows::devruns::worktree_floors::worktree_fingerprint(git.as_ref(), root)
             {
                 if cache.covers(&fp, checks) {
+                    let output = Zeroizing::new(cache.output.as_bytes().to_vec());
+                    // The fingerprint is what `git status` lists, and an agent can keep a file
+                    // out of that.
+                    if let Err(rejected) = self.guard_before_checks(ctx, delivery) {
+                        return *rejected;
+                    }
                     let tests_req = checks
                         .iter()
                         .any(|c| matches!(c.as_str(), "test" | "tests"));
@@ -1423,7 +1446,7 @@ Return a JSON object with:
                         status: CallStatus::Succeeded,
                         artifacts: vec![Artifact {
                             kind: DocumentKind::TestReport,
-                            bytes: Zeroizing::new(cache.output.as_bytes().to_vec()),
+                            bytes: output,
                             summary: "verification gate results (cached, worktree unchanged)"
                                 .into(),
                         }],
@@ -1449,15 +1472,10 @@ Return a JSON object with:
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
-        // Before the checks: they pass on a weakened test. The repairer reads why nothing ran.
-        if let Err(rejected) = self.guard_tests(&ctx.directive.stage_id, delivery) {
-            if let Some(note) = &delivery.refused_tests {
-                if rejected.note.as_deref() == Some(EXISTING_TESTS_EDITED) {
-                    delivery.check_output = note.clone();
-                }
-            }
-            return *rejected;
-        }
+        let guarded = match self.guard_before_checks(ctx, delivery) {
+            Ok(guarded) => guarded,
+            Err(rejected) => return *rejected,
+        };
         let verify_git = tamma_git::Git::system().ok();
         let fp_before = tamma_workflows::devruns::worktree_floors::worktree_fingerprint(
             verify_git.as_ref(),
@@ -1466,13 +1484,10 @@ Return a JSON object with:
         // With a recorded change, the checks run on that commit. Without one (a checks-only
         // playbook, or one like Lite `issue-to-pr` whose implement stage never commits), they
         // run on the worktree as it is, and its tree is recorded below for a later delivery.
-        let checkout_tree = || {
-            self.workflows
-                .upgrade()
-                .zip(self.workflow.as_ref())
-                .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
-        };
-        let tree_before = delivery.change.is_none().then(checkout_tree).flatten();
+        // It is the tree the existing-test guard compared, never a second look.
+        let tree_before = guarded
+            .and_then(|g| g.tree)
+            .filter(|_| delivery.change.is_none());
         // What a check may run, read-only, as the step's own shell calls are read. It reads
         // tammad's own environment (no `inherited_env`), on purpose: a check runs from an
         // emptied environment that gets only some of tammad's variables back (`PATH`, `HOME`, the

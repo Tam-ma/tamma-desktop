@@ -11,9 +11,13 @@
 //! the worktree records (what ships). A test change the test-first coding run's `red_review`
 //! approved is accepted, at exactly the content it approved.
 //!
-//! **A refused file is put back** from the base, or from its approved version, after the whole
-//! worktree was kept as a pinned checkpoint. A Rust source file that holds its tests beside
-//! product code is left as it is, still refused: putting it back would undo the product code.
+//! **A refused test file is put back** from the base, or from its approved version, after the
+//! whole worktree was kept as a pinned checkpoint. Left as they are, still refused:
+//! * a file outside the test folders (a source file with tests inside it, a module tests
+//!   import): putting it back could undo product code;
+//! * a file the base branch itself changed since the recorded base, in a commit `HEAD` holds:
+//!   putting it back would undo that change. Tamma's next sync records that commit, and the
+//!   base branch's version is then accepted.
 //!
 //! **When the worktree's protected git settings changed** since it was made (a first `npm install`
 //! with husky sets `core.hooksPath`), Tamma's guarded git refuses it. The files on disk are still
@@ -23,7 +27,9 @@
 //! The comparison and the restore are the coding runs' own (`devruns::tracked_guard`). Nothing here
 //! goes to the server: the caller sends a closed code, and names stay on this computer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::devruns::store;
 use crate::devruns::tracked_guard::{self, TrackedFileChange};
@@ -77,6 +83,9 @@ pub struct RefusedTests {
     pub restored: Vec<String>,
     /// The files still edited: Tamma could not put them back, or left them to the agent.
     pub left: Vec<String>,
+    /// The files that hold the base branch's own newer version, from a commit Tamma did not
+    /// record. Nobody should undo those.
+    pub upstream: Vec<String>,
     /// The checkpoint that holds the worktree as it was, when files were put back.
     pub kept: Option<String>,
 }
@@ -95,6 +104,13 @@ existing tests as they are and make the code pass them; put new checks in new te
         if !self.left.is_empty() {
             out.push_str("\nStill edited, and refused until you undo the test change yourself: ");
             out.push_str(&self.left.join(", "));
+        }
+        if !self.upstream.is_empty() {
+            out.push_str(
+                "\nThese hold the base branch's newer version. Leave them as they are: they are \
+accepted once Tamma itself has synced this branch with its base branch: ",
+            );
+            out.push_str(&self.upstream.join(", "));
         }
         out.push_str("\nWhat was refused: ");
         out.extend(self.detail.chars().take(MAX_DETAIL));
@@ -237,6 +253,46 @@ impl Workflows {
     }
 }
 
+/// The existing tests and test helpers of the last few base commits. A commit's never change.
+static TESTS_OF_BASE: LazyLock<Mutex<Vec<BaseTests>>> = LazyLock::new(Mutex::default);
+
+/// A base commit, and its test files and helpers.
+type BaseTests = (String, Arc<Vec<String>>);
+
+const MAX_BASES: usize = 16;
+
+fn tests_of_base(c: &Compared<'_>) -> std::result::Result<Arc<Vec<String>>, String> {
+    let known = |all: &[BaseTests]| {
+        all.iter()
+            .find(|(base, _)| *base == c.base)
+            .map(|(_, paths)| paths.clone())
+    };
+    let lock = || {
+        TESTS_OF_BASE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(paths) = known(&lock()) {
+        return Ok(paths);
+    }
+    let (paths, _) = tracked_guard::base_tracked_test_and_helper_files(
+        Some(&c.git),
+        &c.root,
+        &c.base,
+        &[],
+        &[],
+    )?;
+    let paths = Arc::new(paths);
+    let mut all = lock();
+    if known(&all).is_none() {
+        if all.len() >= MAX_BASES {
+            all.remove(0);
+        }
+        all.push((c.base.clone(), paths.clone()));
+    }
+    Ok(paths)
+}
+
 /// The refused edits, by path, and the approved versions their files go back to.
 struct Found {
     edits: Vec<TrackedFileChange>,
@@ -248,13 +304,7 @@ fn find(
     approved: &Approved,
     tree: Option<&str>,
 ) -> std::result::Result<Found, String> {
-    let (tracked, _) = tracked_guard::base_tracked_test_and_helper_files(
-        Some(&c.git),
-        &c.root,
-        &c.base,
-        &[],
-        &[],
-    )?;
+    let tracked = tests_of_base(c)?;
     let edited = |snapshot: &[(String, Option<String>)], paths: &[String]| {
         let mut edits = tracked_guard::find_base_tracked_edits(
             Some(&c.git),
@@ -331,23 +381,50 @@ fn put_back(c: &Compared<'_>, wf: &WorkflowRow, found: &Found) -> RefusedTests {
         .collect::<Vec<_>>()
         .join("; ");
     let refused: Vec<String> = found.edits.iter().map(|e| e.path.clone()).collect();
-    // A `.rs` file outside the test folders is refused for the tests inside it.
-    let (mine, product): (Vec<String>, Vec<String>) = refused
+    let nothing_put_back = |left: Vec<String>, upstream: Vec<String>| RefusedTests {
+        detail: detail.clone(),
+        restored: Vec::new(),
+        left,
+        upstream,
+        kept: None,
+    };
+    // Without the guarded git no copy can be made and nothing may be written.
+    if !c.guarded {
+        return nothing_put_back(refused, Vec::new());
+    }
+    let newer = match base_branch_changed(c, &refused) {
+        Ok(newer) => newer,
+        Err(why) => {
+            tracing::warn!(%why, "the base branch could not be read: nothing was put back");
+            return nothing_put_back(refused, Vec::new());
+        }
+    };
+    let upstream: Vec<String> = newer
+        .iter()
+        .filter(|(_, same)| **same)
+        .map(|(path, _)| path.clone())
+        .collect();
+    // A file outside the test folders is refused for the tests inside it, or because tests
+    // import it. It can hold product code either way.
+    let (mine, left): (Vec<String>, Vec<String>) = refused
+        .iter()
+        .filter(|p| !upstream.contains(p))
+        .cloned()
+        .partition(|p| trusted::is_test_path(p) && !newer.contains_key(p));
+    // A file that is right on disk and was only dropped from the index is not written: it may
+    // hold new tests. Only its index entry goes back.
+    let (index_only, edited): (Vec<String>, Vec<String>) = mine
         .iter()
         .cloned()
-        .partition(|p| trusted::is_test_path(p) || !p.ends_with(".rs"));
-    // Without the guarded git no copy can be made and nothing may be written.
-    let kept = (c.guarded && !mine.is_empty())
-        .then(|| keep(c, wf, found, &mine))
-        .flatten();
-    if kept.is_none() {
+        .partition(|p| already_right(c, found, p));
+    let kept = (!edited.is_empty()).then(|| keep(c, wf, &edited)).flatten();
+    if !edited.is_empty() && kept.is_none() {
         // Nothing is overwritten without its copy.
-        return RefusedTests {
-            detail,
-            restored: Vec::new(),
-            left: refused,
-            kept: None,
-        };
+        let left = refused
+            .into_iter()
+            .filter(|p| !upstream.contains(p))
+            .collect();
+        return nothing_put_back(left, upstream);
     }
     tracked_guard::restore_paths_from_baseline(
         Some(&c.git),
@@ -355,55 +432,131 @@ fn put_back(c: &Compared<'_>, wf: &WorkflowRow, found: &Found) -> RefusedTests {
         &c.base,
         &found.approved,
         false,
-        &mine,
+        &edited,
     );
-    restore_index(c, &mine);
-    // What the disk holds now decides, not what the restore reported: a file that was only
-    // dropped from the index was already right on disk.
-    let still: BTreeSet<String> = match tracked_guard::find_base_tracked_edits(
-        Some(&c.git),
-        &c.root,
-        &c.base,
-        &found.approved,
-        false,
-        &mine,
-    ) {
-        Ok(edits) => edits.into_iter().map(|e| e.path).collect(),
-        Err(_) => mine.iter().cloned().collect(),
-    };
-    let (mut left, restored): (Vec<String>, Vec<String>) =
-        mine.into_iter().partition(|p| still.contains(p));
-    left.extend(product);
+    if !mine.is_empty() {
+        restore_index(c, &mine);
+    }
+    // What the disk holds now decides, not what the restore reported.
+    let (mut restored, still): (Vec<String>, Vec<String>) =
+        edited.into_iter().partition(|p| already_right(c, found, p));
+    restored.extend(index_only);
+    let mut left = left;
+    left.extend(still);
     RefusedTests {
         detail,
         restored,
         left,
+        upstream,
         kept,
     }
 }
 
+/// The `paths` the base branch itself changed after the recorded base, in a commit `HEAD` holds
+/// (the agent merged it, or an older version of Tamma synced it), each with whether the file on
+/// disk is that newer version. Putting one back would undo the base branch's own change.
+fn base_branch_changed(
+    c: &Compared<'_>,
+    paths: &[String],
+) -> std::result::Result<BTreeMap<String, bool>, String> {
+    let mut out = BTreeMap::new();
+    let base_tree = tracked_guard::ls_tree_base_entries(&c.git, &c.root, &c.base)?;
+    for held in
+        c.ws.held_base_commits(&c.git, &c.rec)
+            .map_err(|e| e.to_string())?
+    {
+        let older = c.git.is_ancestor(&c.root, &held, &c.base);
+        if older.map_err(|e| e.to_string())? {
+            continue;
+        }
+        let tree = tracked_guard::ls_tree_base_entries(&c.git, &c.root, &held)?;
+        for path in paths {
+            if tree.get(path) == base_tree.get(path) {
+                continue;
+            }
+            let same = if tree.contains_key(path) {
+                let only = std::slice::from_ref(path);
+                tracked_guard::find_base_tracked_edits(
+                    Some(&c.git),
+                    &c.root,
+                    &held,
+                    &[],
+                    false,
+                    only,
+                )?
+                .is_empty()
+            } else {
+                trusted::contained_file(&c.root, path).is_some_and(|full| is_missing(&full))
+            };
+            *out.entry(path.clone()).or_insert(false) |= same;
+        }
+    }
+    Ok(out)
+}
+
+fn is_missing(full: &Path) -> bool {
+    std::fs::symlink_metadata(full).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Keeps the worktree as a pinned checkpoint, so a refused edit can be read or taken back.
 /// `None` when that failed, or when the checkpoint does not hold one of `paths` as it is on disk
-/// (an ignored file is not in it).
-fn keep(c: &Compared<'_>, wf: &WorkflowRow, found: &Found, paths: &[String]) -> Option<String> {
-    let turn = format!("{KEPT_TURN}{}", uuid::Uuid::now_v7());
-    let cp =
-        c.ws.checkpoint_begin(&c.rec.worktree_id, &wf.workflow_id, &turn)
-            .and_then(|cp| c.ws.checkpoint_end(&cp.checkpoint_id))
-            .map_err(|e| tracing::warn!(error = %e, "could not keep a refused test edit"))
-            .ok()?;
-    let held = tracked_guard::ls_tree_base_entries(&c.git, &c.root, &cp.before.tree).ok()?;
-    let all_held = paths.iter().all(|p| {
-        held.contains_key(p)
-            || trusted::contained_file(&c.root, p)
-                .is_some_and(|full| std::fs::symlink_metadata(full).is_err())
-            || already_right(c, found, p)
+/// (an ignored file is not in it). A worktree that was kept before, exactly as it is now, is not
+/// kept again.
+fn keep(c: &Compared<'_>, wf: &WorkflowRow, paths: &[String]) -> Option<String> {
+    let tree = c.ws.snapshot_with_git(&c.git, &c.root).ok()?.tree;
+    let earlier = c.ws.checkpoints(&c.rec.worktree_id).into_iter().find(|cp| {
+        cp.after.is_some() && cp.turn_id.starts_with(KEPT_TURN) && cp.before.tree == tree
     });
-    if !all_held {
+    let cp = match earlier {
+        Some(cp) => cp,
+        None => {
+            let turn = format!("{KEPT_TURN}{}", uuid::Uuid::now_v7());
+            c.ws.checkpoint_begin(&c.rec.worktree_id, &wf.workflow_id, &turn)
+                .and_then(|cp| c.ws.checkpoint_end(&cp.checkpoint_id))
+                .map_err(|e| tracing::warn!(error = %e, "could not keep a refused test edit"))
+                .ok()?
+        }
+    };
+    let held = tracked_guard::ls_tree_base_entries(&c.git, &c.root, &cp.before.tree).ok()?;
+    if !paths.iter().all(|p| holds(c, &held, p)) {
         tracing::warn!("a refused test edit is not in its checkpoint: nothing was put back");
         return None;
     }
     Some(cp.checkpoint_id)
+}
+
+/// Whether the kept tree `held` has `path` with the content it has on disk.
+fn holds(c: &Compared<'_>, held: &BTreeMap<String, (String, String)>, path: &str) -> bool {
+    let Some(full) = trusted::contained_file(&c.root, path) else {
+        return false;
+    };
+    if is_missing(&full) {
+        return true;
+    }
+    let Some((mode, oid)) = held.get(path) else {
+        return false;
+    };
+    let read = |args: &[&str]| {
+        c.git
+            .cmd(&c.root)
+            .args(args.iter().copied())
+            .run_allow_fail()
+            .ok()
+            .filter(|out| out.success())
+            .map(|out| out.stdout)
+    };
+    if trusted::is_symlink(&full) {
+        return mode == "120000"
+            && std::fs::read_link(&full).is_ok_and(|target| {
+                read(&["cat-file", "blob", oid])
+                    .is_some_and(|blob| blob == target.to_string_lossy().as_bytes())
+            });
+    }
+    // Line endings as the snapshot records them.
+    mode != "120000"
+        && full.is_file()
+        && read(&["hash-object", "--", path])
+            .is_some_and(|now| String::from_utf8_lossy(&now).trim() == oid)
 }
 
 /// Whether the file on disk needs no restore (it was only dropped from the index).

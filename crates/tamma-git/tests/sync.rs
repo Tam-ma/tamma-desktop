@@ -318,6 +318,93 @@ fn the_effective_base_is_read_when_the_guarded_git_is_refused() {
     assert!(ws.effective_base(&rec).is_err());
 }
 
+fn worktree(ws: &Workspace, repo: PathBuf, workflow: &str) -> tamma_git::WorktreeRecord {
+    ws.create(&CreateRequest {
+        repo_path: repo,
+        workflow_id: workflow.into(),
+        base_ref: "refs/heads/main".into(),
+        mode: CheckoutMode::Branch,
+        start_from_origin: false,
+    })
+    .unwrap()
+}
+
+/// `HEAD` already holds the base's newest commit (the agent merged it, or an older version of
+/// Tamma synced it): the sync changes nothing and records it.
+#[test]
+fn a_sync_with_nothing_to_merge_records_the_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = worktree(&ws, repo, "wf-up-to-date");
+    push_commit_to_origin(tmp.path(), &bare, "base.txt", "new\n", "base update");
+    git(&rec.worktree_path, &["fetch", "origin"]);
+    git(&rec.worktree_path, &["merge", "origin/main"]);
+    let tip = git(&rec.worktree_path, &["rev-parse", "origin/main"]);
+    assert_eq!(ws.effective_base(&rec).unwrap(), rec.resolved_base_oid);
+    let held = |rec: &tamma_git::WorktreeRecord| {
+        let (git, _) = ws.comparison_git(rec).unwrap();
+        ws.held_base_commits(&git, rec).unwrap()
+    };
+    assert!(held(&rec).contains(&tip));
+
+    for _ in 0..2 {
+        assert!(matches!(
+            ws.sync_branch(&rec.worktree_id).unwrap(),
+            BranchSyncOutcome::Synced { changed: false, .. }
+        ));
+        let now = ws.get(&rec.worktree_id).unwrap();
+        assert_eq!(ws.effective_base(&now).unwrap(), tip);
+        assert_eq!(now.synced_base_oids.len(), 1, "recorded once");
+    }
+}
+
+/// With a remote, only what was just fetched from it is recorded: a local base branch that is
+/// ahead is merged, and a remote that cannot be reached leaves the base where it was.
+#[test]
+fn with_a_remote_only_a_fetched_commit_becomes_the_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = worktree(&ws, repo.clone(), "wf-local-ahead");
+    let base = || {
+        ws.effective_base(&ws.get(&rec.worktree_id).unwrap())
+            .unwrap()
+    };
+    std::fs::write(repo.join("local.txt"), "local only\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "local only"]);
+    assert!(matches!(
+        ws.sync_branch(&rec.worktree_id).unwrap(),
+        BranchSyncOutcome::Synced { changed: true, .. }
+    ));
+    assert!(rec.worktree_path.join("local.txt").is_file());
+    assert_eq!(base(), rec.resolved_base_oid);
+
+    push_commit_to_origin(tmp.path(), &bare, "base.txt", "new\n", "base update");
+    git(&repo, &["fetch", "origin"]);
+    std::fs::rename(&bare, tmp.path().join("gone.git")).unwrap();
+    assert!(matches!(
+        ws.sync_branch(&rec.worktree_id).unwrap(),
+        BranchSyncOutcome::Synced { changed: true, .. }
+    ));
+    assert_eq!(base(), rec.resolved_base_oid, "nothing was fetched");
+    std::fs::rename(tmp.path().join("gone.git"), &bare).unwrap();
+    ws.sync_branch(&rec.worktree_id).unwrap();
+    assert_eq!(base(), git(&repo, &["rev-parse", "origin/main"]));
+}
+
+/// A recorded commit git pruned does not take the base with it.
+#[test]
+fn a_synced_commit_that_is_gone_is_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _bare) = init_repo_with_origin(tmp.path());
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let mut rec = worktree(&ws, repo, "wf-pruned");
+    rec.synced_base_oids = vec!["0123456789".repeat(4)];
+    assert_eq!(ws.effective_base(&rec).unwrap(), rec.resolved_base_oid);
+}
+
 /// A merge that stopped on a conflict brought nothing in.
 #[test]
 fn a_sync_that_conflicts_does_not_move_the_effective_base() {

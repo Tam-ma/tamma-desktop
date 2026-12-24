@@ -553,17 +553,163 @@ async fn a_test_change_from_a_sync_is_accepted_and_the_runs_own_edit_of_it_is_no
     assert_eq!(r.delivered_test(), UPSTREAM_TEST);
 }
 
-/// An upstream commit the agent merges by itself was recorded by nobody: it is not the base.
+/// An upstream commit the agent merges by itself was recorded by nobody: it is not the base, so
+/// its test change is refused. It is the base branch's own work, so it is not undone either, and
+/// Tamma's next sync accepts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_base_the_agent_merges_by_itself_is_not_accepted() {
+async fn a_base_the_agent_merges_by_itself_is_refused_and_not_undone() {
     let r = run().await;
-    std::fs::write(r.repo.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "upstream"]);
     let out = r.write_step(|wt| {
         git(wt, &["merge", "-q", "main"]);
     });
     assert_eq!(status_and_note(&out), REFUSED);
-    assert_eq!(r.test_on_disk(), BASE_TEST);
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+    let told = r.exec.delivery.lock().unwrap().refused_tests.clone();
+    assert!(told.is_some_and(|note| note.contains("Leave them as they are")));
+    assert_eq!(status_and_note(&r.verify()), REFUSED);
+
+    let sync = r.git_action("sync");
+    assert_eq!(
+        (sync.status, sync.changed),
+        (CallStatus::Succeeded, Some(false))
+    );
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(r.delivered_test(), UPSTREAM_TEST);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+    // From here the newer version is what an edit goes back to.
+    r.refused_edit();
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+}
+
+/// A worktree an older version of Tamma synced holds the merge and no record of it. A test the
+/// base branch changed there never goes back to before that sync, not even when it was weakened
+/// since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_an_older_version_did_not_record_is_never_undone() {
+    let mut r = run().await;
+    std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+    git(&r.repo, &["commit", "-q", "-a", "-m", "upstream"]);
+    git(&r.wt, &["merge", "-q", "main"]);
+    // The base branch moved on since.
+    std::fs::write(r.repo.join("notes.txt"), "more\n").unwrap();
+    git(&r.repo, &["add", "-A"]);
+    git(&r.repo, &["commit", "-q", "-m", "later"]);
+    r.restart();
+    assert_eq!(status_and_note(&r.git_action("commit")), REFUSED);
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+    let weaken = |wt: &Path| std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    assert_eq!(status_and_note(&r.write_step(weaken)), REFUSED);
+    assert_eq!(r.test_on_disk(), WEAKENED_TEST);
+
+    git(&r.wt, &["checkout", "-q", "HEAD", "--", TEST_FILE]);
+    assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+    assert_eq!(status_and_note(&r.write_step(|_| {})), DONE);
+}
+
+impl Run {
+    /// Gives the project a remote whose `main` is the base branch.
+    fn add_remote(&self) -> tempfile::TempDir {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let url = remote.path().to_string_lossy().into_owned();
+        git(&self.repo, &["remote", "add", "origin", &url]);
+        git(&self.repo, &["push", "-q", "-u", "origin", "main"]);
+        remote
+    }
+
+    /// Someone pushes a commit with `text` as the project's test.
+    fn push_upstream(&self, remote: &Path, text: &str) {
+        let clone = tempfile::tempdir().unwrap();
+        let url = remote.to_string_lossy().into_owned();
+        git(clone.path(), &["clone", "-q", &url, "."]);
+        for (key, value) in [
+            ("user.name", "Upstream"),
+            ("user.email", "upstream@example.invalid"),
+            ("core.autocrlf", "false"),
+        ] {
+            git(clone.path(), &["config", key, value]);
+        }
+        std::fs::write(clone.path().join(TEST_FILE), text).unwrap();
+        git(clone.path(), &["commit", "-q", "-a", "-m", "upstream"]);
+        git(clone.path(), &["push", "-q", "origin", "main"]);
+    }
+
+    /// How many copies of the worktree Tamma kept before it put files back.
+    fn kept_count(&self) -> usize {
+        git(
+            &self.wt,
+            &["for-each-ref", "--format=%(refname)", "refs/tamma/cp/"],
+        )
+        .lines()
+        .filter(|name| name.ends_with("/before"))
+        .count()
+    }
+}
+
+/// [`run`] on a project with a remote, made before the run's worktree was.
+async fn run_with_remote() -> (Run, tempfile::TempDir) {
+    let mut r = run().await;
+    let remote = r.add_remote();
+    // The remote is part of the settings a worktree is recorded with.
+    let mut row = r.exec.workflow.clone().unwrap();
+    row.workflow_id =
+        r.w.executor("acme/app#1187")
+            .workflow
+            .clone()
+            .unwrap()
+            .workflow_id;
+    r.wt = r.w.wf.cloud_worktree(&row).unwrap();
+    r.exec = r.executor(Some(row));
+    (r, remote)
+}
+
+/// With a remote: its new commits arrive by sync or by the agent's own merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_change_from_the_remote_is_accepted_once_tamma_synced() {
+    for agent_merges in [false, true] {
+        let (r, remote) = run_with_remote().await;
+        r.push_upstream(remote.path(), UPSTREAM_TEST);
+        if agent_merges {
+            let out = r.write_step(|wt| {
+                git(wt, &["fetch", "-q", "origin"]);
+                git(wt, &["merge", "-q", "origin/main"]);
+            });
+            assert_eq!(status_and_note(&out), REFUSED);
+            assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+        }
+        let sync = r.git_action("sync");
+        assert_eq!(
+            (sync.status, sync.changed),
+            (CallStatus::Succeeded, Some(!agent_merges))
+        );
+        assert_eq!(status_and_note(&r.edits_app()), DONE);
+        r.refused_edit();
+        assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+        assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+        assert_eq!(status_and_note(&r.verify()), DONE);
+    }
+}
+
+/// With a remote, a commit only the local base branch has is no base: an agent can move that
+/// branch. A sync still merges it; its test change is refused and not undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_the_local_base_branch_does_not_make_a_base() {
+    let (r, _remote) = run_with_remote().await;
+    let out = r.write_step(|wt| {
+        std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+        agent_commits(wt);
+        git(wt, &["update-ref", "refs/heads/main", "HEAD"]);
+    });
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+    assert_eq!(status_and_note(&r.write_step(|_| {})), REFUSED);
+    r.git_action("commit");
+    let verify = r.verify();
+    assert_eq!(status_and_note(&verify), REFUSED);
+    r.assert_weakened_test_does_not_ship(&verify);
 }
 
 /// A change the coding run's review approved passes at exactly the content it approved, and a
@@ -753,5 +899,157 @@ async fn a_worktree_that_cannot_be_read_is_blocked_with_its_base_known() {
         r.verify(),
     ] {
         assert_eq!(status_and_note(&out), (CallStatus::Blocked, GIT_FAILED));
+    }
+}
+
+/// Renamed, deleted, or a link to something else: the test the project had is gone, and it is
+/// put back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renamed_deleted_or_linked_test_is_put_back() {
+    type Edit = fn(&Path);
+    let mut edits: Vec<(&str, Edit)> = vec![
+        ("renamed", |wt| {
+            git(wt, &["mv", TEST_FILE, "test/other.test.js"]);
+        }),
+        ("deleted", |wt| {
+            std::fs::remove_file(wt.join(TEST_FILE)).unwrap();
+        }),
+    ];
+    #[cfg(unix)]
+    edits.push(("linked", |wt| {
+        std::fs::remove_file(wt.join(TEST_FILE)).unwrap();
+        std::os::unix::fs::symlink("../app.js", wt.join(TEST_FILE)).unwrap();
+    }));
+    edits.push(("deleted and committed", |wt| {
+        std::fs::remove_file(wt.join(TEST_FILE)).unwrap();
+        agent_commits(wt);
+    }));
+    for (how, edit) in edits {
+        let r = run().await;
+        assert_eq!(status_and_note(&r.write_step(edit)), REFUSED, "{how}");
+        assert!(!r.wt.join(TEST_FILE).is_symlink(), "{how}");
+        assert_eq!(r.test_on_disk(), BASE_TEST, "{how}");
+        assert_eq!(status_and_note(&r.git_action("commit")), DONE, "{how}");
+        assert_eq!(r.delivered_test(), BASE_TEST, "{how}");
+    }
+}
+
+/// A test helper, and a product barrel that exports it to the tests, count as test helpers.
+/// Outside the test folders they can be product code: refused, and left as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_helper_outside_the_test_folders_is_refused_and_left_alone() {
+    const EDITED: &str = "exports.sub = require('./app.js').sub;\nexports.same = () => true;\n";
+    let r = run_with(&[
+        ("test-helper.js", "exports.same = (a, b) => a === b;\n"),
+        (
+            "index.js",
+            "const { same } = require('./test-helper.js');\nexports.same = same;\n",
+        ),
+        (
+            "test/index.test.js",
+            "const { same } = require('../index.js');\ntest('same', () => { assert.ok(same(1, 1)); });\n",
+        ),
+    ])
+    .await;
+    let out = r.write_step(|wt| {
+        std::fs::write(wt.join("index.js"), EDITED).unwrap();
+        std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    });
+    assert_eq!(status_and_note(&out), REFUSED);
+    let barrel = || std::fs::read_to_string(r.wt.join("index.js")).unwrap();
+    assert_eq!(barrel(), EDITED);
+    assert_eq!(r.test_on_disk(), BASE_TEST, "the test file goes back");
+    assert_eq!(status_and_note(&r.git_action("commit")), REFUSED);
+    assert_eq!(barrel(), EDITED);
+}
+
+/// A copy cannot hold a file git ignores and does not track: it is not overwritten, and asking
+/// again makes no more copies of the same worktree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_no_copy_can_hold_is_left_and_copied_no_more_than_once() {
+    let r = run().await;
+    let out = r.write_step(|wt| {
+        std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+        std::fs::write(wt.join(".gitignore"), "test/\n").unwrap();
+        git(wt, &["rm", "-q", "--cached", TEST_FILE]);
+        agent_commits(wt);
+    });
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(r.test_on_disk(), WEAKENED_TEST);
+    let kept = r.kept_count();
+    for _ in 0..3 {
+        assert_eq!(status_and_note(&r.git_action("commit")), REFUSED);
+        assert_eq!(status_and_note(&r.verify()), REFUSED);
+    }
+    assert_eq!(r.kept_count(), kept);
+    assert_eq!(r.test_on_disk(), WEAKENED_TEST);
+}
+
+/// When the copy cannot be made, nothing is overwritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_copy_leaves_the_files_as_they_are() {
+    let r = run().await;
+    // A ref where the copies' folder goes: git can make none below it.
+    git(&r.repo, &["update-ref", "refs/tamma/cp", "HEAD"]);
+    let weaken = |wt: &Path| std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    assert_eq!(status_and_note(&r.write_step(weaken)), REFUSED);
+    assert_eq!(r.test_on_disk(), WEAKENED_TEST);
+    assert_eq!(status_and_note(&r.verify()), REFUSED);
+}
+
+/// A test dropped from the index only is not written: it may hold the agent's new tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_tests_in_a_file_dropped_from_the_index_are_kept() {
+    let r = run().await;
+    let more =
+        format!("{BASE_TEST}\ntest('adds zero', () => {{\n  assert.equal(add(0, 2), 2);\n}});\n");
+    let text = more.clone();
+    let out = r.write_step(move |wt| {
+        std::fs::write(wt.join(TEST_FILE), text).unwrap();
+        std::fs::write(wt.join(".gitignore"), "test/\n").unwrap();
+        git(wt, &["rm", "-q", "--cached", TEST_FILE]);
+    });
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(r.test_on_disk(), more);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(r.delivered_test(), more);
+}
+
+/// An approval is for the version of the test it was given on. When a sync brings another, the
+/// approved text is an edit again, and goes back to the synced one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_ends_when_a_sync_changes_the_test() {
+    const APPROVED: &str = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { add } = require('../app.js');\n\ntest('adds two numbers', () => {\n  assert.equal(add(2, 2), 4);\n});\n";
+    let r = run().await;
+    r.approve_test_change(APPROVED);
+    let approved = |wt: &Path| std::fs::write(wt.join(TEST_FILE), APPROVED).unwrap();
+    assert_eq!(status_and_note(&r.write_step(approved)), DONE);
+    std::fs::write(r.wt.join(TEST_FILE), BASE_TEST).unwrap();
+    std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+    git(&r.repo, &["commit", "-q", "-a", "-m", "upstream"]);
+    assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+    assert_eq!(status_and_note(&r.write_step(approved)), REFUSED);
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+}
+
+/// A verify that passed is reused while `git status` lists the same, and a file can be kept out
+/// of that list. The tests are compared all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_verify_still_compares_the_tests() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let r = run().await;
+        assert_eq!(status_and_note(&r.edits_app()), DONE, "{flag}");
+        assert_eq!(status_and_note(&r.verify()), DONE, "{flag}");
+        let reused = r.verify();
+        assert_eq!(status_and_note(&reused), DONE, "{flag}");
+        assert!(
+            reused.artifacts[0].summary.contains("cached"),
+            "{flag}: setup: the second verify is reused"
+        );
+        git(&r.wt, &["update-index", flag, TEST_FILE]);
+        std::fs::write(r.wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+        let verify = r.verify();
+        assert_eq!(status_and_note(&verify), REFUSED, "{flag}");
+        r.assert_weakened_test_does_not_ship(&verify);
     }
 }
