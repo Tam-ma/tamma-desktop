@@ -1,0 +1,1576 @@
+{
+ "source": "Tam-ma/flows brain/adr/1.1.0.json at 4c46dfc0dd2b3d5fc0cba7646f41dbca69e82a4a: tamma:catalogSpec without its texts (brief, acceptance_checks, human_approval_question)",
+ "spec": {
+  "workflow_id": "adr",
+  "max_steps": 500,
+  "hashes": [
+   "adr"
+  ],
+  "loops": {
+   "adr_rounds": {
+    "max": 3
+   },
+   "person": {},
+   "step_retries": {
+    "max": 2
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "state_request",
+    "title": "State the decision to record",
+    "role": "product_owner",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "state_request",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "state_request",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "gather_repo_facts",
+    "title": "Gather the repository facts for the decision",
+    "role": "researcher",
+    "kind": "work",
+    "sub_flow": {
+     "workflow_id": "gather-repo-facts",
+     "version": "1.0.0",
+     "inputs": {
+      "focus": "the decision records folder, its template and numbering, the architecture docs, and the code, configuration and dependencies the decision affects"
+     },
+     "reads_stages": [
+      "state_request"
+     ]
+    },
+    "routes": {
+     "completed": "next",
+     "escalated": {
+      "ask": {
+       "timeout": "none",
+       "reason": "child_not_completed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "halted": {
+      "ask": {
+       "timeout": "none",
+       "reason": "child_not_completed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "step_failed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "check_worktree",
+    "title": "Check the worktree before changing it",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "result": [
+     "clean",
+     "dirty"
+    ],
+    "output": {
+     "report": {
+      "worktree": {
+       "enum": [
+        "clean",
+        "dirty"
+       ]
+      }
+     },
+     "result_from": "worktree"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "check_worktree",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "check_worktree",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "clean": "next",
+     "dirty": {
+      "ask": {
+       "timeout": "none",
+       "reason": "worktree_has_changes",
+       "choices": {
+        "recheck": {
+         "goto": "check_worktree",
+         "loop": "person"
+        },
+        "stop": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "find_related_adrs",
+    "title": "Find the decisions already recorded",
+    "role": "architect",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob",
+     "git_read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "gather_repo_facts"
+    ],
+    "result": [
+     "new",
+     "exists"
+    ],
+    "output": {
+     "report": {
+      "need": {
+       "enum": [
+        "new",
+        "exists"
+       ]
+      }
+     },
+     "result_from": "need"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "find_related_adrs",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "find_related_adrs",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "new": {
+      "goto": "draft_adr"
+     },
+     "exists": {
+      "goto": "report"
+     }
+    }
+   },
+   {
+    "stage_id": "check_redraft",
+    "title": "Check the worktree is as the run left it",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "check_worktree",
+     "snapshot_draft",
+     "mark_accepted"
+    ],
+    "result": [
+     "as_left",
+     "changed"
+    ],
+    "output": {
+     "report": {
+      "worktree": {
+       "enum": [
+        "as_left",
+        "changed"
+       ]
+      }
+     },
+     "result_from": "worktree"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "check_redraft",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "check_redraft",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "as_left": {
+      "goto": "draft_adr"
+     },
+     "changed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "worktree_changed",
+       "choices": {
+        "resolved_it": {
+         "goto": "check_redraft",
+         "loop": "person"
+        },
+        "stop": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "draft_adr",
+    "title": "Draft the decision record",
+    "role": "architect",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob",
+     "git_read",
+     "edit",
+     "write"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "gather_repo_facts",
+     "find_related_adrs",
+     "review_adr",
+     "check_citations",
+     "mark_accepted",
+     "snapshot_draft"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "step_failed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "snapshot_draft",
+    "title": "Record the worktree as the draft left it",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "draft_adr"
+    ],
+    "result": [
+     "only_record",
+     "extra_files"
+    ],
+    "output": {
+     "report": {
+      "scope": {
+       "enum": [
+        "only_record",
+        "extra_files"
+       ]
+      }
+     },
+     "result_from": "scope"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "snapshot_draft",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "snapshot_draft",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "only_record": "next",
+     "extra_files": {
+      "ask": {
+       "timeout": "none",
+       "reason": "files_beyond_the_record",
+       "choices": {
+        "recheck": {
+         "goto": "snapshot_draft",
+         "loop": "person"
+        },
+        "stop": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "review_adr",
+    "title": "Review the decision record",
+    "role": "reviewer",
+    "kind": "review_vote",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "review_approved",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "find_related_adrs",
+     "draft_adr"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "review_adr",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "review_adr",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "pass": "next",
+     "revise": {
+      "goto": "check_redraft",
+      "loop": "adr_rounds",
+      "else": {
+       "ask": {
+        "timeout": "none",
+        "reason": "loop_limit",
+        "choices": {
+         "retry": {
+          "goto": "check_redraft",
+          "loop": "person",
+          "reset": [
+           "adr_rounds"
+          ]
+         },
+         "report": {
+          "goto": "report"
+         },
+         "abort": "escalate"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "verify_citations",
+    "title": "Verify every cited fact",
+    "role": "researcher",
+    "kind": "work",
+    "sub_flow": {
+     "workflow_id": "verify-citations",
+     "version": "1.0.0",
+     "inputs": {
+      "evidence": "gather_repo_facts, find_related_adrs, draft_adr"
+     },
+     "reads_stages": [
+      "gather_repo_facts",
+      "find_related_adrs",
+      "draft_adr"
+     ]
+    },
+    "routes": {
+     "completed": "next",
+     "escalated": {
+      "ask": {
+       "timeout": "none",
+       "reason": "child_not_completed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "halted": {
+      "ask": {
+       "timeout": "none",
+       "reason": "child_not_completed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "step_failed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "check_citations",
+    "title": "Check the record's own claims held",
+    "role": "reviewer",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "verify_citations",
+     "draft_adr"
+    ],
+    "result": [
+     "hold",
+     "fix"
+    ],
+    "output": {
+     "report": {
+      "claims": {
+       "enum": [
+        "hold",
+        "fix"
+       ]
+      }
+     },
+     "result_from": "claims"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "check_citations",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "check_citations",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "hold": "next",
+     "fix": {
+      "goto": "check_redraft",
+      "loop": "adr_rounds",
+      "else": {
+       "ask": {
+        "timeout": "none",
+        "reason": "loop_limit",
+        "choices": {
+         "retry": {
+          "goto": "check_redraft",
+          "loop": "person",
+          "reset": [
+           "adr_rounds"
+          ]
+         },
+         "report": {
+          "goto": "report"
+         },
+         "abort": "escalate"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "record_change",
+    "title": "Record the exact decision record for approval",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "hash": {
+     "lock": "adr"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "record_change",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "record_change",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "accept_adr",
+    "title": "Decide the record's status",
+    "role": "orchestrator",
+    "kind": "gate",
+    "human_approval_action": "doc.accept.design",
+    "timeout": "none",
+    "choices": {
+     "accept": "Accept it",
+     "propose": "Open it as Proposed",
+     "change": "Change it",
+     "stop": "Stop"
+    },
+    "routes": {
+     "accept": "next",
+     "propose": {
+      "goto": "check_proposed"
+     },
+     "change": {
+      "goto": "check_redraft",
+      "loop": "person"
+     },
+     "stop": {
+      "goto": "report"
+     }
+    },
+    "max_retries": 0,
+    "binds": "adr"
+   },
+   {
+    "stage_id": "mark_accepted",
+    "title": "Mark the record Accepted",
+    "role": "tech_writer",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read",
+     "edit"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "draft_adr",
+     "snapshot_draft"
+    ],
+    "hash": {
+     "match": "adr"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "step_failed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "hash_changed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "adr_changed_after_approval",
+       "choices": {
+        "again": {
+         "goto": "check_redraft",
+         "loop": "person"
+        },
+        "stop": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "check_accepted",
+    "title": "Check the change is the approved one",
+    "role": "reviewer",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "check_worktree",
+     "record_change",
+     "draft_adr",
+     "mark_accepted"
+    ],
+    "result": [
+     "yes",
+     "no"
+    ],
+    "output": {
+     "report": {
+      "same": {
+       "enum": [
+        "yes",
+        "no"
+       ]
+      }
+     },
+     "result_from": "same"
+    },
+    "hash": {
+     "match": "adr"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "check_accepted",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "check_accepted",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "yes": {
+      "goto": "commit_adr"
+     },
+     "no": {
+      "goto": "check_redraft",
+      "loop": "adr_rounds",
+      "else": {
+       "ask": {
+        "timeout": "none",
+        "reason": "loop_limit",
+        "choices": {
+         "retry": {
+          "goto": "check_redraft",
+          "loop": "person",
+          "reset": [
+           "adr_rounds"
+          ]
+         },
+         "report": {
+          "goto": "report"
+         },
+         "abort": "escalate"
+        }
+       }
+      }
+     },
+     "hash_changed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "adr_changed_after_approval",
+       "choices": {
+        "again": {
+         "goto": "check_redraft",
+         "loop": "person"
+        },
+        "stop": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "check_proposed",
+    "title": "Check the change is the approved one",
+    "role": "reviewer",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "check_worktree",
+     "record_change"
+    ],
+    "result": [
+     "yes",
+     "no"
+    ],
+    "output": {
+     "report": {
+      "same": {
+       "enum": [
+        "yes",
+        "no"
+       ]
+      }
+     },
+     "result_from": "same"
+    },
+    "hash": {
+     "match": "adr"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "check_proposed",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "check_proposed",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "yes": "next",
+     "no": {
+      "goto": "check_redraft",
+      "loop": "adr_rounds",
+      "else": {
+       "ask": {
+        "timeout": "none",
+        "reason": "loop_limit",
+        "choices": {
+         "retry": {
+          "goto": "check_redraft",
+          "loop": "person",
+          "reset": [
+           "adr_rounds"
+          ]
+         },
+         "report": {
+          "goto": "report"
+         },
+         "abort": "escalate"
+        }
+       }
+      }
+     },
+     "hash_changed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "adr_changed_after_approval",
+       "choices": {
+        "again": {
+         "goto": "check_redraft",
+         "loop": "person"
+        },
+        "stop": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "commit_adr",
+    "title": "Commit the decision record",
+    "role": "orchestrator",
+    "kind": "bookkeeping",
+    "recommended_tier": "fast",
+    "max_retries": 0,
+    "call": {
+     "type": "git_action",
+     "key": "commit"
+    },
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "step_failed",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "push_branch",
+    "title": "Push the branch",
+    "role": "orchestrator",
+    "kind": "bookkeeping",
+    "recommended_tier": "fast",
+    "max_retries": 0,
+    "call": {
+     "type": "git_action",
+     "key": "push"
+    },
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "goto": "check_remote"
+     },
+     "denied": {
+      "goto": "report_not_delivered"
+     }
+    }
+   },
+   {
+    "stage_id": "check_remote",
+    "title": "Check the remote branch has the commit",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "push_branch"
+    ],
+    "result": [
+     "pushed",
+     "not_pushed"
+    ],
+    "output": {
+     "report": {
+      "remote": {
+       "enum": [
+        "pushed",
+        "not_pushed"
+       ]
+      }
+     },
+     "result_from": "remote"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "check_remote",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "check_remote",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "pushed": "next",
+     "not_pushed": {
+      "ask": {
+       "timeout": "none",
+       "reason": "not_pushed",
+       "choices": {
+        "push_again": {
+         "goto": "push_branch",
+         "loop": "person"
+        },
+        "report": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "open_pr",
+    "title": "Open the pull request",
+    "role": "orchestrator",
+    "kind": "bookkeeping",
+    "recommended_tier": "fast",
+    "max_retries": 0,
+    "call": {
+     "type": "git_action",
+     "key": "open_pull_request"
+    },
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "goto": "confirm_delivery"
+     },
+     "denied": {
+      "goto": "report_not_delivered"
+     }
+    }
+   },
+   {
+    "stage_id": "confirm_delivery",
+    "title": "Confirm the pull request on the forge",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read",
+     "forge_read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "push_branch",
+     "check_remote",
+     "open_pr"
+    ],
+    "result": [
+     "open",
+     "missing"
+    ],
+    "output": {
+     "report": {
+      "pr": {
+       "enum": [
+        "open",
+        "missing"
+       ]
+      }
+     },
+     "result_from": "pr"
+    },
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "confirm_delivery",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "confirm_delivery",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "report": {
+         "goto": "report"
+        },
+        "abort": "escalate"
+       }
+      }
+     },
+     "open": "next",
+     "missing": {
+      "ask": {
+       "timeout": "none",
+       "reason": "pull_request_missing",
+       "choices": {
+        "open_again": {
+         "goto": "open_pr",
+         "loop": "person"
+        },
+        "report": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "report",
+    "title": "Report what was done and what is left",
+    "role": "tech_writer",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "find_related_adrs",
+     "draft_adr",
+     "check_redraft",
+     "check_citations",
+     "mark_accepted",
+     "check_remote",
+     "confirm_delivery"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "timeout": "none",
+       "answers": "orchestrator",
+       "reason": "step_failed",
+       "choices": {
+        "retry": {
+         "goto": "report",
+         "loop": "step_retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "reason": "step_failed",
+           "choices": {
+            "retry": {
+             "goto": "report",
+             "loop": "person",
+             "reset": [
+              "step_retries"
+             ]
+            },
+            "abort": "escalate"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "reason": "action_denied",
+       "choices": {
+        "retry": "retry",
+        "abort": "escalate"
+       }
+      }
+     },
+     "pass": "complete"
+    }
+   },
+   {
+    "stage_id": "report_not_delivered",
+    "title": "Report that the decision record was not delivered",
+    "role": "tech_writer",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "fast",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "draft_adr",
+     "push_branch",
+     "mark_accepted"
+    ],
+    "only_on_fail": true
+   }
+  ]
+ }
+}

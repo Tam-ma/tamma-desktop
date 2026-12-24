@@ -14,13 +14,16 @@ use serde_json::{json, Value};
 use tamma_brain_client::client::RemoteWorkflowBrain;
 use tamma_brain_client::device::DeviceIdentity;
 use tamma_brain_client::driver::{
-    Artifact, CallOutcome, ExactCallExecutor, HumanAnswer, HumanWaits, PendingHuman,
-    RemoteRunDriver, RetryPolicy, RunOutcome, StepContext,
+    ApprovedWaitBinding, Artifact, CallOutcome, ExactCallExecutor, HumanAnswer, HumanWaits,
+    PendingHuman, RemoteRunDriver, RetryPolicy, RunOutcome, SavedRow, StepContext,
+    WaitPlanEvidence,
 };
+use tamma_brain_client::fill::LocalStageOutput;
 use tamma_brain_client::protocol::{
-    capabilities_for, AnsweredBy, DocumentKind, ExactCall, IssueContext, StartRunRequest,
-    PROTOCOL_VERSION_V2,
+    capabilities_for, ActionOutcome, AnsweredBy, AwaitHumanDirective, DocumentKind, ExactCall,
+    IssueContext, StartRunRequest, PROTOCOL_VERSION_V2,
 };
+use tamma_brain_client::step_output::output_hash;
 use tamma_brain_client::store::BrainStore;
 use tamma_brain_client::BrainResult;
 use tokio_util::sync::CancellationToken;
@@ -46,12 +49,19 @@ enum Turn {
 }
 
 /// Plays each stage's turns in order. The last one repeats, and a stage without a script does
-/// its work (or approves, on a review).
-struct Script(Mutex<BTreeMap<String, VecDeque<Turn>>>);
+/// its work (or approves, on a review). It keeps each reply, the hash locks and the approvals,
+/// as the daemon does.
+#[derive(Default)]
+struct Script {
+    turns: Mutex<BTreeMap<String, VecDeque<Turn>>>,
+    saved: Mutex<Vec<(SavedRow, String)>>,
+    locks: Mutex<BTreeMap<String, SavedRow>>,
+    approved: Mutex<Vec<ApprovedWaitBinding>>,
+}
 
 impl Script {
     fn turn(&self, stage_id: &str) -> Option<Turn> {
-        let mut turns = self.0.lock().unwrap();
+        let mut turns = self.turns.lock().unwrap();
         let turns = turns.get_mut(stage_id)?;
         if turns.len() > 1 {
             turns.pop_front()
@@ -73,14 +83,22 @@ fn replied(kind: DocumentKind, text: String) -> CallOutcome {
 }
 
 impl ExactCallExecutor for Script {
-    fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+    fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+        let ExactCall::ProviderTurn { role, .. } = call else {
+            // A call the app runs itself, as the daemon reports one that was done.
+            return CallOutcome {
+                action_outcome: matches!(call, ExactCall::TrackerAction { .. })
+                    .then_some(ActionOutcome::Done),
+                ..Default::default()
+            };
+        };
         let review = ctx.directive.review_vote == Some(true);
         let turn = self.turn(&ctx.directive.stage_id).unwrap_or(if review {
             Turn::Votes(true)
         } else {
             Turn::Says(json!({"summary": "done"}))
         });
-        match turn {
+        let outcome = match turn {
             Turn::Says(reply) => replied(DocumentKind::Summary, reply.to_string()),
             Turn::Writes(text) => replied(DocumentKind::Summary, text.to_owned()),
             Turn::Claims(result, reply) => CallOutcome {
@@ -95,7 +113,60 @@ impl ExactCallExecutor for Script {
                 )
             },
             Turn::Fails => CallOutcome::failed("step.failed"),
+        };
+        if let Some(reply) = outcome.artifacts.first() {
+            let row = SavedRow {
+                stage_id: ctx.directive.stage_id.clone(),
+                step_seq: ctx.directive.step_seq,
+                role: role.as_str().to_owned(),
+            };
+            let text = String::from_utf8(reply.bytes.to_vec()).unwrap();
+            self.saved.lock().unwrap().push((row, text));
         }
+        outcome
+    }
+
+    fn saved_step_output(&self, _run_id: &str, row: &SavedRow) -> LocalStageOutput {
+        let saved = self.saved.lock().unwrap();
+        saved
+            .iter()
+            .rev()
+            .find(|(kept, _)| kept == row)
+            .map_or(LocalStageOutput::Missing, |(_, text)| {
+                LocalStageOutput::Present(text.clone())
+            })
+    }
+
+    fn keep_hash_lock(&self, _run_id: &str, name: &str, row: &SavedRow) -> BrainResult<()> {
+        let mut locks = self.locks.lock().unwrap();
+        locks.insert(name.to_owned(), row.clone());
+        Ok(())
+    }
+
+    fn hash_lock(&self, _run_id: &str, name: &str) -> Option<SavedRow> {
+        self.locks.lock().unwrap().get(name).cloned()
+    }
+
+    fn wait_plan_evidence(
+        &self,
+        run_id: &str,
+        wait: &AwaitHumanDirective,
+    ) -> Option<WaitPlanEvidence> {
+        let row = self.hash_lock(run_id, wait.binds.as_ref()?.name())?;
+        let LocalStageOutput::Present(body) = self.saved_step_output(run_id, &row) else {
+            return None;
+        };
+        Some(WaitPlanEvidence {
+            stage_id: row.stage_id,
+            sha256: output_hash(&body),
+            body,
+            truncated: false,
+            invalid: false,
+        })
+    }
+
+    fn on_wait_approved(&self, _run_id: &str, binding: &ApprovedWaitBinding) {
+        self.approved.lock().unwrap().push(binding.clone());
     }
 }
 
@@ -103,6 +174,7 @@ impl ExactCallExecutor for Script {
 struct Run {
     cell: FlowCell,
     waits: HumanWaits,
+    script: Arc<Script>,
     task: tokio::task::JoinHandle<RunOutcome>,
     _home: tempfile::TempDir,
 }
@@ -121,14 +193,16 @@ impl Run {
             Some(Zeroizing::new("h.e30.s".to_owned())),
             store.clone(),
         );
-        let script = Script(Mutex::new(
-            script
-                .into_iter()
-                .map(|(stage, turns)| (stage.to_owned(), VecDeque::from(turns)))
-                .collect(),
-        ));
+        let turns = script
+            .into_iter()
+            .map(|(stage, turns)| (stage.to_owned(), VecDeque::from(turns)))
+            .collect();
+        let script = Arc::new(Script {
+            turns: Mutex::new(turns),
+            ..Default::default()
+        });
         let waits = HumanWaits::default();
-        let driver = RemoteRunDriver::new(brain, store, Arc::new(script), CancellationToken::new())
+        let driver = RemoteRunDriver::new(brain, store, script.clone(), CancellationToken::new())
             .with_retry(RetryPolicy {
                 attempts: 3,
                 base: Duration::from_millis(1),
@@ -160,6 +234,7 @@ impl Run {
         Self {
             cell,
             waits,
+            script,
             task,
             _home: home,
         }
@@ -663,4 +738,119 @@ async fn the_real_test_plan_flow_runs_through() {
         "{outcome:?}"
     );
     assert_eq!(cell.outcome().as_deref(), Some("done"));
+}
+
+// Going on with a locked text without a yes.
+
+/// Runs `flow` to the gate that binds a hash, picks `choice` there, and gives the run back once
+/// `after` has reported. Checks that the text the person saw is the one `after` worked on, and
+/// that the answer recorded no approval.
+async fn goes_on_without_a_yes(
+    flow: Value,
+    choice: &str,
+    after: &str,
+    script: Vec<(&str, Vec<Turn>)>,
+) {
+    let run = Run::start(flow, script).await;
+    let gate = run.question().await;
+    assert!(gate.plan_body.is_some(), "the gate shows the locked text");
+    run.answer(&gate, choice, AnsweredBy::User).await.unwrap();
+
+    for _ in 0..1_000 {
+        if stages(&run.cell).iter().any(|s| s == after) || run.task.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let hashes = run.cell.hashes();
+    assert_eq!(hashes.len(), 2, "{hashes:?} {:?}", run.cell.failures());
+    let (_, locked) = &hashes[0];
+    assert_eq!(hashes[1], (after.to_owned(), locked.clone()));
+    let (_, receipt) = run
+        .cell
+        .receipts()
+        .into_iter()
+        .find(|(stage, _)| stage == after)
+        .unwrap();
+    assert_eq!(receipt["status"], "succeeded", "{receipt}");
+    assert!(run.cell.failures().iter().all(|(stage, _)| stage != after));
+    assert!(run.script.approved.lock().unwrap().is_empty());
+    run.task.abort();
+}
+
+#[tokio::test]
+async fn a_rejected_scope_change_is_still_posted_from_the_locked_text() {
+    let mut flow = real_flow(include_str!("flow_routes/scope-change.json"));
+    // Desktop refuses `output.local` until it supports it. This test is about the hash.
+    for stage in flow["stages"].as_array_mut().unwrap() {
+        if let Some(output) = stage["output"].as_object_mut() {
+            output.remove("local");
+        }
+    }
+    goes_on_without_a_yes(
+        flow,
+        "reject",
+        "post_rejected",
+        vec![
+            (
+                "write_decision_records",
+                vec![Turn::Says(json!({"records_result": "records"}))],
+            ),
+            (
+                "note_rejected",
+                vec![Turn::Says(json!({"record_to": "issue"}))],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_proposed_adr_is_still_checked_against_the_locked_text() {
+    goes_on_without_a_yes(
+        real_flow(include_str!("flow_routes/adr.json")),
+        "propose",
+        "check_proposed",
+        vec![
+            (
+                "check_worktree",
+                vec![Turn::Says(json!({"worktree": "clean"}))],
+            ),
+            (
+                "find_related_adrs",
+                vec![Turn::Says(json!({"need": "new"}))],
+            ),
+            (
+                "snapshot_draft",
+                vec![Turn::Says(json!({"scope": "only_record"}))],
+            ),
+            (
+                "check_citations",
+                vec![Turn::Says(json!({"claims": "hold"}))],
+            ),
+            ("check_proposed", vec![Turn::Says(json!({"same": "yes"}))]),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_commit_the_flow_calls_reports_that_it_was_done() {
+    let run = Run::start(
+        json!({
+            "workflow_id": "routes-commit",
+            "stages": [{
+                "stage_id": "keep_it", "title": "Commit", "role": "orchestrator",
+                "kind": "bookkeeping", "call": {"type": "git_action", "key": "commit"},
+            }],
+        }),
+        vec![],
+    )
+    .await;
+    let (outcome, cell) = run.finish().await;
+    assert!(cell.failures().is_empty(), "{:?}", cell.failures());
+    assert!(
+        matches!(outcome, RunOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
 }

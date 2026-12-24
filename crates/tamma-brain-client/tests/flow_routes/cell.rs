@@ -7,12 +7,13 @@
 //! - `CatalogFlowPolicy.cs`: `ApplyReceipt`, `FailOrRetry`, `StepFor`, `PendingApprovalOf`.
 //! - `CatalogFlowPolicy.Routes.cs`: `Follow`, `FollowGoto`, `RouteHumanResponse`, `KeepsGoing`.
 //! - `CatalogFlowPolicy.Outputs.cs`: `JudgeOutput`.
+//! - `CatalogFlowPolicy.Hashes.cs`: `HashDiffers`, `HashProblem`, `WithLock`, `MatchProblem`.
 //! - `BrainCellBridgeService.cs`: `invalid_choice` and `approval_requires_user`.
 //!
 //! Not modelled: a child flow's own run (a `sub_flow` stage counts as completed), the check of
-//! `executed_role`, hashes, `when`, seats, `for_each`, undo and `finally` stages, the step
-//! budget, output rules, report fields other than `enum`, and the cell's refusal to mark a
-//! choice that would repeat a change.
+//! `executed_role`, a call's params, `when`, seats, `for_each`, undo and `finally` stages, the
+//! step budget, output rules, report fields other than `enum`, and the cell's refusal to mark
+//! a choice that would repeat a change.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,6 +45,14 @@ struct Offered {
     options: Vec<(String, bool)>,
 }
 
+/// A hash a stage locked.
+struct Lock {
+    sha256: String,
+    stage_id: String,
+    /// The latest answer of a gate that binds it lets the run go on.
+    goes_on: bool,
+}
+
 struct End {
     complete: bool,
     /// The flow's own outcome, or the cell's reason.
@@ -57,6 +66,7 @@ struct Cell {
     wait_seq: u32,
     attempts: BTreeMap<String, u64>,
     loops: BTreeMap<String, u64>,
+    locks: BTreeMap<String, Lock>,
     ask: Option<Ask>,
     offered: Option<Offered>,
     end: Option<End>,
@@ -88,6 +98,7 @@ impl FlowCell {
             wait_seq: 0,
             attempts: BTreeMap::new(),
             loops: BTreeMap::new(),
+            locks: BTreeMap::new(),
             ask: None,
             offered: None,
             end: None,
@@ -148,6 +159,15 @@ impl FlowCell {
     /// Every `respond` body that arrived, applied or not.
     pub fn responds(&self) -> Vec<Value> {
         self.lock().responds.clone()
+    }
+
+    /// The hash each step's receipt carried, with its stage.
+    pub fn hashes(&self) -> Vec<(String, Value)> {
+        self.receipts()
+            .into_iter()
+            .filter(|(_, receipt)| receipt["hashes"].is_object())
+            .map(|(stage, receipt)| (stage, receipt["hashes"].clone()))
+            .collect()
     }
 
     /// The outcome the run ended with.
@@ -239,6 +259,18 @@ impl Cell {
             return self.wait(&stage);
         }
         self.step_seq += 1;
+        let mut hash = stage["hash"].clone();
+        if let Some(lock) = hash["match"].as_str().and_then(|name| self.locks.get(name)) {
+            hash["sha256"] = json!(lock.sha256);
+        }
+        let calls: Vec<Value> = stage["call"]
+            .as_object()
+            .map(|call| match call["type"].as_str() {
+                Some("git_action") => json!({"type": "git_action", "action_key": call["key"]}),
+                _ => json!({"type": call["type"], "action": call["key"]}),
+            })
+            .into_iter()
+            .collect();
         json!({"kind": "execute", "body": {
             "step_id": format!("step-{}", self.step_seq),
             "step_seq": self.step_seq,
@@ -256,6 +288,8 @@ impl Cell {
             "review_vote": (stage["kind"] == "review_vote").then_some(true),
             // The only place a step names its results: the report field `result_from` points at.
             "output": stage["output"],
+            "hash": hash,
+            "exact_calls": calls,
         }})
     }
 
@@ -318,6 +352,8 @@ impl Cell {
         });
         if let Some(reason) = reason {
             body["reason_code"] = json!(reason);
+        } else if let Some(name) = stage["binds"].as_str() {
+            body["binds"] = json!({"name": name, "sha256": self.locks[name].sha256});
         }
         json!({"kind": "await_human", "body": body})
     }
@@ -363,6 +399,15 @@ impl Cell {
             None if choice == "approve" => json!("next"),
             None => json!("escalate"),
         };
+        if let Some(name) = stage["binds"].as_str() {
+            // `Approves` in the cell: the next stage or a later one. It is about the run going
+            // on, not about the person having said yes.
+            let goes_on = route == "next"
+                || (!route["goto"].is_null() && self.index_of(&route["goto"]) > self.at);
+            if let Some(lock) = self.locks.get_mut(name) {
+                lock.goes_on = goes_on;
+            }
+        }
         self.follow("choice", "asked_by_flow", &route, person);
         let reply = self.reply();
         self.replays.insert(request, reply.clone());
@@ -379,6 +424,12 @@ impl Cell {
         if status == "blocked" {
             return self.take("blocked", "blocked");
         }
+        let matched = stage["hash"]["match"].as_str();
+        if let Some(sent) = matched.and_then(|name| receipt["hashes"][name].as_str()) {
+            if self.locks[matched.unwrap_or_default()].sha256 != sent {
+                return self.take("hash_changed", "hash_changed");
+            }
+        }
         if status == "failed" {
             return self.fail_or_retry("stage_failed");
         }
@@ -392,6 +443,10 @@ impl Cell {
             match receipt["review_approved"].as_bool() {
                 Some(approved) => revise |= !approved,
                 None => return self.fail_or_retry("missing_review_vote"),
+            }
+        } else if !stage["call"].is_null() {
+            if receipt["action_outcome"] != "done" {
+                return self.fail_or_retry("missing_action_done");
             }
         } else if receipt["documents"].as_array().is_none_or(Vec::is_empty) {
             return self.fail_or_retry("missing_document");
@@ -425,10 +480,26 @@ impl Cell {
                 result = report[from].clone();
             }
         }
+        if declared.is_some() && result.is_null() {
+            return self.fail_or_retry("result_not_declared");
+        }
+        let locks = stage["hash"]["lock"].as_str();
+        if let Some(name) = locks.or(matched) {
+            let Some(sha256) = receipt["hashes"][name].as_str() else {
+                return self.fail_or_retry("hash_missing");
+            };
+            if locks.is_some() {
+                let lock = Lock {
+                    sha256: sha256.to_owned(),
+                    stage_id: text(&stage["stage_id"]),
+                    goes_on: false,
+                };
+                self.locks.insert(name.to_owned(), lock);
+            }
+        }
         match (declared, result.as_str()) {
             (Some(_), Some(result)) => self.take(result, result),
-            (Some(_), None) => self.fail_or_retry("result_not_declared"),
-            (None, _) => self.take("pass", "pass"),
+            _ => self.take("pass", "pass"),
         }
     }
 
@@ -457,6 +528,7 @@ impl Cell {
     fn follow(&mut self, key: &str, reason: &str, route: &Value, person: bool) {
         match route.as_str() {
             Some("next") => return self.arrive(self.at + 1),
+            Some("complete") => return self.finish(true, "completed"),
             Some("retry") => {
                 let id = text(&self.stage()["stage_id"]);
                 if person {
@@ -518,8 +590,24 @@ impl Cell {
         self.at = index;
         let stages = self.spec["stages"].as_array().map_or(0, Vec::len);
         if index >= stages {
-            self.finish(true, "completed");
-        } else if !self.stage()["sub_flow"].is_null() {
+            return self.finish(true, "completed");
+        }
+        let stage = self.stage();
+        self.locks
+            .retain(|_, lock| stage["stage_id"] != lock.stage_id.as_str());
+        if let Some(name) = stage["hash"]["match"].as_str() {
+            let bound = self.spec["stages"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|s| s["binds"] == name));
+            if !self
+                .locks
+                .get(name)
+                .is_some_and(|lock| lock.goes_on || !bound)
+            {
+                return self.take("hash_changed", "hash_changed");
+            }
+        }
+        if !stage["sub_flow"].is_null() {
             self.take("completed", "completed");
         }
     }

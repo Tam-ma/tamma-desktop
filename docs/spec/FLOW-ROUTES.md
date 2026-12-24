@@ -82,7 +82,8 @@ becomes `0.1.72` when that version ships.
 | `on-fail-route` | 11 |
 | `delivery-result` | 8 |
 
-20 of them use `output.local`, which #1086 refuses as `unsupported`. Five declare a result without
+20 of them use `output.local`, which #1086 refuses as `unsupported`. Flows' `step-report` feature
+includes it, so `step-report` cannot be marked done before Desktop checks those caps. Five declare a result without
 `result_from`: backlog-refinement 1.1.0, file-tracker-issues 1.0.0, meeting-actions 1.1.0,
 split-work 1.1.0 and status-report 1.1.0. Each has a newer version that names it, so those five
 need no change to the protocol.
@@ -112,6 +113,12 @@ Missing:
 4. **No restart.** `HumanWaits` is in memory, and a restart marks the run `interrupted`. #1094
    resumes a run and shows its wait again. It does not bring back the wait's `binds` or its filled
    text yet.
+5. **A `commit` call never counts as done.** The cell takes a stage's `call` only with
+   `action_outcome: done` (`missing_action_done`, `CatalogFlowPolicy.cs:1302`). Desktop sends an
+   outcome for a `git_action` only when it is a push, a pull request or a merge
+   (`is_delivery_action`, `execute_step`). Eight of the 72 versions have a `commit` stage: adr,
+   add-logging, branch-sync, container-image, diagram-update, docs-task, new-project and
+   pr-review-feedback, all 1.1.0.
 
 ## What tamma has to add
 
@@ -125,53 +132,69 @@ Desktop needs to know whether a picked choice is a yes, in two places:
   the id `approve` counts (`await_human`). After a flow's `post` or `go` the approved action can
   ask a second time.
 
-An option on the wire does not say this, and Desktop must not guess it from a name. The cell knows:
-`Approves` (`CatalogFlowPolicy.Hashes.cs:93`) is true for `approve` on a plain gate and for a choice
-whose route goes to the next or a later stage.
+An option on the wire does not say this, and Desktop must not guess it from a name. Tam-ma/tamma#892
+adds it: `approves: true` on an option, left out when false. Left out means the answer is not an
+approval. The cell sets it on a gate's choice whose route is `next`, and on `approve` of a gate
+without choices. tamma-brain has to know the field first (`WaitOption` in
+`crates/tamma-brain-protocol/src/v1.rs`), because it reads options into a type of its own.
 
-The request to tamma: a boolean on each option, for example `approves: true`, left out when false,
-set from `Approves` on a gate, and set by the cell for the yes of an action that needs approval.
-The gateway (tamma-brain, `WaitOption` in `crates/tamma-brain-protocol/src/v1.rs`) has to pass it
-on, because it reads options into a type of its own. Until it is there, this part stays as it is.
-It is not part of the first change.
+The mark is not the cell's `Approves` (`CatalogFlowPolicy.Hashes.cs:93`). That one says whether the
+run may go on with the locked text, and is true for any choice that goes to a later stage, a `skip`
+or a `reject` too. So a step can match a locked text after an answer that was no approval, on
+purpose:
+
+- `scope-change` 1.1.0: `reject` leads to `post_rejected`, which posts the rejection the person saw.
+- `adr` 1.1.0: `propose` leads to `check_proposed`, which checks the record that is opened as
+  proposed.
+
+Desktop runs such a step when the hash is right, and records no approval. Whether the step may run
+is the cell's decision; Desktop checks only that the text is the locked one. #1086 does that: a
+`match` step looks at the lock and the hash (`Engine8::before`), never at the gate's answer.
 
 ## The change
 
 1. Build on #1086 for the result, and #1110 for `decline`. No new protocol types: `output`,
    `report`, `result`, `options` and `orchestrator` are all there.
-2. Restart: with #1094, a gate, an ask and a step with a result each resume, with one answer sent.
-3. When options carry the yes: `is_plan_rejection_choice` and the comparison with `approve` go, and
-   both places read the mark. An option without a mark is not a yes: it records no approval.
-4. Flows sets `routes.desktop` to `0.1.72` when the release is out.
+2. Report the outcome of every `git_action` call, not only a delivery's.
+3. Restart: with #1094, a gate, an ask and a step with a result each resume, with one answer sent.
+4. When options carry `approves`: `is_plan_rejection_choice` and the comparison with `approve` go,
+   and both places read the mark. An option without it records no approval, and is taken also when
+   the bound text cannot be shown. A `match` step after it still runs.
+5. Flows sets `routes.desktop` to `0.1.72` when the release is out.
 
 ## Tests
 
 `crates/tamma-brain-client/tests/flow_routes.rs` runs flows against `flow_routes/cell.rs`, a
-stand-in that takes routes by the cell's rules. Its header says what it leaves out. Two flows are
+stand-in that takes routes by the cell's rules. Its header says what it leaves out. Four flows are
 real held ones, copied from Tam-ma/flows without their texts: `write-and-prove-tests` 1.0.0 (four
-stages with results) and `test-plan` 1.2.0 (asks, a review that sends the draft back, a gate).
+stages with results), `test-plan` 1.2.0 (asks, a review that sends the draft back, a gate),
+`scope-change` 1.1.0 and `adr` 1.1.0 (a locked text used after an answer that was no approval).
+`scope-change` runs without its `output.local`, which Desktop refuses for now.
 
-Expected before the fixes, from reading the code; the tests have not been compiled or run yet:
+Run on main (`ff8956087`) and with #1086 merged in:
 
-| Test | On main | Goes green with |
+| Test | On main | With #1086 |
 |---|---|---|
-| `a_real_flow_takes_the_route_of_each_result_its_steps_report` | fails | #1086 |
-| `another_result_ends_the_same_flow_another_way` | fails | #1086 |
-| `a_reply_without_a_declared_result_is_never_sent_as_one` | fails | #1086 |
-| `no_choice_is_automatic_because_of_its_name` | fails | #1110 |
-| `a_result_the_wire_does_not_name_is_not_guessed` | passes | |
-| `a_gate_shows_its_own_choices_and_sends_the_picked_id_unchanged` | passes | |
-| `an_ask_shows_its_own_choices_and_sends_the_picked_id_unchanged` | passes | |
-| `an_id_the_question_does_not_offer_is_refused_here` | passes | |
-| `an_automatic_answer_takes_only_a_marked_choice` | passes | |
-| `a_lost_reply_to_an_answer_does_not_answer_twice` | passes | |
-| `the_real_test_plan_flow_runs_through` | passes | |
+| `a_real_flow_takes_the_route_of_each_result_its_steps_report` | fails | passes |
+| `another_result_ends_the_same_flow_another_way` | fails | passes |
+| `a_reply_without_a_declared_result_is_never_sent_as_one` | fails | passes |
+| `no_choice_is_automatic_because_of_its_name` | fails | fails until #1110 |
+| `a_commit_the_flow_calls_reports_that_it_was_done` | not run | fails: part 5 above |
+| `a_rejected_scope_change_is_still_posted_from_the_locked_text` | needs #1086 | passes |
+| `a_proposed_adr_is_still_checked_against_the_locked_text` | needs #1086 | passes |
+| `a_result_the_wire_does_not_name_is_not_guessed` | passes | passes |
+| `a_gate_shows_its_own_choices_and_sends_the_picked_id_unchanged` | passes | passes |
+| `an_ask_shows_its_own_choices_and_sends_the_picked_id_unchanged` | passes | passes |
+| `an_id_the_question_does_not_offer_is_refused_here` | passes | passes |
+| `an_automatic_answer_takes_only_a_marked_choice` | passes | passes |
+| `a_lost_reply_to_an_answer_does_not_answer_twice` | passes | passes |
+| `the_real_test_plan_flow_runs_through` | passes | passes |
 
 Not written yet, because what they call is not on main:
 
 - A gate, an ask and a step with a result, each across a restart, with one answer sent (#1094's
   `resume_run`).
 - A gate with `binds` whose text cannot be shown: the flow's own no is taken and its own yes is
-  refused (the mark above).
+  refused (tamma#892).
 - `pr-review` to its end (#1086's hashes, and #1095 for the flow it starts). In the stand-in a
   stage that starts another flow counts as completed.
