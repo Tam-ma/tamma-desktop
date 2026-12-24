@@ -1908,7 +1908,12 @@ pub fn test_markers(text: &str) -> u32 {
 /// files included, paths relative to the worktree). A deleted file hashes as `deleted`, and so
 /// does a nested repository that changed.
 pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
-    let Ok(out) = git
+    try_dirty_files(git, root).unwrap_or_default()
+}
+
+/// [`dirty_files`], or `None` when `git status` fails: an empty list then is no record.
+pub fn try_dirty_files(git: &tamma_git::Git, root: &Path) -> Option<Vec<(String, String)>> {
+    let out = git
         .cmd(root)
         .args([
             "status",
@@ -1918,9 +1923,8 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
             "--no-renames",
         ])
         .run()
-    else {
-        return Vec::new();
-    };
+        .ok()
+        .filter(|o| o.code == Some(0))?;
     let mut files = BTreeMap::new();
     for entry in out.stdout.split(|b| *b == 0).filter(|e| e.len() > 3) {
         let path = String::from_utf8_lossy(&entry[3..]).into_owned();
@@ -1934,7 +1938,7 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
     for nested in tamma_git::nested::changed(git, root, true).unwrap_or_default() {
         files.insert(nested.to_string_lossy().into_owned(), "deleted".to_owned());
     }
-    files.into_iter().collect()
+    Some(files.into_iter().collect())
 }
 
 /// Deterministic SHA-256 fingerprint of the entire worktree state (`HEAD` OID + every staged,
@@ -2033,6 +2037,26 @@ fn snapshot_path_ok(path: &str) -> bool {
 /// Whether `path` is a symlink itself (never followed).
 pub fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Whether an existing folder of `path` below `root` is not a real folder (a file or a symbolic
+/// link in a folder's place): then the file cannot be there, and it is never read or written
+/// through it ([`contained_file`] refuses it).
+pub fn under_a_non_folder(root: &Path, path: &str) -> bool {
+    if !snapshot_path_ok(path) {
+        return false;
+    }
+    let parts: Vec<_> = Path::new(path).components().collect();
+    let mut dir = root.to_path_buf();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// `root.join(path)` when it stays inside the worktree on disk: a relative path of plain
@@ -3057,6 +3081,48 @@ pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> Option<Str
         .map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
+/// The paths that differ between `base` and the worktree, an edit committed since `base`
+/// included: read through [`GuardedRead::changed_against`], or, in a checkout
+/// [`GuardedRead::new`] refuses (a partial clone, settings that name a hook, grafts, a work
+/// tree elsewhere), what plain git lists as before: `git status` and
+/// `git diff --name-only <base> HEAD` (an edit committed since `base`). `None` when git cannot
+/// tell, either way: never an empty list in its place.
+pub fn changed_paths_since(git: &tamma_git::Git, root: &Path, base: &str) -> Option<Vec<String>> {
+    if let Some(read) = GuardedRead::new(git, root) {
+        return read.changed_against(base);
+    }
+    let mut paths: BTreeSet<String> = try_dirty_files(git, root)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    // Two commits' trees, never fetched: a blob-less partial clone has them; in a treeless one
+    // the diff cannot read them, fails, and the check fails closed.
+    let committed = git
+        .cmd(root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--end-of-options",
+            base,
+            "HEAD",
+            "--",
+        ])
+        .run()
+        .ok()
+        .filter(|o| o.code == Some(0))?;
+    paths.extend(
+        committed
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned()),
+    );
+    Some(paths.into_iter().collect())
+}
+
 /// Source extensions whose files [`holds_tests`] reads for test lines.
 const SOURCE_EXTENSIONS: &[&str] = &[
     "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "cs", "java", "kt", "swift", "rb",
@@ -3317,6 +3383,52 @@ impl<'a> GuardedRead<'a> {
     /// tracked one is never status-checked (`--ignore-submodules=dirty`: that `git status`
     /// would run with its own settings, ours dropped).
     pub fn diff_against(&self, base: &str) -> Option<Vec<u8>> {
+        self.index_against(base)?;
+        self.index_out(&[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-relative",
+            "--end-of-options",
+            base,
+            "--",
+        ])
+    }
+
+    /// The paths that differ between `base` and the worktree, read as [`Self::diff_against`]
+    /// reads them: committed since `base`, staged, unstaged, or new. Never `git status` alone,
+    /// which misses an edit committed since `base`.
+    pub fn changed_against(&self, base: &str) -> Option<Vec<String>> {
+        self.index_against(base)?;
+        let out = self.index_out(&[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            "--no-relative",
+            "--end-of-options",
+            base,
+            "--",
+        ])?;
+        Some(
+            out.split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect(),
+        )
+    }
+
+    /// Reads `base` into the private index and adds the worktree's new files to it as intent
+    /// to add, so a diff against `base` sees them.
+    fn index_against(&self, base: &str) -> Option<()> {
         self.index_out(&["read-tree", "--end-of-options", base])?;
         let mut new = std::collections::BTreeSet::new();
         for path in self.new_paths()? {
@@ -3343,20 +3455,7 @@ impl<'a> GuardedRead<'a> {
                 .run()
                 .ok()?;
         }
-        self.index_out(&[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=dirty",
-            "--submodule=short",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-relative",
-            "--end-of-options",
-            base,
-            "--",
-        ])
+        Some(())
     }
 }
 
