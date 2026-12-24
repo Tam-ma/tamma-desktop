@@ -489,6 +489,7 @@ fn an_edit_repeated_every_turn_ends_at_a_question_to_the_person() {
             first: Some(WEAKENED_TEST),
             every_turn: true,
             adds: None,
+            commit: false,
         },
     );
     assert_asks_the_person(&ran, "max_rounds");
@@ -508,6 +509,7 @@ fn an_edit_repeated_every_turn_spends_the_stages_attempts_then_asks() {
             first: Some(WEAKENED_TEST),
             every_turn: true,
             adds: None,
+            commit: false,
         },
     );
     assert_asks_the_person(&ran, "flow_escalated");
@@ -723,7 +725,8 @@ fn the_orchestrator_cannot_answer_the_upgrade_card() {
         ran.view
     );
     assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 1);
-    assert!(ran.view["answered_by"].is_null(), "{}", ran.view);
+    // `answered_by` is the run's last answer: the person's `retry` before the card.
+    assert_eq!(ran.view["answered_by"], "person", "{}", ran.view);
     assert_eq!(ran.test_now, WEAKENED_TEST);
 }
 
@@ -878,16 +881,13 @@ fn a_test_that_could_not_be_restored_is_asked_about_again() {
     assert_eq!(ran.test_now, WEAKENED_TEST);
 }
 
-/// verify_gate at the upgrade asks the same way, before it runs anything.
+/// verify_gate at the upgrade asks the same way, before it runs anything. The flow's one turn
+/// is build's, before the upgrade (a flow taking `adl.coding` must have a model stage); the
+/// retry goes back to verify, which asks before it runs.
 #[test]
 fn the_upgrade_card_is_raised_from_verify_too() {
-    let stages = json!([{
-        "kind": "action",
-        "stage_id": "verify",
-        "action": "verify_gate",
-        "params": { "checks": ["test"] },
-        "on": { "passed": "escalate", "failed": "escalate" }
-    }]);
+    let mut stages = build_then_verify();
+    stages[1]["on"] = json!({ "passed": "escalate", "failed": "escalate" });
     let ran = run_with(
         stages,
         None,
@@ -898,7 +898,7 @@ fn the_upgrade_card_is_raised_from_verify_too() {
             ..Upgrade::default()
         }),
     );
-    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 0);
+    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 1);
     assert_eq!(ran.view["stage"], "verify", "{}", ran.view);
 }
 
