@@ -242,6 +242,8 @@ struct Delivery {
     /// With no recorded change, the worktree tree the verify gate checked (unchanged by the
     /// checks). Delivery commits only this tree.
     checked_tree: Option<String>,
+    /// What the checkout held when the last review approved it.
+    reviewed: Option<CheckoutContent>,
     check_output: Zeroizing<String>,
     /// What the done checks the last delivery attempt failed say (see [`undelivered`]); `None`
     /// once another delivery attempt starts. Shown only under the Brain's
@@ -256,13 +258,33 @@ struct Delivery {
     refused_tests: Option<Zeroizing<String>>,
 }
 
+/// What a checkout holds: its files as one git tree, and the commit they sit on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckoutContent {
+    tree: String,
+    head: String,
+}
+
 impl Delivery {
+    /// The content that passed its checks and was then approved, when both were on exactly the
+    /// same: the only content a commit may record and stay checked and approved.
+    fn checked_and_reviewed(&self) -> Option<CheckoutContent> {
+        let checked = match &self.change {
+            Some(change) => change["tree"].as_str(),
+            None => self.checked_tree.as_deref(),
+        };
+        self.reviewed
+            .clone()
+            .filter(|r| self.verified && self.approved && checked == Some(r.tree.as_str()))
+    }
+
     /// Clears verification, approval, and cached check state whenever the revision changes or a
     /// new verification gate begins so stale outcomes can never bleed into later review rounds.
     fn invalidate_verification(&mut self) {
         self.verified = false;
         self.approved = false;
         self.checked_tree = None;
+        self.reviewed = None;
         self.last_verify_passed = None;
         self.verify_cache = None;
     }
@@ -1176,8 +1198,12 @@ Return a JSON object with:
                     // may write already cleared it, before its turn).
                     if is_review || !d.declares_report() {
                         delivery.approved = verdict == Some(Some(true));
+                        delivery.reviewed = None;
                         if delivery.approved {
                             delivery.refused = false;
+                            if !is_triage {
+                                delivery.reviewed = self.checkout_content();
+                            }
                         }
                     }
                     // A plan or step output this computer could not save would leave later steps
@@ -2045,6 +2071,30 @@ merge from it. Push the base branch to have it synced."
         }
     }
 
+    /// What the run's checkout holds now, `None` when it cannot be read whole.
+    fn checkout_content(&self) -> Option<CheckoutContent> {
+        let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
+        let head = head_oid(self.worktree.get()?)?;
+        let tree = w.cloud_checkout_tree(wf)?;
+        Some(CheckoutContent { tree, head })
+    }
+
+    /// Whether `change`, a commit this run just made, records exactly `content` on top of the
+    /// commit it was read on.
+    fn commit_records(&self, change: &Value, content: &CheckoutContent) -> bool {
+        // A merge has more than one parent, and so another history, even with the same files.
+        let parents = || {
+            let git = tamma_git::Git::system().ok()?;
+            let out = git
+                .cmd(self.worktree.get()?)
+                .args(["show", "-s", "--format=%P", change["head"].as_str()?, "--"])
+                .run()
+                .ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        change["tree"] == content.tree.as_str() && parents().as_ref() == Some(&content.head)
+    }
+
     /// A stage whose own call is `commit`. It reports what git holds:
     /// * `done`: the run's branch is at a commit of what the worktree holds, made here or by an
     ///   agent since Tamma's last one (the approval then says what is in it). A restart between
@@ -2059,6 +2109,10 @@ merge from it. Push the base branch to have it synced."
     /// * `needs_revision`, with no outcome: an existing test was edited ([`Self::guard_tests`]).
     /// * `failed`, or `blocked` for a secret file, with no outcome: nothing was committed, or
     ///   the question could not be asked.
+    ///
+    /// A commit that records exactly what was checked and then approved leaves both standing:
+    /// it is the same content under a new name. With any difference (a file more, a file
+    /// rewritten, a merge) the change must be checked and approved again.
     fn commit_step(
         &self,
         ctx: &StepContext<'_>,
@@ -2070,6 +2124,7 @@ merge from it. Push the base branch to have it synced."
         use tamma_brain_client::protocol::ActionOutcome;
         use tamma_workflows::engine::CloudAnswer;
         let mut asked_at = None;
+        let settled = delivery.checked_and_reviewed();
         let made = w.cloud_commit_made(wf, turn);
         if !made {
             // Before anything is asked, also when no agent committed anything: something it left
@@ -2133,7 +2188,9 @@ merge from it. Push the base branch to have it synced."
         }
         match w.cloud_commit_step(wf, turn, asked_at.as_deref(), checked.as_deref()) {
             Ok(Some(change)) => {
-                delivery.invalidate_verification();
+                if !settled.is_some_and(|content| self.commit_records(&change, &content)) {
+                    delivery.invalidate_verification();
+                }
                 delivery.change = Some(change);
                 CallOutcome {
                     action_outcome: Some(ActionOutcome::Done),
@@ -3982,8 +4039,11 @@ Return a JSON object with:
                 }
             }
         }
+        let approved = passed && !persistence_failed;
+        let reviewed = approved.then(|| self.checkout_content()).flatten();
         if let Ok(mut delivery) = self.delivery.lock() {
-            delivery.approved = passed && !persistence_failed;
+            delivery.approved = approved;
+            delivery.reviewed = reviewed;
             if delivery.approved {
                 delivery.refused = false;
             }
@@ -9601,6 +9661,7 @@ mod tests {
     }
 
     mod check_results;
+    mod commit_keeps_checked_tree;
     mod commit_step;
     mod engine9_fill_open_wait;
     mod file_issue_run;
