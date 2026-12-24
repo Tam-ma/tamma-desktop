@@ -32,6 +32,10 @@ struct TextRunner {
     calls: Mutex<Vec<Vec<String>>>,
     /// Where each run ran, and whether red's test file was there then.
     cwds: Mutex<Vec<(PathBuf, bool)>>,
+    /// The next run leaves the checkout's git index unreadable ([`TextRunner::fix_index`]
+    /// puts it back), so the `git status` after it fails.
+    break_index: Mutex<bool>,
+    broken_index: Mutex<Option<(PathBuf, Vec<u8>)>>,
 }
 
 impl TextRunner {
@@ -40,7 +44,24 @@ impl TextRunner {
             queue: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
             cwds: Mutex::new(Vec::new()),
+            break_index: Mutex::new(false),
+            broken_index: Mutex::new(None),
         })
+    }
+
+    fn break_index_on_next_run(&self) {
+        *self.break_index.lock().unwrap() = true;
+    }
+
+    /// Puts back the index [`TextRunner::break_index_on_next_run`] broke.
+    fn fix_index(&self) {
+        let (path, bytes) = self
+            .broken_index
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a broken index");
+        std::fs::write(path, bytes).unwrap();
     }
 
     fn push(&self, code: i32, text: &str) {
@@ -63,6 +84,9 @@ impl CommandRunner for TextRunner {
             .lock()
             .unwrap()
             .push((cwd.to_path_buf(), cwd.join("tests/greet_test.rs").exists()));
+        if std::mem::take(&mut *self.break_index.lock().unwrap()) {
+            *self.broken_index.lock().unwrap() = Some(corrupt_index(cwd));
+        }
         let (code, text) = self.queue.lock().unwrap().pop_front().unwrap_or((
             Some(0),
             "test result: ok. 6 passed; 0 failed; 0 ignored".into(),
@@ -75,6 +99,15 @@ impl CommandRunner for TextRunner {
             report: None,
         }
     }
+}
+
+/// Writes over `repo`'s git index, so `git status` there fails; returns where it is and what it
+/// held.
+fn corrupt_index(repo: &Path) -> (PathBuf, Vec<u8>) {
+    let index = repo.join(".git/index");
+    let kept = std::fs::read(&index).unwrap();
+    std::fs::write(&index, b"not an index").unwrap();
+    (index, kept)
 }
 
 const PASS4: &str = "test result: ok. 4 passed; 0 failed; 0 ignored";
@@ -2071,6 +2104,40 @@ fn a_resume_reconciles_a_waiting_run_with_the_one_tamma_ai_still_holds() {
         "{r}"
     );
     assert!(brains[0].cancels.lock().unwrap().is_empty());
+}
+
+/// #1158: the card a run this computer stops on its own when its tests cannot be held to what
+/// they were before it (`no_base_commit`, which only stops the run) is a stop made here, as a
+/// broken shell's is: Tamma AI still holds the step it stopped at, so a resume does not call
+/// the run out of step with Tamma AI.
+#[test]
+fn a_resume_does_not_call_a_run_stopped_here_without_its_tests_record_out_of_step() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let before = get(&wf, &id);
+    // The run stopped here at the no-base card while Tamma AI holds its step.
+    let mut wait = before["wait"].clone();
+    wait["wait_id"] = json!("wait-no-base-2");
+    wait["reason_code"] = json!("no_base_commit");
+    wait["options"] = json!([{"id": "abort", "label": "Stop the run"}]);
+    state_db(&f)
+        .execute(
+            "UPDATE dev_runs SET wait = ?1 WHERE run_id = ?2",
+            rusqlite::params![wait.to_string(), id],
+        )
+        .unwrap();
+    let mut held = server_entry(&before, 2);
+    held.waiting_for = "step".into();
+    held.wait = None;
+    *brains[0].active.lock().unwrap() = Active::List(vec![held]);
+
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], "no_base_commit", "{r}");
+    assert!(r["last_error"].is_null(), "{r}");
+    assert_eq!(r["round"], 2, "{r}");
 }
 
 #[test]
@@ -4469,15 +4536,6 @@ fn red_reply() -> Value {
     json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)})
 }
 
-fn park_debug_intake(agent: &ScriptedDevAgent) {
-    agent.on(
-        Kind::Debug,
-        debug::INTAKE,
-        json!({"status": "succeeded", "document": "The change keeps failing.", "environment": "local",
-            "verdict": "clarify", "questions": [{"text": "Is the linter required?", "options": ["Yes", "No"]}]}),
-    );
-}
-
 #[test]
 fn a_broken_agent_shell_stops_the_run_with_its_error_instead_of_feeding_the_loop() {
     let f = fx();
@@ -4564,10 +4622,12 @@ fn stopping_at_a_broken_shell_ends_the_run() {
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
 
-/// Verify failed three times while every test Tamma ran passed: the hand-off says what failed
-/// (verification, with its reasons) and never that the tests failed.
+/// Verify failed three times while every test Tamma ran passed, lint the only check it reported
+/// failed: lint goes back to green to be fixed, never to debugging (a refusal never starts a
+/// debug run), and the person is asked with what failed (lint at verification), never told
+/// that the tests failed.
 #[test]
-fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
+fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() {
     let f = fx();
     let wf = f.open();
     script_coding_design_red(&f.agent);
@@ -4607,24 +4667,31 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
             green();
         }
     }
-    park_debug_intake(&f.agent);
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    // Nothing failed: no debug run looks for a failure there is not (the 0.1.70 benchmark's
+    // `dbg-01a2a39f`); the same result three times asks the person, told what failed.
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::RETRIES_EXHAUSTED, "{r}");
     assert_eq!(r["summary"]["tests_passed"], true, "{r}");
+    assert!(
+        !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
+        "no debug run started"
+    );
     let question = r["wait"]["question"].as_str().unwrap();
-    assert!(!question.contains("against its tests"), "{question}");
     assert!(
         question.contains("verification") && question.contains("lint"),
         "{question}"
     );
-    assert!(question.contains("The tests passed"), "{question}");
-    for note in thread_notes(&f.h) {
+    assert!(!question.contains("failed its tests"), "{question}");
+    let notes = thread_notes(&f.h);
+    for note in &notes {
         assert!(!note.contains("failed its tests"), "{note}");
+        assert!(!note.contains("against its tests"), "{note}");
     }
-    // Verify ran again twice, each time because its evidence fell short (the roombook case:
-    // verify ran twice and the store could not say why).
+    // Green ran again twice, each time sent back by verify's lint failure (the roombook case:
+    // a rerun the store could not say why).
     let reruns: Vec<Value> =
         f.h.events_of("DEVRUN.RUN.STEPPED")
             .into_iter()
@@ -4632,9 +4699,9 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
             .collect();
     assert_eq!(reruns.len(), 2, "{reruns:?}");
     for (i, e) in reruns.iter().enumerate() {
-        assert_eq!(e["stage"], coding::VERIFY, "{e}");
-        assert_eq!(e["rerunReason"], "evidence_missing", "{e}");
-        assert!(e.get("rerunOf").is_none(), "{e}");
+        assert_eq!(e["stage"], coding::GREEN, "{e}");
+        assert_eq!(e["rerunReason"], coding::LINT_FAILED, "{e}");
+        assert_eq!(e["rerunOf"], coding::VERIFY, "{e}");
         assert_eq!(e["attempt"], i + 1, "{e}");
     }
 }
@@ -4906,9 +4973,10 @@ fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
     assert!(!review.contains("stale_lint_marker"), "{review}");
 }
 
-/// Round-2 review: verify #1 replies blocked and its lint run fails, so verify runs again with
-/// no green between; verify #2's lint command cannot start. Self-review is not shown verify
-/// #1's failure as the lint run after verify.
+/// Round-2 review: verify #1 replies blocked and its lint run fails; blocked is asked at once,
+/// and on the person's guidance verify runs again with no green between; verify #2's lint
+/// command cannot start. Self-review is not shown verify #1's failure as the lint run after
+/// verify.
 #[test]
 fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
     const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
@@ -4935,13 +5003,17 @@ fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
     spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["stage"], coding::VERIFY, "{r}");
+    respond(&wf, &id, "more_info");
     let calls = f.agent.calls();
     let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
     let first_verify = stages.iter().position(|s| *s == coding::VERIFY).unwrap();
     assert_eq!(
         stages[first_verify + 1],
         coding::VERIFY,
-        "verify runs again straight away: {stages:?} {}",
+        "verify runs again on the answer: {stages:?} {}",
         get(&wf, &id)
     );
     let review = calls
@@ -5344,8 +5416,8 @@ fn tests_that_could_not_run_at_verify_are_not_called_an_edit_of_the_red_tests() 
     );
 }
 
-/// Tamma's test runner could not start: the card does not say the tests passed or failed,
-/// and neither does the hand-off.
+/// Tamma's test runner could not start: the card does not say the tests passed or failed, and
+/// no debug run starts (nothing was measured failing): the same result asks the person.
 #[test]
 fn tests_that_could_not_run_are_never_reported_as_passed_or_failed() {
     let f = fx();
@@ -5362,11 +5434,14 @@ fn tests_that_could_not_run_are_never_reported_as_passed_or_failed() {
         f.runner
             .push_unstarted("spawn failed: operation not permitted");
     }
-    park_debug_intake(&f.agent);
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::RETRIES_EXHAUSTED, "{r}");
+    assert!(
+        !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
+        "no debug run started"
+    );
     assert_eq!(r["summary"]["tests_passed"], Value::Null, "{r}");
     assert_eq!(r["summary"]["tests_ran"], false, "{r}");
     let question = r["wait"]["question"].as_str().unwrap();
@@ -7545,8 +7620,8 @@ fn a_debug_hand_off_never_asks_the_person_for_tammas_own_records() {
         "never ask the person",
         "from Tamma's own run of the project's tests (`cargo test`) in this run's worktree",
         GREEN_FAIL,
-        "Tamma's own record of why it refused the earlier attempts",
-        "Attempt 1: the tests failed at the change. Tamma ran the project's test command itself",
+        "Tamma's own record of the failing runs",
+        "Failing run 1: the tests failed at the change. Tamma ran the project's test command itself",
     ] {
         assert!(intake.prompt.contains(want), "{want}: {}", intake.prompt);
     }
@@ -9994,6 +10069,273 @@ fn red_weakening_existing_tracked_test_is_refused_and_restored_to_base() {
         OLD_ICS,
         "tracked test weakened in RED must be restored to base"
     );
+}
+
+/// #1158 re-review F1: `git status` fails once when the run starts (its record of what was
+/// there is then incomplete), and the tree is clean at red. Red's own record replaces the
+/// incomplete one, so its guard is on: a weakened existing test is refused and put back.
+#[test]
+fn a_failed_status_at_start_never_turns_red_s_guard_off() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(true); });\n";
+    const NEW_RED: &str = "test('ac5_move_ics', () => { assert.equal(move(), 'ok'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... FAILED\nfailures:\nac5_move_ics\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 1.", "checks": ok_checks_coding(coding::RED)}),
+        &[
+            ("tests/ics.test.js", WEAKENED_ICS),
+            ("tests/move.test.js", NEW_RED),
+        ],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 2.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    script_coding_rest(&f.agent, 1);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+
+    // A corrupt index: `git status` fails while the run starts.
+    let index = f.repo.join(".git/index");
+    let kept = std::fs::read(&index).unwrap();
+    std::fs::write(&index, b"not an index").unwrap();
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    std::fs::write(&index, kept).unwrap();
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let facts: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&facts).unwrap();
+    assert_eq!(facts["base_tracked_snapshot_incomplete"], true, "{facts}");
+
+    wf.devrun_drive(&id).unwrap();
+    let reds: Vec<String> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt)
+        .collect();
+    assert_eq!(reds.len(), 2, "the weakened test passed red's guard");
+    assert!(
+        reds[1].contains("Refused in `red`") && reds[1].contains("tests/ics.test.js"),
+        "{}",
+        reds[1]
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS
+    );
+    assert_eq!(get(&wf, &id)["status"], "completed");
+}
+
+/// The run stopped before `stage`'s model ran: Tamma could not read the working folder.
+fn assert_stopped_unread(f: &Fx, wf: &Workflows, id: &str, stage: &str) {
+    let r = get(wf, id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["phase"], "human", "{r}");
+    assert_eq!(
+        r["wait"]["reason_code"], "base_verification_unavailable",
+        "{r}"
+    );
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("could not read the state of the working folder")
+            && question.contains("The step has not started")
+            && !question.contains("were modified"),
+        "{question}"
+    );
+    assert_eq!(
+        f.agent.calls().iter().filter(|c| c.stage == stage).count(),
+        0,
+        "the model ran without a record"
+    );
+}
+
+/// #1158 re-check: `git status` fails at red's record (after the baseline test run). Red stops
+/// before its model with nothing saved; "Try again" records afresh, red adds only new tests,
+/// and green's weakened existing test is still refused and put back.
+#[test]
+fn a_failed_status_at_red_s_record_stops_before_red_and_try_again_goes_on() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(true); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Weakened.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", WEAKENED_ICS)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Fixed properly.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, BASELINE_OUT); // baseline, then the record fails
+    f.runner.push(0, BASELINE_OUT); // baseline again after "Try again"
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT); // green 1 (refused)
+    f.runner.push(0, PASS_OUT); // green 2
+    f.runner.push(0, PASS_OUT); // refactor
+    f.runner.push(0, PASS_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    f.runner.break_index_on_next_run();
+    wf.devrun_drive(&id).unwrap();
+    assert_stopped_unread(&f, &wf, &id, coding::RED);
+
+    f.runner.fix_index();
+    respond(&wf, &id, coding::CHOICE_RETRY);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed", "{}", get(&wf, &id));
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS
+    );
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .count();
+    assert_eq!(greens, 2, "green's weakened test was not refused");
+}
+
+/// #1158 re-check F1: on Tamma AI, `git status` fails at red's record. The step stops here
+/// before its model; Tamma AI still holds the step, so "Try again" runs it again here (never an
+/// answer to a wait Tamma AI does not hold), and the run completes.
+#[test]
+fn on_tamma_ai_a_failed_status_at_red_s_record_stops_and_try_again_completes() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // the baseline, then the record fails
+    f.runner.push(0, PASS4); // the baseline again after "Try again"
+    f.runner.push(101, RED2);
+    let id = start_coding(&f, &wf);
+    f.runner.break_index_on_next_run();
+    let _ = wf.devrun_drive(&id);
+    assert_eq!(get(&wf, &id)["engine"], "brain");
+    assert_stopped_unread(&f, &wf, &id, coding::RED);
+
+    f.runner.fix_index();
+    respond(&wf, &id, coding::CHOICE_RETRY);
+    let _ = wf.devrun_drive(&id);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == coding::RED)
+            .count(),
+        1
+    );
+    // Tamma AI held the step, not a wait: the real server refuses an answer (409), so none
+    // may be sent. (This fake would take one.)
+    let answers: Vec<String> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.contains("\"choice\""))
+        .cloned()
+        .collect();
+    assert!(
+        answers.is_empty(),
+        "an answer was sent to Tamma AI: {answers:?}"
+    );
+}
+
+/// #1158 re-check: `git status` fails at a direct fix's record, before green. Green stops before
+/// its model; "Try again" records afresh and a weakened existing test is still refused.
+#[test]
+fn a_failed_status_at_a_direct_fix_s_record_stops_before_green_and_try_again_goes_on() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(true); });\n";
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+    let wf = f.open();
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Weakened.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", WEAKENED_ICS)],
+    );
+    let mut spec = coding_spec(&f);
+    spec.direct_fix_reason = Some(coding::SENDBACK_PERSON_REVISION.into());
+    let id = wf.devrun_start(&spec).unwrap();
+    let (index, kept) = corrupt_index(&f.repo);
+    wf.devrun_drive(&id).unwrap();
+    assert_stopped_unread(&f, &wf, &id, coding::GREEN);
+
+    std::fs::write(index, kept).unwrap();
+    respond(&wf, &id, coding::CHOICE_RETRY);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS,
+        "the weakened test was kept"
+    );
+    assert_ne!(get(&wf, &id)["status"], "completed");
 }
 
 /// Round-3 Finding 2a: citing a valid but UNRELATED AC (AC-8 calendar colour) for an edit to the
@@ -14296,8 +14638,8 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
     // Every attempt also loosens the old tracked test, citing nothing: Tamma's guard refuses it.
-    let edit_both = |f: &Fx| {
-        for _ in 0..3 {
+    let edit_both = |f: &Fx, attempts: usize| {
+        for _ in 0..attempts {
             f.agent.on_with_files(
                 Kind::Coding,
                 coding::GREEN,
@@ -14314,7 +14656,7 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
             f.runner.push(0, PASS32);
         }
     };
-    edit_both(&f);
+    edit_both(&f, 3);
     let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
     spec.work_workflow_id = work.clone();
     let id = wf.devrun_start(&spec).unwrap();
@@ -14337,8 +14679,9 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     let (message_id, ask) = ask_for(&f, &id);
     assert_eq!(ask["options"], json!(["restore_red_tests", "abort"]));
 
-    // Approving is not a choice; the Orchestrator restores, and the same happens again.
-    edit_both(&f);
+    // Approving is not a choice; the Orchestrator restores, and the attempt right after makes
+    // the same edits: the same result after an answer, asked again at once (tamma #873).
+    edit_both(&f, 1);
     orc_says(
         &f,
         "Restore.",
@@ -14369,7 +14712,8 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
             .iter()
             .filter(|c| c.stage == coding::GREEN)
             .count(),
-        6
+        4,
+        "one attempt after the restore"
     );
     assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"));
 }
@@ -14618,20 +14962,26 @@ fn a_rejected_review_of_an_approved_edit_sends_green_back_with_red_s_tests() {
 /// Three green attempts that pass but make `edit` to red's tests: the run waits again.
 fn three_more_passing_edits(f: &Fx, edit: &str) {
     for _ in 0..3 {
-        f.agent.on_with_files(
-            Kind::Coding,
-            coding::GREEN,
-            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
-            &[
-                ("tests/greet_test.rs", edit),
-                (
-                    "src/greet.rs",
-                    "pub fn greet() -> &'static str { \"hi\" }\n",
-                ),
-            ],
-        );
-        f.runner.push(0, PASS32);
+        one_more_passing_edit(f, edit);
     }
+}
+
+/// One green attempt that passes but makes `edit` to red's tests: right after a restore, the
+/// run waits again at once.
+fn one_more_passing_edit(f: &Fx, edit: &str) {
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[
+            ("tests/greet_test.rs", edit),
+            (
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+        ],
+    );
+    f.runner.push(0, PASS32);
 }
 
 /// The Orchestrator may restore the red tests again while the attempts make a new edit each
@@ -14650,14 +15000,24 @@ fn the_orchestrator_restores_again_only_an_edit_not_restored_before() {
         }))
     };
     const OTHER_EDIT: &str = "#[test]\nfn greets() { assert!(greet().len() > 1); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
-    // The first edit is restored; the attempts then make another edit, new, so the
+    let greens = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == coding::GREEN)
+            .count()
+    };
+    // The first edit is restored; the attempt right after makes another edit, new, so the
+    // card is asked again at once (the same result after an answer, tamma #873) and the
     // Orchestrator may restore that one too.
-    three_more_passing_edits(&f, OTHER_EDIT);
+    one_more_passing_edit(&f, OTHER_EDIT);
     restore(&wf, "Keep greets() exact.").unwrap();
     wf.devrun_drive(&id).unwrap();
-    three_more_passing_edits(&f, OTHER_EDIT);
+    assert_eq!(greens(), 4, "one attempt after the restore");
+    one_more_passing_edit(&f, OTHER_EDIT);
     restore(&wf, "Still exact: return \"hi\".").unwrap();
     wf.devrun_drive(&id).unwrap();
+    assert_eq!(greens(), 5, "one attempt after the restore");
     // The attempts made that same edit again: no progress, so no restore by the Orchestrator,
     // and the run still waits for a decision.
     let r = get(&wf, &id);
@@ -14670,8 +15030,25 @@ fn the_orchestrator_restores_again_only_an_edit_not_restored_before() {
         options.iter().any(|o| o == "approve_red_edit"),
         "{options:?}"
     );
+    // The person restores, and green makes red's tests pass without editing them: the run
+    // goes on to the end. (Before #1138 an unscripted green here failed three times and the
+    // run escalated for it; a reply that fails with nothing measured is now a refusal and asks
+    // the person, so the fixture scripts the rest of the run.)
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.runner.push(0, PASS32);
+    script_coding_rest(&f.agent, 0);
     respond(&wf, &id, "restore_red_tests");
-    assert_eq!(get(&wf, &id)["wait"], Value::Null);
+    let done = get(&wf, &id);
+    assert_eq!(done["wait"], Value::Null, "{done}");
+    assert_eq!(done["status"], "completed", "{done}");
 }
 
 /// The Orchestrator approves an edit, the review of the test change rejects it, and the
@@ -15528,17 +15905,18 @@ fn unchanged_worktree_reuses_recorded_test_and_lint_results_and_reruns_after_edi
         coding::REFACTOR,
         json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
     );
-    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE, then replies blocked
+    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE, then leaves the
+    // logs check without evidence (a blocked reply would ask the person at once, tamma #873)
     // so VERIFY #2 runs on the exact same unchanged worktree and MUST hit the lint cache!
     f.agent.on(
         Kind::Coding,
         coding::VERIFY,
-        json!({"status": "blocked", "checks": [
+        json!({"status": "succeeded", "checks": [
             {"id": "build", "status": "done", "evidence": "cargo build: finished"},
             {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
             {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
             {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
-            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "logs", "status": "done", "evidence": ""},
             {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
             {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
@@ -16150,6 +16528,255 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
     assert!(
         last_error.contains("self_review") && last_error.contains("no saved result"),
         "{last_error}"
+    );
+}
+
+/// A `verify_gate` step on Tamma AI, at `step_seq`.
+fn verify_gate_step(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
+    tamma_workflows::devruns::DevDecision::Execute {
+        stage_id: "verify".into(),
+        step_seq,
+        brief: "# Verify".into(),
+        round: 0,
+        brain_role: None,
+        file_issue: None,
+        reads_stages: Vec::new(),
+        step_meta: Some(tamma_workflows::devruns::StepMeta {
+            verify_checks: Some(vec!["test".into()]),
+            ..tamma_workflows::devruns::StepMeta::default()
+        }),
+    }
+}
+
+/// A coding child on Tamma AI from the run's base commit: Tamma AI's own policy runs design
+/// and red here (the native path), then sends a `verify_gate` step, then halts. Returns the
+/// child's status and the receipts sent.
+fn native_red_then_verify(f: &Fx, base_fails: bool) -> (String, Vec<Value>) {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    if base_fails {
+        // Verify runs red's new tests on the base: they fail there, as they must.
+        for _ in 0..4 {
+            f.runner.push(101, RED2);
+        }
+    }
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&f.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let brain = &brains[1];
+    let spawned = brain
+        .start(
+            "srv",
+            &ctx,
+            &tamma_workflows::devruns::StartSpec::default(),
+            0,
+        )
+        .unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    *brain.inject.lock().unwrap() = Some(Inject::Then(
+        Box::new(Inject::Policy),
+        Box::new(Inject::Then(
+            Box::new(Inject::decide(verify_gate_step(3))),
+            Box::new(Inject::decide(halt())),
+        )),
+    ));
+    let mut start = start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    start.base_oid = Some(base);
+    let (status, _) = wf
+        .devrun_run_child(
+            DevChild {
+                start,
+                remote_run_id: "run-1-coding-verify".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+                brain_role: None,
+            },
+            &|| false,
+        )
+        .unwrap();
+    let receipts = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.get("status").is_some())
+        .collect();
+    (status, receipts)
+}
+
+/// #1158 M6: a native red records the run's pre-run baseline, so a `verify_gate` step after it
+/// never stops at the card of a run an earlier version started.
+#[test]
+fn on_tamma_ai_a_verify_gate_after_a_native_red_raises_no_stop_card() {
+    let f = fx();
+    let (status, _) = native_red_then_verify(&f, true);
+    let cards: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.WAITING")
+            .into_iter()
+            .filter(|e| e["reasonCode"] == "no_base_commit")
+            .collect();
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(status, "halted");
+}
+
+/// A coding child on Tamma AI from the run's base commit: Tamma AI's own policy runs design,
+/// red, green and red_review here (the native path) on the ICS contract change, whose green
+/// updates the existing tracked `tests/ics.test.js` and whose red_review approves it; then
+/// Tamma AI sends a `verify_gate` step, then halts. Returns the child's status and receipts.
+fn approved_ics_change_then_verify(f: &Fx) -> (String, Vec<Value>) {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let mut start = script_ics_contract_change(f);
+    {
+        // Verify replaces refactor and the native verify: red's new test fails on the base,
+        // then the tests pass.
+        let mut queue = f.runner.queue.lock().unwrap();
+        queue.pop_back();
+        queue.pop_back();
+    }
+    f.runner.push(
+        101,
+        "running 1 test\ntest ac5_escape_semicolons ... FAILED\nfailures:\nac5_escape_semicolons\ntest result: FAILED. 0 passed; 1 failed;\n",
+    );
+    f.runner.push(
+        0,
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_escape_semicolons ... ok\ntest result: ok. 2 passed; 0 failed;\n",
+    );
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&f.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let brain = &brains[1];
+    let spawned = brain
+        .start(
+            "srv",
+            &ctx,
+            &tamma_workflows::devruns::StartSpec::default(),
+            0,
+        )
+        .unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    let policy = |next: Inject| Inject::Then(Box::new(Inject::Policy), Box::new(next));
+    *brain.inject.lock().unwrap() = Some(policy(policy(policy(Inject::Then(
+        Box::new(Inject::decide(verify_gate_step(5))),
+        Box::new(Inject::decide(halt())),
+    )))));
+    start.base_oid = Some(base);
+    let (status, _) = wf
+        .devrun_run_child(
+            DevChild {
+                start,
+                remote_run_id: "run-1-coding-ics".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+                brain_role: None,
+            },
+            &|| false,
+        )
+        .unwrap();
+    let receipts = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.get("status").is_some())
+        .collect();
+    (status, receipts)
+}
+
+/// #1158 review 2: a `verify_gate` after a native red_review that approved a change to an
+/// existing tracked test lets the approved change stand: a file in the state the native path
+/// accepted is no edit to refuse, so verify neither refuses it nor puts the old test back.
+#[test]
+fn on_tamma_ai_verify_keeps_a_test_change_red_review_approved() {
+    let f = fx();
+    let (status, receipts) = approved_ics_change_then_verify(&f);
+    assert_eq!(status, "halted");
+    let reviewed = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED_REVIEW)
+        .count();
+    assert_eq!(reviewed, 1, "red_review ran and approved the change");
+    let verify = receipts.last().expect("the verify receipt");
+    assert_ne!(verify["notes"], "red_tests_edited", "{verify}");
+    assert_eq!(verify["status"], "succeeded", "{verify}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        ICS_UPDATED,
+        "the approved change is kept"
+    );
+}
+
+/// #1158 M5: a verify refusal is no measured failure. New tests that pass on the base go to
+/// Tamma AI as a revision with the refusal's code, with no `tests_passed: false`, so they never
+/// count toward debugging (tamma#873).
+#[test]
+fn on_tamma_ai_a_verify_refusal_is_sent_without_a_measured_failure() {
+    let f = fx();
+    let (status, receipts) = native_red_then_verify(&f, false);
+    assert_eq!(status, "halted");
+    let verify = receipts.last().expect("the verify receipt");
+    assert_eq!(verify["notes"], "new_tests_pass_on_base", "{verify}");
+    assert_eq!(verify["status"], "needs_revision", "{verify}");
+    assert!(
+        verify.get("tests_passed").is_none_or(Value::is_null),
+        "{verify}"
     );
 }
 
