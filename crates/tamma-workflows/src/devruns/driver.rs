@@ -3050,8 +3050,10 @@ impl Workflows {
                         };
                     Some((
                         coding::RED_TESTS_EDITED,
-                        format!(
-                            "Verify refused: pre-existing tests were edited ({detail}). {put_back}"
+                        refusal_note(
+                            "Verify refused: pre-existing tests were edited (",
+                            &detail,
+                            &format!("). {put_back}"),
                         ),
                     ))
                 }
@@ -4586,14 +4588,14 @@ impl Workflows {
                 // that changes nothing is never judged on the edit (#1153).
                 let restored =
                     self.restore_with_copies(row, git.as_ref(), &root, &base_ref, &facts, &files)?;
-                let note = match restored {
-                    None => format!("{detail}. {COPY_FAILED}."),
+                let tail = match restored {
+                    None => format!(". {COPY_FAILED}."),
                     Some(p) => match p.note() {
-                        n if n.is_empty() => detail,
-                        n => format!("{detail}. {n}"),
+                        n if n.is_empty() => String::new(),
+                        n => format!(". {n}"),
                     },
                 };
-                facts.notes = Some(clip(&note, coding::MAX_NOTES_CHARS));
+                facts.notes = Some(refusal_note("", &detail, &tail));
                 // A refusal, not a measured failure: tamma#873's code for edited tests, and
                 // no `tests_passed`, so it never counts toward debugging.
                 receipt.status = Status::NeedsRevision;
@@ -5015,28 +5017,10 @@ impl Workflows {
             facts.baseline_ran = before
                 .as_ref()
                 .map(|o| trusted::ran_tests(o).into_iter().collect());
-            facts.dirty_before = git
-                .as_ref()
-                .map(|g| trusted::dirty_files(g, &root))
-                .unwrap_or_default();
-            // Snapshot ONLY pre-existing dirty files (`facts.dirty_before`) BEFORE the model runs:
-            // O(#dirty_before) (zero git calls on a clean repo!) while preserving every uncommitted
-            // user edit AND preserving symlinks via `SYMLINK_SNAPSHOT_PREFIX` (never aborting the
-            // whole snapshot when a symlink sits under `tests/`). Any clean file's pre-run content
-            // is identical to `base_oid`.
-            let dirty_before_paths: Vec<String> =
-                facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
-            if let Some(g) = git.as_ref() {
-                if !dirty_before_paths.is_empty() {
-                    let (snap, incomplete) =
-                        tracked_guard::snapshot_baseline_files(g, &root, &dirty_before_paths);
-                    facts.base_tracked_snapshot = snap;
-                    facts.base_tracked_snapshot_incomplete = incomplete;
-                }
-            }
-            // A later flow step (a verify_gate after a native red) holds the run to this
-            // baseline; it is never asked about again (`Workflows::flow_pre_run`).
-            facts.pre_run_recorded = true;
+            // The files already changed and a snapshot of them, BEFORE the model runs: this
+            // record replaces the one taken at the start, an incomplete one included. A later
+            // flow step (a verify_gate after a native red) holds the run to it.
+            record_pre_run_baseline(git.as_ref(), &root, &mut facts);
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
         } else if kind == Kind::Coding
@@ -5045,23 +5029,8 @@ impl Workflows {
             && !facts.base_discovery_done
             && facts.tracked_test_files.is_empty()
         {
-            facts.dirty_before = git
-                .as_ref()
-                .map(|g| trusted::dirty_files(g, &root))
-                .unwrap_or_default();
-            let dirty_before_paths: Vec<String> =
-                facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
-            if let Some(g) = git.as_ref() {
-                if !dirty_before_paths.is_empty() {
-                    let (snap, incomplete) =
-                        tracked_guard::snapshot_baseline_files(g, &root, &dirty_before_paths);
-                    facts.base_tracked_snapshot = snap;
-                    facts.base_tracked_snapshot_incomplete = incomplete;
-                }
-            }
-            // A later flow step (a verify_gate after a native red) holds the run to this
-            // baseline; it is never asked about again (`Workflows::flow_pre_run`).
-            facts.pre_run_recorded = true;
+            // As before red: this record replaces the one taken at the start.
+            record_pre_run_baseline(git.as_ref(), &root, &mut facts);
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
         }
@@ -6366,6 +6335,17 @@ impl Workflows {
                 // The base the edits are told against: only where a base-tracked file changed.
                 let (red_base, red_base_edits) = if red_touched_base {
                     let red_base = run_base(facts)?;
+                    // A record of the files before the run that is incomplete holds no state
+                    // for the files it missed, and they may be any of the tests: red cannot be
+                    // checked, so it stops rather than skip them.
+                    if facts.base_tracked_snapshot_incomplete {
+                        facts.cached_test_run = None;
+                        facts.cached_lint_run = None;
+                        facts.base_verify_escalation = Some(
+                            "Could not verify pre-existing tracked tests in `red`: the record of the files before the run is incomplete.".into(),
+                        );
+                        return Ok(());
+                    }
                     let edits = match tracked_guard::find_base_tracked_edits(
                         git,
                         root,
@@ -11544,13 +11524,17 @@ fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mu
     }
     facts.dirty_before = listed.flatten().unwrap_or_default();
     let paths: Vec<String> = facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
-    if let Some(g) = git {
-        if !paths.is_empty() {
-            let (snap, incomplete) = tracked_guard::snapshot_baseline_files(g, root, &paths);
-            facts.base_tracked_snapshot = snap;
-            facts.base_tracked_snapshot_incomplete = incomplete;
-        }
-    }
+    // Both fields from this recording, always: an earlier record (an incomplete one included)
+    // never stands beside it. A clean tree has nothing to keep: every file is as at the base.
+    // Only pre-existing changed files are snapshot (no git call on a clean tree), symbolic links
+    // by their target (`SYMLINK_SNAPSHOT_PREFIX`).
+    (
+        facts.base_tracked_snapshot,
+        facts.base_tracked_snapshot_incomplete,
+    ) = match git {
+        Some(g) if !paths.is_empty() => tracked_guard::snapshot_baseline_files(g, root, &paths),
+        _ => (Vec::new(), false),
+    };
     facts.pre_run_recorded = true;
 }
 
@@ -11631,7 +11615,7 @@ impl PutBack {
         }
         if !self.copies.is_empty() {
             parts.push(format!(
-                "It kept a copy of each in git first: {}.",
+                "Before putting anything back, Tamma kept a copy in git: {}.",
                 self.copies.join("; ")
             ));
         }
@@ -11643,6 +11627,17 @@ impl PutBack {
         }
         parts.join(" ")
     }
+}
+
+/// A refusal's note, `head` + `detail` + `tail`, at most [`coding::MAX_NOTES_CHARS`]: only
+/// `detail` (the edits' summary, which can be long) is clipped, so what was put back and where
+/// its copies are (`tail`) is never cut off.
+fn refusal_note(head: &str, detail: &str, tail: &str) -> String {
+    let room = coding::MAX_NOTES_CHARS.saturating_sub(head.chars().count() + tail.chars().count());
+    clip(
+        &format!("{head}{}{tail}", clip(detail, room)),
+        coding::MAX_NOTES_CHARS,
+    )
 }
 
 /// Whether `path`, now, holds product code beside its tests: a source file that is not a test
@@ -14550,5 +14545,34 @@ diff --git a/src/greet.rs b/src/greet.rs
         let mut facts = Facts::default();
         record_pre_run_baseline(Some(&git), &repo, &mut facts);
         assert!(!facts.base_tracked_snapshot_incomplete);
+    }
+
+    /// #1158 re-review F2: a long summary of the edits is clipped, never what was put back and
+    /// where its copies are.
+    #[test]
+    fn a_long_refusal_keeps_the_copies_it_names() {
+        let detail = "x".repeat(coding::MAX_NOTES_CHARS * 2);
+        let tail = ". Tamma put a.test.js back as it was before the run. Before putting anything back, Tamma kept a copy in git: a.test.js: git cat-file -p 0123abcd.";
+        let note = refusal_note("Verify refused: (", &detail, tail);
+        assert!(note.ends_with(tail), "{note}");
+        assert!(note.starts_with("Verify refused: (x"), "{note}");
+        assert_eq!(note.chars().count(), coding::MAX_NOTES_CHARS);
+        // A short one is whole.
+        assert_eq!(refusal_note("h ", "d", " t"), "h d t");
+    }
+
+    /// #1158 re-review F4: a note whose restore put nothing back never says it kept copies
+    /// "first", and names them all the same.
+    #[test]
+    fn a_note_with_copies_and_nothing_put_back_names_the_copies() {
+        let p = PutBack {
+            restored: Vec::new(),
+            left: Vec::new(),
+            copies: vec!["a.test.js: git cat-file -p 0123abcd".to_owned()],
+        };
+        assert_eq!(
+            p.note(),
+            "Before putting anything back, Tamma kept a copy in git: a.test.js: git cat-file -p 0123abcd."
+        );
     }
 }

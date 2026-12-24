@@ -10030,6 +10030,93 @@ fn red_weakening_existing_tracked_test_is_refused_and_restored_to_base() {
     );
 }
 
+/// #1158 re-review F1: `git status` fails once when the run starts (its record of what was
+/// there is then incomplete), and the tree is clean at red. Red's own record replaces the
+/// incomplete one, so its guard is on: a weakened existing test is refused and put back.
+#[test]
+fn a_failed_status_at_start_never_turns_red_s_guard_off() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(true); });\n";
+    const NEW_RED: &str = "test('ac5_move_ics', () => { assert.equal(move(), 'ok'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... FAILED\nfailures:\nac5_move_ics\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 1.", "checks": ok_checks_coding(coding::RED)}),
+        &[
+            ("tests/ics.test.js", WEAKENED_ICS),
+            ("tests/move.test.js", NEW_RED),
+        ],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 2.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    script_coding_rest(&f.agent, 1);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+
+    // A corrupt index: `git status` fails while the run starts.
+    let index = f.repo.join(".git/index");
+    let kept = std::fs::read(&index).unwrap();
+    std::fs::write(&index, b"not an index").unwrap();
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    std::fs::write(&index, kept).unwrap();
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let facts: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let facts: Value = serde_json::from_str(&facts).unwrap();
+    assert_eq!(facts["base_tracked_snapshot_incomplete"], true, "{facts}");
+
+    wf.devrun_drive(&id).unwrap();
+    let reds: Vec<String> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt)
+        .collect();
+    assert_eq!(reds.len(), 2, "the weakened test passed red's guard");
+    assert!(
+        reds[1].contains("Refused in `red`") && reds[1].contains("tests/ics.test.js"),
+        "{}",
+        reds[1]
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS
+    );
+    assert_eq!(get(&wf, &id)["status"], "completed");
+}
+
 /// Round-3 Finding 2a: citing a valid but UNRELATED AC (AC-8 calendar colour) for an edit to the
 /// ICS escaping test (`ics_title`) MUST be refused and restored before `red_review`.
 #[test]

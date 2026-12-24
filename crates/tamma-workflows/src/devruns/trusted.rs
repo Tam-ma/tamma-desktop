@@ -3075,13 +3075,16 @@ pub fn changed_paths_since(git: &tamma_git::Git, root: &Path, base: &str) -> Opt
         .into_iter()
         .map(|(p, _)| p)
         .collect();
+    // Two commits' trees: a partial clone has them, so no missing object is ever fetched.
     let committed = git
         .cmd(root)
+        .env("GIT_NO_LAZY_FETCH", "1")
         .args([
             "diff",
             "--name-only",
             "-z",
             "--no-renames",
+            "--end-of-options",
             base,
             "HEAD",
             "--",

@@ -42,6 +42,9 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
   - In a checkout Tamma's guarded git read refuses (partial clone, own hook settings, grafts, a work tree elsewhere), every editing turn failed `floor_unavailable`. The flow's change list now falls back to plain `git status` plus `git diff --name-only <base> HEAD`, as before, and still fails closed if that fails.
   - The copies' ids were told only in the project's thread, which a run may not write to. The step's note names them too, and a symbolic link by its target.
   - A failed `git status` at the start recorded an empty baseline as complete. The record is now incomplete, so the guard cannot run.
+  - The flow's fallback listing is `git status`, as main had, plus `git diff --name-only <base> HEAD`, which is new: it finds a new test committed in the turn.
+
+- Its re-check at cdeda49f1 found that the incomplete record could turn the native guard off: red's own record only replaced it on a dirty tree, and `find_base_tracked_edits` skips every file an incomplete record does not hold. Red's record (and the direct-fix one) now always replaces it, and red stops if its own record is incomplete. A long refusal clips only the edits' summary, never the copies' ids.
 
 ## What we learned
 - Putting a whole file back to undo a test edit also undoes the product code beside the test. Restore only what the refusal is about, or leave the file and keep refusing.
