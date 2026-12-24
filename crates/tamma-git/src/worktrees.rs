@@ -971,6 +971,7 @@ impl Workspace {
             requested_base_ref: req.base_ref.clone(),
             resolved_base_ref: resolved_ref,
             resolved_base_oid: resolved_oid.clone(),
+            synced_base_oids: Vec::new(),
             started_from_origin,
             head: None,
             ownership_state: Ownership::Pending,

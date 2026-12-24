@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use crate::error::{GitError, Result};
+use crate::registry::WorktreeRecord;
 use crate::runner::{command_error, is_full_oid, Git};
 use crate::Workspace;
 
@@ -118,6 +119,9 @@ impl Workspace {
             crate::hygiene::Guarded::Commit,
         )?;
         crate::nested::check_merge(&git, wt, &head_before, &target_oid)?;
+        // Before the merge: a stop between the two leaves a commit `HEAD` does not hold, which
+        // `effective_base` skips, never a merged base nobody recorded.
+        self.record_synced_base(&rec.worktree_id, &target_oid)?;
         let mut cmd = git.cmd(wt);
         if git.configured_identity(wt)?.is_some() {
             cmd = cmd.repository_identity()?;
@@ -174,6 +178,37 @@ impl Workspace {
         }
 
         Err(command_error(&["merge"], &merged))
+    }
+
+    /// The commit a managed worktree's own changes are measured against: the newest base-branch
+    /// commit a sync brought in, else the commit the worktree was made from. Only what Tamma
+    /// recorded counts, never `HEAD`, which an agent moves with a commit, an amend, a reset or
+    /// another branch. A synced commit `HEAD` no longer holds (the merge failed, or the branch
+    /// was reset before it) does not count.
+    pub fn effective_base(&self, rec: &WorktreeRecord) -> Result<String> {
+        let git = self.guarded_git(rec)?;
+        let wt = &rec.worktree_path;
+        if let Some(head) = git.head(wt)? {
+            for synced in rec.synced_base_oids.iter().rev() {
+                if git.is_ancestor(wt, synced, &head)? {
+                    return Ok(synced.clone());
+                }
+            }
+        }
+        Ok(rec.resolved_base_oid.clone())
+    }
+
+    fn record_synced_base(&self, worktree_id: &str, base: &str) -> Result<()> {
+        self.mutate(|m| {
+            let r = m
+                .worktree_mut(worktree_id)
+                .ok_or_else(|| GitError::NotFound(format!("worktree {worktree_id}")))?;
+            // A retried merge of the same commit moves it to the end.
+            r.synced_base_oids.retain(|oid| oid != base);
+            r.synced_base_oids.push(base.to_owned());
+            r.updated_at = tamma_core::now_rfc3339();
+            Ok(())
+        })
     }
 
     fn ensure_on_branch(git: &Git, wt: &Path, expected_branch: &str) -> Result<()> {
