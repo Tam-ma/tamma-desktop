@@ -37,6 +37,9 @@ pub struct PullRequest {
     pub mergeable: String,
     pub url: String,
     pub updated_at: String,
+    /// The login that opened it, when the provider said (not cached locally).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +386,7 @@ mod tests {
             mergeable: "clean".into(),
             url: String::new(),
             updated_at: String::new(),
+            author: String::new(),
         }
     }
 

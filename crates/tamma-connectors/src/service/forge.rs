@@ -104,6 +104,7 @@ pub(crate) fn load_pr(
                     mergeable: r.get(9)?,
                     url: r.get(10)?,
                     updated_at: r.get(11)?,
+                    author: String::new(),
                 },
                 r.get(12)?,
             ))
@@ -139,6 +140,7 @@ fn load_prs_for_head(
             mergeable: r.get(9)?,
             url: r.get(10)?,
             updated_at: r.get(11)?,
+            author: String::new(),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

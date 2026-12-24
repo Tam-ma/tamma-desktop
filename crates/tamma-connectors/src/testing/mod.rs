@@ -237,6 +237,12 @@ impl FakeProviders {
         self.lock().gh.set_pr_text(repo, number, body, labels);
     }
 
+    /// Opens a pull request from `head` into `base` as `author` (not through the API), and
+    /// returns its number.
+    pub fn gh_open_pr_as(&self, repo: &str, head: &str, base: &str, author: &str, body: &str) -> u64 {
+        self.lock().gh.open_pr_as(repo, head, base, author, body)
+    }
+
     /// Someone else edits the pull request's description once `reads` more reads of it have
     /// been served (the next read after those sees the edit).
     pub fn gh_edit_pr_after_reads(&self, repo: &str, number: u64, reads: u32) {

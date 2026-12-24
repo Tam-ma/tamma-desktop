@@ -28,6 +28,8 @@ pub struct GhPr {
     pub patches: u32,
     /// Someone else edits the description once this many more reads have been served.
     pub edited_after_reads: Option<u32>,
+    /// The login that opened it.
+    pub author: String,
 }
 
 /// A fake check run (a GitHub Actions job when `actions`).
@@ -102,6 +104,7 @@ fn pr_json(repo: &str, p: &GhPr) -> Value {
         "html_url": format!("https://github.com/{repo}/pull/{}", p.number),
         "updated_at": p.updated_at,
         "labels": p.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+        "user": {"login": p.author},
     })
 }
 
@@ -223,9 +226,44 @@ impl GitHub {
                 labels: Vec::new(),
                 patches: 0,
                 edited_after_reads: None,
+                author: "someone-else".into(),
             });
         body.clone_into(&mut p.body);
         p.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+    }
+
+    pub(super) fn open_pr_as(
+        &mut self,
+        repo: &str,
+        head: &str,
+        base: &str,
+        author: &str,
+        body: &str,
+    ) -> u64 {
+        let r = self.repos.entry(repo.to_owned()).or_default();
+        let number = r.prs.keys().max().copied().unwrap_or(0) + 1;
+        r.prs.insert(
+            number,
+            GhPr {
+                number,
+                title: format!("PR {number}"),
+                body: body.to_owned(),
+                open: true,
+                draft: false,
+                head_ref: head.to_owned(),
+                head_sha: fake_sha(&format!("{repo}#{number}")),
+                base_ref: base.to_owned(),
+                merged: false,
+                merge_sha: None,
+                updated_at: String::new(),
+                merge_attempts: 0,
+                labels: Vec::new(),
+                patches: 0,
+                edited_after_reads: None,
+                author: author.to_owned(),
+            },
+        );
+        number
     }
 
     pub(super) fn edit_pr_after_reads(&mut self, repo: &str, number: u64, reads: u32) {
@@ -454,6 +492,7 @@ pub(super) fn handle_rest(
                 labels: Vec::new(),
                 patches: 0,
                 edited_after_reads: None,
+                author: user.login.clone(),
             };
             let v = pr_json(&repo, &pr);
             r.prs.insert(number, pr);

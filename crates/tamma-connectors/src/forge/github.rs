@@ -51,6 +51,7 @@ pub(crate) fn map_pr(v: &Value) -> PullRequest {
         mergeable: mergeable.to_owned(),
         url: s(v, "html_url"),
         updated_at: s(v, "updated_at"),
+        author: s(&v["user"], "login"),
     }
 }
 
