@@ -17147,18 +17147,33 @@ fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
     script_coding_design_red(&f.agent);
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
-    // Green fails its budget on a failure debugging cannot reproduce (the step itself failed):
-    // the coding run stops on purpose (`non_debuggable_failure`), and the person decides.
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+    // Green is blocked by a program it cannot install: the person is asked once, says go on
+    // without it, and green is blocked by it again. The coding run stops on purpose
+    // (`still_missing`), and the work's person decides. (Before #1138 a green that failed its
+    // budget with nothing measured stopped the run; that is now a refusal the run asks about.)
+    for _ in 0..2 {
         f.agent.on(
             Kind::Coding,
             coding::GREEN,
-            json!({"status": "failed", "document": "The change does not build."}),
+            json!({"status": "blocked", "document": "The change needs wrangler.",
+                "missing_tool": {"tool": "wrangler", "why": "offline"}}),
         );
     }
     let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let asked = run_of(&wf, "coding");
+    assert_eq!(
+        asked["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL,
+        "{asked}"
+    );
+    respond(&wf, asked["run_id"].as_str().unwrap(), "proceed");
+    wf.drive(&work).unwrap();
     let stopped = run_of(&wf, "coding");
     assert_eq!(stopped["status"], "escalated", "{stopped}");
+    assert_eq!(
+        stopped["outcome_code"],
+        tamma_workflows::devruns::missing_tool::STILL_MISSING
+    );
     let task = pending_task(&wf, &work);
     assert_eq!(task["kind"], "escalation", "{task}");
     // Coding is turned off before the continuation the answer asks for starts.
