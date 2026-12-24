@@ -26,7 +26,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - The proof run (the tests alone, before the fixes) showed a worse bug: the flow path never recorded the pre-run baseline (`dirty_before` and the snapshot of files already changed).
   - The existing-test guard compared with the commit, so the person's own uncommitted change to a test read as the run's edit, and the restore overwrote it.
   - Every run now records the changed files and their snapshot when it starts, next to #1135's base commit.
-  - With no base commit, an editing step's floors and verify fail closed, as #1135 rules. HEAD is no stand-in.
+  - With no base commit, #1135's gate stops the run before its next step (`no_base_commit`, Stop only). Every check reads the base through `run_base`, which fails the step rather than read HEAD.
 - What a flow step changed is measured from the base commit to the worktree, not from `git status`, so on a flow run on this computer an edit the agent committed in its turn is refused and put back too. The staged and one-session paths still list changes from `git status` (#1177).
 
 - A run an earlier version started has no recorded baseline. If any test differs from the base, or the tests cannot be compared, it stops at #1135's `no_base_commit` card, which can only stop the run. If nothing differs, it records the baseline silently.
