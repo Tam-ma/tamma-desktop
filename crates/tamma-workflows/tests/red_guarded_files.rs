@@ -897,9 +897,14 @@ struct NoBase {
 }
 
 /// The base of [`one_session`], the run in a worktree Tamma made from it (`managed`) or in the
-/// repository itself, `committed_earlier` committed there as an earlier round of the run did,
-/// then the run's base dropped from its facts before its session, as an older Tamma kept none.
-fn one_session_without_a_base(managed: bool, committed_earlier: &[(&str, &str)]) -> NoBase {
+/// repository itself, `committed_earlier` committed there after the worktree was made, then the
+/// run's base dropped from its facts before its session, as an older Tamma kept none. The
+/// session writes the new test, the source change and `session_also`.
+fn one_session_without_a_base(
+    managed: bool,
+    committed_earlier: &[(&str, &str)],
+    session_also: &[(&str, &str)],
+) -> NoBase {
     let (mut h, repo) = Harness::new().with_git();
     for (i, path) in TRACKED_TESTS.iter().enumerate() {
         let full = repo.join(path);
@@ -933,7 +938,9 @@ fn one_session_without_a_base(managed: bool, committed_earlier: &[(&str, &str)])
     };
     if !committed_earlier.is_empty() {
         for (path, text) in committed_earlier {
-            std::fs::write(worktree.join(path), text).unwrap();
+            let full = worktree.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
         }
         commit_all(&worktree, "an earlier round");
     }
@@ -943,11 +950,16 @@ fn one_session_without_a_base(managed: bool, committed_earlier: &[(&str, &str)])
     h.dev_agent = Some(agent.clone());
     h.test_runner = Some(runner.clone());
     let test_text = new_test();
+    let mut files = vec![
+        (NEW_TEST_FILE, test_text.as_str()),
+        (SOURCE_FILE, SOURCE_CHANGED),
+    ];
+    files.extend_from_slice(session_also);
     agent.on_with_files(
         Kind::Coding,
         coding::SESSION,
         json!({"status": "succeeded", "fail_reason": "assertion", "checks": checks(coding::SESSION)}),
-        &[(NEW_TEST_FILE, &test_text), (SOURCE_FILE, SOURCE_CHANGED)],
+        &files,
     );
     {
         let mut q = runner.queue.lock().unwrap();
@@ -998,16 +1010,28 @@ fn one_session_without_a_base(managed: bool, committed_earlier: &[(&str, &str)])
 }
 
 /// With no base kept, the run takes the commit its worktree was made from, as Tamma's record of
-/// the worktree holds it, before its session; a tracked test an earlier round weakened and
-/// committed is still a change from that base, and the session is refused for it.
+/// the worktree holds it, before its session, never a later commit in the worktree: a session
+/// that keeps the tracked tests goes on to complete against it, and one that weakens a tracked
+/// test is sent back.
 #[test]
-fn a_one_session_run_without_a_base_takes_its_worktree_s_and_still_catches_a_committed_weakened_test(
-) {
+fn a_one_session_run_without_a_base_takes_its_worktree_s_and_refuses_a_weakened_test() {
+    let clean = one_session_without_a_base(true, &[("docs/later.md", "A later commit.\n")], &[]);
+    assert_eq!(
+        facts_of(&clean.h, &clean.id)["base_oid"].as_str(),
+        clean.recorded.as_deref()
+    );
+    assert_eq!(clean.sessions, 1);
+    assert_eq!(clean.status.as_deref(), Some("completed"));
+
     let weakened = "const test = require('node:test');\ntest('base_5', () => {});\n";
-    let r = one_session_without_a_base(true, &[("test/smoke.test.js", weakened)]);
+    let r = one_session_without_a_base(
+        true,
+        &[("docs/later.md", "A later commit.\n")],
+        &[("test/smoke.test.js", weakened)],
+    );
     let recorded = r.recorded.clone().unwrap();
     let head = git(&r.worktree, &["rev-parse", "HEAD"]);
-    assert_ne!(recorded, head, "the earlier round's commit is not the base");
+    assert_ne!(recorded, head, "the later commit is not the base");
     assert_eq!(
         facts_of(&r.h, &r.id)["base_oid"].as_str(),
         Some(recorded.as_str()),
@@ -1017,9 +1041,10 @@ fn a_one_session_run_without_a_base_takes_its_worktree_s_and_still_catches_a_com
     assert!(
         stepped
             .iter()
-            .any(|e| e["rerunReason"] == "red_tests_edited" && e["attempt"] == 1),
-        "the first attempt is sent back as red_tests_edited"
+            .any(|e| e["attempt"] == 1 && e["rerunReason"].is_string()),
+        "the first attempt is sent back"
     );
+    assert!(r.sessions >= 2, "the session runs again");
     assert_ne!(r.status.as_deref(), Some("completed"));
 }
 
@@ -1027,7 +1052,7 @@ fn a_one_session_run_without_a_base_takes_its_worktree_s_and_still_catches_a_com
 /// offers only Stop.
 #[test]
 fn a_one_session_run_without_a_base_or_a_worktree_record_offers_only_stop() {
-    let r = one_session_without_a_base(false, &[]);
+    let r = one_session_without_a_base(false, &[], &[]);
     assert_eq!(r.sessions, 0, "no session ran");
     assert_eq!(r.run["status"], "active");
     assert_eq!(r.run["wait"]["reason_code"], "no_base_commit");

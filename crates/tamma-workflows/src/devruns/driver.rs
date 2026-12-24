@@ -5633,7 +5633,7 @@ impl Workflows {
     /// Before any step: `true` when the run has its base commit. A run from an older Tamma
     /// that recorded none takes, once, the commit its worktree was made from, as Tamma's record
     /// of the worktree holds it (`resolved_base_oid`, set when the worktree was made and never
-    /// changed), and saves it: tests a round weakened and committed are still changes from it.
+    /// changed), and saves it: a later commit in the worktree never becomes the base.
     /// With no such record the run stops on [`NO_BASE_COMMIT`] (`false`), offering only Stop:
     /// no later HEAD ever becomes its base. With no Git here there is no base to read either,
     /// and no step reads one.

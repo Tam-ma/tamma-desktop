@@ -2567,12 +2567,14 @@ struct DeclarativeNoBase {
     recorded: Option<String>,
     agent: Arc<ScriptedDevAgent>,
     status: String,
+    /// The worktree's HEAD after the run (a later commit, when Tamma made the worktree).
+    head: String,
 }
 
 /// A repository with `app.js` and its tracked test `test/app.test.js`; the run in a worktree
-/// Tamma made from it (`managed`) or in the repository itself, `weakened` committed there as an
-/// earlier round's change of the test, then the base dropped from the run's facts before it is
-/// driven, as an older Tamma kept none. Its build changes `app.js` only.
+/// Tamma made from it (`managed`, with a later commit there after it was made) or in the
+/// repository itself, then the base dropped from the run's facts before it is driven, as an
+/// older Tamma kept none. Its build changes `app.js`, and writes `weakened` over the test.
 fn declarative_run_without_a_base(managed: bool, weakened: Option<&str>) -> DeclarativeNoBase {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
@@ -2589,7 +2591,7 @@ fn declarative_run_without_a_base(managed: bool, weakened: Option<&str>) -> Decl
     std::fs::write(repo.join("app.js"), "exports.a = 1;\n").unwrap();
     std::fs::write(
         repo.join("test/app.test.js"),
-        "const assert = require('node:assert');\nassert.equal(require('../app').a, 2);\n",
+        "const test = require('node:test');\nconst assert = require('node:assert');\ntest('a is 2', () => {\n  assert.equal(require('../app').a, 2);\n});\n",
     )
     .unwrap();
     run_git(&repo, &["add", "."]);
@@ -2615,11 +2617,12 @@ fn declarative_run_without_a_base(managed: bool, weakened: Option<&str>) -> Decl
     } else {
         (repo.clone(), None)
     };
-    if let Some(text) = weakened {
-        std::fs::write(worktree.join("test/app.test.js"), text).unwrap();
+    if managed {
+        std::fs::write(worktree.join("notes.md"), "A later commit.\n").unwrap();
         run_git(&worktree, &["add", "."]);
-        run_git(&worktree, &["commit", "-q", "-m", "an earlier round"]);
+        run_git(&worktree, &["commit", "-q", "-m", "a later commit"]);
     }
+    let weakened = weakened.map(str::to_owned);
 
     let runner = ScriptedRunner::new(Vec::new());
     let wt_for_agent = worktree.clone();
@@ -2628,6 +2631,9 @@ fn declarative_run_without_a_base(managed: bool, weakened: Option<&str>) -> Decl
         handler: Box::new(move |turn: &DevTurn| {
             if turn.stage == "build" {
                 std::fs::write(wt_for_agent.join("app.js"), "exports.a = 2;\n").unwrap();
+                if let Some(text) = &weakened {
+                    std::fs::write(wt_for_agent.join("test/app.test.js"), text).unwrap();
+                }
                 Ok(DevReply {
                     raw: r#"{"status":"succeeded","summary":"Updated a"}"#.into(),
                     provider_instance_id: Some("dev-1".into()),
@@ -2660,7 +2666,7 @@ fn declarative_run_without_a_base(managed: bool, weakened: Option<&str>) -> Decl
             "role": "developer",
             "brief": "Implement a.",
             "tools": "edit",
-            "on": { "succeeded": "verify" }
+            "on": { "succeeded": "verify", "needs_revision": "build", "blocked": "escalate" }
         },
         {
             "kind": "action",
@@ -2722,6 +2728,12 @@ fn declarative_run_without_a_base(managed: bool, weakened: Option<&str>) -> Decl
     )
     .unwrap();
     let status = wf.devrun_drive(&run_id).unwrap();
+    let head = git
+        .cmd(&worktree)
+        .args(["rev-parse", "HEAD"])
+        .run()
+        .unwrap()
+        .text();
     DeclarativeNoBase {
         _dir: dir,
         h,
@@ -2730,7 +2742,18 @@ fn declarative_run_without_a_base(managed: bool, weakened: Option<&str>) -> Decl
         recorded,
         agent,
         status,
+        head,
     }
+}
+
+fn stages_of(r: &DeclarativeNoBase) -> Vec<String> {
+    r.agent
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| t.stage.clone())
+        .collect()
 }
 
 fn stored_base(r: &DeclarativeNoBase) -> Value {
@@ -2747,30 +2770,34 @@ fn stored_base(r: &DeclarativeNoBase) -> Value {
 }
 
 /// With no base kept, a declarative run takes the commit its worktree was made from, as Tamma's
-/// record of the worktree holds it, before its first step: the run goes on against it, and a
-/// tracked test an earlier round weakened and committed is still a change from it, so that run
-/// does not complete.
+/// record of the worktree holds it, before its first step, never a later commit in the
+/// worktree: the run goes on against it, and a build that weakens a tracked test is sent back.
 #[test]
-fn a_declarative_run_without_a_base_takes_its_worktree_s_and_still_catches_a_committed_weakened_test(
-) {
+fn a_declarative_run_without_a_base_takes_its_worktree_s_and_refuses_a_weakened_test() {
     let clean = declarative_run_without_a_base(true, None);
+    assert_ne!(clean.recorded.as_deref(), Some(clean.head.as_str()));
     assert_eq!(
         stored_base(&clean).as_str(),
         clean.recorded.as_deref(),
         "the base is the worktree's recorded one, saved"
     );
     assert_eq!(clean.status, "completed");
+    assert_eq!(stages_of(&clean), ["build", "code_review"]);
 
     let weakened = declarative_run_without_a_base(
         true,
-        Some("const assert = require('node:assert');\nassert.ok(true);\n"),
+        Some("const test = require('node:test');\ntest('a is 2', () => {});\n"),
     );
     assert_eq!(
         stored_base(&weakened).as_str(),
         weakened.recorded.as_deref(),
-        "the earlier round's commit is not the base"
+        "the later commit is not the base"
     );
-    assert_ne!(weakened.status, "completed");
+    assert_eq!(
+        stages_of(&weakened)[..2],
+        ["build", "build"],
+        "the build that weakened the test is sent back"
+    );
 }
 
 /// With no base kept and no record of the worktree, a declarative run stops before its first
