@@ -161,6 +161,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "workflow.failed.remove",
     "orc.queue.settle",
     "orc.tool.before_record",
+    "flows.held_start",
 ];
 
 impl Faults {
@@ -489,6 +490,8 @@ pub struct WorkflowState {
     pub(crate) test_command_store: Mutex<Option<crate::test_command::TestCommandStore>>,
     /// Resolves a stage's SaaS role+action prompt (installed by the host).
     pub(crate) role_prompts: Mutex<Option<crate::role_prompts::RolePromptSource>>,
+    /// Runs and store flow starts waiting for the prompt store ([`crate::prompt_wait`]).
+    pub(crate) prompt_waits: crate::prompt_wait::PromptWaits,
     kicker: Mutex<Option<Kicker>>,
     delayed_kicker: Mutex<Option<DelayedKicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
@@ -616,6 +619,7 @@ impl Workflows {
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
+            prompt_waits: Default::default(),
             project_folder: Mutex::new(None),
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
@@ -758,13 +762,17 @@ impl Workflows {
         *lock(&self.role_prompts) = Some(source);
     }
 
-    /// Installs the verified R2 prompt store snapshot and notifies any registered listener.
+    /// Installs the verified R2 prompt store snapshot and notifies any registered listener,
+    /// then drives again each run that waited for prompts that are here now.
     pub fn set_store_prompts(&self, loaded: crate::flow_store::LoadedPrompts) {
         let hook = lock(&self.store_prompts_hook).clone();
-        *lock(&self.store_prompts) = Arc::new(loaded.clone());
+        // The listener first: it is where the stages' prompts are read from, so a stage that
+        // sees these prompts here finds them there too.
         if let Some(cb) = hook {
-            cb(loaded);
+            cb(loaded.clone());
         }
+        *lock(&self.store_prompts) = Arc::new(loaded.clone());
+        self.release_prompt_waits(&loaded);
     }
 
     /// Registers a listener invoked whenever [`Self::set_store_prompts`] updates the prompt cache
