@@ -18,6 +18,11 @@ pub struct Reads {
     pub files_read: Vec<(PathBuf, usize)>,
     /// How many directories a walker or glob expansion listed.
     pub dirs_listed: usize,
+    /// How many looks at the disk [`super::host_disk`] took, of any kind, found or not: the
+    /// same number on every platform, where the time each takes is not. A canonicalize counts even
+    /// when an open [`tamma_core::paths::DiskScope`] answers it from its cache, so for a live
+    /// approval, which opens one, this is more than what reaches the disk.
+    pub disk_calls: usize,
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -41,6 +46,17 @@ pub fn measure_reads<T>(f: impl FnOnce() -> T) -> (T, Reads) {
     let out = f();
     let reads = METER.with(|m| m.replace(outer)).unwrap_or_default();
     (out, reads)
+}
+
+/// One look at the disk, counted while a test measures.
+#[inline]
+pub(super) fn count_disk_call() {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    METER.with(|m| {
+        if let Some(r) = m.borrow_mut().as_mut() {
+            r.disk_calls += 1;
+        }
+    });
 }
 
 /// `std::fs::read_dir`, counted while a test measures.

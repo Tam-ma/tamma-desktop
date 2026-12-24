@@ -290,6 +290,11 @@ impl OutputContract {
         }
     }
 
+    /// Whether a field is the app's hash of the step's saved output.
+    pub fn needs_hash(&self) -> bool {
+        self.fields.iter().any(|(_, t)| *t == FieldType::Sha256)
+    }
+
     /// Sets each `sha256` field to `sha256`, the app's own hash of the step's saved output,
     /// whatever the field held. `Err` when a field needs it and there is none.
     pub fn fill_hashes(

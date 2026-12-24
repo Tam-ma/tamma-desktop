@@ -7,6 +7,7 @@
 //! * a repair turn on a `match` step rechecks the hash first;
 //! * a step gets one repair turn in all (unless its flow names another number), and any
 //!   report that does not fit makes the step's report invalid and stops its later calls;
+//! * so does saved output that cannot be hashed for the report or for the lock;
 //! * a review the executor sends back keeps the progress it computed, for the cell to route on.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -39,6 +40,8 @@ struct Scripted {
     /// `(stage, brief)` of every turn, in order.
     turns: Mutex<Vec<(String, String)>>,
     saved: Mutex<HashMap<String, String>>,
+    /// The store cut every output it was given.
+    truncates: bool,
     /// What the n-th read of a stage returns (the last entry from then on), in place of `saved`.
     reads_script: Mutex<HashMap<String, Vec<String>>>,
     reads: Mutex<HashMap<String, usize>>,
@@ -146,6 +149,7 @@ impl ExactCallExecutor for Scripted {
             return LocalStageOutput::Present(script[(n - 1).min(script.len() - 1)].clone());
         }
         match self.saved.lock().unwrap().get(stage_id) {
+            Some(_) if self.truncates => LocalStageOutput::Truncated,
             Some(text) => LocalStageOutput::Present(text.clone()),
             None => LocalStageOutput::Missing,
         }
@@ -503,8 +507,8 @@ async fn a_report_that_stays_invalid_stops_the_steps_later_calls() {
             receipts[0].get("action_outcome").is_none(),
             "no word of an action that did not run: {receipts:?}"
         );
+        assert_eq!(receipts[0]["status"], "failed", "{receipts:?}");
         if after {
-            assert_eq!(receipts[0]["status"], "failed", "{receipts:?}");
             assert_eq!(
                 receipts[0]["calls"],
                 json!([{"id": "call-0", "status": "skipped"}]),
@@ -518,5 +522,79 @@ async fn a_report_that_stays_invalid_stops_the_steps_later_calls() {
         assert_eq!(result["status"], "completed", "after {after}: {result}");
         assert_eq!(*exec.git_actions.lock().unwrap(), ["push"]);
         assert_eq!(receipts[0]["report"], good, "{receipts:?}");
+    }
+}
+
+/// A turn whose saved output cannot be hashed for a `sha256` field or for the lock ends the step
+/// there: nothing is committed or pushed, as own calls or as `after_calls`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_that_cannot_be_hashed_stops_the_steps_later_calls() {
+    let git = |key: &str| json!({"type": "git_action", "action_key": key});
+    let report = json!({"report": {"kind": {"enum": ["bug"]}, "digest": {"sha256": true}}});
+    let lock = json!({"lock": "proposal"});
+    for (case, output, hash, note) in [
+        ("a field", Some(&report), None, "output_invalid"),
+        ("a lock", None, Some(&lock), "hash_missing"),
+        ("both", Some(&report), Some(&lock), "output_invalid"),
+    ] {
+        for after in [false, true] {
+            let flow = || {
+                let mut extra = json!({"exact_calls": [turn(), git("commit"), git("push")]});
+                if let Some(output) = output {
+                    extra["output"] = output.clone();
+                }
+                if let Some(hash) = hash {
+                    extra["hash"] = hash.clone();
+                }
+                if after {
+                    extra["after_calls"] = json!(2);
+                }
+                vec![CatalogStage::Step(Box::new(step("draft", extra)))]
+            };
+            let reply = json!({"kind": "bug"});
+            let exec = Arc::new(Scripted {
+                replies: Mutex::new([reply.to_string()].into()),
+                truncates: true,
+                ..Default::default()
+            });
+            let (result, receipts) = run(flow(), exec.clone()).await;
+            let case = format!("{case}, after {after}");
+            assert!(
+                exec.git_actions.lock().unwrap().is_empty(),
+                "{case}: nothing was committed or pushed"
+            );
+            assert_eq!(exec.turns().len(), 1, "{case}: no repair turn");
+            assert_ne!(result["status"], "completed", "{case}: {result}");
+            assert_eq!(receipts[0]["status"], "failed", "{case}: {receipts:?}");
+            assert_eq!(receipts[0]["notes"], note, "{case}: {receipts:?}");
+            for absent in ["report", "result", "hashes", "action_outcome"] {
+                assert!(receipts[0].get(absent).is_none(), "{case}: {receipts:?}");
+            }
+            assert!(exec.locks.lock().unwrap().is_empty(), "{case}: no lock");
+            if after {
+                assert_eq!(
+                    receipts[0]["calls"],
+                    json!([{"id": "call-0", "status": "skipped"},
+                           {"id": "call-1", "status": "skipped"}]),
+                    "{case}: {receipts:?}"
+                );
+            }
+
+            // Kept whole, the step goes on, and reports the hash of what the turn saved.
+            let exec = Scripted::replying(&[reply.clone()]);
+            let (result, receipts) = run(flow(), exec.clone()).await;
+            assert_eq!(result["status"], "completed", "{case}: {result}");
+            assert_eq!(*exec.git_actions.lock().unwrap(), ["commit", "push"]);
+            let sha = sha256(&reply.to_string());
+            if output.is_some() {
+                assert_eq!(receipts[0]["report"]["digest"], sha, "{case}: {receipts:?}");
+            }
+            if hash.is_some() {
+                assert_eq!(
+                    receipts[0]["hashes"]["proposal"], sha,
+                    "{case}: {receipts:?}"
+                );
+            }
+        }
     }
 }
