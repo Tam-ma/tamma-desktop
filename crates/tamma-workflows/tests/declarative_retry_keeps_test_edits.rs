@@ -126,6 +126,8 @@ struct Ran {
     view: Value,
     /// The run's stored facts right after it started, before any step.
     facts_at_start: Value,
+    /// The run's stored facts when the drive stopped.
+    facts_at_end: Value,
     repo: PathBuf,
     h: Harness,
     _dir: tempfile::TempDir,
@@ -348,6 +350,7 @@ fn run_with(
         test_now: std::fs::read_to_string(repo.join(TEST_FILE)).unwrap(),
         view: wf.devruns_get(json!({"run_id": run_id})).unwrap(),
         facts_at_start,
+        facts_at_end: stored_facts(&db_path, &run_id),
         repo,
         h,
         _dir: dir,
@@ -458,8 +461,9 @@ fn verify_keeps_a_copy_before_it_puts_an_edit_back() {
 
 /// A refused edit of a file that holds product code too is never put back whole: that would
 /// take the run's product change with it, on every refusal. The file is named and left as it
-/// is, and the refusal stands on every later turn and at verify, so the run never passes while
-/// the weakened test stands.
+/// is, and the refusal stands on every later turn, so the run never passes while the weakened
+/// test stands. The edit is written on turn 1 only: turns 2 to 4 change nothing and are
+/// refused all the same (#1153), each by the step's own check, never reaching verify.
 #[test]
 fn a_weakened_inline_test_is_refused_without_losing_the_product_change_beside_it() {
     let ran = run(
@@ -480,8 +484,14 @@ fn a_weakened_inline_test_is_refused_without_losing_the_product_change_beside_it
         "the run completed with the weakened inline test"
     );
     assert_asks_the_person(&ran, "max_rounds");
-    let notes = ran.view.to_string();
-    assert!(notes.contains(LIB_FILE), "the refusal names the file: {notes}");
+    assert_eq!(ran.turns, 4, "every turn after the first changed nothing");
+    // The view carries no step notes; the last step's is stored with the run.
+    let notes = ran.facts_at_end["notes"].as_str().unwrap_or_default();
+    assert!(
+        notes.contains(&format!("Tamma left {LIB_FILE} as it is")),
+        "the last turn's refusal names the file it left: {notes}"
+    );
+    assert!(!notes.starts_with("Verify"), "{notes}");
 }
 
 /// #1158 review 5: a run records the tests as they were when it starts, before any step: the
@@ -618,22 +628,13 @@ fn a_refused_edit_is_put_back_to_the_persons_version_not_the_commit() {
     );
 }
 
-/// With no base commit the tests as they were cannot be told, and HEAD is no stand-in: an
-/// editing step's floors cannot run, so the step fails (`floor_unavailable`) and the flow asks
-/// the person (`flow_escalated`). It never completes unchecked.
+/// With no base commit the tests as they were cannot be told, and HEAD is no stand-in: the run
+/// stops before its first step (#1135's `no_base_commit`, Stop only), so no turn runs
+/// unchecked and it never completes.
 #[test]
-fn with_no_base_commit_an_editing_step_cannot_be_checked_and_asks() {
+fn with_no_base_commit_a_flow_run_stops_before_any_step() {
     let ran = run_with(build_then_verify(), None, first(WEAKENED_TEST), false, None);
-    assert_ne!(ran.status, "completed", "{}", ran.view);
-    assert_eq!(ran.status, "active", "{}", ran.view);
-    assert_eq!(ran.view["phase"], "human", "{}", ran.view);
-    assert_eq!(
-        ran.view["wait"]["reason_code"], "flow_escalated",
-        "{}",
-        ran.view
-    );
-    assert_eq!(ran.view["waiting_for_you"], true, "{}", ran.view);
-    assert_eq!(ran.turns, 1);
+    assert_at_the_stop_card(&ran, 0);
 }
 
 /// One build stage that stops at a question after every turn, so a run can be upgraded at it.
