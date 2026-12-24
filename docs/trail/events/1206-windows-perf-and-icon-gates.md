@@ -19,7 +19,8 @@ with a slow disk two of them took 16.4 s and 11.2 s (job 159663189618). The cana
 made about 250 one-row commits, never reached a checkpoint, and saw only its own small flushes: 7%
 to 19% of each stall. The burst now runs with a reader open that keeps checkpoints out, and the
 test fails if one runs anyway. A new test holds the disk work to counts read from the WAL, with
-no clock: one commit per append, at most 150 pages on average (65 measured), and no checkpoint
+no clock: one commit per append, at most 150 pages on average (65 measured
+over its 60 appends, 75 over the burst's 200), and no checkpoint
 before 1,000 pages. The time limits did not change. The canary no longer flushes, as the appends
 don't.
 
@@ -57,6 +58,15 @@ test, with 13 missing icons declared in one turn, failed 3 of 3.
   one process shared a mutation's counter, so the timed one got one stall, not two, and passed.
 
 ## Open
+- No gate times a checkpoint now. In production it still runs inside the append, about 1 append of
+  100 events in 14, and makes that append wait for the disk. Moving it off the append path: issue
+  #1207.
+- The static preview server is the one app that takes a secret header, and the backend's own icon
+  request can't carry it (checked in real Chrome: it doesn't pass through `Fetch`, and the server
+  answers 403). So that flow's own icons are skipped, and one replaced in the same turn can still
+  pass there: issue #1208.
+- A failed read of the page's icons skips the check, and one console read can take about 7 s: issue
+  #1209.
 - An icon that is still declared when the console is read is left to Chrome, which picks one of
   several sizes. One pointed at a new URL so late that Chrome has not asked for it yet is not
-  waited for.
+  waited for (issue #1209).

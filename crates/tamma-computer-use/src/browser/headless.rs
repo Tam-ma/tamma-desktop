@@ -452,12 +452,14 @@ impl RequestMethodTracker {
     /// it, so it may never ask for one that was gone again soon after.
     ///
     /// An icon still declared is left to Chrome: it picks one of several sizes, and the others are
-    /// not requested on any run.
+    /// not requested on any run. Only http(s) URLs count, whatever the read returned.
     fn icons_chrome_skipped(&self, read: &IconRead) -> Vec<String> {
         let live: HashSet<&str> = read.live.iter().map(|u| strip_fragment(u)).collect();
         let mut skipped: Vec<String> = Vec::new();
         for url in read.since_load.iter().map(|u| strip_fragment(u)) {
-            let known = live.contains(url)
+            let http = url.starts_with("http://") || url.starts_with("https://");
+            let known = !http
+                || live.contains(url)
                 || self.fetched_icon_urls.contains(url)
                 || self.checked_icon_urls.contains(url)
                 || self
@@ -1308,6 +1310,9 @@ impl HeadlessTab {
     /// page that declares a missing icon and changes its URL, `<base>` or icon in the same turn
     /// failed the check on one run and passed it on the next.
     ///
+    /// This is wider than what Chrome would log on any one run: every such icon is checked, also
+    /// those Chrome would never have got round to requesting.
+    ///
     /// `max_wait` bounds all the requests together. One without an answer by then is left out, like
     /// an icon that never answers Chrome.
     fn check_icons_chrome_skipped(&mut self, max_wait: Duration) {
@@ -1336,7 +1341,8 @@ impl HeadlessTab {
         }
         for url in skipped {
             // This request doesn't pass through `Fetch`, so it would lack the header the origin
-            // asks for, and its refusal says nothing about the icon.
+            // asks for, and its refusal says nothing about the icon. That leaves out the static
+            // preview server's own icons (issue #1208).
             if self.cdp.adds_header(&self.session_id, &url) {
                 continue;
             }
@@ -1377,9 +1383,20 @@ impl HeadlessTab {
             let status = resource["httpStatusCode"]
                 .as_f64()
                 .map_or(0, |status| status as u16);
-            if status < 400 {
+            // What Chrome says of a response, and of a server it can't reach.
+            let (failure, logged_url) = if status >= 400 {
+                (
+                    format!("the server responded with a status of {status}"),
+                    url.clone(),
+                )
+            } else if let Some(error) = resource["netErrorName"]
+                .as_str()
+                .filter(|e| status == 0 && ICON_UNREACHABLE.contains(e))
+            {
+                (error.to_owned(), format!("failed:{error}"))
+            } else {
                 continue;
-            }
+            };
             self.process.request_methods.next_icon_check += 1;
             let request_id = format!(
                 "tamma-icon-check-{}",
@@ -1387,7 +1404,7 @@ impl HeadlessTab {
             );
             self.network.push(NetworkEntry {
                 method: "GET".to_owned(),
-                url: url.clone(),
+                url: logged_url,
                 status,
                 status_text: None,
                 resource_type: "other".to_owned(),
@@ -1398,9 +1415,7 @@ impl HeadlessTab {
             });
             self.console.push(ConsoleEntry {
                 level: "error".to_owned(),
-                text: format!(
-                    "Failed to load resource: the server responded with a status of {status}"
-                ),
+                text: format!("Failed to load resource: {failure}"),
                 url: Some(url),
                 request_id: Some(request_id),
             });
@@ -1785,6 +1800,10 @@ const FAVICON_FETCH_MAX_WAIT: Duration = Duration::from_secs(5);
 /// a commit later than about 4.5 s, or up to 9.5 s. That document's icon 404 is logged only
 /// later, and the next call sees the committed page.
 const LATE_COMMIT_MAX_WAIT: Duration = Duration::from_secs(3);
+
+/// The errors that say an icon's server can't be reached. Others, such as a request aborted by a
+/// navigation or a machine out of sockets, say nothing about the icon.
+const ICON_UNREACHABLE: &[&str] = &["net::ERR_CONNECTION_REFUSED", "net::ERR_NAME_NOT_RESOLVED"];
 
 /// Icon URLs remembered per tab before the set starts over.
 const MAX_FETCHED_ICON_URLS: usize = 512;

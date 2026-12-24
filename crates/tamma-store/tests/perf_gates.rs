@@ -20,7 +20,7 @@
 //! except when its commit takes the WAL past [`AUTOCHECKPOINT_FRAMES`] pages. SQLite then runs a
 //! checkpoint before the append returns: it flushes about 4 MB of WAL, writes the pages back to
 //! the database and flushes that. In this burst that is 14 of the 200 appends, more than the p95
-//! leaves out, and how long they take is the disk's speed, not the store's. On a Windows runner with
+//! leaves out, and how long they take depends on how fast the disk flushes. On a Windows runner with
 //! a slow disk two took 16.4 s and 11.2 s (job 159663189618), or 8.2 s and 5.3 s (job
 //! 159700057682), while the canary, whose one-row commits never reach a checkpoint, saw gaps of 0.8
 //! to 1.7 s. So a reader ([`CheckpointHold`]) keeps checkpoints out of the burst, and
@@ -28,17 +28,23 @@
 //! checkpoints to counts, with no clock: one commit per append, a bounded number of pages, and no
 //! checkpoint before the WAL has [`AUTOCHECKPOINT_FRAMES`] pages.
 //!
+//! **No gate times a checkpoint.** In production it still runs inside the append, about 1 append of
+//! this size in 14, and makes that append wait for the disk. Moving it off the append path is issue
+//! #1207.
+//!
 //! The host's stall: a canary, plain SQLite committing on its own thread, runs through the burst.
-//! It writes as an append does: to the WAL, with no flush and no checkpoint. When it finished nothing for [`HOST_GAP_FLOOR`] or more inside an append of
-//! [`STALL`] or more, the disk or the machine stopped, not the store: the storm checks count that
-//! append as its time less that gap, never less than the median append. The plain inserts timed
-//! beside the appends can't show it: they cover about a twentieth of the burst, so a host stall
-//! almost always lands on an append. A store stall the
-//! canary does not share (a lock, CPU work, a slow projection, or a scanner holding only the
-//! store's own files) leaves it finishing, and counts in full.
+//! It writes as an append does: to the WAL, with no flush and no checkpoint. When it finished
+//! nothing for [`HOST_GAP_FLOOR`] or more inside an append of [`STALL`] or more, the disk or the
+//! machine stopped, not the store: the storm checks count that append as its time less that gap,
+//! never less than the median append. The plain inserts timed beside the appends can't show it:
+//! they cover about a twentieth of the burst, so a host stall almost always lands on an append. A
+//! store stall the canary does not share (a lock, CPU work, a slow projection, or a scanner holding
+//! only the store's own files) leaves it finishing, and counts in full.
 //!
 //! Not enforced: a few stalls shorter than that, and a single long one. One stall of any length
-//! cannot be told apart from the runner and passes. Throughput is printed but not held to a floor:
+//! cannot be told apart from the runner and passes. One flush to disk per append, outside SQLite,
+//! isn't caught either: it costs a few milliseconds, less than the cost check notices, and is not
+//! in the WAL's counts (one per event is caught, and so is `synchronous = FULL`). Throughput is printed but not held to a floor:
 //! one runner stall decides it.
 //!
 //! Also enforced:
@@ -682,8 +688,9 @@ impl Wal {
 /// Batches in the disk work check: enough for the WAL to pass [`AUTOCHECKPOINT_FRAMES`] several
 /// times.
 const WORK_BATCHES: usize = 60;
-/// The most pages an append of [`BATCH`] events may write on average, twice what one writes (75 in
-/// the first 20,000 events).
+/// The most pages an append of [`BATCH`] events may write on average: about twice what one writes,
+/// 65 in this check's [`WORK_BATCHES`] appends and 75 over the burst's [`BATCHES`], as the indexes
+/// grow.
 const MAX_FRAMES_PER_APPEND: u64 = 150;
 
 /// What an append makes the disk do, in counts read from the WAL after each append, so a slow disk
@@ -715,6 +722,12 @@ fn an_append_does_a_bounded_amount_of_disk_work() {
                     l.frames >= AUTOCHECKPOINT_FRAMES,
                     "checkpoint on the append path: the WAL was checkpointed at {} pages, before \
                      SQLite's own {AUTOCHECKPOINT_FRAMES} (append {b}, checkpoint {checkpoints})",
+                    l.frames
+                );
+                assert!(
+                    l.frames < AUTOCHECKPOINT_FRAMES + MAX_FRAMES_PER_APPEND,
+                    "the WAL reached {} pages before a checkpoint (append {b}): one is due in the \
+                     append that passes {AUTOCHECKPOINT_FRAMES}",
                     l.frames
                 );
                 Wal::default()
