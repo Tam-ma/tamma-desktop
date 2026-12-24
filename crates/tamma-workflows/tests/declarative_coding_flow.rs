@@ -101,7 +101,7 @@ fn load_sample(doc: &Value) -> shared_flows::SharedFlow {
 
 #[test]
 fn engine_3_model_flow_passes_schema_and_flow_check_and_enforces_engine_and_floors() {
-    assert_eq!(ENGINE_API_VERSION, 4);
+    assert_eq!(ENGINE_API_VERSION, 5);
     let doc = sample_coding_flow("2.0.0");
     let flow = load_sample(&doc);
     assert!(flow.has_model_stages());
@@ -2555,4 +2555,154 @@ fn a_missing_read_blocks_only_an_editing_step_and_a_filing_is_read_and_listed_on
         .cloned()
         .unwrap_or_default();
     assert_eq!(filed.len(), 1, "one issue is listed once");
+}
+
+/// A git repository with one commit, and its head.
+fn committed_repo(dir: &Path) -> (std::path::PathBuf, String) {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(&repo).args(["init"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.email", "t@example.com"])
+        .run()
+        .unwrap();
+    git.cmd(&repo)
+        .args(["config", "user.name", "Test"])
+        .run()
+        .unwrap();
+    std::fs::write(repo.join("app.js"), "exports.add = (a, b) => a + b;\n").unwrap();
+    git.cmd(&repo).args(["add", "."]).run().unwrap();
+    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+    let head = git.cmd(&repo).args(["rev-parse", "HEAD"]).run().unwrap();
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    (repo, head)
+}
+
+/// Who answers a declarative flow's wait, through the driver: the Orchestrator picks only an
+/// option the flow marked in its `waits`. A wait the flow names nothing for is the person's,
+/// and going past a bound (`max_steps`) is the person's even when the flow marks it (the
+/// schema refuses that mark; the loader does not, so the answer rule's floor does). The person
+/// answers every one of them.
+#[test]
+fn the_orchestrator_answers_a_flow_wait_only_where_the_flow_marks_it_and_never_past_a_bound() {
+    const OK: &str = r#"{"status":"succeeded","summary":"Implemented sub"}"#;
+    const BLOCKED: &str = r#"{"status":"blocked","summary":"Needs a direction"}"#;
+    for (case, max_steps, build, waits, reason, orchestrator_may) in [
+        ("bound, unmarked", 1, OK, json!({}), REASON_MAX_STEPS, false),
+        (
+            "bound, marked",
+            1,
+            OK,
+            json!({ "max_steps": { "orchestrator": ["retry"] } }),
+            REASON_MAX_STEPS,
+            false,
+        ),
+        ("escalated, unmarked", 12, BLOCKED, json!({}), REASON_FLOW_ESCALATED, false),
+        (
+            "escalated, marked",
+            12,
+            BLOCKED,
+            json!({ "flow_escalated": { "orchestrator": ["retry"] } }),
+            REASON_FLOW_ESCALATED,
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, base_oid) = committed_repo(dir.path());
+        let agent = Arc::new(ScriptedDevAgent {
+            calls: Mutex::new(Vec::new()),
+            handler: Box::new(move |_turn: &DevTurn| {
+                Ok(DevReply {
+                    raw: build.into(),
+                    provider_instance_id: Some("dev-1".into()),
+                    models: TurnModels::default(),
+                    ..Default::default()
+                })
+            }),
+        });
+        let h = Harness::new();
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(dir.path().join("ws")))
+                .unwrap(),
+        );
+        let mut cfg = h.config();
+        cfg.devruns.enabled = true;
+        cfg.ports.dev_agent = Some(agent.clone());
+        cfg.ports.runner = ScriptedRunner::new(Vec::new());
+        cfg.ports.workspace = Some(ws);
+        let wf = common::open_after_tutorial(cfg, Arc::new(|_| Ok(()))).unwrap();
+        wf.confirm_caller_test_commands_for_tests();
+        let mut doc = sample_coding_flow("2.0.0");
+        doc["requires"]["engine"] = json!(">=5");
+        doc["bounds"]["max_steps"] = json!(max_steps);
+        doc["waits"] = waits;
+        doc["stages"] = json!([
+            {
+                "kind": "model",
+                "stage_id": "build",
+                "role": "developer",
+                "brief": "Implement sub.",
+                "tools": "edit",
+                "on": { "succeeded": "verify", "blocked": "escalate" }
+            },
+            {
+                "kind": "action",
+                "stage_id": "verify",
+                "action": "verify_gate",
+                "params": { "checks": ["test"] },
+                "on": { "passed": "complete", "failed": "build" }
+            }
+        ]);
+        let loaded = shared_flows::load(&[("adl.coding", &doc.to_string())]);
+        assert!(loaded.broken.is_empty(), "{case}: {:?}", loaded.broken);
+        wf.set_shared_flows(loaded);
+        let run_id = wf
+            .devrun_start(&DevStart {
+                kind: Kind::Coding,
+                project_id: "proj-1".into(),
+                thread_id: Some("thr-1".into()),
+                work_workflow_id: String::new(),
+                work_stage: "impl".into(),
+                request: "Add sub helper".into(),
+                labels: Vec::new(),
+                worktree: repo,
+                origin: "chat".into(),
+                test_command: Some(vec!["npm".into(), "test".into()]),
+                lint_command: None,
+                base_oid: Some(base_oid),
+                parent_run_id: None,
+                request_id: None,
+                single_session: false,
+                direct_fix_reason: None,
+            })
+            .unwrap();
+        assert_eq!(wf.devrun_drive(&run_id).unwrap(), "active", "{case}");
+        let row = wf.devruns_get(json!({"run_id": run_id})).unwrap();
+        assert_eq!(row["wait"]["reason_code"], reason, "{case}");
+        let wait_id = row["wait"]["wait_id"].clone();
+        let by_orc = wf.devruns_answer_as_orchestrator_for_tests(json!({
+            "run_id": run_id, "wait_id": wait_id, "choice": "retry", "note": "Try a smaller change."
+        }));
+        assert_eq!(by_orc.is_ok(), orchestrator_may, "{case}");
+        // Stopping the run is never the Orchestrator's, marked or not.
+        if !orchestrator_may {
+            assert!(
+                wf.devruns_answer_as_orchestrator_for_tests(
+                    json!({"run_id": run_id, "wait_id": wait_id, "choice": "abort"})
+                )
+                .is_err(),
+                "{case}"
+            );
+            let by_person = wf.devruns_respond(
+                json!({"run_id": run_id, "wait_id": wait_id, "choice": "retry",
+                    "note": "Try a smaller change."}),
+                "local:person",
+            );
+            assert!(by_person.is_ok(), "{case}: {by_person:?}");
+        }
+        let answered = wf.devruns_get(json!({"run_id": run_id})).unwrap();
+        let by = if orchestrator_may { "orchestrator" } else { "person" };
+        assert_eq!(answered["answered_by"], by, "{case}: {}", answered["answered_by"]);
+    }
 }

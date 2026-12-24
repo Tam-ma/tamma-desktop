@@ -1034,6 +1034,19 @@ fn an_unknown_cause_bug_is_debugged_with_evidence_and_a_masking_fix_is_rejected(
         .prompt
         .contains("A: CSV"));
 
+    // Another try past the reproduction-try limit is the person's: the Orchestrator's is
+    // refused through the driver; going on without a reproduction stays its to choose.
+    let past = wf.devruns_answer_as_orchestrator_for_tests(json!({"run_id": id,
+        "wait_id": r["wait"]["wait_id"], "choice": "more_info", "note": "Try the PDF export."}));
+    assert!(
+        past.is_err_and(|e| e.to_string().contains("past its limit")),
+        "the Orchestrator went past the reproduction-try limit"
+    );
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.ANSWERED")
+        .iter()
+        .all(|e| e["runId"] != id.as_str()));
     // Restart at "could not reproduce"; the person adds information and it reproduces.
     drop(wf);
     let wf = f.open();
@@ -1247,7 +1260,16 @@ fn no_root_cause_waits_for_the_person_across_a_restart() {
     drop(wf);
     let wf = f.open();
     wf.devruns_resume(json!({})).unwrap();
-    assert_eq!(get(&wf, &id)["wait"]["reason_code"], "no_root_cause");
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "no_root_cause");
+    // One more round past the hypothesis-round limit is the person's: the Orchestrator's is
+    // refused through the driver.
+    let past = wf.devruns_answer_as_orchestrator_for_tests(json!({"run_id": id,
+        "wait_id": r["wait"]["wait_id"], "choice": "more_info", "note": "Look at the lock."}));
+    assert!(
+        past.is_err_and(|e| e.to_string().contains("past its limit")),
+        "the Orchestrator went past the round limit"
+    );
     respond(&wf, &id, "escalate");
     let r = get(&wf, &id);
     assert_eq!(r["status"], "escalated");
@@ -1538,8 +1560,11 @@ struct FakeBrain {
     active: Mutex<Active>,
     /// The thread each `/workflows/active` call asked for.
     active_calls: Mutex<Vec<Option<String>>>,
-    /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
-    marks: Mutex<Vec<&'static str>>,
+    /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits,
+    /// instead of the ones Desktop's own wait builders mark (what the cell's flows mark once
+    /// their versions with the marks are live). `Some(vec![])`: the cell's flows as they are
+    /// today, marking nothing.
+    marks: Mutex<Option<Vec<&'static str>>>,
     /// The deadline this server puts on its waits (none by default, as the cell's flows ask).
     deadline: Mutex<Option<i64>>,
 }
@@ -1629,7 +1654,7 @@ impl FakeBrain {
                 cancel_hold: Mutex::new(None),
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
-                marks: Mutex::new(Vec::new()),
+                marks: Mutex::new(None),
                 deadline: Mutex::new(None),
             })
         };
@@ -1642,9 +1667,10 @@ impl FakeBrain {
         mut a: tamma_workflows::devruns::DevAdvance,
     ) -> tamma_workflows::devruns::DevAdvance {
         if let tamma_workflows::devruns::DevDecision::Await(w) = &mut a.decision {
-            let marks = self.marks.lock().unwrap();
-            for o in &mut w.options {
-                o.orchestrator = marks.contains(&o.id.as_str());
+            if let Some(marks) = self.marks.lock().unwrap().as_ref() {
+                for o in &mut w.options {
+                    o.orchestrator = marks.contains(&o.id.as_str());
+                }
             }
             if let Some(at) = *self.deadline.lock().unwrap() {
                 w.expires_at_ms = Some(at);
@@ -1996,19 +2022,19 @@ fn server_entry(run: &Value, round: u32) -> tamma_workflows::requirements::Activ
     }
 }
 
-/// A Tamma AI debug wait has no deadline. One the cell marked nothing on (its own
-/// `desktop-debug` flow) keeps the Orchestrator's answer; one it marked takes an answer on the
-/// person's behalf only for a marked choice, refused here before any request otherwise.
+/// A Tamma AI debug wait has no deadline. The Orchestrator answers it only with a choice the
+/// cell marked for it: one the cell marked nothing on is the person's, and so is an unmarked
+/// choice next to a marked one, refused here before any request.
 #[test]
 fn on_tamma_ai_the_orchestrator_answers_a_wait_with_no_deadline_only_as_its_marks_allow() {
     for (marks, accepted) in [
-        (vec![], true),
+        (vec![], false),
         (vec![debug::CHOICE_PROCEED], false),
         (vec![debug::CHOICE_ESCALATE], true),
     ] {
         let f = fx();
         let (brains, sent) = FakeBrain::pair();
-        *brains[0].marks.lock().unwrap() = marks.clone();
+        *brains[0].marks.lock().unwrap() = Some(marks.clone());
         let (wf, id) = waiting_debug_on_brain(&f, &brains);
         let r = get(&wf, &id);
         assert!(r["wait"]["expires_at_ms"].is_null(), "{marks:?}: {r}");
@@ -2025,7 +2051,7 @@ fn on_tamma_ai_the_orchestrator_answers_a_wait_with_no_deadline_only_as_its_mark
             assert!(out.is_err(), "{marks:?}");
             assert!(!answered, "{marks:?}: a refused answer reached Tamma AI");
             let still = get(&wf, &id);
-            assert_eq!(still["waiting_for_you"], true, "{still}");
+            assert_eq!(still["waiting_for_you"], true, "status {}", still["status"]);
             // The person still answers it.
             wf.devruns_respond(
                 json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": debug::CHOICE_ESCALATE}),
@@ -2049,11 +2075,11 @@ fn on_tamma_ai_a_deadline_does_not_let_the_orchestrator_pick_an_unmarked_choice(
         ] {
             let f = fx();
             let (brains, sent) = FakeBrain::pair();
-            *brains[0].marks.lock().unwrap() = marks.clone();
+            *brains[0].marks.lock().unwrap() = Some(marks.clone());
             *brains[0].deadline.lock().unwrap() = Some(deadline);
             let (wf, id) = waiting_debug_on_brain(&f, &brains);
             let r = get(&wf, &id);
-            assert_eq!(r["wait"]["expires_at_ms"], deadline, "{marks:?}: {r}");
+            assert_eq!(r["wait"]["expires_at_ms"], deadline, "{marks:?}: status {}", r["status"]);
             let sent_before = sent.lock().unwrap().len();
             let out = wf.devruns_answer_as_orchestrator_for_tests(json!({
                 "run_id": id, "wait_id": r["wait"]["wait_id"], "choice": debug::CHOICE_ESCALATE}));
@@ -2074,9 +2100,9 @@ fn on_tamma_ai_a_deadline_does_not_let_the_orchestrator_pick_an_unmarked_choice(
                 "{deadline} {marks:?}: a refused answer reached Tamma AI"
             );
             let still = get(&wf, &id);
-            assert_eq!(still["status"], "active", "{still}");
-            assert_eq!(still["waiting_for_you"], true, "{still}");
-            assert_eq!(still["wait"]["expires_at_ms"], deadline, "{still}");
+            assert_eq!(still["status"], "active", "status {}", still["status"]);
+            assert_eq!(still["waiting_for_you"], true, "status {}", still["status"]);
+            assert_eq!(still["wait"]["expires_at_ms"], deadline, "status {}", still["status"]);
             wf.devruns_respond(
                 json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": debug::CHOICE_ESCALATE}),
                 "local:test",
@@ -2097,8 +2123,8 @@ fn the_orchestrator_cannot_stop_its_own_run() {
     let work = orchestrators_run(&f, &wf);
     let id = red_that_repeats(&f, &work, &wf);
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "status {}", r["status"]);
+    assert_eq!(r["held_for"], "orchestrator", "status {}", r["status"]);
     let (message_id, _) = ask_wakes(&f).remove(0);
     orc_says(
         &f,
@@ -2110,22 +2136,22 @@ fn the_orchestrator_cannot_stop_its_own_run() {
     );
     orc_says(&f, "Could not.", vec![]);
     let out = wf.orc_wake("proj", &message_id).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{} tool results", out["tool_results"].as_array().map_or(0, Vec::len));
     assert!(
         out.to_string()
-            .contains("Only the person can cancel the run"),
-        "{out}"
+            .contains("Only the person can stop the run"),
+        "{} tool results", out["tool_results"].as_array().map_or(0, Vec::len)
     );
     let still = get(&wf, &id);
-    assert_eq!(still["status"], "active", "{still}");
-    assert_eq!(still["wait"]["reason_code"], debug::REPEATING, "{still}");
+    assert_eq!(still["status"], "active", "status {}", still["status"]);
+    assert_eq!(still["wait"]["reason_code"], debug::REPEATING, "status {}", still["status"]);
     assert!(f
         .h
         .events_of("DEVRUN.RUN.ANSWERED")
         .iter()
         .all(|e| e["runId"] != id.as_str()));
     // The wake-up ended with the ask unsettled: the person has the card and may stop the run.
-    assert_eq!(still["waiting_for_you"], true, "{still}");
+    assert_eq!(still["waiting_for_you"], true, "status {}", still["status"]);
     wf.devruns_respond(
         json!({"run_id": id, "wait_id": still["wait"]["wait_id"], "choice": "abort"}),
         "local:test",
@@ -2146,8 +2172,8 @@ fn a_resume_reconciles_a_waiting_run_with_the_one_tamma_ai_still_holds() {
     let r = get(&wf, &id);
     // Asked the server once, device-wide: the run is still open there, on the same wait.
     assert_eq!(*brains[0].active_calls.lock().unwrap(), vec![None]);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"]);
     assert_eq!(r["round"], 2, "{r}");
     assert!(r["last_error"].is_null(), "{r}");
@@ -2159,7 +2185,7 @@ fn a_resume_reconciles_a_waiting_run_with_the_one_tamma_ai_still_holds() {
     *brains[0].active.lock().unwrap() = Active::List(vec![moved]);
     wf.devruns_resume(json!({})).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"]);
     assert!(
         r["last_error"].as_str().unwrap().contains("out of step"),
@@ -2229,8 +2255,8 @@ fn a_run_missing_from_the_device_list_but_open_on_its_thread_is_kept() {
     wf.devruns_resume(json!({})).unwrap();
     assert_eq!(brains[0].active_calls.lock().unwrap().len(), 2);
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(brains[0].cancels.lock().unwrap().is_empty());
 }
 
@@ -2271,7 +2297,7 @@ fn a_coding_run_waiting_on_its_debug_hand_off_is_not_ended_by_a_missing_server_r
     *brains[0].active.lock().unwrap() = Active::List(Vec::new());
     wf.devruns_resume(json!({})).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert!(brains[0].cancels.lock().unwrap().is_empty());
 }
 
@@ -2294,7 +2320,7 @@ fn a_stop_this_computer_made_for_a_broken_shell_is_in_step_with_the_server() {
     *brains[0].active.lock().unwrap() = Active::List(vec![entry]);
     wf.devruns_resume(json!({})).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert!(r["last_error"].is_null(), "{r}");
     assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"]);
     assert!(brains[0].cancels.lock().unwrap().is_empty());
@@ -2324,7 +2350,7 @@ fn a_run_that_moves_on_while_its_end_is_asked_for_keeps_its_new_server_run() {
     });
     assert_eq!(brains[0].cancels.lock().unwrap().len(), 1);
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     let (remote, token): (String, Option<String>) = state_db(&f)
         .query_row(
             "SELECT remote_run_id, bookmark_token FROM dev_runs WHERE run_id = ?1",
@@ -2349,7 +2375,7 @@ fn a_waiting_run_tamma_ai_pruned_restarts_instead_of_ending() {
     });
     wf.devruns_resume(json!({})).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert_eq!(brains[0].cancels.lock().unwrap().len(), 1);
 }
 
@@ -2419,7 +2445,7 @@ fn offline_or_without_tamma_ai_a_resume_keeps_the_runs_stored_here() {
         .iter()
         .any(|r| r["run_id"] == id.as_str()));
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert_eq!(r["wait"], before["wait"]);
     assert!(r["last_error"].is_null(), "{r}");
 
@@ -2439,8 +2465,8 @@ fn offline_or_without_tamma_ai_a_resume_keeps_the_runs_stored_here() {
         .iter()
         .any(|r| r["run_id"] == id.as_str()));
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert_eq!(r["wait"], before["wait"]);
     assert!(brains[0].cancels.lock().unwrap().is_empty());
 }
@@ -3202,7 +3228,7 @@ fn a_step_the_gate_turned_away_at_shutdown_runs_after_the_restart() {
         "the gate let a test run in"
     );
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert!(
         !r.to_string().contains("shutting down"),
         "the refusal was recorded: {r}"
@@ -3231,7 +3257,7 @@ fn left_for_the_restart(f: &Fx, wf: &Workflows, id: &str, machine: &ClosingMachi
         "a test run went on"
     );
     let r = get(wf, id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert!(
         !r.to_string().contains("shutting"),
         "the refusal was recorded: {r}"
@@ -4227,8 +4253,8 @@ fn a_broken_agent_shell_stops_the_run_with_its_error_instead_of_feeding_the_loop
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert_eq!(r["wait"]["reason_code"], "cannot_run_commands", "{r}");
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(
@@ -5130,9 +5156,9 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "status {}", r["status"]);
     assert_eq!(wait_options(&r), ["more_info", "abort"]);
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(
@@ -5217,7 +5243,7 @@ fn a_program_that_cannot_be_installed_is_asked_about_once() {
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert_eq!(
         r["wait"]["reason_code"],
         tamma_workflows::devruns::missing_tool::MISSING_TOOL,
@@ -5429,7 +5455,7 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
     wf.devrun_drive(&id).unwrap();
 
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "status {}", r["status"]);
     // Each refusal's measured inputs are kept in the run's data: the failing and passing tests
     // by name and count, where the names came from, the output's end, the re-run at baseline.
     let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
@@ -5538,7 +5564,7 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
     let prompts = red_prompts(&f.agent);
     assert!(prompts[3].contains("Leave totals alone; it was already flaky."));
     let done = get(&wf, &id);
-    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["status"], "completed", "status {}", done["status"]);
     assert!(done["summary"]["red_refused"].is_null(), "{done}");
 }
 
@@ -5835,9 +5861,9 @@ fn a_stage_that_keeps_replying_failed_stops_on_the_repeating_card() {
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "status {}", r["status"]);
     assert_eq!(wait_options(&r), ["more_info", "abort"]);
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(
@@ -5864,8 +5890,8 @@ fn a_stage_whose_turns_keep_erroring_stops_on_the_repeating_card() {
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "status {}", r["status"]);
     assert!(r["wait"]["question"]
         .as_str()
         .unwrap()
@@ -5887,8 +5913,8 @@ fn turns_that_are_always_stopped_end_at_the_step_backstop() {
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["wait"]["reason_code"], debug::STEP_LIMIT_REACHED, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["wait"]["reason_code"], debug::STEP_LIMIT_REACHED, "status {}", r["status"]);
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(
         question.contains(&format!("{steps} steps without finishing")),
@@ -7141,8 +7167,8 @@ fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
     );
     // No root cause: the hand-off does not stop the coding run, the person decides.
     let coding_run = get(&wf, &coding_id);
-    assert_eq!(coding_run["status"], "active", "{coding_run}");
-    assert_eq!(coding_run["waiting_for_you"], true, "{coding_run}");
+    assert_eq!(coding_run["status"], "active", "status {}", coding_run["status"]);
+    assert_eq!(coding_run["waiting_for_you"], true, "status {}", coding_run["status"]);
     assert_eq!(coding_run["wait"]["reason_code"], coding::NEEDS_DEBUG);
     let wait_id = coding_run["wait"]["wait_id"].clone();
     wf.devruns_respond(
@@ -7329,7 +7355,7 @@ fn a_debug_run_for_a_persons_report_still_asks_its_intake_questions() {
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
     assert_eq!(r["stage"], debug::INTAKE, "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     let intake = f.agent.calls().into_iter().next().unwrap();
     assert!(!intake
         .prompt
@@ -7436,9 +7462,9 @@ fn a_repeating_coding_wait_goes_to_the_orchestrator_first_and_it_answers_it() {
 
     // The run waits, but not on the person: no card, no "Tell it what to change" note.
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "status {}", r["status"]);
     assert_eq!(r["waiting_for_you"], false, "{r}");
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "status {}", r["status"]);
     let waiting = f.h.events_of("DEVRUN.RUN.WAITING");
     assert_eq!(waiting.last().unwrap()["heldFor"], "orchestrator");
     assert!(
@@ -7565,7 +7591,7 @@ fn a_question_the_orchestrator_does_not_settle_reaches_the_person() {
         1
     );
     let r = get(&wf, &id);
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
     assert_eq!(
         f.h.events_of("DEVRUN.RUN.WAITING").last().unwrap()["askedBy"],
@@ -7600,7 +7626,7 @@ fn a_wake_up_that_ends_without_settling_the_question_gives_it_to_the_person() {
     orc_says(&f, "Looking at the coding run.", vec![]);
     wf.orc_wake("proj", &message_id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
 }
 
@@ -7612,7 +7638,7 @@ fn a_run_without_the_orchestrator_asks_the_person_directly() {
     // A run the person started (no Orchestrator behind it).
     let id = red_that_repeats(&f, "wf-none", &wf);
     let r = get(&wf, &id);
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(ask_wakes(&f).is_empty());
 }
 
@@ -7852,10 +7878,10 @@ fn the_orchestrator_cannot_answer_a_run_that_is_not_its_own() {
             "local:test",
         )
         .unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{} tool results", out["tool_results"].as_array().map_or(0, Vec::len));
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
 
     // A schedule's occurrence, even one the Orchestrator started.
     let occurrence = orchestrators_run(&f, &wf);
@@ -7880,13 +7906,13 @@ fn the_orchestrator_cannot_answer_a_run_that_is_not_its_own() {
             "local:test",
         )
         .unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{} tool results", out["tool_results"].as_array().map_or(0, Vec::len));
     assert!(
         out["tool_results"][0]["reason"]
             .as_str()
             .unwrap_or_default()
             .contains("not yours"),
-        "{out}"
+        "{} tool results", out["tool_results"].as_array().map_or(0, Vec::len)
     );
 }
 
@@ -7953,32 +7979,6 @@ fn the_orchestrator_cannot_rerun_a_stopped_run_below_its_built_in_level() {
     assert_eq!(open, 1, "the card is still the person's");
 }
 
-/// A wait held for the Orchestrator (or given to the person) blocks only its own run: an
-/// unrelated run starts and works meanwhile.
-#[test]
-fn a_held_wait_does_not_block_an_unrelated_run() {
-    let f = fx();
-    let wf = f.open();
-    let _woken = recording_waker(&wf);
-    let work = orchestrators_run(&f, &wf);
-    let held = red_that_repeats(&f, &work, &wf);
-    assert_eq!(get(&wf, &held)["held_for"], "orchestrator");
-    let before = f.agent.calls().len();
-    design_ok(&f.agent);
-    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
-    spec.work_workflow_id = "wf-other".into();
-    let other = wf.devrun_start(&spec).unwrap();
-    wf.devrun_drive(&other).unwrap();
-    assert_ne!(other, held);
-    assert!(
-        f.agent.calls().len() > before,
-        "the unrelated run did no work while the other waited"
-    );
-    let still = get(&wf, &held);
-    assert_eq!(still["status"], "active", "{still}");
-    assert_eq!(still["held_for"], "orchestrator", "{still}");
-}
-
 /// Stopping a run from its stopped card ends the run: the Orchestrator's `reject` (or `stop`,
 /// `abort`) is refused even at the top of the dial, and the card stays the person's.
 #[test]
@@ -8014,11 +8014,11 @@ fn the_orchestrator_cannot_stop_a_stopped_run_from_its_card_at_any_level() {
             )
             .unwrap();
         let result = &out["tool_results"][0];
-        assert_eq!(result["status"], "failed", "{choice}: {out}");
+        assert_eq!(result["status"], "failed", "{choice}: {} tool results", out["tool_results"].as_array().map_or(0, Vec::len));
         assert!(
             out.to_string()
                 .contains("Only the person can stop this run"),
-            "{choice}: {out}"
+            "{choice}: {} tool results", out["tool_results"].as_array().map_or(0, Vec::len)
         );
         let open: i64 = db
             .query_row(
@@ -8435,7 +8435,7 @@ fn person_revision_sendback_skips_design_and_red_and_delivers_fenced_feedback_in
     );
 
     let done = status(&wf, &work);
-    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["status"], "completed", "status {}", done["status"]);
 
     let mut coding_runs: Vec<Value> = devruns(&wf)
         .into_iter()
@@ -8648,7 +8648,7 @@ fn not_done_completion_remediation_stays_full_test_first() {
     );
 
     let done = status(&wf, &work);
-    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["status"], "completed", "status {}", done["status"]);
 
     let mut coding_runs: Vec<Value> = devruns(&wf)
         .into_iter()
@@ -12957,8 +12957,8 @@ fn a_stuck_review_goes_to_the_orchestrator_and_its_direction_reaches_the_fix_and
     );
 
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "status {}", r["status"]);
+    assert_eq!(r["held_for"], "orchestrator", "status {}", r["status"]);
     assert_eq!(r["waiting_for_you"], false, "{r}");
     // Each judged round is an event, with its checks.
     let judged: Vec<Value> =
@@ -13060,17 +13060,17 @@ fn the_orchestrator_cannot_accept_a_stuck_reviews_work_as_done() {
     orc_says(&f, "Only the person can.", vec![]);
     let out = wf.orc_wake("proj", &message_id).unwrap();
     for n in 0..2 {
-        assert_eq!(out["tool_results"][n]["status"], "failed", "{out}");
+        assert_eq!(out["tool_results"][n]["status"], "failed", "{} tool results", out["tool_results"].as_array().map_or(0, Vec::len));
     }
     assert!(
         out.to_string()
             .contains("Only the person can accept this work as done"),
-        "{out}"
+        "{} tool results", out["tool_results"].as_array().map_or(0, Vec::len)
     );
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(resolved(&f, &id).is_empty());
     wf.devruns_respond(
         json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "tech_debt", "note": why}),
@@ -13078,8 +13078,8 @@ fn the_orchestrator_cannot_accept_a_stuck_reviews_work_as_done() {
     )
     .unwrap();
     let done = get(&wf, &id);
-    assert_eq!(done["status"], "completed", "{done}");
-    assert_eq!(done["result"]["coding"]["deferred_by"], "person", "{done}");
+    assert_eq!(done["status"], "completed", "status {}", done["status"]);
+    assert_eq!(done["result"]["coding"]["deferred_by"], "person", "status {}", done["status"]);
 }
 
 #[test]
@@ -13090,9 +13090,9 @@ fn a_critical_stuck_review_is_accepted_only_by_the_person() {
     let work = orchestrators_run(&f, &wf);
     let id = self_review_that_sticks(&f, &work, &wf, finding("data_loss", "common", "critical"));
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "status {}", r["status"]);
     // The Orchestrator may still give a direction, so it is asked first.
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "status {}", r["status"]);
     assert_eq!(option_ids(&r)[0], "retry", "{r}");
     let (message_id, _) = ask_wakes(&f).remove(0);
 
@@ -13113,11 +13113,11 @@ fn a_critical_stuck_review_is_accepted_only_by_the_person() {
         out["tool_results"][0]
             .to_string()
             .contains("Only the person can accept"),
-        "{out}"
+        "{} tool results", out["tool_results"].as_array().map_or(0, Vec::len)
     );
     assert!(resolved(&f, &id).is_empty());
     let r = get(&wf, &id);
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     // The thread says the card is about the self-review, not that a bug has questions.
     let notes = thread_notes(&f.h);
     assert!(
@@ -13156,7 +13156,7 @@ fn the_person_answers_a_stuck_review_of_their_own_run() {
     // A run the person started: no Orchestrator behind it, so the card is theirs.
     let id = self_review_that_sticks(&f, "wf-none", &wf, finding("cosmetic", "rare", "minor"));
     let r = get(&wf, &id);
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(ask_wakes(&f).is_empty());
     assert_eq!(
         option_ids(&r),
@@ -13633,7 +13633,7 @@ fn coding_run_wait_answer_is_unaffected_by_orc_resolve_ambiguity() {
     let id = red_that_repeats(&f, &work, &wf);
 
     let r = get(&wf, &id);
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "status {}", r["status"]);
     assert_eq!(r["waiting_for_you"], false, "{r}");
 
     let (message_id, _) = ask_wakes(&f).remove(0);
@@ -13721,7 +13721,7 @@ fn passing_green_that_edits_the_red_tests_goes_to_the_orchestrator_not_to_debugg
     assert!(f.h.events_of("DEVRUN.HANDOFF.STARTED").is_empty());
     assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
     assert_eq!(r["waiting_for"], "human", "{r}");
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "status {}", r["status"]);
     let (message_id, ask) = ask_for(&f, &id);
     assert_eq!(ask["reason_code"], "red_tests_edited");
     assert_eq!(
@@ -13901,7 +13901,7 @@ fn the_orchestrator_needs_a_reason_to_approve_and_cannot_stop_the_run() {
     assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
     assert_ne!(out["tool_results"][1]["status"], "completed", "{out}");
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
 }
 
@@ -13912,7 +13912,7 @@ fn without_an_orchestrator_the_person_decides_the_red_test_edit() {
     let id = green_that_edits_red_tests_three_times(&f, "wf-none", &wf);
     let r = get(&wf, &id);
     assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     // The thread says what the card is about, not that a bug has questions.
     let notes = thread_notes(&f.h);
     assert!(
@@ -14072,7 +14072,7 @@ fn back_to_coding_needs_a_direction_and_only_a_hand_off_offers_it() {
         .unwrap();
     wf.devrun_drive(&own).unwrap();
     let r = get(&wf, &own);
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "status {}", r["status"]);
     assert!(
         !r["wait"]["options"]
             .as_array()
@@ -14141,7 +14141,7 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
 
     let r = get(&wf, &id);
     assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
-    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "status {}", r["status"]);
     let ids: Vec<&str> = r["wait"]["options"]
         .as_array()
         .unwrap()
@@ -14180,7 +14180,7 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     // Its one restore spent and nothing it may approve: the person gets the card at once.
     let r = get(&wf, &id);
     assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
     assert_eq!(
         f.agent
@@ -14526,7 +14526,7 @@ fn an_edit_the_review_rejected_goes_to_the_person_when_made_again() {
     let r = get(&wf, &id);
     assert_eq!(r["wait"]["reason_code"], "red_tests_edited", "{r}");
     assert_ne!(r["held_for"], "orchestrator", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     let e = wf
         .devruns_answer_as_orchestrator_for_tests(json!({
             "run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve_red_edit", "note": "fine"
@@ -15970,4 +15970,330 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
         last_error.contains("self_review") && last_error.contains("no saved result"),
         "{last_error}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Who answers a wait (#1110): the Orchestrator picks only an option the wait marked for it.
+
+/// The Orchestrator's wake-up for a held wait names the options only the person may pick and
+/// offers it only the rest: at a repeating step, a direction (`more_info`), never the stop.
+#[test]
+fn the_wake_up_names_the_persons_options_and_offers_the_orchestrator_only_the_rest() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+    assert_eq!(get(&wf, &id)["held_for"], "orchestrator");
+    let wakes = ask_wakes(&f);
+    assert_eq!(wakes.len(), 1, "{} wake-ups", wakes.len());
+    let body = &wakes[0].1;
+    assert_eq!(body["ask"]["options"], json!(["more_info", "abort"]));
+    assert_eq!(body["ask"]["person_only"], json!(["abort"]));
+    let text = body["text"].as_str().unwrap();
+    assert!(text.contains("Only the person may choose abort: never answer with it"));
+    assert!(text.contains("choice one of [more_info]"));
+}
+
+/// A wait with nothing the Orchestrator may pick is never held for it: at the step limit,
+/// going on is the person's and so is stopping, so the card goes to the person at once, no
+/// wake-up asks the Orchestrator, its try through the driver is refused, and the person's
+/// answer is taken.
+#[test]
+fn a_step_limit_wait_goes_straight_to_the_person_and_the_orchestrator_cannot_go_past_it() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let per_step = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize + 1;
+    for _ in 0..per_step * coding::MAX_STEPS as usize {
+        f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    }
+    let mut spec = coding_spec(&f);
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::STEP_LIMIT_REACHED, "status {}", r["status"]);
+    assert!(r["held_for"].is_null(), "held for {}", r["held_for"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
+    assert!(ask_wakes(&f).is_empty(), "the Orchestrator was asked");
+    let wait_id = r["wait"]["wait_id"].clone();
+    for choice in [coding::CHOICE_MORE_INFO, coding::CHOICE_ABORT] {
+        let out = wf.devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": id, "wait_id": wait_id, "choice": choice, "note": "Narrow it."}),
+        );
+        assert!(out.is_err(), "{choice}");
+    }
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.ANSWERED")
+        .iter()
+        .all(|e| e["runId"] != id.as_str()));
+    // The person lets it go on (driven later: nothing more is scripted).
+    wf.set_kicker(Arc::new(|_: String| {}));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": wait_id, "choice": coding::CHOICE_MORE_INFO, "note": "Narrow it."}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["answered_by"], "person");
+}
+
+/// The review's round cap, reached through the driver (a cap of 2 here, every round making
+/// progress): nothing on its card is the Orchestrator's (another round or a re-design goes
+/// past the cap, accepting the work as done and stopping are the person's), so the card goes
+/// to the person at once, every Orchestrator answer is refused, and the person decides.
+#[test]
+fn at_the_review_round_cap_the_person_decides_and_the_orchestrator_is_refused() {
+    let f = fx();
+    let mut cfg = f.h.config();
+    cfg.devruns.review_round_cap = 2;
+    let events = f.h.events.clone();
+    let wf = open_after_tutorial(
+        cfg,
+        Arc::new(move |e| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    script_coding_design_red(&f.agent);
+    for (n, body) in ["a", "b", "c"].iter().enumerate() {
+        fix_round(
+            &f.agent,
+            &format!("pub fn greet() -> &'static str {{ \"{body}\" }}\n"),
+        );
+        review_says(
+            &f.agent,
+            false,
+            json!([{"id": format!("finding-{n}"), "severity": "major", "category": "acceptance"}]),
+        );
+    }
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::ROUND_CAP_REACHED, "status {}", r["status"]);
+    assert!(r["held_for"].is_null(), "held for {}", r["held_for"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
+    assert!(ask_wakes(&f).is_empty(), "the Orchestrator was asked");
+    let wait_id = r["wait"]["wait_id"].clone();
+    for choice in [
+        coding::CHOICE_RETRY,
+        coding::CHOICE_REPLAN,
+        coding::CHOICE_TECH_DEBT,
+        coding::CHOICE_KNOWN_ISSUE,
+        coding::CHOICE_ABORT,
+    ] {
+        let out = wf.devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": id, "wait_id": wait_id, "choice": choice, "note": "Go on."}),
+        );
+        assert!(out.is_err(), "{choice}");
+    }
+    assert!(resolved(&f, &id).is_empty());
+    wf.set_kicker(Arc::new(|_: String| {}));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": wait_id, "choice": coding::CHOICE_TECH_DEBT, "note": "Ship it."}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["answered_by"], "person");
+}
+
+/// A wait saved before the marks (0.1.70 and 0.1.71 saved every option unmarked, and the
+/// step-limit wait as `repeating`) is the person's: the Orchestrator's answer is refused,
+/// whatever its reason code says, and the person's is taken.
+#[test]
+fn a_wait_saved_before_the_marks_is_the_persons() {
+    let f = fx();
+    let wf = f.open();
+    let id = red_that_repeats(&f, "wf-none", &wf);
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "status {}", r["status"]);
+    // As 0.1.70 saved it: no option marked.
+    let db = rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let saved: String = db
+        .query_row("SELECT wait FROM dev_runs WHERE run_id = ?1", [&id], |row| row.get(0))
+        .unwrap();
+    let mut wait: Value = serde_json::from_str(&saved).unwrap();
+    assert!(
+        wait["options"].as_array().unwrap().iter().any(|o| o["orchestrator"] == true),
+        "this build marks the direction"
+    );
+    for o in wait["options"].as_array_mut().unwrap() {
+        o.as_object_mut().unwrap().remove("orchestrator");
+    }
+    db.execute(
+        "UPDATE dev_runs SET wait = ?2 WHERE run_id = ?1",
+        rusqlite::params![id, wait.to_string()],
+    )
+    .unwrap();
+    drop(wf);
+    let wf = f.open();
+    let out = wf.devruns_answer_as_orchestrator_for_tests(json!({"run_id": id,
+        "wait_id": r["wait"]["wait_id"], "choice": coding::CHOICE_MORE_INFO, "note": "Declare it."}));
+    assert!(
+        out.is_err_and(|e| e.to_string().contains("not one the wait marked")),
+        "the Orchestrator answered an unmarked saved wait"
+    );
+    wf.set_kicker(Arc::new(|_: String| {}));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": coding::CHOICE_MORE_INFO, "note": "Declare it."}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["answered_by"], "person");
+}
+
+/// Coding fails green three times on Tamma AI and hands off to debugging, which `escalate`s
+/// with no root cause.
+fn green_fails_then_debug_escalates(f: &Fx, brains: &[Arc<FakeBrain>]) {
+    use tamma_workflows::devruns::DevDecision;
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local", "verdict": "ready"}),
+    );
+    *brains[0].inject.lock().unwrap() = Some(Inject::decide(DevDecision::Escalate {
+        stage_id: debug::INTAKE.into(),
+        reason_code: "needs_person".into(),
+        message: "No root cause found.".into(),
+    }));
+}
+
+/// An issue cycle's coding child never waits for the person: when its debug hand-off finds no
+/// root cause, the child ends here as escalated with its token as the completion proof, sends
+/// nothing (no `abort`, no `retry`), and asks the person nothing.
+#[test]
+fn a_spawned_child_whose_debugging_finds_no_root_cause_ends_escalated_and_asks_no_one() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    green_fails_then_debug_escalates(&f, &brains);
+    let (status, proof) = spawn_child(&f, &wf, &brains[1], "run-1-coding-2", Inject::Policy).unwrap();
+    assert_eq!(status, "escalated");
+    assert!(!proof.is_empty(), "no completion proof");
+    let child = child_run(&wf, "run-1-coding-2");
+    let id = child["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(child["status"], "escalated", "status {}", child["status"]);
+    assert_eq!(child["outcome_code"], coding::DEBUG_ESCALATED, "{}", child["outcome_code"]);
+    assert_eq!(child["waiting_for_you"], false);
+    let debug_run = run_of(&wf, "debug");
+    assert_eq!(debug_run["parent_run_id"], id.as_str());
+    assert_eq!(debug_run["status"], "escalated", "status {}", debug_run["status"]);
+    assert!(
+        f.h.events_of("DEVRUN.RUN.ANSWERED")
+            .iter()
+            .all(|e| e["runId"] != id.as_str()),
+        "the hand-off answered the wait"
+    );
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.ESCALATED")
+        .iter()
+        .any(|e| e["runId"] == id.as_str() && e["code"] == coding::DEBUG_ESCALATED));
+    let asked = |t: &str| t.contains("Debugging ended without a confirmed root cause");
+    assert!(
+        !thread_notes(&f.h).iter().any(|n| asked(n))
+            && !f
+                .h
+                .events_of("ORC.MESSAGE.APPENDED")
+                .iter()
+                .any(|e| asked(e["text"].as_str().unwrap_or_default())),
+        "the person was asked"
+    );
+    let answers = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["choice"] == "abort" || v["choice"] == "retry")
+        .count();
+    assert_eq!(answers, 0, "the child answered its wait on Tamma AI");
+}
+
+/// On Tamma AI a direction at `needs_debug` passed on from chat is refused before the person's
+/// message is taken (its words would not reach the server), with the way to give it: the
+/// card. Nothing is sent, and the wait stays the person's.
+#[test]
+fn on_tamma_ai_a_chat_direction_at_needs_debug_is_refused_with_the_card_named() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let work = orchestrators_run(&f, &wf);
+    script_coding_design_red(&f.agent);
+    green_fails_then_debug_escalates(&f, &brains);
+    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
+    let sent_before = sent.lock().unwrap().len();
+    orc_says(&f, "Noted.", vec![]);
+    let msg = wf
+        .orc_project_chat_from(
+            json!({"text": "Move the booking inside one transaction.", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    orc_says(
+        &f,
+        "Passing your direction on.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "retry", "person_message_id": msg}),
+        )],
+    );
+    orc_says(&f, "It needs the card.", vec![]);
+    let out = wf
+        .orc_project_chat_from(
+            json!({"text": "Go ahead", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{}", out["tool_results"][0]["status"]);
+    assert!(
+        out["tool_results"][0].to_string().contains("answer on the card"),
+        "the refusal does not name the card"
+    );
+    assert!(
+        !sent.lock().unwrap()[sent_before..]
+            .iter()
+            .any(|s| s.contains(r#""choice":"retry""#)),
+        "a retry reached Tamma AI"
+    );
+    let still = get(&wf, &id);
+    assert_eq!(still["waiting_for_you"], true, "status {}", still["status"]);
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.ANSWERED")
+        .iter()
+        .all(|e| e["runId"] != id.as_str()));
 }

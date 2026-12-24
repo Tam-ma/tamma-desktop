@@ -47,7 +47,7 @@ pub struct DeclarativeState {
     pub open_issues: Vec<String>,
     #[serde(default)]
     pub pending_wait: Option<String>,
-    /// Extra budget granted when the Orchestrator chooses to continue after hitting a bound.
+    /// Extra budget granted when the person chooses to continue after hitting a bound.
     #[serde(default)]
     pub extra_steps: u32,
     #[serde(default)]
@@ -200,6 +200,18 @@ impl DeclarativeFlowBackend {
         }
     }
 
+    /// `options` of the wait with `reason_code`, each marked for the Orchestrator when the
+    /// flow's `waits` names it there. The flow marks; the answer rule refuses a mark on an
+    /// option no one may mark (`requirements::never_marked`).
+    fn marked(&self, reason_code: &str, mut options: Vec<WaitChoice>) -> Vec<WaitChoice> {
+        if let Some(w) = self.flow.waits.get(reason_code) {
+            for o in &mut options {
+                o.orchestrator = w.orchestrator.contains(&o.id);
+            }
+        }
+        options
+    }
+
     fn orchestrator_wait(
         &self,
         state: &mut DeclarativeState,
@@ -228,10 +240,13 @@ impl DeclarativeFlowBackend {
             kind: "question".into(),
             reason_code: Some(reason_code.to_owned()),
             question: open_summary,
-            options: vec![
-                WaitChoice::new(coding::CHOICE_RETRY, "Continue with direction"),
-                WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
-            ],
+            options: self.marked(
+                reason_code,
+                vec![
+                    WaitChoice::new(coding::CHOICE_RETRY, "Continue with direction"),
+                    WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
+                ],
+            ),
             questions: Vec::new(),
             action_key: None,
             assumed: false,
@@ -444,8 +459,9 @@ impl DevBackend for DeclarativeFlowBackend {
             },
         };
 
-        // Check bounds before dispatching the next step; hitting any bound goes to the
-        // Orchestrator with what is still open rather than ending the work silently.
+        // Check bounds before dispatching the next step; hitting any bound asks the person
+        // (going past it is theirs) with what is still open rather than ending the work
+        // silently. A step's own escalation goes to whoever the flow's `waits` names.
         let (max_steps, max_rounds, max_review_rounds) = self.bounds();
         if target == "escalate" {
             let detail = receipt
@@ -457,7 +473,7 @@ impl DevBackend for DeclarativeFlowBackend {
             return Ok(self.orchestrator_wait(
                 &mut state,
                 REASON_FLOW_ESCALATED,
-                format!("Step `{stage_id}` ended with `{outcome}`{detail} and requested Orchestrator direction."),
+                format!("Step `{stage_id}` ended with `{outcome}`{detail} and asked for a direction."),
                 now_ms,
             ));
         }
@@ -602,13 +618,14 @@ impl DevBackend for DeclarativeFlowBackend {
                 token: serde_json::to_string(&state)?,
                 decision: DevDecision::Halt {
                     code: "stopped".into(),
-                    message: "Stopped at Orchestrator direction.".into(),
+                    message: "Stopped by the person.".into(),
                 },
                 remote_run_id: None,
                 stale: false,
             });
         }
-        // Orchestrator chose to continue with direction: extend the bound that triggered and
+        // Continue with a direction (the person's, or the Orchestrator's where the flow marks
+        // the wait for it, never past a bound): extend the bound that triggered and
         // resume at the current stage (or first stage if recovering from verify_required).
         match state.pending_wait.take().as_deref() {
             Some(REASON_MAX_STEPS) => state.extra_steps = state.extra_steps.saturating_add(10),

@@ -159,8 +159,10 @@ struct FakeBrain {
     cancel_hold: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Waits carry no deadline (`expires_at_ms: 0`, as the cell's own flow sends them).
     no_deadline: AtomicBool,
-    /// The choices this server marks for the Orchestrator (`orchestrator: true`).
-    marks: Mutex<Vec<&'static str>>,
+    /// The choices this server marks for the Orchestrator (`orchestrator: true`), instead of
+    /// the ones Desktop's own wait builder marks (what the cell's flow marks once its version
+    /// with the marks is live). `Some(vec![])`: the cell's flow as it is today, marking nothing.
+    marks: Mutex<Option<Vec<&'static str>>>,
     /// The deadline every wait carries instead of the policy's (one already past, say).
     deadline: Mutex<Option<i64>>,
     /// The earlier stages each stage's step reads (`reads_stages`), as a flow declares them.
@@ -188,9 +190,10 @@ impl FakeBrain {
             } else if let Some(at) = *self.deadline.lock().unwrap() {
                 w.expires_at_ms = Some(at);
             }
-            let marks = self.marks.lock().unwrap();
-            for o in &mut w.options {
-                o.orchestrator = marks.contains(&o.id.as_str());
+            if let Some(marks) = self.marks.lock().unwrap().as_ref() {
+                for o in &mut w.options {
+                    o.orchestrator = marks.contains(&o.id.as_str());
+                }
             }
         }
         if let ReqDecision::Execute {
@@ -1340,7 +1343,7 @@ fn a_follow_up_round_comes_only_when_the_answers_open_a_new_question() {
     let (_, run) = start(&wf, "Let people export invoices");
     answer_all(&wf, &run, "Admins");
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert_eq!(r["round"], 1);
 
     // Answers that open a real new question: a second round.
@@ -1398,7 +1401,7 @@ fn the_round_cap_writes_the_document_on_stated_assumptions() {
     let (_, run) = start(&wf, "Let people export invoices");
     answer_all(&wf, &run, "Admins");
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert_eq!(r["round"], 1, "no second round past the cap");
     assert_eq!(r["assumed"], true);
     assert_eq!(r["assumption_reason"], "round_cap");
@@ -1446,7 +1449,7 @@ fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation
     let (work, run) = start(&wf, "Let people export invoices");
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert_eq!(r["wait"]["questions"].as_array().unwrap().len(), 2);
     assert_eq!(work_status(&wf, &work), "waiting");
     assert!(h.agent.calls().is_empty(), "nothing is planned on a guess");
@@ -1478,10 +1481,10 @@ fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation
 
 /// The writer settling a point on its own reading (an assumption in the document) does not get
 /// approved by automation either; a person who chose to skip the questions keeps it.
-/// The cell's own requirements flow asks with no deadline and marks nothing: automation
-/// approves at the dial as before. A wait it marked for the Orchestrator takes an answer on
-/// the person's behalf only for a marked choice, deadline or not, refused here before any
-/// request otherwise; the person still answers it.
+/// Automation answers a Tamma AI wait on the person's behalf only for a choice the cell marked
+/// for the Orchestrator, deadline or not, refused here before any request otherwise; the
+/// person still answers it. A wait the cell marks nothing on (its requirements flow today) is
+/// the person's: the dial does not approve it.
 #[test]
 fn on_tamma_ai_automation_answers_a_marked_wait_only_as_its_marks_allow() {
     let written = json!({"issueId": "local", "criteria": [
@@ -1496,7 +1499,7 @@ fn on_tamma_ai_automation_answers_a_marked_wait_only_as_its_marks_allow() {
             .count()
     };
     for (marks, no_deadline, automated) in [
-        (vec![], true, true),
+        (vec![], true, false),
         (vec![policy::CHOICE_CHANGE], true, false),
         (vec![policy::CHOICE_APPROVE], true, true),
         // A deadline never widens who may answer: approve is still not marked.
@@ -1507,7 +1510,7 @@ fn on_tamma_ai_automation_answers_a_marked_wait_only_as_its_marks_allow() {
         let model = Model::new();
         let b = FakeBrain::new();
         b.no_deadline.store(no_deadline, Ordering::SeqCst);
-        *b.marks.lock().unwrap() = marks.clone();
+        *b.marks.lock().unwrap() = Some(marks.clone());
         let wf = open(&h, &model, Some(&b), 3);
         set_dial(&wf, 100);
         model.push("write", written.clone());
@@ -1523,7 +1526,7 @@ fn on_tamma_ai_automation_answers_a_marked_wait_only_as_its_marks_allow() {
         }
         assert_eq!(r["stage"], "approve", "{marks:?}: {r}");
         assert_eq!(r["waiting_for_you"], true, "{marks:?}: {r}");
-        assert_eq!(r["wait"]["expires_at_ms"].is_null(), no_deadline, "{r}");
+        assert_eq!(r["wait"]["expires_at_ms"].is_null(), no_deadline, "status {}", r["status"]);
         assert_eq!(responds(&b), 0, "{marks:?}");
         let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
         assert!(wf
@@ -1537,11 +1540,11 @@ fn on_tamma_ai_automation_answers_a_marked_wait_only_as_its_marks_allow() {
 }
 
 /// A raised dial on recovery approves a held wait only as its marks allow: with no deadline
-/// and only `change` marked, the approval stays the person's.
+/// and only `change` marked, or nothing marked, the approval stays the person's.
 #[test]
 fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() {
     for (marks, approved) in [
-        (vec![], true),
+        (vec![], false),
         (vec![policy::CHOICE_CHANGE], false),
         (vec![policy::CHOICE_APPROVE], true),
     ] {
@@ -1549,7 +1552,7 @@ fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() 
         let model = Model::new();
         let brain = FakeBrain::new();
         brain.no_deadline.store(true, Ordering::SeqCst);
-        *brain.marks.lock().unwrap() = marks.clone();
+        *brain.marks.lock().unwrap() = Some(marks.clone());
         let wf = open(&h, &model, Some(&brain), 3);
         set_dial(&wf, 40);
         let (_, run) = start(
@@ -1580,12 +1583,12 @@ fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() 
     }
 }
 
-/// The fix asks nothing new at any dial level on the waits the cell's own requirements flow
-/// sends (no marks): at each level the dial approves exactly as 0.1.70 did, where the gate let
-/// every answer through on an unmarked wait, so the outcome is the level's alone, the same
-/// with a deadline, with one already past, and with none. 75 is the benchmark's level.
+/// The fix asks nothing new at any dial level on a requirements wait marked as Desktop's own
+/// builder marks it (`approve` and `change` for the Orchestrator, as the cell's flow will):
+/// at each level the dial approves exactly as 0.1.70 did, so the outcome is the level's alone,
+/// the same with a deadline, with one already past, and with none. 75 is the benchmark's level.
 #[test]
-fn on_an_unmarked_wait_the_dial_approves_at_each_level_as_before_deadline_or_not() {
+fn on_a_marked_wait_the_dial_approves_at_each_level_as_before_deadline_or_not() {
     let written = json!({"issueId": "local", "criteria": [
         {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
         "summary": "Invoice export.", "outOfScope": [], "assumptions": []});
@@ -1635,7 +1638,7 @@ fn a_marked_wait_past_its_deadline_waits_for_the_person_and_is_not_done() {
     let h = Harness::new();
     let model = Model::new();
     let b = FakeBrain::new();
-    *b.marks.lock().unwrap() = vec![policy::CHOICE_CHANGE];
+    *b.marks.lock().unwrap() = Some(vec![policy::CHOICE_CHANGE]);
     *b.deadline.lock().unwrap() = Some(1);
     let wf = open(&h, &model, Some(&b), 3);
     set_dial(&wf, 100);
@@ -1652,16 +1655,16 @@ fn a_marked_wait_past_its_deadline_waits_for_the_person_and_is_not_done() {
             .count()
     };
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
-    assert_eq!(r["wait"]["expires_at_ms"], 1, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
+    assert_eq!(r["wait"]["expires_at_ms"], 1, "status {}", r["status"]);
     assert!(
         !r["wait"]["question"]
             .as_str()
             .unwrap_or_default()
             .is_empty(),
-        "{r}"
+        "status {}", r["status"]
     );
     let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
     assert!(wf
@@ -1700,8 +1703,8 @@ fn automation_approves_only_requirements_without_assumptions_unless_the_person_s
         "Add a CSV export button to the invoices page for admins",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert_eq!(work_status(&wf, &work), "waiting");
 
     // The person skips the questions: the open points are Tamma's to settle, so automation
@@ -1792,7 +1795,7 @@ fn automation_does_not_approve_requirements_written_on_assumptions() {
     answer_all(&wf, &run, "Admins");
     let r = get(&wf, &run);
     assert_eq!(r["assumption_reason"], "round_cap", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert_eq!(r["waiting_for_you"], true, "the person approves: {r}");
     assert_eq!(work_status(&wf, &work), "waiting");
     respond(&wf, &run, "approve");
@@ -1868,7 +1871,7 @@ fn an_answer_sent_while_offline_is_replayed_after_a_restart() {
     let wf = open(&h, &model, Some(&brain), 3);
     wf.recover().unwrap();
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert!(r["last_error"].is_null());
     // The server saw the answer once (the offline try never reached it).
     let responds = brain
@@ -2395,8 +2398,8 @@ fn a_waiting_ok_never_approves_a_document_posted_after_it_was_written() {
     let edited = queue_message(&wf, "hm");
     answer_all(&wf, &run, "Only that meeting moves");
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     // Opened for editing after the document was posted: the person's words about it.
     wf.orc_queue_edit(
         json!({"project_id": "proj", "queue_id": edited, "text": "Looks good", "seen": seen_now(&wf)}),
@@ -2426,8 +2429,8 @@ fn document_posted(wf: &Workflows, model: &Arc<Model>, _h: &Harness) -> String {
     set_dial(wf, 50);
     answer_all(wf, &run, "Only that meeting moves");
     let r = get(wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     run
 }
 
@@ -2438,8 +2441,8 @@ fn held_not_approved(wf: &Workflows, run: &str, text: &str) {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0]["text"], text);
     let r = get(wf, run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
 }
 
 /// #980 second review: Send again repeats old words. It approves nothing posted since.
@@ -2561,8 +2564,8 @@ fn a_waiting_yes_never_approves_a_question_the_orchestrator_asked_again_after_it
         prompts.iter().any(|p| p.contains("before that question")),
         "{r}\n{prompts:#?}"
     );
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
 }
 
 /// What the Orchestrator may answer by itself it still may, whatever message its turn reads:
@@ -2700,7 +2703,7 @@ fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
     brain.offline.store(false, Ordering::SeqCst);
     wf.requirements_resume(json!({})).unwrap();
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert_eq!(r["held_count"], 0, "{r}");
     assert!(!model.last_prompt("incorporate").contains("npm run lint"));
 
@@ -3229,7 +3232,7 @@ fn a_message_not_from_the_person_neither_answers_the_run_nor_closes_tammas_quest
     let r = person_says_on(&wf, &work, "npm test");
     assert_eq!(
         r["reply"], "Is this your reply to Tamma, or an answer to the requirements questions?",
-        "{r}"
+        "status {}", r["status"]
     );
     let held = held_of(&wf, &run);
     let reply = held.iter().find(|m| m["text"] == "npm test").unwrap();
@@ -3343,7 +3346,7 @@ fn an_answer_given_in_time_is_replayed_as_of_when_it_was_given() {
     let wf = open(&h, &model, None, 3);
     wf.recover().unwrap();
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert_eq!(r["assumption_reason"], "user_skipped");
     assert_eq!(work_status(&wf, &work), "waiting");
 }
@@ -3478,8 +3481,8 @@ fn a_cancel_the_server_missed_is_sent_again_and_brain_wait_without_action_key_as
         "Add a CSV export button for admins on the invoices page",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(!brain
         .received
         .lock()
@@ -3802,7 +3805,7 @@ fn an_assumption_must_be_a_concrete_decision() {
     );
     let (_, run) = start(&wf, "Let admins correct exchange rates");
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     let repair = model.last_prompt("write");
     assert!(
         repair.contains("leave the decision to someone else")
@@ -4952,7 +4955,7 @@ fn a_busy_note_before_the_first_questions_reaches_them() {
     assert_eq!(
         (r["stage"].as_str(), r["waiting_for_you"].as_bool()),
         (Some("ask"), Some(true)),
-        "{r}"
+        "status {}", r["status"]
     );
     assert!(r["last_error"].is_null(), "{r}");
     assert!(model.last_prompt("ask").contains(LATE));
@@ -5013,13 +5016,13 @@ fn an_answer_routed_after_the_document_was_saved_is_written_before_approval() {
     assert_eq!(
         (r["stage"].as_str(), r["phase"].as_str()),
         (Some("write"), Some("step")),
-        "{r}"
+        "status {}", r["status"]
     );
     route_late_answer(&wf, &run);
     brain.offline.store(false, Ordering::SeqCst);
     wf.requirements_resume(json!({})).unwrap();
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     let writes = write_prompts(&model);
     assert_eq!(writes.len(), 2, "written again before approval");
     assert!(writes[1].contains(LATE), "{}", writes[1]);
@@ -5054,7 +5057,7 @@ fn an_answer_routed_as_the_run_reaches_a_wait_answers_the_wait() {
     let before = write_prompts(&model).len();
     route_late_answer(&wf, &run);
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     let writes = write_prompts(&model);
     assert_eq!(
         writes.len(),
@@ -5294,8 +5297,8 @@ fn chat_settled_requirements_still_ask_what_only_the_person_can_settle() {
     let work = settled_in_chat_then_started(&h, &wf, start_work());
     let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
 
     // A dial below accepting requirements (doc.accept.acceptance_criteria, 55): asked as before.
     let h = Harness::new();
@@ -5307,7 +5310,7 @@ fn chat_settled_requirements_still_ask_what_only_the_person_can_settle() {
     let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     // Even then the questions are asked knowing what the chat settled.
     assert!(model
         .last_prompt("ask")
@@ -5339,7 +5342,7 @@ fn only_the_chat_itself_says_what_was_settled() {
     let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
 }
 
 /// A direct `workflow.start` (a CLI, a schedule, an issue) is no Orchestrator read of the chat:
@@ -5367,7 +5370,7 @@ fn a_direct_start_cannot_say_what_the_chat_settled() {
     let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert_ne!(r["assumption_reason"], "settled_in_chat", "{r}");
 }
 
@@ -5490,7 +5493,7 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
 
     // The written requirements wait for approval: the Orchestrator's again (event 805).
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert_eq!(r["waiting_for_you"], false, "{r}");
     let wakes = ask_wakes(&h);
     assert_eq!(wakes.len(), 2, "{wakes:?}");
@@ -5602,7 +5605,7 @@ fn held_approval(
         "Add a CSV export button to the invoices page for admins",
     );
     let r = get(wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert_eq!(r["held_for"], "orchestrator", "{r}");
     let _ = h;
     (work, run)
@@ -5624,8 +5627,8 @@ fn approval_refused(h: &Harness, wf: &Workflows, work: &str, run: &str) -> Value
     assert_eq!(result["tool"], "workflow.answer", "{out}");
     assert_ne!(result["status"], "completed", "{out}");
     let r = get(wf, run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert!(h
         .events_of("REQUIREMENTS.RUN.ANSWERED")
         .iter()
@@ -5712,8 +5715,8 @@ fn the_persons_message_while_a_question_is_held_goes_to_the_orchestrator_not_the
     let out = person_says(&wf, "Looks fine to me");
     assert!(out["requirements"].is_null(), "{out}");
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
     assert!(r["held_messages"].as_array().unwrap().is_empty(), "{r}");
 }
@@ -6237,7 +6240,7 @@ fn orc_resolve_ambiguity_override_floor_and_stale_hold_enforcement() {
     let (_work, run) = start(&wf, "Let people export invoices");
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
     assert!(ask_wakes(&h).is_empty());
 
@@ -6297,7 +6300,7 @@ fn orc_resolve_ambiguity_override_floor_and_stale_hold_enforcement() {
     let out = person_says(&wf, "Let me answer");
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
     let r = get(&wf, &run);
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
 
     // 5. Approve stage is unchanged: still governed by doc.accept.acceptance_criteria (55).
@@ -6419,9 +6422,9 @@ fn brain_approve_below_level_55_asks_the_person() {
         "Add a CSV export button to the invoices page for admins",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(!brain
         .received
         .lock()
@@ -6488,9 +6491,9 @@ fn brain_approve_with_assumptions_asks_the_person() {
         "Add a CSV export button to the invoices page for admins",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(!brain
         .received
         .lock()
@@ -6523,9 +6526,9 @@ fn brain_wait_with_no_action_key_asks_the_person() {
         "Add a CSV export button to the invoices page for admins",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["wait"]["action_key"].is_null(), "{r}");
     assert!(!brain
         .received
@@ -6552,7 +6555,7 @@ fn orchestrator_can_answer_brain_wait_and_shared_safety_rules_block_unsafe_appro
         "Add a CSV export button to the invoices page for admins",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert_eq!(r["held_for"], "orchestrator", "{r}");
     set_dial(&wf, 75);
     tamma_says(
@@ -6688,9 +6691,9 @@ fn brain_escalate_with_no_rounds_left_marks_approve_wait_assumed_and_asks_person
     answer_all(&wf, &run, "CSV");
 
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert_eq!(r["assumed"], true, "{r}");
     assert_eq!(r["wait"]["assumed"], true, "{r}");
     assert!(
@@ -6862,7 +6865,7 @@ fn a_late_change_on_a_marked_wait_with_no_deadline_needs_change_marked() {
         let model = Model::new();
         let brain = FakeBrain::new();
         brain.no_deadline.store(true, Ordering::SeqCst);
-        *brain.marks.lock().unwrap() = marks.clone();
+        *brain.marks.lock().unwrap() = Some(marks.clone());
         let wf = open(&h, &model, Some(&brain), 3);
         set_dial(&wf, 0);
         model.push("assess", vague());
@@ -6909,9 +6912,9 @@ fn brain_approve_action_key_mismatch_enforces_stricter_level_and_warns() {
         "Add a CSV export button to the invoices page for admins",
     );
     let r = get(&wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     let warns = events(&h, "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH");
     assert_eq!(warns.len(), 1, "{warns:?}");
     assert_eq!(warns[0].payload["actionKey"], "agent.analyze");
@@ -7231,7 +7234,7 @@ fn person_chat_reply_answers_open_requirements_question_and_approval_via_orchest
     let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
 
     // 1. Main chat must immediately contain the question text and choices.
@@ -8097,7 +8100,7 @@ fn a_requirements_step_reads_the_results_of_the_earlier_stages_it_names() {
     let first_assess = model.last_prompt("assess");
     answer_all(&wf, &run, "Admins only, CSV");
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
 
     // The first assessment came before any incorporation.
     assert!(
@@ -8217,8 +8220,8 @@ fn an_orchestrator_change_is_tammas_assumption_and_its_approval_goes_to_the_pers
 
     // The approval is the person's, with the change among Tamma's assumptions.
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
     let assumed = r["assumptions"].as_array().unwrap();
     assert_eq!(assumed.len(), 1, "{r}");
@@ -8280,8 +8283,8 @@ fn an_orchestrator_approval_naming_a_change_to_existing_behaviour_is_refused() {
     );
     assert_eq!(approvals_by_orchestrator(&h), 0);
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
 }
 
 /// Ask-stage questions held for the Orchestrator: its own `answers` are refused (they are not
@@ -8357,7 +8360,7 @@ fn the_orchestrators_answers_in_a_round_are_tammas_assumptions() {
     let rounds = r["answers"].as_array().unwrap();
     assert!(
         rounds.iter().all(|round| round["by"] == "orchestrator"),
-        "{r}"
+        "status {}", r["status"]
     );
     let ledger = asked_ledger(&h, &work);
     for i in ledger["items"].as_array().unwrap() {
@@ -8373,10 +8376,10 @@ fn the_orchestrators_answers_in_a_round_are_tammas_assumptions() {
             .unwrap()
             .iter()
             .any(|a| a["from"] == "note" && a["keeps_existing"].is_null()),
-        "{r}"
+        "status {}", r["status"]
     );
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
 }
 
@@ -8547,7 +8550,7 @@ fn the_orchestrators_arabic_choice_stays_its_assumption() {
         assumed.iter().any(|a| a["chose"] == "المسؤولون فقط"
             && a["by"] == "orchestrator"
             && a["keeps_existing"] == true),
-        "{r}"
+        "status {}", r["status"]
     );
     let ledger = asked_ledger(&h, &work);
     let item = ledger["items"]
@@ -8595,9 +8598,9 @@ fn forwarded_change(
         "Add a CSV export button to the invoices page for admins",
     );
     let r = get(wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     assert!(r["held_for"].is_null(), "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
 
     tamma_says(h, "Any preference on bookings that cross midnight?", vec![]);
     let msg = person_says(wf, person)["message_id"]
@@ -8653,16 +8656,16 @@ fn forwarded_change(
     );
 
     let r = get(wf, &run);
-    assert_eq!(r["status"], "active", "{r}");
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["status"], "active", "status {}", r["status"]);
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     let assumed = r["assumptions"].as_array().unwrap();
     assert!(
         assumed.iter().any(|a| a["from"] == "change"
             && a["chose"] == orc
             && a["by"] == "orchestrator"
             && a["keeps_existing"] == false),
-        "{r}"
+        "status {}", r["status"]
     );
     (work, run)
 }
@@ -8697,10 +8700,10 @@ fn a_forwarded_no_preference_keeps_the_orchestrators_change_its_assumption() {
             .unwrap()
             .iter()
             .any(|a| a["from"] == "change" && a["chose"] == ORC_MIDNIGHT_CHANGE),
-        "{r}"
+        "status {}", r["status"]
     );
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     // Their approval settles it.
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
@@ -8829,7 +8832,7 @@ fn an_excerpted_answer_is_not_the_persons() {
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
 
     // Free text: an excerpt is refused; the whole message is theirs, as they wrote it.
     let h = Harness::new();
@@ -8905,7 +8908,7 @@ fn a_message_passed_on_with_one_answer_settles_only_that_question() {
     assert_eq!(r["round"], 2, "{r}");
     assert_eq!(
         r["wait"]["questions"][0]["text"], "For which period may invoices be exported?",
-        "{r}"
+        "status {}", r["status"]
     );
 }
 
@@ -9043,7 +9046,7 @@ fn the_orchestrator_cannot_answer_the_rest_of_a_round_the_person_is_given() {
     assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(r["answers"].as_array().unwrap().is_empty(), "{r}");
 }
 
@@ -9086,8 +9089,8 @@ fn a_question_tamma_answered_stays_an_open_point_the_person_settles() {
     let out = wf.orc_wake("proj", &wake).unwrap();
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
 
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
@@ -9139,14 +9142,14 @@ fn the_persons_change_settles_tammas_choice_that_keeps_existing_behaviour() {
     let out = wf.orc_wake("proj", &wake).unwrap();
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
     let r = get(&wf, &run);
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
     assert!(
         r["assumptions"]
             .as_array()
             .unwrap()
             .iter()
             .any(|a| a["chose"] == "Admins only"),
-        "{r}"
+        "status {}", r["status"]
     );
 
     model.push("write", export_draft(json!([])));
@@ -9196,7 +9199,7 @@ fn an_unreadable_assumptions_list_survives_the_persons_change() {
             .unwrap()
             .iter()
             .any(|a| a["from"] == "unreadable"),
-        "{r}"
+        "status {}", r["status"]
     );
 
     model.push("write", export_draft(json!([])));
@@ -9213,10 +9216,10 @@ fn an_unreadable_assumptions_list_survives_the_persons_change() {
             .unwrap()
             .iter()
             .any(|a| a["from"] == "unreadable"),
-        "{r}"
+        "status {}", r["status"]
     );
-    assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
+    assert_eq!(r["waiting_for_you"], true, "status {}", r["status"]);
 }
 
 /// A kept list of changes this build cannot read refuses the next change rather than reading
@@ -9241,7 +9244,7 @@ fn an_unreadable_changes_list_is_not_written_over() {
     )
     .unwrap();
     let r = get(&wf, &run);
-    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["stage"], "approve", "status {}", r["status"]);
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
     let corrupt = |db: &rusqlite::Connection, value: &str| {
         db.execute(

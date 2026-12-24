@@ -432,9 +432,11 @@ impl State {
                 )
             },
             options: vec![
-                WaitChoice::new(CHOICE_ANSWER, "Answer the questions"),
+                WaitChoice::for_orc(CHOICE_ANSWER, "Answer the questions"),
+                // Skipping the questions is the person's (the answer path refuses it from
+                // anyone else).
                 WaitChoice::new(CHOICE_PROCEED, "Skip: go ahead and state the assumptions"),
-                WaitChoice::new(CHOICE_ESCALATE, "Hand it to a person"),
+                WaitChoice::for_orc(CHOICE_ESCALATE, "Hand it to a person"),
             ],
             questions,
             action_key: None,
@@ -454,8 +456,9 @@ impl State {
             reason_code: "requirements_review".into(),
             question: "Approve these requirements, or ask for a change.".into(),
             options: vec![
-                WaitChoice::new(CHOICE_APPROVE, "Approve"),
-                WaitChoice::new(CHOICE_CHANGE, "Ask for a change"),
+                // The dial's approval and the late change keep their own gates.
+                WaitChoice::for_orc(CHOICE_APPROVE, "Approve"),
+                WaitChoice::for_orc(CHOICE_CHANGE, "Ask for a change"),
             ],
             questions: Vec::new(),
             action_key: Some(APPROVE_ACTION_KEY.into()),
@@ -505,6 +508,27 @@ pub fn stage_label(stage_id: &str, waiting_for_human: bool) -> &'static str {
         APPROVE => "Waiting for your approval",
         _ => "Gathering requirements",
     }
+}
+
+/// Every wait this computer's requirements policy asks, for the answer rule's check of its
+/// marks.
+#[cfg(test)]
+pub(crate) fn every_wait_for_tests() -> Vec<ReqWait> {
+    let question = ReqQuestion {
+        id: "q1".into(),
+        text: "Which format?".into(),
+        options: Vec::new(),
+    };
+    [
+        State::initial(3, 0).pause_for_answers(vec![question], 0),
+        State::initial(3, 0).pause_for_approval(0),
+    ]
+    .into_iter()
+    .map(|st| match st.decision() {
+        ReqDecision::Await(w) => w,
+        other => panic!("not a wait: {other:?}"),
+    })
+    .collect()
 }
 
 #[cfg(test)]

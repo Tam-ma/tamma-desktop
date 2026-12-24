@@ -996,7 +996,10 @@ impl State {
             reason,
             question,
             vec![
-                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
+                // Going on past the step limit or the fix-round limit is the person's; after
+                // the same results it is a direction, the Orchestrator's to give.
+                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance")
+                    .for_orchestrator(reason == REPEATING),
                 WaitChoice::new(CHOICE_ABORT, "Stop"),
             ],
             Vec::new(),
@@ -1062,7 +1065,7 @@ impl State {
             let at = options.len().saturating_sub(1);
             options.insert(
                 at,
-                WaitChoice::new(CHOICE_BACK_TO_CODING, "Back to coding with a direction"),
+                WaitChoice::for_orc(CHOICE_BACK_TO_CODING, "Back to coding with a direction"),
             );
         }
         self.pending = Some(PendingWait {
@@ -1094,9 +1097,9 @@ impl State {
             "clarifying_questions",
             question,
             vec![
-                WaitChoice::new(CHOICE_ANSWER, "Answer the questions"),
-                WaitChoice::new(CHOICE_PROCEED, "Skip: investigate with what is there"),
-                WaitChoice::new(CHOICE_ESCALATE, "Hand it to a person"),
+                WaitChoice::for_orc(CHOICE_ANSWER, "Answer the questions"),
+                WaitChoice::for_orc(CHOICE_PROCEED, "Skip: investigate with what is there"),
+                WaitChoice::for_orc(CHOICE_ESCALATE, "Hand it to a person"),
             ],
             questions,
             now_ms,
@@ -1121,8 +1124,8 @@ impl State {
             question,
             vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "I added more information: try again"),
-                WaitChoice::new(CHOICE_NO_REPRO, "Go on without a reproduction"),
-                WaitChoice::new(CHOICE_ESCALATE, "Hand it to a person"),
+                WaitChoice::for_orc(CHOICE_NO_REPRO, "Go on without a reproduction"),
+                WaitChoice::for_orc(CHOICE_ESCALATE, "Hand it to a person"),
             ],
             Vec::new(),
             now_ms,
@@ -1150,7 +1153,7 @@ impl State {
                     CHOICE_MORE_INFO,
                     "I added more information: try one more round",
                 ),
-                WaitChoice::new(CHOICE_ESCALATE, "Hand it to a person"),
+                WaitChoice::for_orc(CHOICE_ESCALATE, "Hand it to a person"),
             ],
             Vec::new(),
             now_ms,
@@ -1462,6 +1465,45 @@ fn brief_for(s: &State) -> String {
         }
     }
     b
+}
+
+/// Every wait this computer's debug policy asks, on its own and as a coding run's hand-off,
+/// for the answer rule's check of its marks.
+#[cfg(test)]
+pub(crate) fn every_wait_for_tests() -> Vec<ReqWait> {
+    let tool = super::receipt::MissingTool {
+        tool: "jq".into(),
+        why: "parses the report".into(),
+    };
+    let question = ReqQuestion {
+        id: "q1".into(),
+        text: "Which export crashes?".into(),
+        options: Vec::new(),
+    };
+    let mut waits = Vec::new();
+    for handoff in [false, true] {
+        let s = || {
+            let mut s = State::initial(0);
+            s.handoff = handoff;
+            s
+        };
+        let mut states = vec![
+            s().pause_for_answers(vec![question.clone()], 0),
+            s().pause_not_reproduced(0),
+            s().pause_no_root_cause(0),
+            s().missing_tool(&tool),
+        ];
+        for reason in [REPEATING, STEP_LIMIT_REACHED, FIX_ROUNDS_REACHED] {
+            let mut st = s();
+            st.pause_repeating(FIX, reason, "Go on?".into());
+            states.push(st);
+        }
+        waits.extend(states.into_iter().map(|st| match st.decision() {
+            DevDecision::Await(w) => w,
+            other => panic!("not a wait: {other:?}"),
+        }));
+    }
+    waits
 }
 
 #[cfg(test)]

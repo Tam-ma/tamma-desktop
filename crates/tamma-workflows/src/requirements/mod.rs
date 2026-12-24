@@ -61,7 +61,8 @@ pub struct ReqQuestion {
 pub struct WaitChoice {
     pub id: String,
     pub label: String,
-    /// The cell marked this choice for the Orchestrator (`orchestrator: true` on the wire).
+    /// Marked for the Orchestrator (`orchestrator: true` on the wire): by the cell, a flow, or
+    /// this computer's wait builder. Unmarked, the choice is the person's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator: bool,
 }
@@ -75,6 +76,11 @@ impl WaitChoice {
         }
     }
 
+    /// A choice this computer's wait builder marks for the Orchestrator.
+    pub fn for_orc(id: &str, label: &str) -> Self {
+        Self::new(id, label).for_orchestrator(true)
+    }
+
     /// This choice, marked (or not) for the Orchestrator as the cell sent it.
     #[must_use]
     pub fn for_orchestrator(mut self, marked: bool) -> Self {
@@ -86,38 +92,60 @@ impl WaitChoice {
 /// Whether an answer not given by the person (the Orchestrator, the dial, the late `change`)
 /// may pick `choice` on `wait` of a requirements, debug or coding run.
 ///
-/// - A wait whose options Tamma AI marked for the Orchestrator takes such an answer only for a
-///   marked option. A deadline never widens this: when it passes, the run takes the wait's own
-///   expiry path (or keeps waiting), it never has a non-person pick an option.
-/// - [`ENDS_RUN`] is never such an answer (a safety floor: the wire marks no option as the one
-///   that ends the run, and Desktop stops a run on it as "stopped by the person").
-/// - Neither is going on past a cap ([`goes_past_a_cap`]) nor accepting a stuck or capped
-///   review's work as done ([`accepts_as_done`]), safety floors too.
-/// - Otherwise the run's own gates decide (the dial's level, the person-only waits).
+/// One rule: such an answer picks only an option the wait marked `orchestrator`. An unmarked
+/// option is the person's, on every wait. Who marks: this computer's own wait builders (for
+/// the options the Orchestrator may pick), a declarative flow's `waits` (read by its
+/// backend), and Tamma AI's cell on the waits it sends. A deadline never widens this: when it
+/// passes, the run takes the wait's own expiry path (or keeps waiting).
+///
+/// Some options are never marked, by anyone: ending a run ([`ENDS_RUN`], a code floor for
+/// good: the wire marks no option as the one that ends the run, and Desktop stops a run on it
+/// as "stopped by the person"), going past or resetting a cap ([`goes_past_a_cap`]), and
+/// finishing the work with a known issue or as tech debt ([`accepts_as_done`]). The last two
+/// stay floors here, refusing a mark that says otherwise, until the flows repository's own
+/// check of its marks exists next to this crate's check of its builders.
 ///
 /// These runs are never catalog flows: Tamma AI starts them only as `desktop-requirements`,
 /// `desktop-debug` or `desktop-coding` (the starts refuse any other flow). A catalog flow's
 /// wait takes the full answer rule on the run path instead (`HumanWaits::answer`).
 pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
-    choice != ENDS_RUN
-        && !goes_past_a_cap(wait, choice)
-        && !accepts_as_done(wait, choice)
-        && (!wait.options.iter().any(|o| o.orchestrator)
-            || wait
-                .options
-                .iter()
-                .any(|o| o.id == choice && o.orchestrator))
+    !never_marked(wait, choice)
+        && wait
+            .options
+            .iter()
+            .any(|o| o.id == choice && o.orchestrator)
+}
+
+/// The options of `wait` only the person may pick ([`auto_answer_allowed`] refuses them), and
+/// whether that is all of them (the Orchestrator has nothing to try: the wait goes to the
+/// person at once, never held for it).
+pub(crate) fn person_only(wait: &ReqWait) -> (Vec<String>, bool) {
+    let ids: Vec<String> = wait
+        .options
+        .iter()
+        .filter(|o| !auto_answer_allowed(wait, &o.id))
+        .map(|o| o.id.clone())
+        .collect();
+    let all = ids.len() == wait.options.len();
+    (ids, all)
+}
+
+/// Whether `choice` on `wait` is one no wait may mark for the Orchestrator: it ends the run,
+/// goes past or resets a cap, or finishes the work as done.
+pub(crate) fn never_marked(wait: &ReqWait, choice: &str) -> bool {
+    choice == ENDS_RUN || goes_past_a_cap(wait, choice) || accepts_as_done(wait, choice)
 }
 
 /// Whether `choice` goes on past a cap the wait says the run reached, which only the person
 /// may do: another self-review round (`retry`, or a re-design, `replan`) at the round cap
-/// (`coding::ROUND_CAP_REACHED`, the runaway guard), or going on (`more_info`) at the step
+/// (`coding::ROUND_CAP_REACHED`, the runaway guard), going on (`more_info`) at the step
 /// limit (`debug::STEP_LIMIT_REACHED`), the fix-round limit (`debug::FIX_ROUNDS_REACHED`),
 /// the reproduction-try limit (`debug::NOT_REPRODUCED`) or the hypothesis-round limit
-/// (`debug::NO_ROOT_CAUSE`). The wire marks no option as the one that goes past a
-/// cap, so the reason codes are the floor.
+/// (`debug::NO_ROOT_CAUSE`), and going on (`retry`, which extends the bound) at a declarative
+/// flow's `max_steps`, `max_rounds` or `max_review_rounds`. The wire marks no option as the
+/// one that goes past a cap, so the reason codes are the floor.
 fn goes_past_a_cap(wait: &ReqWait, choice: &str) -> bool {
-    use crate::devruns::{coding, debug};
+    use crate::devruns::{coding, debug, flow_backend};
     match wait.reason_code.as_deref() {
         Some(coding::ROUND_CAP_REACHED) => {
             choice == coding::CHOICE_RETRY || choice == coding::CHOICE_REPLAN
@@ -128,6 +156,11 @@ fn goes_past_a_cap(wait: &ReqWait, choice: &str) -> bool {
             | debug::NOT_REPRODUCED
             | debug::NO_ROOT_CAUSE,
         ) => choice == coding::CHOICE_MORE_INFO,
+        Some(
+            flow_backend::REASON_MAX_STEPS
+            | flow_backend::REASON_MAX_ROUNDS
+            | flow_backend::REASON_MAX_REVIEW_ROUNDS,
+        ) => choice == coding::CHOICE_RETRY,
         _ => false,
     }
 }
@@ -433,8 +466,8 @@ impl RequirementsBackend for LocalBackend {
 
 #[cfg(test)]
 mod answer_rule_tests {
-    use super::{auto_answer_allowed, ReqWait, WaitChoice, ENDS_RUN};
-    use crate::devruns::{coding, debug, missing_tool};
+    use super::{auto_answer_allowed, never_marked, person_only, ReqWait, WaitChoice, ENDS_RUN};
+    use crate::devruns::{coding, debug, flow_backend, missing_tool};
 
     const SOON: i64 = 1_900_000_000_000;
     const PAST: i64 = 1;
@@ -458,244 +491,166 @@ mod answer_rule_tests {
         }
     }
 
-    /// The waits only a person may answer, as these runs ask them: each with the option a
-    /// non-person may not pick, and one the wait marked for the Orchestrator.
-    fn person_only() -> Vec<(&'static str, &'static str, &'static str)> {
-        vec![
-            // Ending a run.
-            (debug::REPEATING, ENDS_RUN, coding::CHOICE_MORE_INFO),
-            (
-                missing_tool::MISSING_TOOL,
-                ENDS_RUN,
-                coding::CHOICE_MORE_INFO,
-            ),
-            // Going past the step limit (the round cap has no option left for a non-person:
-            // its own test below).
-            (
-                debug::STEP_LIMIT_REACHED,
-                coding::CHOICE_MORE_INFO,
-                coding::CHOICE_TECH_DEBT,
-            ),
-            // Accepting a stuck review's work as done.
-            (
-                coding::REVIEW_STUCK,
-                coding::CHOICE_KNOWN_ISSUE,
-                coding::CHOICE_RETRY,
-            ),
-            (
-                coding::REVIEW_STUCK,
-                coding::CHOICE_TECH_DEBT_FIX_NEXT,
-                coding::CHOICE_REPLAN,
-            ),
-            // Undoing the red tests' edit.
-            (
-                coding::RED_TESTS_EDITED,
-                coding::CHOICE_RESTORE_RED_TESTS,
-                coding::CHOICE_RETRY,
-            ),
-            // An approval.
-            (
-                "approve",
-                super::policy::CHOICE_APPROVE,
-                super::policy::CHOICE_CHANGE,
-            ),
-            // An outside effect that cannot be checked first (filing an issue).
-            ("file_issue", "approve", "skip"),
-        ]
-    }
-
-    /// A deadline never widens who may answer: on a wait with marked options a non-person
-    /// picks only a marked one, with the deadline ahead and after it has passed.
+    /// One rule: a non-person picks only a marked option. An unmarked one is the person's on
+    /// every wait, whatever the wait is and whether anything else is marked; a deadline, ahead
+    /// or passed, changes nothing.
     #[test]
-    fn a_deadline_never_lets_a_non_person_pick_an_unmarked_option() {
-        for (reason, person_only, marked) in person_only() {
+    fn a_non_person_picks_only_a_marked_option_deadline_or_not() {
+        let waits = [
+            (debug::REPEATING, coding::CHOICE_MORE_INFO),
+            (missing_tool::MISSING_TOOL, missing_tool::CHOICE_PROCEED),
+            (coding::REVIEW_STUCK, coding::CHOICE_RETRY),
+            (coding::RED_TESTS_EDITED, coding::CHOICE_RESTORE_RED_TESTS),
+            ("requirements_review", super::policy::CHOICE_APPROVE),
+            ("file_issue", "skip"),
+            (flow_backend::REASON_FLOW_ESCALATED, coding::CHOICE_RETRY),
+        ];
+        for (reason, choice) in waits {
             for deadline in [None, Some(SOON), Some(PAST)] {
-                let w = wait(reason, deadline, &[(person_only, false), (marked, true)]);
-                assert!(
-                    !auto_answer_allowed(&w, person_only),
-                    "{reason} {deadline:?} {person_only}"
-                );
-                assert!(
-                    auto_answer_allowed(&w, marked),
-                    "{reason} {deadline:?} {marked}"
-                );
+                let alone = wait(reason, deadline, &[(choice, false)]);
+                assert!(!auto_answer_allowed(&alone, choice), "{reason} {deadline:?}");
+                let beside = wait(reason, deadline, &[(choice, false), ("other", true)]);
+                assert!(!auto_answer_allowed(&beside, choice), "{reason} {deadline:?}");
+                assert!(auto_answer_allowed(&beside, "other"), "{reason} {deadline:?}");
+                let marked = wait(reason, deadline, &[(choice, true)]);
+                assert!(auto_answer_allowed(&marked, choice), "{reason} {deadline:?}");
             }
         }
     }
 
-    /// Ending a run is never a non-person's answer, even marked, even with no marks at all.
+    /// Ending a run, going past a cap and accepting the work as done are never a non-person's
+    /// answer, even marked: the floors refuse a mark that says otherwise.
     #[test]
-    fn a_non_person_never_ends_a_run() {
-        for deadline in [None, Some(SOON), Some(PAST)] {
-            for marked in [false, true] {
-                let w = wait(
-                    debug::REPEATING,
-                    deadline,
-                    &[(ENDS_RUN, marked), (coding::CHOICE_MORE_INFO, false)],
-                );
-                assert!(!auto_answer_allowed(&w, ENDS_RUN), "{deadline:?} {marked}");
-            }
-        }
-    }
-
-    /// At the round cap a non-person has no choice at all: another round goes past the cap,
-    /// and accepting the work as done is the person's, even marked, with or without a
-    /// deadline. A stuck (not capped) review keeps the Orchestrator's one direction only.
-    #[test]
-    fn a_non_person_never_goes_past_the_round_cap_or_the_step_limit() {
+    fn no_mark_makes_ending_a_run_going_past_a_cap_or_accepting_as_done_a_non_persons() {
         let done = [
             coding::CHOICE_KNOWN_ISSUE,
             coding::CHOICE_KNOWN_ISSUE_FIX_NEXT,
             coding::CHOICE_TECH_DEBT,
             coding::CHOICE_TECH_DEBT_FIX_NEXT,
         ];
-        for deadline in [None, Some(SOON), Some(PAST)] {
-            for marked in [false, true] {
-                let mut options = vec![
-                    (coding::CHOICE_RETRY, marked),
-                    (coding::CHOICE_REPLAN, marked),
-                ];
-                options.extend(done.iter().map(|d| (*d, marked)));
-                let capped = wait(coding::ROUND_CAP_REACHED, deadline, &options);
-                for (choice, _) in &options {
-                    assert!(
-                        !auto_answer_allowed(&capped, choice),
-                        "{deadline:?} {marked} {choice}"
-                    );
-                }
-                let stuck = wait(coding::REVIEW_STUCK, deadline, &options);
-                assert!(
-                    auto_answer_allowed(&stuck, coding::CHOICE_RETRY),
-                    "{deadline:?} {marked}"
-                );
-                for d in done {
-                    assert!(!auto_answer_allowed(&stuck, d), "{deadline:?} {marked} {d}");
-                }
-                // The step limit: going on with a direction is the person's; a real repeat's
-                // direction stays the Orchestrator's.
-                let go_on = [(coding::CHOICE_MORE_INFO, marked)];
-                for cap in [
-                    debug::STEP_LIMIT_REACHED,
-                    debug::FIX_ROUNDS_REACHED,
-                    debug::NOT_REPRODUCED,
-                    debug::NO_ROOT_CAUSE,
-                ] {
-                    let limit = wait(cap, deadline, &go_on);
-                    assert!(
-                        !auto_answer_allowed(&limit, coding::CHOICE_MORE_INFO),
-                        "{cap} {deadline:?} {marked}"
-                    );
-                }
-                let repeat = wait(debug::REPEATING, deadline, &go_on);
-                assert!(
-                    auto_answer_allowed(&repeat, coding::CHOICE_MORE_INFO),
-                    "{deadline:?} {marked}"
-                );
+        let mut floored: Vec<(&str, &str)> = vec![
+            (coding::ROUND_CAP_REACHED, coding::CHOICE_RETRY),
+            (coding::ROUND_CAP_REACHED, coding::CHOICE_REPLAN),
+            (debug::STEP_LIMIT_REACHED, coding::CHOICE_MORE_INFO),
+            (debug::FIX_ROUNDS_REACHED, coding::CHOICE_MORE_INFO),
+            (debug::NOT_REPRODUCED, coding::CHOICE_MORE_INFO),
+            (debug::NO_ROOT_CAUSE, coding::CHOICE_MORE_INFO),
+            (flow_backend::REASON_MAX_STEPS, coding::CHOICE_RETRY),
+            (flow_backend::REASON_MAX_ROUNDS, coding::CHOICE_RETRY),
+            (flow_backend::REASON_MAX_REVIEW_ROUNDS, coding::CHOICE_RETRY),
+            (debug::REPEATING, ENDS_RUN),
+            (coding::NEEDS_DEBUG, ENDS_RUN),
+            (flow_backend::REASON_FLOW_ESCALATED, ENDS_RUN),
+        ];
+        for reason in [coding::REVIEW_STUCK, coding::ROUND_CAP_REACHED] {
+            floored.extend(done.iter().map(|d| (reason, *d)));
+        }
+        for (reason, choice) in floored {
+            for deadline in [None, Some(SOON), Some(PAST)] {
+                let w = wait(reason, deadline, &[(choice, true)]);
+                assert!(never_marked(&w, choice), "{reason} {choice}");
+                assert!(!auto_answer_allowed(&w, choice), "{reason} {choice} {deadline:?}");
             }
         }
-    }
-
-    /// Every wait builder that offers to end the run offers it as [`ENDS_RUN`], so a new wait
-    /// with another id for "stop" cannot get past the floor. Reads every source file of this
-    /// crate (outside its test modules): each `WaitChoice::new(id, "label")` whose label stops,
-    /// cancels or ends the run must name `CHOICE_ABORT` (one constant, `coding`'s), and every
-    /// label must be a literal this check can read (or a `const` of the same file holding one).
-    #[test]
-    fn every_wait_option_that_ends_a_run_is_the_floors_constant() {
-        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for e in std::fs::read_dir(dir).unwrap() {
-                let p = e.unwrap().path();
-                if p.is_dir() {
-                    rust_files(&p, out);
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    out.push(p);
-                }
-            }
+        // The same options elsewhere are no floor: a direction at a real repeat, a stuck
+        // review's direction, a flow step's own escalation.
+        for (reason, choice) in [
+            (debug::REPEATING, coding::CHOICE_MORE_INFO),
+            (coding::REVIEW_STUCK, coding::CHOICE_RETRY),
+            (flow_backend::REASON_FLOW_ESCALATED, coding::CHOICE_RETRY),
+        ] {
+            assert!(!never_marked(&wait(reason, None, &[(choice, true)]), choice), "{reason}");
         }
-        /// The call's arguments, up to its closing parenthesis.
-        fn args(rest: &str) -> &str {
-            let (mut depth, mut in_str, mut esc) = (0_i32, false, false);
-            for (i, c) in rest.char_indices() {
-                match c {
-                    _ if esc => esc = false,
-                    '\\' if in_str => esc = true,
-                    '"' => in_str = !in_str,
-                    '(' if !in_str => depth += 1,
-                    ')' if !in_str && depth == 0 => return &rest[..i],
-                    ')' if !in_str => depth -= 1,
-                    _ => {}
-                }
-            }
-            panic!("an unclosed WaitChoice::new(");
-        }
-        let mut files = Vec::new();
-        rust_files(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut files,
-        );
-        let (mut builders, mut end_run) = (0, 0);
-        for file in files {
-            let text = std::fs::read_to_string(&file).unwrap();
-            // Up to the file's test module: test-only waits end no real run.
-            let code = text
-                .lines()
-                .take_while(|l| !(l.starts_with("mod ") && l.trim_end().ends_with("tests {")))
-                .collect::<Vec<_>>()
-                .join("\n");
-            for (at, _) in code.match_indices("WaitChoice::new(") {
-                let call = args(&code[at + "WaitChoice::new(".len()..]);
-                let (id, label) = call.split_once(',').expect("WaitChoice::new(id, label)");
-                // A literal, or a `const` of this file holding one.
-                let named = label.trim().trim_end_matches(',').trim();
-                let decl = format!("const {named}: &str = \"");
-                let label = match label.split('"').nth(1) {
-                    Some(l) => l,
-                    None => code
-                        .find(&decl)
-                        .and_then(|at| code[at + decl.len()..].split('"').next())
-                        .unwrap_or_else(|| {
-                            panic!("{}: a label this check cannot read: {call}", file.display())
-                        }),
-                };
-                builders += 1;
-                let l = label.to_lowercase();
-                if ["stop", "cancel", "abort", "end the run"]
-                    .iter()
-                    .any(|w| l.contains(w))
-                {
-                    end_run += 1;
-                    assert!(
-                        id.trim().ends_with("CHOICE_ABORT"),
-                        "{}: `{label}` ends the run but its id is `{}`, not CHOICE_ABORT",
-                        file.display(),
-                        id.trim()
-                    );
-                }
-            }
-        }
-        assert!(builders > 30, "the scan found the builders: {builders}");
-        assert!(
-            end_run >= 9,
-            "the scan found the end-run options: {end_run}"
-        );
         assert_eq!(ENDS_RUN, debug::CHOICE_ABORT);
     }
 
-    /// A wait that marks nothing (the cell's own requirements, debug and coding flows, and
-    /// this computer's waits) keeps the run's own gates: the dial, the Orchestrator's limits.
+    /// Every wait this computer builds marks exactly the options the Orchestrator could pick
+    /// on 0.1.71, less the ones no one may mark (ending the run, going past or resetting a
+    /// cap, accepting the work as done), and never marks one of those. (A declarative flow's
+    /// waits are marked by the flow: its own test, through the driver.)
     #[test]
-    fn a_wait_that_marks_nothing_leaves_the_answer_to_the_runs_own_gates() {
-        for deadline in [None, Some(SOON), Some(PAST)] {
-            let w = wait(
-                "approve",
-                deadline,
-                &[
-                    (super::policy::CHOICE_APPROVE, false),
-                    (super::policy::CHOICE_CHANGE, false),
-                ],
-            );
-            assert!(auto_answer_allowed(&w, super::policy::CHOICE_APPROVE));
-            assert!(auto_answer_allowed(&w, super::policy::CHOICE_CHANGE));
+    fn every_wait_builder_marks_what_the_orchestrator_may_pick_and_never_a_floor() {
+        let waits = [
+            coding::every_wait_for_tests(),
+            debug::every_wait_for_tests(),
+            super::policy::every_wait_for_tests(),
+        ]
+        .concat();
+        for w in &waits {
+            for o in &w.options {
+                assert!(
+                    !(o.orchestrator && never_marked(w, &o.id)),
+                    "{:?} marks {}",
+                    w.reason_code,
+                    o.id
+                );
+            }
         }
+        let marked: Vec<(String, Vec<String>)> = waits
+            .iter()
+            .map(|w| {
+                let mut ids: Vec<String> = w
+                    .options
+                    .iter()
+                    .filter(|o| o.orchestrator)
+                    .map(|o| o.id.clone())
+                    .collect();
+                ids.sort();
+                (w.reason_code.clone().unwrap_or_default(), ids)
+            })
+            .collect();
+        let row = |reason: &str, ids: &[&str]| {
+            (
+                reason.to_owned(),
+                ids.iter().map(|i| (*i).to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        let debug_waits = |back: &[&str]| {
+            let with = |ids: &[&str]| {
+                let mut v: Vec<&str> = ids.iter().copied().chain(back.iter().copied()).collect();
+                v.sort_unstable();
+                v
+            };
+            vec![
+                row("clarifying_questions", &with(&["answer", "escalate", "proceed"])),
+                row(debug::NOT_REPRODUCED, &with(&["escalate", "no_repro"])),
+                row(debug::NO_ROOT_CAUSE, &with(&["escalate"])),
+                row(missing_tool::MISSING_TOOL, &with(&["more_info", "proceed"])),
+                row(debug::REPEATING, &with(&["more_info"])),
+                row(debug::STEP_LIMIT_REACHED, &with(&[])),
+                row(debug::FIX_ROUNDS_REACHED, &with(&[])),
+            ]
+        };
+        let mut expected = vec![
+            row(coding::REVIEW_STUCK, &["retry"]),
+            row(coding::ROUND_CAP_REACHED, &[]),
+            row(coding::NEEDS_DEBUG, &[]),
+            row(coding::RED_TESTS_EDITED, &["approve_red_edit", "restore_red_tests"]),
+            row(debug::REPEATING, &["more_info"]),
+            row(debug::STEP_LIMIT_REACHED, &[]),
+            row(missing_tool::MISSING_TOOL, &["more_info", "proceed"]),
+        ];
+        expected.extend(debug_waits(&[]));
+        expected.extend(debug_waits(&["back_to_coding"]));
+        expected.push(row("clarifying_questions", &["answer", "escalate"]));
+        expected.push(row("requirements_review", &["approve", "change"]));
+        assert_eq!(marked, expected);
+    }
+
+    /// A wait whose options are all the person's goes to the person at once.
+    #[test]
+    fn a_wait_with_only_the_persons_options_says_so() {
+        let w = wait(
+            debug::STEP_LIMIT_REACHED,
+            None,
+            &[(coding::CHOICE_MORE_INFO, true), (ENDS_RUN, false)],
+        );
+        assert_eq!(person_only(&w), (vec!["more_info".into(), "abort".into()], true));
+        let w = wait(
+            debug::REPEATING,
+            None,
+            &[(coding::CHOICE_MORE_INFO, true), (ENDS_RUN, false)],
+        );
+        assert_eq!(person_only(&w), (vec!["abort".into()], false));
     }
 }

@@ -38,13 +38,25 @@
     "deliverable": { "description": "The step whose output the run delivers. The loader checks it is one of the flow's steps.", "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
     "needs_project_folder": { "description": "Whether a start needs the project's folder (default true): a flow that reads only Tamma's own records says false.", "type": "boolean" },
     "bounds": {
-      "description": "Flow-level step and round bounds (engine >=3). Code enforces its own ceilings; hitting any bound hands off to the Orchestrator with what is still open.",
+      "description": "Flow-level step and round bounds (engine >=3). Code enforces its own ceilings; hitting any bound asks the person with what is still open, and going past it is theirs.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "max_steps": { "type": "integer", "minimum": 1 },
         "max_rounds": { "type": "integer", "minimum": 1 },
         "max_review_rounds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "waits": {
+      "description": "Who may answer the flow's waits (engine >=5), keyed by the wait's reason code. orchestrator lists the options the Orchestrator may pick; every other option is the person's, and so is a wait the flow does not name. A bound's wait (max_steps, max_rounds, max_review_rounds) and stopping the run (abort) are never the Orchestrator's, so they cannot be named.",
+      "type": "object",
+      "propertyNames": { "enum": ["flow_escalated", "verify_required"] },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "orchestrator": { "type": "array", "items": { "enum": ["retry"] }, "uniqueItems": true }
+        }
       }
     },
     "triggers": {

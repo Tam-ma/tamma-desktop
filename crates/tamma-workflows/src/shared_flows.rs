@@ -79,7 +79,8 @@ pub const OWN_RUN: &str = "own_run";
 /// (`requires.engine`), and a newer one than this engine is refused.
 /// 4 (0.1.71): structured requirements `assumptions`, a criterion's `source` and
 /// `workflow.answer`'s `assumptions` (other 0.1.71 changes add theirs under the same number).
-pub const ENGINE_API_VERSION: u32 = 4;
+/// 5 (0.1.72): a flow's `waits`, naming the options of its waits the Orchestrator may pick.
+pub const ENGINE_API_VERSION: u32 = 5;
 
 /// Prompt cell named by a `kind: "model"` stage in an engine >=3 local flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +108,18 @@ pub struct FlowBounds {
     pub max_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_review_rounds: Option<u32>,
+}
+
+/// What a flow says about one of its waits (engine >=5), keyed by the wait's reason code in
+/// [`SharedFlow::waits`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowWait {
+    /// The options of this wait the Orchestrator may pick (each marked `orchestrator`). Any
+    /// other option is the person's. Ending the run, going past a bound and finishing the work
+    /// as done are never the Orchestrator's, whatever the flow says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orchestrator: Vec<String>,
 }
 
 /// Code ceilings on flow-level bounds and per-stage attempt caps.
@@ -315,6 +328,10 @@ pub struct SharedFlow {
     /// Optional flow-level step/round bounds (engine >=3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<FlowBounds>,
+    /// Optional, per wait reason code: who may answer the flow's waits (engine >=5). A wait
+    /// the flow says nothing about is the person's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waits: BTreeMap<String, FlowWait>,
     pub triggers: BTreeMap<String, TriggerRule>,
     pub stages: Vec<StageDef>,
     /// The sha256 of the file it was loaded from, kept with each run.
@@ -2006,11 +2023,11 @@ mod tests {
         );
     }
 
-    /// Engine 4 (0.1.71) still runs what needs an older engine, and refuses what needs 5.
+    /// Engine 5 (0.1.72) still runs what needs an older engine, and refuses what needs 6.
     #[test]
-    fn engine_4_loads_flows_for_engines_2_and_3_and_refuses_one_for_5() {
-        assert_eq!(ENGINE_API_VERSION, 4);
-        for older in [">=1", ">=2", ">=3", ">=4"] {
+    fn engine_5_loads_flows_for_older_engines_and_refuses_one_for_6() {
+        assert_eq!(ENGINE_API_VERSION, 5);
+        for older in [">=1", ">=2", ">=3", ">=4", ">=5"] {
             let text = discover_with(|f| f["requires"]["engine"] = json!(older));
             let loaded = load(&[(SAMPLE_ID, &text)]);
             assert!(
@@ -2019,10 +2036,10 @@ mod tests {
                 loaded.broken
             );
         }
-        let five = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=5")));
+        let six = reason(&discover_with(|f| f["requires"]["engine"] = json!(">=6")));
         assert_eq!(
-            five,
-            "sample.repos.scan 1.0.0 needs engine >=5; this engine is 4"
+            six,
+            "sample.repos.scan 1.0.0 needs engine >=6; this engine is 5"
         );
     }
 

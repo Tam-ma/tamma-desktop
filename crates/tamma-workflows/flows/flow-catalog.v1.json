@@ -5452,7 +5452,7 @@
   "definitionFormat": 1,
   "engine": {
     "baseline": 1,
-    "current": 4,
+    "current": 5,
     "features": {
       "action:load.judge": 2,
       "action:load.leftovers": 2,
@@ -5478,6 +5478,7 @@
       "field:needs_project_folder": 2,
       "field:stage.on": 3,
       "field:stage.when": 3,
+      "field:waits": 5,
       "kind:action": 1,
       "kind:model": 3,
       "trigger:chat-request": 2,

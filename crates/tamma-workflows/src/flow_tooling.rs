@@ -71,6 +71,7 @@ const FEATURES: &[(&str, u32)] = &[
     ("field:bounds", 3),
     ("field:stage.when", 3),
     ("field:stage.on", 3),
+    ("field:waits", 5),
     ("trigger_option:each_start_runs", 2),
 ];
 
@@ -656,6 +657,7 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
         doc.get("needs_project_folder")
             .map(|_| "field:needs_project_folder".to_owned()),
         doc.get("bounds").map(|_| "field:bounds".to_owned()),
+        doc.get("waits").map(|_| "field:waits".to_owned()),
     ];
     let trigger_opts = doc["triggers"]
         .as_object()

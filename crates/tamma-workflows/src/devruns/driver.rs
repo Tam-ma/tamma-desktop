@@ -2141,9 +2141,10 @@ impl Workflows {
     /// halted, failed, cancelled), nothing answers the wait: retrying green without a root
     /// cause is what kept a run going round green and debugging for hours, and ending the run
     /// is the person's (`requirements::ENDS_RUN`). The wait goes to the person with its card
-    /// and a note naming the debug run and how it ended. Either way the debug run's steps and
-    /// time count against the coding run's budget. `true`: the run moved on (the caller looks
-    /// again).
+    /// and a note naming the debug run and how it ended. An issue cycle's coding child waits
+    /// for no one: it ends here as escalated instead, its token the completion proof, and its
+    /// cycle on Tamma AI decides. Either way the debug run's steps and time count against the
+    /// coding run's budget. `true`: the run moved on (the caller looks again).
     fn devrun_handoff(&self, row: &DevRunRow) -> Result<bool> {
         let Some(wait) = row.wait.clone() else {
             return Ok(false);
@@ -2180,7 +2181,7 @@ impl Workflows {
             // The hand-off says what the card says: what failed, and what the tests showed.
             let what_failed = wait
                 .question
-                .replace(" Debug it and retry with the root cause, or stop?", "");
+                .replace(coding::NEEDS_DEBUG_ASK, "");
             let ran = data
                 .facts
                 .test_command
@@ -2354,6 +2355,32 @@ impl Workflows {
                 coding::CHOICE_RETRY
             } else if direction.is_some() {
                 coding::CHOICE_BACK_TO_CODING
+            } else if r
+                .work_stage
+                .as_deref()
+                .is_some_and(|s| s.starts_with("child/"))
+            {
+                // An issue cycle's coding child never waits for the person: it ends escalated
+                // here, nothing sent (no `abort`: the cell's run is the cycle's to settle), and
+                // the cycle reads its end with the token it holds as the completion proof.
+                let stage_id = wait.stage_id.clone();
+                r.status = status::ESCALATED.into();
+                r.phase = phase::DONE.into();
+                r.waiting_for = "none".into();
+                r.wait = None;
+                r.outcome_code = Some(coding::DEBUG_ESCALATED.into());
+                r.updated_at_ms = now_ms;
+                store::save(tx, &r)?;
+                devrun_event(
+                    tx,
+                    "DEVRUN.RUN.ESCALATED",
+                    &r,
+                    json!({"code": coding::DEBUG_ESCALATED, "stageId": stage_id, "debugRunId": child.run_id}),
+                )?;
+                let note = escalation_note(true, &stage_id, coding::DEBUG_ESCALATED, None);
+                thread_note(tx, &r, &note, &now)?;
+                self.sync_work_sub_thread(tx, &r)?;
+                return Ok(true);
             } else {
                 // No confirmed root cause: green would only try again the same way, and ending
                 // the run is the person's (`requirements::ENDS_RUN`), never the hand-off's. The
@@ -8640,27 +8667,25 @@ impl Workflows {
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
+            // A re-design takes the mark of the stuck review's direction (`retry`): the one
+            // choice the Orchestrator has there.
+            let gated = if orc_replan { coding::CHOICE_RETRY } else { choice.as_str() };
             if by != crate::orc::asks::PERSON
-                && !crate::requirements::auto_answer_allowed(&wait, &choice)
+                && !crate::requirements::auto_answer_allowed(&wait, gated)
             {
                 return Err(WorkflowError::invalid(if choice == crate::requirements::ENDS_RUN {
-                    "Only the person can cancel the run: give it to them with workflow.ask_person."
-                } else if wait.reason_code.as_deref() == Some(coding::ROUND_CAP_REACHED) {
-                    "Only the person can let the review go past its round cap: give it to them with workflow.ask_person."
-                } else if coding::is_review_decision(wait.reason_code.as_deref())
-                    && choice != coding::CHOICE_RETRY
-                    && choice != coding::CHOICE_REPLAN
-                {
-                    "Only the person can accept this work as done: give it a direction (if you may) or give it to the person with workflow.ask_person."
-                } else if wait.reason_code.as_deref() == Some(debug::STEP_LIMIT_REACHED) {
-                    "Only the person can let the run go on past its step limit: give it to them with workflow.ask_person."
-                } else if matches!(
-                    wait.reason_code.as_deref(),
-                    Some(debug::FIX_ROUNDS_REACHED | debug::NOT_REPRODUCED | debug::NO_ROOT_CAUSE)
-                ) {
-                    "Only the person can let the run try again past its limit: give it to them with workflow.ask_person."
+                    "Only the person can stop the run: give it to them with workflow.ask_person."
+                } else if crate::requirements::never_marked(&wait, gated) {
+                    if coding::is_review_decision(wait.reason_code.as_deref())
+                        && choice != coding::CHOICE_RETRY
+                        && choice != coding::CHOICE_REPLAN
+                    {
+                        "Only the person can accept this work as done: give it to them with workflow.ask_person."
+                    } else {
+                        "Only the person can let the run go on past its limit: give it to them with workflow.ask_person."
+                    }
                 } else {
-                    "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator."
+                    "Only the person can give this answer: it is not one the wait marked for the Orchestrator. Give it to them with workflow.ask_person."
                 }));
             }
             let red_edit_decision = coding::is_red_edit_decision(wait.reason_code.as_deref());
@@ -8677,14 +8702,19 @@ impl Workflows {
                 let Some(mut state) = local_coding_state(&row) else {
                     return Err(WorkflowError::invalid("This decision is not this computer's to answer."));
                 };
+                // What gets here from the Orchestrator is what the wait marked for it: a stuck
+                // review's direction (or its re-design), a red-edit restore or approval.
                 if by_orchestrator && review_decision {
                     state
-                        .orchestrator_may_decide(&choice, p.note.as_deref())
+                        .orchestrator_may_direct(p.note.as_deref())
                         .map_err(WorkflowError::invalid)?;
                 }
                 if by_orchestrator && red_edit_decision {
                     state
-                        .orchestrator_may_decide_red_edit(&choice, p.note.as_deref())
+                        .orchestrator_may_decide_red_edit(
+                            choice == coding::CHOICE_RESTORE_RED_TESTS,
+                            p.note.as_deref(),
+                        )
                         .map_err(WorkflowError::invalid)?;
                 }
                 state.review_answer_by = Some(
@@ -8737,6 +8767,19 @@ impl Workflows {
             let has_note = p.note.as_deref().is_some_and(|n| {
                 !n.trim().is_empty() && !n.trim_start().starts_with(coding::ROOT_CAUSE_REF)
             });
+            // On Tamma AI a direction passed on from chat would reach the server without its
+            // words (a chat message's text stays on this computer), and the cell refuses a
+            // `retry` with none: refused here, before the person's message is taken, so they
+            // can give it on the card.
+            if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG)
+                && choice == coding::CHOICE_RETRY
+                && person_message_id.is_some()
+                && row.engine != "local"
+            {
+                return Err(WorkflowError::invalid(
+                    "A direction for this run goes to Tamma AI with its words: ask the person to answer on the card.",
+                ));
+            }
             if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG)
                 && choice != coding::CHOICE_ABORT
                 && !(debug_ended && by == crate::orc::asks::PERSON && choice == coding::CHOICE_RETRY && has_note)
@@ -8969,13 +9012,8 @@ impl Workflows {
         }
         // The options only the person may pick (`requirements::auto_answer_allowed`): a wait
         // with nothing else goes to the person at once, the Orchestrator has nothing to try.
-        let person_only: Vec<String> = wait
-            .options
-            .iter()
-            .filter(|o| !crate::requirements::auto_answer_allowed(wait, &o.id))
-            .map(|o| o.id.clone())
-            .collect();
-        if person_only.len() == wait.options.len() && !wait.options.is_empty() {
+        let (person_only, all_person_only) = crate::requirements::person_only(wait);
+        if all_person_only {
             return Ok(false);
         }
         let Some(wf) =

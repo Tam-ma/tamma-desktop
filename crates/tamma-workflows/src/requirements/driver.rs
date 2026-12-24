@@ -2074,8 +2074,9 @@ impl Workflows {
                     let questions = w.questions.len();
                     let wait_id = w.wait_id.clone();
                     let kind = w.kind.clone();
-                    // A Tamma AI wait the cell marked for the Orchestrator, with no deadline,
-                    // takes an answer on the person's behalf only for a marked choice.
+                    // Automation answers on the person's behalf only with a choice the wait
+                    // marked for the Orchestrator (this computer's builder marks `approve` and
+                    // `change`; on Tamma AI the cell marks), deadline or not.
                     let may_approve = super::auto_answer_allowed(&w, policy::CHOICE_APPROVE);
                     let may_change = super::auto_answer_allowed(&w, policy::CHOICE_CHANGE);
                     // Both Local and Brain approval waits follow the automation level of the
@@ -2643,6 +2644,11 @@ impl Workflows {
         let Some(wait) = row.wait.as_ref() else {
             return Ok(false);
         };
+        // Nothing on the wait is the Orchestrator's to pick: it goes to the person at once.
+        let (person_only, all_person_only) = super::person_only(wait);
+        if all_person_only {
+            return Ok(false);
+        }
         let Some(wf) =
             crate::orc::asks::mediating_run(tx, self.has_waker(), row.work_workflow_id.as_deref())?
         else {
@@ -2670,12 +2676,7 @@ impl Workflows {
                 question: &wait.question,
                 questions: Value::Array(questions),
                 options: wait.options.iter().map(|o| o.id.clone()).collect(),
-                person_only: wait
-                    .options
-                    .iter()
-                    .filter(|o| !super::auto_answer_allowed(wait, &o.id))
-                    .map(|o| o.id.clone())
-                    .collect(),
+                person_only,
                 note,
                 task: Value::Null,
                 draft_document: draft_document.as_deref(),
@@ -2769,7 +2770,7 @@ impl Workflows {
             }
             if by != crate::orc::asks::PERSON && !super::auto_answer_allowed(&wait, &choice) {
                 return Err(WorkflowError::invalid(
-                    "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
+                    "Only the person can give this answer: it is not one the wait marked for the Orchestrator. Give it to them with workflow.ask_person.",
                 ));
             }
             let mut data = store::data(tx, run_id)?;

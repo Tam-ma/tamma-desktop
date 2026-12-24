@@ -224,9 +224,13 @@ pub const ROOT_CAUSE_REF: &str = "root cause document sha256:";
 /// The `retry` choice of a [`NEEDS_DEBUG`] wait, as the person sees it: their direction as the
 /// answer (they may not know the root cause; the cell's contract is the same).
 pub const NEEDS_DEBUG_GO_ON_LABEL: &str = "Continue with my direction (write it as the answer)";
+/// What a `needs_debug` wait asks, after what failed: debugging comes first, and without a
+/// root cause the person continues with a direction or stops.
+pub const NEEDS_DEBUG_ASK: &str = " Tamma hands it to debugging and tries again with the root cause it finds; if debugging finds none, continue with your direction, or stop the run.";
 /// The outcome code Tamma AI's coding flow may end a run with when the debug run a hand-off
 /// started ended without a confirmed root cause (escalated, halted, failed). This computer's
-/// own coding runs leave that wait to the person instead.
+/// own coding runs leave that wait to the person instead; an issue cycle's coding child, which
+/// waits for no one, ends with it here.
 pub const DEBUG_ESCALATED: &str = "debug_escalated";
 /// Green failed the same way again after a debug round for that failure.
 pub const REPEATING_DEBUG_HANDOFF: &str = "repeating_debug_handoff";
@@ -1959,37 +1963,34 @@ impl State {
             return next;
         }
         match choice.trim().to_ascii_lowercase().as_str() {
-            CHOICE_RETRY => match answer.map(str::trim).filter(|a| !a.is_empty()) {
-                None => next.needs_debug_wait("Going on needs a direction as its answer. "),
-                Some(a) => {
-                    // The hand-off's answer names the confirmed root cause's document; any
-                    // other sender's answer is a direction (debugging found no root cause),
-                    // whatever its text starts with.
-                    let root_cause = from_handoff && a.starts_with(ROOT_CAUSE_REF);
-                    let mut next = if root_cause {
-                        next.retry_green_with_root_cause(format!(
-                            "Root cause: {}",
-                            truncate(a, MAX_NOTES_CHARS)
-                        ))
-                    } else {
-                        next.retry_green_with_root_cause(format!(
-                            "Debugging found no root cause. The person's direction: {}",
-                            truncate(a, MAX_NOTES_CHARS)
-                        ))
-                    };
-                    if !root_cause {
-                        if let Some(r) = next.rerun.as_mut() {
-                            r.reason = "person_guidance".into();
-                        }
-                    }
-                    // The debug run's steps and time were charged: past the budget, the
-                    // person decides before green runs again.
-                    if next.over_budget() {
-                        return next.step_limit_wait();
+            CHOICE_RETRY => {
+                // Its text is never empty: the answer path refuses a `retry` here with none,
+                // from anyone. The hand-off's names the confirmed root cause's document (it
+                // sends `retry` with nothing else); anyone else's is a direction (debugging
+                // found no root cause), whatever its text starts with.
+                let a = answer.map(str::trim).unwrap_or_default();
+                let mut next = if from_handoff {
+                    next.retry_green_with_root_cause(format!(
+                        "Root cause: {}",
+                        truncate(a, MAX_NOTES_CHARS)
+                    ))
+                } else {
+                    let mut next = next.retry_green_with_root_cause(format!(
+                        "Debugging found no root cause. The person's direction: {}",
+                        truncate(a, MAX_NOTES_CHARS)
+                    ));
+                    if let Some(r) = next.rerun.as_mut() {
+                        r.reason = "person_guidance".into();
                     }
                     next
+                };
+                // The debug run's steps and time were charged: past the budget, the person
+                // decides before green runs again.
+                if next.over_budget() {
+                    return next.step_limit_wait();
                 }
-            },
+                next
+            }
             // The person's stop (the hand-off never answers without a root cause or a
             // direction: ending the run is the person's).
             _ => next.terminal(
@@ -2211,22 +2212,18 @@ impl State {
         self.review_orc_directions == 0
     }
 
-    /// The Orchestrator's answer to a stuck review, checked against its authority (the cell's
-    /// settle rules; the cancel, accepting the work as done and another round past the cap are
-    /// the person's, refused before this by `requirements::auto_answer_allowed`): a direction
-    /// needs text and is given once per run. `Err` says why, in words for its next turn.
-    pub fn orchestrator_may_decide(&self, choice: &str, note: Option<&str>) -> Result<(), String> {
-        let note = note.map(str::trim).filter(|n| !n.is_empty());
-        match choice {
-            CHOICE_RETRY | CHOICE_REPLAN if note.is_none() => {
-                Err("A direction needs text: give it as the note.".into())
-            }
-            CHOICE_RETRY | CHOICE_REPLAN if self.review_orc_directions > 0 => Err(
-                "You gave this run its one direction already: give it to the person with workflow.ask_person.".into(),
-            ),
-            CHOICE_RETRY | CHOICE_REPLAN => Ok(()),
-            _ => Err("That is not one of the choices.".into()),
+    /// The Orchestrator's direction on a stuck review (`retry`, or its re-design, `replan`: the
+    /// one option the wait marks for it), checked against its authority (the cell's settle
+    /// rules): a direction needs text and is given once per run. `Err` says why, in words for
+    /// its next turn.
+    pub fn orchestrator_may_direct(&self, note: Option<&str>) -> Result<(), String> {
+        if note.map(str::trim).filter(|n| !n.is_empty()).is_none() {
+            return Err("A direction needs text: give it as the note.".into());
         }
+        if self.review_orc_directions > 0 {
+            return Err("You gave this run its one direction already: give it to the person with workflow.ask_person.".into());
+        }
+        Ok(())
     }
 
     /// The decision a stuck or capped review asks for (the cell's `DesktopLoopSettle` card):
@@ -2278,7 +2275,13 @@ impl State {
         q.push_str(
             " Give the agents a direction, record it as a known issue, or defer it as tech debt?",
         );
-        let options = person_options(recommended, when);
+        // The Orchestrator's one choice is a direction on a stuck review (`retry`). At the round
+        // cap another round goes past the cap, and accepting the work as done or cancelling is
+        // the person's on both: none of those is marked.
+        let mut options = person_options(recommended, when);
+        for o in &mut options {
+            o.orchestrator = o.id == CHOICE_RETRY && code != ROUND_CAP_REACHED;
+        }
         self.wait_seq += 1;
         let stage = self.stage.clone();
         self.stage = GREEN.into();
@@ -2691,7 +2694,7 @@ impl State {
             return self.terminal(ESCALATE, REPEATING_DEBUG_HANDOFF, &m);
         }
         self.last_debug_failure = failure;
-        self.needs_debug_wait("")
+        self.needs_debug_wait()
     }
 
     /// The failure most of green's spent attempts ended with (the latest on a tie), without
@@ -2727,7 +2730,7 @@ impl State {
         format!(" ({list})")
     }
 
-    fn needs_debug_wait(mut self, prefix: &str) -> State {
+    fn needs_debug_wait(mut self) -> State {
         self.wait_seq += 1;
         self.stage = if self.single_session { SESSION } else { GREEN }.into();
         // `0` means no deadline (consistent with server `await_human` contract).
@@ -2736,10 +2739,7 @@ impl State {
             wait_id: format!("wait-{GREEN}-{}", self.wait_seq),
             kind: "escalation".into(),
             reason_code: NEEDS_DEBUG.into(),
-            question: format!(
-                "{prefix}{} Debug it and retry with the root cause, or stop?",
-                self.green_failures_text()
-            ),
+            question: format!("{}{NEEDS_DEBUG_ASK}", self.green_failures_text()),
             options: vec![
                 WaitChoice::new(CHOICE_RETRY, NEEDS_DEBUG_GO_ON_LABEL),
                 WaitChoice::new(CHOICE_ABORT, "Stop the run"),
@@ -2772,8 +2772,8 @@ impl State {
             reason_code: RED_TESTS_EDITED.into(),
             question: truncate(&question, 4_000),
             options: vec![
-                WaitChoice::new(CHOICE_RESTORE_RED_TESTS, "Restore the tests and try again"),
-                WaitChoice::new(CHOICE_APPROVE_RED_EDIT, "Approve the change to the tests"),
+                WaitChoice::for_orc(CHOICE_RESTORE_RED_TESTS, "Restore the tests and try again"),
+                WaitChoice::for_orc(CHOICE_APPROVE_RED_EDIT, "Approve the change to the tests"),
                 WaitChoice::new(CHOICE_ABORT, "Stop the run"),
             ],
             questions: Vec::new(),
@@ -2808,31 +2808,29 @@ impl State {
         !self.red_edit_repeats() || (approvable && !self.red_edit_rejected_before())
     }
 
-    /// The Orchestrator's answer to a red-edit decision, checked against its authority (as a
-    /// stuck review's; the cancel is the person's, refused before this): a direction or a
-    /// reason as its note; no restore of an edit restored before. `Err` says why, in words for its next turn.
+    /// The Orchestrator's answer to a red-edit decision (`restore`: it restores the tests,
+    /// else it approves the change: the two options the wait marks for it), checked against
+    /// its authority (as a stuck review's): a direction or a reason as its note; no restore of
+    /// an edit restored before, no approval of one the review rejected before. `Err` says why,
+    /// in words for its next turn.
     pub fn orchestrator_may_decide_red_edit(
         &self,
-        choice: &str,
+        restore: bool,
         note: Option<&str>,
     ) -> Result<(), String> {
-        let note = note.map(str::trim).filter(|n| !n.is_empty());
-        match choice {
-            CHOICE_RESTORE_RED_TESTS | CHOICE_APPROVE_RED_EDIT if note.is_none() => Err(
-                "Give your direction (restore) or the reason the change is right (approve) as the note.".into(),
-            ),
-            // Restoring is open to the Orchestrator: it puts back the person's own red tests
-            // and keeps the checks strict. It is not the "undo" only a person may choose
-            // (undoing an effect the person or the world sees).
-            CHOICE_RESTORE_RED_TESTS if self.red_edit_repeats() => Err(
-                "The tests were restored from this same change before, and the attempts made it again: approve the change (if it is right) or give it to the person with workflow.ask_person.".into(),
-            ),
-            CHOICE_APPROVE_RED_EDIT if self.red_edit_rejected_before() => Err(
-                "The review of a test change rejected this same change before: restore the tests (if you have not already) or give it to the person with workflow.ask_person.".into(),
-            ),
-            CHOICE_RESTORE_RED_TESTS | CHOICE_APPROVE_RED_EDIT => Ok(()),
-            _ => Err("That is not one of the choices.".into()),
+        if note.map(str::trim).filter(|n| !n.is_empty()).is_none() {
+            return Err("Give your direction (restore) or the reason the change is right (approve) as the note.".into());
         }
+        // Restoring is open to the Orchestrator: it puts back the person's own red tests and
+        // keeps the checks strict. It is not the "undo" only a person may choose (undoing an
+        // effect the person or the world sees).
+        if restore && self.red_edit_repeats() {
+            return Err("The tests were restored from this same change before, and the attempts made it again: approve the change (if it is right) or give it to the person with workflow.ask_person.".into());
+        }
+        if !restore && self.red_edit_rejected_before() {
+            return Err("The review of a test change rejected this same change before: restore the tests (if you have not already) or give it to the person with workflow.ask_person.".into());
+        }
+        Ok(())
     }
 
     /// The answer to a [`RED_TESTS_EDITED`] decision. Restore: green (or the session) runs
@@ -3039,7 +3037,7 @@ impl State {
                 )
             ),
             options: vec![
-                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
+                WaitChoice::for_orc(CHOICE_MORE_INFO, "Try again with my guidance"),
                 WaitChoice::new(CHOICE_ABORT, "Stop"),
             ],
             questions: Vec::new(),
@@ -3313,6 +3311,31 @@ pub fn stage_label(stage: &str, waiting_for_human: bool) -> &'static str {
         SELF_REVIEW => "Self-review",
         _ => "Coding",
     }
+}
+
+/// Every wait this computer's coding policy asks, for the answer rule's check of its marks.
+#[cfg(test)]
+pub(crate) fn every_wait_for_tests() -> Vec<ReqWait> {
+    let s = || State::initial(&[], 0);
+    let tool = super::receipt::MissingTool {
+        tool: "jq".into(),
+        why: "parses the report".into(),
+    };
+    [
+        s().review_decision_wait(REVIEW_STUCK, ""),
+        s().review_decision_wait(ROUND_CAP_REACHED, ""),
+        s().needs_debug_wait(),
+        s().red_edit_wait(""),
+        s().repeating_wait(GREEN, "tests_not_passing", 3),
+        s().step_limit_wait(),
+        s().missing_tool(&tool),
+    ]
+    .into_iter()
+    .map(|st| match st.decision() {
+        DevDecision::Await(w) => w,
+        other => panic!("not a wait: {other:?}"),
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -5875,28 +5898,20 @@ mod tests {
         let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
         assert!(s.orchestrator_can_settle());
         assert!(s
-            .orchestrator_may_decide(CHOICE_RETRY, None)
+            .orchestrator_may_direct(None)
             .unwrap_err()
             .contains("needs text"));
-        assert!(s
-            .orchestrator_may_decide(CHOICE_RETRY, Some("do x"))
-            .is_ok());
-        // Accepting the work as done is the person's (refused before this, by the floor).
-        assert!(s
-            .orchestrator_may_decide(CHOICE_TECH_DEBT, Some("ship it"))
-            .is_err());
+        assert!(s.orchestrator_may_direct(Some("do x")).is_ok());
         // One direction per run; after it the Orchestrator has nothing left to try.
         let mut used = s.clone();
         used.review_orc_directions = 1;
         assert!(used
-            .orchestrator_may_decide(CHOICE_RETRY, Some("again"))
+            .orchestrator_may_direct(Some("again"))
             .unwrap_err()
             .contains("one direction"));
         assert!(!used.orchestrator_can_settle());
         let c = stuck_on(rated("loss", rate("data_loss", "common", "major")));
-        assert!(c
-            .orchestrator_may_decide(CHOICE_RETRY, Some("use a transaction"))
-            .is_ok());
+        assert!(c.orchestrator_may_direct(Some("use a transaction")).is_ok());
     }
 
     #[test]
@@ -6295,7 +6310,7 @@ mod tests {
             RED_TESTS_EDITED
         );
         let refused = again
-            .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("still right"))
+            .orchestrator_may_decide_red_edit(false, Some("still right"))
             .unwrap_err();
         assert!(refused.contains("workflow.ask_person"), "{refused}");
         assert!(!again.orchestrator_can_settle_red_edit(true));
@@ -6303,7 +6318,7 @@ mod tests {
         let mut other = again.clone();
         other.unreasoned_red_tests_sha256 = Some(SHA3.into());
         assert!(other
-            .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
+            .orchestrator_may_decide_red_edit(false, Some("r"))
             .is_ok());
         assert!(other.orchestrator_can_settle_red_edit(true));
         // The person may still decide it, approval included; rejected again, it is remembered
@@ -6379,7 +6394,7 @@ mod tests {
             );
             assert_eq!(back.red_tests_sha256.as_deref(), Some(SHA), "{code}");
             assert!(back
-                .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
+                .orchestrator_may_decide_red_edit(false, Some("r"))
                 .is_ok());
         }
     }
@@ -6467,19 +6482,16 @@ mod tests {
     fn the_orchestrator_decides_edited_red_tests_within_its_authority() {
         let s = edited_three_times();
         assert!(s
-            .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, None)
+            .orchestrator_may_decide_red_edit(true, None)
             .is_err());
         assert!(s
-            .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some(" "))
+            .orchestrator_may_decide_red_edit(false, Some(" "))
             .is_err());
         assert!(s
-            .orchestrator_may_decide_red_edit("other", Some("x"))
-            .is_err());
-        assert!(s
-            .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, Some("d"))
+            .orchestrator_may_decide_red_edit(true, Some("d"))
             .is_ok());
         assert!(s
-            .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
+            .orchestrator_may_decide_red_edit(false, Some("r"))
             .is_ok());
         assert!(s.orchestrator_can_settle_red_edit(true));
         assert!(s.orchestrator_can_settle_red_edit(false));
@@ -6497,7 +6509,7 @@ mod tests {
         };
         let new_edit = restore_then(BY_ORCHESTRATOR, SHA3);
         assert!(new_edit
-            .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, Some("d"))
+            .orchestrator_may_decide_red_edit(true, Some("d"))
             .is_ok());
         assert!(new_edit.orchestrator_can_settle_red_edit(false));
         let third = decide(
@@ -6510,18 +6522,18 @@ mod tests {
         // ... but the same edit made again is no progress: approve it, or the person decides.
         let same = restore_then(BY_ORCHESTRATOR, SHA2);
         let refused = same
-            .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, Some("d"))
+            .orchestrator_may_decide_red_edit(true, Some("d"))
             .unwrap_err();
         assert!(refused.contains("workflow.ask_person"), "{refused}");
         assert!(same
-            .orchestrator_may_decide_red_edit(CHOICE_APPROVE_RED_EDIT, Some("r"))
+            .orchestrator_may_decide_red_edit(false, Some("r"))
             .is_ok());
         assert!(same.orchestrator_can_settle_red_edit(true));
         assert!(!same.orchestrator_can_settle_red_edit(false));
         // Whoever restored it: the person's restore of that edit counts too.
         let after_person = restore_then(BY_PERSON, SHA2);
         assert!(after_person
-            .orchestrator_may_decide_red_edit(CHOICE_RESTORE_RED_TESTS, Some("d"))
+            .orchestrator_may_decide_red_edit(true, Some("d"))
             .is_err());
     }
 

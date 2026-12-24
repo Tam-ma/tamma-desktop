@@ -145,11 +145,11 @@ pub fn question(stage_label: &str, t: &MissingTool) -> String {
 /// The choices at that question.
 pub fn options(t: &MissingTool) -> Vec<WaitChoice> {
     vec![
-        WaitChoice::new(
+        WaitChoice::for_orc(
             CHOICE_PROCEED,
             &format!("Skip the checks that need {}", key(&t.tool)),
         ),
-        WaitChoice::new(
+        WaitChoice::for_orc(
             super::debug::CHOICE_MORE_INFO,
             "Use an alternative (say which)",
         ),
