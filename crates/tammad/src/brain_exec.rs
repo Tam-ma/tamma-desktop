@@ -115,6 +115,9 @@ pub fn brain_call_keys_manifest() -> Value {
 const BLOCKED_SECRET: &str = "blocked-secret";
 /// A `commit` stage found nothing the run's branch does not already have.
 const NOTHING_TO_COMMIT: &str = "git_action.nothing_to_commit";
+/// The run's branch (or, for a commit that was only sealed, its worktree) no longer has the last
+/// commit Tamma made: a reset or a rebase. Not a commit that failed, and never nothing to do.
+const COMMIT_LOST: &str = "git_action.commit_lost";
 const COMMIT_ACTION: &str = "agent-action:implement-task";
 const COMMIT_TITLE: &str = "Commit the changes in this worktree?";
 use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
@@ -1824,6 +1827,7 @@ Return a JSON object with:
     /// * `denied`: the person or the rules refused; nothing was committed here.
     /// * [`NOTHING_TO_COMMIT`], with no outcome: the branch has nothing new. The cell
     ///   has no outcome for it, so it is not reported as one of the others.
+    /// * [`COMMIT_LOST`], with no outcome: the last commit Tamma made is gone.
     /// * `failed`, or `blocked` for a secret file, with no outcome: nothing was committed, or
     ///   the question could not be asked.
     fn commit_step(
@@ -1845,7 +1849,10 @@ Return a JSON object with:
                 Ok(at) => at,
                 Err(e) => return commit_failed(&e),
             };
-            let own = match w.cloud_agent_commits(wf) {
+            let own = asked_at
+                .as_deref()
+                .map_or(Ok(None), |at| w.cloud_agent_commits(wf, at));
+            let own = match own {
                 Ok(own) => own,
                 Err(e) => return commit_failed(&e),
             };
@@ -4080,6 +4087,10 @@ fn commit_failed(e: &tamma_workflows::WorkflowError) -> CallOutcome {
     }
     if e.stable_code() == Some(tamma_workflows::ports::DAEMON_STOPPING) {
         return CallOutcome::failed(tamma_brain_client::STOPPING);
+    }
+    if e.stable_code() == Some(tamma_workflows::engine::COMMIT_LOST) {
+        tracing::warn!(error = %e, "the run's branch lost a commit Tamma made");
+        return CallOutcome::failed(COMMIT_LOST);
     }
     tracing::warn!(error = %e, "could not commit the run's work");
     CallOutcome::failed("git_action.failed")
@@ -6577,9 +6588,22 @@ fn agent_commits_card(own: &tamma_workflows::engine::AgentCommits) -> CardText {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
     };
+    // Not "the agent's": a fast-forward to the base puts the base's own commits here too.
+    let merges = match own.merges {
+        0 => String::new(),
+        1 => ", 1 of them a merge".to_owned(),
+        n => format!(", {n} of them merges"),
+    };
+    let merged = match own.merged_files.len() {
+        0 => String::new(),
+        n => format!(
+            " Merging brought in changes to {}.",
+            some(n, "other file", "other files")
+        ),
+    };
     let shared = format!(
-        "The agent already made {} on this run's branch, changing {}. They count as this step's \
-         commit, with anything not committed yet.",
+        "This run's branch already has {} that Tamma did not make{merges}, changing {}.{merged} \
+         That counts as this step's commit, with anything not committed yet.",
         some(own.commits.len(), "commit", "commits"),
         some(own.files.len(), "file", "files"),
     );
@@ -6588,9 +6612,14 @@ fn agent_commits_card(own: &tamma_workflows::engine::AgentCommits) -> CardText {
     };
     CardText {
         local: format!(
-            "{shared}\nCommits: {}\nFiles: {}",
+            "{shared}\nCommits: {}\nFiles: {}{}",
             list(&own.commits),
-            list(&own.files)
+            list(&own.files),
+            if own.merged_files.is_empty() {
+                String::new()
+            } else {
+                format!("\nFiles from merging: {}", list(&own.merged_files))
+            }
         ),
         shared,
         command_local: String::new(),

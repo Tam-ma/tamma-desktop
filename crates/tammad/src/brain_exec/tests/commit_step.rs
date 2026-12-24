@@ -450,7 +450,7 @@ async fn the_approval_shows_the_agents_commits() {
     assert_eq!(out.status, CallStatus::Blocked);
     let shared = card["summary"].as_str().unwrap();
     assert!(
-        shared.contains("1 commit on this run's branch, changing 1 file."),
+        shared.contains("already has 1 commit that Tamma did not make, changing 1 file."),
         "{shared}"
     );
     assert!(
@@ -544,10 +544,12 @@ impl Run {
     }
 }
 
-/// What a merge of the base brought in is not the agent's.
+/// What a merge of the base brought in is not the agent's: the card counts the merge as one, and
+/// keeps the files it brought in apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_commits_of_a_merged_base_are_not_the_agents() {
+async fn the_card_keeps_what_a_merge_brought_in_apart() {
     let run = Run::new().await;
+    run.asks();
     std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
     run.agent_commits("own work");
     run.advance_base(3);
@@ -555,25 +557,74 @@ async fn the_commits_of_a_merged_base_are_not_the_agents() {
         &run.wt,
         &["merge", "-q", "--no-ff", "-m", "take the base", "main"],
     );
+    let head = run.head();
 
-    let own = run.w.wf.cloud_agent_commits(&run.row).unwrap().unwrap();
-
+    let own = run.w.wf.cloud_agent_commits(&run.row, &head).unwrap();
+    let own = own.unwrap();
     let subjects: Vec<_> = own
         .commits
         .iter()
         .map(|c| c.split_once(' ').unwrap().1)
         .collect();
     assert_eq!(subjects, ["take the base", "own work"]);
+    assert_eq!(own.merges, 1);
+    assert_eq!(own.files, ["notes.md"]);
+    assert_eq!(own.merged_files, ["base-0.md", "base-1.md", "base-2.md"]);
+
+    let (out, card) = tokio::task::block_in_place(|| run.commit_answered(4, "accept"));
+    assert_eq!(
+        out.action_outcome,
+        Some(ActionOutcome::Done),
+        "{:?}",
+        out.note
+    );
+    let shared = card["summary"].as_str().unwrap();
+    assert!(
+        shared.contains(
+            "2 commits that Tamma did not make, 1 of them a merge, changing 1 file. Merging \
+             brought in changes to 3 other files."
+        ),
+        "{shared}"
+    );
+    let local = card["subject"]["local_summary"].as_str().unwrap();
+    assert!(
+        local.contains("\nFiles: notes.md\nFiles from merging: base-0.md"),
+        "{local}"
+    );
+}
+
+/// The card is about the commit the approval is for, wherever the branch went since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_reads_the_commits_of_the_head_it_was_asked_for() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    let asked = run.agent_commits("first");
+    std::fs::write(run.wt.join("new.md"), "new\n").unwrap();
+    run.agent_commits("second");
+
+    let own = run.w.wf.cloud_agent_commits(&run.row, &asked).unwrap();
+
+    let own = own.unwrap();
+    assert_eq!(own.commits.len(), 1);
+    assert!(own.commits[0].ends_with(" first"));
+    assert_eq!(own.files, ["notes.md"]);
 }
 
 /// Tamma's commit was on the branch and is not any more: that work is lost, and the step never
 /// says there was nothing to do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_that_lost_tammas_commit_fails() {
-    for new_work in [false, true] {
+    for (new_work, resealed) in [(false, false), (true, false), (true, true)] {
         let run = Run::new().await;
         std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
         assert_eq!(run.commit(4).action_outcome, Some(ActionOutcome::Done));
+        if resealed {
+            // The same commit sealed again stays one that the branch had.
+            run.w
+                .wf
+                .cloud_commit(&run.row, "commit-run-commit-4")
+                .unwrap();
+        }
         git(&run.wt, &["reset", "-q", "--hard", &run.base]);
         if new_work {
             std::fs::write(run.wt.join("new.md"), "new\n").unwrap();
@@ -582,7 +633,11 @@ async fn a_branch_that_lost_tammas_commit_fails() {
         let out = run.commit(5);
 
         assert_eq!(out.status, CallStatus::Failed, "{new_work}");
-        assert_eq!(out.note.as_deref(), Some("git_action.failed"), "{new_work}");
+        assert_eq!(
+            out.note.as_deref(),
+            Some("git_action.commit_lost"),
+            "{new_work}"
+        );
         assert_eq!(out.action_outcome, None, "{new_work}");
         run.assert_no_commit();
     }
@@ -609,7 +664,10 @@ async fn tammas_own_sync_loses_nothing() {
         run.commit(5).note.as_deref(),
         Some("git_action.nothing_to_commit")
     );
-    assert_eq!(run.w.wf.cloud_agent_commits(&run.row).unwrap(), None);
+    assert_eq!(
+        run.w.wf.cloud_agent_commits(&run.row, &run.head()).unwrap(),
+        None
+    );
     std::fs::write(run.wt.join("new.md"), "new\n").unwrap();
     let out = run.commit(6);
     assert_eq!(
@@ -657,7 +715,7 @@ async fn a_commit_that_was_only_sealed_is_not_lost_while_the_worktree_has_it() {
     let run = sealed().await;
     git(&run.wt, &["checkout", "-q", "--", "notes.md"]);
     let out = run.commit(5);
-    assert_eq!(out.note.as_deref(), Some("git_action.failed"));
+    assert_eq!(out.note.as_deref(), Some("git_action.commit_lost"));
     assert_eq!(out.action_outcome, None);
 
     // Sealed with nothing in it: still nothing to commit.
