@@ -318,11 +318,15 @@ pub struct ReadPolicy {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dep_bin_pins: BTreeMap<String, String>,
     /// Unix milliseconds up to which only the person or Tamma wrote the run's dependency
-    /// folders: when Tamma finished installing them, else when the run started. A dependency's
-    /// program written or changed later is not taken as the installed one
-    /// ([`tamma_decide::matrix::InstalledDeps`]). `None`: the turn's own start is used.
+    /// folders: when the run's checkout was made. A dependency's program written or changed
+    /// later, and not while Tamma installed them ([`Self::deps_installs_ms`]), is not taken as
+    /// the installed one ([`tamma_decide::matrix::InstalledDeps`]). `None`: the turn's own
+    /// start is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps_installed_by_ms: Option<u64>,
+    /// The first and last Unix millisecond of each time Tamma installed the run's dependencies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps_installs_ms: Vec<(u64, u64)>,
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`, so approval checks
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
@@ -2789,10 +2793,14 @@ impl ReadPolicy {
 
     /// What tells an installed dependency's program from one the agent wrote or changed.
     fn installed_deps(&self) -> tamma_decide::matrix::InstalledDeps {
+        let at = |ms| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms));
         tamma_decide::matrix::InstalledDeps {
-            by: self.deps_installed_by_ms.and_then(|ms| {
-                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
-            }),
+            by: self.deps_installed_by_ms.and_then(at),
+            installs: self
+                .deps_installs_ms
+                .iter()
+                .filter_map(|(from, to)| at(*from).zip(at(*to)))
+                .collect(),
             pins: std::sync::Arc::new(self.dep_bin_pins.clone()),
             original: self.project_root.clone(),
         }

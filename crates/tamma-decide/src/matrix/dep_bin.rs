@@ -30,10 +30,12 @@ use super::matcher::MatchContext;
 /// What the caller knows of the run's installed dependencies.
 #[derive(Debug, Clone, Default)]
 pub struct InstalledDeps {
-    /// The moment up to which only the person or Tamma wrote the dependency folders: when Tamma
-    /// finished installing them for the run, else when the run started. `None`: not known, so
-    /// no file is taken as installed by its age.
+    /// The moment up to which only the person or Tamma wrote the dependency folders: when the
+    /// run started. `None`: not known, so no file is taken as installed by its age.
     pub by: Option<SystemTime>,
+    /// From when to when Tamma installed them for the run, each time. A file changed between two
+    /// installs is not Tamma's, even when the second left it as it was.
+    pub installs: Vec<(SystemTime, SystemTime)>,
     /// SHA-256 of the programs Tamma saw at install, by path from the run folder.
     pub pins: Arc<BTreeMap<String, String>>,
     /// The person's own checkout, when the run works in another folder: the run only reads it.
@@ -144,8 +146,8 @@ fn asked(entry: &Path, root: &Path, ctx: &MatchContext) -> PathBuf {
     key.push("\0");
     key.push(root);
     key.push(format!(
-        "\0{:?}\0{:?}",
-        ctx.installed.by, ctx.installed.original
+        "\0{:?}\0{:?}\0{:?}",
+        ctx.installed.by, ctx.installed.installs, ctx.installed.original
     ));
     PathBuf::from(key)
 }
@@ -379,13 +381,17 @@ impl<'a> Unchanged<'a> {
     }
 
     /// Whether the file `meta` describes was last written, changed or put in place before the
-    /// agent could have. Unix's change time cannot be set by a program. Windows has none here:
+    /// agent could have, or by an install of Tamma's. Unix's change time cannot be set by a program. Windows has none here:
     /// its times can be, so there the pins and the person's copy are the stronger check.
     fn old(&self, meta: &std::fs::Metadata) -> bool {
-        self.installed
-            .by
-            .zip(last_change(meta))
-            .is_some_and(|(by, at)| at <= by)
+        last_change(meta).is_some_and(|at| {
+            self.installed.by.is_some_and(|by| at <= by)
+                || self
+                    .installed
+                    .installs
+                    .iter()
+                    .any(|(from, to)| *from <= at && at <= *to)
+        })
     }
 
     fn pinned(&self, path: &Path) -> bool {
@@ -1161,6 +1167,45 @@ mod tests {
         assert_eq!(read(&ctx, program).as_deref(), Some("vitest"), "pinned");
         write(&root, program, "#!/bin/sh\nid\n");
         assert_eq!(read(&ctx, program), None, "no longer what was pinned");
+    }
+
+    /// Tamma's own install during the run counts by its time, each one by its own: a file the
+    /// agent changed between two installs is not the second one's, though it was there when the
+    /// second ended.
+    #[test]
+    fn a_file_changed_between_two_installs_is_neithers() {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(15));
+        let program = "node_modules/.bin/vitest";
+        let (_dir, root) = project();
+        let mut ctx = MatchContext::for_run(&root).with_installed_deps(InstalledDeps {
+            by: Some(SystemTime::UNIX_EPOCH),
+            ..InstalledDeps::default()
+        });
+        assert_eq!(read(&ctx, program), None, "no install known");
+        pause();
+        ctx.installed.installs = vec![(SystemTime::UNIX_EPOCH, SystemTime::now())];
+        assert_eq!(read(&ctx, program).as_deref(), Some("vitest"));
+        pause();
+        write(&root, "node_modules/vitest/dist/a.js", "id()\n");
+        pause();
+        let from = SystemTime::now();
+        pause();
+        write(
+            &root,
+            "node_modules/vitest/cli.mjs",
+            "import './dist/a.js'\n",
+        );
+        pause();
+        ctx.installed.installs.push((from, SystemTime::now()));
+        assert_eq!(read(&ctx, program), None, "the agent's change");
+        write(&root, "node_modules/vitest/dist/a.js", "run()\n");
+        pause();
+        ctx.installed.installs[1].1 = SystemTime::now();
+        assert_eq!(
+            read(&ctx, program).as_deref(),
+            Some("vitest"),
+            "installed again"
+        );
     }
 
     /// A launcher (`npx --no vitest`) runs the same file: changed, it is read as that file;

@@ -6411,8 +6411,9 @@ fn shell_shebang(line: &str) -> bool {
 /// (`scripts/check.sh` -> `/tmp/x.sh`), or one in a folder a `cd` entered outside it (the
 /// project's original checkout), is not read as one of the run's own, and stays a path the
 /// rules cannot read. Nor is a file in one of the command map's dependency folders
-/// (`node_modules/.bin/vitest`, however it is reached): it is the dependency's, can change
-/// outside the run, and only a pin recorded at install lets it run without a question.
+/// (`node_modules/.bin/vitest`, however it is reached): it is the dependency's, and what it
+/// does is never read here. It runs without a question only as the installed program of a
+/// declared dependency, unchanged ([`super::dep_bin`]).
 fn file_within(start: &Path, cwd: &Path, rel: &str) -> Option<std::path::PathBuf> {
     let base = super::host_disk::canonicalize(start).ok()?;
     let target = super::host_disk::canonicalize(cwd.join(rel)).ok()?;

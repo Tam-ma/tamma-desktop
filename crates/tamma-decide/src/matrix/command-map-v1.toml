@@ -812,6 +812,22 @@ positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = 
 guards = ["requires_same_repo"]
 examples = { match = ["git rev-parse HEAD", "git rev-parse --show-toplevel"] }
 
+# An object's type, size or being there; its content (`-p`, a type name) is not in this form.
+[[form]]
+id = "git.cat_file.about"
+command = "git"
+subcommand = ["cat-file"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["-t", "-s", "-e"]
+options = [
+  { names = ["-t", "-s", "-e"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git cat-file -t HEAD", "git cat-file -e bf6530e4a10fc49eec40aea92aae7b25425a5f3d"], not_match = ["git cat-file -p HEAD", "git cat-file blob HEAD", "git cat-file --batch"] }
+
 [[form]]
 id = "git.ls_files"
 command = "git"

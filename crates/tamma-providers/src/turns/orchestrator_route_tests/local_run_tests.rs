@@ -282,6 +282,7 @@ fn an_unlisted_programs_key_pins_every_value_and_refuses_compound_calls() {
 /// the flags its program takes before its subcommand. The turn's shell runs in the verified sandbox, as the macOS sandbox runs it
 /// with local servers on.
 const EVERYDAY: &[&str] = &[
+    "git cat-file -t bf6530e4a10fc49eec40aea92aae7b25425a5f3d",
     "npm test",
     "npm run dev",
     "npm --silent test",
@@ -525,8 +526,8 @@ fn a_script_run_by_its_path_or_by_a_shell_is_decided_by_its_body() {
 /// running it (`scripts/build.py` is `python3 scripts/build.py`). Such a run does not ask at the
 /// default dial; a use of the program its forms do not list still asks, a reader's name gives no
 /// read, and a script linked out of the run is not read at all. A dependency's program
-/// (`node_modules/.bin/vitest`, `.venv/bin/pytest`) is never read by its name: only a pin
-/// recorded at install lets it run without a question.
+/// (`node_modules/.bin/vitest`, `.venv/bin/pytest`) that no manifest and lockfile declare is
+/// never read by its name: the person answers.
 #[test]
 fn a_script_run_by_its_path_is_judged_by_its_interpreter_line() {
     let files: &[(&str, &str)] = &[
@@ -547,7 +548,7 @@ fn a_script_run_by_its_path_is_judged_by_its_interpreter_line() {
         ("scripts/odd", "#!/tmp/interp\n1\n"),
     ];
     for (i, (command, runs, action)) in [
-        // A dependency's file, unpinned: whatever its name, the person answers.
+        // A dependency's file, not declared: whatever its name, the person answers.
         ("node_modules/.bin/vitest run", false, None),
         ("bin/rails s", true, Some("process.server")),
         (".venv/bin/pytest -q", false, None),
@@ -1155,7 +1156,8 @@ fn copy_link(from: &std::path::Path, to: &std::path::Path) {
 /// The merge test's replay (#1117): each shell command a saved run recorded, decided by these
 /// rules at the default dial in a step of its stage, in a copy of the run's checkout, with no
 /// model call (a call the rules would send to the model is counted, and answered by a fake).
-/// Reads `TAMMA_REPLAY_INPUT` (a JSON list of `{command, stage}`) and `TAMMA_REPLAY_CHECKOUT`,
+/// Reads `TAMMA_REPLAY_INPUT` (a JSON list of `{command, stage}`; `{root}` and `{scratch}` in a
+/// command stand for the run's checkout and scratch folder) and `TAMMA_REPLAY_CHECKOUT`,
 /// and writes one JSON line per command, by index, to `TAMMA_REPLAY_OUTPUT`. Run by hand.
 #[test]
 #[ignore = "replays saved runs; run by hand with TAMMA_REPLAY_* set"]
@@ -1166,15 +1168,19 @@ fn replay_saved_runs() {
     let checkout = PathBuf::from(var("TAMMA_REPLAY_CHECKOUT"));
     let mut out = String::new();
     for (i, case) in input.iter().enumerate() {
-        let command = case["command"].as_str().unwrap_or_default();
         let stage = case["stage"].as_str().unwrap_or("implement");
         let edits = stage == "implement";
         let run = Run::new();
         copy_tree(&checkout, &run.root_path());
+        let command = case["command"]
+            .as_str()
+            .unwrap_or_default()
+            .replace("{root}", &run.root_path().display().to_string())
+            .replace("{scratch}", &run.scratch_path().display().to_string());
         let judge = FakeJudge::new(LOCAL_RUN);
         run.judged_by(judge.clone(), Duration::from_secs(60));
         let id = format!("replay-{i}");
-        let req = bash(&id, command);
+        let req = bash(&id, &command);
         let (_, decision, a) = ask_in(&run, &format!("wf-{id}"), stage, edits, &req);
         let line = json!({
             "index": i,
@@ -1183,6 +1189,7 @@ fn replay_saved_runs() {
             "rule": a["routing"]["rule"],
             "routing": a["routing"],
             "action": a["actionId"],
+            "reason": a["reasonCode"],
             "level": a["level"],
             "decider": a["decider"],
             "model_calls": judge.calls(),

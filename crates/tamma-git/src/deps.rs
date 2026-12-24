@@ -349,10 +349,14 @@ pub struct DepsRecord {
     /// captured when Tamma clones, links, or installs dependencies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dep_bin_pins: BTreeMap<String, String>,
-    /// Unix milliseconds when Tamma finished cloning, linking or installing them. What changed
-    /// in a dependency folder later was not Tamma's install.
+    /// When Tamma cloned, linked or installed them: the first and last Unix millisecond of each
+    /// time, oldest first. What changed in a dependency folder at any other time was not
+    /// Tamma's install. Kept from one record to the next ([`Self::keep_installs_of`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installs_ms: Vec<(u64, u64)>,
+    /// When the install that is running now started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ready_at_ms: Option<u64>,
+    pub installing_since_ms: Option<u64>,
     /// Why a pending install is waiting (`"installing"` | `"awaiting_approval"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reason: Option<String>,
@@ -363,6 +367,18 @@ pub struct DepsRecord {
 }
 
 impl DepsRecord {
+    /// Keeps `previous`' installs beside this record's own: files of an earlier install that a
+    /// later one left as they were are still Tamma's.
+    pub(crate) fn keep_installs_of(&mut self, previous: Option<&Self>) {
+        let own = std::mem::take(&mut self.installs_ms);
+        self.installs_ms = previous.map(|p| p.installs_ms.clone()).unwrap_or_default();
+        for install in own {
+            if !self.installs_ms.contains(&install) {
+                self.installs_ms.push(install);
+            }
+        }
+    }
+
     pub fn not_needed(ecosystem: Ecosystem) -> Self {
         Self {
             mode: DepsMode::None,
@@ -3921,6 +3937,7 @@ pub fn execute_share_bounded(
     sandbox_write_confined: bool,
     copy_deadline: Option<std::time::Duration>,
 ) -> std::io::Result<DepsRecord> {
+    let started_ms = tamma_core::unix_ms_ceil();
     let share_deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
     let canonical_wt = tamma_core::paths::canonicalize(worktree_path)?;
     let canonical_project = tamma_core::paths::canonicalize(&plan.project_root)?;
@@ -4037,7 +4054,8 @@ pub fn execute_share_bounded(
             project_root: Some(canonical_project),
             linked_targets: Vec::new(),
             dep_bin_pins,
-            ready_at_ms: Some(tamma_core::unix_ms_ceil()),
+            installs_ms: vec![(started_ms, tamma_core::unix_ms_ceil())],
+            installing_since_ms: None,
             pending_reason: None,
             install_gen: None,
         });
@@ -4120,7 +4138,8 @@ pub fn execute_share_bounded(
             project_root: Some(canonical_project),
             linked_targets: Vec::new(),
             dep_bin_pins,
-            ready_at_ms: Some(tamma_core::unix_ms_ceil()),
+            installs_ms: vec![(started_ms, tamma_core::unix_ms_ceil())],
+            installing_since_ms: None,
             pending_reason: None,
             install_gen: None,
         });
@@ -4166,7 +4185,8 @@ pub fn execute_share_bounded(
         project_root: Some(canonical_project),
         linked_targets,
         dep_bin_pins,
-        ready_at_ms: Some(tamma_core::unix_ms_ceil()),
+        installs_ms: vec![(started_ms, tamma_core::unix_ms_ceil())],
+        installing_since_ms: None,
         pending_reason: None,
         install_gen: None,
     })

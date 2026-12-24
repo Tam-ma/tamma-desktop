@@ -899,22 +899,22 @@ pub fn definition_ids() -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// Unix milliseconds up to which only the person or Tamma wrote the dependency folders of
-/// `wf`'s checkout: when Tamma finished installing them, else when the checkout was made, else
-/// (no checkout of its own) when the run was made.
-pub(crate) fn deps_installed_by_ms(
+/// When only the person or Tamma wrote the dependency folders of `wf`'s checkout, for a turn's
+/// approval policy (`deps_installed_by_ms`, `deps_installs_ms`): up to when the checkout was
+/// made (no checkout of its own: the run), and while Tamma installed them, each time.
+pub(crate) fn deps_installed(
     wf: &WorkflowRow,
     checkout: Option<&tamma_git::WorktreeRecord>,
-) -> Option<u64> {
+) -> (Option<u64>, Vec<(u64, u64)>) {
     let made = checkout.map_or(wf.created_at.as_str(), |r| r.created_at.as_str());
-    checkout
-        .and_then(|r| r.deps.as_ref()?.ready_at_ms)
-        .or_else(|| {
-            let at =
-                time::OffsetDateTime::parse(made, &time::format_description::well_known::Rfc3339)
-                    .ok()?;
-            u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
-        })
+    let by = time::OffsetDateTime::parse(made, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .and_then(|at| u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok());
+    let installs = checkout
+        .and_then(|r| r.deps.as_ref())
+        .map(|d| d.installs_ms.clone())
+        .unwrap_or_default();
+    (by, installs)
 }
 
 /// A persisted workflow instance.
@@ -7264,6 +7264,8 @@ impl Workflows {
                 read_roots.push(orig);
             }
         }
+        let (deps_installed_by_ms, deps_installs_ms) =
+            deps_installed(wf, checkout.as_ref().map(|(_, r)| r));
         let shared_dep_roots = checkout
             .as_ref()
             .and_then(|(_, record)| record.deps.as_ref())
@@ -7308,7 +7310,8 @@ impl Workflows {
             memory: self.approval_memory_for(&wf.project_id),
             shared_dep_roots,
             dep_bin_pins,
-            deps_installed_by_ms: deps_installed_by_ms(wf, checkout.as_ref().map(|(_, r)| r)),
+            deps_installed_by_ms,
+            deps_installs_ms,
             // Every turn on this policy is a workflow step's (stages, the completion check,
             // requirements and dev-run steps), never the Orchestrator's chat: its agent may
             // never put itself to sleep.
@@ -13772,6 +13775,54 @@ mod tests {
             playbook: "p".into(),
         };
         assert_eq!(stage_actor(&cloud), ("cloud", None));
+    }
+
+    /// A turn's policy says when only the person or Tamma wrote the dependency folders: up to
+    /// when the checkout was made, and while Tamma installed them. A run in the person's own
+    /// folder has only its own start.
+    #[test]
+    fn a_turns_policy_says_when_the_dependencies_were_installed() {
+        let wf = WorkflowRow {
+            workflow_id: "wf-1".into(),
+            definition_id: "adl.triage".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: Vec::new(),
+            accepted: BTreeMap::new(),
+            outputs: Map::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "1970-01-01T00:00:05Z".into(),
+            updated_at: String::new(),
+        };
+        let mut checkout: tamma_git::WorktreeRecord = serde_json::from_value(json!({
+            "worktree_id": "wt-1", "repo_id": "r", "repo_common_dir": "/r/.git",
+            "workflow_id": "wf-1", "worktree_path": "/w", "mode": "branch", "branch": null,
+            "requested_base_ref": "main", "resolved_base_ref": null, "resolved_base_oid": "0",
+            "head": null, "ownership_state": "active", "operation_id": "o", "generation": 1,
+            "created_at": "1970-01-01T00:00:07.250Z", "updated_at": "",
+        }))
+        .unwrap();
+        assert_eq!(deps_installed(&wf, None), (Some(5_000), vec![]));
+        assert_eq!(deps_installed(&wf, Some(&checkout)), (Some(7_250), vec![]));
+        checkout.deps = Some(tamma_git::deps::DepsRecord {
+            installs_ms: vec![(7_300, 9_000)],
+            ..Default::default()
+        });
+        assert_eq!(
+            deps_installed(&wf, Some(&checkout)),
+            (Some(7_250), vec![(7_300, 9_000)])
+        );
+        checkout.created_at = "soon".into();
+        checkout.deps = None;
+        assert_eq!(deps_installed(&wf, Some(&checkout)), (None, vec![]));
     }
 
     #[test]

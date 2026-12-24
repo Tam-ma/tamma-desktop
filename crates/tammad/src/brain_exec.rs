@@ -451,11 +451,13 @@ impl DaemonExecutor {
         Some(self.worktree.get_or_init(|| path).clone())
     }
 
-    /// When the run's dependency folders were last only the person's or Tamma's to write.
-    fn deps_installed_by_ms(&self) -> Option<u64> {
+    /// When only the person or Tamma wrote the run's dependency folders.
+    fn deps_installed(&self) -> (Option<u64>, Vec<(u64, u64)>) {
         self.workflows
-            .upgrade()?
-            .run_deps_installed_by_ms(&self.workflow.as_ref()?.workflow_id)
+            .upgrade()
+            .zip(self.workflow.as_ref())
+            .map(|(w, run)| w.run_deps_installed(&run.workflow_id))
+            .unwrap_or_default()
     }
 
     fn root(&self) -> Option<PathBuf> {
@@ -724,6 +726,7 @@ Return a JSON object with:
         // the name the Brain sent.
         let routed = role.canonical().as_str();
         let step_scope = StepToolScope::from_permissions(&permissions);
+        let (deps_installed_by_ms, deps_installs_ms) = self.deps_installed();
         let spec = TurnSpec {
             stage_id: Some(d.stage_id.clone()),
             place: tamma_providers::hub::TurnPlace {
@@ -738,7 +741,8 @@ Return a JSON object with:
             // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
-                deps_installed_by_ms: self.deps_installed_by_ms(),
+                deps_installed_by_ms,
+                deps_installs_ms,
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd.clone()),
@@ -3120,6 +3124,7 @@ Return a JSON object with:
         let mut workflow_id = format!("brain-{}-s{}-seat-{}", ctx.run_id, d.step_seq, seat_index);
         workflow_id.truncate(128);
         let step_scope = StepToolScope::from_permissions(&permissions);
+        let (deps_installed_by_ms, deps_installs_ms) = self.deps_installed();
         let spec = TurnSpec {
             stage_id: Some(d.stage_id.clone()),
             place: tamma_providers::hub::TurnPlace {
@@ -3132,7 +3137,8 @@ Return a JSON object with:
             required_session: None,
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
-                deps_installed_by_ms: self.deps_installed_by_ms(),
+                deps_installed_by_ms,
+                deps_installs_ms,
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd),
