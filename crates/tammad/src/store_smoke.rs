@@ -265,10 +265,15 @@ pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
         ));
     }
     // Every stage's own prompt, bug and feature alike, renders from the store's texts. One the
-    // index lists but this app refused or has not downloaded is named above already.
+    // index lists but this app refused or has not downloaded is named above already, and so is
+    // the role's `_system` prompt still downloading, which the stage waits for as well.
     for stage in STAGE_PROMPTS {
         let key = format!("{}/{}", stage.role, stage.action);
-        if p.refused.contains(&key) || p.downloading.contains(&key) {
+        let system = format!("{}/{}", stage.role, prompt_layers::SYSTEM_ACTION);
+        if p.refused.contains(&key)
+            || p.downloading.contains(&key)
+            || p.downloading.contains(&system)
+        {
             continue;
         }
         if let Err(f) = expected_role_prompt(chosen, *stage) {
@@ -318,6 +323,7 @@ pub fn expected_role_prompt(
             listed: chosen.prompts.listed,
             refused: chosen.prompts.refused.clone(),
             downloading: chosen.prompts.downloading.clone(),
+            off: chosen.prompts.store_off,
         },
     );
     // The stage's own text must say something once rendered: `_system` alone is not it.
