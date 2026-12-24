@@ -2519,18 +2519,37 @@ fn on_tamma_ai_an_unconfirmed_red_edit_sends_the_step_s_own_hash() {
     assert_eq!(events[0]["fileCount"], 1);
 }
 
-/// A run from an earlier build that kept no base commit, paused at green: the facts lose their
-/// base, as such a run's do. `green` is what the green turn after the pause writes.
-fn no_base_run_at_green(f: &Fx, wf: &Workflows, green: &[(&str, &str)]) -> String {
-    script_coding_design_red(&f.agent);
+/// A run from an earlier build that kept no base commit, paused before `stage` (red or green):
+/// the facts lose their base, as such a run's do. `files` is what that stage's turn after the
+/// pause writes; a red runs once more after it, writing only its new test.
+fn no_base_run_paused_at(f: &Fx, wf: &Workflows, stage: &str, files: &[(&str, &str)]) -> String {
     let pause = || tamma_workflows::ports::PortError::retryable("No account for this turn now.");
-    f.agent.fail(Kind::Coding, coding::GREEN, pause());
-    f.agent.on_with_files(
-        Kind::Coding,
-        coding::GREEN,
-        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
-        green,
-    );
+    if stage == coding::RED {
+        f.agent.on(
+            Kind::Coding,
+            coding::DESIGN,
+            json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+        );
+        f.agent.fail(Kind::Coding, coding::RED, pause());
+        let red = json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)});
+        f.agent
+            .on_with_files(Kind::Coding, coding::RED, red.clone(), files);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            red,
+            &[("tests/greet_test.rs", RED_TEST)],
+        );
+    } else {
+        script_coding_design_red(&f.agent);
+        f.agent.fail(Kind::Coding, coding::GREEN, pause());
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            files,
+        );
+    }
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
@@ -2603,14 +2622,14 @@ fn a_run_without_a_base_that_changes_a_tracked_test_asks_for_one() {
     .unwrap();
     commit_repo(&f.repo, "base");
     let wf = f.open();
-    let id = no_base_run_at_green(
+    // Red weakens a tracked test: with no base, red's own checks have no base tree to
+    // discover it from, so only the question stops it.
+    let id = no_base_run_paused_at(
         &f,
         &wf,
+        coding::RED,
         &[
-            (
-                "src/greet.rs",
-                "pub fn greet() -> &'static str { \"hi\" }\n",
-            ),
+            ("tests/greet_test.rs", RED_TEST),
             ("tests/old_test.rs", "#[test]\nfn old() {}\n"),
         ],
     );
@@ -2635,18 +2654,18 @@ fn a_run_without_a_base_that_changes_a_tracked_test_asks_for_one() {
         std::fs::read_to_string(f.repo.join("tests/old_test.rs")).unwrap(),
         "#[test]\nfn old() {}\n"
     );
-    let greens = || {
+    let reds = || {
         f.agent
             .calls()
             .iter()
-            .filter(|c| c.kind == Kind::Coding && c.stage == coding::GREEN)
+            .filter(|c| c.kind == Kind::Coding && c.stage == coding::RED)
             .count()
     };
-    let before = greens();
+    let before = reds();
 
+    // The answer settles the question; the run goes on (the step runs again against the base,
+    // whose checks now see red's edit of the tracked test).
     respond(&wf, &id, "use_current_commit");
-    let r = get(&wf, &id);
-    assert!(r["wait"].is_null(), "{}", run_codes(&r));
     let text: String = state_db(&f)
         .query_row(
             "SELECT facts FROM dev_run_data WHERE run_id = ?1",
@@ -2661,7 +2680,7 @@ fn a_run_without_a_base_that_changes_a_tracked_test_asks_for_one() {
         "the commit checked out now is the run's base"
     );
     let _ = wf.devrun_drive(&id);
-    assert!(greens() > before, "the step runs again against the base");
+    assert!(reds() > before, "the step ran again against the base");
     let r = get(&wf, &id);
     assert_ne!(
         r["wait"]["reason_code"],
@@ -2677,9 +2696,10 @@ fn a_run_without_a_base_that_changes_a_tracked_test_asks_for_one() {
 fn a_run_without_a_base_that_changes_only_product_code_is_not_asked() {
     let f = fx();
     let wf = f.open();
-    let id = no_base_run_at_green(
+    let id = no_base_run_paused_at(
         &f,
         &wf,
+        coding::GREEN,
         &[(
             "src/greet.rs",
             "pub fn greet() -> &'static str { \"hi\" }\n",

@@ -46,3 +46,17 @@ event name only the files the two lists disagree on.
   files, and the check then refuses what the hash would pass.
 - Don't rewrite a policy's input to steer it. Give it the real value and a fact, and let the
   policy decide; a remote policy then sees what happened.
+
+## Review round: no base taken from a later HEAD
+Fable's review of `910f9e10` found the cause of about 40 CI reds: the tracked-test check now
+refused to compare with HEAD, but only the one-session step and direct fix recorded a base
+commit, so every other run without one stopped at green. Every run now records its HEAD as the
+base when it starts, before any turn. Every `"HEAD"` stand-in for the base is gone; the base
+travels with the validated edits, and a read with no base takes no diff. A run from an earlier
+build that kept no base, and whose step changes a tracked test, waits on `no_base_commit`:
+"Use the current commit as the base" (the step runs again against it) or Stop.
+
+- A guard that can fire later still needs its own test. The first no-base card test passed
+  with the up-front gate removed, because green's hash path caught the same edit; only a red
+  edit, where no base tree exists to discover from, shows the gate at work.
+- A hash that differs with lists that agree has no cause Tamma can name: the refusal stands.
