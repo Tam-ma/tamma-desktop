@@ -95,7 +95,7 @@ pub struct StepResult {
 }
 
 /// The top-level fields of the saved result that are this module's own.
-const OWN_FIELDS: [&str; 6] = [
+pub const OWN_FIELDS: [&str; 6] = [
     "status",
     "summary",
     "data",

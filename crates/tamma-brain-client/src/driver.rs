@@ -360,6 +360,10 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         Some(self.execute(ctx, &call))
     }
 
+    /// Drops the output saved as `row` in `run_id`: it did not fit what its step declares, so no
+    /// later step may read it.
+    fn drop_step_output(&self, _run_id: &str, _row: &SavedRow) {}
+
     /// Executes one seat of an Engine 10 multi-seat review step (`StepDirective.seats`) with
     /// strict cross-provider author exclusion: no seat may use a provider that produced the
     /// work in this run; a seat that cannot be filled that way returns

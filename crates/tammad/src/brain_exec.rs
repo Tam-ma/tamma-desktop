@@ -1042,16 +1042,27 @@ Return a JSON object with:
                         let scratch_for_step = w
                             .run_scratch_dir(&wf.workflow_id)
                             .unwrap_or_else(|| cwd.clone());
-                        let text_to_keep = match self.maybe_materialize_step_result(
-                            &raw_text,
-                            !permissions.write
-                                && !matrix_mutates_tree
-                                && !extra.names_worktree_files,
-                            &scratch_for_step,
-                            Some(&cwd),
-                            &d.stage_id,
-                            d.step_seq,
-                        ) {
+                        // An empty `summary` the step declares goes to the driver as it is, which
+                        // asks for a corrected reply or fails the step's output.
+                        let empty_summary =
+                            tamma_brain_client::step_output::declared_summary_is_empty(
+                                d, &raw_text,
+                            );
+                        let materialized = if empty_summary {
+                            Ok(None)
+                        } else {
+                            self.maybe_materialize_step_result(
+                                &raw_text,
+                                !permissions.write
+                                    && !matrix_mutates_tree
+                                    && !extra.names_worktree_files,
+                                &scratch_for_step,
+                                Some(&cwd),
+                                &d.stage_id,
+                                d.step_seq,
+                            )
+                        };
+                        let text_to_keep = match materialized {
                             Ok(Some(normalized)) => normalized,
                             Ok(None) => raw_text.into_owned(),
                             Err(err) => {
@@ -2592,6 +2603,15 @@ impl ExactCallExecutor for DaemonExecutor {
             return tamma_brain_client::LocalStageOutput::Truncated;
         }
         tamma_brain_client::LocalStageOutput::Present(step.text)
+    }
+
+    fn drop_step_output(&self, run_id: &str, row: &tamma_brain_client::SavedRow) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        if let Err(e) = w.drop_cloud_output(wf, run_id, &step_row(row)) {
+            tracing::warn!(error = %e, stage = %row.stage_id, "could not drop a step's invalid output");
+        }
     }
 
     fn local_stage_output(

@@ -363,6 +363,21 @@ impl Workflows {
         })
     }
 
+    /// Drops the output saved as `row` in `run_id`: what it holds is not what its step declares.
+    pub fn drop_cloud_output(&self, wf: &WorkflowRow, run_id: &str, row: &StepRow) -> Result<()> {
+        self.tx(|tx| {
+            let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let before = steps.len();
+            steps.retain(|s| !row.is(run_id, s));
+            if steps.len() == before {
+                return Ok(());
+            }
+            inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
+        })
+    }
+
     /// Keeps, next to the run's saved outputs, that hash `name` in `run_id` is of the output
     /// saved as `row` (engine 8 `hash.lock`), so a `match` step or a gate's `binds` finds it
     /// after a restart. A later lock of the same name in the same run replaces the earlier one.

@@ -664,3 +664,42 @@ async fn a_report_that_stays_invalid_stops_the_steps_later_calls() {
         assert_eq!(receipts[0]["report"], good, "{receipts:?}");
     }
 }
+
+/// A field that can never work stops the step before any call: a name the saved result has for
+/// itself, one name in both places, and caps larger than what is kept of a step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declaration_that_can_never_work_runs_nothing() {
+    let mut large = serde_json::Map::new();
+    for i in 0..7 {
+        large.insert(format!("f{i}"), json!({"max_chars": 10_000}));
+    }
+    for (case, output) in [
+        (
+            "a local result field",
+            json!({"local": {"files": {"max_items": 3}}}),
+        ),
+        (
+            "a reported status",
+            json!({"report": {"status": {"enum": ["done"]}}}),
+        ),
+        (
+            "a reported summary",
+            json!({"report": {"summary": {"enum": ["ok"]}}}),
+        ),
+        (
+            "one name in both",
+            json!({"report": {"kind": {"bool": true}}, "local": {"kind": {"max_chars": 3}}}),
+        ),
+        ("caps that cannot be kept", json!({"local": large})),
+    ] {
+        let exec = Scripted::replying(&[]);
+        let (result, receipts) = run(one_step(json!({"output": output})), exec.clone()).await;
+        assert_eq!(*exec.calls.lock().unwrap(), 0, "{case}: no call ran");
+        assert_eq!(receipts[0]["status"], "failed", "{case}: {receipts:?}");
+        assert_eq!(
+            receipts[0]["notes"], "output_invalid",
+            "{case}: {receipts:?}"
+        );
+        assert_ne!(result["status"], "completed", "{case}: {result}");
+    }
+}

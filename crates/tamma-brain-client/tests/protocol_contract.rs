@@ -155,7 +155,7 @@ fn every_step_example_optional_fields_round_trip_on_step_directive() {
 #[test]
 fn every_step_output_and_hash_example_parses_for_the_driver() {
     use tamma_brain_client::step_output::{
-        declares_local_lists, FieldType, HashRule, OutputContract,
+        declared_local_list, FieldType, HashRule, OutputContract,
     };
     let f = load_fixture();
     let (mut outputs, mut local_lists, mut locks, mut matches) = (0, 0, 0, 0);
@@ -171,7 +171,7 @@ fn every_step_output_and_hash_example_parses_for_the_driver() {
         d.hash = raw_step.get("hash").cloned();
         // The driver refuses a step with `output.local.sections` or `.documents` before it
         // reads the rest (it cannot check them); what is left of the example must still parse.
-        if declares_local_lists(&d) {
+        if declared_local_list(&d).is_some() {
             local_lists += 1;
             let local = d.output.as_mut().unwrap()["local"].as_object_mut().unwrap();
             local.retain(|name, _| !matches!(name.as_str(), "sections" | "documents"));
