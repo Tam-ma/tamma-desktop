@@ -645,3 +645,113 @@ async fn a_source_file_with_a_weakened_inline_test_is_refused_and_left_alone() {
     assert_eq!(status_and_note(&r.git_action("commit")), REFUSED);
     assert_eq!(status_and_note(&r.verify()), REFUSED);
 }
+
+const GIT_FAILED: Option<&str> = Some("git_action.failed");
+
+/// What makes Tamma's guarded git refuse the run's worktree while its base can still be read.
+fn refuse_guarded_git(r: &Run, how: &str) {
+    match how {
+        // As husky does on a first `npm install`.
+        "hooks" => {
+            git(&r.repo, &["config", "core.hooksPath", ".husky/_"]);
+        }
+        "grafts" => {
+            let head = git(&r.repo, &["rev-parse", "HEAD"]);
+            std::fs::create_dir_all(r.repo.join(".git/info")).unwrap();
+            std::fs::write(r.repo.join(".git/info/grafts"), head).unwrap();
+        }
+        // Git then takes the worktree for a folder outside its own files, and lists none.
+        "work tree" => {
+            let parent = r.wt.parent().unwrap().to_string_lossy().into_owned();
+            git(&r.repo, &["config", "extensions.worktreeConfig", "true"]);
+            git(&r.wt, &["config", "--worktree", "core.worktree", &parent]);
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// With a protected git setting changed in the middle of a run, clean steps go on and a weakened
+/// test is still refused. No copy can be kept, so it is left for the agent to undo, and nothing
+/// can be committed until the setting is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_git_setting_neither_blocks_clean_steps_nor_hides_a_test_edit() {
+    for how in ["hooks", "grafts"] {
+        let r = run().await;
+        refuse_guarded_git(&r, how);
+        assert_eq!(status_and_note(&r.edits_app()), DONE, "{how}");
+        assert_eq!(status_and_note(&r.verify()), DONE, "{how}");
+        assert_eq!(
+            status_and_note(&r.git_action("commit")),
+            (CallStatus::Failed, GIT_FAILED),
+            "{how}"
+        );
+
+        let weaken = |wt: &Path| std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+        assert_eq!(status_and_note(&r.write_step(weaken)), REFUSED, "{how}");
+        assert_eq!(r.test_on_disk(), WEAKENED_TEST, "{how}: nothing is written");
+        assert!(r.kept_copies(TEST_FILE).is_empty(), "{how}");
+        let told = r.exec.delivery.lock().unwrap().refused_tests.clone();
+        assert!(
+            told.is_some_and(|note| note.contains("until you undo the test change yourself")),
+            "{how}"
+        );
+        assert_eq!(status_and_note(&r.verify()), REFUSED, "{how}");
+        assert_eq!(status_and_note(&r.git_action("commit")), REFUSED, "{how}");
+
+        let undone = r.write_step(|wt| std::fs::write(wt.join(TEST_FILE), BASE_TEST).unwrap());
+        assert_eq!(status_and_note(&undone), DONE, "{how}");
+        assert_eq!(status_and_note(&r.verify()), DONE, "{how}");
+    }
+}
+
+/// A work tree setting that makes a plain `ls-tree` list no file does not make the project look
+/// like it has no tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_work_tree_setting_does_not_hide_a_test_edit() {
+    let r = run().await;
+    refuse_guarded_git(&r, "work tree");
+    let base = git(&r.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(&r.wt, &["ls-tree", "-r", base.trim()]),
+        "",
+        "setup: a plain read lists nothing"
+    );
+    let weaken = |wt: &Path| std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    assert_eq!(status_and_note(&r.write_step(weaken)), REFUSED);
+    assert_eq!(status_and_note(&r.verify()), REFUSED);
+}
+
+/// Once the setting is back, the refused edit is put back and the run can commit again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_edit_is_put_back_once_the_git_setting_is() {
+    let r = run().await;
+    refuse_guarded_git(&r, "hooks");
+    let weaken = |wt: &Path| std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    assert_eq!(status_and_note(&r.write_step(weaken)), REFUSED);
+    git(&r.repo, &["config", "--unset", "core.hooksPath"]);
+    assert_eq!(status_and_note(&r.git_action("commit")), REFUSED);
+    assert_eq!(r.test_on_disk(), BASE_TEST);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(r.delivered_test(), BASE_TEST);
+}
+
+/// A worktree whose `.git` leads to another repository cannot be compared at all. Every step is
+/// blocked, and not as a missing base: the base is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worktree_that_cannot_be_read_is_blocked_with_its_base_known() {
+    let r = run().await;
+    let other = tempfile::tempdir().unwrap();
+    git(other.path(), &["init", "-q"]);
+    std::fs::write(
+        r.wt.join(".git"),
+        format!("gitdir: {}\n", other.path().join(".git").display()),
+    )
+    .unwrap();
+    for out in [
+        r.write_step(|_| panic!("no turn is spent")),
+        r.git_action("commit"),
+        r.verify(),
+    ] {
+        assert_eq!(status_and_note(&out), (CallStatus::Blocked, GIT_FAILED));
+    }
+}

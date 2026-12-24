@@ -15,6 +15,11 @@
 //! worktree was kept as a pinned checkpoint. A Rust source file that holds its tests beside
 //! product code is left as it is, still refused: putting it back would undo the product code.
 //!
+//! **When the worktree's protected git settings changed** since it was made (a first `npm install`
+//! with husky sets `core.hooksPath`), Tamma's guarded git refuses it. The files on disk are still
+//! compared, by reading objects only ([`tamma_git::Workspace::comparison_git`]). Nothing can be
+//! kept or committed then, so a refused edit stays where it is for the agent to undo.
+//!
 //! The comparison and the restore are the coding runs' own (`devruns::tracked_guard`). Nothing here
 //! goes to the server: the caller sends a closed code, and names stay on this computer.
 
@@ -39,8 +44,11 @@ pub enum TestsBase {
     Unmanaged,
     /// The recorded base commit.
     Commit(String),
-    /// Worktrees are managed, and no recorded base can be read. The text stays here.
+    /// Worktrees are managed, and there is no recorded base, or its commit is gone. The text
+    /// stays here.
     Missing(String),
+    /// The worktree has a record, and it could not be compared with it. The text stays here.
+    Unreadable(String),
 }
 
 /// What [`Workflows::guard_cloud_tests`] found.
@@ -112,6 +120,16 @@ struct Compared<'a> {
     git: tamma_git::Git,
     root: std::path::PathBuf,
     base: String,
+    /// Whether `git` is the guarded one. If not, it may only read objects by id.
+    guarded: bool,
+}
+
+/// Why there is nothing to compare with.
+enum NoCompare {
+    /// See [`TestsBase::Missing`].
+    Missing(String),
+    /// See [`TestsBase::Unreadable`].
+    Unreadable(String),
 }
 
 /// A test change the coding run's review approved: the file's content (`None`: deleted), and the
@@ -124,7 +142,8 @@ impl Workflows {
         match self.compared(wf) {
             Ok(Some(c)) => TestsBase::Commit(c.base),
             Ok(None) => TestsBase::Unmanaged,
-            Err(why) => TestsBase::Missing(why),
+            Err(NoCompare::Missing(why)) => TestsBase::Missing(why),
+            Err(NoCompare::Unreadable(why)) => TestsBase::Unreadable(why),
         }
     }
 
@@ -134,22 +153,24 @@ impl Workflows {
         let c = match self.compared(wf) {
             Ok(Some(c)) => c,
             Ok(None) => return TestGuard::Unmanaged,
-            Err(why) => return TestGuard::NoBase(why),
+            Err(NoCompare::Missing(why)) => return TestGuard::NoBase(why),
+            Err(NoCompare::Unreadable(why)) => return TestGuard::Unavailable(why),
         };
         let approved = match self.approved_tests(wf) {
             Ok(a) => a,
             Err(e) => return TestGuard::Unavailable(e.to_string()),
         };
         // An earlier guard that stopped halfway left its checkpoint open, and an open one
-        // refuses every later commit.
+        // refuses every later commit. Without the guarded git there is no commit, and the
+        // next guard that has it ends the checkpoint.
         for cp in c.ws.checkpoints(&c.rec.worktree_id) {
-            if cp.after.is_none() && cp.turn_id.starts_with(KEPT_TURN) {
+            if c.guarded && cp.after.is_none() && cp.turn_id.starts_with(KEPT_TURN) {
                 if let Err(e) = c.ws.checkpoint_end(&cp.checkpoint_id) {
                     return TestGuard::Unavailable(e.to_string());
                 }
             }
         }
-        let tree = self.cloud_checkout_tree(wf);
+        let tree = c.guarded.then(|| self.cloud_checkout_tree(wf)).flatten();
         let found = match find(&c, &approved, tree.as_deref()) {
             Ok(f) => f,
             Err(why) => return TestGuard::Unavailable(why),
@@ -160,26 +181,29 @@ impl Workflows {
         TestGuard::Refused(put_back(&c, wf, &found))
     }
 
-    fn compared(&self, wf: &WorkflowRow) -> std::result::Result<Option<Compared<'_>>, String> {
+    fn compared(&self, wf: &WorkflowRow) -> std::result::Result<Option<Compared<'_>>, NoCompare> {
         let Some(ws) = self.cfg.ports.workspace.as_ref() else {
             return Ok(None);
         };
         let rec = existing_checkout(ws, wf)
-            .map_err(|e| e.to_string())?
-            .ok_or("this run has no recorded worktree")?;
-        let root = ws
-            .active_path(&rec.worktree_id)
-            .map_err(|e| e.to_string())?;
-        let git = ws.guarded_git(&rec).map_err(|e| e.to_string())?;
-        let base = ws.effective_base(&rec).map_err(|e| e.to_string())?;
-        let readable = tamma_git::runner::is_full_oid(&base)
+            .map_err(|e| NoCompare::Missing(e.to_string()))?
+            .ok_or_else(|| NoCompare::Missing("this run has no recorded worktree".into()))?;
+        // From here the run has a recorded base: a read that fails does not mean there is none.
+        let unreadable = |e: tamma_git::GitError| NoCompare::Unreadable(e.to_string());
+        let root = ws.active_path(&rec.worktree_id).map_err(unreadable)?;
+        let (git, guarded) = ws.comparison_git(&rec).map_err(unreadable)?;
+        let base = ws.effective_base(&rec).map_err(unreadable)?;
+        let there = tamma_git::runner::is_full_oid(&base)
             && git
                 .cmd(&root)
                 .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
                 .run_allow_fail()
-                .is_ok_and(|out| out.success());
-        if !readable {
-            return Err("the recorded base commit of this run's worktree cannot be read".into());
+                .map_err(unreadable)?
+                .success();
+        if !there {
+            return Err(NoCompare::Missing(
+                "the recorded base commit of this run's worktree is not in the repository".into(),
+            ));
         }
         Ok(Some(Compared {
             ws,
@@ -187,6 +211,7 @@ impl Workflows {
             git,
             root,
             base,
+            guarded,
         }))
     }
 
@@ -311,7 +336,8 @@ fn put_back(c: &Compared<'_>, wf: &WorkflowRow, found: &Found) -> RefusedTests {
         .iter()
         .cloned()
         .partition(|p| trusted::is_test_path(p) || !p.ends_with(".rs"));
-    let kept = (!mine.is_empty())
+    // Without the guarded git no copy can be made and nothing may be written.
+    let kept = (c.guarded && !mine.is_empty())
         .then(|| keep(c, wf, found, &mine))
         .flatten();
     if kept.is_none() {

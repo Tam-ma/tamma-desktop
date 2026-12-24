@@ -274,6 +274,50 @@ fn the_effective_base_is_the_recorded_sync_never_head() {
     assert_eq!(base(&ws), started);
 }
 
+/// A protected git setting that changed after the worktree was made (husky's first install), or
+/// grafts, refuse the guarded git and not the base. Another git folder refuses both.
+#[test]
+fn the_effective_base_is_read_when_the_guarded_git_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _bare) = init_repo_with_origin(tmp.path());
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-base-unguarded".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert!(ws.comparison_git(&rec).unwrap().1);
+
+    git(&repo, &["config", "core.hooksPath", ".husky/_"]);
+    assert!(ws.guarded_git(&rec).is_err());
+    assert!(!ws.comparison_git(&rec).unwrap().1);
+    assert_eq!(ws.effective_base(&rec).unwrap(), rec.resolved_base_oid);
+    git(&repo, &["config", "--unset", "core.hooksPath"]);
+    assert!(ws.guarded_git(&rec).is_ok());
+
+    let grafts = repo.join(".git/info/grafts");
+    std::fs::create_dir_all(grafts.parent().unwrap()).unwrap();
+    std::fs::write(&grafts, format!("{}\n", rec.resolved_base_oid)).unwrap();
+    assert!(ws.guarded_git(&rec).is_err());
+    assert_eq!(ws.effective_base(&rec).unwrap(), rec.resolved_base_oid);
+    std::fs::remove_file(&grafts).unwrap();
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    std::fs::write(
+        rec.worktree_path.join(".git"),
+        format!("gitdir: {}\n", other.join(".git").display()),
+    )
+    .unwrap();
+    assert!(ws.comparison_git(&rec).is_err());
+    assert!(ws.effective_base(&rec).is_err());
+}
+
 /// A merge that stopped on a conflict brought nothing in.
 #[test]
 fn a_sync_that_conflicts_does_not_move_the_effective_base() {

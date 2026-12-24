@@ -184,9 +184,10 @@ impl Workspace {
     /// commit a sync brought in, else the commit the worktree was made from. Only what Tamma
     /// recorded counts, never `HEAD`, which an agent moves with a commit, an amend, a reset or
     /// another branch. A synced commit `HEAD` no longer holds (the merge failed, or the branch
-    /// was reset before it) does not count.
+    /// was reset before it) does not count. Read with [`Self::comparison_git`], so a changed git
+    /// setting does not hide it.
     pub fn effective_base(&self, rec: &WorktreeRecord) -> Result<String> {
-        let git = self.guarded_git(rec)?;
+        let (git, _) = self.comparison_git(rec)?;
         let wt = &rec.worktree_path;
         if let Some(head) = git.head(wt)? {
             for synced in rec.synced_base_oids.iter().rev() {

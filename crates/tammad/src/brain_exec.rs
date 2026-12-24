@@ -271,6 +271,12 @@ fn no_base_commit(why: String) -> CallOutcome {
     CallOutcome::blocked_with_detail(NO_BASE_COMMIT, why)
 }
 
+/// The run has a recorded base, and its tests could not be compared with it: git could not
+/// read the worktree. Blocked like a change whose diff cannot be read.
+fn tests_not_compared(why: String) -> CallOutcome {
+    CallOutcome::blocked_with_detail("git_action.failed", why)
+}
+
 /// The run's existing tests are as its recorded base holds them, or as approved.
 struct GuardedTests {
     base: String,
@@ -528,12 +534,7 @@ impl DaemonExecutor {
                 }
             }
             TestGuard::NoBase(why) => no_base_commit(why),
-            TestGuard::Unavailable(why) => CallOutcome {
-                status: CallStatus::Failed,
-                note: Some("worktree_floors.unavailable".into()),
-                local_detail: Some(why),
-                ..Default::default()
-            },
+            TestGuard::Unavailable(why) => tests_not_compared(why),
         };
         tracing::warn!(
             stage = %stage_id,
@@ -627,8 +628,10 @@ impl DaemonExecutor {
         // The base this turn's test edits are compared with is known before the turn is spent.
         if permissions.write && self.worktree.get().is_some() {
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
-                if let TestsBase::Missing(why) = w.cloud_tests_base(wf) {
-                    return no_base_commit(why);
+                match w.cloud_tests_base(wf) {
+                    TestsBase::Missing(why) => return no_base_commit(why),
+                    TestsBase::Unreadable(why) => return tests_not_compared(why),
+                    TestsBase::Unmanaged | TestsBase::Commit(_) => {}
                 }
             }
         }

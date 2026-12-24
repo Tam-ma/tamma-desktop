@@ -1644,6 +1644,29 @@ impl Workspace {
         Ok(git.with_defaults(self.no_hooks_option()?))
     }
 
+    /// The git to compare a managed worktree with its base, and whether it is
+    /// [`Self::guarded_git`]. When that refuses (a protected setting changed since the worktree
+    /// was made, as a first `npm install` with husky does, or there are grafts), it is one that
+    /// may only read objects by id. Fails when the worktree's git folders are not the ones it
+    /// was made with.
+    pub fn comparison_git(&self, rec: &WorktreeRecord) -> Result<(Git, bool)> {
+        let refused = match self.guarded_git(rec) {
+            Ok(git) => return Ok((git, true)),
+            Err(e) => e,
+        };
+        let recorded = self.read(|m| m.repo_states.get(&rec.worktree_id).cloned());
+        let git = crate::repo_guard::object_reader(
+            &self.git,
+            &rec.worktree_path,
+            rec.repo_common_dir.parent(),
+            recorded.as_ref(),
+            &self.empty_hooks_dir()?.join("no-grafts"),
+        )?
+        .with_defaults(self.no_hooks_option()?);
+        tracing::warn!(error = %refused, "comparing a worktree with its base by object reads only");
+        Ok((git, false))
+    }
+
     /// `-c core.hooksPath=<an empty folder Tamma owns>`: no hook runs.
     pub(crate) fn no_hooks_option(&self) -> Result<[std::ffi::OsString; 2]> {
         let mut v = std::ffi::OsString::from("core.hooksPath=");

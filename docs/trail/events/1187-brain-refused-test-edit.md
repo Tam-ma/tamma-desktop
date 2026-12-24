@@ -28,7 +28,7 @@ Fixes #1176 for 0.1.72, stacked on #1158.
 
 ## Open
 - #1177: local coding runs still miss a weakened test that is already committed. `effective_base` is public for that fix.
-- The comparison reads through `Workspace::guarded_git`. When that is refused (a guarded git setting changed since the worktree was made, or `info/grafts` is not empty), every writing turn and verify is blocked with `no_base_commit` until the setting is put back.
+- `Workspace::guarded_git` is refused when a guarded git setting changed since the worktree was made (husky's first install sets `core.hooksPath`), or `info/grafts` is not empty. The guard then compares by object reads only (`Workspace::comparison_git`): clean turns and verify go on, a refused edit is left for the agent to undo, and commit still fails until the setting is put back. A worktree that cannot be read at all is blocked with `git_action.failed`; `no_base_commit` means the base is missing.
 - A kept `verified` state from a version without this guard would be delivered unguarded, so this goes to main before #1094.
 - An agent's own commit of a weakened test stays in the branch history under the delivered commit.
 - A `.rs` file with product code beside its tests is refused and not put back.
