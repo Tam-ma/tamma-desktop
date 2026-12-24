@@ -1307,3 +1307,53 @@ fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_th
         .collect();
     assert_eq!(parts, [("cd", "fs.read"), ("cat", "fs.read")]);
 }
+
+/// Git for Windows' system configs are found from `PATH`, `%ProgramFiles%` and `%ProgramData%`
+/// without running git. Injected values and real folders, so this runs on any OS.
+#[test]
+fn windows_system_git_config_paths_come_from_the_environment() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    let make_git = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("git.exe"), b"").unwrap();
+    };
+    // Three installs, reached by each folder Git for Windows puts on `PATH`.
+    make_git(&r.join("a/cmd"));
+    make_git(&r.join("b/bin"));
+    make_git(&r.join("c/mingw64/bin"));
+    // A `bin` folder without git, and a folder with git that is not an install layout.
+    std::fs::create_dir_all(r.join("tools/bin")).unwrap();
+    make_git(&r.join("d/other"));
+    let path = std::env::join_paths([
+        r.join("tools/bin"),
+        r.join("a/cmd"),
+        r.join("b/bin"),
+        r.join("c/mingw64/bin"),
+        r.join("d/other"),
+        r.join("a/cmd"),
+    ])
+    .unwrap();
+    let env = |k: &str| -> Option<OsString> {
+        match k {
+            "PATH" => Some(path.clone()),
+            "ProgramFiles" => Some(r.join("pf").into_os_string()),
+            "ProgramData" => Some(r.join("pd").into_os_string()),
+            _ => None,
+        }
+    };
+    let got = super::windows_system_git_config_paths(env);
+    let want: Vec<PathBuf> = vec![
+        r.join("a").join("etc").join("gitconfig"),
+        r.join("b").join("etc").join("gitconfig"),
+        r.join("c").join("etc").join("gitconfig"),
+        r.join("pf").join("Git").join("etc").join("gitconfig"),
+        r.join("pd").join("Git").join("config"),
+    ];
+    assert_eq!(got, want);
+
+    // Nothing set: nothing to read.
+    assert!(super::windows_system_git_config_paths(|_| None).is_empty());
+}

@@ -7290,14 +7290,21 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
     if super::host_disk::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
         match env_path("GIT_CONFIG_SYSTEM") {
             Some(s) => files.push(s),
-            None => files.extend(
-                [
-                    "/etc/gitconfig",
-                    "/usr/local/etc/gitconfig",
-                    "/opt/homebrew/etc/gitconfig",
-                ]
-                .map(PathBuf::from),
-            ),
+            None => {
+                files.extend(
+                    [
+                        "/etc/gitconfig",
+                        "/usr/local/etc/gitconfig",
+                        "/opt/homebrew/etc/gitconfig",
+                    ]
+                    .map(PathBuf::from),
+                );
+                if cfg!(windows) {
+                    files.extend(windows_system_git_config_paths(|k| {
+                        super::host_disk::var_os(k)
+                    }));
+                }
+            }
         }
     }
     files.iter().any(|f| match super::host_disk::read(f) {
@@ -17758,6 +17765,56 @@ fn parse_git_config_into(
 }
 
 /// System gitconfig paths inspected for `url.<base>.insteadOf` / `pushInsteadOf` rewrites (L6).
+/// Git for Windows' system-wide configs, found from the environment without running git:
+/// - `<install>\etc\gitconfig`, git's system config. `<install>` is the folder holding a
+///   `git.exe` on `PATH` (`<install>\cmd`, `<install>\bin` or `<install>\mingw64\bin`), and
+///   `%ProgramFiles%\Git` (the default install) as well, in case git is not on this `PATH`.
+/// - `%ProgramData%\Git\config`, which Git for Windows reads before the system config.
+///
+/// Running `git --exec-path` would name the install exactly, but the matcher never starts git
+/// while it classifies; a `git.exe` on `PATH` is the one a command's `git` runs. A file that
+/// does not exist is skipped by the readers, as git skips it.
+fn windows_system_git_config_paths(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let mut installs: Vec<PathBuf> = Vec::new();
+    if let Some(path) = var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if !super::host_disk::is_file(dir.join("git.exe")) {
+                continue;
+            }
+            let name = |p: &Path| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            };
+            let parent = dir.parent();
+            let install = match name(&dir).as_deref() {
+                Some("cmd") => parent,
+                Some("bin") if parent.and_then(name).as_deref() == Some("mingw64") => {
+                    parent.and_then(Path::parent)
+                }
+                Some("bin") => parent,
+                _ => None,
+            };
+            if let Some(install) = install {
+                installs.push(install.to_path_buf());
+            }
+        }
+    }
+    if let Some(pf) = var("ProgramFiles").filter(|v| !v.is_empty()) {
+        installs.push(PathBuf::from(pf).join("Git"));
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for install in installs {
+        let cfg = install.join("etc").join("gitconfig");
+        if !out.contains(&cfg) {
+            out.push(cfg);
+        }
+    }
+    if let Some(pd) = var("ProgramData").filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(pd).join("Git").join("config"));
+    }
+    out
+}
+
 const SYSTEM_GIT_CONFIG_PATHS: &[&str] = &[
     "/etc/gitconfig",
     "/opt/homebrew/etc/gitconfig",
@@ -17852,6 +17909,11 @@ fn load_global_git_url_rules(
         if !no_system {
             for p in SYSTEM_GIT_CONFIG_PATHS {
                 paths.push((PathBuf::from(p), false));
+            }
+            if cfg!(windows) {
+                for p in windows_system_git_config_paths(|k| super::host_disk::var_os(k)) {
+                    paths.push((p, false));
+                }
             }
         }
     }
