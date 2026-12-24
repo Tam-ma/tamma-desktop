@@ -14,7 +14,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - The floors ran only on a turn that changed the worktree, so a retry that changed nothing passed, and the run completed with the weakened test.
 - Now:
   - every editing turn runs the existing-test guard against the pre-run baseline;
-  - a refused edit is put back, as the native path already did, after a copy of it is kept in git. A file that holds product code beside its tests is named and left as it is, and stays refused until its tests are as they were, so the run's product change in it is never lost;
+  - a refused edit is put back, as the native path already did, after a copy of it is kept in git. A file that holds product code beside its tests is named and left as it is, and stays refused until its tests are as they were, so the run's product change in it is never lost (the staged and one-session paths, as on main, still put such a file back whole: #1179);
   - `verify_gate` runs the same guard before it reuses a cached pass.
 - The same hole held for `new_tests_pass_on_base`: a retry that changed nothing passed, and verify never ran the new tests on the base.
   - Now `verify_gate` also runs the tests the run added since it started on the base, before the cache.
