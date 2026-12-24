@@ -20271,6 +20271,9 @@ fn load_global_git_url_rules(
         }
         if !rules.failed_closed && git_config_includes_writable(&includes, ctx) {
             rules.failed_closed = true;
+            if walk_deadline.passed() {
+                ctx.note_out_of_time(OutOfTime::GitConfigRead);
+            }
         }
     }
 
@@ -20357,6 +20360,9 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
     }
     if !cfg.failed_closed && git_config_includes_writable(&includes, ctx) {
         cfg.failed_closed = true;
+        if walk_deadline.passed() {
+            ctx.note_out_of_time(OutOfTime::GitConfigRead);
+        }
     }
 
     if let Ok(mut s) = ctx.eval_state.lock() {
@@ -26790,6 +26796,53 @@ mod out_of_time_tests {
         let ctx = tripping_after(&root, 1);
         assert!(load_global_git_url_rules(&env, &repo, &ctx).failed_closed);
         assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn placing_the_includes_of_a_config_says_time_ran_out() {
+        let (_tmp, root) = repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = tamma_core::paths::canonicalize(elsewhere.path()).unwrap();
+        let include = format!(
+            "[include]\n\tpath = {}/missing.inc\n",
+            elsewhere.display().to_string().replace('\\', "/")
+        );
+        let global = elsewhere.join("global.gitconfig");
+        std::fs::write(&global, &include).unwrap();
+        let config = root.join(".git/config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + &include).unwrap();
+        let env = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string()),
+        ];
+        let load_global = |ctx: &MatchContext| {
+            let repo = resolve_git_repo_for_dir(&root, ctx).unwrap();
+            load_global_git_url_rules(&env, &repo, ctx).failed_closed
+        };
+        let load_repo = |ctx: &MatchContext| {
+            let repo = resolve_git_repo_for_dir(&root, ctx).unwrap();
+            load_repo_git_config_remotes(&repo, ctx).failed_closed
+        };
+        type Load<'a> = &'a dyn Fn(&MatchContext) -> bool;
+        for (what, load) in [("global", &load_global as Load), ("repo", &load_repo)] {
+            let ctx = tripping_after(&root, 1000);
+            assert!(!load(&ctx), "{what}: with time");
+            assert_eq!(ctx.out_of_time(), None, "{what}: with time");
+            // Checks: on entry, at physical and logical line 0, on reading the include, then
+            // while finding where the include is.
+            let all = checks_made(&ctx, 1000);
+            assert!(all > 5, "{what}: {all} checks");
+            for checks in 4..all {
+                let ctx = tripping_after(&root, checks);
+                assert!(load(&ctx), "{what}: {checks} of {all} checks");
+                assert_eq!(
+                    ctx.out_of_time(),
+                    Some(OutOfTime::GitConfigRead),
+                    "{what}: {checks} of {all} checks"
+                );
+            }
+        }
     }
 
     #[test]

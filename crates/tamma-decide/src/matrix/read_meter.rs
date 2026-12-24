@@ -19,7 +19,9 @@ pub struct Reads {
     /// How many directories a walker or glob expansion listed.
     pub dirs_listed: usize,
     /// How many looks at the disk [`super::host_disk`] took, of any kind, found or not: the
-    /// same number on every platform, where the time each takes is not.
+    /// same number on every platform, where the time each takes is not. A canonicalize counts even
+    /// when an open [`tamma_core::paths::DiskScope`] answers it from its cache, so for a live
+    /// approval, which opens one, this is more than what reaches the disk.
     pub disk_calls: usize,
 }
 

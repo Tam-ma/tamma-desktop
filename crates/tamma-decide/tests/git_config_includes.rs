@@ -350,10 +350,14 @@ fn include_paths_count_toward_the_entry_cap() {
         body.push_str(&format!("\tpath = missing-{i}.inc\n"));
     }
     g.write(".gitconfig", &body);
-    assert_eq!(
-        g.fetch_level(),
-        ("git.fetch".to_owned(), 3),
-        "9,990 include paths"
+    let (level, reads) = measure_reads(|| g.fetch_level());
+    assert_eq!(level, ("git.fetch".to_owned(), 3), "9,990 include paths");
+    // Two looks for each include, each of the three times the config is judged, and a few for the
+    // rest: a bound on the work that holds on a slow machine too (#1121).
+    assert!(
+        reads.disk_calls <= 61_000,
+        "9,990 include paths took {} looks at the disk",
+        reads.disk_calls
     );
 }
 
