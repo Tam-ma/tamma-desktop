@@ -325,11 +325,28 @@ pub(crate) fn snapshot_baseline_files(
     root: &Path,
     paths: &[String],
 ) -> (Vec<(String, Option<String>)>, bool) {
+    let (out, unreadable) = snapshot_baseline_files_listing(git, root, paths);
+    (out, !unreadable.is_empty())
+}
+
+/// [`snapshot_baseline_files`], with the paths that could not be kept in place of the flag. A
+/// path under something that is not a folder (a tracked folder the person replaced with a file
+/// or a symbolic link) is missing, not unreadable: nothing can be there, and nothing is ever read
+/// or written through it ([`trusted::contained_file`] refuses it).
+pub(crate) fn snapshot_baseline_files_listing(
+    git: &tamma_git::Git,
+    root: &Path,
+    paths: &[String],
+) -> (Vec<(String, Option<String>)>, Vec<String>) {
     let mut out = Vec::with_capacity(paths.len());
-    let mut incomplete = false;
+    let mut unreadable = Vec::new();
     for path in paths {
         let Some(full) = trusted::contained_file(root, path) else {
-            incomplete = true;
+            if trusted::under_a_non_folder(root, path) {
+                out.push((path.clone(), None));
+            } else {
+                unreadable.push(path.clone());
+            }
             continue;
         };
         match std::fs::symlink_metadata(&full) {
@@ -344,7 +361,7 @@ pub(crate) fn snapshot_baseline_files(
                     ));
                 }
                 Err(_) => {
-                    incomplete = true;
+                    unreadable.push(path.clone());
                 }
             },
             Ok(meta) if meta.is_file() => {
@@ -358,13 +375,13 @@ pub(crate) fn snapshot_baseline_files(
                     Some(o) => {
                         let oid = String::from_utf8_lossy(&o.stdout).trim().to_owned();
                         if oid.is_empty() {
-                            incomplete = true;
+                            unreadable.push(path.clone());
                         } else {
                             out.push((path.clone(), Some(oid)));
                         }
                     }
                     None => {
-                        incomplete = true;
+                        unreadable.push(path.clone());
                     }
                 }
             }
@@ -373,11 +390,11 @@ pub(crate) fn snapshot_baseline_files(
                 out.push((path.clone(), None));
             }
             Err(_) => {
-                incomplete = true;
+                unreadable.push(path.clone());
             }
         }
     }
-    (out, incomplete)
+    (out, unreadable)
 }
 
 /// Reads the baseline entry for `path`, preferring the pre-run working-tree snapshot (`snapshot`)

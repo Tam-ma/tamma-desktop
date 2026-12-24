@@ -2039,6 +2039,26 @@ pub fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// Whether an existing folder of `path` below `root` is not a real folder (a file or a symbolic
+/// link in a folder's place): then the file cannot be there, and it is never read or written
+/// through it ([`contained_file`] refuses it).
+pub fn under_a_non_folder(root: &Path, path: &str) -> bool {
+    if !snapshot_path_ok(path) {
+        return false;
+    }
+    let parts: Vec<_> = Path::new(path).components().collect();
+    let mut dir = root.to_path_buf();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// `root.join(path)` when it stays inside the worktree on disk: a relative path of plain
 /// components whose existing folders between `root` and the file are real folders (no symlink,
 /// canonically inside `root`). Folders that do not exist yet are fine; the file itself may be a

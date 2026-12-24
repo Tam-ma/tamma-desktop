@@ -200,14 +200,14 @@ pub(crate) struct ExistingTestEdits {
 pub(crate) fn existing_tests_floor(
     check: &FloorCheck<'_>,
 ) -> std::result::Result<Option<ExistingTestEdits>, String> {
-    if check.tracked_test_files.is_empty() {
-        return Ok(None);
-    }
     // A file could not be recorded when the run started, and it may be any of the tests: they
     // cannot be told from what they were, so the check cannot run (#1158 review 3). It never
-    // falls back to skipping them.
+    // falls back to skipping them, even when no test is listed: the list may be what failed.
     if check.base_tracked_snapshot_incomplete {
         return Err(SNAPSHOT_INCOMPLETE.into());
+    }
+    if check.tracked_test_files.is_empty() {
+        return Ok(None);
     }
     let edits = tracked_guard::find_base_tracked_edits(
         check.git,
@@ -512,6 +512,14 @@ mod tests {
         assert!(existing_tests_floor(&check(true)).is_err());
         let complete = existing_tests_floor(&check(false)).unwrap();
         assert_eq!(complete.map(|e| e.files), Some(test.clone()));
+        // #1158 re-check F4: nor when no test is listed, since the list may be what failed;
+        // a complete record with none listed has nothing to check.
+        let none_listed = |incomplete: bool| FloorCheck {
+            tracked_test_files: &[],
+            ..check(incomplete)
+        };
+        assert!(existing_tests_floor(&none_listed(true)).is_err());
+        assert!(existing_tests_floor(&none_listed(false)).unwrap().is_none());
     }
 
     #[test]
