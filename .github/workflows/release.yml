@@ -344,9 +344,20 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The packaged tammad of this release against the live flow store (live-store-smoke.yml):
+  # no release is published that cannot take the store's prompts and flows.
+  live-store-smoke:
+    name: Live store smoke
+    needs: [build-cli]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/live-store-smoke.yml
+    with:
+      release-artifacts: true
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-cli, build-desktop, build-shell-reader]
+    needs: [build-cli, build-desktop, build-shell-reader, live-store-smoke]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -354,8 +365,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Only what the release ships: the store smoke's logs are artifacts of this run too.
       - uses: actions/download-artifact@v4
         with:
+          pattern: cli-*
+          path: release-assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: release-assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shell-reader-*
           path: release-assets
           merge-multiple: true
 

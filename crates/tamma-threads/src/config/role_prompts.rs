@@ -530,17 +530,22 @@ pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptErro
     })
 }
 
-/// One resolved entry for Settings → Automation → Prompts. An action that answers with its
-/// role's `_system` prompt is listed only when the store's index lists the action: then it says
-/// so (`fallback`), keyed by the action, so the person can see why and give it their own edit.
-pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
+/// One resolved entry for the Settings → Automation → Prompts list: everything the list shows,
+/// and never a prompt's text, so a list's size does not grow with the prompts' size. The text
+/// comes one prompt at a time from [`detail`]. An action that answers with its role's `_system`
+/// prompt is listed only when the store's index lists the action: then it says so
+/// (`fallback`), keyed by the action, so the person can see why and give it their own edit.
+pub fn summary(l: &Layers, role: &str, action: &str) -> Option<Value> {
     let p = resolve(l, role, action).ok()?;
-    let (key, builtin_body) = match (p.system_fallback, p.fallback) {
-        (false, _) => (
-            p.key.clone(),
-            l.builtin.get(&p.key).cloned().unwrap_or_default(),
-        ),
-        (true, Some(_)) => (key(&p.role, &p.action), String::new()),
+    listed(l, &p)
+}
+
+/// The list entry of a resolved prompt, or `None` for one answered by its role's `_system`
+/// prompt for an action the store does not list.
+fn listed(l: &Layers, p: &RolePrompt) -> Option<Value> {
+    let key = match (p.system_fallback, p.fallback) {
+        (false, _) => p.key.clone(),
+        (true, Some(_)) => key(&p.role, &p.action),
         (true, None) => return None,
     };
     let mut entry = json!({
@@ -548,10 +553,13 @@ pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
         "action": p.action,
         "key": key,
         "source": p.source,
-        "front_matter": p.front_matter,
-        "body": p.raw,
+        // The variables a prompt names are only in its text, so they come with `detail`.
+        "front_matter": FrontMatter {
+            variables: Vec::new(),
+            ..p.front_matter.clone()
+        },
         "digest": p.digest,
-        "builtin_body": builtin_body,
+        "size": p.raw.len(),
         "user_override": l.user.contains_key(&key),
         "project_override": l.project.contains_key(&key),
         "stages": stages_of(&p.role, &p.action),
@@ -562,9 +570,31 @@ pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
     Some(entry)
 }
 
-/// Every role+action currently present in the R2 prompt store or local override layers, resolved.
-pub fn list(l: &Layers) -> Vec<Value> {
-    let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+/// One resolved entry with its text (`body`, front matter included) and the variables it names,
+/// for the prompt editor. For a `fallback` entry the text is the role's `_system` prompt that
+/// answers for it.
+pub fn detail(l: &Layers, role: &str, action: &str) -> Option<Value> {
+    let p = resolve(l, role, action).ok()?;
+    let mut entry = listed(l, &p)?;
+    entry["front_matter"] = json!(p.front_matter);
+    entry["body"] = json!(p.raw);
+    Some(entry)
+}
+
+/// One page of the list: the entries after the key `after` (from the start with none), in key
+/// order, while their JSON fits in `budget` bytes, and the key to pass as `after` for the next
+/// page (`None` on the last). A page always holds at least one entry, so paging always ends.
+pub fn list_page(l: &Layers, after: Option<&str>, budget: usize) -> (Vec<Value>, Option<String>) {
+    // The store's index lists these too, though this app has no usable text for them.
+    let gaps: BTreeSet<String> = l
+        .store
+        .refused
+        .iter()
+        .chain(&l.store.downloading)
+        .filter_map(|k| k.split_once('/'))
+        .map(|(role, action)| key(role, action))
+        .collect();
+    let mut keys: BTreeSet<&str> = gaps.iter().map(String::as_str).collect();
     for k in l
         .builtin
         .keys()
@@ -573,20 +603,23 @@ pub fn list(l: &Layers) -> Vec<Value> {
     {
         keys.insert(k.as_str());
     }
-    // The store's index lists these too, though this app has no usable text for them.
-    let gaps: std::collections::BTreeSet<String> = l
-        .store
-        .refused
-        .iter()
-        .chain(&l.store.downloading)
-        .filter_map(|k| k.split_once('/'))
-        .map(|(role, action)| key(role, action))
-        .collect();
-    keys.extend(gaps.iter().map(String::as_str));
-    keys.into_iter()
-        .filter_map(parse_key)
-        .filter_map(|(role, action)| entry(l, role, action))
-        .collect()
+    let mut page = Vec::new();
+    // The list's brackets.
+    let (mut used, mut last) = (2, None);
+    for k in keys.into_iter().filter(|k| after.is_none_or(|a| *k > a)) {
+        let Some(entry) = parse_key(k).and_then(|(role, action)| summary(l, role, action)) else {
+            continue;
+        };
+        // The entry and the comma before it.
+        let size = entry.to_string().len() + 1;
+        if used + size > budget && last.is_some() {
+            return (page, last.map(str::to_owned));
+        }
+        used += size;
+        last = Some(k);
+        page.push(entry);
+    }
+    (page, None)
 }
 
 /// The stages that use a role+action (shown next to the prompt).
