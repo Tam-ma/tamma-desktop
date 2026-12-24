@@ -179,7 +179,7 @@ fn codes(r: &HookReport) -> Vec<Opaque> {
 }
 
 #[test]
-fn husky_lint_staged_and_eslint_give_eslints_level() {
+fn husky_lint_staged_and_eslint_give_the_higher_level() {
     let r = repo();
     r.husky("npx lint-staged\n");
     r.write("node_modules/.bin/lint-staged", "");
@@ -211,7 +211,11 @@ fn husky_lint_staged_and_eslint_give_eslints_level() {
             eslint.level,
             r.level_of("eslint --fix staged-file", sandbox)
         );
-        assert_eq!(rep.level(), eslint.level, "the hook is at eslint's level");
+        // The map lists eslint and not lint-staged: in the sandbox the runner is the higher one.
+        let runner = r.level_of("lint-staged", sandbox);
+        assert_eq!(rep.commands[0].level, runner);
+        assert_eq!(rep.level(), runner.max(eslint.level), "the highest level");
+        assert_eq!(rep.level(), 85, "a commit with this hook still asks");
     }
 }
 
