@@ -1416,6 +1416,10 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "provider_turn.no_executor"
         | "mcp_tool.no_executor"
         | "step.failed"
+        // Desktop refused the run's edit of the project's own tests (the server's spelling, as
+        // in its closed refusal codes), or has no recorded base commit to compare them with.
+        | "existing_tests_edited"
+        | "no_base_commit"
         // `file_issue`: a client that cannot file issues says `unsupported` (Tamma #745).
         | "unsupported"
         | "file_issue.failed"
@@ -3194,6 +3198,29 @@ mod tests {
         )]);
         let v = serde_json::to_value(&receipt).unwrap();
         assert_eq!(v["notes"], "git_action.premerge_failed", "{v}");
+    }
+
+    /// A refused edit of the project's own tests reaches the server as its closed code, never
+    /// the files or what changed in them (#1172, #1176).
+    #[test]
+    fn the_refused_test_edit_codes_reach_the_brain_without_their_detail() {
+        for (code, status) in [
+            (
+                "existing_tests_edited",
+                crate::driver::CallStatus::NeedsRevision,
+            ),
+            ("no_base_commit", crate::driver::CallStatus::Blocked),
+        ] {
+            let receipt = crate::driver::build_receipt(vec![crate::driver::CallOutcome {
+                status,
+                note: Some(code.into()),
+                local_detail: Some("`test/canary.test.js` (deleted)".into()),
+                ..Default::default()
+            }]);
+            let v = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(v["notes"], code, "{v}");
+            assert!(!v.to_string().contains("canary"), "{v}");
+        }
     }
 
     #[test]
