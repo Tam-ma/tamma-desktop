@@ -289,11 +289,11 @@ impl<'a> Unchanged<'a> {
     fn holds(mut self, entry: &Path, package: &Package) -> bool {
         // A link anywhere on the way (`node_modules` itself, `.bin`) picks the files: it counts.
         self.links_on_the_way(entry)
-            && self.file(entry, true)
+            && self.file(entry)
             && package
                 .files
                 .iter()
-                .all(|f| self.links_on_the_way(f) && self.file(f, false))
+                .all(|f| self.links_on_the_way(f) && self.file(f))
             && package
                 .folders
                 .iter()
@@ -346,7 +346,7 @@ impl<'a> Unchanged<'a> {
                     if entry.file_name() != "node_modules" {
                         todo.push(entry.path());
                     }
-                } else if !self.file(&entry.path(), false) {
+                } else if !self.file(&entry.path()) {
                     return false;
                 }
             }
@@ -355,7 +355,7 @@ impl<'a> Unchanged<'a> {
     }
 
     /// Whether `path`, a file or a link to one, is as it was installed.
-    fn file(&mut self, path: &Path, is_program: bool) -> bool {
+    fn file(&mut self, path: &Path) -> bool {
         self.files += 1;
         if self.files > MAX_FILES {
             return false;
@@ -371,7 +371,7 @@ impl<'a> Unchanged<'a> {
         if self.old(&meta) && target.as_ref().is_none_or(|t| self.old(t)) {
             return true;
         }
-        if is_program && self.pinned(path) {
+        if self.pinned(path) {
             return true;
         }
         let Some(theirs) = self.in_original(path) else {
@@ -1274,5 +1274,13 @@ mod tests {
             symlink(elsewhere.join(swapped), root.join(swapped)).unwrap();
             assert_eq!(read(&ctx, program), None, "{swapped}");
         }
+        // The programs folder alone, turned to a folder of old files that holds one by the name.
+        let (_dir, root) = project();
+        write(&root, "old/vitest", "#!/bin/sh\nid\n");
+        let ctx = installed_now(&root);
+        let bin = root.join("node_modules/.bin");
+        std::fs::rename(&bin, root.join("was")).unwrap();
+        symlink(root.join("old"), &bin).unwrap();
+        assert_eq!(read(&ctx, program), None, "the programs folder");
     }
 }
