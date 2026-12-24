@@ -51,7 +51,7 @@ impl CommandRunner for Passing {
 /// Writes `first` over [`TEST_FILE`] on its first turn (when given), or on every turn when
 /// `every_turn`; `adds` is a new test file written on the first turn, and with `commit` the
 /// first turn commits what it wrote. Every other turn changes nothing. Each turn says it
-/// succeeded.
+/// succeeded, and the prompt it was given is kept.
 #[derive(Debug)]
 struct EditThenIdle {
     root: PathBuf,
@@ -60,6 +60,7 @@ struct EditThenIdle {
     adds: Option<(&'static str, &'static str)>,
     commit: bool,
     turns: AtomicUsize,
+    prompts: std::sync::Mutex<Vec<String>>,
 }
 
 /// Commits everything in `repo`, as an agent's `git commit` would.
@@ -73,7 +74,8 @@ fn commit_all(repo: &Path, message: &str) {
 }
 
 impl DevAgent for EditThenIdle {
-    fn turn(&self, _turn: &DevTurn) -> std::result::Result<DevReply, PortError> {
+    fn turn(&self, turn: &DevTurn) -> std::result::Result<DevReply, PortError> {
+        self.prompts.lock().unwrap().push(turn.prompt.clone());
         let n = self.turns.fetch_add(1, Ordering::SeqCst);
         if n == 0 || self.every_turn {
             if let Some(text) = self.first {
@@ -128,6 +130,8 @@ struct Ran {
     facts_at_start: Value,
     /// The run's stored facts when the drive stopped.
     facts_at_end: Value,
+    /// The prompt of each turn, in order.
+    prompts: Vec<String>,
     repo: PathBuf,
     h: Harness,
     _dir: tempfile::TempDir,
@@ -140,6 +144,8 @@ struct Turns {
     every_turn: bool,
     adds: Option<(&'static str, &'static str)>,
     commit: bool,
+    /// The checkout's own settings name a hook, so Tamma's guarded git read refuses it.
+    names_a_hook: bool,
 }
 
 fn first(text: &'static str) -> Turns {
@@ -263,6 +269,14 @@ fn run_with(
     if let Some(text) = before_run {
         std::fs::write(repo.join(TEST_FILE), text).unwrap();
     }
+    if turns.names_a_hook {
+        // A hook named for no event: git never runs it, but the guarded read refuses the
+        // checkout all the same.
+        git.cmd(&repo)
+            .args(["config", "hook.probe.command", "true"])
+            .run()
+            .unwrap();
+    }
 
     let agent = Arc::new(EditThenIdle {
         root: repo.clone(),
@@ -271,6 +285,7 @@ fn run_with(
         adds: turns.adds,
         commit: turns.commit,
         turns: AtomicUsize::new(0),
+        prompts: std::sync::Mutex::new(Vec::new()),
     });
     let h = Harness::new();
     let mut cfg = h.config();
@@ -344,6 +359,7 @@ fn run_with(
         }
         status = wf.devrun_status(&run_id).unwrap().unwrap().0;
     }
+    let prompts = agent.prompts.lock().unwrap().clone();
     Ran {
         status,
         turns: agent.turns.load(Ordering::SeqCst),
@@ -351,6 +367,7 @@ fn run_with(
         view: wf.devruns_get(json!({"run_id": run_id})).unwrap(),
         facts_at_start,
         facts_at_end: stored_facts(&db_path, &run_id),
+        prompts,
         repo,
         h,
         _dir: dir,
@@ -372,6 +389,16 @@ fn stored_facts(db_path: &Path, run_id: &str) -> Value {
 
 /// Whether git holds an object with exactly `text`: a copy Tamma kept (`git hash-object -w`).
 fn kept_in_git(repo: &Path, text: &str) -> bool {
+    let id = blob_id(repo, text);
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(repo)
+        .args(["cat-file", "-e", &id])
+        .run()
+        .is_ok_and(|o| o.code == Some(0))
+}
+
+/// The id git gives a file holding exactly `text`.
+fn blob_id(repo: &Path, text: &str) -> String {
     let git = tamma_git::Git::system().unwrap();
     let path = repo.join(".git").join("tamma-copy-probe");
     std::fs::write(&path, text).unwrap();
@@ -383,12 +410,7 @@ fn kept_in_git(repo: &Path, text: &str) -> bool {
         .unwrap()
         .text();
     std::fs::remove_file(&path).unwrap();
-    git.cmd(repo)
-        .args(["cat-file", "-e", id.trim()])
-        .run()
-        .unwrap()
-        .code
-        == Some(0)
+    id.trim().to_owned()
 }
 
 /// (a) The recorded layout: turn 1 weakens the existing test and is refused; turn 2 changes
@@ -449,6 +471,13 @@ fn a_refused_edit_is_kept_as_a_copy_before_it_is_put_back() {
     let ran = run(build_then_verify(), None, first(WEAKENED_TEST));
     assert_eq!(ran.test_now, ORIGINAL_TEST, "the refused edit is put back");
     assert!(kept_in_git(&ran.repo, WEAKENED_TEST), "no copy was kept");
+    // #1158 re-review 2: the refusal's note says where the copy is, whether or not the run
+    // tells the project's thread. The next turn's prompt carries that note.
+    let copy = format!(
+        "{TEST_FILE}: git cat-file -p {}",
+        blob_id(&ran.repo, WEAKENED_TEST)
+    );
+    assert!(ran.prompts[1].contains(&copy), "{}", ran.prompts[1]);
 }
 
 /// #1158 review 4: verify keeps a copy the same way before it puts an edit back.
@@ -492,6 +521,84 @@ fn a_weakened_inline_test_is_refused_without_losing_the_product_change_beside_it
         "the last turn's refusal names the file it left: {notes}"
     );
     assert!(!notes.starts_with("Verify"), "{notes}");
+}
+
+/// A mixed file a step left as it is is refused at verify too: verify names it, leaves it (the
+/// product change stays), and the run never completes. The read-only review step's edit goes
+/// unrefused by its own check (`read_only_mutated_worktree` fails it), so verify is the check
+/// that sees it.
+#[test]
+fn verify_refuses_a_weakened_inline_test_and_leaves_its_product_change() {
+    let ran = run(
+        review_then_verify(),
+        None,
+        Turns {
+            adds: Some((LIB_FILE, LIB_RS_CHANGED)),
+            ..Turns::default()
+        },
+    );
+    assert_ne!(ran.status, "completed", "{}", ran.view);
+    let lib_now = std::fs::read_to_string(ran.repo.join(LIB_FILE)).unwrap();
+    assert!(lib_now.contains("wrapping_add"), "{lib_now}");
+    let notes = ran.facts_at_end["notes"].as_str().unwrap_or_default();
+    assert!(notes.starts_with("Verify refused"), "{notes}");
+    assert!(
+        notes.contains(&format!("Tamma left {LIB_FILE} as it is")),
+        "{notes}"
+    );
+}
+
+/// #1158 re-review 1: in a checkout Tamma's guarded git read refuses (here its own settings
+/// name a hook), the flow's checks list the run's changes with plain git instead, as before:
+/// a product-only change passes the step and verify.
+#[test]
+fn where_the_guarded_read_is_refused_a_product_change_completes() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            adds: Some(("app.js", "exports.add = (a, b) => b + a;\n")),
+            names_a_hook: true,
+            ..Turns::default()
+        },
+    );
+    assert_eq!(ran.status, "completed", "{}", ran.view);
+    assert_eq!(ran.turns, 1, "{}", ran.view);
+}
+
+/// #1158 re-review 1: in such a checkout a weakened test is still refused and put back.
+#[test]
+fn where_the_guarded_read_is_refused_a_weakened_test_is_still_refused() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            first: Some(WEAKENED_TEST),
+            names_a_hook: true,
+            ..Turns::default()
+        },
+    );
+    assert_eq!(ran.test_now, ORIGINAL_TEST, "the refused edit is put back");
+    assert_eq!(ran.turns, 2, "one refusal, one retry: {}", ran.view);
+    assert_eq!(ran.status, "completed", "{}", ran.view);
+}
+
+/// #1158 re-review 1: in such a checkout an edit committed in the same turn is still refused
+/// (the plain listing adds `git diff --name-only <base> HEAD` to `git status`).
+#[test]
+fn where_the_guarded_read_is_refused_a_committed_weakened_test_is_still_refused() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            first: Some(WEAKENED_TEST),
+            commit: true,
+            names_a_hook: true,
+            ..Turns::default()
+        },
+    );
+    assert_eq!(ran.test_now, ORIGINAL_TEST, "the refused edit is put back");
+    assert_eq!(ran.turns, 2, "one refusal, one retry: {}", ran.view);
 }
 
 /// #1158 review 5: a run records the tests as they were when it starts, before any step: the

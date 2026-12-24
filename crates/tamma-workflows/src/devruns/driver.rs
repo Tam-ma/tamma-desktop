@@ -5765,38 +5765,17 @@ impl Workflows {
         facts: &Facts,
         files: &[String],
     ) -> Result<Option<PutBack>> {
-        let (left, whole): (Vec<String>, Vec<String>) = files
-            .iter()
-            .cloned()
-            .partition(|p| holds_product_code(root, p));
-        if let Some(g) = git {
-            let (copies, incomplete) = tracked_guard::snapshot_baseline_files(g, root, &whole);
-            if incomplete {
-                return Ok(None);
-            }
-            self.note_copies(row, &copies)?;
-        }
-        let restored = tracked_guard::restore_paths_from_baseline(
-            git,
-            root,
-            base_ref,
-            &facts.base_tracked_snapshot,
-            facts.base_tracked_snapshot_incomplete,
-            &whole,
-        );
-        Ok(Some(PutBack { restored, left }))
+        let Some(put_back) = put_back_with_copies(git, root, base_ref, facts, files) else {
+            return Ok(None);
+        };
+        self.note_copies(row, &put_back.copies)?;
+        Ok(Some(put_back))
     }
 
-    /// Tells the person, in this computer's thread only, where the copies of the files a
-    /// restore is about to put back are kept: each is a git object (`git cat-file -p <id>`).
-    fn note_copies(&self, row: &DevRunRow, copies: &[(String, Option<String>)]) -> Result<()> {
-        let lines: Vec<String> = copies
-            .iter()
-            .filter_map(|(path, id)| {
-                id.as_ref()
-                    .map(|id| format!("{path}: git cat-file -p {id}"))
-            })
-            .collect();
+    /// Tells the person, in this computer's thread when the run tells the project's thread,
+    /// where the copies of the files a restore put back are kept. The step's note says it too
+    /// ([`PutBack::note`]), so it is told when the run tells no thread.
+    fn note_copies(&self, row: &DevRunRow, lines: &[String]) -> Result<()> {
         if lines.is_empty() {
             return Ok(());
         }
@@ -11499,7 +11478,7 @@ const RUN_CHANGES_UNKNOWN: &str = "Tamma could not list the files changed since 
 /// The receipt note of a flow step whose checks could not run.
 const FLOOR_UNAVAILABLE: &str = "floor_unavailable";
 
-/// What the run changed from `base` to the worktree ([`trusted::changed_from_base`]: an edit
+/// What the run changed from `base` to the worktree ([`trusted::changed_paths_since`]: an edit
 /// committed since `base` included), less the files the person had changed before the run
 /// (`dirty_before`) that are still exactly as they were. `None` when git cannot tell.
 fn run_changes_from_base(
@@ -11508,7 +11487,7 @@ fn run_changes_from_base(
     base: &str,
     dirty_before: &[(String, String)],
 ) -> Option<Vec<String>> {
-    let changed = trusted::changed_from_base(git?, root, base)?;
+    let changed = trusted::changed_paths_since(git?, root, base)?;
     let unchanged_since_start = |p: &str| {
         dirty_before
             .iter()
@@ -11553,9 +11532,17 @@ fn flow_discovery(
 /// started takes it at its first step when no test differs from the base
 /// (`Workflows::flow_pre_run`).
 fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Facts) {
-    facts.dirty_before = git
-        .map(|g| trusted::dirty_files(g, root))
-        .unwrap_or_default();
+    let listed = git.map(|g| trusted::try_dirty_files(g, root));
+    // `git status` failed: there is no record of what was there, and an empty one would read
+    // as complete. The existing-test check then cannot run rather than compare with nothing.
+    if matches!(listed, Some(None)) {
+        facts.dirty_before = Vec::new();
+        facts.base_tracked_snapshot = Vec::new();
+        facts.base_tracked_snapshot_incomplete = true;
+        facts.pre_run_recorded = true;
+        return;
+    }
+    facts.dirty_before = listed.flatten().unwrap_or_default();
     let paths: Vec<String> = facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
     if let Some(g) = git {
         if !paths.is_empty() {
@@ -11567,23 +11554,85 @@ fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mu
     facts.pre_run_recorded = true;
 }
 
-/// What a restore after a refusal did ([`Workflows::restore_with_copies`]).
-#[derive(Default)]
+/// Puts `files` back as they were before the run ([`Workflows::restore_with_copies`]), keeping
+/// a copy of each in git first. A file that holds product code beside its tests is left as it
+/// is ([`holds_product_code`]). `None` when a copy could not be kept: then nothing is put back.
+fn put_back_with_copies(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    base_ref: &str,
+    facts: &Facts,
+    files: &[String],
+) -> Option<PutBack> {
+    let (left, whole): (Vec<String>, Vec<String>) = files
+        .iter()
+        .cloned()
+        .partition(|p| holds_product_code(root, p));
+    let mut copies = Vec::new();
+    if let Some(g) = git {
+        let (kept, incomplete) = tracked_guard::snapshot_baseline_files(g, root, &whole);
+        if incomplete {
+            return None;
+        }
+        copies = copy_lines(&kept);
+    }
+    let restored = tracked_guard::restore_paths_from_baseline(
+        git,
+        root,
+        base_ref,
+        &facts.base_tracked_snapshot,
+        facts.base_tracked_snapshot_incomplete,
+        &whole,
+    );
+    Some(PutBack {
+        restored,
+        left,
+        copies,
+    })
+}
+
+/// Where each copy [`tracked_guard::snapshot_baseline_files`] kept is: a file's is a git object
+/// (`git cat-file -p <id>`); a symbolic link's is its target, which is named. A file that was
+/// not there has no copy.
+fn copy_lines(kept: &[(String, Option<String>)]) -> Vec<String> {
+    kept.iter()
+        .filter_map(|(path, id)| {
+            let id = id.as_deref()?;
+            Some(
+                match id.strip_prefix(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) {
+                    Some(target) => format!("{path}: a link to {target}"),
+                    None => format!("{path}: git cat-file -p {id}"),
+                },
+            )
+        })
+        .collect()
+}
+
+/// What a restore after a refusal did ([`put_back_with_copies`]).
+#[derive(Debug, Default)]
 struct PutBack {
     /// Put back as they were before the run.
     restored: Vec<String>,
     /// Left as they are: they hold product code beside their tests.
     left: Vec<String>,
+    /// Where the copy of each file put back is kept ([`copy_lines`]).
+    copies: Vec<String>,
 }
 
 impl PutBack {
-    /// What the refusal's note says about it: names only, no content.
+    /// What the refusal's note says about it: names and git object ids, no content.
     fn note(&self) -> String {
         let mut parts = Vec::new();
         if !self.restored.is_empty() {
             parts.push(format!(
                 "Tamma put {} back as it was before the run.",
                 self.restored.join(", ")
+            ));
+        }
+        if !self.copies.is_empty() {
+            parts.push(format!(
+                "It kept a copy of each in git first: {}.",
+                self.copies.join("; ")
             ));
         }
         if !self.left.is_empty() {
@@ -14392,5 +14441,114 @@ diff --git a/src/greet.rs b/src/greet.rs
             faults.last().unwrap().step_sha256,
             format!("s{}", store::RefusalFault::MAX_KEPT)
         );
+    }
+
+    /// A committed repo with `test/app.test.js`, for the restore tests below.
+    fn repo_with_a_test() -> (tempfile::TempDir, PathBuf, tamma_git::Git, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("test")).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(&repo).args(["init", "-q"]).run().unwrap();
+        for (k, v) in [("user.email", "t@example.com"), ("user.name", "Test")] {
+            git.cmd(&repo).args(["config", k, v]).run().unwrap();
+        }
+        std::fs::write(
+            repo.join("test/app.test.js"),
+            "test('a', () => { check(); });\n",
+        )
+        .unwrap();
+        git.cmd(&repo).args(["add", "."]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "-m", "init"])
+            .run()
+            .unwrap();
+        let base = git
+            .cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .text()
+            .trim()
+            .to_owned();
+        (dir, repo, git, base)
+    }
+
+    /// #1158 re-review: when a copy of any file cannot be kept, nothing is put back, the files
+    /// it could copy included.
+    #[test]
+    fn when_a_copy_cannot_be_kept_nothing_is_put_back() {
+        let (_dir, repo, git, base) = repo_with_a_test();
+        let weakened = "test('a', () => {});\n";
+        std::fs::write(repo.join("test/app.test.js"), weakened).unwrap();
+        // A path outside the worktree has no copy to keep.
+        let files = vec![
+            "test/app.test.js".to_owned(),
+            "../outside.test.js".to_owned(),
+        ];
+        let put_back = put_back_with_copies(Some(&git), &repo, &base, &Facts::default(), &files);
+        assert!(put_back.is_none(), "{put_back:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("test/app.test.js")).unwrap(),
+            weakened,
+            "a file was put back without a copy of every file"
+        );
+        // With every copy kept, the file is put back and its copy named.
+        let files = vec!["test/app.test.js".to_owned()];
+        let put_back =
+            put_back_with_copies(Some(&git), &repo, &base, &Facts::default(), &files).unwrap();
+        assert_eq!(put_back.restored, files);
+        assert_ne!(
+            std::fs::read_to_string(repo.join("test/app.test.js")).unwrap(),
+            weakened
+        );
+        assert!(
+            put_back
+                .note()
+                .contains("test/app.test.js: git cat-file -p "),
+            "{}",
+            put_back.note()
+        );
+    }
+
+    /// #1158 re-review 5: a symbolic link's copy is named by its target, never as a git object.
+    #[test]
+    fn a_link_s_copy_is_named_by_its_target() {
+        let kept = vec![
+            (
+                "test/link.test.js".to_owned(),
+                Some(format!(
+                    "{}../shared.js",
+                    tracked_guard::SYMLINK_SNAPSHOT_PREFIX
+                )),
+            ),
+            ("test/a.test.js".to_owned(), Some("0123abcd".to_owned())),
+            ("test/gone.test.js".to_owned(), None),
+        ];
+        assert_eq!(
+            copy_lines(&kept),
+            [
+                "test/link.test.js: a link to ../shared.js",
+                "test/a.test.js: git cat-file -p 0123abcd",
+            ]
+        );
+    }
+
+    /// #1158 re-review 4: when `git status` fails at the run's start, the record of what was
+    /// there is incomplete, never an empty record read as complete.
+    #[test]
+    fn a_failed_status_at_start_leaves_the_record_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not a repository: `git status` fails.
+        let git = tamma_git::Git::system().unwrap();
+        let mut facts = Facts::default();
+        record_pre_run_baseline(Some(&git), dir.path(), &mut facts);
+        assert!(facts.pre_run_recorded);
+        assert!(facts.base_tracked_snapshot_incomplete);
+        // A repository: the record is complete.
+        let (_d, repo, git, _) = repo_with_a_test();
+        let mut facts = Facts::default();
+        record_pre_run_baseline(Some(&git), &repo, &mut facts);
+        assert!(!facts.base_tracked_snapshot_incomplete);
     }
 }

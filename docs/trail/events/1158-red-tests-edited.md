@@ -38,6 +38,11 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
   - The upgrade card (`unrecorded_test_changes`, keep or restore) and its `step_seq > 1` rule are gone. Recording the baseline at the start makes "no baseline" mean "an earlier version started it".
   - The `no_base_commit` stop is a stop made on this computer, so a resume no longer calls such a run out of step with Tamma AI.
 
+- Fable's re-review at 21f19577c (changes needed), fixed with tests first:
+  - In a checkout Tamma's guarded git read refuses (partial clone, own hook settings, grafts, a work tree elsewhere), every editing turn failed `floor_unavailable`. The flow's change list now falls back to plain `git status` plus `git diff --name-only <base> HEAD`, as before, and still fails closed if that fails.
+  - The copies' ids were told only in the project's thread, which a run may not write to. The step's note names them too, and a symbolic link by its target.
+  - A failed `git status` at the start recorded an empty baseline as complete. The record is now incomplete, so the guard cannot run.
+
 ## What we learned
 - Putting a whole file back to undo a test edit also undoes the product code beside the test. Restore only what the refusal is about, or leave the file and keep refusing.
 - A floor that runs only when the worktree changed misses what an earlier step left behind. A refusal that doesn't put the change back must be checked again on the next turn.
@@ -48,6 +53,8 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - Record what a run must be held to when it starts, not at its first step of a kind. A rule that guesses "in flight" from the step number misfires on new runs.
 - A later check of the tests must honour what an earlier stage approved. Check every place that compares with the base.
 - A guard that skips what it cannot read is a guard that is off. Fail closed.
+- A stricter way to read git that refuses some checkouts needs the old way as its fallback. Otherwise those checkouts fail every check, for good.
+- A note the person needs belongs in the step's own record, not only in a channel the run may not write to.
 
 ## Open
 - Runs on Tamma AI are not covered: #1176.
@@ -55,5 +62,6 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - A flow run compares with its base commit, so if the person merges main into the worktree by hand mid-run, or `worktree.integrate` or `thread.merge_back` brings other commits into a running run's checkout, other people's changes to existing tests are refused and put back (a copy of each is kept in git first). No run on this computer syncs mid-run on its own: `sync_branch` runs only in Tamma AI delivery. #1177 fixes this with the synced base #1176 records (`effective_base`).
 - `approve_red_edit` followed by a `verify_gate` on Tamma AI has no test of its own; it records its approval the same way red_review does, which is tested.
 - A review step that wrote a test is not put back by the post-turn floor (`ReadOnlyMutated`). The later `verify_gate` refuses and restores it.
+- If Tamma restarts in the middle of a read-only step's turn, what the turn wrote is not checked as a read-only step's edit after the restart. Filed separately, with the two builders of the no-base stop.
 - The snapshot's copies are unreferenced git objects. A `git gc --prune=now` mid-run would leave every check `floor_unavailable`.
 - Verify's new-test proof runs a base checkout on every verify that has new tests, cache hit or not. It could be cached by worktree fingerprint later.
