@@ -545,7 +545,7 @@ fn base_branch_changed(
             continue;
         }
         let edits = edits_since(c, held, &[], tree, &changed)?;
-        let tree_now = tree.map(&entries).transpose()?;
+        let tree_now = tree.map(entries).transpose()?;
         for path in changed {
             let undone = if held_tree.contains_key(&path) {
                 edits.iter().find(|e| e.path == path).map(|e| {
