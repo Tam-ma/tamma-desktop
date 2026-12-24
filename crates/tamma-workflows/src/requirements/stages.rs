@@ -1491,22 +1491,36 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // states the concrete decision under `assumptions` (`ask_id` naming the question), once
     // sent back; a point it still lists after that stays open, for the person's card.
     // A decision already stated under assumptions for that question (`ask_id`) is the one the
-    // send-back asks for: its point leaves openPoints, and nothing goes back. The decision is
-    // read below the same way as one written after a send-back.
-    let decided: std::collections::BTreeSet<String> = kept
+    // send-back asks for, but only as the point's own decision: its `about` names the point.
+    // Every linked point still listed for a question needs its own such decision; when one
+    // lacks it, none of that question's points is dropped and the write goes back below. A
+    // dropped point stays in the document as the decision that replaced it (`about: chose`,
+    // read below the same way as one written after a send-back).
+    let stated: Vec<(String, String)> = kept
         .iter()
         .filter_map(|e| match e {
-            super::assumed::Entry::Named(a) => a.ask_id.clone(),
+            super::assumed::Entry::Named(a) => a
+                .ask_id
+                .clone()
+                .map(|id| (id, policy::question_key(&a.about))),
             super::assumed::Entry::Unknown(_) => None,
         })
-        .filter(|id| persons_answer_to(&inp.answers, &inp.asked, id).is_some())
         .collect();
-    for (point, _) in open_point_links
-        .iter()
-        .filter(|(_, id)| decided.contains(id))
-    {
+    let mut listed: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (point, id) in &open_point_links {
         let key = policy::question_key(point);
-        open.retain(|p| policy::question_key(p) != key);
+        if open.iter().any(|p| policy::question_key(p) == key)
+            && persons_answer_to(&inp.answers, &inp.asked, id).is_some()
+        {
+            listed.entry(id.as_str()).or_default().insert(key);
+        }
+    }
+    for (id, keys) in &listed {
+        let own = |key: &String| stated.iter().any(|(sid, about)| sid == id && about == key);
+        if keys.iter().all(own) {
+            open.retain(|p| !keys.contains(&policy::question_key(p)));
+        }
     }
     let linked_answered: std::collections::BTreeSet<&str> = open_point_links
         .iter()
@@ -2410,7 +2424,7 @@ mod open_point_regression {
         let stated = serde_json::json!({"about": PURGE, "chose": "Bookings are kept",
             "keeps_existing": true, "why": "Nothing asks to purge them", "ask_id": "r1q1"});
         let mut reply = linked_reply(None);
-        reply["assumptions"] = serde_json::json!([stated]);
+        reply["assumptions"] = serde_json::json!([stated.clone()]);
         let output = read_write(&linked_inputs("Allow them"), &reply);
         assert_eq!(output.retry_code, None, "case=stated_first");
         let doc = output.document.expect("a document");
@@ -2422,6 +2436,38 @@ mod open_point_regression {
             doc.contains("resting on the person's answer"),
             "case=stated_first"
         );
+        assert!(
+            doc.contains(&format!("{PURGE}: Bookings are kept")),
+            "case=stated_first"
+        );
+        // A point is never dropped without its own decision: two points restate r1q1 and only
+        // one has a decision; or the one decision with `ask_id` r1q1 is about something else.
+        // Either way nothing is dropped and the write goes back, by code and ids only.
+        const ARCHIVE: &str = "Should old bookings be archived?";
+        let other = serde_json::json!({"about": "Which rooms can be booked?",
+            "chose": "Every room", "keeps_existing": true, "why": "Not asked", "ask_id": "r1q1"});
+        for (case, extra_point, decision) in [
+            ("two_points_one_decision", Some(ARCHIVE), stated.clone()),
+            ("mislinked_decision", None, other),
+        ] {
+            let mut reply = linked_reply(None);
+            reply["assumptions"] = serde_json::json!([decision]);
+            if let Some(point) = extra_point {
+                reply["openPoints"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"point": point, "restates": "r1q1"}));
+            }
+            let output = read_write(&linked_inputs("Allow them"), &reply);
+            assert_eq!(output.retry_code, Some("linked_open_points"), "case={case}");
+            let note = output.retry_note.unwrap();
+            assert!(note.contains("r1q1"), "case={case}");
+            assert!(
+                !note.contains(PURGE) && !note.contains(ARCHIVE),
+                "case={case}"
+            );
+            assert!(output.document.is_none(), "case={case}");
+        }
         // Sent back: the writer states the decision, with the question it rests on.
         let mut repairing = linked_inputs("Allow them");
         repairing.retry_note = Some(format!("{LINKED_NOTE} r1q1."));
