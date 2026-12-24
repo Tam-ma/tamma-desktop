@@ -235,11 +235,11 @@ fn h18_cd_never_prunes_prior_cwds_on_or_and_chains() {
         .with_log_fallbacks(false);
 
     let run_s = run.display().to_string();
-    let p_echo = format!("cd ~ || cd {run_s}/src && echo pwn >> .zshrc");
-    let p_rm = format!("cd ~ || cd {run_s}/src && rm -rf Documents");
-    let p_cat = format!("cd ~ || cd {run_s}/src && cat .zshrc");
-    let p_sed = format!("cd ~ || cd {run_s}/src && sed -i '' s/A/B/ .zshrc");
-    let p_parent = format!("cd ~/.. || cd {run_s} && rm -rf home11");
+    let p_echo = format!("cd ~ || cd '{run_s}/src' && echo pwn >> .zshrc");
+    let p_rm = format!("cd ~ || cd '{run_s}/src' && rm -rf Documents");
+    let p_cat = format!("cd ~ || cd '{run_s}/src' && cat .zshrc");
+    let p_sed = format!("cd ~ || cd '{run_s}/src' && sed -i '' s/A/B/ .zshrc");
+    let p_parent = format!("cd ~/.. || cd '{run_s}' && rm -rf home11");
 
     floor_with(
         &c,

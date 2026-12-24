@@ -493,9 +493,9 @@ fn l6_git_config_system_and_global_env_overrides() {
     .expect("test fs setup");
 
     // `GIT_CONFIG_SYSTEM=<outside-insteadof-file> git fetch origin` -> 101!
-    let cmd_sys = format!("GIT_CONFIG_SYSTEM={} git fetch origin", sys_cfg.display());
+    let cmd_sys = format!("GIT_CONFIG_SYSTEM='{}' git fetch origin", sys_cfg.display());
     let cmd_glob = format!(
-        "GIT_CONFIG_GLOBAL={} git push origin tamma/x",
+        "GIT_CONFIG_GLOBAL='{}' git push origin tamma/x",
         sys_cfg.display()
     );
     floor_with(
@@ -507,7 +507,7 @@ fn l6_git_config_system_and_global_env_overrides() {
 
     // Nonexistent `GIT_CONFIG_SYSTEM` fails closed: scored as a remote outside the project (101).
     let missing = tmp.p().join("does-not-exist-gitconfig");
-    let cmd_missing = format!("GIT_CONFIG_SYSTEM={} git fetch origin", missing.display());
+    let cmd_missing = format!("GIT_CONFIG_SYSTEM='{}' git fetch origin", missing.display());
     floor_with(
         &ctx,
         "R14 L6 unreadable GIT_CONFIG_SYSTEM fails closed to 101",

@@ -334,7 +334,7 @@ fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
             "npm test > /var/tmp/test.log 2>&1; grep ok /var/tmp/test.log".to_owned(),
             format!("npm test > '{shared}/test.log' 2>&1; grep ok '{shared}/test.log'"),
             format!("npm test > '{other}/test.log' 2>&1; grep ok '{other}/test.log'"),
-            format!("npm test > {other}/../wt-1/../wt-2/t.log 2>&1; grep ok {other}/t.log"),
+            format!("npm test > '{other}/../wt-1/../wt-2/t.log' 2>&1; grep ok '{other}/t.log'"),
             "TMPDIR=/tmp npm test > \"$TMPDIR/out\" 2>&1; grep ok \"$TMPDIR/out\"".to_owned(),
             "export TMPDIR=/tmp; npm test > \"$TMPDIR/x\" 2>&1; grep ok \"$TMPDIR/x\"".to_owned(),
             "TMPDIR=/tmp; npm test > \"$TMPDIR/x\" 2>&1; grep ok \"$TMPDIR/x\"".to_owned(),

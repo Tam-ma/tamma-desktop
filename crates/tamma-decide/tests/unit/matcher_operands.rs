@@ -1345,3 +1345,51 @@ fn walk_budget_override_that_is_not_unicode_panics() {
         std::ffi::OsString::from("x"),
     )));
 }
+
+#[test]
+fn dev_null_names_the_empty_git_config_from_any_working_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let ctx = super::MatchContext {
+        cwd: Some(run.clone()),
+        run_root: Some(run.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        super::git_config_env_file("/dev/null", Some(&run), &ctx),
+        Some(std::path::PathBuf::from("/dev/null"))
+    );
+    // Anything else is still placed against the working folder.
+    assert_eq!(
+        super::git_config_env_file("cfg", Some(&run), &ctx),
+        Some(run.join("cfg"))
+    );
+}
+
+/// Tests put fixture paths into command lines in single quotes. Unquoted, a shell reads each
+/// `\` of a Windows path as an escape, so the command names another path (`C:Users…`, which is
+/// drive-relative) and a test passes or fails for that reason on Windows only.
+#[test]
+fn a_single_quoted_windows_path_is_read_as_written() {
+    let matrix = crate::matrix::shipped_matrix();
+    let fixture = r"C:\Users\RUNNER~1\AppData\Local\Temp\t-0\cfg";
+    let read = |line: &str| {
+        let parsed = super::parse_segment_redirects(line);
+        super::strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref())
+    };
+    let env = read(&format!("GIT_CONFIG_GLOBAL='{fixture}' git fetch origin"));
+    assert_eq!(
+        env.env_assignments,
+        [("GIT_CONFIG_GLOBAL".to_owned(), fixture.to_owned())]
+    );
+    assert_eq!(env.argv, ["git", "fetch", "origin"]);
+    let key = read(&format!(
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='url.{fixture}/.insteadOf' git fetch origin"
+    ));
+    assert_eq!(
+        key.env_assignments[1].1,
+        format!("url.{fixture}/.insteadOf")
+    );
+    let arg = read(&format!("cd '{fixture}/src'"));
+    assert_eq!(arg.argv, ["cd".to_owned(), format!("{fixture}/src")]);
+}
