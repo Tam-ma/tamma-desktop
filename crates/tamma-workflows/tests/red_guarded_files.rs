@@ -766,7 +766,7 @@ fn an_incomplete_record_never_passes_an_edited_test_and_the_run_can_be_stopped()
     .unwrap();
     let _ = wf.devrun_drive(&r.id);
     let after = wf.devruns_get(json!({"run_id": r.id})).unwrap();
-    assert_ne!(after["status"], "active", "{after}");
+    assert_eq!(after["status"], "cancelled", "{after}");
 }
 
 /// A symlink where a guarded file was, even to a file with the same content, is never read

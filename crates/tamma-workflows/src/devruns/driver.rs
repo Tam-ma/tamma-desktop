@@ -38,6 +38,10 @@ const MAX_ANSWER_CHARS: usize = 8_000;
 /// The stop of a run from an older Tamma that recorded no base commit, in a worktree Tamma
 /// holds no record of: its tests cannot be checked, and only Stop is offered.
 pub(crate) const NO_BASE_COMMIT: &str = "no_base_commit";
+/// The wait a step stops at when its tests cannot be held to what they were (Try again or
+/// Stop): a changed existing test that cannot be checked against the base, or a record of the
+/// working folder Tamma could not take. A stop made on this computer: Stop ends the run here.
+const BASE_VERIFY_UNAVAILABLE: &str = "base_verification_unavailable";
 /// Why a step that reads the run's base found none (every step's base is settled before it runs).
 const NO_BASE_COMMIT_REASON: &str = "no base commit was recorded for this run";
 /// Who answers a coding run's `needs_debug` wait: Desktop, from the debug run it started.
@@ -1017,6 +1021,7 @@ fn stop_not_cancelled(
                     | shell::CANNOT_RUN_COMMANDS
                     | missing_tool::MISSING_TOOL
                     | NO_BASE_COMMIT
+                    | BASE_VERIFY_UNAVAILABLE
             )
         )
     });
@@ -5973,7 +5978,6 @@ impl Workflows {
         question: String,
         headline: String,
     ) -> Result<Option<StepReceipt>> {
-        const BASE_VERIFY_UNAVAILABLE: &str = "base_verification_unavailable";
         let now_ms = self.now_ms();
         let now = self.now();
         self.tx(|tx| {
@@ -9313,7 +9317,7 @@ impl Workflows {
                 } else if choice == coding::CHOICE_RETRY
                     && matches!(
                         wait.reason_code.as_deref(),
-                        Some(shell::CANNOT_RUN_COMMANDS | "base_verification_unavailable")
+                        Some(shell::CANNOT_RUN_COMMANDS | BASE_VERIFY_UNAVAILABLE)
                     )
                 {
                     (crate::orc::asks::PersonReplyIntent::RetryRun, None)
@@ -9361,6 +9365,7 @@ impl Workflows {
                         | coding::ROUND_CAP_REACHED
                         | coding::RED_TESTS_EDITED
                         | NO_BASE_COMMIT
+                        | BASE_VERIFY_UNAVAILABLE
                 )
             );
             let mut cancel_root = None;

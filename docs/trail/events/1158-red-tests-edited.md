@@ -46,6 +46,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 
 - Its re-check at cdeda49f1 found that the incomplete record could turn the native guard off: red's own record only replaced it on a dirty tree, and `find_base_tracked_edits` skips every file an incomplete record does not hold. Red's record (and the direct-fix one) now always replaces it, and red stops if its own record is incomplete. A long refusal clips only the edits' summary, never the copies' ids.
 - Its next check at a1303398c found the same hole one step later: a `git status` that failed at red's record (or a one-session run's, or a direct fix's) left the guard off for green, and the new stop could not be recovered from. Now the step stops before its model with nothing saved, so "Try again" records afresh, and `find_base_tracked_edits` refuses (never skips) an edit to a test an incomplete record does not hold.
+- After merging #1138, Stop on `base_verification_unavailable` no longer ended the run: that card is a stop made on this computer, but its answer went to the coding policy, which held no such wait. It is now in the driver's person-only stop lists, so Stop ends the run here.
 
 ## What we learned
 - Putting a whole file back to undo a test edit also undoes the product code beside the test. Restore only what the refusal is about, or leave the file and keep refusing.
