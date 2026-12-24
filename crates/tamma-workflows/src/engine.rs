@@ -10118,9 +10118,9 @@ impl Workflows {
                     "base_branch": rec.resolved_base_ref,
                     "worktree_id": rec.worktree_id,
                     "branch": rec.branch,
+                    "on_branch": true,
                 });
                 self.save_stage_state(&wf.workflow_id, "implement", &next)?;
-                self.note_on_branch(wf, head_after)?;
                 Some(next)
             }
             _ => None,
