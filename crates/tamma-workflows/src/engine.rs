@@ -15723,7 +15723,7 @@ impl CloudAnswer {
 pub const COMMIT_LOST: &str = "GIT.COMMIT_LOST";
 
 fn commit_lost(message: &str) -> WorkflowError {
-    WorkflowError::coded(ErrorCode::Conflict, COMMIT_LOST, message)
+    WorkflowError::coded(tamma_core::ErrorCode::Conflict, COMMIT_LOST, message)
 }
 
 /// How [`Workflows::cloud_commit_step`] asks for a commit.
