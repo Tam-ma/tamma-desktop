@@ -221,6 +221,15 @@ fn get(wf: &Workflows, run: &str) -> Value {
     wf.devruns_get(json!({"run_id": run})).unwrap()
 }
 
+/// A run's closed values for an assert message: its status, stage and wait reason, never
+/// its documents or messages.
+fn run_codes(r: &Value) -> String {
+    format!(
+        "status={} stage={} wait={}",
+        r["status"], r["stage"], r["wait"]["reason_code"]
+    )
+}
+
 fn respond(wf: &Workflows, run: &str, choice: &str) -> Value {
     let r = get(wf, run);
     wf.devruns_respond(
@@ -2064,6 +2073,40 @@ fn a_resume_reconciles_a_waiting_run_with_the_one_tamma_ai_still_holds() {
     assert!(brains[0].cancels.lock().unwrap().is_empty());
 }
 
+/// #1158: the card a run this computer stops on its own when its tests cannot be held to what
+/// they were before it (`no_base_commit`, which only stops the run) is a stop made here, as a
+/// broken shell's is: Tamma AI still holds the step it stopped at, so a resume does not call
+/// the run out of step with Tamma AI.
+#[test]
+fn a_resume_does_not_call_a_run_stopped_here_without_its_tests_record_out_of_step() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let before = get(&wf, &id);
+    // The run stopped here at the no-base card while Tamma AI holds its step.
+    let mut wait = before["wait"].clone();
+    wait["wait_id"] = json!("wait-no-base-2");
+    wait["reason_code"] = json!("no_base_commit");
+    wait["options"] = json!([{"id": "abort", "label": "Stop the run"}]);
+    state_db(&f)
+        .execute(
+            "UPDATE dev_runs SET wait = ?1 WHERE run_id = ?2",
+            rusqlite::params![wait.to_string(), id],
+        )
+        .unwrap();
+    let mut held = server_entry(&before, 2);
+    held.waiting_for = "step".into();
+    held.wait = None;
+    *brains[0].active.lock().unwrap() = Active::List(vec![held]);
+
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], "no_base_commit", "{r}");
+    assert!(r["last_error"].is_null(), "{r}");
+    assert_eq!(r["round"], 2, "{r}");
+}
+
 #[test]
 fn a_run_tamma_ai_already_ended_is_settled_on_resume_once() {
     let f = fx();
@@ -2497,9 +2540,124 @@ fn on_tamma_ai_an_unconfirmed_red_edit_sends_the_step_s_own_hash() {
             .all(|s| !s.contains("red_edit_unconfirmed")),
         "the local fact is not sent"
     );
+    // The names the fault keeps stay on this computer: no receipt sent carries them.
+    assert!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .all(|s| !s.contains("README.md")),
+        "the fault's file names are not sent"
+    );
     let events = f.h.events_of("DEVRUN.REFUSAL.UNCONFIRMED");
     assert_eq!(events.len(), 1, "the fault is recorded on Tamma AI too");
     assert_eq!(events[0]["fileCount"], 1);
+}
+
+/// A run from an earlier build that kept no base commit, paused before green: the facts lose
+/// their base, as such a run's do. `files` is what green's turn after the pause writes.
+fn no_base_run_paused_at_green(f: &Fx, wf: &Workflows, files: &[(&str, &str)]) -> String {
+    let pause = || tamma_workflows::ports::PortError::retryable("No account for this turn now.");
+    script_coding_design_red(&f.agent);
+    f.agent.fail(Kind::Coding, coding::GREEN, pause());
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        files,
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = start_coding(f, wf);
+    let _ = wf.devrun_drive(&id);
+    let db = state_db(f);
+    let text: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut stored: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        stored["base_oid"].is_string(),
+        "the run recorded a base at start"
+    );
+    stored["base_oid"] = Value::Null;
+    db.execute(
+        "UPDATE dev_run_data SET facts = ?1 WHERE run_id = ?2",
+        rusqlite::params![stored.to_string(), &id],
+    )
+    .unwrap();
+    id
+}
+
+/// A run from an older Tamma that recorded no base commit, in a checkout Tamma's worktree
+/// records do not hold: its tests cannot be checked, so it stops before the next step, whatever
+/// that step would change, and offers only Stop. No answer, the person's or the
+/// Orchestrator's, gets it past the stop; Stop ends it and the work stays in the checkout.
+#[test]
+fn a_run_without_a_base_or_a_worktree_record_offers_only_stop() {
+    let f = fx();
+    let wf = f.open();
+    // The turn after the pause changes only product code: the stop does not depend on it.
+    let id = no_base_run_paused_at_green(
+        &f,
+        &wf,
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    let turns = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.kind == Kind::Coding && c.stage == coding::GREEN)
+            .count()
+    };
+    let before = turns();
+    let _ = wf.devrun_drive(&id);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{}", run_codes(&r));
+    assert_eq!(
+        r["wait"]["reason_code"],
+        "no_base_commit",
+        "{}",
+        run_codes(&r)
+    );
+    let choices: Vec<String> = r["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(choices, vec![coding::CHOICE_ABORT]);
+    assert_eq!(turns(), before, "no step ran after the stop");
+    let wait_id = r["wait"]["wait_id"].clone();
+
+    // Nothing but Stop is taken, from the person or the Orchestrator.
+    for choice in [coding::CHOICE_RETRY, "use_current_commit", "proceed"] {
+        let by_person = wf.devruns_respond(
+            json!({"run_id": id, "wait_id": wait_id, "choice": choice}),
+            "local:test",
+        );
+        assert!(by_person.is_err(), "{choice}");
+        let by_orchestrator = wf.devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": id, "wait_id": wait_id, "choice": choice}),
+        );
+        assert!(by_orchestrator.is_err(), "{choice}");
+    }
+    let _ = wf.devrun_drive(&id);
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["wait_id"], wait_id, "{}", run_codes(&r));
+    assert_eq!(turns(), before, "no step ran after the refused answers");
+
+    // Stop ends the run; the step's work stays in the checkout.
+    respond(&wf, &id, coding::CHOICE_ABORT);
+    let _ = wf.devrun_drive(&id);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled", "{}", run_codes(&r));
 }
 
 /// The 0.1.70 benchmark's layout (`cod-01a2a395`) on Tamma AI: tracked tests that read a data
@@ -2573,11 +2731,14 @@ fn on_tamma_ai_the_benchmark_layout_sends_green_red_s_own_hash() {
     for i in 1..=17 {
         new_test.push_str(&format!("test('ac{i}_moves_a_booking', () => {{}});\n"));
     }
+    // Red also adds a failing test to a tracked test file, as the benchmark's did: a base file
+    // touched, so red's base discovery guards the data file the tracked tests read.
+    let smoke = format!("{}test('ac18_moves_a_booking', () => {{}});\n", tracked(5));
     f.agent.on_with_files(
         Kind::Coding,
         coding::RED,
-        json!({"status": "succeeded", "fail_reason": "assertion", "document": "17 failing tests.", "checks": ok_checks_coding(coding::RED)}),
-        &[("test/move.test.js", &new_test)],
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "18 failing tests.", "checks": ok_checks_coding(coding::RED)}),
+        &[("test/move.test.js", &new_test), ("test/smoke.test.js", &smoke)],
     );
     f.agent.on_with_files(
         Kind::Coding,
@@ -2598,13 +2759,16 @@ fn on_tamma_ai_the_benchmark_layout_sends_green_red_s_own_hash() {
         .push(0, "test result: ok. 23 passed; 0 failed; 0 ignored");
     let failing: String = (1..=17)
         .map(|i| format!("    move::ac{i}_moves_a_booking\n"))
+        .chain(std::iter::once(
+            "    smoke::ac18_moves_a_booking\n".to_owned(),
+        ))
         .collect();
     f.runner.push(
         1,
-        &format!("failures:\n{failing}\ntest result: FAILED. 23 passed; 17 failed; 0 ignored"),
+        &format!("failures:\n{failing}\ntest result: FAILED. 23 passed; 18 failed; 0 ignored"),
     );
     f.runner
-        .push(0, "test result: ok. 40 passed; 0 failed; 0 ignored");
+        .push(0, "test result: ok. 41 passed; 0 failed; 0 ignored");
     let id = start_coding(&f, &wf);
     let _ = wf.devrun_drive(&id);
     assert_eq!(get(&wf, &id)["engine"], "brain");
@@ -2625,18 +2789,17 @@ fn on_tamma_ai_the_benchmark_layout_sends_green_red_s_own_hash() {
             .filter_map(|e| e.as_str().or_else(|| e[0].as_str()).map(str::to_owned))
             .collect()
     };
-    // Green's change to tracked source runs base discovery, which reaches the data file the
-    // tracked tests read; the guarded list stays the one red recorded, so it is not wider.
     assert!(
-        names(&facts["tracked_test_files"])
+        names(&facts["guarded_test_files"])
             .iter()
             .any(|p| p == "data/rooms.json"),
-        "base discovery reaches the data file"
+        "base discovery guards the data file"
     );
-    assert_eq!(
-        names(&facts["guarded_test_files"]),
-        names(&facts["red_snapshots"][0]["files"]),
-        "one list: green's is red's record"
+    assert!(
+        names(&facts["red_snapshots"][0]["files"])
+            .iter()
+            .any(|p| p == "data/rooms.json"),
+        "red's record has it too"
     );
 
     let receipts: Vec<Value> = sent
@@ -5095,7 +5258,7 @@ fn a_revision_without_new_tests_keeps_the_existing_tests_unchanged() {
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["status"], "completed", "{}", run_codes(&r));
     // A revision that writes no new tests is not refused for it (gridcalc-sort v0.1.54: the
     // card counted "no new tests" as a refusal the policy never made), and the card is told
     // it is a revision, so it does not read 0 tests written as a test-first result.
@@ -9431,7 +9594,7 @@ fn requested_behaviour_change_updates_existing_test_via_red_review_and_records_a
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["status"], "completed", "{}", run_codes(&r));
     assert_eq!(
         std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
         UPDATED_ICS,
@@ -12090,8 +12253,10 @@ fn monorepo_nested_node_modules_are_copied_into_base_verify_scratch() {
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
     assert_eq!(
-        r["status"], "completed",
-        "monorepo nested node_modules must be available in base-verify scratch: {r}"
+        r["status"],
+        "completed",
+        "monorepo nested node_modules must be available in base-verify scratch: {}",
+        run_codes(&r)
     );
     assert_eq!(
         std::fs::read_to_string(repo.join("packages/sub/tests/ics.test.js")).unwrap(),
@@ -16022,65 +16187,6 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
     );
 }
 
-/// #1158 H1: the card a flow run in flight at an upgrade stops at is the person's alone. The
-/// Orchestrator's `workflow.answer` finds nothing it may answer, and the card stays open.
-#[test]
-fn the_orchestrator_cannot_answer_the_upgrade_card_from_chat() {
-    let f = fx();
-    let wf = f.open();
-    let work = orchestrators_run(&f, &wf);
-    f.agent.on(
-        Kind::Debug,
-        debug::INTAKE,
-        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
-            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
-    );
-    let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
-    spec.work_workflow_id = work.clone();
-    let id = wf.devrun_start(&spec).unwrap();
-    wf.devrun_drive(&id).unwrap();
-    let options = json!([
-        {"id": "keep_as_mine", "label": "Keep them as mine"},
-        {"id": "restore_tests", "label": "Restore them"},
-        {"id": "abort", "label": "Stop the run"},
-    ]);
-    state_db(&f)
-        .execute(
-            "UPDATE dev_runs SET waiting_for = 'human', wait = json_set(wait,
-                '$.reason_code', 'unrecorded_test_changes', '$.kind', 'escalation',
-                '$.options', json(?2), '$.questions', json('[]')) WHERE run_id = ?1",
-            rusqlite::params![&id, options.to_string()],
-        )
-        .unwrap();
-    let before = get(&wf, &id);
-    assert_eq!(
-        before["wait"]["reason_code"], "unrecorded_test_changes",
-        "{before}"
-    );
-    orc_says(
-        &f,
-        "Keeping them.",
-        vec![call(
-            "workflow.answer",
-            json!({"workflow_id": work, "choice": "keep_as_mine"}),
-        )],
-    );
-    orc_says(&f, "Done.", vec![]);
-    let out = wf
-        .orc_project_chat_from(
-            json!({"text": "Keep the tests as they are", "project_id": "proj"}),
-            "local:test",
-            None,
-            true,
-        )
-        .unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
-    let r = get(&wf, &id);
-    assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"], "{r}");
-    assert_eq!(r["phase"], "human", "{r}");
-    assert!(r["answered_by"].is_null(), "{r}");
-}
-
 /// A `verify_gate` step on Tamma AI, at `step_seq`.
 fn verify_gate_step(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
     tamma_workflows::devruns::DevDecision::Execute {
@@ -16184,18 +16290,133 @@ fn native_red_then_verify(f: &Fx, base_fails: bool) -> (String, Vec<Value>) {
 }
 
 /// #1158 M6: a native red records the run's pre-run baseline, so a `verify_gate` step after it
-/// never records it again or puts the upgrade card over it.
+/// never stops at the card of a run an earlier version started.
 #[test]
-fn on_tamma_ai_a_verify_gate_after_a_native_red_raises_no_upgrade_card() {
+fn on_tamma_ai_a_verify_gate_after_a_native_red_raises_no_stop_card() {
     let f = fx();
     let (status, _) = native_red_then_verify(&f, true);
     let cards: Vec<Value> =
         f.h.events_of("DEVRUN.RUN.WAITING")
             .into_iter()
-            .filter(|e| e["reasonCode"] == "unrecorded_test_changes")
+            .filter(|e| e["reasonCode"] == "no_base_commit")
             .collect();
     assert!(cards.is_empty(), "{cards:?}");
     assert_eq!(status, "halted");
+}
+
+/// A coding child on Tamma AI from the run's base commit: Tamma AI's own policy runs design,
+/// red, green and red_review here (the native path) on the ICS contract change, whose green
+/// updates the existing tracked `tests/ics.test.js` and whose red_review approves it; then
+/// Tamma AI sends a `verify_gate` step, then halts. Returns the child's status and receipts.
+fn approved_ics_change_then_verify(f: &Fx) -> (String, Vec<Value>) {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let mut start = script_ics_contract_change(f);
+    {
+        // Verify replaces refactor and the native verify: red's new test fails on the base,
+        // then the tests pass.
+        let mut queue = f.runner.queue.lock().unwrap();
+        queue.pop_back();
+        queue.pop_back();
+    }
+    f.runner.push(
+        101,
+        "running 1 test\ntest ac5_escape_semicolons ... FAILED\nfailures:\nac5_escape_semicolons\ntest result: FAILED. 0 passed; 1 failed;\n",
+    );
+    f.runner.push(
+        0,
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_escape_semicolons ... ok\ntest result: ok. 2 passed; 0 failed;\n",
+    );
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&f.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let brain = &brains[1];
+    let spawned = brain
+        .start(
+            "srv",
+            &ctx,
+            &tamma_workflows::devruns::StartSpec::default(),
+            0,
+        )
+        .unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    let policy = |next: Inject| Inject::Then(Box::new(Inject::Policy), Box::new(next));
+    *brain.inject.lock().unwrap() = Some(policy(policy(policy(Inject::Then(
+        Box::new(Inject::decide(verify_gate_step(5))),
+        Box::new(Inject::decide(halt())),
+    )))));
+    start.base_oid = Some(base);
+    let (status, _) = wf
+        .devrun_run_child(
+            DevChild {
+                start,
+                remote_run_id: "run-1-coding-ics".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+                brain_role: None,
+            },
+            &|| false,
+        )
+        .unwrap();
+    let receipts = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.get("status").is_some())
+        .collect();
+    (status, receipts)
+}
+
+/// #1158 review 2: a `verify_gate` after a native red_review that approved a change to an
+/// existing tracked test lets the approved change stand: a file in the state the native path
+/// accepted is no edit to refuse, so verify neither refuses it nor puts the old test back.
+#[test]
+fn on_tamma_ai_verify_keeps_a_test_change_red_review_approved() {
+    let f = fx();
+    let (status, receipts) = approved_ics_change_then_verify(&f);
+    assert_eq!(status, "halted");
+    let reviewed = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED_REVIEW)
+        .count();
+    assert_eq!(reviewed, 1, "red_review ran and approved the change");
+    let verify = receipts.last().expect("the verify receipt");
+    assert_ne!(verify["notes"], "red_tests_edited", "{verify}");
+    assert_eq!(verify["status"], "succeeded", "{verify}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        ICS_UPDATED,
+        "the approved change is kept"
+    );
 }
 
 /// #1158 M5: a verify refusal is no measured failure. New tests that pass on the base go to
@@ -16213,4 +16434,163 @@ fn on_tamma_ai_a_verify_refusal_is_sent_without_a_measured_failure() {
         verify.get("tests_passed").is_none_or(Value::is_null),
         "{verify}"
     );
+}
+
+/// A coding child the fake cell spawned, as an issue cycle on Tamma AI would, not yet run.
+fn spawned_child(f: &Fx, brain: &FakeBrain, remote: &str) -> tamma_workflows::devruns::DevChild {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let spec = tamma_workflows::devruns::StartSpec {
+        labels: vec!["tamma:feature".into()],
+        ..Default::default()
+    };
+    let spawned = brain.start("srv", &ctx, &spec, 0).unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    DevChild {
+        start: start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+        remote_run_id: remote.into(),
+        token: spawned.token,
+        stage_id,
+        step_seq,
+        brief,
+        brain_role: None,
+    }
+}
+
+/// Waits until `cond` holds; a test whose wait never ends fails here instead of hanging.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A Tamma AI cycle's coding child whose stage's prompt is still downloading waits in the
+/// cycle's call (its parent waits with it): it never reports itself stopped, and is never
+/// driven in the background. When the prompts come it goes on in that call and ends.
+#[test]
+fn a_coding_child_started_during_the_download_waits_with_its_cycle_then_goes_on() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install_without_index(&wf, &[]);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let child = spawned_child(&f, &brains[1], "run-1-coding-2");
+    std::thread::scope(|s| {
+        let ran = s.spawn(|| wf.devrun_run_child(child, &|| false));
+        wait_until("the child waits for its prompts", || wf.waits_for_prompts());
+        assert!(f.agent.calls().is_empty(), "no turn without its prompt");
+        assert!(!ran.is_finished(), "the cycle waits with its child");
+        store.index_came(&wf);
+        let (status, token) = ran.join().unwrap().unwrap();
+        assert_eq!(status, "completed");
+        assert!(!token.is_empty());
+    });
+    let id = child_run(&wf, "run-1-coding-2")["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !drive_kicked(&wf, &kicks).contains(&id),
+        "the child is driven only by its cycle"
+    );
+    assert!(!wf.waits_for_prompts());
+    assert_eq!(f.agent.calls()[0].stage, "design");
+}
+
+/// The cycle stops while its coding child waits for prompts (its own stop, or Tamma stopping
+/// the child): the child ends cancelled, its wait forgotten, and nothing is left to drive when
+/// the prompts come.
+#[test]
+fn a_cycle_stopped_while_its_coding_child_waits_leaves_nothing_to_drive() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install_without_index(&wf, &[]);
+    script_coding_design_red(&f.agent);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let first = spawned_child(&f, &brains[1], "run-1-coding-2");
+    let second = spawned_child(&f, &brains[1], "run-1-coding-3");
+    std::thread::scope(|s| {
+        // The cycle's own stop.
+        let ran = s.spawn(|| {
+            wf.devrun_run_child(first, &|| stop.load(std::sync::atomic::Ordering::SeqCst))
+        });
+        wait_until("the first child waits", || wf.waits_for_prompts());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, _) = ran.join().unwrap().unwrap();
+        assert_eq!(status, "cancelled");
+        assert!(!wf.waits_for_prompts());
+
+        // Tamma stopping the child, as the cycle's watcher does.
+        let ran = s.spawn(|| wf.devrun_run_child(second, &|| false));
+        wait_until("the second child waits", || wf.waits_for_prompts());
+        wf.devrun_stop_child("wf-none", "run-1-coding-3").unwrap();
+        let (status, _) = ran.join().unwrap().unwrap();
+        assert_eq!(status, "cancelled");
+    });
+    assert!(!wf.waits_for_prompts());
+    assert!(wf.wanted_prompts().is_empty());
+    store.index_came(&wf);
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert!(f.agent.calls().is_empty(), "no orphan was driven");
+    for remote in ["run-1-coding-2", "run-1-coding-3"] {
+        assert_eq!(child_run(&wf, remote)["status"], "cancelled");
+    }
+}
+
+/// A coding stage whose role prompt is still downloading waits before it does anything: red's
+/// test baseline does not run until its prompt came, and then runs once, before red's turn.
+#[test]
+fn a_stage_waiting_for_its_prompt_runs_no_test_baseline_before_it() {
+    let f = fx();
+    let wf = f.open();
+    let store = DownloadingStore::install(&wf, &["tester/write-tests"]);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert!(wf.waits_for_prompts(), "red waits for its prompt");
+    let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
+    assert_eq!(stages, [coding::DESIGN]);
+    assert!(
+        f.runner.calls.lock().unwrap().is_empty(),
+        "no test baseline before the stage's prompt came"
+    );
+
+    store.arrive(&wf, &["tester/write-tests"]);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "completed");
+    let calls = f.agent.calls();
+    assert_eq!(calls[1].stage, coding::RED);
+    // The baseline (PASS4) then red's own run (RED2): the baseline ran once.
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["summary"]["tests_written"], 2, "{run}");
 }

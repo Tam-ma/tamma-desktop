@@ -703,16 +703,11 @@ pub struct Facts {
     /// cached in `tracked_test_files` for this run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_discovery_done: bool,
-    /// True once a flow run (an `adl.coding` flow or Brain 2.0.0 steps) has recorded what was
-    /// there before it: `base_oid`, `dirty_before` and the snapshot of those files. Taken once,
-    /// before its first model turn or verify (#1153).
+    /// True once the run has recorded what was there before it: `dirty_before` and the snapshot
+    /// of those files, next to `base_oid`. Taken when the run starts (#1153); a run an earlier
+    /// version started has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pre_run_recorded: bool,
-    /// The person's answer at the card a run in flight at an upgrade stops at, before its
-    /// pre-run baseline is recorded: keep the tests that differ from the base as theirs, or
-    /// restore them. Acted on, then cleared, by the next step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_run_choice: Option<String>,
     /// Transient escalation reason when a changed existing tracked test cannot be verified
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]
@@ -930,7 +925,8 @@ pub struct RefusalFault {
 
 impl RefusalFault {
     /// Faults kept per run (the oldest go first; each was recorded when it went). A storage
-    /// floor that bounds the stored facts, not a policy: what a fault leads to is the flow's.
+    /// floor that bounds the stored facts. No step is judged by this list, so dropping an old
+    /// fault changes no outcome; a pair of hashes dropped and met again is recorded again.
     pub const MAX_KEPT: usize = 20;
 }
 

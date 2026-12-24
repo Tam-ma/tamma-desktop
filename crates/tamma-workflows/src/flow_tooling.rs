@@ -72,6 +72,7 @@ const FEATURES: &[(&str, u32)] = &[
     ("field:stage.when", 3),
     ("field:stage.on", 3),
     ("trigger_option:each_start_runs", 2),
+    ("trigger_option:held_start_max_age_secs", 3),
 ];
 
 /// A code floor on one parameter: a flow may ask for at most `max`.
@@ -661,8 +662,13 @@ pub fn min_engine_with(features: &BTreeMap<String, u32>, doc: &Value) -> u32 {
         .as_object()
         .into_iter()
         .flat_map(|t| t.values())
-        .filter(|rule| rule.get("each_start_runs").is_some())
-        .map(|_| "trigger_option:each_start_runs".to_owned());
+        .flat_map(|rule| {
+            ["each_start_runs", "held_start_max_age_secs"]
+                .into_iter()
+                .filter(|option| rule.get(*option).is_some())
+                .map(|option| format!("trigger_option:{option}"))
+                .collect::<Vec<_>>()
+        });
     stages
         .iter()
         .flat_map(|s| {

@@ -6072,8 +6072,8 @@ mod tests {
         assert_eq!(s.stage, REFACTOR);
         assert!(
             s.failures.get(GREEN).is_none_or(Vec::is_empty),
-            "{:?}",
-            s.failures
+            "{}",
+            s.failures.get(GREEN).map_or(0, Vec::len)
         );
         assert_eq!(
             s.red_tests_sha256.as_deref(),

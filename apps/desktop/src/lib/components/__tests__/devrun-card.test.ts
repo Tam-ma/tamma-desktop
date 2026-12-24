@@ -362,39 +362,6 @@ describe("DevRunCard", () => {
     expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "approve_red_edit", note: "AC-2 only asks for a non-empty greeting." });
   });
 
-  it("lets the person keep or restore the tests a run started before an update left, and says a restore keeps a copy", async () => {
-    const run = {
-      run_id: "cod-u",
-      kind: "coding",
-      project_id: "shop",
-      thread_id: "orc:shop",
-      status: "active",
-      stage: "build",
-      waiting_for: "human",
-      waiting_for_you: true,
-      wait: {
-        wait_id: "wait-unrecorded-tests-1",
-        stage_id: "build",
-        kind: "escalation",
-        reason_code: "unrecorded_test_changes",
-        question: "These test files differ from the commit the run started from: test/app.test.js.",
-        options: [{ id: "keep_as_mine" }, { id: "restore_tests" }, { id: "abort" }],
-        questions: [],
-      },
-    };
-    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
-    render(DevRunCard, { props: { run: normalizeRun(run)! } });
-    expect(screen.getByTestId("devrun-status")).toHaveTextContent("keeps a copy of each file first");
-    const choices = screen.getAllByTestId("devrun-choice");
-    expect(choices.map((b) => b.dataset["choice"]).sort()).toEqual(["abort", "keep_as_mine", "restore_tests"]);
-    const restore = choices.find((b) => b.dataset["choice"] === "restore_tests")!;
-    expect(restore).toHaveTextContent(en["devruns.choice.restore_tests"]);
-    expect(choices.find((b) => b.dataset["choice"] === "keep_as_mine")!).toHaveTextContent(en["devruns.choice.keep_as_mine"]);
-    expect(restore).toBeEnabled();
-    await userEvent.click(restore);
-    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "restore_tests" });
-  });
-
   it("lets a debug hand-off send the work back to coding with a direction", async () => {
     const run = debugRun("dbg-b", "wait-hypothesize-1", {
       stage: "hypothesize",

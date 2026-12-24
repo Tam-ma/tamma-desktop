@@ -68,6 +68,7 @@ pub mod orch_tools;
 pub mod policy;
 pub mod ports;
 pub mod processes;
+pub mod prompt_wait;
 pub mod proofs;
 pub mod provider_health;
 pub mod read_only_watch;

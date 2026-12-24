@@ -1908,7 +1908,12 @@ pub fn test_markers(text: &str) -> u32 {
 /// files included, paths relative to the worktree). A deleted file hashes as `deleted`, and so
 /// does a nested repository that changed.
 pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
-    let Ok(out) = git
+    try_dirty_files(git, root).unwrap_or_default()
+}
+
+/// [`dirty_files`], or `None` when `git status` fails: an empty list then is no record.
+pub fn try_dirty_files(git: &tamma_git::Git, root: &Path) -> Option<Vec<(String, String)>> {
+    let out = git
         .cmd(root)
         .args([
             "status",
@@ -1918,9 +1923,8 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
             "--no-renames",
         ])
         .run()
-    else {
-        return Vec::new();
-    };
+        .ok()
+        .filter(|o| o.code == Some(0))?;
     let mut files = BTreeMap::new();
     for entry in out.stdout.split(|b| *b == 0).filter(|e| e.len() > 3) {
         let path = String::from_utf8_lossy(&entry[3..]).into_owned();
@@ -1934,7 +1938,7 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
     for nested in tamma_git::nested::changed(git, root, true).unwrap_or_default() {
         files.insert(nested.to_string_lossy().into_owned(), "deleted".to_owned());
     }
-    files.into_iter().collect()
+    Some(files.into_iter().collect())
 }
 
 /// Deterministic SHA-256 fingerprint of the entire worktree state (`HEAD` OID + every staged,
@@ -3057,10 +3061,42 @@ pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> Option<Str
         .map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
-/// The paths that differ between `base` and the worktree (see [`GuardedRead::changed_against`]):
-/// an edit committed since `base` included. `None` when git cannot tell.
-pub fn changed_from_base(git: &tamma_git::Git, root: &Path, base: &str) -> Option<Vec<String>> {
-    GuardedRead::new(git, root)?.changed_against(base)
+/// The paths that differ between `base` and the worktree, an edit committed since `base`
+/// included: read through [`GuardedRead::changed_against`], or, in a checkout
+/// [`GuardedRead::new`] refuses (a partial clone, settings that name a hook, grafts, a work
+/// tree elsewhere), what plain git lists as before: `git status` and
+/// `git diff --name-only <base> HEAD` (an edit committed since `base`). `None` when git cannot
+/// tell, either way: never an empty list in its place.
+pub fn changed_paths_since(git: &tamma_git::Git, root: &Path, base: &str) -> Option<Vec<String>> {
+    if let Some(read) = GuardedRead::new(git, root) {
+        return read.changed_against(base);
+    }
+    let mut paths: BTreeSet<String> = try_dirty_files(git, root)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    let committed = git
+        .cmd(root)
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            base,
+            "HEAD",
+            "--",
+        ])
+        .run()
+        .ok()
+        .filter(|o| o.code == Some(0))?;
+    paths.extend(
+        committed
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned()),
+    );
+    Some(paths.into_iter().collect())
 }
 
 /// Source extensions whose files [`holds_tests`] reads for test lines.

@@ -249,6 +249,7 @@ export type DaemonOp =
   | { op: "project_repos_add"; project_id: string; path: string }
   | { op: "project_repos_remove"; project_id: string; name: string }
   | { op: "project_repos_discover"; project_id: string; trigger: FlowTrigger }
+  | { op: "held_flow_start_cancel"; workflow_id: string }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
   | { op: "secret_hook_status" }
@@ -364,7 +365,7 @@ export type DaemonOp =
       op: "devruns_respond";
       run_id: string;
       wait_id: string;
-      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort" | "known_issue" | "known_issue_fix_next" | "tech_debt" | "tech_debt_fix_next" | "restore_red_tests" | "approve_red_edit" | "keep_as_mine" | "restore_tests" | "back_to_coding" | "approve" | "skip";
+      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort" | "known_issue" | "known_issue_fix_next" | "tech_debt" | "tech_debt_fix_next" | "restore_red_tests" | "approve_red_edit" | "back_to_coding" | "approve" | "skip";
       answers?: { question_id: string; answer: string }[];
       note?: string;
       command_id?: string;

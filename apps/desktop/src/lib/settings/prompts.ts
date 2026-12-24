@@ -16,11 +16,12 @@ export type PromptSource = "builtin" | "user" | "project";
 
 /**
  * Why an action runs on its role's general prompt although the library lists it: this
- * version of Tamma could not use its entry, or its file has not downloaded yet.
+ * version of Tamma could not use its entry. (One whose file has not downloaded yet is waited
+ * for, never replaced.)
  */
-export type PromptFallback = "refused" | "downloading";
+export type PromptFallback = "refused";
 
-const FALLBACKS: readonly PromptFallback[] = ["refused", "downloading"];
+const FALLBACKS: readonly PromptFallback[] = ["refused"];
 
 export interface PromptFrontMatter {
   variables: string[];
@@ -194,7 +195,6 @@ export const STAGE_KEY: Record<string, MessageKey> = {
 
 export const FALLBACK_KEY: Record<PromptFallback, MessageKey> = {
   refused: "prompts.fallback.refused",
-  downloading: "prompts.fallback.downloading",
 };
 
 export const SOURCE_KEY: Record<PromptSource, MessageKey> = {

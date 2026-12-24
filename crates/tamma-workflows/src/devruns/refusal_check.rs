@@ -220,11 +220,8 @@ mod tests {
             },
         ];
         let text = refusal_text(&diffs);
-        assert!(
-            text.contains("`test/a'b.test.js` changed, `test/c.test.js` added."),
-            "{text}"
-        );
-        assert!(text.ends_with(SETTLE), "{text}");
+        assert!(text.contains("`test/a'b.test.js` changed, `test/c.test.js` added."));
+        assert!(text.ends_with(SETTLE));
         assert!(
             !SETTLE.contains("restore"),
             "Tamma does not restore every file"
