@@ -218,7 +218,7 @@ jobs:
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
             # No Apple certificate: sign the whole app without one ("-"). Left out, the app keeps
             # only its linker signature, and macOS on Apple Silicon calls the download damaged.
-            export APPLE_SIGNING_IDENTITY="-"
+            if [ "$RUNNER_OS" = "macOS" ]; then export APPLE_SIGNING_IDENTITY="-"; fi
           fi
           pnpm tauri build --target "$BUILD_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.release.conf.json -- --locked
 
