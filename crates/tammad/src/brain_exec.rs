@@ -912,6 +912,7 @@ Return a JSON object with:
                         tracked_test_files: &tracked_tests,
                         base_tracked_snapshot: &[],
                         base_tracked_snapshot_incomplete: false,
+                        run_changes: &[],
                     },
                     Some(prove_on_base),
                 );

@@ -2077,7 +2077,9 @@ impl RemoteRunDriver {
             let mut action: Option<(String, ActionOutcome)> = None;
             let mut tracker_outcome: Option<ActionOutcome> = None;
             let mut main_failed = false;
-            for call in &calls[..main_end] {
+            // Calls of the step that did not run because of what engine 8 found in a reply.
+            let mut calls_skipped = false;
+            for (i, call) in calls[..main_end].iter().enumerate() {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -2127,11 +2129,13 @@ impl RemoteRunDriver {
                         tracker_outcome = None;
                     }
                 }
-                // A reply that never gave the step's declared values: what comes after it would
-                // act on a report nobody could read.
+                // A reply that never gave the step's declared values, or output that cannot be
+                // hashed for them or for the lock: what comes after it would act on a step that
+                // cannot count.
+                calls_skipped = engine8.stops_calls() && i + 1 < main_end;
                 let stop = o.status != CallStatus::Succeeded
                     || o.review_approved == Some(false)
-                    || engine8.reply_invalid();
+                    || engine8.stops_calls();
                 outcomes.push(o);
                 if stop {
                     main_failed = true;
@@ -2227,6 +2231,10 @@ impl RemoteRunDriver {
                 }
                 r
             };
+            // The step did not do all of its work, as with skipped `after_calls`.
+            if calls_skipped && receipt.status == ReceiptStatus::Succeeded {
+                receipt.status = ReceiptStatus::Failed;
+            }
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
