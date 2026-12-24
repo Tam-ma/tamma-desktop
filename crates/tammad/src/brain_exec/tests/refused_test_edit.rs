@@ -38,11 +38,18 @@ struct Run {
     w: World,
     exec: DaemonExecutor,
     wt: PathBuf,
+    /// The person's checkout, whose `main` is the run's base branch.
+    repo: PathBuf,
     seq: AtomicU32,
     _repo: tempfile::TempDir,
 }
 
 async fn run() -> Run {
+    run_with(&[]).await
+}
+
+/// [`run`] on a project that also holds `files` at the base.
+async fn run_with(files: &[(&str, &str)]) -> Run {
     let w = world_with_checkouts().await;
     let repo_dir = tempfile::tempdir().unwrap();
     let repo = tamma_core::paths::canonicalize(repo_dir.path()).unwrap();
@@ -53,6 +60,9 @@ async fn run() -> Run {
     )
     .unwrap();
     std::fs::write(repo.join(TEST_FILE), BASE_TEST).unwrap();
+    for (path, text) in files {
+        std::fs::write(repo.join(path), text).unwrap();
+    }
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["config", "user.name", "Tamma Test"],
@@ -72,7 +82,7 @@ async fn run() -> Run {
     let wt = w.wf.cloud_worktree(&row).unwrap();
     let exec = DaemonExecutor::new(
         Some(w.hub.clone()),
-        Some(repo),
+        Some(repo.clone()),
         Arc::downgrade(&w.wf),
         Some(row),
         tamma_core::agent_pids::AgentPidRegistry::new(),
@@ -82,6 +92,7 @@ async fn run() -> Run {
         w,
         exec,
         wt,
+        repo,
         seq: AtomicU32::new(1),
         _repo: repo_dir,
     }
@@ -315,4 +326,322 @@ async fn a_refused_test_edit_never_passes_review_then_verify() {
     );
     let verify = r.verify();
     r.assert_weakened_test_does_not_ship(&verify);
+}
+
+/// What the project's test holds on the base branch after someone else changed it.
+const UPSTREAM_TEST: &str = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { add } = require('../app.js');\n\ntest('adds two numbers', () => {\n  assert.equal(add(20, 22), 42);\n});\n";
+
+impl Run {
+    fn test_on_disk(&self) -> String {
+        std::fs::read_to_string(self.wt.join(TEST_FILE)).unwrap()
+    }
+
+    /// The test as the change recorded for delivery holds it.
+    fn delivered_test(&self) -> String {
+        let change = self.exec.delivery.lock().unwrap().change.clone();
+        let head = change.expect("a change is recorded")["head"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        git(&self.wt, &["show", &format!("{head}:{TEST_FILE}")])
+    }
+
+    /// Another executor on the same run, with nothing in memory: Tamma restarted.
+    fn restart(&mut self) {
+        let row = self.exec.workflow.clone();
+        self.exec = self.executor(row);
+    }
+
+    fn executor(&self, row: Option<WorkflowRow>) -> DaemonExecutor {
+        let exec = DaemonExecutor::new(
+            Some(self.w.hub.clone()),
+            Some(self.repo.clone()),
+            Arc::downgrade(&self.w.wf),
+            row,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        exec.worktree.set(self.wt.clone()).unwrap();
+        exec
+    }
+
+    fn edits_app(&self) -> CallOutcome {
+        self.write_step(|wt| {
+            std::fs::write(
+                wt.join("app.js"),
+                "exports.add = (a, b) => b + a;\nexports.sub = (a, b) => a - b;\n",
+            )
+            .unwrap();
+        })
+    }
+
+    /// The contents of `path` in every worktree Tamma kept before it put files back.
+    fn kept_copies(&self, path: &str) -> Vec<String> {
+        git(
+            &self.wt,
+            &["for-each-ref", "--format=%(refname)", "refs/tamma/cp/"],
+        )
+        .lines()
+        .filter(|name| name.ends_with("/before"))
+        .map(|name| git(&self.wt, &["show", &format!("{name}:{path}")]))
+        .collect()
+    }
+
+    /// A finished coding run of this work run whose review approved the test file as `text`.
+    fn approve_test_change(&self, text: &str) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        let blob = git(
+            &self.wt,
+            &[
+                "hash-object",
+                "-w",
+                "--no-filters",
+                "--",
+                &file.path().to_string_lossy(),
+            ],
+        );
+        let sha = "a".repeat(64);
+        let facts = json!({
+            "base_oid": git(&self.wt, &["rev-parse", "HEAD"]).trim(),
+            "approved_red_changes": [{"sha256": sha, "reason": "AC-1 changes the sum"}],
+            "red_snapshots": [{"sha256": sha, "files": [[TEST_FILE, blob.trim()]]}],
+        });
+        let db = rusqlite::Connection::open(&self.w.workflows_db).unwrap();
+        db.execute(
+            "INSERT INTO dev_runs(run_id,kind,workflow_id,engine,work_workflow_id,project_id,thread_id,
+                wire_thread_id,origin,status,phase,stage,waiting_for,started_at_ms,updated_at_ms)
+             VALUES ('child-1176','coding','desktop-coding','brain',?1,'shop','t','wire',
+                'issue','completed','done','self_review','step',0,0)",
+            [&self.exec.workflow.as_ref().unwrap().workflow_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO dev_run_data(run_id,request,facts) VALUES ('child-1176','Made up',?1)",
+            [facts.to_string()],
+        )
+        .unwrap();
+    }
+}
+
+fn status_and_note(out: &CallOutcome) -> (CallStatus, Option<&str>) {
+    (out.status, out.note.as_deref())
+}
+
+const REFUSED: (CallStatus, Option<&str>) =
+    (CallStatus::NeedsRevision, Some("existing_tests_edited"));
+const DONE: (CallStatus, Option<&str>) = (CallStatus::Succeeded, None);
+
+/// The refused file goes back as it was, what the agent wrote is kept first, and the next
+/// writing turn is told, all on this computer: the outcome's note is a code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_test_is_put_back_after_a_copy_was_kept() {
+    let r = run().await;
+    r.refused_edit();
+    assert_eq!(r.test_on_disk(), BASE_TEST);
+    assert!(r.kept_copies(TEST_FILE).contains(&WEAKENED_TEST.to_owned()));
+    let told = r.exec.delivery.lock().unwrap().refused_tests.clone();
+    assert!(told.is_some_and(|note| note.contains(TEST_FILE)));
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert!(r.exec.delivery.lock().unwrap().refused_tests.is_none());
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+}
+
+/// The agent's own commit of the weakened test stays in the branch's history. The commit that
+/// is delivered sits on top of it and holds the original test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_delivered_commit_holds_the_original_test_on_top_of_the_agents_commit() {
+    let r = run().await;
+    let out = r.write_step(|wt| {
+        std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+        agent_commits(wt);
+    });
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(r.test_on_disk(), BASE_TEST);
+    assert_eq!(
+        git(&r.wt, &["show", &format!("HEAD:{TEST_FILE}")]),
+        WEAKENED_TEST,
+        "setup: the agent's commit is still there"
+    );
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(r.delivered_test(), BASE_TEST);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+}
+
+/// No way of moving `HEAD` makes the agent's edit the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_head_any_other_way_does_not_hide_a_test_edit() {
+    type Move = fn(&Path);
+    let ways: [(&str, Move); 4] = [
+        ("amend", |wt| {
+            agent_commits(wt);
+            std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+            git(wt, &["commit", "-q", "-a", "--amend", "-m", "agent"]);
+        }),
+        ("reset to a commit made aside", |wt| {
+            std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+            agent_commits(wt);
+            let aside = git(wt, &["rev-parse", "HEAD"]);
+            git(wt, &["reset", "-q", "--hard", "HEAD~1"]);
+            git(wt, &["reset", "-q", "--hard", aside.trim()]);
+        }),
+        ("another branch", |wt| {
+            git(wt, &["checkout", "-q", "-b", "aside"]);
+            std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+            agent_commits(wt);
+        }),
+        ("a branch with no history", |wt| {
+            git(wt, &["checkout", "-q", "--orphan", "alone"]);
+            std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+            agent_commits(wt);
+        }),
+    ];
+    for (way, work) in ways {
+        let r = run().await;
+        let out = r.write_step(work);
+        assert_eq!(status_and_note(&out), REFUSED, "{way}");
+        assert_eq!(r.test_on_disk(), BASE_TEST, "{way}");
+        r.write_step(|_| {});
+        r.git_action("commit");
+        let verify = r.verify();
+        r.assert_weakened_test_does_not_ship(&verify);
+    }
+}
+
+/// A test taken out of the index and ignored is still on disk, so the checks pass, and is
+/// missing from the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_dropped_from_the_index_only_is_refused_and_ships_again() {
+    let r = run().await;
+    let out = r.write_step(|wt| {
+        git(wt, &["rm", "-q", "--cached", TEST_FILE]);
+        std::fs::write(wt.join(".gitignore"), "test/\n").unwrap();
+    });
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(r.delivered_test(), BASE_TEST);
+}
+
+/// A test somebody else changed on the base branch arrives by sync and is no edit of the run.
+/// The run's own edit of the same file still is, and goes back to the new version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_change_from_a_sync_is_accepted_and_the_runs_own_edit_of_it_is_not() {
+    let mut r = run().await;
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+    git(&r.repo, &["commit", "-q", "-a", "-m", "upstream"]);
+    let sync = r.git_action("sync");
+    assert_eq!(
+        (sync.status, sync.changed),
+        (CallStatus::Succeeded, Some(true))
+    );
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+    // The synced base is on disk, not in this executor.
+    r.restart();
+    assert_eq!(status_and_note(&r.write_step(|_| {})), DONE);
+
+    let own = r.write_step(|wt| {
+        std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+        agent_commits(wt);
+    });
+    assert_eq!(status_and_note(&own), REFUSED);
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(r.delivered_test(), UPSTREAM_TEST);
+}
+
+/// An upstream commit the agent merges by itself was recorded by nobody: it is not the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_the_agent_merges_by_itself_is_not_accepted() {
+    let r = run().await;
+    std::fs::write(r.repo.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    git(&r.repo, &["commit", "-q", "-a", "-m", "upstream"]);
+    let out = r.write_step(|wt| {
+        git(wt, &["merge", "-q", "main"]);
+    });
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(r.test_on_disk(), BASE_TEST);
+}
+
+/// A change the coding run's review approved passes at exactly the content it approved, and a
+/// later edit goes back to that content, not to the base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_test_change_stays_approved() {
+    let mut r = run().await;
+    r.approve_test_change(UPSTREAM_TEST);
+    std::fs::write(r.wt.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+    r.restart();
+    assert_eq!(status_and_note(&r.write_step(|_| {})), DONE);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+    assert_eq!(r.delivered_test(), UPSTREAM_TEST);
+
+    r.refused_edit();
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+}
+
+/// Tamma stops after the agent weakened and committed the test, before any guard saw it. After
+/// the restart nothing is in memory, and the recorded base still refuses it, at the commit and
+/// at the check gate alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_in_the_middle_does_not_hide_a_test_edit() {
+    for at_verify in [false, true] {
+        let mut r = run().await;
+        std::fs::write(r.wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+        agent_commits(&r.wt);
+        r.restart();
+        let first = if at_verify {
+            r.verify()
+        } else {
+            r.git_action("commit")
+        };
+        assert_eq!(status_and_note(&first), REFUSED);
+        assert_eq!(first.tests_passed, None);
+        assert_eq!(r.test_on_disk(), BASE_TEST);
+        assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+        assert_eq!(r.delivered_test(), BASE_TEST);
+        assert_eq!(status_and_note(&r.verify()), DONE);
+    }
+}
+
+/// With worktrees managed and none recorded for the run, there is nothing to compare with: every
+/// step that could let a test edit through is blocked, which the server turns into a question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_with_no_recorded_base_is_blocked() {
+    let mut r = run().await;
+    let mut row = r.w.executor("acme/app#1177").workflow.clone().unwrap();
+    let known = r.exec.workflow.clone().unwrap();
+    row.params = known.params;
+    r.exec = r.executor(Some(row));
+    for out in [
+        r.write_step(|_| panic!("no turn is spent")),
+        r.git_action("commit"),
+        r.git_action("commit_work_in_progress"),
+        r.verify(),
+    ] {
+        assert_eq!(
+            status_and_note(&out),
+            (CallStatus::Blocked, Some("no_base_commit"))
+        );
+    }
+}
+
+/// A Rust source file with tests inside it holds product code too. It stays refused and is not
+/// put back: that would undo the product code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_file_with_a_weakened_inline_test_is_refused_and_left_alone() {
+    const BASE: &str = "pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn is_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n";
+    const EDITED: &str = "pub fn one() -> u8 {\n    2 - 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn is_one() {\n        assert!(true);\n    }\n}\n";
+    let r = run_with(&[("lib.rs", BASE)]).await;
+    let out = r.write_step(|wt| std::fs::write(wt.join("lib.rs"), EDITED).unwrap());
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(
+        std::fs::read_to_string(r.wt.join("lib.rs")).unwrap(),
+        EDITED
+    );
+    assert_eq!(status_and_note(&r.git_action("commit")), REFUSED);
+    assert_eq!(status_and_note(&r.verify()), REFUSED);
 }
