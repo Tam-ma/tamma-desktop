@@ -6946,67 +6946,94 @@ mod tests {
     }
 
     /// Tamma refused the attempt itself (red: an old test went missing, and the suite fails)
-    /// and the reply says it is blocked by Tamma's check: that is no program, so no missing-tool
-    /// card to answer `proceed` on. Blocked is asked at once, counted toward nothing (the
-    /// suite failing included): the person says how to go on.
+    /// and the reply says it is blocked, naming a tool. Tamma cannot tell a tool that is really
+    /// missing from one that is not without guessing from words, so the person sees the
+    /// missing-tool card for the reply as reported. Nothing is counted. "Proceed" skips only the
+    /// named tool, never Tamma's check: the next attempt with the same refusal is refused again.
     #[test]
-    fn a_reply_blocked_by_tamma_s_old_test_missing_refusal_opens_no_missing_tool_card() {
-        let mut blocked = session_receipt(17, 17, "old_test_missing", SHA, Some(SHA), false, None);
+    fn a_blocked_reply_naming_a_tool_after_tamma_s_refusal_shows_the_card_and_the_refusal_stands() {
+        let refused = session_receipt(17, 17, "old_test_missing", SHA, Some(SHA), false, None);
+        let mut blocked = refused.clone();
         blocked.status = Status::Blocked;
-        blocked.tests_measured = true;
         blocked.missing_tool = Some(super::super::receipt::MissingTool {
             tool: "read access to Tamma's red-test record".into(),
             why: "Tamma says an old test is missing".into(),
         });
         let s = State::initial_session(&[], 0).advance(Some(&blocked), 0);
-        let w = s.pending.as_ref().expect("asked at once");
         assert_eq!(
-            w.reason_code,
-            super::super::debug::REPEATING,
-            "no missing-tool card"
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(MISSING_TOOL)
         );
-        assert!(
-            w.question.contains("reported it is blocked"),
-            "{}",
-            w.question
-        );
-        assert!(s.tools.asked.is_empty(), "no program was asked about");
-        assert!(
-            s.attempts.is_empty() && s.failures.is_empty(),
-            "nothing counted"
-        );
+        assert_eq!(s.tools.asked.len(), 1);
+        assert!(s.attempts.is_empty() && s.failures.is_empty());
         assert!(s.measured_failures.is_empty() && s.refusals.is_empty());
         assert_eq!(s.stage, SESSION);
-        // The person's guidance: the session runs again with it.
+
+        // "Proceed" skips the tool; the session runs again, and Tamma's refusal still stands.
+        let proceed = s.apply_human(Some(missing_tool::CHOICE_PROCEED), None, 0);
+        assert!(proceed.pending.is_none() && !proceed.is_terminal());
+        assert_eq!(proceed.stage, SESSION);
+        let again = proceed.clone().advance(Some(&refused), 0);
+        assert!(!again.is_terminal());
+        assert_eq!(again.stage, SESSION, "not past the session");
+        assert!(again.pending.is_none());
+        assert!(again
+            .last_notes
+            .as_deref()
+            .is_some_and(|n| n.contains("old_test_missing")));
+        // Exactly what a run that never saw the card gets for the same receipt.
+        let never_asked = State::initial_session(&[], 0).advance(Some(&refused), 0);
+        assert_eq!(again.stage, never_asked.stage);
+        assert_eq!(again.last_notes, never_asked.last_notes);
+        let spent = |st: &State| {
+            st.attempts
+                .iter()
+                .filter(|(_, n)| **n > 0)
+                .map(|(k, n)| (k.clone(), *n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spent(&again), spent(&never_asked));
+        assert_eq!(again.failures, never_asked.failures);
+        assert_eq!(again.refusals, never_asked.refusals);
+        assert_eq!(again.measured_failures, never_asked.measured_failures);
+
+        // The same blocked reply after the answer names a tool already asked about: the run
+        // ends, and the person can start it again.
+        let ended = proceed.advance(Some(&blocked), 0);
+        assert!(ended.is_terminal());
+        assert_eq!(
+            ended.reason_code.as_deref(),
+            Some(missing_tool::STILL_MISSING)
+        );
+    }
+
+    /// A blocked reply that names no tool asks the person how to go on, counted toward nothing;
+    /// blocked again right after the answer is asked again at once as the same result after the
+    /// answer, a wait the run goes on from.
+    #[test]
+    fn a_blocked_reply_naming_no_tool_is_asked_again_after_the_answer() {
+        let mut blocked = session_receipt(17, 17, "old_test_missing", SHA, Some(SHA), false, None);
+        blocked.status = Status::Blocked;
+        let s = State::initial_session(&[], 0).advance(Some(&blocked), 0);
+        let w = s.pending.as_ref().expect("asked at once");
+        assert_eq!(w.reason_code, super::super::debug::REPEATING);
+        assert!(s.tools.asked.is_empty());
+        assert!(s.attempts.is_empty() && s.failures.is_empty());
+        assert!(s.measured_failures.is_empty() && s.refusals.is_empty());
         let retry = s.apply_human(Some(CHOICE_MORE_INFO), Some("Keep the old test."), 0);
-        assert!(retry.pending.is_none() && !retry.is_terminal(), "{retry:?}");
+        assert!(retry.pending.is_none() && !retry.is_terminal());
         assert_eq!(retry.stage, SESSION);
         assert!(retry.brief().contains("Keep the old test."));
-        assert!(!retry.blocked_asked);
-        // Blocked again right after the answer: asked again at once as the same result after
-        // the answer, a wait the run goes on from.
         let again = retry.advance(Some(&blocked), 0);
-        assert!(!again.is_terminal(), "{again:?}");
+        assert!(!again.is_terminal());
         assert_eq!(
             again.pending.as_ref().map(|w| w.reason_code.as_str()),
             Some(missing_tool::SAME_AFTER_ANSWER)
         );
-        assert!(again.tools.asked.is_empty(), "still no missing-tool card");
         let goes_on = again.apply_human(Some(CHOICE_MORE_INFO), Some("Read the record."), 0);
         assert!(goes_on.pending.is_none() && !goes_on.is_terminal());
         assert_eq!(goes_on.stage, SESSION);
         assert_eq!(goes_on.answered_result.as_deref(), Some(BLOCKED));
-        // A real program is still asked about once.
-        let mut wrangler = blocked.clone();
-        wrangler.missing_tool = Some(super::super::receipt::MissingTool {
-            tool: "wrangler".into(),
-            why: "offline".into(),
-        });
-        let asked = State::initial_session(&[], 0).advance(Some(&wrangler), 0);
-        assert_eq!(
-            asked.pending.as_ref().map(|w| w.reason_code.as_str()),
-            Some(MISSING_TOOL)
-        );
     }
 
     /// With no test command the agent's word is no measurement: a failure it reports is no

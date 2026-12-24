@@ -104,3 +104,9 @@ The server's list for tamma #873 settled what counts toward debugging and what d
   forms.
 - The "tamma" word check in `is_program` was a string heuristic in code. The standing-edit
   branch comes first and already decides the benchmark case, so the check is gone.
+- With the word check gone, a blocked reply that names a tool after Tamma's own refusal shows
+  the missing-tool card as reported: a program that is really missing can be why an old test
+  did not run, and Tamma cannot tell the two apart without guessing from words. "Proceed"
+  skips only that tool; the next attempt with the same refusal is sent back exactly as in a
+  run that never saw the card. The same blocked reply after the answer ends the run as
+  `missing_tool_after_answer`, and the person can start it again.
