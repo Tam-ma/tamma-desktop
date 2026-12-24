@@ -9769,14 +9769,19 @@ impl Workflows {
                 }
             }
         }
-        Err(WorkflowError::conflict(
+        Err(commit_lost(
             "The run's branch no longer has the last commit Tamma made on it.",
         ))
     }
 
-    /// What an agent committed on the run's branch itself since the last commit Tamma knows,
-    /// for the approval of a commit step to say. `None` when it committed nothing.
-    pub fn cloud_agent_commits(&self, wf: &WorkflowRow) -> Result<Option<AgentCommits>> {
+    /// What is on the run's branch at `head` since the last commit Tamma knows, for the approval
+    /// of a commit step to say. `None` when that is nothing. `head` is the commit the approval is
+    /// for ([`Self::cloud_head`]), not `HEAD` read again: what the card says is what it covers.
+    pub fn cloud_agent_commits(
+        &self,
+        wf: &WorkflowRow,
+        head: &str,
+    ) -> Result<Option<AgentCommits>> {
         let Some(ws) = self.cfg.ports.workspace.as_ref() else {
             return Ok(None);
         };
@@ -9787,10 +9792,7 @@ impl Workflows {
             .active_path(&rec.worktree_id)
             .map_err(WorkflowError::from_git)?;
         let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
-        let Some(head) = git.head(&root).map_err(WorkflowError::from_git)? else {
-            return Ok(None);
-        };
-        let since = self.known_commit(wf, &rec, &git, &root, &head)?.commit;
+        let since = self.known_commit(wf, &rec, &git, &root, head)?.commit;
         if since == head {
             return Ok(None);
         }
@@ -9803,13 +9805,28 @@ impl Workflows {
                 .text())
         };
         // Along the branch only: a merge of the base is one commit, not the base's own ones too.
-        let commits = read(&[
+        let range = format!("{since}..{head}");
+        let log = read(&[
             "log",
             "--first-parent",
             "--no-show-signature",
-            "--format=%h %s",
+            "--format=%P%x09%h %s",
             "--end-of-options",
-            &format!("{since}..{head}"),
+            &range,
+        ])?;
+        let own = read(&[
+            "log",
+            "--first-parent",
+            "--no-merges",
+            "--no-show-signature",
+            "--format=",
+            "--name-only",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            &range,
         ])?;
         let files = read(&[
             "diff",
@@ -9820,16 +9837,23 @@ impl Workflows {
             "-z",
             "--end-of-options",
             &since,
-            &head,
+            head,
         ])?;
-        let commits: Vec<String> = commits.lines().map(str::to_owned).collect();
-        Ok((!commits.is_empty()).then(|| AgentCommits {
-            commits,
-            files: files
-                .split('\0')
-                .filter(|f| !f.is_empty())
-                .map(str::to_owned)
-                .collect(),
+        let own: std::collections::BTreeSet<&str> = own
+            .split('\0')
+            .map(|f| f.trim_start_matches('\n'))
+            .collect();
+        let (files, merged_files): (Vec<String>, Vec<String>) = files
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .partition(|f| own.contains(f.as_str()));
+        let log: Vec<(&str, &str)> = log.lines().filter_map(|l| l.split_once('\t')).collect();
+        Ok((!log.is_empty()).then(|| AgentCommits {
+            merges: log.iter().filter(|(p, _)| p.contains(' ')).count(),
+            commits: log.iter().map(|(_, c)| (*c).to_owned()).collect(),
+            files,
+            merged_files,
         }))
     }
 
@@ -9968,7 +9992,7 @@ impl Workflows {
                     // What Tamma sealed there is in neither the branch nor the worktree.
                     if let Some(sealed) = &known.sealed {
                         if !holds(sealed)? {
-                            return Err(WorkflowError::conflict(
+                            return Err(commit_lost(
                                 "The run's worktree no longer has the work Tamma committed.",
                             ));
                         }
@@ -10009,13 +10033,16 @@ impl Workflows {
             ws.pin_reviewed(&cp, &head).map_err(git_err)?;
             head
         };
-        let previous_base = self.read(|c| {
+        let previous = self.read(|c| {
             Ok(load_workflow(c, &wf.workflow_id)?
                 .outputs
                 .get("implement")
-                .and_then(|v| v["base_oid"].as_str())
-                .map(str::to_owned))
+                .cloned())
         })?;
+        let previous_base = previous
+            .as_ref()
+            .and_then(|v| v["base_oid"].as_str())
+            .map(str::to_owned);
         let base_oid = match previous_base {
             Some(prev)
                 if tamma_git::runner::is_full_oid(&prev)
@@ -10033,7 +10060,12 @@ impl Workflows {
             "worktree_id": rec.worktree_id,
             "branch": rec.branch
         });
-        self.save_stage_state(&wf.workflow_id, "implement", &change)?;
+        // The same commit sealed again is still one the branch had ([`Self::note_on_branch`]).
+        let mut saved = change.clone();
+        if previous.is_some_and(|p| p["head"] == saved["head"] && p["on_branch"] == true) {
+            saved["on_branch"] = json!(true);
+        }
+        self.save_stage_state(&wf.workflow_id, "implement", &saved)?;
         Ok(Some(change))
     }
 
@@ -15687,6 +15719,13 @@ impl CloudAnswer {
     }
 }
 
+/// The stable code of a commit step that found work Tamma committed gone.
+pub const COMMIT_LOST: &str = "GIT.COMMIT_LOST";
+
+fn commit_lost(message: &str) -> WorkflowError {
+    WorkflowError::coded(ErrorCode::Conflict, COMMIT_LOST, message)
+}
+
 /// How [`Workflows::cloud_commit_step`] asks for a commit.
 #[derive(Debug, Clone, Copy)]
 struct OnlyChanges<'a> {
@@ -15706,8 +15745,12 @@ struct KnownCommit {
 pub struct AgentCommits {
     /// `<short id> <subject>`, newest first. A merge counts once, without what it brought in.
     pub commits: Vec<String>,
-    /// The files they change, all together, with those a merge brought in.
+    /// How many of them are merges.
+    pub merges: usize,
+    /// The files the others change, all together.
     pub files: Vec<String>,
+    /// The other files that differ: a merge brought those changes in.
+    pub merged_files: Vec<String>,
 }
 
 /// The two texts of an approval card that says what a call is: `shared`, the task's summary,
