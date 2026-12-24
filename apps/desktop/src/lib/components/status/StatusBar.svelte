@@ -137,7 +137,7 @@
     <Icon name="rotateCcw" size={13} /><span class="font-mono tabular-nums">{reversible.history.length}</span>
   </button>
   <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" aria-label={i18n.t("status.language", { lang: i18n.t(i18n.locale === "en" ? "prefs.lang.ar" : "prefs.lang.en") })} onclick={toggleLocale} data-testid="locale-toggle">
-    <Icon name="languages" size={13} />{i18n.locale === "en" ? "EN" : "AR"}
+    <Icon name="languages" size={13} /><bdi>{i18n.locale.toUpperCase()}</bdi>
   </button>
 </footer>
 

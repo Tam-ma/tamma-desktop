@@ -12,6 +12,7 @@ import type { UiStore } from "./stores/ui.svelte";
 import { applyWorkflowRoute, openInTerminal } from "./shell/actions";
 import { announcer } from "./a11y/announcer.svelte";
 import { affectedWorkflows } from "./policy/dial";
+import { i18n } from "./i18n/i18n.svelte";
 
 export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): void {
   switch (effect.type) {
@@ -63,7 +64,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
         case "open_in_terminal": {
           const id = daemon.state.activeProjectId;
           if (id) void openInTerminal(id, ui.handoff?.workflowId === id ? (ui.handoff.cursor ?? undefined) : undefined, ui);
-          else ui.notice = { level: "info", message: "Select a workflow to open it in a terminal." };
+          else ui.notice = { level: "info", message: i18n.t("handoff.selectFirst") };
           return;
         }
         case "open":

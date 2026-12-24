@@ -13,6 +13,8 @@
  * - The hatched part of a segment is what its next reset restores.
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import { i18n } from "../i18n/i18n.svelte";
+import type { MessageKey } from "../i18n/i18n.svelte";
 
 export type WindowKind = "session" | "weekly" | "monthly" | "model";
 
@@ -102,7 +104,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
           .map((c): ResetCredit | null => {
             const x = obj(c);
             const cid = sOrNull(x["id"]);
-            return cid ? { id: cid, label: s(x["label"]) || "Reset credit", windowId: sOrNull(x["window_id"]), expiresAt: nOrNull(x["expires_at_ms"]) } : null;
+            return cid ? { id: cid, label: s(x["label"]) || i18n.t("limits.resetCredit"), windowId: sOrNull(x["window_id"]), expiresAt: nOrNull(x["expires_at_ms"]) } : null;
           })
           .filter((c): c is ResetCredit => c !== null),
         stale: b(o["stale"]),
@@ -203,7 +205,7 @@ function poolWindow(accounts: LimitAccount[], kind: WindowKind, scope: string | 
   return { key: scope ? `model:${scope}` : kind, kind, label, leftPct, segments, nextResetAt, nextRestorePct };
 }
 
-const KIND_LABEL: Record<Exclude<WindowKind, "model">, string> = { session: "5-hour session", weekly: "7-day weekly", monthly: "Monthly" };
+const KIND_LABEL: Record<Exclude<WindowKind, "model">, MessageKey> = { session: "limits.window.session", weekly: "limits.window.weekly", monthly: "limits.window.monthly" };
 
 /** Pool accounts per provider, accounts ordered soonest session refill first. */
 export function poolLimits(accounts: readonly LimitAccount[]): ProviderPool[] {
@@ -230,11 +232,11 @@ export function poolLimits(accounts: readonly LimitAccount[]): ProviderPool[] {
       });
       const windows: PoolWindow[] = [];
       for (const kind of ["session", "weekly", "monthly"] as const) {
-        if (ordered.some((a) => windowOf(a, kind))) windows.push(poolWindow(ordered, kind, null, KIND_LABEL[kind]));
+        if (ordered.some((a) => windowOf(a, kind))) windows.push(poolWindow(ordered, kind, null, i18n.t(KIND_LABEL[kind])));
       }
       const scopes = [...new Set(ordered.flatMap((a) => a.windows.filter((w) => w.kind === "model" && w.modelScope).map((w) => w.modelScope as string)))].sort();
       for (const scope of scopes) {
-        const label = ordered.flatMap((a) => a.windows).find((w) => w.modelScope === scope)?.label ?? `${scope} weekly`;
+        const label = ordered.flatMap((a) => a.windows).find((w) => w.modelScope === scope)?.label ?? i18n.t("limits.window.model", { scope });
         windows.push(poolWindow(ordered, "model", scope, label));
       }
       return { provider, accounts: ordered, windows, stale: ordered.some((a) => a.stale) };
@@ -247,13 +249,19 @@ export function poolFor(pools: readonly ProviderPool[], provider: string): Provi
   return pools.find((p) => p.provider === provider) ?? null;
 }
 
+/** A short length of time in the active locale ("12m", "3h 5m", "2d 4h"). */
 export function formatCountdown(ms: number): string {
-  if (ms <= 0) return "now";
+  if (ms <= 0) return i18n.t("duration.now");
   const mins = Math.round(ms / 60_000);
-  if (mins < 60) return `${mins}m`;
+  if (mins < 60) return i18n.t("duration.minutes", { m: mins });
   const hours = Math.floor(mins / 60);
-  if (hours < 48) return `${hours}h ${mins % 60}m`;
-  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  if (hours < 48) return i18n.t("duration.hours", { h: hours, m: mins % 60 });
+  return i18n.t("duration.days", { d: Math.floor(hours / 24), h: hours % 24 });
+}
+
+/** How long ago something happened ("12m ago", "just now"). */
+export function formatAgo(ms: number): string {
+  return ms < 30_000 ? i18n.t("time.justNow") : i18n.t("time.ago", { duration: formatCountdown(ms) });
 }
 
 export interface ContextWindow {

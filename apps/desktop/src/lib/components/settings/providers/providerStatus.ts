@@ -4,6 +4,7 @@
  */
 import { arr, b, n, obj, s, sOrNull } from "../../../ipc/daemon-ops";
 import { canonicalDriverKind, getDriverMeta, isSupportedCliDriver } from "./providerDriverMeta";
+import { i18n } from "../../../i18n/i18n.svelte";
 
 export type ProviderAuthState = "authenticated" | "required" | "not_needed" | "unknown";
 
@@ -138,41 +139,41 @@ export function getProviderSummary(
 ): { readonly headline: string; readonly detail: string | null } {
   if (!instance.enabled) {
     return {
-      headline: "Disabled",
-      detail: "Disabled for new agent runs.",
+      headline: i18n.t("providers.status.disabled"),
+      detail: i18n.t("providers.status.disabledDetail"),
     };
   }
   if (!detection) {
     return {
-      headline: "Checking status…",
+      headline: i18n.t("providers.status.checking"),
       detail: null,
     };
   }
   if (!detection.installed) {
     return {
-      headline: "Not found",
-      detail: detection.authDetail || `CLI (${detection.binaryName}) was not found on PATH.`,
+      headline: i18n.t("discovery.missing"),
+      detail: detection.authDetail || i18n.t("providers.status.missingDetail", { binary: i18n.ltr(detection.binaryName) }),
     };
   }
   if (detection.authState === "required") {
     return {
-      headline: "Not signed in",
-      detail: detection.authDetail || "Sign in with the CLI in a terminal below.",
+      headline: i18n.t("providers.status.signedOut"),
+      detail: detection.authDetail || i18n.t("providers.status.signedOutDetail"),
     };
   }
   if (detection.authState === "authenticated") {
     const headline = detection.authEmail
-      ? `Signed in as ${detection.authEmail}`
+      ? i18n.t("providers.status.signedInAs", { account: i18n.ltr(detection.authEmail) })
       : detection.authMethod
-        ? `Signed in · ${detection.authMethod}`
-        : "Signed in";
+        ? i18n.t("providers.status.signedInVia", { method: detection.authMethod })
+        : i18n.t("providerSetup.auth.authenticated");
     return {
       headline,
       detail: null,
     };
   }
   return {
-    headline: "Installed · Sign-in unchecked",
+    headline: i18n.t("providers.status.unchecked"),
     detail: detection.authDetail || null,
   };
 }
@@ -180,10 +181,10 @@ export function getProviderSummary(
 export function formatRelativeChecked(checkedAtMs: number | null, nowMs = Date.now()): string | null {
   if (checkedAtMs === null || !Number.isFinite(checkedAtMs) || checkedAtMs <= 0) return null;
   const elapsedSec = Math.max(0, Math.floor((nowMs - checkedAtMs) / 1000));
-  if (elapsedSec < 10) return "Checked just now";
-  if (elapsedSec < 60) return `Checked ${elapsedSec}s ago`;
+  if (elapsedSec < 10) return i18n.t("providers.checked.now");
+  if (elapsedSec < 60) return i18n.t("providers.checked.seconds", { count: elapsedSec });
   const mins = Math.floor(elapsedSec / 60);
-  if (mins < 60) return `Checked ${mins}m ago`;
+  if (mins < 60) return i18n.t("providers.checked.minutes", { count: mins });
   const hrs = Math.floor(mins / 60);
-  return `Checked ${hrs}h ago`;
+  return i18n.t("providers.checked.hours", { count: hrs });
 }

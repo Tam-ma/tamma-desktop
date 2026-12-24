@@ -29,8 +29,8 @@
   const utilities = $derived<Utility[]>([
     {
       id: "usage",
-      label: "Usage",
-      title: `Usage & Limits · ${SHORTCUT_LABELS.openUsage}`,
+      label: i18n.t("usageLimits.tab.usage"),
+      title: i18n.t("nav.usage.title", { keys: i18n.ltr(SHORTCUT_LABELS.openUsage) }),
       icon: "usage",
       badge: 0,
       active: ui.view === "providers",
@@ -38,8 +38,8 @@
     },
     {
       id: "tasks",
-      label: "Tasks",
-      title: "Tasks from Linear, GitHub and Jira",
+      label: i18n.t("view.tasks.title"),
+      title: i18n.t("nav.tasks.title"),
       icon: "tasks",
       badge: 0,
       active: ui.view === "tasks",
@@ -47,8 +47,8 @@
     },
     {
       id: "inbox",
-      label: "Reading",
-      title: "Decisions waiting for you",
+      label: i18n.t("nav.reading"),
+      title: i18n.t("nav.reading.title"),
       icon: "book",
       badge: daemon.pendingDecisions.length,
       active: ui.view === "inbox",
@@ -56,8 +56,8 @@
     },
     {
       id: "settings",
-      label: "Settings",
-      title: "Settings · providers, git, agents, appearance and more",
+      label: i18n.t("view.settings.title"),
+      title: i18n.t("nav.settings.title"),
       icon: "settings",
       badge: daemon.pendingProposals.length,
       active: inSettings,
@@ -67,18 +67,23 @@
   // Traffic lights sit at the physical top-left: over this header only when the
   // sidebar is on the left (left-to-right languages). See TitleBar for the rest.
   const lightsHere = $derived(windowChrome.trafficLights && i18n.dir === "ltr");
+  // Windows and Linux window buttons stay at the physical top-right. Right-to-left
+  // the sidebar is on that side, so this header leaves room for them.
+  const controlsHere = $derived(windowChrome.customControls && i18n.dir === "rtl");
   const scratchActive = $derived(daemon.scratch !== null && daemon.state.activeProjectId === daemon.scratch.id && ui.view === "orc");
 </script>
 
-<nav class="flex h-full min-h-0 flex-col bg-chrome" aria-label="Projects" data-testid="left-nav">
-  <div class="flex shrink-0 items-center gap-2 pe-1.5 {lightsHere ? '' : 'ps-3.5'}" style:height="var(--titlebar-height)" data-testid="sidebar-header" data-tauri-drag-region>
+<nav class="flex h-full min-h-0 flex-col bg-chrome" aria-label={i18n.t("nav.projects")} data-testid="left-nav">
+  <div class="flex shrink-0 items-center gap-2 pe-1.5 {lightsHere || controlsHere ? '' : 'ps-3.5'}" style:height="var(--titlebar-height)" data-testid="sidebar-header" data-tauri-drag-region>
     {#if lightsHere}
       <span class="shrink-0 self-stretch" style:width="var(--traffic-light-inset)" data-testid="traffic-light-inset" data-tauri-drag-region></span>
+    {:else if controlsHere}
+      <span class="shrink-0 self-stretch" style:width="var(--window-controls-inset)" data-testid="window-controls-inset" data-tauri-drag-region></span>
     {:else}
-      <span class="text-[13px] font-semibold tracking-tight" data-tauri-drag-region>Tamma</span>
+      <span class="text-[13px] font-semibold tracking-tight" data-tauri-drag-region>{i18n.t("chat.assistant")}</span>
     {/if}
     <span class="flex-1 self-stretch" data-tauri-drag-region></span>
-    <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label="Toggle left navigation ({SHORTCUT_LABELS.toggleLeft})" title="Hide sidebar · {SHORTCUT_LABELS.toggleLeft}" onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} /></button>
+    <button type="button" class="icon-btn" aria-pressed={ui.showLeft} aria-label={i18n.t("titlebar.sidebar", { keys: SHORTCUT_LABELS.toggleLeft })} title={i18n.t("titlebar.hideSidebar", { keys: i18n.ltr(SHORTCUT_LABELS.toggleLeft) })} onclick={() => ui.toggleLeft()}><Icon name="sbLeft" size={17} filled={ui.showLeft} class="rtl:-scale-x-100" /></button>
   </div>
 
   <div class="shrink-0 px-2 pb-1">
@@ -86,11 +91,11 @@
       type="button"
       class="nav-row !text-faint hover:!text-fg"
       onclick={() => (ui.paletteOpen = true)}
-      aria-label="Jump to project, thread or command ({SHORTCUT_LABELS.openPalette})"
+      aria-label={i18n.t("nav.searchLabel", { keys: SHORTCUT_LABELS.openPalette })}
     >
       <Icon name="search" size={15} />
-      <span class="flex-1 text-start">Search</span>
-      <span class="kbd">{SHORTCUT_LABELS.openPalette}</span>
+      <span class="flex-1 text-start">{i18n.t("nav.search")}</span>
+      <kbd class="kbd">{SHORTCUT_LABELS.openPalette}</kbd>
     </button>
   </div>
 
@@ -107,42 +112,42 @@
         }}
       >
         <Icon name="circleDashed" size={15} />
-        <span class="font-medium">Scratch</span>
-        <span class="ms-auto text-2xs text-faint">no project</span>
+        <span class="font-medium">{i18n.t("nav.scratch")}</span>
+        <span class="ms-auto text-2xs text-faint">{i18n.t("nav.scratchHint")}</span>
       </button>
     {/if}
 
     <h2 class="eyebrow mt-4 flex h-7 items-center gap-1.5 px-2">
-      Projects <span class="text-dim tabular-nums">{daemon.activeProjects.length}</span>
+      {i18n.t("nav.projects")} <span class="text-dim tabular-nums">{i18n.number(daemon.activeProjects.length)}</span>
     </h2>
     <ul class="space-y-px">
       {#each daemon.activeProjects as project (project.id)}
         <ProjectRow {project} />
       {:else}
         <li class="px-2 py-1.5 text-xs text-dim">
-          {daemon.isLive ? "No projects yet. Start one from the message box or the command line." : "No active projects."}
+          {daemon.isLive ? i18n.t("nav.projectsEmptyLive") : i18n.t("nav.projectsEmpty")}
         </li>
       {/each}
     </ul>
 
     <Collapsible.Root open={ui.completedOpen} onOpenChange={(o) => ui.setCompletedOpen(o)} class="mt-4">
       <Collapsible.Trigger class="eyebrow flex h-7 w-full items-center gap-1.5 rounded-control px-2 transition-colors hover:text-fg">
-        <Icon name="chevronRight" size={12} class="transition-transform duration-200 {ui.completedOpen ? 'rotate-90' : ''}" />
-        Completed ({daemon.completedProjects.length})
+        <Icon name="chevronRight" size={12} class="transition-transform duration-200 {ui.completedOpen ? 'rotate-90' : 'rtl:-scale-x-100'}" />
+        {i18n.t("nav.completed", { count: daemon.completedProjects.length })}
       </Collapsible.Trigger>
       <Collapsible.Content>
         <ul class="mt-px space-y-px">
           {#each daemon.completedProjects as project (project.id)}
             <ProjectRow {project} />
           {:else}
-            <li class="px-2 py-1.5 text-xs text-dim">Mark a project as completed to file it here.</li>
+            <li class="px-2 py-1.5 text-xs text-dim">{i18n.t("nav.completedEmpty")}</li>
           {/each}
         </ul>
       </Collapsible.Content>
     </Collapsible.Root>
   </div>
 
-  <div class="flex shrink-0 flex-col gap-px border-t border-line px-2 py-2" role="toolbar" aria-label="Global views">
+  <div class="flex shrink-0 flex-col gap-px border-t border-line px-2 py-2" role="toolbar" aria-label={i18n.t("nav.views")}>
     {#each utilities as u (u.id)}
       <button
         type="button"
@@ -150,13 +155,13 @@
         data-active={u.active}
         aria-pressed={u.active}
         title={u.title}
-        aria-label="{u.label}{u.badge > 0 ? ` (${u.badge} pending)` : ''}"
+        aria-label={u.badge > 0 ? i18n.t("nav.withPending", { label: u.label, count: u.badge }) : u.label}
         onclick={u.onClick}
       >
         <Icon name={u.icon} size={15} stroke={1.75} />
         <span class="min-w-0 flex-1 truncate text-start">{u.label}</span>
         {#if u.badge > 0}
-          <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent px-1.5 text-2xs leading-none font-semibold text-on-accent tabular-nums" aria-hidden="true">{u.badge}</span>
+          <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent px-1.5 text-2xs leading-none font-semibold text-on-accent tabular-nums" aria-hidden="true">{i18n.number(u.badge)}</span>
         {/if}
       </button>
     {/each}

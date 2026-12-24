@@ -5,6 +5,7 @@
  * against, so a push makes them visibly stale instead of silently misplaced.
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import { i18n } from "../i18n/i18n.svelte";
 
 export interface PrView {
   number: number;
@@ -181,11 +182,11 @@ export interface RestoreGuard {
  * The user still confirms in a dialog; tammad re-checks the generation.
  */
 export function restoreGuard(cp: Checkpoint | null, worktree: WorktreeView | null, live: boolean): RestoreGuard {
-  if (!cp) return { allowed: false, reason: "Select a checkpoint", expectedGeneration: null };
-  if (cp.state === "open") return { allowed: false, reason: "The turn is still open — wait for its checkpoint to seal", expectedGeneration: null };
-  if (cp.state !== "sealed") return { allowed: false, reason: `Checkpoint is ${cp.state}`, expectedGeneration: null };
-  if (!worktree) return { allowed: false, reason: live ? "The project files were not found" : "The state of the project files is unknown", expectedGeneration: null };
-  if (worktree.ownership !== "active") return { allowed: false, reason: `Worktree is ${worktree.ownership}`, expectedGeneration: null };
+  if (!cp) return { allowed: false, reason: i18n.t("checkpoint.guard.none"), expectedGeneration: null };
+  if (cp.state === "open") return { allowed: false, reason: i18n.t("checkpoint.guard.open"), expectedGeneration: null };
+  if (cp.state !== "sealed") return { allowed: false, reason: i18n.t("checkpoint.guard.state", { state: cp.state }), expectedGeneration: null };
+  if (!worktree) return { allowed: false, reason: live ? i18n.t("checkpoint.guard.noFiles") : i18n.t("checkpoint.guard.unknownFiles"), expectedGeneration: null };
+  if (worktree.ownership !== "active") return { allowed: false, reason: i18n.t("checkpoint.guard.worktree", { state: worktree.ownership }), expectedGeneration: null };
   return { allowed: true, reason: null, expectedGeneration: worktree.generation };
 }
 

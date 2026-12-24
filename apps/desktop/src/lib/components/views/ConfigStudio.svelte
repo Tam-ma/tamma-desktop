@@ -13,7 +13,7 @@
     presetConfig,
     providerOf,
     resetSection,
-
+    roleLabel,
     toToml,
     validateConfig,
     type ConfigIssue,
@@ -26,7 +26,7 @@
   import { untrack } from "svelte";
   import { arr, obj } from "../../ipc/daemon-ops";
   import { adaptPreset, ROUTING_ROLE } from "../../config/settings-routing";
-  import { i18n } from "../../i18n/i18n.svelte";
+  import { i18n, type MessageKey } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import AgentsMessagingSection from "./AgentsMessagingSection.svelte";
@@ -222,7 +222,8 @@
     return () => {active = false;};
   });
 
-  const TASK_LABEL: Record<TaskKind, string> = { planning: "Planning", coding: "Coding", review: "Review", testing: "Testing", docs: "Docs" };
+  const taskTitle = (kind: TaskKind) => i18n.t(`task.${kind}.title`);
+  const ROUTING_ROLE_KEY: Record<TaskKind, MessageKey> = { planning: "role.planner", coding: "role.implementer", review: "role.reviewer", testing: "role.tester", docs: "role.techWriter" };
 </script>
 
 {#snippet sectionHead(title: string, hint: string, section: ConfigSection)}
@@ -231,8 +232,8 @@
       <h3 class="text-sm font-semibold">{title}</h3>
       <p class="text-xs text-muted">{hint}</p>
     </div>
-    <button type="button" class="btn btn-sm btn-ghost" onclick={() => reset(section)} title="Reset this section to the preset default">
-      <Icon name="rotateCcw" size={13} />Reset
+    <button type="button" class="btn btn-sm btn-ghost" onclick={() => reset(section)} title={i18n.t("studio.resetSection")}>
+      <Icon name="rotateCcw" size={13} />{i18n.t("common.reset")}
     </button>
   </div>
 {/snippet}
@@ -240,24 +241,24 @@
 <div class="mx-auto flex {page === undefined ? 'max-w-6xl p-5' : 'max-w-5xl px-6 pb-6'} flex-col gap-4" data-testid="config-studio" data-page={page}>
   <!-- Toolbar -->
   <div class="flex flex-wrap items-center gap-2">
-    <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="tablist" aria-label="Editor mode" hidden={page !== undefined}>
+    <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="tablist" aria-label={i18n.t("studio.mode")} hidden={page !== undefined}>
       <button type="button" role="tab" aria-selected={mode === "simple"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'simple' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("simple")}>
-        <Icon name="sliders" size={14} />Simple Mode
+        <Icon name="sliders" size={14} />{i18n.t("studio.mode.simple")}
       </button>
       <button type="button" role="tab" aria-selected={mode === "power"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'power' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("power")}>
-        <Icon name="code" size={14} />Power TOML
+        <Icon name="code" size={14} />{i18n.t("studio.mode.text")}
       </button>
     </div>
     <span class="text-xs {dirty ? 'text-warn' : 'text-muted'}" data-testid="config-status">
-      {dirty ? `${changes.length} unapplied change${changes.length === 1 ? "" : "s"}` : "All changes saved"}
+      {dirty ? i18n.count("studio.unapplied", changes.length) : i18n.t("studio.allSaved")}
     </span>
-    <div class="ml-auto flex items-center gap-2">
-      <button type="button" class="btn btn-sm" disabled={history.length === 0 || applying} onclick={() => void undo()} title="Re-apply the config before your last change">
-        <Icon name="undo" size={13} />Undo
+    <div class="ms-auto flex items-center gap-2">
+      <button type="button" class="btn btn-sm" disabled={history.length === 0 || applying} onclick={() => void undo()} title={i18n.t("studio.undoTitle")}>
+        <Icon name="undo" size={13} />{i18n.t("common.undo")}
       </button>
-      <button type="button" class="btn btn-sm" disabled={!dirty} onclick={() => (draft = cloneConfig(committed))}>Discard</button>
+      <button type="button" class="btn btn-sm" disabled={!dirty} onclick={() => (draft = cloneConfig(committed))}>{i18n.t("studio.discard")}</button>
       <button type="button" class="btn btn-sm btn-primary" disabled={!ready || revision < 0 || !dirty || issues.length > 0 || applying || (mode === "power" && tomlIssues.length > 0)} onclick={() => void apply(draft)}>
-        <Icon name="check" size={13} stroke={2.25} />{applying ? "Applying…" : "Apply"}
+        <Icon name="check" size={13} stroke={2.25} />{applying ? i18n.t("studio.applying") : i18n.t("common.apply")}
       </button>
     </div>
   </div>
@@ -267,14 +268,14 @@
 
   <!-- Presets -->
   {#if show("presets")}
-  <div class="grid grid-cols-2 gap-2 xl:grid-cols-4" role="radiogroup" aria-label="Smart presets">
+  <div class="grid grid-cols-2 gap-2 xl:grid-cols-4" role="radiogroup" aria-label={i18n.t("studio.presets")}>
     {#each PRESET_IDS as id (id)}
       {@const selected = draft.preset === id}
       <button
         type="button"
         role="radio"
         aria-checked={selected}
-        class="card flex flex-col items-start gap-1 p-3 text-left transition-colors hover:border-border {selected ? '!border-accent ring-1 ring-accent' : ''}"
+        class="card flex flex-col items-start gap-1 p-3 text-start transition-colors hover:border-border {selected ? '!border-accent ring-1 ring-accent' : ''}"
         onclick={() => choosePreset(id)}
       >
         <span class="flex w-full items-center justify-between gap-2 text-[13px] font-semibold">
@@ -286,9 +287,9 @@
     {/each}
   </div>
   {#if draft.preset === "custom"}
-    <p class="-mt-2 text-xs text-muted">Custom — edited away from a preset. Pick a preset to start over.</p>
+    <p class="-mt-2 text-xs text-muted">{i18n.t("studio.custom")}</p>
   {:else if presetDrift === 0}
-    <p class="-mt-2 text-xs text-muted">Using the {PRESET_META[draft.preset].label} defaults.</p>
+    <p class="-mt-2 text-xs text-muted">{i18n.t("studio.usingPreset", { preset: PRESET_META[draft.preset].label })}</p>
   {/if}
   {/if}
 
@@ -297,54 +298,54 @@
     <div class="flex min-w-0 flex-col gap-4" hidden={!editorPage && !(issues.length > 0 && mode === "simple")}>
       {#if mode === "simple"}
         {#if show("approvals")}
-        <section class="card p-4" aria-label="General">
-          {@render sectionHead(page === undefined ? "General" : "Approvals", page === undefined ? "Autonomy and review gates." : "What always needs a person.", "general")}
+        <section class="card p-4" aria-label={i18n.t("studio.general")}>
+          {@render sectionHead(page === undefined ? i18n.t("studio.general") : i18n.t("studio.approvals"), page === undefined ? i18n.t("studio.generalHint") : i18n.t("studio.approvalsHint"), "general")}
           <!-- In Settings the autonomy level has one home: Agents → Autonomy. -->
           <label class="block" hidden={page !== undefined}>
-            <span class="mb-1 flex items-center justify-between text-[13px]">Autonomy dial <span class="font-mono font-semibold tabular-nums">{draft.autonomy}</span></span>
-            <input type="range" min="70" max="100" step="1" value={draft.autonomy} aria-label="Autonomy" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.autonomy = Number(e.currentTarget.value)))} />
+            <span class="mb-1 flex items-center justify-between text-[13px]">{i18n.t("dial.title")} <span class="font-mono font-semibold tabular-nums">{i18n.number(draft.autonomy)}</span></span>
+            <input type="range" min="70" max="100" step="1" value={draft.autonomy} aria-label={i18n.t("dial.short")} class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.autonomy = Number(e.currentTarget.value)))} />
           </label>
-          <Toggle label="Humans approve breaking changes" hint="A person is always asked about breaking changes, whatever the autonomy level." checked={draft.review.humanOnBreaking} onchange={(v) => edit((c) => (c.review.humanOnBreaking = v))} />
+          <Toggle label={i18n.t("studio.humanBreaking")} hint={i18n.t("studio.humanBreakingHint")} checked={draft.review.humanOnBreaking} onchange={(v) => edit((c) => (c.review.humanOnBreaking = v))} />
           <div class="flex items-center justify-between gap-4 py-1.5">
-            <span class="text-[13px]">Required review approvals</span>
+            <span class="text-[13px]">{i18n.t("studio.minApprovals")}</span>
             <div class="flex items-center gap-1">
-              <button type="button" class="icon-btn !h-7 !w-7" aria-label="Fewer approvals" disabled={draft.review.minApprovals <= 0} onclick={() => edit((c) => (c.review.minApprovals -= 1))}><Icon name="arrowDown" size={14} /></button>
-              <span class="w-6 text-center font-mono tabular-nums" aria-live="polite">{draft.review.minApprovals}</span>
-              <button type="button" class="icon-btn !h-7 !w-7" aria-label="More approvals" disabled={draft.review.minApprovals >= 3} onclick={() => edit((c) => (c.review.minApprovals += 1))}><Icon name="arrowUp" size={14} /></button>
+              <button type="button" class="icon-btn !h-7 !w-7" aria-label={i18n.t("studio.fewerApprovals")} disabled={draft.review.minApprovals <= 0} onclick={() => edit((c) => (c.review.minApprovals -= 1))}><Icon name="arrowDown" size={14} /></button>
+              <span class="w-6 text-center font-mono tabular-nums" aria-live="polite">{i18n.number(draft.review.minApprovals)}</span>
+              <button type="button" class="icon-btn !h-7 !w-7" aria-label={i18n.t("studio.moreApprovals")} disabled={draft.review.minApprovals >= 3} onclick={() => edit((c) => (c.review.minApprovals += 1))}><Icon name="arrowUp" size={14} /></button>
             </div>
           </div>
         </section>
         {/if}
 
         {#if show("fallback")}
-        <section class="card p-4" aria-label="Model switching">
-          {@render sectionHead("Model switching", i18n.t("routing.switchingScope"), "switching")}
-          <Toggle label="Switch only between compatible models" hint="When switching providers, use models in the same group." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
+        <section class="card p-4" aria-label={i18n.t("studio.switching")}>
+          {@render sectionHead(i18n.t("studio.switching"), i18n.t("routing.switchingScope"), "switching")}
+          <Toggle label={i18n.t("studio.compatibleOnly")} hint={i18n.t("studio.compatibleOnlyHint")} checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
           <Toggle label={i18n.t("routing.return")} hint="" checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
           <label class="mt-1 block">
-            <span class="mb-1 flex items-center justify-between text-[13px]">{i18n.t("routing.threshold")} <span class="font-mono font-semibold tabular-nums">{draft.switching.failoverAtPct}%</span></span>
+            <span class="mb-1 flex items-center justify-between text-[13px]">{i18n.t("routing.threshold")} <span class="font-mono font-semibold tabular-nums">{i18n.percent(draft.switching.failoverAtPct / 100)}</span></span>
             <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label={i18n.t("routing.threshold")} class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
           </label>
         </section>
         {/if}
 
         {#if show("task-models")}
-        <section class="card p-4" aria-label="Per-task model priority">
-          {@render sectionHead("Per-task model priority", "Try available models in this order.", "tasks")}
+        <section class="card p-4" aria-label={i18n.t("studio.taskModels")}>
+          {@render sectionHead(i18n.t("studio.taskModels"), i18n.t("studio.taskModelsHint"), "tasks")}
           <div class="flex flex-col divide-y divide-line">
             {#each TASK_KINDS as kind (kind)}
               <div class="flex flex-wrap items-center gap-1.5 py-2.5" data-testid="priority-{kind}">
-                <span class="w-20 shrink-0 text-xs font-medium text-muted">{TASK_LABEL[kind]}</span>
+                <span class="w-20 shrink-0 text-xs font-medium text-muted">{taskTitle(kind)}</span>
                 {#each draft.tasks[kind] as model, i (model)}
-                  <span class="chip gap-0.5 bg-surface-2 pr-0.5">
-                    <span class="mr-0.5 font-mono text-2xs text-faint">{i + 1}</span>{modelLabel(model)}
-                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label="Move {modelLabel(model)} earlier for {kind}" disabled={i === 0} onclick={() => move(kind, i, -1)}><Icon name="chevronUp" size={12} /></button>
-                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label="Move {modelLabel(model)} later for {kind}" disabled={i === draft.tasks[kind].length - 1} onclick={() => move(kind, i, 1)}><Icon name="chevronDown" size={12} /></button>
-                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-danger" aria-label="Remove {modelLabel(model)} from {kind}" onclick={() => removeModel(kind, model)}><Icon name="x" size={12} /></button>
+                  <span class="chip gap-0.5 bg-surface-2 pe-0.5">
+                    <span class="me-0.5 font-mono text-2xs text-faint">{i18n.number(i + 1)}</span><bdi>{modelLabel(model)}</bdi>
+                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label={i18n.t("studio.moveEarlier", { model: modelLabel(model), task: taskTitle(kind) })} disabled={i === 0} onclick={() => move(kind, i, -1)}><Icon name="chevronUp" size={12} /></button>
+                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label={i18n.t("studio.moveLater", { model: modelLabel(model), task: taskTitle(kind) })} disabled={i === draft.tasks[kind].length - 1} onclick={() => move(kind, i, 1)}><Icon name="chevronDown" size={12} /></button>
+                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-danger" aria-label={i18n.t("studio.removeModel", { model: modelLabel(model), task: taskTitle(kind) })} onclick={() => removeModel(kind, model)}><Icon name="x" size={12} /></button>
                   </span>
                 {/each}
-                <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label="Add model to {kind}" value="" onchange={(e) => { addModel(kind, e.currentTarget.value); e.currentTarget.value = ""; }}>
-                  <option value="">＋ Add</option>
+                <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label={i18n.t("studio.addModel", { task: taskTitle(kind) })} value="" onchange={(e) => { addModel(kind, e.currentTarget.value); e.currentTarget.value = ""; }}>
+                  <option value="">＋ {i18n.t("common.add")}</option>
                   {#each models.filter((m) => !draft.tasks[kind].includes(m.id)) as m (m.id)}
                     <option value={m.id}>{m.label}</option>
                   {/each}
@@ -356,25 +357,25 @@
         {/if}
 
         {#if show("roles")}
-        <section class="card p-4" aria-label="Role policy">
-          {@render sectionHead("Role allow / deny", "Chips name a provider (all its models) or one model.", "roles")}
+        <section class="card p-4" aria-label={i18n.t("studio.roles")}>
+          {@render sectionHead(i18n.t("studio.roles"), i18n.t("studio.rolesHint"), "roles")}
           <div class="flex flex-col divide-y divide-line">
             {#each ROLES as role (role)}
               <div class="grid grid-cols-[5rem_1fr] items-start gap-2 py-2.5" data-testid="role-{role}">
-                <span class="pt-1 text-xs font-medium text-muted capitalize">{role}</span>
+                <span class="pt-1 text-xs font-medium text-muted capitalize">{roleLabel(role)}</span>
                 <div class="flex flex-col gap-1.5">
                   {#each ["allow", "deny"] as const as list (list)}
                     <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="w-9 text-2xs {list === 'allow' ? 'text-ok' : 'text-danger'}">{list}</span>
+                      <span class="w-9 text-2xs {list === 'allow' ? 'text-ok' : 'text-danger'}">{i18n.t(`studio.list.${list}`)}</span>
                       {#each draft.roles[role][list] as entry (entry)}
-                        <button type="button" class="chip {list === 'allow' ? 'border-ok/40 bg-ok/10 text-ok' : 'border-danger/40 bg-danger/10 text-danger'} hover:line-through" aria-label="Remove {entry} from {role} {list}" onclick={() => removeRole(role, list, entry)}>
-                          {entry.includes("/") ? modelLabel(entry) : entry}<Icon name="x" size={11} />
+                        <button type="button" class="chip {list === 'allow' ? 'border-ok/40 bg-ok/10 text-ok' : 'border-danger/40 bg-danger/10 text-danger'} hover:line-through" aria-label={i18n.t(`studio.list.${list}.remove`, { entry, role: roleLabel(role) })} onclick={() => removeRole(role, list, entry)}>
+                          <bdi>{entry.includes("/") ? modelLabel(entry) : entry}</bdi><Icon name="x" size={11} />
                         </button>
                       {/each}
-                      <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label="Add to {role} {list}" value="" onchange={(e) => { addRole(role, list, e.currentTarget.value); e.currentTarget.value = ""; }}>
+                      <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label={i18n.t(`studio.list.${list}.add`, { role: roleLabel(role) })} value="" onchange={(e) => { addRole(role, list, e.currentTarget.value); e.currentTarget.value = ""; }}>
                         <option value="">＋</option>
                         {#each roleEntries.filter((x) => !draft.roles[role][list].includes(x)) as x (x)}
-                          <option value={x}>{x.includes("/") ? modelLabel(x) : `${x} (all)`}</option>
+                          <option value={x}>{x.includes("/") ? modelLabel(x) : i18n.t("studio.allOf", { provider: x })}</option>
                         {/each}
                       </select>
                     </div>
@@ -389,32 +390,33 @@
         {#if page === undefined}
         <AgentsMessagingSection />
 
-        <section class="card p-4" aria-label="Desktop app">
-          <h3 class="mb-2 text-sm font-semibold">Desktop app</h3>
-          <Toggle label="Auto-open the right pane" hint="On new decisions, previews and simulators (never in focus mode)." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+        <section class="card p-4" aria-label={i18n.t("studio.desktop")}>
+          <h3 class="mb-2 text-sm font-semibold">{i18n.t("studio.desktop")}</h3>
+          <Toggle label={i18n.t("prefs.autoOpen")} hint={i18n.t("prefs.autoOpenHint")} checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
         </section>
         {/if}
       {:else}
-        <section class="card flex min-h-[28rem] flex-col p-0" aria-label="Power TOML">
+        <section class="card flex min-h-[28rem] flex-col p-0" aria-label={i18n.t("studio.mode.text")}>
           <div class="flex items-center gap-2 border-b border-line px-4 py-2 text-xs text-muted">
-            <Icon name="code" size={14} />desktop layer · two-way synced with Simple Mode
-            <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={syncToml}><Icon name="refresh" size={13} />Re-generate</button>
+            <Icon name="code" size={14} />{i18n.t("studio.text.note")}
+            <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={syncToml}><Icon name="refresh" size={13} />{i18n.t("studio.text.regenerate")}</button>
           </div>
           <textarea
             class="min-h-[22rem] flex-1 resize-y bg-bg p-4 font-mono text-xs leading-relaxed outline-none"
             spellcheck="false"
-            aria-label="Config TOML"
+            dir="ltr"
+            aria-label={i18n.t("studio.text.label")}
             aria-invalid={tomlIssues.length > 0}
             value={tomlText}
             oninput={(e) => onToml(e.currentTarget.value)}
           ></textarea>
           <div class="border-t border-line px-4 py-2 text-xs" aria-live="polite">
             {#if tomlIssues.length === 0}
-              <span class="flex items-center gap-1.5 text-ok"><Icon name="checkCircle" size={14} />Valid TOML · schema OK</span>
+              <span class="flex items-center gap-1.5 text-ok"><Icon name="checkCircle" size={14} />{i18n.t("studio.text.valid")}</span>
             {:else}
               <ul class="space-y-0.5 text-danger" data-testid="toml-issues">
                 {#each tomlIssues as issue, i (i)}
-                  <li class="flex gap-2"><span class="font-mono text-faint">{issue.line ? `L${issue.line}` : "—"}</span>{issue.message}</li>
+                  <li class="flex gap-2"><span class="font-mono text-faint">{issue.line ? i18n.t("studio.line", { line: issue.line }) : "—"}</span>{issue.message}</li>
                 {/each}
               </ul>
             {/if}
@@ -425,7 +427,7 @@
       {#if issues.length > 0 && mode === "simple"}
         <ul class="card space-y-1 border-danger/40 p-3 text-xs text-danger" role="alert">
           {#each issues as issue, i (i)}
-            <li><span class="font-mono">{issue.path}</span> — {issue.message}</li>
+            <li><span class="font-mono" dir="ltr">{issue.path}</span> — {issue.message}</li>
           {/each}
         </ul>
       {/if}
@@ -434,17 +436,17 @@
     <!-- Side rail -->
     <div class="flex min-w-0 flex-col gap-4" hidden={!railPage}>
       {#if show("fallback", "task-models")}
-      <section class="card p-4" aria-label="Simulate routing" data-testid="simulate-routing">
+      <section class="card p-4" aria-label={i18n.t("routing.order")} data-testid="simulate-routing">
         <div class="mb-3 flex items-center gap-2">
           <Icon name="play" size={15} class="text-faint" />
           <h3 class="text-sm font-semibold">{i18n.t("routing.order")}</h3>
-          <span class="chip ml-auto text-2xs text-muted">dry run · live</span>
+          <span class="chip ms-auto text-2xs text-muted">{i18n.t("studio.previewLive")}</span>
         </div>
         <label class="mb-2 flex items-center gap-2 text-xs">
-          <span class="w-12 text-muted">Task</span>
-          <select class="field !h-7" aria-label="Simulated task" bind:value={simTask}>
+          <span class="w-12 text-muted">{i18n.t("studio.task")}</span>
+          <select class="field !h-7" aria-label={i18n.t("studio.taskPreview")} bind:value={simTask}>
             {#each TASK_KINDS as k (k)}
-              <option value={k}>{TASK_LABEL[k]} · {ROUTING_ROLE[k]}</option>
+              <option value={k}>{taskTitle(k)} · {i18n.t(ROUTING_ROLE_KEY[k])}</option>
             {/each}
           </select>
         </label>
@@ -479,12 +481,12 @@
       {/if}
 
       {#if show("presets")}
-      <section class="card p-4" aria-label="Pending changes">
-        <h3 class="mb-2 text-sm font-semibold">Unsaved changes</h3>
+      <section class="card p-4" aria-label={i18n.t("studio.pending")}>
+        <h3 class="mb-2 text-sm font-semibold">{i18n.t("studio.pending")}</h3>
         {#if changes.length === 0}
-          <p class="text-xs text-muted">Nothing to apply. Layers: Built-in → ~/.tamma → .tamma → <span class="text-fg">desktop (this)</span>.</p>
+          <p class="text-xs text-muted">{i18n.t("studio.nothingPending")}</p>
         {:else}
-          <ul class="space-y-1 font-mono text-2xs">
+          <ul class="space-y-1 font-mono text-2xs" dir="ltr">
             {#each changes as c (c.path)}
               <li><span class="text-muted">{c.path}:</span> <span class="text-danger">{c.before}</span> → <span class="text-ok">{c.after}</span></li>
             {/each}

@@ -2,6 +2,8 @@
  * Locked 4-zone keybindings (DESKTOP-UI-UX-DESIGN §2/§13). Pure so it can be
  * unit-tested; `⌘` maps to Ctrl on Windows/Linux.
  */
+import { i18n } from "./i18n/i18n.svelte";
+import type { MessageKey } from "./i18n/i18n.svelte";
 export type ShortcutAction =
   | "toggleLeft" // ⌘B   — Left Nav, collapses fully to 0 px
   | "toggleRight" // ⌘⇧B — Right preview/Lawh pane
@@ -95,17 +97,23 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   "cycleRegionBack",
 ];
 
-export const SHORTCUT_TITLES: Record<ShortcutAction, string> = {
-  openPalette: "Open command palette",
-  toggleLeft: "Toggle left navigation",
-  toggleRight: "Toggle right inspector",
-  toggleDock: "Toggle bottom dock",
-  toggleZen: "Zen focus",
-  openUsage: "Usage & Limits",
-  openDial: "Autonomy Dial",
-  cycleRegion: "Next landmark region",
-  cycleRegionBack: "Previous landmark region",
+/** What each shortcut does, as catalog keys. Use `shortcutTitle` for the text. */
+export const SHORTCUT_TITLES: Record<ShortcutAction, MessageKey> = {
+  openPalette: "shortcut.openPalette",
+  toggleLeft: "shortcut.toggleLeft",
+  toggleRight: "shortcut.toggleRight",
+  toggleDock: "shortcut.toggleDock",
+  toggleZen: "shortcut.toggleZen",
+  openUsage: "usageLimits.title",
+  openDial: "dial.title",
+  cycleRegion: "shortcut.cycleRegion",
+  cycleRegionBack: "shortcut.cycleRegionBack",
 };
+
+/** What a shortcut does, in the active language. */
+export function shortcutTitle(action: ShortcutAction): string {
+  return i18n.t(SHORTCUT_TITLES[action]);
+}
 
 export const DEFAULT_BINDINGS: Readonly<Record<ShortcutAction, string>> = {
   openPalette: "Mod+K",

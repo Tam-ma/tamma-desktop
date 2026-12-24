@@ -5,6 +5,7 @@
   and Add/Remove custom model.
 -->
 <script lang="ts">
+  import { i18n } from "../../../i18n/i18n.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
   import {
@@ -131,16 +132,16 @@
         <input
           type="search"
           class="field !h-7 w-44 text-xs"
-          placeholder="Filter models…"
-          aria-label="Filter models"
+          placeholder={i18n.t("providers.models.filterPlaceholder")}
+          aria-label={i18n.t("providers.models.filter")}
           spellcheck="false"
           bind:value={filter}
         />
       {/if}
       <span class="text-xs text-muted">
-        {models.length} {models.length === 1 ? "model" : "models"}
-        {#if favoriteCount > 0} · {favoriteCount} favorite{/if}
-        {#if hiddenCount > 0} · {hiddenCount} hidden{/if}
+        {i18n.count("providers.models.count", models.length)}
+        {#if favoriteCount > 0} · {i18n.t("providers.models.favorites", { count: favoriteCount })}{/if}
+        {#if hiddenCount > 0} · {i18n.t("providers.models.hidden", { count: hiddenCount })}{/if}
       </span>
       {#if builtInModels.length > 0}
         <button
@@ -148,7 +149,7 @@
           class="btn btn-sm btn-ghost !h-6 text-2xs text-muted"
           onclick={() => onHiddenModelsChange(nextHiddenModelsForBulkToggle(models, hiddenModels))}
         >
-          {allBuiltInHidden ? "Show all" : "Hide all"}
+          {allBuiltInHidden ? i18n.t("providers.models.showAll") : i18n.t("providers.models.hideAll")}
         </button>
       {/if}
     </div>
@@ -161,7 +162,7 @@
         data-testid="refresh-models-btn"
         onclick={() => void onRefreshModels()}
       >
-        <Icon name="refresh" size={12} />{refreshing ? "Refreshing…" : "Refresh models"}
+        <Icon name="refresh" size={12} />{refreshing ? i18n.t("providers.models.refreshing") : i18n.t("providerSetup.models")}
       </button>
       {#if !isAdding}
         <button
@@ -173,7 +174,7 @@
             error = null;
           }}
         >
-          <Icon name="plus" size={12} />Add model
+          <Icon name="plus" size={12} />{i18n.t("providers.models.add")}
         </button>
       {/if}
     </div>
@@ -190,13 +191,14 @@
       <input
         type="text"
         class="field !h-7 min-w-44 flex-1 font-mono text-xs"
-        placeholder={meta?.customModelPlaceholder ?? "model-slug"}
-        aria-label="Custom model slug"
+        dir="ltr"
+        placeholder={meta?.customModelPlaceholder ?? "model-id"}
+        aria-label={i18n.t("providers.models.customId")}
         spellcheck="false"
         bind:value={draftSlug}
         data-testid="custom-model-input"
       />
-      <button type="submit" class="btn btn-sm btn-primary !h-7" data-testid="custom-model-submit">Add</button>
+      <button type="submit" class="btn btn-sm btn-primary !h-7" data-testid="custom-model-submit">{i18n.t("common.add")}</button>
       <button
         type="button"
         class="btn btn-sm btn-ghost !h-7"
@@ -206,7 +208,7 @@
           error = null;
         }}
       >
-        Cancel
+        {i18n.t("common.cancel")}
       </button>
     </form>
   {/if}
@@ -218,8 +220,8 @@
   {#if visibleModels.length === 0}
     <p class="rounded-lg border border-dashed border-line px-3 py-3 text-xs text-muted">
       {isFiltering
-        ? "No models match your filter."
-        : "No models discovered yet. Refresh models after signing in, or add a model slug manually."}
+        ? i18n.t("providers.models.noMatch")
+        : i18n.t("providers.models.empty")}
     </p>
   {:else}
     <div class="max-h-60 overflow-y-auto rounded-lg border border-line divide-y divide-line">
@@ -234,7 +236,7 @@
 
         {#if startsGroup(index, model) && ((favoriteCount > 0 && group === "favorite") || (favoriteCount > 0 && group === "visible") || group === "hidden")}
           <div class="bg-surface-2/60 px-2.5 py-1 text-2xs font-medium text-faint">
-            {group === "favorite" ? "Favorites" : group === "hidden" ? "Hidden from picker" : "All models"}
+            {group === "favorite" ? i18n.t("providers.models.group.favorite") : group === "hidden" ? i18n.t("providers.models.group.hidden") : i18n.t("providers.models.group.all")}
           </div>
         {/if}
 
@@ -245,7 +247,7 @@
           <button
             type="button"
             class="icon-btn !size-6 {isFav ? 'text-warn' : 'text-faint hover:text-fg'}"
-            aria-label={isFav ? `Remove ${model.name} from favorites` : `Add ${model.name} to favorites`}
+            aria-label={isFav ? i18n.t("providers.models.unfavorite", { model: model.name }) : i18n.t("providers.models.favorite", { model: model.name })}
             aria-pressed={isFav}
             onclick={() => onToggleFavorite(model.slug)}
           >
@@ -257,7 +259,7 @@
           <span class="min-w-0 flex-1 truncate font-mono text-xs text-fg">{model.slug}</span>
 
           {#if model.isCustom}
-            <span class="chip !h-5 text-2xs text-muted">custom</span>
+            <span class="chip !h-5 text-2xs text-muted">{i18n.t("usage.source.custom")}</span>
           {/if}
 
           {#if !isHid && !isFiltering}
@@ -265,7 +267,7 @@
               type="button"
               class="icon-btn !size-6"
               disabled={!canUp}
-              aria-label="Move {model.name} up"
+              aria-label={i18n.t("providers.models.moveUp", { model: model.name })}
               onclick={() => handleMove(model.slug, -1)}
             >
               <Icon name="arrowUp" size={11} />
@@ -274,7 +276,7 @@
               type="button"
               class="icon-btn !size-6"
               disabled={!canDown}
-              aria-label="Move {model.name} down"
+              aria-label={i18n.t("providers.models.moveDown", { model: model.name })}
               onclick={() => handleMove(model.slug, 1)}
             >
               <Icon name="arrowDown" size={11} />
@@ -285,7 +287,7 @@
             <button
               type="button"
               class="icon-btn !size-6 text-muted hover:text-danger"
-              aria-label="Remove custom model {model.slug}"
+              aria-label={i18n.t("providers.models.removeCustom", { model: model.slug })}
               onclick={() => handleRemove(model.slug)}
             >
               <Icon name="x" size={12} />
@@ -295,7 +297,7 @@
               type="button"
               role="switch"
               aria-checked={!isHid}
-              aria-label="Show {model.name} in model picker"
+              aria-label={i18n.t("providers.models.show", { model: model.name })}
               class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {!isHid ? 'bg-accent' : 'bg-raised ring-1 ring-border'}"
               onclick={() => handleSetHidden(model.slug, !isHid)}
             >

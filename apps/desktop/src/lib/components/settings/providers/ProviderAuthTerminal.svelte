@@ -6,6 +6,7 @@
   device codes, and triggers status re-verification on exit.
 -->
 <script lang="ts">
+  import { i18n } from "../../../i18n/i18n.svelte";
   import { onDestroy, onMount } from "svelte";
   import { arr, decodeB64, obj } from "../../../ipc/daemon-ops";
   import { daemon } from "../../../stores/daemon.svelte";
@@ -181,7 +182,7 @@
       const o = obj(raw);
       const info = normalizeTerminal(o["terminal"]);
       if (!info) {
-        throw new Error("Could not start sign-in terminal.");
+        throw new Error(i18n.t("providers.terminal.startFailed"));
       }
       const cmdArr = arr(o["command"]).filter((x): x is string => typeof x === "string");
       commandText = cmdArr.length > 0 ? cmdArr.join(" ") : loginCommandDisplay;
@@ -272,29 +273,29 @@
 >
   <div class="flex flex-wrap items-center gap-2 text-2xs">
     <Icon name="terminal" size={13} class="text-faint" />
-    <span class="font-medium text-fg">{driverLabel} sign-in terminal</span>
-    <code class="truncate font-mono text-faint">{commandText || loginCommandDisplay}</code>
+    <span class="font-medium text-fg">{i18n.t("providers.terminal.title", { provider: driverLabel })}</span>
+    <code class="truncate font-mono text-faint" dir="ltr">{commandText || loginCommandDisplay}</code>
     <div class="ms-auto flex items-center gap-1.5">
       {#if phase === "running"}
         <button
           type="button"
           class="btn btn-sm !h-6 text-2xs"
-          title="Send Enter"
+          title={i18n.t("providers.terminal.sendEnter")}
           onclick={() => void writeRaw("\r")}
         >
-          Enter
+          <kbd>Enter</kbd>
         </button>
         <button
           type="button"
           class="btn btn-sm !h-6 text-2xs"
-          title="Send Ctrl+C"
+          title={i18n.t("providers.terminal.sendInterrupt")}
           onclick={() => void writeRaw("\u0003")}
         >
-          Ctrl+C
+          <kbd>Ctrl+C</kbd>
         </button>
       {/if}
       <button type="button" class="btn btn-sm btn-ghost !h-6 text-2xs" onclick={() => void cancelTerminal()}>
-        {phase === "running" ? "Cancel" : "Close"}
+        {phase === "running" ? i18n.t("common.cancel") : i18n.t("common.close")}
       </button>
     </div>
   </div>
@@ -302,7 +303,7 @@
   {#if verificationUrl || userCode}
     <div class="flex flex-wrap items-center gap-2 rounded-md border border-accent/35 bg-surface-2 px-2.5 py-1.5 text-xs">
       {#if userCode}
-        <span class="text-muted">Code:</span>
+        <span class="text-muted">{i18n.t("providers.terminal.code")}</span>
         <code class="select-all rounded bg-bg px-1.5 py-0.5 font-mono font-semibold text-fg" data-testid="auth-device-code">
           {userCode}
         </code>
@@ -314,7 +315,7 @@
           data-testid="auth-open-browser"
           onclick={() => void openSignInLink()}
         >
-          <Icon name="external" size={11} />Open sign-in page
+          <Icon name="external" size={11} />{i18n.t("providers.terminal.openPage")}
         </button>
       {/if}
     </div>
@@ -324,13 +325,14 @@
     bind:this={viewport}
     class="h-44 overflow-auto rounded-md border border-line bg-chrome px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-fg"
     role="log"
-    aria-label="{driverLabel} sign-in output"
+    dir="ltr"
+    aria-label={i18n.t("providers.terminal.output", { provider: driverLabel })}
     data-testid="provider-auth-terminal-output"
   >
     {#if phase === "starting"}
-      <span class="text-muted">Starting `{loginCommandDisplay}`…</span>
+      <span class="text-muted">{i18n.t("providers.terminal.starting", { command: i18n.ltr(loginCommandDisplay) })}</span>
     {:else if lines.length === 0}
-      <span class="text-muted">Waiting for CLI output…</span>
+      <span class="text-muted">{i18n.t("providers.terminal.waiting")}</span>
     {:else}
       {#each lines as line (line.id)}
         <div>{line.text || " "}</div>
@@ -343,18 +345,19 @@
       <input
         type="text"
         class="field !h-7 flex-1 font-mono text-xs"
-        placeholder="Type input and press Enter…"
-        aria-label="Sign-in terminal input"
+        dir="ltr"
+        placeholder={i18n.t("providers.terminal.inputPlaceholder")}
+        aria-label={i18n.t("providers.terminal.input")}
         autocomplete="off"
         spellcheck="false"
         bind:value={inputText}
         data-testid="provider-auth-terminal-input"
       />
-      <button type="submit" class="btn btn-sm !h-7">Send</button>
+      <button type="submit" class="btn btn-sm !h-7">{i18n.t("chat.send")}</button>
     </form>
   {:else if phase === "exited"}
     <p class="text-xs {exitCode === 0 ? 'text-ok' : 'text-warn'}" role="status">
-      {exitCode === 0 ? "Login command finished. Checking sign-in status…" : `Login command exited (${exitCode ?? "unknown"}).`}
+      {exitCode === 0 ? i18n.t("providers.terminal.finished") : i18n.t("providers.terminal.exited", { code: exitCode === null ? i18n.t("common.unknown") : String(exitCode) })}
     </p>
   {/if}
 

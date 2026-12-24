@@ -48,6 +48,7 @@ import {
 import type { ContextWindow } from "../usage/limits";
 import type { UsageRecord } from "../usage/model";
 import { applyStoredEvents, syncQuotaPill } from "./projection";
+import { i18n } from "../i18n/i18n.svelte";
 
 /** Renderer-side caps; older history pages in from the daemon on demand. */
 export const MAX_THREAD_ITEMS = 10_000;
@@ -616,7 +617,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     case "failover":
       upsertById(state.failover, event.entry);
       if (event.entry.reason === "recovered") {
-        effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${event.entry.to}` });
+        effects.push({ type: "notice", level: "info", message: i18n.t("notice.switchedBack", { account: event.entry.to }) });
       }
       effects.push({ type: "announce", family: event.entry.reason === "manual" || event.entry.reason === "recovered" ? "provider_switch" : "failover", params: { from: event.entry.from, to: event.entry.to, reason: event.entry.reason } });
       return;
@@ -695,7 +696,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     case "tammad.connection":
       state.live = { state: event.state, daemon: event.daemon ?? state.live?.daemon ?? null, reason: event.reason ?? null };
       if (event.state === "disconnected") {
-        effects.push({ type: "notice", level: "error", message: `Tamma lost its connection${event.reason ? `: ${event.reason}` : ""}` });
+        effects.push({ type: "notice", level: "error", message: event.reason ? i18n.t("notice.connectionLostReason", { reason: event.reason }) : i18n.t("notice.connectionLost") });
       }
       effects.push({ type: "announce", family: "transport", params: { state: event.state } });
       return;
@@ -709,7 +710,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       effects.push({ type: "route", route: event.route, requiresConfirmation: event.requiresConfirmation });
       return;
     case "shell.deep_link_rejected":
-      effects.push({ type: "notice", level: "error", message: `Link rejected: ${event.message}` });
+      effects.push({ type: "notice", level: "error", message: i18n.t("notice.linkRejected", { reason: event.message }) });
       return;
     case "shell.quit_prompt":
       effects.push({type: "quit_prompt", count: event.count});

@@ -186,7 +186,7 @@
       {/if}
       {#if error || daemon.policyReadError}<p class="mt-2 text-danger" role="alert">{error ?? daemon.policyReadError}</p>{/if}
       {#if surface !== "settings"}
-        <button type="button" class="btn btn-sm btn-ghost mt-1" data-testid="dial-open-settings" onclick={() => { ui.dialOpen = false; ui.showSettings("agents", "autonomy"); }}><Icon name="settings" size={13} />Open in Settings</button>
+        <button type="button" class="btn btn-sm btn-ghost mt-1" data-testid="dial-open-settings" onclick={() => { ui.dialOpen = false; ui.showSettings("agents", "autonomy"); }}><Icon name="settings" size={13} />{i18n.t("dial.openSettings")}</button>
       {/if}
     </Popover.Content>
   </Popover.Portal>

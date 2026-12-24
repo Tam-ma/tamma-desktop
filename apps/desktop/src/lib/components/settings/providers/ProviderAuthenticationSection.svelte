@@ -5,6 +5,7 @@
   for API keys or manages credentials.
 -->
 <script lang="ts">
+  import { i18n } from "../../../i18n/i18n.svelte";
   import { daemon } from "../../../stores/daemon.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
@@ -101,23 +102,25 @@
 <div class="flex flex-col gap-3" data-testid="provider-auth-section">
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
-      <p class="text-xs font-medium text-fg">{instance.accountHome === "isolated" ? "Separate account" : `Uses your normal ${driverLabel} sign-in`}</p>
+      <p class="text-xs font-medium text-fg">{instance.accountHome === "isolated" ? i18n.t("providers.auth.separate") : i18n.t("providers.auth.shared", { provider: driverLabel })}</p>
       <p class="mt-0.5 text-xs text-muted">
         {#if !detection}
-          Checking {driverLabel} installation and sign-in status…
+          {i18n.t("providers.auth.checking", { provider: driverLabel })}
         {:else if !installed}
-          Install <code class="font-mono text-fg">{detection.binaryName}</code> on your machine or set a custom binary path below, then sign in with the CLI.
+          {i18n.t("providers.auth.install")} <code class="font-mono text-fg">{detection.binaryName}</code>
         {:else if signedIn}
           {#if detection.authEmail}
-            Signed in as <span class="font-medium text-fg">{detection.authEmail}</span>
-            {#if detection.authMethod} · {detection.authMethod}{/if}.
+            {i18n.t("providers.auth.signedInAs")} <bdi class="font-medium text-fg">{detection.authEmail}</bdi>
+            {#if detection.authMethod} · <bdi>{detection.authMethod}</bdi>{/if}
+          {:else if detection.authMethod}
+            {i18n.t("providers.auth.signedInMethod", { provider: driverLabel, method: detection.authMethod })}
           {:else}
-            Signed in via {driverLabel} CLI{detection.authMethod ? ` (${detection.authMethod})` : ""}.
+            {i18n.t("providers.auth.signedIn", { provider: driverLabel })}
           {/if}
         {:else if detection.authState === "required"}
-          Not signed in. Run <code class="font-mono text-fg">{loginCmd}</code> in the terminal to sign in with your own subscription.
+          {i18n.t("providers.auth.required")} <code class="font-mono text-fg">{loginCmd}</code>
         {:else}
-          Sign in with <code class="font-mono text-fg">{loginCmd}</code> in the terminal if this CLI requires login.
+          {i18n.t("providers.auth.maybe")} <code class="font-mono text-fg">{loginCmd}</code>
         {/if}
       </p>
     </div>
@@ -134,7 +137,7 @@
             terminalOpen = true;
           }}
         >
-          <Icon name="terminal" size={12} />{signedIn ? "Change account" : "Sign in"}
+          <Icon name="terminal" size={12} />{signedIn ? i18n.t("providers.auth.change") : i18n.t("providerSetup.signIn")}
         </button>
       {/if}
       <button
@@ -144,7 +147,7 @@
         data-testid="provider-recheck-btn"
         onclick={() => void recheck()}
       >
-        <Icon name="refresh" size={12} />{busy === "check" ? "Checking…" : "Check status"}
+        <Icon name="refresh" size={12} />{busy === "check" ? i18n.t("common.checking") : i18n.t("providers.auth.check")}
       </button>
       {#if signedIn && !terminalOpen && instance.accountHome === "isolated"}
         <button
@@ -154,7 +157,7 @@
           data-testid="provider-signout-btn"
           onclick={() => void signOut()}
         >
-          {busy === "signout" ? "Signing out…" : "Sign out"}
+          {busy === "signout" ? i18n.t("providers.auth.signingOut") : i18n.t("providers.auth.signOut")}
         </button>
       {/if}
     </div>

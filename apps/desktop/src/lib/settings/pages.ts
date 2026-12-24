@@ -8,6 +8,7 @@
  * are split across pages instead of stacked.
  */
 import type { IconName } from "../components/primitives/Icon.svelte";
+import { CATALOGS, i18n, type MessageKey } from "../i18n/i18n.svelte";
 
 export type SettingsSectionId =
   | "providers"
@@ -24,130 +25,62 @@ export type SettingsSectionId =
   | "about";
 
 export interface SettingsPageDef {
-  id: string;
-  label: string;
+  readonly id: string;
+  readonly label: string;
   /** One sentence under the page title. */
-  summary: string;
+  readonly summary: string;
   /** Extra words the settings search matches (lower case). */
-  keywords: string;
+  readonly keywords: string;
 }
 
 export interface SettingsSectionDef {
-  id: SettingsSectionId;
-  label: string;
+  readonly id: SettingsSectionId;
+  readonly label: string;
   icon: IconName;
   group: "Work" | "App" | "Advanced";
   pages: readonly SettingsPageDef[];
 }
 
+/** One section of the map. Its texts are read from the catalog each time, so they follow the language. */
+function section(id: SettingsSectionId, icon: IconName, group: SettingsSectionDef["group"], pages: readonly string[]): SettingsSectionDef {
+  return {
+    id,
+    icon,
+    group,
+    get label() {
+      return i18n.t(`settings.section.${id}`);
+    },
+    pages: pages.map((page) => {
+      const key = `settings.page.${id}.${page}`;
+      return {
+        id: page,
+        get label() {
+          return i18n.t(key as MessageKey);
+        },
+        get summary() {
+          return i18n.t(`${key}.summary` as MessageKey);
+        },
+        get keywords() {
+          return i18n.t(`${key}.keywords` as MessageKey);
+        },
+      };
+    }),
+  };
+}
+
 export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
-  {
-    id: "providers",
-    label: "Providers",
-    icon: "cpu",
-    group: "Work",
-    pages: [
-      { id: "accounts", label: "Accounts", summary: "The AI accounts Tamma works through, their sign-in and their models.", keywords: "subscriptions claude code codex gemini cursor opencode cli sign in login models account provider" },
-      { id: "fallback", label: "When one runs out", summary: "What Tamma switches to when an account hits its limit, and when it switches back.", keywords: "fallback failover routing switch order next limit quota exhausted recovery threshold simulate" },
-      { id: "task-models", label: "Models for each task", summary: "Which models are tried, in order, for each kind of task.", keywords: "routing priority order chain task model planning coding review" },
-      { id: "roles", label: "Rules for each role", summary: "Which providers or models each role may or may not use.", keywords: "roles allow deny policy coder reviewer architect tester writer lead" },
-    ],
-  },
-  {
-    id: "git",
-    label: "Git & worktrees",
-    icon: "branch",
-    group: "Work",
-    pages: [
-      { id: "projects", label: "Projects", summary: "The repositories Tamma knows about.", keywords: "repositories repos git projects workspace" },
-      { id: "worktrees", label: "Worktrees", summary: "The working copies Tamma has created, with their branches.", keywords: "worktrees working copies branches checkout" },
-    ],
-  },
-  {
-    id: "connectors",
-    label: "Connectors",
-    icon: "route",
-    group: "Work",
-    pages: [{ id: "main", label: "Connectors", summary: "GitHub, Linear and Jira accounts, branch stacks and publishing.", keywords: "github gitlab gitea linear jira sync stacks publish issues accounts connectors" }],
-  },
-  {
-    id: "agents",
-    label: "Agents",
-    icon: "threads",
-    group: "Work",
-    pages: [
-      { id: "autonomy", label: "Autonomy", summary: "How much Tamma does without asking you first.", keywords: "autonomy dial trust ask approve level policy" },
-      { id: "approvals", label: "Approvals", summary: "Which changes always need a person, and how many reviews are required.", keywords: "review approvals breaking changes gates humans autonomy" },
-      { id: "messaging", label: "Messaging", summary: "Whether agents may message other threads.", keywords: "agents messaging threads cross project send wait" },
-    ],
-  },
-  {
-    id: "devices",
-    label: "Mobile devices",
-    icon: "smartphone",
-    group: "Work",
-    pages: [
-      { id: "devices", label: "Paired devices", summary: "Pair a phone, approve pairing requests and remove devices.", keywords: "mobile phone companion qr pair approve revoke devices" },
-      { id: "connection", label: "Connection", summary: "How phones reach this computer.", keywords: "mobile lan relay remote network transport connection" },
-    ],
-  },
-  {
-    id: "notifications",
-    label: "Notifications",
-    icon: "message",
-    group: "App",
-    pages: [{ id: "main", label: "Notifications", summary: "How much is announced, and a preview of each level.", keywords: "announcements screen reader verbosity accessibility quiet verbose" }],
-  },
-  {
-    id: "updates",
-    label: "Updates",
-    icon: "refresh",
-    group: "App",
-    pages: [{ id: "main", label: "Updates", summary: "The installed version and new releases.", keywords: "update version release download restart check" }],
-  },
-  {
-    id: "appearance",
-    label: "Appearance",
-    icon: "sun",
-    group: "App",
-    pages: [
-      { id: "theme", label: "Theme & language", summary: "Light, dark or high contrast, and the interface language.", keywords: "theme dark light high contrast system language locale arabic english rtl" },
-      { id: "window", label: "Window & panels", summary: "What happens when the window closes and when panels open by themselves.", keywords: "close background quit keep running side panel auto open welcome" },
-    ],
-  },
-  {
-    id: "keybindings",
-    label: "Keyboard shortcuts",
-    icon: "command",
-    group: "App",
-    pages: [{ id: "main", label: "Keyboard shortcuts", summary: "Change any shortcut. Conflicts are refused and every change can be reset.", keywords: "keybindings shortcuts hotkeys keyboard rebind" }],
-  },
-  {
-    id: "advanced",
-    label: "Advanced",
-    icon: "sliders",
-    group: "Advanced",
-    pages: [
-      { id: "presets", label: "Presets", summary: "Start from a ready-made configuration and see what is waiting to be applied.", keywords: "presets configuration config studio defaults pending changes apply undo" },
-      { id: "file", label: "Configuration file", summary: "Edit the same configuration as text.", keywords: "toml power config file text editor" },
-      { id: "layers", label: "Layers", summary: "Where each value comes from, and importing an older setup.", keywords: "layers provenance resolved built-in project desktop import legacy validate" },
-      { id: "assistant", label: "Ask Tamma", summary: "Describe a change in words and review what Tamma proposes.", keywords: "ask tamma configure proposal natural language" },
-    ],
-  },
-  {
-    id: "tamma-ai",
-    label: "Tamma AI account",
-    icon: "sparkles",
-    group: "Advanced",
-    pages: [{ id: "main", label: "Tamma AI account", summary: "The optional online planning service and your sign-in to it.", keywords: "account sign in cloud tamma ai optional" }],
-  },
-  {
-    id: "about",
-    label: "About",
-    icon: "info",
-    group: "Advanced",
-    pages: [{ id: "main", label: "About", summary: "Which version of Tamma you are running.", keywords: "about version build support" }],
-  },
+  section("providers", "cpu", "Work", ["accounts", "fallback", "task-models", "roles"]),
+  section("git", "branch", "Work", ["projects", "worktrees"]),
+  section("connectors", "route", "Work", ["main"]),
+  section("agents", "threads", "Work", ["autonomy", "approvals", "messaging"]),
+  section("devices", "smartphone", "Work", ["devices", "connection"]),
+  section("notifications", "message", "App", ["main"]),
+  section("updates", "refresh", "App", ["main"]),
+  section("appearance", "sun", "App", ["theme", "window"]),
+  section("keybindings", "command", "App", ["main"]),
+  section("advanced", "sliders", "Advanced", ["presets", "file", "layers", "assistant"]),
+  section("tamma-ai", "sparkles", "Advanced", ["main"]),
+  section("about", "info", "Advanced", ["main"]),
 ];
 
 /** Section ids used before the two-level map; still accepted everywhere. */
@@ -191,7 +124,9 @@ export function searchSettings(query: string): SettingsSearchHit[] {
   const hits: SettingsSearchHit[] = [];
   for (const s of SETTINGS_SECTIONS) {
     for (const p of s.pages) {
-      const hay = `${s.label} ${p.label} ${p.summary} ${p.keywords}`.toLowerCase();
+      // The English words keep matching in every language, so a term from the docs still finds its page.
+      const english = [`settings.section.${s.id}`, `settings.page.${s.id}.${p.id}`, `settings.page.${s.id}.${p.id}.summary`, `settings.page.${s.id}.${p.id}.keywords`].map((key) => CATALOGS.en[key as MessageKey] ?? "");
+      const hay = `${s.label} ${p.label} ${p.summary} ${p.keywords} ${english.join(" ")}`.toLowerCase();
       if (words.every((w) => hay.includes(w))) hits.push({ section: s.id, page: p.id, sectionLabel: s.label, pageLabel: p.label });
     }
   }

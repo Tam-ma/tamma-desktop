@@ -5,6 +5,7 @@
   multi-provider review panel matrix (siblings sharing a panel_id).
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { untrack } from "svelte";
   import { actionsFor, flatten, normalizeTree, panels, rootsOf, type ThreadNode } from "../../threads/tree";
   import { daemon } from "../../stores/daemon.svelte";
@@ -19,7 +20,7 @@
   let notice = $state<string | null>(null);
   let forkFor = $state<string | null>(null);
   let forkTask = $state("");
-  let forkRole = $state("coder");
+  let forkRole = $state<"coder" | "reviewer" | "tester" | "researcher">("coder");
 
   const rows = $derived(flatten(root, collapsed));
   const matrix = $derived(panels(root));
@@ -74,7 +75,7 @@
   async function fork(e: SubmitEvent, parent: string): Promise<void> {
     e.preventDefault();
     if (!forkTask.trim()) return;
-    await act(`Forked ${parent} → ${forkRole}`, { op: "thread_fork", parent_thread_id: parent, role: forkRole, task: forkTask.trim() });
+    await act(i18n.t("tree.forked", { parent: i18n.ltr(parent), role: i18n.t(`role.${forkRole}`) }), { op: "thread_fork", parent_thread_id: parent, role: forkRole, task: forkTask.trim() });
     forkFor = null;
     forkTask = "";
   }
@@ -86,71 +87,71 @@
   <div class="flex min-w-0 flex-1 flex-col">
     <div class="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2 text-xs">
       <Icon name="threads" size={14} class="text-faint" />
-      <select class="field !h-7 !w-auto max-w-64 !py-0 text-xs" bind:value={rootId} onchange={() => void loadTree()} aria-label="Root thread">
+      <select class="field !h-7 !w-auto max-w-64 !py-0 text-xs" bind:value={rootId} onchange={() => void loadTree()} aria-label={i18n.t("tree.root")}>
         {#each roots as r (r.id)}
           <option value={r.id}>{r.title}</option>
         {/each}
       </select>
-      <button type="button" class="icon-btn ml-auto" aria-label="Refresh thread tree" onclick={() => void loadTree()}><Icon name="refresh" size={14} /></button>
+      <button type="button" class="icon-btn ms-auto" aria-label={i18n.t("tree.refresh")} onclick={() => void loadTree()}><Icon name="refresh" size={14} /></button>
     </div>
     {#if error}<p class="px-3 py-1 text-xs text-danger" role="alert">{error}</p>{/if}
     {#if notice}<p class="px-3 py-1 text-xs text-ok" role="status">{notice}</p>{/if}
-    <ul class="min-h-0 flex-1 overflow-y-auto py-1" role="tree" aria-label="Thread tree">
+    <ul class="min-h-0 flex-1 overflow-y-auto py-1" role="tree" aria-label={i18n.t("dock.panel.tree")}>
       {#each rows as r (r.node.id)}
         {@const a = actionsFor(r.node, r.depth === 0)}
         <li role="treeitem" aria-selected={ui.treeSelection === r.node.id} aria-expanded={r.hasChildren ? !collapsed.has(r.node.id) : undefined} data-testid="tree-node" data-thread={r.node.id}>
-          <div class="group flex items-center gap-1.5 py-1 pr-2 text-xs {ui.treeSelection === r.node.id ? 'bg-active' : 'hover:bg-hover'}" style:padding-left="{8 + r.depth * 16}px">
+          <div class="group flex items-center gap-1.5 py-1 pe-2 text-xs {ui.treeSelection === r.node.id ? 'bg-active' : 'hover:bg-hover'}" style:padding-inline-start="{8 + r.depth * 16}px">
             {#if r.hasChildren}
-              <button type="button" class="text-faint" aria-label="{collapsed.has(r.node.id) ? 'Expand' : 'Collapse'} {r.node.title}" onclick={() => toggle(r.node.id)}><Icon name={collapsed.has(r.node.id) ? "chevronRight" : "chevronDown"} size={12} /></button>
+              <button type="button" class="text-faint" aria-label={collapsed.has(r.node.id) ? i18n.t("tree.expand", { title: r.node.title }) : i18n.t("tree.collapse", { title: r.node.title })} onclick={() => toggle(r.node.id)}><Icon name={collapsed.has(r.node.id) ? "chevronRight" : "chevronDown"} size={12} class={collapsed.has(r.node.id) ? "rtl:-scale-x-100" : ""} /></button>
             {:else}
               <span class="w-3"></span>
             {/if}
             <button
               type="button"
-              class="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
+              class="flex min-w-0 flex-1 items-center gap-1.5 truncate text-start"
               onclick={() => {
                 ui.treeSelection = r.node.id;
                 daemon.markAgentMessagesRead(r.node.id);
               }}
             >
-              <span class="truncate">{r.node.title}</span>
+              <span class="truncate" dir="auto">{r.node.title}</span>
               {#if daemon.hasUnreadAgentMessages(r.node.id)}
                 <span
                   class="inline-block size-2 shrink-0 rounded-full bg-agent-msg"
                   data-testid="unread-agent-dot"
                   role="img"
-                  aria-label="Unread message from agent"
-                  title="Unread message from agent"
+                  aria-label={i18n.t("agentMessage.unread")}
+                  title={i18n.t("agentMessage.unread")}
                 ></span>
               {/if}
             </button>
             <span class="text-2xs text-faint">{r.node.role}</span>
-            {#if r.node.workspaceMode === "worktree"}<span class="chip !h-5 font-mono text-2xs" title={r.node.branch ?? "worktree"}><Icon name="branch" size={10} />worktree</span>{/if}
+            {#if r.node.workspaceMode === "worktree"}<span class="chip !h-5 font-mono text-2xs" title={r.node.branch ?? i18n.t("tree.worktree")}><Icon name="branch" size={10} />{i18n.t("tree.worktree")}</span>{/if}
             {#if r.node.provider}<span class="chip !h-5 text-2xs" title={r.node.model ?? ""}>{r.node.provider}</span>{/if}
             <span class="w-24 truncate text-right text-2xs {stateTone(r.node.workState)}">{r.node.workState.replace(/_/g, " ")}</span>
             <span class="flex gap-0.5">
-              <button type="button" class="icon-btn !size-6" disabled={!a.fork} aria-label="Fork {r.node.title}" title="Fork" onclick={() => (forkFor = forkFor === r.node.id ? null : r.node.id)}><Icon name="fork" size={13} /></button>
-              <button type="button" class="icon-btn !size-6" disabled={!a.mergeBack} aria-label="Merge back {r.node.title}" title="Merge back into parent" onclick={() => void act(`Merged ${r.node.title} back`, { op: "thread_merge_back", thread_id: r.node.id })}><Icon name="merge" size={13} /></button>
-              <button type="button" class="icon-btn !size-6" disabled={!a.cancel} aria-label="Cancel {r.node.title}" title="Cancel" onclick={() => void act(`Cancelled ${r.node.title}`, { op: "thread_cancel", thread_id: r.node.id, reason: "cancelled from desktop" })}><Icon name="stop" size={13} /></button>
+              <button type="button" class="icon-btn !size-6" disabled={!a.fork} aria-label={i18n.t("tree.forkOf", { title: r.node.title })} title={i18n.t("tree.fork")} onclick={() => (forkFor = forkFor === r.node.id ? null : r.node.id)}><Icon name="fork" size={13} /></button>
+              <button type="button" class="icon-btn !size-6" disabled={!a.mergeBack} aria-label={i18n.t("tree.mergeOf", { title: r.node.title })} title={i18n.t("tree.merge")} onclick={() => void act(i18n.t("tree.merged", { title: r.node.title }), { op: "thread_merge_back", thread_id: r.node.id })}><Icon name="merge" size={13} /></button>
+              <button type="button" class="icon-btn !size-6" disabled={!a.cancel} aria-label={i18n.t("tree.cancelOf", { title: r.node.title })} title={i18n.t("common.cancel")} onclick={() => void act(i18n.t("tree.cancelled", { title: r.node.title }), { op: "thread_cancel", thread_id: r.node.id, reason: "cancelled from desktop" })}><Icon name="stop" size={13} /></button>
             </span>
           </div>
           {#if forkFor === r.node.id}
-            <form class="flex items-center gap-1.5 py-1 pr-2" style:padding-left="{28 + r.depth * 16}px" onsubmit={(e) => void fork(e, r.node.id)} aria-label="Fork {r.node.title}">
-              <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={forkRole} aria-label="Fork role">
-                <option value="coder">coder</option><option value="reviewer">reviewer</option><option value="tester">tester</option><option value="researcher">researcher</option>
+            <form class="flex items-center gap-1.5 py-1 pe-2" style:padding-inline-start="{28 + r.depth * 16}px" onsubmit={(e) => void fork(e, r.node.id)} aria-label={i18n.t("tree.forkOf", { title: r.node.title })}>
+              <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={forkRole} aria-label={i18n.t("tree.forkRole")}>
+                <option value="coder">{i18n.t("role.coder")}</option><option value="reviewer">{i18n.t("role.reviewer")}</option><option value="tester">{i18n.t("role.tester")}</option><option value="researcher">{i18n.t("role.researcher")}</option>
               </select>
-              <input class="field !h-7 flex-1 text-xs" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
-              <button type="submit" class="btn btn-sm">Fork</button>
+              <input class="field !h-7 flex-1 text-xs" placeholder={i18n.t("tree.forkTask")} bind:value={forkTask} aria-label={i18n.t("tree.forkTask")} />
+              <button type="submit" class="btn btn-sm">{i18n.t("tree.fork")}</button>
             </form>
           {/if}
         </li>
       {:else}
-        <li class="px-3 py-6 text-center text-xs text-faint">{error ? "" : "No threads yet."}</li>
+        <li class="px-3 py-6 text-center text-xs text-faint">{error ? "" : i18n.t("tree.empty")}</li>
       {/each}
     </ul>
   </div>
-  <aside class="w-72 shrink-0 overflow-y-auto border-l border-line p-2.5 text-xs" aria-label="Review panels" data-testid="panel-matrix">
-    <h4 class="eyebrow mb-1.5">Review panels</h4>
+  <aside class="w-72 shrink-0 overflow-y-auto border-s border-line p-2.5 text-xs" aria-label={i18n.t("tree.reviews")} data-testid="panel-matrix">
+    <h4 class="eyebrow mb-1.5">{i18n.t("tree.reviews")}</h4>
     {#each matrix as m (m.panelId)}
       <div class="mb-2 rounded-lg border border-line p-2">
         <p class="mb-1 truncate font-medium">{m.title}</p>
@@ -159,23 +160,23 @@
             {#each m.columns as c (c.threadId)}
               <tr>
                 <td class="py-0.5">{c.provider}</td>
-                <td class="truncate py-0.5 font-mono text-2xs text-faint">{c.model}</td>
-                <td class="py-0.5 text-right {stateTone(c.status)}">{c.status.replace(/_/g, " ")}</td>
+                <td class="truncate py-0.5 font-mono text-2xs text-faint" dir="ltr">{c.model}</td>
+                <td class="py-0.5 text-end {stateTone(c.status)}"><bdi>{c.status.replace(/_/g, " ")}</bdi></td>
               </tr>
             {/each}
           </tbody>
         </table>
       </div>
     {:else}
-      <p class="text-faint">No multi-provider review panel in this tree.</p>
+      <p class="text-faint">{i18n.t("tree.reviewsEmpty")}</p>
     {/each}
     {#if selected}
-      <h4 class="eyebrow mt-3 mb-1">Selected</h4>
+      <h4 class="eyebrow mt-3 mb-1">{i18n.t("tree.selected")}</h4>
       <dl class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
-        {#if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
-        <dt class="text-faint">Thread</dt><dd class="truncate font-mono">{selected.id}</dd>
-        <dt class="text-faint">Model</dt><dd class="truncate">{selected.model ?? "—"}</dd>
-        <dt class="text-faint">Workspace</dt><dd>{selected.workspaceMode}{selected.branch ? ` · ${selected.branch}` : ""}</dd>
+        {#if selected.lastError}<dt class="text-faint">{i18n.t("common.error")}</dt><dd role="alert" class="text-danger" dir="auto">{selected.lastError}</dd>{/if}
+        <dt class="text-faint">{i18n.t("tree.conversation")}</dt><dd class="truncate font-mono" dir="ltr">{selected.id}</dd>
+        <dt class="text-faint">{i18n.t("common.model")}</dt><dd class="truncate" dir="ltr">{selected.model ?? "—"}</dd>
+        <dt class="text-faint">{i18n.t("tree.workspace")}</dt><dd><bdi>{selected.workspaceMode}{selected.branch ? ` · ${selected.branch}` : ""}</bdi></dd>
       </dl>
     {/if}
   </aside>

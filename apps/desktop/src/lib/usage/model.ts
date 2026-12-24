@@ -8,6 +8,7 @@
  * Custom prices replace automatic pricing; **Map to** folds one model's tokens
  * and cost into another model (using the target's price).
  */
+import { i18n } from "../i18n/i18n.svelte";
 
 export const USAGE_PROVIDERS = ["claude", "codex", "kimi", "antigravity", "gemini", "opencode", "cursor"] as const;
 export type UsageProvider = (typeof USAGE_PROVIDERS)[number];
@@ -236,7 +237,7 @@ export function trend(
   for (let i = count - 1; i >= 0; i--) {
     const start = end - i * step;
     const d = new Date(start);
-    const label = range === "24h" ? `${String(d.getUTCHours()).padStart(2, "0")}:00` : `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+    const label = range === "24h" ? i18n.date(d, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" }) : i18n.date(d, { month: "numeric", day: "numeric", timeZone: "UTC" });
     points.push({ key: String(start), label, start, tokens: 0, cost: 0 });
   }
   const first = points[0]?.start ?? end;
@@ -377,18 +378,19 @@ export function saveOverrides(storage: Storage | null, overrides: Record<string,
 // Formatting
 // ---------------------------------------------------------------------------
 
+/** A token count in the active locale's short form ("1.5K", "١٫٥ ألف"). */
 export function fmtTokens(v: number): string {
-  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
-  if (v >= 1e6) return `${(v / 1e6).toFixed(v >= 1e8 ? 0 : 1)}M`;
-  if (v >= 1e3) return `${(v / 1e3).toFixed(v >= 1e5 ? 0 : 1)}K`;
-  return String(Math.round(v));
+  const digits = v >= 1e9 ? 2 : v >= 1e8 ? 0 : v >= 1e6 ? 1 : v >= 1e5 ? 0 : v >= 1e3 ? 1 : 0;
+  return i18n.number(v >= 1e3 ? v : Math.round(v), { notation: "compact", minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
+/** US dollars in the active locale's digits and separators. */
 export function fmtUsd(v: number): string {
-  if (v > 0 && v < 0.01) return "<$0.01";
-  return `$${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const usd = (n: number) => i18n.number(n, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (v > 0 && v < 0.01) return i18n.t("usage.lessThan", { amount: usd(0.01) });
+  return usd(v);
 }
 
 export function fmtPct(v: number | null, digits = 0): string {
-  return v === null ? "—" : `${(v * 100).toFixed(digits)}%`;
+  return v === null ? "—" : i18n.percent(v, digits);
 }

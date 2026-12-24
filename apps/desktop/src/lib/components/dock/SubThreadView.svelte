@@ -33,13 +33,13 @@
 
 <div class="flex h-full min-h-0 flex-col" data-testid="subthread-view" data-subthread={sub.id}>
   <div class="flex h-8 shrink-0 items-center gap-2 px-4 text-xs text-muted">
-    <span class="font-semibold text-fg">@{sub.agent}</span>
-    <span class="min-w-0 truncate">{sub.title}</span>
-    <span class="ml-auto shrink-0">{sub.status === "waiting" ? "waiting on you" : sub.status}</span>
+    <bdi class="font-semibold text-fg">@{sub.agent}</bdi>
+    <span class="min-w-0 truncate" dir="auto">{sub.title}</span>
+    <span class="ms-auto shrink-0">{i18n.t(`agents.status.${sub.status}`)}</span>
   </div>
-  <VirtualStream items={sub.lines} label="@{sub.agent} sub-thread output" class="flex-1 px-4 py-1" estimateSize={22}>
+  <VirtualStream items={sub.lines} label={i18n.t("dock.output", { agent: sub.agent })} class="flex-1 px-4 py-1" estimateSize={22}>
     {#snippet row(line)}
-      <p class="py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{line.text}</p>
+      <p class="py-0.5 text-xs leading-5 {whoTone[line.who]}" dir="auto">{#if line.who === "user"}{i18n.t("steer.you")}{" "}{/if}{line.text}</p>
     {/snippet}
   </VirtualStream>
   <Approvals projectId={sub.projectId} subThreadId={sub.id} />

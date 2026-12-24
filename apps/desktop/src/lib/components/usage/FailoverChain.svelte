@@ -34,36 +34,36 @@
 <section class="rounded-xl border border-line bg-surface-2 p-3.5" aria-label={i18n.t("switcher.accountOrder")} data-testid="failover-chain">
   <div class="mb-2 flex flex-wrap items-center gap-2">
     <h3 class="flex items-center gap-1.5 text-[13px] font-semibold"><Icon name="route" size={14} class="text-faint" />{i18n.t("switcher.accountOrder")}</h3>
-    <span class="text-2xs text-faint">dry run · nothing is dispatched</span>
-    <div class="seg ml-auto" role="radiogroup" aria-label="Role to route">
+    <span class="text-2xs text-faint">{i18n.t("order.preview")}</span>
+    <div class="seg ms-auto" role="radiogroup" aria-label={i18n.t("order.role")}>
       {#each ROLES as r (r)}
-        <button type="button" role="radio" aria-checked={role === r} onclick={() => void run(r)}>{r}</button>
+        <button type="button" role="radio" aria-checked={role === r} onclick={() => void run(r)}>{i18n.t(`role.${r}`)}</button>
       {/each}
     </div>
   </div>
   {#if error}
-    <p class="text-xs text-warn" role="alert">Routing simulation unavailable: {error}</p>
+    <p class="text-xs text-warn" role="alert">{i18n.t("order.unavailable", { reason: error })}</p>
   {:else if !sim}
-    <p class="text-xs text-faint">Simulating…</p>
+    <p class="text-xs text-faint">{i18n.t("order.loading")}</p>
   {:else}
     <ol class="flex flex-col gap-1" data-testid="chain-steps">
       {#each sim.steps as st (`${st.position}:${st.account}:${st.model}`)}
         <li class="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs {st.chosen ? 'bg-accent/12 ring-1 ring-accent/40' : ''}" data-testid="chain-step" data-chosen={st.chosen || undefined}>
-          <span class="w-5 text-right font-mono text-2xs text-faint">{st.position}</span>
-          <span class="min-w-0 flex-1 truncate"><span class="font-medium">{st.account}</span> <span class="font-mono text-2xs text-muted">{st.model}</span></span>
+          <span class="w-5 text-end font-mono text-2xs text-faint">{i18n.number(st.position)}</span>
+          <span class="min-w-0 flex-1 truncate"><bdi class="font-medium">{st.account}</bdi> <span class="font-mono text-2xs text-muted" dir="ltr">{st.model}</span></span>
           {#if st.tier}<span class="chip !h-5 text-2xs">{st.tier}</span>{/if}
           {#if st.chosen}
-            <span class="text-2xs font-semibold text-accent-2">selected</span>
+            <span class="text-2xs font-semibold text-accent-2">{i18n.t("order.selected")}</span>
           {:else if !st.eligible}
-            <span class="max-w-[45%] truncate text-2xs text-faint" title={st.reasons.join(", ")}>{st.reasons.join(", ") || "excluded"}{st.nextEligibleAt ? ` · back in ${formatCountdown(st.nextEligibleAt - now)}` : ""}</span>
+            <span class="max-w-[45%] truncate text-2xs text-faint" title={st.reasons.join(", ")}>{st.nextEligibleAt ? i18n.t("order.backIn", { reason: st.reasons.join(", ") || i18n.t("order.excluded"), duration: formatCountdown(st.nextEligibleAt - now) }) : st.reasons.join(", ") || i18n.t("order.excluded")}</span>
           {:else}
-            <span class="text-2xs text-ok">eligible</span>
+            <span class="text-2xs text-ok">{i18n.t("order.eligible")}</span>
           {/if}
         </li>
       {/each}
     </ol>
     <p class="mt-2 text-2xs text-faint" data-testid="chain-status">
-      {sim.status === "switched" ? "Primary unavailable — would switch down the chain." : sim.status === "suspended" ? `Suspended: ${sim.suspension ?? "no eligible account"}` : "Primary selected."}
+      {sim.status === "switched" ? i18n.t("order.status.switched") : sim.status === "suspended" ? i18n.t("order.status.suspended", { reason: sim.suspension ?? i18n.t("order.noAccount") }) : i18n.t("order.status.primary")}
     </p>
   {/if}
 </section>

@@ -299,7 +299,7 @@
                 <li class="flex items-center gap-2" style:padding-inline-start="{(leg.position + 1) * 14}px" data-testid="leg-{leg.branch}" data-merge={leg.mergeState}>
                   <Icon name={leg.mergeState === "merged" ? "merge" : "branch"} size={12} class={leg.mergeState === "merged" ? "text-ok" : "text-muted"} />
                   <span class="font-mono">{leg.branch}</span>
-                  {#if leg.pr !== null}<span class="chip !h-5 text-2xs">PR #{leg.pr}</span>{/if}
+                  {#if leg.pr !== null}<span class="chip !h-5 text-2xs">{i18n.t("pr.number", { number: String(leg.pr) })}</span>{/if}
                   <span class="text-2xs {leg.mergeState === 'merged' ? 'text-ok' : 'text-muted'}">{i18n.t(leg.mergeState === "merged" ? "connectors.leg.merged" : "connectors.leg.pending")}</span>
                   <span class="ms-auto font-mono text-2xs text-faint">{leg.tip}</span>
                 </li>

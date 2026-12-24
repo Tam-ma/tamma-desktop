@@ -6,16 +6,19 @@
  * `provider.routing.simulate` and `import.*`.
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import type { MessageKey } from "../i18n/i18n.svelte";
+import { i18n } from "../i18n/i18n.svelte";
 
 export const LAYERS = ["builtin", "global", "repo", "local"] as const;
 export type Layer = (typeof LAYERS)[number] | "runtime";
 
-export const LAYER_LABEL: Record<Layer, string> = {
-  builtin: "Built-in",
-  global: "Global",
-  repo: "Repo",
-  local: "Local",
-  runtime: "Runtime",
+/** Where a setting can come from, as catalog keys (translate with `i18n.t`). */
+export const LAYER_LABEL: Record<Layer, MessageKey> = {
+  builtin: "layers.layer.builtin",
+  global: "layers.layer.global",
+  repo: "layers.layer.repo",
+  local: "layers.layer.local",
+  runtime: "layers.layer.runtime",
 };
 
 export interface Diagnostic {
@@ -102,12 +105,12 @@ export function normalizeProvenance(raw: unknown): Provenance {
 }
 
 /** Fields shown with provenance badges in Simple mode (dotted catalog keys). */
-export const PROVENANCE_FIELDS: readonly { path: string; label: string }[] = [
-  { path: "config.autonomy", label: "Autonomy" },
-  { path: "config.studio.switching.failoverAtPct", label: "Switch to a different provider at" },
-  { path: "config.studio.switching.autoReturnOnRecovery", label: "Return from a different provider" },
-  { path: "config.studio.review.minApprovals", label: "Min reviewers" },
-  { path: "config.studio.preset", label: "Preset" },
+export const PROVENANCE_FIELDS: readonly { path: string; labelKey: MessageKey }[] = [
+  { path: "config.autonomy", labelKey: "dial.short" },
+  { path: "config.studio.switching.failoverAtPct", labelKey: "routing.threshold" },
+  { path: "config.studio.switching.autoReturnOnRecovery", labelKey: "layers.field.return" },
+  { path: "config.studio.review.minApprovals", labelKey: "layers.field.reviewers" },
+  { path: "config.studio.preset", labelKey: "layers.field.preset" },
 ];
 
 /** Diagnostics grouped by line (for the Power TOML gutter). */

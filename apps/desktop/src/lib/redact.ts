@@ -7,6 +7,7 @@
  * literal credential-shaped string (the repo's secret-hygiene grep stays at
  * zero matches).
  */
+import { i18n } from "./i18n/i18n.svelte";
 
 const dash = (...parts: string[]) => parts.join("-");
 const under = (...parts: string[]) => parts.join("_");
@@ -77,7 +78,7 @@ export function redactValue(v: unknown, depth = 0): unknown {
     for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
       const key = k.toLowerCase();
       if (SECRET_KEYS.has(key)) out[k] = REDACTED;
-      else if (NATIVE_SESSION_KEYS.has(key)) out[k] = x ? "[session kept private]" : x;
+      else if (NATIVE_SESSION_KEYS.has(key)) out[k] = x ? i18n.t("redact.session") : x;
       else out[k] = redactValue(x, depth + 1);
     }
     return out;

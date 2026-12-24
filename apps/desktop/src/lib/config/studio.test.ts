@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { en } from "../i18n/catalog.en";
+import { format } from "../i18n/i18n.svelte";
 import type { ModelTier, ProviderAccount } from "../ipc/types";
 import { proposeConfig, resolveModels } from "../../test/fixtures/assist";
 import { DEFAULT_CONFIG, cloneConfig, diffConfig, fromToml, presetConfig, PRESET_IDS, resetSection, simulateRouting, toToml, validateConfig } from "./studio";
@@ -72,8 +74,8 @@ describe("simulateRouting", () => {
     expect(base.selected).toEqual({ model: first, account: "a1" });
     const out = simulateRouting(c, accounts, tiers, { task: "coding", exhausted: ["a1"] });
     expect(out.selected?.account).toBe("a2");
-    expect(out.steps[0]).toMatchObject({ outcome: "skipped", reason: "simulated at 100% quota" });
-    expect(out.switchBack).toMatch(/PROVIDER\.QUOTA\.RECOVERED/);
+    expect(out.steps[0]).toMatchObject({ outcome: "skipped", reason: en["config.reason.simulated"] });
+    expect(out.switchBack).toBe(format(en["config.switchBack.auto"], { account: "a1" }));
   });
 
   it("keeps same-company subscriptions in order until the selected account reaches its limit", () => {
@@ -84,7 +86,7 @@ describe("simulateRouting", () => {
     const result = simulateRouting(DEFAULT_CONFIG, accounts, tiers, { task: "coding", exhausted: ["0"] });
     expect(result.primary?.account).toBe("0");
     expect(result.selected?.account).toBe("1");
-    expect(result.switchBack).toContain("Stays on 1");
+    expect(result.switchBack).toBe(format(en["config.switchBack.sameCompany"], { account: "1" }));
   });
 
   it("returns no selection when nothing is eligible", () => {

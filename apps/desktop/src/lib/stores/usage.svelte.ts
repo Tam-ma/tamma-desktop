@@ -12,6 +12,7 @@ import type { ProviderAccount } from "../ipc/types";
 import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool } from "../usage/limits";
 import { loadOverrides, sanitizeOverrides, saveOverrides, type PriceOverride } from "../usage/model";
 import { daemon, type DaemonStore } from "./daemon.svelte";
+import { i18n } from "../i18n/i18n.svelte";
 
 export const AUTO_CHECK_MS = 5 * 60_000;
 
@@ -35,7 +36,7 @@ export function fromProjected(a: ProviderAccount): LimitAccount {
     authProfile: "—",
     environment: "local",
     status: a.status,
-    windows: [win("live", "session", "5-hour session", a.live), win("passive", "weekly", "7-day weekly", a.passive)],
+    windows: [win("live", "session", i18n.t("limits.window.session"), a.live), win("passive", "weekly", i18n.t("limits.window.weekly"), a.passive)],
     credits: [],
     stale: false,
     unavailable: a.live.pct === null && a.passive.pct === null,

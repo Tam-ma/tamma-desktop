@@ -18,15 +18,15 @@
   import { i18n } from "../../i18n/i18n.svelte";
 
   const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = $derived({
-    config: { title: "Settings", subtitle: "Providers, appearance, projects, shortcuts and connections.", icon: "settings" },
-    providers: { title: "Usage & Limits", subtitle: "What you have used, what is left on each account and what Tamma switches to next.", icon: "usage" },
-    tasks: { title: "Tasks", subtitle: "Issues and milestones from your trackers. Point Tamma at any of them in one click.", icon: "kanban" },
-    inbox: { title: "Reading Room", subtitle: "Every decision waiting for you, across projects.", icon: "book" },
-    keybindings: { title: "Keybindings", subtitle: "Rebind any shortcut; conflicts are refused and every change can be reset.", icon: "command" },
+    config: { title: i18n.t("view.settings.title"), subtitle: i18n.t("view.settings.subtitle"), icon: "settings" },
+    providers: { title: i18n.t("usageLimits.title"), subtitle: i18n.t("view.usage.subtitle"), icon: "usage" },
+    tasks: { title: i18n.t("view.tasks.title"), subtitle: i18n.t("view.tasks.subtitle"), icon: "kanban" },
+    inbox: { title: i18n.t("view.reading.title"), subtitle: i18n.t("view.reading.subtitle"), icon: "book" },
+    keybindings: { title: i18n.t("view.keys.title"), subtitle: i18n.t("view.keys.subtitle"), icon: "command" },
     welcome: { title: i18n.t("view.welcome.title"), subtitle: i18n.t("view.welcome.subtitle"), icon: "sparkles" },
     connectors: { title: i18n.t("view.connectors.title"), subtitle: i18n.t("view.connectors.subtitle"), icon: "branch" },
     lineage: { title: i18n.t("view.lineage.title"), subtitle: i18n.t("view.lineage.subtitle"), icon: "layers" },
-    preferences: { title: "Settings", subtitle: "Providers, appearance, projects, shortcuts and connections.", icon: "settings" },
+    preferences: { title: i18n.t("view.settings.title"), subtitle: i18n.t("view.settings.subtitle"), icon: "settings" },
   });
   const view = $derived(ui.view === "orc" ? null : ui.view);
   const meta = $derived(view ? META[view] : null);
@@ -53,8 +53,8 @@
         <h1 class="text-lg leading-tight font-semibold">{meta.title}</h1>
         <p class="mt-0.5 truncate text-xs text-muted">{meta.subtitle}</p>
       </div>
-      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.closeView()} aria-label="Back to chat (Esc)">
-        <Icon name="arrowLeft" size={14} class="rtl:-scale-x-100" />Back to chat <span class="kbd">Esc</span>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.closeView()} aria-label={i18n.t("view.backLabel")}>
+        <Icon name="arrowLeft" size={14} class="rtl:-scale-x-100" />{i18n.t("view.back")} <kbd class="kbd">Esc</kbd>
       </button>
     </div>
     <div class="min-h-0 flex-1 {view === 'config' || view === 'preferences' ? 'overflow-hidden' : 'overflow-y-auto'}">

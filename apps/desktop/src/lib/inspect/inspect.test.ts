@@ -3,6 +3,7 @@
 // revision-bound comments, PTY scrollback + lease, thread tree actions,
 // config provenance/validation, routing dry run and the legacy importer.
 import { describe, expect, it } from "vitest";
+import { en } from "../i18n/catalog.en";
 import { normalizeImport, normalizeImportStatus, normalizeProvenance, normalizeResolved, normalizeSimulation, normalizeValidation, diagnosticsByLine, reauthProgress } from "../config/layers";
 import { decodeB64, encodeB64 } from "../ipc/daemon-ops";
 import { demoSnapshot } from "../../test/fixtures/demo-data";
@@ -48,9 +49,9 @@ describe("D5-4 paged diff", () => {
     const wt = wts[0]!;
     const cp = (state: string): Checkpoint => ({ id: "c", worktreeId: wt.id, turnId: "1", state, at: NOW, label: "Turn 1", attributionClean: true });
     expect(restoreGuard(null, wt, true).allowed).toBe(false);
-    expect(restoreGuard(cp("open"), wt, true).reason).toMatch(/still open/);
+    expect(restoreGuard(cp("open"), wt, true).reason).toBe(en["checkpoint.guard.open"]);
     expect(restoreGuard(cp("restored"), wt, true).allowed).toBe(false);
-    expect(restoreGuard(cp("sealed"), null, true).reason).toMatch(/not found/);
+    expect(restoreGuard(cp("sealed"), null, true).reason).toBe(en["checkpoint.guard.noFiles"]);
     expect(restoreGuard(cp("sealed"), { ...wt, ownership: "archived" }, true).allowed).toBe(false);
     expect(restoreGuard(cp("sealed"), wt, true)).toEqual({ allowed: true, reason: null, expectedGeneration: wt.generation });
   });

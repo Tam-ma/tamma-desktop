@@ -48,6 +48,7 @@ import {
   type DaemonState,
   type Effect,
 } from "./reducer";
+import { i18n } from "../i18n/i18n.svelte";
 
 /** Event types the desktop projects (documented contract for tammad producers). */
 export const PROJECTED_TYPES = [
@@ -322,7 +323,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         kind: "divider",
         id: ev.event_id,
         taskId,
-        label: `Task · ${taskId}${title ? ` ${title}` : ""}`,
+        label: title ? i18n.t("chat.taskDividerTitle", { id: taskId, title }) : i18n.t("chat.taskDivider", { id: taskId }),
         at: at(ev),
       });
       ensureProject(state, projectId).currentTask = `${taskId}${title ? ` · ${title}` : ""}`;
@@ -512,7 +513,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         setStatus(state, from, "standby");
         acct.status = "active";
         failover(state, ev, from, id, "recovered", str(p, "task") ?? "");
-        effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${acct.provider} ${acct.account}` });
+        effects.push({ type: "notice", level: "info", message: i18n.t("notice.switchedBack", { account: `${acct.provider} ${acct.account}` }) });
       } else if (acct && acct.status === "exhausted") {
         acct.status = "standby";
       }
@@ -637,7 +638,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       state.proposals.push({
         id,
         prompt: str(p, "prompt") ?? "",
-        summary: str(p, "summary") ?? "Tamma proposed a settings change",
+        summary: str(p, "summary") ?? i18n.t("notice.proposal"),
         changes,
         config: c,
         notUnderstood: strList(p["notUnderstood"]),

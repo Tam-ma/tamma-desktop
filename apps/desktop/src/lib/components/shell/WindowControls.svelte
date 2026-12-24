@@ -5,8 +5,14 @@
   about running agents; it never destroys the window or exits the app.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { windowChrome } from "../../shell/window-chrome.svelte";
   import { ui } from "../../stores/ui.svelte";
+
+  // Windows and Linux keep these buttons in the window's top-right corner in
+  // every language. Right-to-left, the bar they belong to starts at that corner
+  // instead of ending there, so they are pinned and the bar leaves room.
+  const pinned = $derived(i18n.dir === "rtl");
 
   function run(action: () => Promise<void>): void {
     action().catch((e: unknown) => {
@@ -16,15 +22,15 @@
 </script>
 
 {#if windowChrome.customControls}
-  <div class="window-controls" role="group" aria-label="Window" data-testid="window-controls">
-    <button type="button" class="wc-btn" aria-label="Minimize" title="Minimize" data-testid="window-minimize" onclick={() => run(() => windowChrome.minimize())}>
+  <div class="window-controls" class:window-controls-pinned={pinned} role="group" aria-label={i18n.t("window.controls")} data-testid="window-controls" dir="ltr">
+    <button type="button" class="wc-btn" aria-label={i18n.t("window.minimize")} title={i18n.t("window.minimize")} data-testid="window-minimize" onclick={() => run(() => windowChrome.minimize())}>
       <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" /></svg>
     </button>
     <button
       type="button"
       class="wc-btn"
-      aria-label={windowChrome.maximized ? "Restore" : "Maximize"}
-      title={windowChrome.maximized ? "Restore" : "Maximize"}
+      aria-label={windowChrome.maximized ? i18n.t("window.restore") : i18n.t("window.maximize")}
+      title={windowChrome.maximized ? i18n.t("window.restore") : i18n.t("window.maximize")}
       data-testid="window-maximize"
       data-maximized={windowChrome.maximized}
       onclick={() => run(() => windowChrome.toggleMaximize())}
@@ -35,7 +41,7 @@
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" data-glyph="maximize"><rect x="0.5" y="0.5" width="9" height="9" /></svg>
       {/if}
     </button>
-    <button type="button" class="wc-btn wc-close" aria-label="Close" title="Close" data-testid="window-close" onclick={() => run(() => windowChrome.close())}>
+    <button type="button" class="wc-btn wc-close" aria-label={i18n.t("common.close")} title={i18n.t("common.close")} data-testid="window-close" onclick={() => run(() => windowChrome.close())}>
       <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" /></svg>
     </button>
   </div>
@@ -46,6 +52,12 @@
     display: flex;
     align-self: stretch;
     flex-shrink: 0;
+  }
+  .window-controls-pinned {
+    position: fixed;
+    top: 0;
+    right: 0;
+    z-index: 30;
   }
   .wc-btn {
     display: inline-flex;

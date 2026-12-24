@@ -4,6 +4,7 @@
   CLI subscriptions only — no API-key fields or credential-vault controls.
 -->
 <script lang="ts">
+  import { i18n } from "../../../i18n/i18n.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
@@ -203,7 +204,7 @@
       type="button"
       role="switch"
       aria-checked={instance.enabled}
-      aria-label={instance.enabled ? `Disable ${instance.displayName}` : `Enable ${instance.displayName}`}
+      aria-label={instance.enabled ? i18n.t("providers.card.disable", { name: instance.displayName }) : i18n.t("providers.card.enable", { name: instance.displayName })}
       disabled={daemonOffline || busy === "enabled"}
       data-testid="provider-enable-toggle-{instance.instanceId}"
       class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 {instance.enabled
@@ -213,8 +214,8 @@
     >
       <span
         class="block size-3 rounded-full bg-white shadow transition-transform {instance.enabled
-          ? 'translate-x-3.5'
-          : 'translate-x-0.5'}"
+          ? 'translate-x-3.5 rtl:-translate-x-3.5'
+          : 'translate-x-0.5 rtl:-translate-x-0.5'}"
       ></span>
     </button>
   </div>
@@ -235,7 +236,7 @@
         <div class="flex flex-wrap items-center gap-2">
           <h3 class="text-sm font-semibold text-fg">{instance.displayName}</h3>
           <span class="chip text-2xs text-muted">{meta?.label ?? instance.driver}</span>
-          <span class="font-mono text-2xs text-faint">{instance.instanceId}</span>
+          <span class="font-mono text-2xs text-faint" dir="ltr">{instance.instanceId}</span>
           {#if versionLabel}
             <span class="chip font-mono text-2xs text-muted">{versionLabel}</span>
           {/if}
@@ -258,10 +259,10 @@
             data-testid="provider-confirm-remove"
             onclick={() => void handleRemove()}
           >
-            {busy === "remove" ? "Removing…" : "Confirm remove"}
+            {busy === "remove" ? i18n.t("providers.card.removing") : i18n.t("providers.card.confirmRemove")}
           </button>
           <button type="button" class="btn btn-sm btn-ghost" onclick={() => (confirmRemove = false)}>
-            Cancel
+            {i18n.t("common.cancel")}
           </button>
         {:else}
           <button
@@ -276,7 +277,7 @@
               <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
               <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
             </svg>
-            Remove
+            {i18n.t("common.remove")}
           </button>
         {/if}
       </div>
@@ -288,9 +289,9 @@
 
     <!-- One account, two short pages instead of one long form. -->
     <div class="px-4 py-2.5">
-      <div class="seg" role="tablist" aria-label="{instance.displayName} settings">
-        <button type="button" role="tab" aria-selected={editorTab === "account"} data-testid="provider-tab-account" onclick={() => (editorTab = "account")}>Sign-in</button>
-        <button type="button" role="tab" aria-selected={editorTab === "models"} data-testid="provider-tab-models" onclick={() => (editorTab = "models")}>Models <span class="ms-1 text-faint tabular-nums">{instance.models.length}</span></button>
+      <div class="seg" role="tablist" aria-label={i18n.t("providers.card.settings", { name: instance.displayName })}>
+        <button type="button" role="tab" aria-selected={editorTab === "account"} data-testid="provider-tab-account" onclick={() => (editorTab = "account")}>{i18n.t("providers.card.tab.signIn")}</button>
+        <button type="button" role="tab" aria-selected={editorTab === "models"} data-testid="provider-tab-models" onclick={() => (editorTab = "models")}>{i18n.t("providers.models")} <span class="ms-1 text-faint tabular-nums">{i18n.number(instance.models.length)}</span></button>
       </div>
     </div>
 
@@ -298,7 +299,7 @@
     <!-- Identity: Accent color + Display name + Enabled -->
     <div class="flex flex-wrap items-end gap-3 p-4">
       <div class="flex flex-col gap-1">
-        <span class="text-2xs font-medium text-muted">Accent</span>
+        <span class="text-2xs font-medium text-muted">{i18n.t("providers.accent.title")}</span>
         <ProviderAccentColorPicker
           displayName={instance.displayName}
           value={instance.accentColor}
@@ -308,7 +309,7 @@
       </div>
 
       <label class="flex min-w-44 flex-1 flex-col gap-1 text-xs">
-        <span class="text-2xs font-medium text-muted">Display name</span>
+        <span class="text-2xs font-medium text-muted">{i18n.t("providers.displayName")}</span>
         <input
           type="text"
           class="field !h-8 text-xs"
@@ -325,12 +326,12 @@
       </label>
 
       <div class="flex items-center gap-2 pb-1">
-        <span class="text-xs text-muted">{instance.enabled ? "Enabled" : "Disabled"}</span>
+        <span class="text-xs text-muted">{instance.enabled ? i18n.t("providers.card.enabled") : i18n.t("providers.status.disabled")}</span>
         <button
           type="button"
           role="switch"
           aria-checked={instance.enabled}
-          aria-label="Toggle {instance.displayName} enabled"
+          aria-label={i18n.t("providers.card.toggle", { name: instance.displayName })}
           disabled={daemonOffline || busy === "enabled"}
           data-testid="provider-editor-enable-toggle"
           class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 {instance.enabled
@@ -340,8 +341,8 @@
         >
           <span
             class="block size-3.5 rounded-full bg-white shadow transition-transform {instance.enabled
-              ? 'translate-x-4.5'
-              : 'translate-x-0.5'}"
+              ? 'translate-x-4.5 rtl:-translate-x-4.5'
+              : 'translate-x-0.5 rtl:-translate-x-0.5'}"
           ></span>
         </button>
       </div>
@@ -362,12 +363,12 @@
     <div class="flex flex-col gap-2 p-4">
       <div class="flex items-center justify-between gap-2">
         <div>
-          <p class="text-xs font-medium text-fg">CLI binary</p>
+          <p class="text-xs font-medium text-fg">{i18n.t("providers.binary.title")}</p>
           <p class="text-xs text-muted">
             {#if detection?.installed && detection.binaryPath}
-              Detected at <code class="font-mono text-fg">{detection.binaryPath}</code>
+              {i18n.t("providers.binary.foundAt")} <code class="font-mono text-fg">{detection.binaryPath}</code>
             {:else}
-              Leave blank to auto-detect <code class="font-mono text-fg">{meta?.defaultBinary ?? instance.driver}</code> on PATH.
+              {i18n.t("providers.binary.blank")} <code class="font-mono text-fg">{meta?.defaultBinary ?? instance.driver}</code>
             {/if}
           </p>
         </div>
@@ -378,7 +379,7 @@
           data-testid="provider-detect-btn"
           onclick={() => void onRefreshDetection()}
         >
-          <Icon name="refresh" size={12} />Detect
+          <Icon name="refresh" size={12} />{i18n.t("providers.binary.detect")}
         </button>
       </div>
 
@@ -393,7 +394,8 @@
           type="text"
           class="field !h-8 min-w-52 flex-1 font-mono text-xs"
           placeholder={detection?.binaryPath ?? meta?.defaultBinary ?? instance.driver}
-          aria-label="CLI binary path"
+          dir="ltr"
+          aria-label={i18n.t("providers.binary.path")}
           spellcheck="false"
           disabled={daemonOffline || busy === "binary"}
           bind:value={binaryPathDraft}
@@ -407,7 +409,7 @@
             disabled={daemonOffline || busy === "binary"}
             onclick={() => void commitBinaryPath("")}
           >
-            Auto-detect
+            {i18n.t("providers.binary.auto")}
           </button>
         {/if}
         <button
@@ -416,7 +418,7 @@
           disabled={daemonOffline || busy === "binary" || binaryPathDraft.trim() === (instance.binaryPath ?? "").trim()}
           data-testid="provider-binary-save"
         >
-          Save path
+          {i18n.t("providers.binary.save")}
         </button>
       </form>
 
@@ -426,7 +428,7 @@
     {:else}
     <!-- Models -->
     <div class="flex flex-col gap-2 p-4">
-      <p class="text-xs font-medium text-fg">Models</p>
+      <p class="text-xs font-medium text-fg">{i18n.t("providers.models")}</p>
       <ProviderModelsSection
         instanceId={instance.instanceId}
         driver={instance.driver}

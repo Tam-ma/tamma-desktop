@@ -7,6 +7,7 @@
  * binary/too-large flags) renders before any hunk body.
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull, type DiffCursorWire } from "../ipc/daemon-ops";
+import { i18n } from "../i18n/i18n.svelte";
 
 export type FileStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "type_changed" | "unknown";
 export type RowKind = "context" | "add" | "delete" | "no_newline";
@@ -153,14 +154,14 @@ export function readerRows(m: DiffModel, only: string | null): ReaderRow[] {
     if (only && f.key !== only) continue;
     out.push({ id: `f:${f.key}`, kind: "file", file: f });
     if (f.binary || f.tooLarge) {
-      out.push({ id: `n:${f.key}`, kind: "note", text: f.binary ? "Binary file — not shown" : "File too large to diff inline" });
+      out.push({ id: `n:${f.key}`, kind: "note", text: f.binary ? i18n.t("diff.binary") : i18n.t("diff.tooLarge") });
       continue;
     }
     for (const h of f.hunks) {
       out.push({ id: `h:${f.key}:${h.index}`, kind: "hunk", file: f, hunk: h });
       h.rows.forEach((r, i) => out.push({ id: `r:${f.key}:${h.index}:${i}`, kind: "row", row: r }));
     }
-    if (f.truncated) out.push({ id: `t:${f.key}`, kind: "note", text: "Shortened: this file is over the size limit" });
+    if (f.truncated) out.push({ id: `t:${f.key}`, kind: "note", text: i18n.t("diff.truncated") });
   }
   return out;
 }

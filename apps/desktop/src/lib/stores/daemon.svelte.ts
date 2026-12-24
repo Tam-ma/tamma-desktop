@@ -234,7 +234,7 @@ export class DaemonStore {
 
   threadTitle(threadId: string | null | undefined, explicit?: string | null): string {
     if (explicit && explicit.trim().length > 0) return explicit.trim();
-    if (!threadId) return "another thread";
+    if (!threadId) return i18n.t("agentMessage.otherThread");
     const remembered = this.state.threadTitles[threadId];
     if (remembered) return remembered;
     const proj = this.state.projects.find((p) => p.id === threadId);
@@ -522,7 +522,7 @@ export class DaemonStore {
       current = this.state.decisions.find((d) => d.id === decisionId);
     }
     if (!current || current.revision === undefined || current.answerSeq === undefined) {
-      return { state: "denied", code: "LAWH.NOT_FOUND", reason: "This decision was not found in the local Reading Room." };
+      return { state: "denied", code: "LAWH.NOT_FOUND", reason: i18n.t("decision.notFound") };
     }
     try {
       const raw = await this.request("daemon_call", {

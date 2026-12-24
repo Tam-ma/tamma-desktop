@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { en } from "../../../i18n/catalog.en";
 import {
   deriveAvailableInstanceId,
   deriveModelsForDisplay,
@@ -93,14 +94,14 @@ describe("ProvidersSettingsPanel.logic", () => {
   });
 
   it("validates custom model slugs", () => {
-    expect(validateCustomModelSlug("", ["m1"], [])).toEqual({ ok: false, error: "Enter a model slug." });
+    expect(validateCustomModelSlug("", ["m1"], [])).toEqual({ ok: false, error: en["providers.model.required"] });
     expect(validateCustomModelSlug("bad slug", ["m1"], [])).toEqual({
       ok: false,
-      error: "Model slugs cannot contain spaces.",
+      error: en["providers.model.spaces"],
     });
     expect(validateCustomModelSlug("m1", ["m1"], [])).toEqual({
       ok: false,
-      error: "That model is already listed.",
+      error: en["providers.model.listed"],
     });
     expect(validateCustomModelSlug("c1", ["m1"], ["c1"])).toEqual({
       ok: false,

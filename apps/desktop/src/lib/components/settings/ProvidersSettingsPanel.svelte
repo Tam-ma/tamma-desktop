@@ -10,6 +10,7 @@
     — never fabricates fake or demo provider entries.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { arr, obj } from "../../ipc/daemon-ops";
   import { selectTransport } from "../../ipc/select";
   import { daemon } from "../../stores/daemon.svelte";
@@ -226,9 +227,9 @@
   <!-- Header -->
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
-      <h2 class="text-base font-semibold text-fg">Providers</h2>
+      <h2 class="text-base font-semibold text-fg">{i18n.t("settings.section.providers")}</h2>
       <p class="mt-0.5 max-w-2xl text-xs text-muted">
-        Tamma runs agents locally through your own CLI subscriptions (Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode). No Tamma account is needed — sign in directly through each provider's CLI.
+        {i18n.t("providers.intro")}
       </p>
     </div>
 
@@ -243,7 +244,7 @@
         data-testid="providers-refresh-btn"
         onclick={() => void refreshAll()}
       >
-        <Icon name="refresh" size={13} />{loading ? "Checking…" : "Refresh"}
+        <Icon name="refresh" size={13} />{loading ? i18n.t("common.checking") : i18n.t("common.refresh")}
       </button>
       <button
         type="button"
@@ -252,7 +253,7 @@
         data-testid="add-provider-btn"
         onclick={() => (addOpen = true)}
       >
-        <Icon name="plus" size={13} />Add provider
+        <Icon name="plus" size={13} />{i18n.t("providers.add")}
       </button>
     </div>
   </div>
@@ -265,9 +266,9 @@
     >
       <Icon name="alert" size={16} class="shrink-0 text-warn" />
       <div class="min-w-0 flex-1">
-        <p class="font-semibold text-fg">Tamma isn't running</p>
+        <p class="font-semibold text-fg">{i18n.t("connection.notRunning")}</p>
         <p class="text-muted">
-          Reconnect to add, edit, or sign in to providers.
+          {i18n.t("providers.offlineBody")}
         </p>
       </div>
       <button
@@ -276,7 +277,7 @@
         disabled={reconnecting}
         onclick={() => void reconnectDaemon()}
       >
-        <Icon name="refresh" size={13} />{reconnecting ? "Connecting…" : "Start & reconnect"}
+        <Icon name="refresh" size={13} />{reconnecting ? i18n.t("chat.connecting") : i18n.t("providers.reconnect")}
       </button>
     </div>
   {/if}
@@ -289,7 +290,7 @@
     >
       <Icon name="alert" size={14} class="shrink-0" />
       <span class="flex-1">{loadError}</span>
-      <button type="button" class="icon-btn !size-6" aria-label="Dismiss error" onclick={() => (loadError = null)}>
+      <button type="button" class="icon-btn !size-6" aria-label={i18n.t("devices.dismissError")} onclick={() => (loadError = null)}>
         <Icon name="x" size={12} />
       </button>
     </div>
@@ -304,9 +305,9 @@
         <Icon name="cpu" size={20} />
       </span>
       <div class="max-w-md space-y-1">
-        <h3 class="text-sm font-semibold text-fg">No providers configured yet</h3>
+        <h3 class="text-sm font-semibold text-fg">{i18n.t("providers.emptyTitle")}</h3>
         <p class="text-xs text-muted">
-          Add a local CLI provider like Claude Code, Codex, Gemini CLI, Cursor Agent, or OpenCode to start running tasks with your own subscription.
+          {i18n.t("providers.emptyBody")}
         </p>
       </div>
       <button
@@ -316,7 +317,7 @@
         data-testid="empty-add-provider-btn"
         onclick={() => (addOpen = true)}
       >
-        <Icon name="plus" size={13} />Add provider
+        <Icon name="plus" size={13} />{i18n.t("providers.add")}
       </button>
 
       {#if detectedOnMachine.length > 0}
@@ -324,7 +325,7 @@
           class="mt-4 w-full max-w-lg rounded-lg border border-line bg-surface-2/60 p-3 text-left"
           data-testid="detected-clis-summary"
         >
-          <p class="text-2xs font-medium text-faint">Detected on this machine</p>
+          <p class="text-2xs font-medium text-faint">{i18n.t("providers.detected")}</p>
           <div class="mt-2 flex flex-wrap gap-2">
             {#each detectedOnMachine as entry (entry.meta.driverKind)}
               {@const ver = getProviderVersionLabel(entry.detection?.version)}
@@ -343,7 +344,7 @@
   {:else}
     <div class="grid items-start gap-4 lg:grid-cols-[260px_minmax(0,1fr)]" data-testid="providers-master-detail">
       <!-- Master list -->
-      <aside class="flex flex-col gap-2" aria-label="Configured providers">
+      <aside class="flex flex-col gap-2" aria-label={i18n.t("providers.configured")}>
         {#each sortedInstances as inst (inst.instanceId)}
           <ProviderInstanceCard
             mode="list"
@@ -371,7 +372,7 @@
           data-testid="list-add-provider-btn"
           onclick={() => (addOpen = true)}
         >
-          <Icon name="plus" size={12} />Add another provider
+          <Icon name="plus" size={12} />{i18n.t("providers.addAnother")}
         </button>
       </aside>
 

@@ -241,7 +241,7 @@
 
           <div class="flex flex-col gap-1.5 rounded-md border border-border bg-surface-2 p-2.5" data-testid="tamma-ai-send-confirm">
             <p class="font-medium">{i18n.t("tammaAi.run.disclosureTitle")}</p>
-            <p class="text-muted">{i18n.t("tammaAi.run.disclosureBody", { url: st.brainUrl || "Tamma AI" })}</p>
+            <p class="text-muted">{i18n.t("tammaAi.run.disclosureBody", { url: st.brainUrl ? i18n.ltr(st.brainUrl) : i18n.t("tammaAi.title") })}</p>
             <label class="mt-0.5 flex items-start gap-2">
               <input
                 type="checkbox"

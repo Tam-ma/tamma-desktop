@@ -4,6 +4,7 @@
   AddProviderInstanceWizardSteps.
 -->
 <script lang="ts">
+  import { i18n } from "../../../i18n/i18n.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import { ADD_PROVIDER_WIZARD_STEPS } from "./AddProviderInstanceDialog.logic";
 
@@ -20,7 +21,7 @@
   } = $props();
 </script>
 
-<nav aria-label="Add provider steps" class="grid grid-cols-3 gap-2">
+<nav aria-label={i18n.t("providers.add.steps")} class="grid grid-cols-3 gap-2">
   {#each ADD_PROVIDER_WIZARD_STEPS as title, index (title)}
     {@const isCurrent = index === currentStep}
     {@const isCompleted = index < currentStep}
@@ -31,7 +32,7 @@
       disabled={locked}
       aria-current={isCurrent ? "step" : undefined}
       data-testid="wizard-step-{index}"
-      class="flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-60 {isCurrent
+      class="flex items-center gap-2 rounded-lg border px-2.5 py-2 text-start transition-colors disabled:opacity-60 {isCurrent
         ? 'border-accent/60 bg-surface-2 text-fg'
         : isCompleted
           ? 'border-line bg-surface text-fg hover:border-border'
@@ -48,11 +49,11 @@
         {#if isCompleted}
           <Icon name="check" size={11} />
         {:else}
-          {index + 1}
+          {i18n.number(index + 1)}
         {/if}
       </span>
       <span class="min-w-0 flex-1">
-        <span class="block truncate text-xs font-medium">{title}</span>
+        <span class="block truncate text-xs font-medium">{i18n.t(title)}</span>
         {#if summary}
           <span class="block truncate text-2xs text-faint">{summary}</span>
         {/if}

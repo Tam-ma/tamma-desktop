@@ -34,19 +34,20 @@
   const showTheme = $derived(page === undefined ? !notifications : page === "theme");
   const showWindow = $derived(page === undefined ? !notifications : page === "window");
 
-  const SAMPLE: Record<AnnounceFamily, Record<string, string | number>> = {
-    workflow: { name: "tamma-desktop", status: "running" },
-    phase: { name: "Plan", phase: "in-review" },
-    decision: { title: "Approve CSP change", state: "pending" },
-    escalation: { title: "Force-push to PR branch", state: "pending" },
-    provider_switch: { from: "codex-pro", to: "claude-max", reason: "recovered" },
-    failover: { from: "claude-max", to: "codex-pro", reason: "exhausted" },
-    quota: { account: "Claude Max", pct: 90 },
-    transport: { state: "connected" },
-    policy: { old: 75, new: 82, surface: "status-bar" },
-    reversible: { action: "Snooze", target: "Approve CSP change", until: "16:02" },
-    error: { message: "account health probe failed: token expired" },
-  };
+  /** Example events for the preview table, in the active language. */
+  const SAMPLE = $derived<Record<AnnounceFamily, Record<string, string | number>>>({
+    workflow: { name: "tamma-desktop", status: i18n.t("project.status.running") },
+    phase: { name: i18n.t("task.planning.title"), phase: i18n.t("tasks.status.in_review") },
+    decision: { title: i18n.t("prefs.sample.decision"), state: i18n.t("pr.checks.pending") },
+    escalation: { title: i18n.t("prefs.sample.escalation"), state: i18n.t("pr.checks.pending") },
+    provider_switch: { from: "codex-pro", to: "claude-max", reason: i18n.t("switch.reason.recovered") },
+    failover: { from: "claude-max", to: "codex-pro", reason: i18n.t("switch.reason.exhausted") },
+    quota: { account: i18n.ltr("claude-max"), pct: 90 },
+    transport: { state: i18n.t("status.health.ok") },
+    policy: { old: 75, new: 82, surface: i18n.t("dial.surface.statusBar") },
+    reversible: { action: i18n.t("action.snooze"), target: i18n.t("prefs.sample.decision"), until: i18n.time(new Date(2026, 0, 1, 16, 2)) },
+    error: { message: i18n.t("prefs.sample.error") },
+  });
   let previewLevel = $state<Verbosity>(announcer.verbosity);
   const THEMES: ThemePref[] = ["system", "light", "dark", "high-contrast"];
 
@@ -68,10 +69,10 @@
   {/if}
   {#if page === "window"}
     <section class="card px-4 py-2.5" data-testid="prefs-panels">
-      <Toggle label="Open the side panel by itself" hint="When there is a new decision, preview or simulator to look at. Never in focus mode." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+      <Toggle label={i18n.t("prefs.autoOpen")} hint={i18n.t("prefs.autoOpenHint")} checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
     </section>
     <section class="card flex items-center justify-between gap-4 p-4">
-      <span class="text-[13px]">Go through the first-run setup again</span>
+      <span class="text-[13px]">{i18n.t("prefs.rerunWelcome")}</span>
       <button type="button" class="btn btn-sm" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
     </section>
   {/if}

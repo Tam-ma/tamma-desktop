@@ -14,6 +14,7 @@ import { nativeWindowController, platformFromUserAgent, windowChrome, type Chrom
 import { i18n } from "../../i18n/i18n.svelte";
 import { ui } from "../../stores/ui.svelte";
 import WindowControls from "../shell/WindowControls.svelte";
+import { copyStart } from "../../../test/copy";
 
 const tauriWindow = vi.hoisted(() => ({
   minimize: vi.fn(async () => {}),
@@ -212,11 +213,11 @@ describe("title bar inside the app shell", () => {
 
   it("the sidebar toggle lives in the sidebar header, and moves into the bar when the sidebar is hidden", async () => {
     await renderShell(fakeWindow("windows").controller);
-    const inHeader = within(screen.getByTestId("sidebar-header")).getByRole("button", { name: /Toggle left navigation/ });
-    expect(within(screen.getByTestId("title-bar")).queryByRole("button", { name: /Toggle left navigation/ })).toBeNull();
+    const inHeader = within(screen.getByTestId("sidebar-header")).getByRole("button", { name: copyStart("titlebar.sidebar") });
+    expect(within(screen.getByTestId("title-bar")).queryByRole("button", { name: copyStart("titlebar.sidebar") })).toBeNull();
     await userEvent.click(inHeader);
     await waitFor(() => expect(screen.queryByTestId("left-nav")).toBeNull());
-    const inBar = within(screen.getByTestId("title-bar")).getByRole("button", { name: /Toggle left navigation/ });
+    const inBar = within(screen.getByTestId("title-bar")).getByRole("button", { name: copyStart("titlebar.sidebar") });
     await userEvent.click(inBar);
     await waitFor(() => expect(screen.getByTestId("left-nav")).toBeInTheDocument());
   });
@@ -228,7 +229,7 @@ describe("title bar inside the app shell", () => {
     expect(within(header).getByTestId("traffic-light-inset")).toBeInTheDocument();
     expect(within(screen.getByTestId("title-bar")).queryByTestId("traffic-light-inset")).toBeNull();
 
-    await userEvent.click(within(header).getByRole("button", { name: /Toggle left navigation/ }));
+    await userEvent.click(within(header).getByRole("button", { name: copyStart("titlebar.sidebar") }));
     await waitFor(() => expect(screen.queryByTestId("left-nav")).toBeNull());
     const bar = screen.getByTestId("title-bar");
     expect(within(bar).getByTestId("traffic-light-inset")).toBeInTheDocument();

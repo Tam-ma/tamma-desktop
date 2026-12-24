@@ -18,16 +18,16 @@
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import VirtualStream from "../primitives/VirtualStream.svelte";
 
-  const TABS: { id: RightTab; label: string; short: string; icon: IconName }[] = [
-    { id: "lawh", label: "Decisions", short: "Decisions", icon: "vote" },
-    { id: "browser", label: "Browser", short: "Browser", icon: "globe" },
-    { id: "simulator", label: "Simulator", short: "Sim", icon: "smartphone" },
-    { id: "diff", label: "Diff / PR", short: "Diff", icon: "fileDiff" },
+  const TABS: { id: RightTab; icon: IconName }[] = [
+    { id: "lawh", icon: "vote" },
+    { id: "browser", icon: "globe" },
+    { id: "simulator", icon: "smartphone" },
+    { id: "diff", icon: "fileDiff" },
   ];
-  const DEVICES: { id: DevicePreset; label: string; icon: IconName; w: string }[] = [
-    { id: "desktop", label: "Desktop", icon: "monitor", w: "100%" },
-    { id: "tablet", label: "Tablet", icon: "tablet", w: "768px" },
-    { id: "phone", label: "Phone", icon: "smartphone", w: "390px" },
+  const DEVICES: { id: DevicePreset; icon: IconName; w: string }[] = [
+    { id: "desktop", icon: "monitor", w: "100%" },
+    { id: "tablet", icon: "tablet", w: "768px" },
+    { id: "phone", icon: "smartphone", w: "390px" },
   ];
 
   let externalError = $state<string | null>(null);
@@ -174,39 +174,39 @@
   {/if}
 {/snippet}
 
-<aside class="flex h-full min-h-0 flex-col bg-surface" aria-label="Preview and decisions pane" data-testid="right-pane">
+<aside class="flex h-full min-h-0 flex-col bg-surface" aria-label={i18n.t("app.region.sidePanel")} data-testid="right-pane">
   <Tabs.Root value={ui.rightTab} onValueChange={(v) => ui.setRightTab(v as RightTab)} class="flex min-h-0 flex-1 flex-col">
     <Tabs.List class="grid h-11 shrink-0 grid-cols-4 gap-1 border-b border-line px-1.5 py-1.5">
       {#each TABS as tab (tab.id)}
         <Tabs.Trigger
           value={tab.id}
-          aria-label={tab.label}
-          title={tab.label}
+          aria-label={i18n.t(`right.tab.${tab.id}`)}
+          title={i18n.t(`right.tab.${tab.id}`)}
           class="relative flex min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg data-[state=active]:bg-raised data-[state=active]:text-fg"
         >
           <Icon name={tab.icon} size={15} />
-          <span class="truncate">{tab.short}</span>
-          {#if ui.attentionBadges[tab.id]}<span class="absolute top-1 right-1 size-1.5 rounded-full bg-accent" aria-label="new"></span>{/if}
+          <span class="truncate">{i18n.t(`right.tab.${tab.id}.short`)}</span>
+          {#if ui.attentionBadges[tab.id]}<span class="absolute top-1 end-1 size-1.5 rounded-full bg-accent" role="img" aria-label={i18n.t("right.new")}></span>{/if}
         </Tabs.Trigger>
       {/each}
     </Tabs.List>
 
     <div class="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3 text-xs text-muted">
-      <label class="flex cursor-pointer items-center gap-2" title="Open this panel automatically when Tamma needs your attention">
+      <label class="flex cursor-pointer items-center gap-2" title={i18n.t("right.autoOpenTitle")}>
         <button
           type="button"
           role="switch"
           aria-checked={ui.autoOpen}
-          aria-label="Auto-open"
+          aria-label={i18n.t("right.autoOpen")}
           class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {ui.autoOpen ? 'bg-accent' : 'bg-raised ring-1 ring-border'}"
           onclick={() => ui.setAutoOpen(!ui.autoOpen)}
         >
-          <span class="block size-3 rounded-full {ui.autoOpen ? 'bg-on-accent' : 'bg-fg'} shadow transition-transform {ui.autoOpen ? 'translate-x-3.5' : 'translate-x-0.5'}"></span>
+          <span class="block size-3 rounded-full {ui.autoOpen ? 'bg-on-accent' : 'bg-fg'} shadow transition-transform {ui.autoOpen ? 'translate-x-3.5 rtl:-translate-x-3.5' : 'translate-x-0.5 rtl:-translate-x-0.5'}"></span>
         </button>
-        Auto-open
+        {i18n.t("right.autoOpen")}
       </label>
-      <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? "Open in the system browser / Simulator.app" : "Nothing to open for this tab yet"}>
-        Open Externally ↗
+      <button type="button" class="btn btn-sm ms-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? i18n.t("right.externalTitle") : i18n.t("right.externalNone")}>
+        {i18n.t("right.external")} <span class="rtl:-scale-x-100" aria-hidden="true">↗</span>
       </button>
     </div>
     {#if externalError}<p class="border-b border-line bg-danger/10 px-3 py-1.5 text-xs text-danger" role="alert">{externalError}</p>{/if}
@@ -227,7 +227,7 @@
           </div>
         {/each}
         {#if daemon.state.decisions.length}
-          <button type="button" class="btn btn-sm btn-ghost self-center" onclick={() => ui.openView("inbox")}><Icon name="inbox" size={13} />All decisions in Reading Room</button>
+          <button type="button" class="btn btn-sm btn-ghost self-center" onclick={() => ui.openView("inbox")}><Icon name="inbox" size={13} />{i18n.t("right.allDecisions")}</button>
         {/if}
       </div>
     </Tabs.Content>
@@ -237,17 +237,17 @@
       <form class="flex shrink-0 items-center gap-1.5 border-b border-line p-2" onsubmit={commitUrl}>
         <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-control border border-border bg-bg px-2 transition-colors hover:border-border-strong focus-within:border-accent">
           <Icon name="globe" size={13} class="shrink-0 text-faint" />
-          <input class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" aria-label="Preview URL" placeholder="localhost:5173" bind:value={urlDraft} spellcheck="false" autocomplete="off" />
+          <input class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" dir="ltr" aria-label={i18n.t("right.url")} placeholder="localhost:5173" bind:value={urlDraft} spellcheck="false" autocomplete="off" />
         </div>
-        <button type="submit" class="icon-btn" aria-label="Load URL" title="Load"><Icon name="arrowRight" size={16} /></button>
+        <button type="submit" class="icon-btn" aria-label={i18n.t("right.urlLoad")} title={i18n.t("right.urlLoad")}><Icon name="arrowRight" size={16} class="rtl:-scale-x-100" /></button>
       </form>
-      <div class="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5" role="group" aria-label="Device preset">
+      <div class="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5" role="group" aria-label={i18n.t("right.device")}>
         {#each DEVICES as d (d.id)}
-          <button type="button" class="icon-btn" aria-pressed={device === d.id} aria-label={d.label} title="{d.label} · {d.w}" onclick={() => (device = d.id)}><Icon name={d.icon} size={16} /></button>
+          <button type="button" class="icon-btn" aria-pressed={device === d.id} aria-label={i18n.t(`right.device.${d.id}`)} title={i18n.t("right.deviceTitle", { device: i18n.t(`right.device.${d.id}`), width: i18n.ltr(d.w) })} onclick={() => (device = d.id)}><Icon name={d.icon} size={16} /></button>
         {/each}
         {#if daemon.state.preview}
-          <span class="ml-auto flex items-center gap-1.5 text-2xs {daemon.state.preview.status === 'ready' ? 'text-ok' : 'text-warn'}">
-            <span class="size-1.5 rounded-full bg-current"></span>dev server :{daemon.state.preview.port} · {daemon.state.preview.status}
+          <span class="ms-auto flex items-center gap-1.5 text-2xs {daemon.state.preview.status === 'ready' ? 'text-ok' : 'text-warn'}">
+            <span class="size-1.5 rounded-full bg-current"></span>{i18n.t("right.devServer", { port: String(daemon.state.preview.port), status: daemon.state.preview.status })}
           </span>
         {/if}
       </div>
@@ -257,9 +257,9 @@
           {#if browserUrl}
             <p class="max-w-full truncate font-mono text-fg" title={browserUrl}>{browserUrl}</p>
             <p data-testid="browser-unavailable">{i18n.t("right.browserUnavailable")}</p>
-            {#if !openable(browserUrl)}<p class="text-warn">Only https URLs (or http on localhost) can be previewed.</p>{/if}
+            {#if !openable(browserUrl)}<p class="text-warn">{i18n.t("right.urlInvalid")}</p>{/if}
           {:else}
-            <p>Enter a URL or start a dev server. Tamma will point the preview here automatically.</p>
+            <p>{i18n.t("right.browserEmpty")}</p>
           {/if}
         </div>
       </div>
@@ -273,19 +273,19 @@
           <span class="flex size-10 items-center justify-center rounded-lg bg-raised"><Icon name="smartphone" size={20} /></span>
           <div class="min-w-0 flex-1">
             <p class="truncate text-sm font-semibold">{sim.name}</p>
-            <p class="text-xs text-muted">{sim.platform === "ios" ? "iOS Simulator" : "Android Emulator"}</p>
+            <p class="text-xs text-muted">{sim.platform === "ios" ? i18n.t("right.sim.ios") : i18n.t("right.sim.android")}</p>
           </div>
           <span class="chip {sim.status === 'booted' ? 'border-ok/40 bg-ok/10 text-ok' : sim.status === 'booting' ? 'border-warn/40 bg-warn/10 text-warn' : 'text-muted'}">{sim.status}</span>
         </div>
         <div class="mx-auto mt-4 flex aspect-[9/19] w-48 flex-col items-center justify-center gap-2 rounded-[2rem] border-4 border-border bg-bg p-4 text-center text-2xs text-muted" data-testid="simulator-frame">
           <Icon name="smartphone" size={24} class="text-faint" />
-          {sim.status === "booted" ? "60fps mirroring is not available in this build. Open Externally hands the booted device to Simulator.app." : "Waiting for the device to boot…"}
+          {sim.status === "booted" ? i18n.t("right.sim.noMirror") : i18n.t("right.sim.booting")}
         </div>
-        {#if sim.platform !== "ios"}<p class="mt-3 text-center text-2xs text-muted">Open Externally is available for the iOS Simulator only.</p>{/if}
+        {#if sim.platform !== "ios"}<p class="mt-3 text-center text-2xs text-muted">{i18n.t("right.sim.iosOnly")}</p>{/if}
       {:else}
         <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
           <Icon name="smartphone" size={26} class="text-faint" />
-          No simulator booted. Devices are discovered from installed Xcode / Android SDK tooling only (D5-5).
+          {i18n.t("right.sim.none")}
         </div>
       {/if}
     </Tabs.Content>
@@ -295,18 +295,18 @@
       {#if pr}
         <div class="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2 text-xs" data-testid="pr-card">
           <Icon name="pr" size={15} class="text-faint" />
-          <span class="font-semibold">PR #{pr.number}</span>
-          <span class="chip !h-5 text-2xs">{pr.state}</span>
-          <span class="ml-auto flex items-center gap-1 {pr.checks === 'passing' ? 'text-ok' : pr.checks === 'failing' ? 'text-danger' : 'text-warn'}">
-            <Icon name={pr.checks === "passing" ? "check" : pr.checks === "failing" ? "x" : "circleDashed"} size={13} stroke={2.25} />checks {pr.checks}
+          <span class="font-semibold">{i18n.t("pr.number", { number: String(pr.number) })}</span>
+          <span class="chip !h-5 text-2xs"><bdi>{pr.state}</bdi></span>
+          <span class="ms-auto flex items-center gap-1 {pr.checks === 'passing' ? 'text-ok' : pr.checks === 'failing' ? 'text-danger' : 'text-warn'}">
+            <Icon name={pr.checks === "passing" ? "check" : pr.checks === "failing" ? "x" : "circleDashed"} size={13} stroke={2.25} />{i18n.t("pr.checks", { state: i18n.t(`pr.checks.${pr.checks}`) })}
           </span>
         </div>
       {/if}
       <div class="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5">
-        <div class="seg" role="tablist" aria-label="Diff views">
-          <button type="button" role="tab" aria-selected={diffView === "turn"} onclick={() => (diffView = "turn")}>Turn</button>
-          <button type="button" role="tab" aria-selected={diffView === "checkpoints"} onclick={() => (diffView = "checkpoints")}>Checkpoints</button>
-          <button type="button" role="tab" aria-selected={diffView === "pr"} onclick={() => (diffView = "pr")} disabled={!pr}>PR &amp; CI</button>
+        <div class="seg" role="tablist" aria-label={i18n.t("diff.views")}>
+          <button type="button" role="tab" aria-selected={diffView === "turn"} onclick={() => (diffView = "turn")}>{i18n.t("diff.view.turn")}</button>
+          <button type="button" role="tab" aria-selected={diffView === "checkpoints"} onclick={() => (diffView = "checkpoints")}>{i18n.t("diff.view.checkpoints")}</button>
+          <button type="button" role="tab" aria-selected={diffView === "pr"} onclick={() => (diffView = "pr")} disabled={!pr}>{i18n.t("diff.view.pr")}</button>
         </div>
       </div>
       {#if diffView === "checkpoints"}
@@ -321,8 +321,8 @@
               <span class="min-w-0 flex-1 truncate font-medium" title={diff.label}>{diff.label}</span>
               <span class="text-ok">+{totals.add}</span><span class="text-danger">−{totals.del}</span>
             </p>
-            <div class="mt-2 flex flex-wrap gap-1" role="group" aria-label="Changed files">
-              <button type="button" class="chip {fileFilter === null ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === null} onclick={() => (fileFilter = null)}>All {diff.files.length}</button>
+            <div class="mt-2 flex flex-wrap gap-1" role="group" aria-label={i18n.t("diff.files")}>
+              <button type="button" class="chip {fileFilter === null ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === null} onclick={() => (fileFilter = null)}>{i18n.t("diff.all", { count: diff.files.length })}</button>
               {#each diff.files as f (f.path)}
                 <button type="button" class="chip max-w-full font-mono {fileFilter === f.path ? 'border-accent text-accent' : 'hover:bg-surface-2'}" aria-pressed={fileFilter === f.path} title={f.path} onclick={() => (fileFilter = fileFilter === f.path ? null : f.path)}>
                   <span class="truncate">{f.path.split("/").at(-1)}</span>
@@ -330,11 +330,11 @@
               {/each}
             </div>
           </div>
-          <VirtualStream items={diffRows} row={diffRow} label="Diff hunks" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-2xs leading-5" testId="diff-viewer" />
+          <VirtualStream items={diffRows} row={diffRow} label={i18n.t("diff.label")} estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-2xs leading-5" testId="diff-viewer" />
         {:else}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="fileDiff" size={26} class="text-faint" />
-            {pr ? "No changes to show yet. Tamma posts them after each coding turn." : "No PR or diff for this project yet."}
+            {pr ? i18n.t("diff.emptyPr") : i18n.t("diff.empty")}
           </div>
         {/if}
       {/if}

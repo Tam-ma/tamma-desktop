@@ -5,6 +5,7 @@
   - `cross_project` (default false): Allow cross-project messages
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { untrack } from "svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
@@ -27,7 +28,7 @@
     status = null;
     try {
       await daemon.setAgentMessaging(key, value);
-      status = `Saved agents.messaging.${key} = ${String(value)}.`;
+      status = i18n.t("routing.applied");
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -36,21 +37,21 @@
   }
 </script>
 
-<section class="card p-4" aria-label="Agents" data-testid="settings-agents">
+<section class="card p-4" aria-label={i18n.t("agents.title")} data-testid="settings-agents">
   <div class="mb-2">
-    <h3 class="text-sm font-semibold">Agents</h3>
-    <p class="text-xs text-muted">Thread-to-thread agent messaging (<code class="font-mono">agents.messaging</code>, local layer).</p>
+    <h3 class="text-sm font-semibold">{i18n.t("agents.title")}</h3>
+    <p class="text-xs text-muted">{i18n.t("agents.messagingBody")}</p>
   </div>
   <Toggle
-    label="Let agents message other threads"
-    hint="Injects tamma_thread_send and tamma_thread_wait into agent turns (default on)."
+    label={i18n.t("agents.messaging.enabled")}
+    hint={i18n.t("agents.messaging.enabledHint")}
     checked={daemon.state.agentMessaging.enabled}
     disabled={saving !== null}
     onchange={(v) => void update("enabled", v)}
   />
   <Toggle
-    label="Allow cross-project messages"
-    hint="Permits agent sends across different projects when governance also allows them (default off)."
+    label={i18n.t("agents.messaging.crossProject")}
+    hint={i18n.t("agents.messaging.crossProjectHint")}
     checked={daemon.state.agentMessaging.crossProject}
     disabled={saving !== null}
     onchange={(v) => void update("cross_project", v)}

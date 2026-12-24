@@ -6,6 +6,7 @@
   confirmation, sent as `confirmed: true`.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { isStale, normalizeChecks, normalizePr, normalizeStack, postable, rollup, type CheckView, type PrView, type ReviewComment, type StackLayer } from "../../inspect/pr";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -84,7 +85,7 @@
       });
       const sent = new Set(ready.map((c) => c.id));
       comments = comments.filter((c) => !sent.has(c.id));
-      postMsg = { ok: true, text: `Posted ${sent.size} comment${sent.size === 1 ? "" : "s"} on ${headSha.slice(0, 7)}.` };
+      postMsg = { ok: true, text: i18n.t("pr.posted", { count: sent.size, commit: i18n.ltr(headSha.slice(0, 7)) }) };
       confirm = false;
       summary = "";
     } catch (e) {
@@ -100,73 +101,73 @@
 
 <div class="min-h-0 flex-1 overflow-y-auto p-3 text-xs" data-testid="pr-panel">
   {#if !repo}
-    <p class="text-faint">This project's PR link doesn't name a forge repository, so live PR status is unavailable.</p>
+    <p class="text-faint">{i18n.t("pr.noRepo")}</p>
   {:else}
     <div class="flex items-center gap-2">
       <span class="min-w-0 flex-1 truncate font-semibold">{pr ? `#${pr.number} ${pr.title}` : `#${number}`}</span>
-      <button type="button" class="icon-btn" aria-label="Refresh PR status" disabled={loading} onclick={() => void load()}><Icon name="refresh" size={14} /></button>
+      <button type="button" class="icon-btn" aria-label={i18n.t("pr.refresh")} disabled={loading} onclick={() => void load()}><Icon name="refresh" size={14} /></button>
     </div>
     {#if error}<p class="mt-1 text-danger" role="alert">{error}</p>{/if}
     {#if pr}
-      <p class="mt-0.5 font-mono text-2xs text-faint">{pr.headRef} → {pr.baseRef} · {headSha.slice(0, 7)}{pr.stale ? " · stale" : ""}</p>
+      <p class="mt-0.5 font-mono text-2xs text-faint"><bdi dir="ltr">{pr.headRef} → {pr.baseRef} · {headSha.slice(0, 7)}</bdi>{#if pr.stale}{" · "}{i18n.t("limits.stale")}{/if}</p>
       {#if pr.blockers.length}
-        <ul class="mt-2 flex flex-wrap gap-1" aria-label="Merge blockers">
+        <ul class="mt-2 flex flex-wrap gap-1" aria-label={i18n.t("pr.blockers")}>
           {#each pr.blockers as bl (bl)}
-            <li class="chip !h-5 text-2xs text-warn">{bl}</li>
+            <li class="chip !h-5 text-2xs text-warn"><bdi>{bl}</bdi></li>
           {/each}
         </ul>
       {/if}
     {/if}
 
-    <h4 class="eyebrow mt-3 mb-1 flex items-center gap-1.5">CI checks <span class={tone(ciState)}>· {ciState}</span></h4>
+    <h4 class="eyebrow mt-3 mb-1 flex items-center gap-1.5">{i18n.t("pr.ciChecks")} <span class={tone(ciState)}>· <bdi>{ciState}</bdi></span></h4>
     <ul class="flex flex-col gap-0.5" data-testid="ci-checks">
       {#each checks as c (c.id)}
         <li class="flex items-center gap-2 rounded px-1.5 py-0.5">
           <span class={tone(c.state)}><Icon name={glyph(c.state)} size={13} stroke={2.25} /></span>
-          <span class="min-w-0 flex-1 truncate">{c.name}</span>
-          {#if c.attempt > 1}<span class="text-2xs text-faint">attempt {c.attempt}</span>{/if}
+          <span class="min-w-0 flex-1 truncate" dir="auto">{c.name}</span>
+          {#if c.attempt > 1}<span class="text-2xs text-faint">{i18n.t("pr.attempt", { attempt: c.attempt })}</span>{/if}
         </li>
       {:else}
-        <li class="text-faint">No checks reported.</li>
+        <li class="text-faint">{i18n.t("pr.noChecks")}</li>
       {/each}
     </ul>
 
-    <h4 class="eyebrow mt-3 mb-1">Branch stack</h4>
+    <h4 class="eyebrow mt-3 mb-1">{i18n.t("pr.stack")}</h4>
     {#if stack}
-      <ol class="flex flex-col gap-0.5" data-testid="stack-layers" aria-label="Stack layers, base first">
+      <ol class="flex flex-col gap-0.5" data-testid="stack-layers" aria-label={i18n.t("pr.stackLayers")}>
         {#each stack.layers as l, i (l.branch)}
           <li class="flex items-center gap-2 rounded px-1.5 py-0.5">
-            <span class="w-4 text-right font-mono text-2xs text-faint">{i + 1}</span>
-            <span class="min-w-0 flex-1 truncate font-mono text-2xs">{l.branch}</span>
-            {#if l.number !== null}<span class="text-2xs text-muted">#{l.number} {l.state}</span>{/if}
-            {#if l.needsRestack}<span class="chip !h-5 text-2xs text-warn">needs restack</span>{/if}
+            <span class="w-4 text-end font-mono text-2xs text-faint">{i18n.number(i + 1)}</span>
+            <span class="min-w-0 flex-1 truncate font-mono text-2xs" dir="ltr">{l.branch}</span>
+            {#if l.number !== null}<bdi class="text-2xs text-muted">#{l.number} {l.state}</bdi>{/if}
+            {#if l.needsRestack}<span class="chip !h-5 text-2xs text-warn">{i18n.t("pr.needsRestack")}</span>{/if}
           </li>
         {/each}
       </ol>
-      <p class="mt-1 text-2xs text-faint">Health: {stack.health.replace(/_/g, " ")}</p>
+      <p class="mt-1 text-2xs text-faint">{i18n.t("pr.stackHealth", { health: stack.health.replace(/_/g, " ") })}</p>
     {:else}
-      <p class="text-faint">{stackError ? `No stack for this branch (${stackError}).` : "Reading stack…"}</p>
+      <p class="text-faint">{stackError ? i18n.t("pr.noStack", { reason: stackError }) : i18n.t("pr.stackLoading")}</p>
     {/if}
 
-    <h4 class="eyebrow mt-3 mb-1">Review comments</h4>
-    <form class="grid grid-cols-[1fr_4rem] gap-1.5" onsubmit={addComment} aria-label="Add review comment">
-      <input class="field font-mono text-xs" placeholder="path/to/file.ts" bind:value={path} aria-label="Comment file path" />
-      <input class="field text-xs" placeholder="line" inputmode="numeric" bind:value={line} aria-label="Comment line" />
-      <textarea class="field col-span-2 min-h-14 text-xs" placeholder="Comment" bind:value={body} aria-label="Comment body"></textarea>
-      <button type="submit" class="btn btn-sm col-span-2 justify-center" disabled={!headSha}>Add comment on {headSha ? headSha.slice(0, 7) : "…"}</button>
+    <h4 class="eyebrow mt-3 mb-1">{i18n.t("pr.comments")}</h4>
+    <form class="grid grid-cols-[1fr_4rem] gap-1.5" onsubmit={addComment} aria-label={i18n.t("pr.comment.add")}>
+      <input class="field font-mono text-xs" dir="ltr" placeholder="path/to/file.ts" bind:value={path} aria-label={i18n.t("pr.comment.path")} />
+      <input class="field text-xs" dir="ltr" placeholder={i18n.t("pr.comment.linePlaceholder")} inputmode="numeric" bind:value={line} aria-label={i18n.t("pr.comment.line")} />
+      <textarea class="field col-span-2 min-h-14 text-xs" dir="auto" placeholder={i18n.t("pr.comment.body")} bind:value={body} aria-label={i18n.t("pr.comment.body")}></textarea>
+      <button type="submit" class="btn btn-sm col-span-2 justify-center" disabled={!headSha}>{i18n.t("pr.comment.addOn", { commit: headSha ? i18n.ltr(headSha.slice(0, 7)) : "…" })}</button>
     </form>
     {#if comments.length}
       <ul class="mt-2 flex flex-col gap-1" data-testid="review-comments">
         {#each comments as c (c.id)}
           <li class="rounded-md border border-line px-2 py-1 {isStale(c, headSha) ? 'text-muted' : ''}" data-testid="review-comment" data-stale={isStale(c, headSha) || undefined}>
-            <p class="flex items-center gap-2 font-mono text-2xs text-faint">{c.path}:{c.line} · {c.sha.slice(0, 7)}{#if isStale(c, headSha)}<span class="text-warn">stale — head moved</span>{/if}</p>
+            <p class="flex items-center gap-2 font-mono text-2xs text-faint"><bdi dir="ltr">{c.path}:{c.line} · {c.sha.slice(0, 7)}</bdi>{#if isStale(c, headSha)}<span class="text-warn">{i18n.t("pr.comment.stale")}</span>{/if}</p>
             <p>{c.body}</p>
           </li>
         {/each}
       </ul>
-      <textarea class="field mt-2 min-h-12 text-xs" placeholder="Review summary (optional)" bind:value={summary} aria-label="Review summary"></textarea>
-      <label class="mt-1.5 flex items-center gap-2 text-xs text-muted"><input type="checkbox" bind:checked={confirm} /> Post {ready.length} comment{ready.length === 1 ? "" : "s"} to the forge as me</label>
-      <button type="button" class="btn btn-sm btn-primary mt-1.5" disabled={!confirm || posting || ready.length === 0} onclick={() => void post()}>{posting ? "Posting…" : "Post review"}</button>
+      <textarea class="field mt-2 min-h-12 text-xs" dir="auto" placeholder={i18n.t("pr.summaryPlaceholder")} bind:value={summary} aria-label={i18n.t("pr.summary")}></textarea>
+      <label class="mt-1.5 flex items-center gap-2 text-xs text-muted"><input type="checkbox" bind:checked={confirm} /> {i18n.count("pr.postAsMe", ready.length)}</label>
+      <button type="button" class="btn btn-sm btn-primary mt-1.5" disabled={!confirm || posting || ready.length === 0} onclick={() => void post()}>{posting ? i18n.t("pr.posting") : i18n.t("pr.post")}</button>
     {/if}
     {#if postMsg}<p class="mt-1.5 {postMsg.ok ? 'text-ok' : 'text-danger'}" role={postMsg.ok ? "status" : "alert"}>{postMsg.text}</p>{/if}
   {/if}

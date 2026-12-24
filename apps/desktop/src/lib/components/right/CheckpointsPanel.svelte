@@ -6,6 +6,7 @@
   generation so tammad rejects a stale restore.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { AlertDialog } from "bits-ui";
   import { emptyDiff, mergeDiffPage, readerRows, STATUS_LETTER, diffTotals, type DiffModel, type ReaderRow } from "../../inspect/diff";
   import { normalizeWorktrees, restoreGuard, type Checkpoint, type WorktreeView } from "../../inspect/pr";
@@ -69,14 +70,14 @@
     confirmOpen = false;
     try {
       await daemon.request("daemon_call", { op: { op: "checkpoint_restore", checkpoint_id: selected.id, expected_generation: guard.expectedGeneration } });
-      restoreMsg = { ok: true, text: `Restored the worktree to ${selected.label}.` };
+      restoreMsg = { ok: true, text: i18n.t("checkpoint.restored", { label: selected.label }) };
     } catch (e) {
       restoreMsg = { ok: false, text: e instanceof Error ? e.message : String(e) };
     }
     await loadWorktrees();
   }
 
-  const time = (t: number) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const time = (t: number) => i18n.time(t);
 </script>
 
 {#snippet readerRow(r: ReaderRow)}
@@ -97,19 +98,19 @@
 {/snippet}
 
 <div class="flex min-h-0 flex-1 flex-col" data-testid="checkpoints-panel">
-  <ol class="max-h-40 shrink-0 overflow-y-auto border-b border-line p-1.5" aria-label="Turn checkpoints">
+  <ol class="max-h-40 shrink-0 overflow-y-auto border-b border-line p-1.5" aria-label={i18n.t("checkpoint.list")}>
     {#each checkpoints as cp (cp.id)}
       <li>
         <button type="button" class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs {selectedId === cp.id ? 'bg-active' : 'hover:bg-hover'}" aria-pressed={selectedId === cp.id} onclick={() => void select(cp)} data-testid="checkpoint-row">
           <Icon name="clock" size={13} class="shrink-0 text-faint" />
           <span class="min-w-0 flex-1 truncate">{cp.label}</span>
-          {#if !cp.attributionClean}<span class="text-2xs text-warn" title="Attribution uncertain">uncertain</span>{/if}
+          {#if !cp.attributionClean}<span class="text-2xs text-warn" title={i18n.t("checkpoint.uncertainTitle")}>{i18n.t("checkpoint.uncertain")}</span>{/if}
           <span class="chip !h-5 text-2xs {cp.state === 'sealed' ? '' : cp.state === 'open' ? 'text-warn' : 'text-faint'}">{cp.state}</span>
           <span class="text-2xs text-faint tabular-nums">{time(cp.at)}</span>
         </button>
       </li>
     {:else}
-      <li class="px-2 py-4 text-center text-xs text-faint">No checkpoints yet. Tamma saves one after each coding turn.</li>
+      <li class="px-2 py-4 text-center text-xs text-faint">{i18n.t("checkpoint.empty")}</li>
     {/each}
   </ol>
 
@@ -118,17 +119,17 @@
       <div class="flex items-center gap-2">
         <span class="min-w-0 flex-1 truncate font-medium">{selected.label}</span>
         <span class="text-ok">+{totals.additions}</span><span class="text-danger">−{totals.deletions}</span>
-        <button type="button" class="btn btn-sm" disabled={!guard.allowed} title={guard.reason ?? "Restore the worktree to this checkpoint"} onclick={() => (confirmOpen = true)} data-testid="restore-btn"><Icon name="corner" size={12} />Restore</button>
+        <button type="button" class="btn btn-sm" disabled={!guard.allowed} title={guard.reason ?? i18n.t("checkpoint.restoreTitle")} onclick={() => (confirmOpen = true)} data-testid="restore-btn"><Icon name="corner" size={12} />{i18n.t("checkpoint.restore")}</button>
       </div>
       {#if !guard.allowed && guard.reason}<p class="mt-1 text-2xs text-faint" data-testid="restore-guard">{guard.reason}</p>{/if}
       {#if restoreMsg}<p class="mt-1 text-2xs {restoreMsg.ok ? 'text-ok' : 'text-danger'}" role={restoreMsg.ok ? "status" : "alert"} data-testid="restore-result">{restoreMsg.text}</p>{/if}
       {#if !model.attribution.clean}
-        <p class="mt-1.5 rounded-md bg-warn/12 px-2 py-1 text-2xs text-warn" data-testid="attribution-warning">Attribution uncertain: {model.attribution.reasons.join(", ") || "changes outside this turn may be included"}</p>
+        <p class="mt-1.5 rounded-md bg-warn/12 px-2 py-1 text-2xs text-warn" data-testid="attribution-warning">{i18n.t("checkpoint.uncertainBody", { reason: model.attribution.reasons.join(", ") || i18n.t("checkpoint.uncertainDefault") })}</p>
       {/if}
       <!-- Summary first: every file the page reported, before any hunk. -->
-      <ul class="mt-2 flex max-h-28 flex-col gap-0.5 overflow-y-auto" aria-label="Changed files" data-testid="diff-file-list">
+      <ul class="mt-2 flex max-h-28 flex-col gap-0.5 overflow-y-auto" aria-label={i18n.t("diff.files")} data-testid="diff-file-list">
         <li>
-          <button type="button" class="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left text-xs {onlyFile === null ? 'text-accent-2' : 'hover:bg-hover'}" aria-pressed={onlyFile === null} onclick={() => (onlyFile = null)}>All files · {model.files.length}{model.totalFiles > model.files.length ? ` of ${model.totalFiles}` : ""}</button>
+          <button type="button" class="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-start text-xs {onlyFile === null ? 'text-accent-2' : 'hover:bg-hover'}" aria-pressed={onlyFile === null} onclick={() => (onlyFile = null)}>{model.totalFiles > model.files.length ? i18n.t("diff.allFilesOf", { shown: model.files.length, total: model.totalFiles }) : i18n.t("diff.allFiles", { count: model.files.length })}</button>
         </li>
         {#each model.files as f (f.key)}
           <li>
@@ -142,13 +143,13 @@
       </ul>
     </div>
     {#if error}<p class="px-3 py-2 text-xs text-danger" role="alert">{error}</p>{/if}
-    <VirtualStream items={rows} row={readerRow} label="Checkpoint diff" estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-2xs leading-5" testId="paged-diff" />
+    <VirtualStream items={rows} row={readerRow} label={i18n.t("checkpoint.diff")} estimateSize={20} followTail={false} class="min-h-0 flex-1 font-mono text-2xs leading-5" testId="paged-diff" />
     <div class="flex shrink-0 items-center gap-2 border-t border-line px-3 py-1.5 text-2xs text-faint">
-      <span>{model.pages} page{model.pages === 1 ? "" : "s"} loaded</span>
+      <span>{i18n.count("diff.pages", model.pages)}</span>
       {#if model.nextCursor}
-        <button type="button" class="btn btn-sm ml-auto" disabled={loading} onclick={() => void loadPage(false)} data-testid="load-more">{loading ? "Loading…" : "Load more"}</button>
+        <button type="button" class="btn btn-sm ms-auto" disabled={loading} onclick={() => void loadPage(false)} data-testid="load-more">{loading ? i18n.t("common.loading") : i18n.t("diff.loadMore")}</button>
       {:else if model.pages > 0}
-        <span class="ml-auto">End of diff</span>
+        <span class="ms-auto">{i18n.t("diff.end")}</span>
       {/if}
     </div>
   {/if}
@@ -158,13 +159,13 @@
   <AlertDialog.Portal>
     <AlertDialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <AlertDialog.Content class="fixed top-1/2 left-1/2 z-50 w-[420px] max-w-[92vw] -translate-x-1/2 -translate-y-1/2 dialog-surface p-4">
-      <AlertDialog.Title class="text-sm font-semibold">Restore the files to this checkpoint?</AlertDialog.Title>
+      <AlertDialog.Title class="text-sm font-semibold">{i18n.t("checkpoint.confirmTitle")}</AlertDialog.Title>
       <AlertDialog.Description class="mt-2 text-[13px] text-muted">
-        {selected?.label ?? ""} will replace the project files{worktree ? ` on ${worktree.branch}` : ""}. Tamma will refuse if the files have changed since this was checked (version {guard.expectedGeneration ?? "?"}).
+        {worktree ? i18n.t("checkpoint.confirmBodyOn", { label: selected?.label ?? "", branch: i18n.ltr(worktree.branch) }) : i18n.t("checkpoint.confirmBody", { label: selected?.label ?? "" })}
       </AlertDialog.Description>
       <div class="mt-4 flex justify-end gap-2">
-        <AlertDialog.Cancel class="btn btn-sm">Cancel</AlertDialog.Cancel>
-        <AlertDialog.Action class="btn btn-sm btn-danger" onclick={() => void restore()}>Restore</AlertDialog.Action>
+        <AlertDialog.Cancel class="btn btn-sm">{i18n.t("common.cancel")}</AlertDialog.Cancel>
+        <AlertDialog.Action class="btn btn-sm btn-danger" onclick={() => void restore()}>{i18n.t("checkpoint.restore")}</AlertDialog.Action>
       </div>
     </AlertDialog.Content>
   </AlertDialog.Portal>

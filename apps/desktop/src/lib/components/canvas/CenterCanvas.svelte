@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
   import { LOCKED_SIZES, ui } from "../../stores/ui.svelte";
   import DockStrip from "../dock/DockStrip.svelte";
@@ -15,7 +16,7 @@
   const showDockStrip = $derived(ui.showDockStrip && !ui.settingsOpen);
 </script>
 
-<section class="flex h-full min-h-0 min-w-0 flex-col bg-bg" aria-label="Conversation" data-focus-region="main" tabindex="-1" data-testid="center-canvas">
+<section class="flex h-full min-h-0 min-w-0 flex-col bg-bg" aria-label={i18n.t("chat.region")} data-focus-region="main" tabindex="-1" data-testid="center-canvas">
   <div class="min-h-0 flex-1">
     {#if ui.dockMode === "maximized" && showDock}
       <SubThreadDock />

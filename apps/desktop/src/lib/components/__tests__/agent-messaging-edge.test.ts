@@ -10,6 +10,7 @@ import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import AgentMessageBubble from "../canvas/AgentMessageBubble.svelte";
 import OrcRow from "../canvas/OrcRow.svelte";
+import { copy } from "../../../test/copy";
 
 /** Provenance comes from the sender record, never from the message text or shape. */
 describe("agent messaging provenance edge cases", () => {
@@ -112,7 +113,7 @@ describe("agent messaging provenance edge cases", () => {
     });
 
     const chip = screen.getByTestId("agent-sender-chip");
-    expect(chip).toHaveTextContent("From agent · another thread");
+    expect(chip).toHaveTextContent(copy("agentMessage.chip", { title: copy("agentMessage.otherThread") }));
     expect(chip.tagName).not.toBe("BUTTON");
     expect(screen.queryByRole("button")).toBeNull();
     await userEvent.click(chip);

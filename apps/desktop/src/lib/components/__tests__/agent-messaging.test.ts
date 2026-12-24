@@ -25,6 +25,7 @@ import AgentMessageRow from "../canvas/AgentMessageRow.svelte";
 import OrcRow from "../canvas/OrcRow.svelte";
 import ProjectRow from "../nav/ProjectRow.svelte";
 import AgentsMessagingSection from "../views/AgentsMessagingSection.svelte";
+import { copy, copyRe } from "../../../test/copy";
 
 /** Minimal local-fixture transport (no demo data). */
 class LocalFixtureTransport implements Transport {
@@ -192,11 +193,11 @@ describe("AgentMessageBubble", () => {
     expect(bubble).toHaveAttribute("data-sender-kind", "agent");
     expect(bubble).toHaveAttribute("data-sender-thread-id", "th-daemon");
     expect(bubble.className).toContain("bg-agent-msg-surface");
-    expect(bubble.className).toContain("border-l-agent-msg");
+    expect(bubble.className).toContain("border-s-agent-msg");
 
     const chip = screen.getByRole("button", { name: /From agent · Daemon builder/ });
     expect(chip).toBeInTheDocument();
-    expect(screen.getByTestId("agent-message-hop")).toHaveTextContent("hop 2");
+    expect(screen.getByTestId("agent-message-hop")).toHaveTextContent(copy("agentMessage.hop", { hop: 2 }));
     expect(screen.getByText(/Daemon IPC methods are ready/)).toBeInTheDocument();
 
     await userEvent.click(chip);
@@ -283,12 +284,12 @@ describe("AgentMessageRow", () => {
       at: 0,
     };
     const { unmount } = render(AgentMessageRow, { props: { item: waitItem } });
-    expect(screen.getByTestId("agent-message-row")).toHaveTextContent(/Waiting on\s+Reviewer…/);
+    expect(screen.getByTestId("agent-message-row")).toHaveTextContent(new RegExp(`${copy("agentMessage.waitingOn")}\\s+Reviewer…`));
     unmount();
 
     const timedOut: AgentWaitItem = { ...waitItem, status: "timed_out", timedOut: true, finishedAt: 5000 };
     render(AgentMessageRow, { props: { item: timedOut } });
-    expect(screen.getByTestId("agent-wait-outcome")).toHaveTextContent("timed out");
+    expect(screen.getByTestId("agent-wait-outcome")).toHaveTextContent(copy("agentMessage.timedOut"));
   });
 });
 
@@ -422,8 +423,8 @@ describe("Settings → Agents (AgentsMessagingSection)", () => {
   it("defaults to enabled=true, cross_project=false and persists toggles via config.set_local", async () => {
     render(AgentsMessagingSection);
 
-    const enabledSwitch = screen.getByRole("switch", { name: "Let agents message other threads" });
-    const crossSwitch = screen.getByRole("switch", { name: "Allow cross-project messages" });
+    const enabledSwitch = screen.getByRole("switch", { name: copy("agents.messaging.enabled") });
+    const crossSwitch = screen.getByRole("switch", { name: copy("agents.messaging.crossProject") });
 
     await waitFor(() => {
       expect(enabledSwitch).toHaveAttribute("aria-checked", "true");
@@ -451,7 +452,7 @@ describe("Settings → Agents (AgentsMessagingSection)", () => {
     transport.failSetLocal = "local catalog read-only";
     render(AgentsMessagingSection);
 
-    const crossSwitch = screen.getByRole("switch", { name: "Allow cross-project messages" });
+    const crossSwitch = screen.getByRole("switch", { name: copy("agents.messaging.crossProject") });
     await waitFor(() => expect(crossSwitch).toHaveAttribute("aria-checked", "false"));
 
     await userEvent.click(crossSwitch);

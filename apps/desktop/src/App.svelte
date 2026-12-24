@@ -99,7 +99,7 @@
     <PaneGroup direction="horizontal">
       {#if ui.showLeft}
         <Pane id="zone-left" order={1} defaultSize={leftPct} minSize={10} maxSize={35}>
-          <div class="h-full" data-focus-region="left" aria-label="Left navigation" role="region" tabindex="-1"><LeftNav /></div>
+          <div class="h-full" data-focus-region="left" aria-label={i18n.t("app.region.sidebar")} role="region" tabindex="-1"><LeftNav /></div>
         </Pane>
         <PaneResizer />
       {/if}
@@ -114,7 +114,7 @@
               {#if ui.showRight}
                 <PaneResizer />
                 <Pane id="zone-right" order={2} defaultSize={rightPct} minSize={15} maxSize={55}>
-                  <div class="h-full" data-focus-region="right" aria-label="Right inspector" role="region" tabindex="-1"><RightPane /></div>
+                  <div class="h-full" data-focus-region="right" aria-label={i18n.t("app.region.sidePanel")} role="region" tabindex="-1"><RightPane /></div>
                 </Pane>
               {/if}
             </PaneGroup>
@@ -131,8 +131,8 @@
       class="pop-surface fixed end-4 bottom-10 z-50 flex max-w-sm items-start gap-2 px-3 py-2.5 text-xs {ui.notice.level === 'error' ? 'text-danger' : ''}"
       role={ui.notice.level === "error" ? "alert" : "status"}
     >
-      <span class="flex-1">{ui.notice.message}</span>
-      <button type="button" class="icon-btn -m-1 !size-6" aria-label="Dismiss" onclick={() => (ui.notice = null)}><Icon name="x" size={14} /></button>
+      <span class="flex-1" dir="auto">{ui.notice.message}</span>
+      <button type="button" class="icon-btn -m-1 !size-6" aria-label={i18n.t("common.dismiss")} onclick={() => (ui.notice = null)}><Icon name="x" size={14} /></button>
     </div>
   {/if}
 </div>

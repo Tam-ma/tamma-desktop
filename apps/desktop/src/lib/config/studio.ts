@@ -5,6 +5,8 @@
  * Simple and Power editors, and tests all share one truth.
  */
 import type { FailoverReason, ModelTier, ProviderAccount } from "../ipc/types";
+import { i18n } from "../i18n/i18n.svelte";
+import type { MessageKey } from "../i18n/i18n.svelte";
 
 export const TASK_KINDS = ["planning", "coding", "review", "testing", "docs"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
@@ -59,6 +61,16 @@ export const MODEL_CATALOG: readonly ModelInfo[] = [
   { id: "sol/sol-1", label: "Sol 1" },
 ];
 
+/** A role's name in the active language. */
+export function roleLabel(role: Role): string {
+  return i18n.t(`role.${role}`);
+}
+
+/** A kind of task's name in the active language. */
+export function taskLabel(kind: TaskKind): string {
+  return i18n.t(`task.${kind}`);
+}
+
 export function modelLabel(id: string): string {
   return MODEL_CATALOG.find((m) => m.id === id)?.label ?? id;
 }
@@ -68,12 +80,20 @@ export function providerOf(model: string): string {
   return i === -1 ? model : model.slice(0, i);
 }
 
-export const PRESET_META: Record<PresetId, { label: string; blurb: string }> = {
-  "balanced-75": { label: "Balanced 75", blurb: "Dial 75. Switch to a different provider at 90% usage and return when the preferred provider recovers." },
-  "multi-sub": { label: "Multi-Sub Optimizer", blurb: "Switch to a different provider at 85% usage." },
-  "strict-review": { label: "Strict Review", blurb: "Dial 70, 2 approvals, cross-provider review, humans on breaking changes." },
-  "full-auto": { label: "Full Auto", blurb: "Dial 100. Always-escalate actions still ask — that floor never moves." },
-};
+/** Preset names and one-line descriptions, read from the catalog each time so they follow the language. */
+export const PRESET_META: Record<PresetId, { readonly label: string; readonly blurb: string }> = Object.fromEntries(
+  PRESET_IDS.map((id) => [
+    id,
+    {
+      get label() {
+        return i18n.t(`preset.${id}.label`);
+      },
+      get blurb() {
+        return i18n.t(`preset.${id}.blurb`);
+      },
+    },
+  ]),
+) as Record<PresetId, { readonly label: string; readonly blurb: string }>;
 
 function emptyRoles(): StudioConfig["roles"] {
   return Object.fromEntries(ROLES.map((r) => [r, { allow: [] as string[], deny: [] as string[] }])) as StudioConfig["roles"];
@@ -195,45 +215,45 @@ function matchesEntry(model: string, entry: string): boolean {
 
 export function eligibleForRole(config: StudioConfig, role: Role, model: string): string | null {
   const r = config.roles[role];
-  if (r.deny.some((e) => matchesEntry(model, e))) return `denied for ${role}`;
-  if (r.allow.length > 0 && !r.allow.some((e) => matchesEntry(model, e))) return `not in ${role} allow-list`;
+  if (r.deny.some((e) => matchesEntry(model, e))) return i18n.t("config.reason.denied", { role: roleLabel(role) });
+  if (r.allow.length > 0 && !r.allow.some((e) => matchesEntry(model, e))) return i18n.t("config.reason.notAllowed", { role: roleLabel(role) });
   return null;
 }
 
 export function validateConfig(c: StudioConfig): ConfigIssue[] {
   const issues: ConfigIssue[] = [];
   if (!Number.isInteger(c.autonomy) || c.autonomy < 70 || c.autonomy > 100) {
-    issues.push({ path: "autonomy", message: "autonomy must be an integer from 70 to 100" });
+    issues.push({ path: "autonomy", message: i18n.t("config.issue.autonomy") });
   }
   const f = c.switching.failoverAtPct;
   if (!Number.isInteger(f) || f < 50 || f > 100) {
-    issues.push({ path: "switching.failover_at_pct", message: "failover threshold must be an integer from 50 to 100" });
+    issues.push({ path: "switching.failover_at_pct", message: i18n.t("config.issue.threshold") });
   }
   const a = c.review.minApprovals;
   if (!Number.isInteger(a) || a < 0 || a > 3) {
-    issues.push({ path: "review.min_approvals", message: "min approvals must be 0–3" });
+    issues.push({ path: "review.min_approvals", message: i18n.t("config.issue.approvals") });
   }
   for (const kind of TASK_KINDS) {
     const list = c.tasks[kind];
-    if (list.length === 0) issues.push({ path: `tasks.${kind}`, message: `${kind} needs at least one model` });
+    if (list.length === 0) issues.push({ path: `tasks.${kind}`, message: i18n.t("config.issue.noModel", { task: taskLabel(kind) }) });
     for (const m of list) {
-      if (!MODEL_ID.test(m)) issues.push({ path: `tasks.${kind}`, message: `"${m}" is not a provider/model id` });
+      if (!MODEL_ID.test(m)) issues.push({ path: `tasks.${kind}`, message: i18n.t("config.issue.modelId", { value: i18n.ltr(m) }) });
     }
-    if (new Set(list).size !== list.length) issues.push({ path: `tasks.${kind}`, message: `${kind} lists a model twice` });
+    if (new Set(list).size !== list.length) issues.push({ path: `tasks.${kind}`, message: i18n.t("config.issue.duplicateModel", { task: taskLabel(kind) }) });
     const role = TASK_ROLE[kind];
     if (list.length > 0 && list.every((m) => eligibleForRole(c, role, m) !== null)) {
-      issues.push({ path: `tasks.${kind}`, message: `no ${kind} model is eligible for the ${role} role` });
+      issues.push({ path: `tasks.${kind}`, message: i18n.t("config.issue.noneEligible", { task: taskLabel(kind), role: roleLabel(role) }) });
     }
   }
   for (const role of ROLES) {
     const { allow, deny } = c.roles[role];
     for (const e of [...allow, ...deny]) {
       if (!MODEL_ID.test(e) && !PROVIDER_ID.test(e)) {
-        issues.push({ path: `roles.${role}`, message: `"${e}" is not a provider or model id` });
+        issues.push({ path: `roles.${role}`, message: i18n.t("config.issue.entryId", { value: i18n.ltr(e) }) });
       }
     }
     const both = allow.filter((e) => deny.includes(e));
-    if (both.length) issues.push({ path: `roles.${role}`, message: `${role} both allows and denies ${both.join(", ")}` });
+    if (both.length) issues.push({ path: `roles.${role}`, message: i18n.t("config.issue.bothLists", { role: roleLabel(role), entries: i18n.ltr(both.join(", ")) }) });
   }
   return issues;
 }
@@ -364,7 +384,7 @@ export function parseToml(text: string): TomlParse {
       const m = /^\[([A-Za-z0-9_.-]+)\]$/.exec(line);
       const path = m?.[1]?.split(".") ?? [];
       if (!m || path.some((p) => !KEY.test(p))) {
-        errors.push({ path: "", line: lineNo, message: `invalid table header ${line}` });
+        errors.push({ path: "", line: lineNo, message: i18n.t("config.toml.header", { text: i18n.ltr(line) }) });
         continue;
       }
       table = data;
@@ -377,7 +397,7 @@ export function parseToml(text: string): TomlParse {
         } else if (typeof next === "object" && !Array.isArray(next)) {
           table = next;
         } else {
-          errors.push({ path: path.join("."), line: lineNo, message: `${p} is already a value` });
+          errors.push({ path: path.join("."), line: lineNo, message: i18n.t("config.toml.alreadyValue", { key: i18n.ltr(p) }) });
           break;
         }
       }
@@ -394,21 +414,21 @@ export function parseToml(text: string): TomlParse {
     }
     const eq = line.indexOf("=");
     if (eq === -1) {
-      errors.push({ path: "", line: lineNo, message: `expected key = value` });
+      errors.push({ path: "", line: lineNo, message: i18n.t("config.toml.expected") });
       continue;
     }
     const key = line.slice(0, eq).trim();
     if (!KEY.test(key)) {
-      errors.push({ path: "", line: lineNo, message: `invalid key "${key}"` });
+      errors.push({ path: "", line: lineNo, message: i18n.t("config.toml.invalidKey", { key: i18n.ltr(key) }) });
       continue;
     }
     const value = parseValue(line.slice(eq + 1));
     if (value === undefined) {
-      errors.push({ path: prefix + key, line: lineNo, message: `invalid value for ${key}` });
+      errors.push({ path: prefix + key, line: lineNo, message: i18n.t("config.toml.invalidValue", { key: i18n.ltr(key) }) });
       continue;
     }
     if (key in table) {
-      errors.push({ path: prefix + key, line: lineNo, message: `duplicate key ${key}` });
+      errors.push({ path: prefix + key, line: lineNo, message: i18n.t("config.toml.duplicateKey", { key: i18n.ltr(key) }) });
       continue;
     }
     table[key] = value;
@@ -433,12 +453,13 @@ export function fromToml(text: string): { config: StudioConfig | null; issues: C
     path: string,
     v: TomlValue | TomlTable | undefined,
     check: (x: unknown) => x is T,
-    what: string,
+    what: MessageKey,
   ): T | undefined => {
     if (v === undefined) return undefined;
     if (check(v)) return v;
     const line = at(path);
-    issues.push(line === undefined ? { path, message: `${path} must be ${what}` } : { path, line, message: `${path} must be ${what}` });
+    const message = i18n.t("config.toml.mustBe", { key: i18n.ltr(path), kind: i18n.t(what) });
+    issues.push(line === undefined ? { path, message } : { path, line, message });
     return undefined;
   };
   const isStr = (x: unknown): x is string => typeof x === "string";
@@ -450,38 +471,38 @@ export function fromToml(text: string): { config: StudioConfig | null; issues: C
   for (const k of Object.keys(d)) {
     if (!known.has(k)) {
       const line = at(k);
-      issues.push(line === undefined ? { path: k, message: `unknown key ${k}` } : { path: k, line, message: `unknown key ${k}` });
+      issues.push(line === undefined ? { path: k, message: i18n.t("config.toml.unknownKey", { key: i18n.ltr(k) }) } : { path: k, line, message: i18n.t("config.toml.unknownKey", { key: i18n.ltr(k) }) });
     }
   }
 
-  const preset = want("preset", d["preset"], isStr, "a string");
+  const preset = want("preset", d["preset"], isStr, "config.toml.kind.text");
   if (preset !== undefined) {
     if (preset === "custom" || (PRESET_IDS as readonly string[]).includes(preset)) base.preset = preset as StudioConfig["preset"];
-    else issues.push({ path: "preset", line: at("preset") ?? 1, message: `unknown preset "${preset}"` });
+    else issues.push({ path: "preset", line: at("preset") ?? 1, message: i18n.t("config.toml.unknownPreset", { name: i18n.ltr(preset) }) });
   }
-  const autonomy = want("autonomy", d["autonomy"], isNum, "an integer");
+  const autonomy = want("autonomy", d["autonomy"], isNum, "config.toml.kind.integer");
   if (autonomy !== undefined) base.autonomy = autonomy;
 
   const sw = tbl(d["switching"]);
   if (sw) {
-    base.switching.autoWithinTier = want("switching.auto_within_tier", sw["auto_within_tier"], isBool, "true or false") ?? base.switching.autoWithinTier;
+    base.switching.autoWithinTier = want("switching.auto_within_tier", sw["auto_within_tier"], isBool, "config.toml.kind.boolean") ?? base.switching.autoWithinTier;
     base.switching.autoReturnOnRecovery =
-      want("switching.auto_return_on_recovery", sw["auto_return_on_recovery"], isBool, "true or false") ?? base.switching.autoReturnOnRecovery;
-    base.switching.failoverAtPct = want("switching.failover_at_pct", sw["failover_at_pct"], isNum, "an integer") ?? base.switching.failoverAtPct;
+      want("switching.auto_return_on_recovery", sw["auto_return_on_recovery"], isBool, "config.toml.kind.boolean") ?? base.switching.autoReturnOnRecovery;
+    base.switching.failoverAtPct = want("switching.failover_at_pct", sw["failover_at_pct"], isNum, "config.toml.kind.integer") ?? base.switching.failoverAtPct;
   }
   const rv = tbl(d["review"]);
   if (rv) {
-    base.review.humanOnBreaking = want("review.human_on_breaking", rv["human_on_breaking"], isBool, "true or false") ?? base.review.humanOnBreaking;
-    base.review.minApprovals = want("review.min_approvals", rv["min_approvals"], isNum, "an integer") ?? base.review.minApprovals;
+    base.review.humanOnBreaking = want("review.human_on_breaking", rv["human_on_breaking"], isBool, "config.toml.kind.boolean") ?? base.review.humanOnBreaking;
+    base.review.minApprovals = want("review.min_approvals", rv["min_approvals"], isNum, "config.toml.kind.integer") ?? base.review.minApprovals;
   }
   const tasks = tbl(d["tasks"]);
   if (tasks) {
     for (const k of Object.keys(tasks)) {
       if (!(TASK_KINDS as readonly string[]).includes(k)) {
-        issues.push({ path: `tasks.${k}`, line: at(`tasks.${k}`) ?? 1, message: `unknown task kind ${k}` });
+        issues.push({ path: `tasks.${k}`, line: at(`tasks.${k}`) ?? 1, message: i18n.t("config.toml.unknownTask", { name: i18n.ltr(k) }) });
         continue;
       }
-      const list = want(`tasks.${k}`, tasks[k], isList, "an array of model ids");
+      const list = want(`tasks.${k}`, tasks[k], isList, "config.toml.kind.models");
       if (list) base.tasks[k as TaskKind] = list;
     }
   }
@@ -490,11 +511,11 @@ export function fromToml(text: string): { config: StudioConfig | null; issues: C
     for (const r of Object.keys(roles)) {
       const t = tbl(roles[r]);
       if (!(ROLES as readonly string[]).includes(r) || !t) {
-        issues.push({ path: `roles.${r}`, line: at(`roles.${r}`) ?? 1, message: `unknown role ${r}` });
+        issues.push({ path: `roles.${r}`, line: at(`roles.${r}`) ?? 1, message: i18n.t("config.toml.unknownRole", { name: i18n.ltr(r) }) });
         continue;
       }
-      const allow = want(`roles.${r}.allow`, t["allow"], isList, "an array") ?? [];
-      const deny = want(`roles.${r}.deny`, t["deny"], isList, "an array") ?? [];
+      const allow = want(`roles.${r}.allow`, t["allow"], isList, "config.toml.kind.list") ?? [];
+      const deny = want(`roles.${r}.deny`, t["deny"], isList, "config.toml.kind.list") ?? [];
       base.roles[r as Role] = { allow, deny };
     }
   }
@@ -608,30 +629,30 @@ function walk(
     }
     const serving = accounts.filter((a) => a.models.includes(model));
     if (serving.length === 0) {
-      steps.push({ model, account: null, outcome: "skipped", reason: "no configured account serves this model", viaTier });
+      steps.push({ model, account: null, outcome: "skipped", reason: i18n.t("config.reason.noAccount"), viaTier });
       continue;
     }
     for (const a of serving) {
       const pct = a.live.pct;
       if (exhausted.has(a.id)) {
-        steps.push({ model, account: a.id, outcome: "skipped", reason: "simulated at 100% quota", viaTier });
+        steps.push({ model, account: a.id, outcome: "skipped", reason: i18n.t("config.reason.simulated"), viaTier });
       } else if (a.status === "exhausted" || a.status === "cooldown") {
-        steps.push({ model, account: a.id, outcome: "skipped", reason: `account ${a.status}`, viaTier });
+        steps.push({ model, account: a.id, outcome: "skipped", reason: i18n.t("config.reason.accountState", { state: i18n.t(`switcher.state.${a.status}`) }), viaTier });
       } else if (a.subscriptionCompany && thresholdCompanies.has(a.subscriptionCompany)) {
-        steps.push({ model, account: a.id, outcome: "skipped", reason: "earlier subscription still has quota", viaTier });
+        steps.push({ model, account: a.id, outcome: "skipped", reason: i18n.t("config.reason.earlierHasQuota"), viaTier });
       } else if (pct !== null && pct >= config.switching.failoverAtPct && !(exhaustedCompany && a.subscriptionCompany === exhaustedCompany)) {
         if (a.subscriptionCompany) thresholdCompanies.add(a.subscriptionCompany);
-        steps.push({ model, account: a.id, outcome: "skipped", reason: `live ${pct}% ≥ threshold ${config.switching.failoverAtPct}%`, viaTier });
+        steps.push({ model, account: a.id, outcome: "skipped", reason: i18n.t("config.reason.overThreshold", { used: i18n.percent(pct / 100), threshold: i18n.percent(config.switching.failoverAtPct / 100) }), viaTier });
         firstAtThreshold ??= steps.at(-1);
       } else {
-        steps.push({ model, account: a.id, outcome: "selected", reason: viaTier ? "compatible model in the same tier" : "highest eligible priority", viaTier });
+        steps.push({ model, account: a.id, outcome: "selected", reason: viaTier ? i18n.t("config.reason.sameGroup") : i18n.t("config.reason.firstChoice"), viaTier });
         return { steps, selected: { model, account: a.id } };
       }
     }
   }
   if (firstAtThreshold?.account) {
     firstAtThreshold.outcome = "selected";
-    firstAtThreshold.reason = "first available account in order";
+    firstAtThreshold.reason = i18n.t("config.reason.firstAvailable");
     return { steps, selected: { model: firstAtThreshold.model, account: firstAtThreshold.account } };
   }
   return { steps, selected: null };
@@ -653,21 +674,23 @@ export function simulateRouting(
   if (primary && selected && primary.account !== selected.account) {
     const next = accounts.find((a) => a.id === selected.account);
     if (acct?.subscriptionCompany && acct.subscriptionCompany === next?.subscriptionCompany) {
-      switchBack = `Stays on ${selected.account} until it reaches its limit or you switch accounts.`;
+      switchBack = i18n.t("config.switchBack.sameCompany", { account: selected.account });
       return { steps, selected, primary, switchBack };
     }
-    const reset = acct?.live.resetsAt ? ` (window resets ${new Date(acct.live.resetsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})` : "";
-    switchBack = config.switching.autoReturnOnRecovery
-      ? `Auto switch-back to ${primary.account} on PROVIDER.QUOTA.RECOVERED${reset}.`
-      : `Stays on ${selected.account} until you switch back manually (auto_return_on_recovery = false).`;
+    switchBack = !config.switching.autoReturnOnRecovery
+      ? i18n.t("config.switchBack.manual", { account: selected.account })
+      : acct?.live.resetsAt
+        ? i18n.t("config.switchBack.autoAt", { account: primary.account, time: i18n.time(acct.live.resetsAt) })
+        : i18n.t("config.switchBack.auto", { account: primary.account });
   }
   return { steps, selected, primary, switchBack };
 }
 
-export const FAILOVER_REASON_LABEL: Record<FailoverReason, string> = {
-  preemptive: "usage threshold reached",
-  exhausted: "quota exhausted",
-  recovered: "quota recovered · switched back",
-  manual: "manual switch",
-  error: "provider error",
+/** Why Tamma moved to another account, as catalog keys (translate with `i18n.t`). */
+export const FAILOVER_REASON_LABEL: Record<FailoverReason, MessageKey> = {
+  preemptive: "switch.reason.preemptive",
+  exhausted: "switch.reason.exhausted",
+  recovered: "switch.reason.recovered",
+  manual: "switch.reason.manual",
+  error: "switch.reason.error",
 };

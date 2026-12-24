@@ -5,6 +5,7 @@
   requested when it mounts.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { usage } from "../../stores/usage.svelte";
   import { formatCountdown } from "../../usage/limits";
@@ -20,7 +21,7 @@
 
 <div class="flex flex-col gap-2" data-testid="limits-snapshot">
   {#if usage.pools.length === 0}
-    <p class="text-xs text-faint">No provider accounts reported yet.</p>
+    <p class="text-xs text-faint">{i18n.t("limits.noAccounts")}</p>
   {:else}
     {#each usage.pools as pool (pool.provider)}
       <PoolCard {pool} {now} compact {onAccount} />
@@ -30,7 +31,7 @@
     <div class="rounded-xl border border-line bg-surface-2 p-2.5"><ContextBar context={daemon.state.context} /></div>
   {/if}
   <p class="text-2xs text-faint">
-    {usage.loading ? "Checking limits…" : usage.checkedAt ? `Checked ${formatCountdown(now - usage.checkedAt)} ago` : "From the event stream (no snapshot yet)"}
+    {usage.loading ? i18n.t("limits.checking") : usage.checkedAt ? i18n.t("time.checkedAgo", { duration: formatCountdown(now - usage.checkedAt) }) : i18n.t("limits.noSnapshot")}
     {#if usage.error}<span class="text-warn"> · {usage.error}</span>{/if}
   </p>
 </div>

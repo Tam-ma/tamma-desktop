@@ -6,6 +6,8 @@
   gap = the account does not report that window.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
+  import type { MessageKey } from "../../i18n/i18n.svelte";
   import { formatCountdown, type ProviderPool, type Segment } from "../../usage/limits";
   import { providerLabel } from "../../usage/model";
 
@@ -18,21 +20,26 @@
 
   const tone = (left: number) => (left <= 10 ? "bg-danger" : left <= 30 ? "bg-warn" : "bg-ok");
   const accountLabel = (id: string) => pool.accounts.find((a) => a.id === id)?.label ?? id;
+  /** A 0–100 reading as a whole percentage in the active locale. */
+  const pct = (value: number) => i18n.percent(Math.round(value) / 100);
+  const STATE_KEY: Record<string, MessageKey> = { active: "switcher.state.active", standby: "switcher.state.standby", exhausted: "switcher.state.exhausted", cooldown: "switcher.state.cooldown" };
+  const statusLabel = (status: string) => (STATE_KEY[status] ? i18n.t(STATE_KEY[status]) : status);
 
   function segTitle(g: Segment): string {
     const name = accountLabel(g.accountId);
-    if (g.gap) return `${name}: does not report this window`;
-    if (g.leftPct === null) return `${name}: unknown — refresh Limits for a new reading`;
-    const refill = g.restoreAt !== null && g.restorePct > 0 ? ` · +${Math.round(g.restorePct)}% in ${formatCountdown(g.restoreAt - now)}` : g.coupled ? " · no refill estimate" : "";
-    return `${name}: ${Math.round(g.leftPct)}% left${g.coupled ? " (weekly quota exhausted)" : ""}${refill}`;
+    if (g.gap) return i18n.t("limits.segment.gap", { name });
+    if (g.leftPct === null) return i18n.t("limits.segment.unknown", { name });
+    const left = i18n.t(g.coupled ? "limits.segment.leftCoupled" : "limits.segment.left", { name, percent: pct(g.leftPct) });
+    if (g.restoreAt !== null && g.restorePct > 0) return i18n.t("limits.segment.refill", { left, percent: pct(g.restorePct), duration: formatCountdown(g.restoreAt - now) });
+    return g.coupled ? i18n.t("limits.segment.noRefill", { left }) : left;
   }
 </script>
 
-<section class="rounded-xl border border-line bg-surface-2 {compact ? 'p-2.5' : 'p-3.5'}" data-testid="pool-card" data-provider={pool.provider} aria-label="{providerLabel(pool.provider)} limits">
+<section class="rounded-xl border border-line bg-surface-2 {compact ? 'p-2.5' : 'p-3.5'}" data-testid="pool-card" data-provider={pool.provider} aria-label={i18n.t("limits.pool", { provider: providerLabel(pool.provider) })}>
   <header class="flex items-center gap-2">
     <h3 class="text-[13px] font-semibold">{providerLabel(pool.provider)}</h3>
-    <span class="text-2xs text-faint">{pool.accounts.length} account{pool.accounts.length === 1 ? "" : "s"}</span>
-    {#if pool.stale}<span class="chip !h-5 border-warn/40 text-2xs text-warn">stale</span>{/if}
+    <span class="text-2xs text-faint">{i18n.count("limits.accounts", pool.accounts.length)}</span>
+    {#if pool.stale}<span class="chip !h-5 border-warn/40 text-2xs text-warn">{i18n.t("limits.stale")}</span>{/if}
   </header>
 
   <div class="mt-2 flex flex-col {compact ? 'gap-2' : 'gap-3'}">
@@ -40,9 +47,9 @@
       <div data-testid="pool-window" data-window={w.key}>
         <div class="flex items-baseline gap-2 text-xs">
           <span class="text-muted">{w.label}</span>
-          <span class="ml-auto font-semibold tabular-nums" data-testid="pool-left">{w.leftPct === null ? "Unknown" : `${Math.round(w.leftPct)}% left`}</span>
+          <span class="ms-auto font-semibold tabular-nums" data-testid="pool-left">{w.leftPct === null ? i18n.t("limits.unknown") : i18n.t("limits.left", { percent: pct(w.leftPct) })}</span>
         </div>
-        <div class="mt-1 flex h-2 gap-0.5" role="img" aria-label="{w.label}: {w.leftPct === null ? 'unknown' : `${Math.round(w.leftPct)}% left`} across {w.segments.length} accounts">
+        <div class="mt-1 flex h-2 gap-0.5" role="img" aria-label={i18n.t("limits.window.summary", { window: w.label, left: w.leftPct === null ? i18n.t("common.unknown") : i18n.t("limits.left", { percent: pct(w.leftPct) }), count: w.segments.length })}>
           {#each w.segments as g (g.accountId)}
             <button
               type="button"
@@ -54,9 +61,9 @@
               onclick={() => onAccount?.(g.accountId)}
             >
               {#if g.leftPct !== null}
-                <span class="absolute inset-y-0 left-0 {tone(g.leftPct)}" style:width="{g.leftPct}%"></span>
+                <span class="absolute inset-y-0 start-0 {tone(g.leftPct)}" style:width="{g.leftPct}%"></span>
                 {#if g.restorePct > 0}
-                  <span class="hatch-accent absolute inset-y-0" style:left="{g.leftPct}%" style:width="{Math.min(g.restorePct, 100 - g.leftPct)}%" data-testid="restore-preview"></span>
+                  <span class="hatch-accent absolute inset-y-0" style:inset-inline-start="{g.leftPct}%" style:width="{Math.min(g.restorePct, 100 - g.leftPct)}%" data-testid="restore-preview"></span>
                 {/if}
               {/if}
             </button>
@@ -65,11 +72,11 @@
         {#if !compact || w.nextResetAt !== null}
           <p class="mt-1 text-2xs text-faint" data-testid="next-reset">
             {#if w.nextResetAt !== null}
-              Next reset in {formatCountdown(w.nextResetAt - now)} · hands back {Math.round(w.nextRestorePct)}% of total capacity
+              {i18n.t("limits.nextReset", { duration: formatCountdown(w.nextResetAt - now), percent: pct(w.nextRestorePct) })}
             {:else if w.leftPct === null}
-              No reading yet
+              {i18n.t("limits.noReading")}
             {:else}
-              No refill estimate — reset times not reported
+              {i18n.t("limits.noEstimate")}
             {/if}
           </p>
         {/if}
@@ -78,15 +85,15 @@
   </div>
 
   {#if !compact}
-    <ol class="mt-3 flex flex-col gap-0.5 border-t border-line pt-2" aria-label="Accounts, soonest refill first">
+    <ol class="mt-3 flex flex-col gap-0.5 border-t border-line pt-2" aria-label={i18n.t("limits.accountsOrder")}>
       {#each pool.accounts as a, i (a.id)}
         <li>
-          <button type="button" class="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs hover:bg-hover" onclick={() => onAccount?.(a.id)} data-testid="account-row">
-            <span class="w-4 text-right font-mono text-2xs text-faint">{i + 1}</span>
+          <button type="button" class="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-start text-xs hover:bg-hover" onclick={() => onAccount?.(a.id)} data-testid="account-row">
+            <span class="w-4 text-end font-mono text-2xs text-faint">{i18n.number(i + 1)}</span>
             <span class="min-w-0 flex-1 truncate">{a.label}</span>
             <span class="text-2xs text-faint">{a.plan}</span>
-            {#if a.credits.length}<span class="chip !h-5 text-2xs" title="Banked reset credits">{a.credits.length} reset{a.credits.length === 1 ? "" : "s"}</span>{/if}
-            <span class="text-2xs {a.status === 'active' ? 'text-ok' : a.status === 'exhausted' ? 'text-danger' : 'text-faint'}">{a.status}</span>
+            {#if a.credits.length}<span class="chip !h-5 text-2xs" title={i18n.t("limits.credits")}>{i18n.count("limits.resets", a.credits.length)}</span>{/if}
+            <span class="text-2xs {a.status === 'active' ? 'text-ok' : a.status === 'exhausted' ? 'text-danger' : 'text-faint'}">{statusLabel(a.status)}</span>
           </button>
         </li>
       {/each}

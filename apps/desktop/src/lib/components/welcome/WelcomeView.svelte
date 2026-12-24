@@ -210,7 +210,7 @@
       <button type="button" class="btn btn-sm btn-primary self-start" onclick={() => void confirmDial()} data-testid="welcome-dial-confirm">{i18n.t("welcome.dialConfirm", { value: dial })}</button>
       <p class="text-xs text-muted">{i18n.t("dial.explanation")}</p>
       {#if dialReceipt}<p class="text-xs text-muted" role="status">{dialReceipt}</p>{/if}
-      <button type="button" class="self-start text-xs text-accent underline underline-offset-2" onclick={() => ui.showSettings("agents", "autonomy")}>Change this any time in Settings → Agents → Autonomy</button>
+      <button type="button" class="self-start text-xs text-accent underline underline-offset-2" onclick={() => ui.showSettings("agents", "autonomy")}>{i18n.t("welcome.changeDial")}</button>
     {:else if step === "theme"}
       <p class="text-xs text-muted">{i18n.t("welcome.themeBody")}</p>
       <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
@@ -218,7 +218,7 @@
           <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
         {/each}
       </div>
-      <button type="button" class="self-start text-xs text-accent underline underline-offset-2" onclick={() => ui.showSettings("appearance", "theme")}>Change this any time in Settings → Appearance</button>
+      <button type="button" class="self-start text-xs text-accent underline underline-offset-2" onclick={() => ui.showSettings("appearance", "theme")}>{i18n.t("welcome.changeTheme")}</button>
     {/if}
 
     <div class="mt-2 flex items-center gap-2 border-t border-line pt-3">

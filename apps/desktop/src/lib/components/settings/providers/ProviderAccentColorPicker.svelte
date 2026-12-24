@@ -3,6 +3,7 @@
   custom #rrggbb hex input, and Clear action.
 -->
 <script lang="ts">
+  import { i18n } from "../../../i18n/i18n.svelte";
   import { Popover } from "bits-ui";
   import Icon from "../../primitives/Icon.svelte";
   import { ACCENT_COLOR_PRESETS } from "./providerDriverMeta";
@@ -50,8 +51,8 @@
     {disabled}
     class="inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-line transition-colors hover:border-border disabled:opacity-50"
     style={normalized ? `background-color: ${normalized}; border-color: ${normalized};` : undefined}
-    aria-label={normalized ? `Change accent color for ${displayName}` : `Add accent color for ${displayName}`}
-    title={normalized ? `Accent color ${normalized}` : "Set accent color"}
+    aria-label={normalized ? i18n.t("providers.accent.change", { name: displayName }) : i18n.t("providers.accent.add", { name: displayName })}
+    title={normalized ? i18n.t("providers.accent.current", { color: i18n.ltr(normalized) }) : i18n.t("providers.accent.set")}
     data-testid="provider-accent-trigger"
   >
     {#if !normalized}
@@ -66,14 +67,14 @@
       class="z-50 w-56 pop-surface p-3"
       data-testid="provider-accent-popover"
     >
-      <p class="mb-2 text-2xs font-medium text-muted">Accent color</p>
+      <p class="mb-2 text-2xs font-medium text-muted">{i18n.t("providers.accent.title")}</p>
       <div class="grid grid-cols-8 gap-1.5">
         {#each ACCENT_COLOR_PRESETS as preset (preset)}
           <button
             type="button"
             class="size-5 rounded-full border transition-transform hover:scale-110 {normalized === preset ? 'ring-2 ring-fg ring-offset-1 ring-offset-pop' : 'border-black/20'}"
             style="background-color: {preset};"
-            aria-label="Set accent color {preset}"
+            aria-label={i18n.t("providers.accent.setTo", { color: preset })}
             onclick={() => selectColor(preset)}
           ></button>
         {/each}
@@ -89,11 +90,12 @@
           type="text"
           class="field !h-7 flex-1 font-mono text-xs"
           placeholder="#2563eb"
-          aria-label="Custom hex accent color"
+          dir="ltr"
+          aria-label={i18n.t("providers.accent.custom")}
           spellcheck="false"
           bind:value={hexDraft}
         />
-        <button type="submit" class="btn btn-sm !h-7" disabled={!normalizeAccentColor(hexDraft)}>Set</button>
+        <button type="submit" class="btn btn-sm !h-7" disabled={!normalizeAccentColor(hexDraft)}>{i18n.t("common.set")}</button>
       </form>
       {#if normalized}
         <div class="mt-2 border-t border-line pt-2">
@@ -102,7 +104,7 @@
             class="btn btn-sm btn-ghost w-full justify-start text-xs text-muted"
             onclick={() => selectColor("")}
           >
-            <Icon name="x" size={12} />Clear color
+            <Icon name="x" size={12} />{i18n.t("providers.accent.clear")}
           </button>
         </div>
       {/if}

@@ -7,6 +7,7 @@ import type { UiStore } from "../stores/ui.svelte";
 import { ui as uiStore } from "../stores/ui.svelte";
 import type { DeepLinkRoute } from "../ipc/types";
 import { attachCommand, copyText, isHandoffId, placementFor, type HandoffTab } from "./handoff";
+import { i18n } from "../i18n/i18n.svelte";
 
 /**
  * "Open in terminal": copies the direct `tamma attach` argv for the workflow so
@@ -15,14 +16,14 @@ import { attachCommand, copyText, isHandoffId, placementFor, type HandoffTab } f
  */
 export async function openInTerminal(workflowId: string, cursor?: number, ui: UiStore = uiStore): Promise<string | null> {
   if (!isHandoffId(workflowId)) {
-    ui.notice = { level: "error", message: "This workflow id cannot be handed to a terminal." };
+    ui.notice = { level: "error", message: i18n.t("handoff.badId") };
     return null;
   }
   const cmd = attachCommand(workflowId, cursor);
   const copied = await copyText(cmd);
   ui.notice = {
     level: "info",
-    message: copied ? `Copied "${cmd}" — paste it in a terminal to attach to this workflow.` : `Run "${cmd}" in a terminal to attach to this workflow.`,
+    message: copied ? i18n.t("handoff.copied", { command: i18n.ltr(cmd) }) : i18n.t("handoff.run", { command: i18n.ltr(cmd) }),
   };
   return cmd;
 }
@@ -35,7 +36,7 @@ export async function openInTerminal(workflowId: string, cursor?: number, ui: Ui
 export function applyWorkflowRoute(route: Extract<DeepLinkRoute, { route: "workflow" }>, daemon: DaemonStore, ui: UiStore, now: number = Date.now()): boolean {
   const project = daemon.state.projects.find((p) => p.id === route.workflowId);
   if (!project) {
-    ui.notice = { level: "error", message: `Unknown workflow ${route.workflowId}` };
+    ui.notice = { level: "error", message: i18n.t("handoff.unknown", { id: i18n.ltr(route.workflowId) }) };
     return false;
   }
   daemon.selectProject(project.id);
@@ -46,7 +47,7 @@ export function applyWorkflowRoute(route: Extract<DeepLinkRoute, { route: "workf
   if (place.dock) ui.setDockPanel(place.dock);
   ui.handoff = { workflowId: project.id, cursor: route.cursor ?? null, tab, at: now };
   if (route.cursor !== undefined) {
-    ui.notice = { level: "info", message: `Continuing ${project.name} from the terminal (after event ${route.cursor}).` };
+    ui.notice = { level: "info", message: i18n.t("handoff.continuing", { project: project.name }) };
   }
   return true;
 }

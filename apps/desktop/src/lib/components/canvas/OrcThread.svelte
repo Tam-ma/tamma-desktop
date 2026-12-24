@@ -14,7 +14,7 @@
       {#if daemon.connection.phase === "connecting"}
         <p class="text-sm text-muted">{i18n.t("chat.connecting")}</p>
       {:else}
-        <h2 class="text-base font-semibold">What should we work on?</h2>
+        <h2 class="text-base font-semibold">{i18n.t("chat.emptyTitle")}</h2>
         <p class="max-w-sm text-[13px] text-muted">{i18n.t("chat.empty")}</p>
       {/if}
     </div>

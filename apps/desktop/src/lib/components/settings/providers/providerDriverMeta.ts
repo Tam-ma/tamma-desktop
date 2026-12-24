@@ -4,6 +4,7 @@
  * Tamma Desktop runs agents through the user's own CLI subscriptions and never
  * collects or manages API keys here.
  */
+import { i18n } from "../../../i18n/i18n.svelte";
 
 export type ProviderDriverKind =
   | "claudeAgent"
@@ -37,7 +38,9 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     defaultBinary: "claude",
     loginCommandDisplay: "claude auth login",
     profileEnvVar: "CLAUDE_CONFIG_DIR",
-    summary: "Use your Claude subscription with the official Claude Code CLI.",
+    get summary() {
+      return i18n.t("providers.driver.claudeAgent.summary");
+    },
     customModelPlaceholder: "claude-sonnet-4-6",
     docsUrl: "https://docs.anthropic.com/en/docs/claude-code",
     defaultAccent: "#d97757",
@@ -50,7 +53,9 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     defaultBinary: "codex",
     loginCommandDisplay: "codex login",
     profileEnvVar: "CODEX_HOME",
-    summary: "Use your ChatGPT subscription with the official Codex CLI.",
+    get summary() {
+      return i18n.t("providers.driver.codex.summary");
+    },
     customModelPlaceholder: "gpt-5.4",
     docsUrl: "https://github.com/openai/codex",
     defaultAccent: "#10a37f",
@@ -63,7 +68,9 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     defaultBinary: "gemini",
     loginCommandDisplay: "gemini",
     profileEnvVar: "GEMINI_HOME",
-    summary: "Use your Google account with the official Gemini CLI.",
+    get summary() {
+      return i18n.t("providers.driver.gemini.summary");
+    },
     customModelPlaceholder: "gemini-2.5-pro",
     docsUrl: "https://github.com/google-gemini/gemini-cli",
     defaultAccent: "#4285f4",
@@ -76,7 +83,9 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     defaultBinary: "cursor-agent",
     loginCommandDisplay: "cursor-agent login",
     profileEnvVar: null,
-    summary: "Use your Cursor subscription with the Cursor Agent CLI.",
+    get summary() {
+      return i18n.t("providers.driver.cursor.summary");
+    },
     customModelPlaceholder: "claude-sonnet-4-6",
     docsUrl: "https://docs.cursor.com/cli/overview",
     defaultAccent: "#8b5cf6",
@@ -89,7 +98,9 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     defaultBinary: "opencode",
     loginCommandDisplay: "opencode auth login",
     profileEnvVar: null,
-    summary: "Use your OpenCode CLI with your locally configured subscriptions.",
+    get summary() {
+      return i18n.t("providers.driver.opencode.summary");
+    },
     customModelPlaceholder: "anthropic/claude-sonnet-4-6",
     docsUrl: "https://opencode.ai/docs",
     defaultAccent: "#06b6d4",
@@ -102,7 +113,9 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     defaultBinary: "pi",
     loginCommandDisplay: "pi",
     profileEnvVar: null,
-    summary: "Local Pi coding agent CLI.",
+    get summary() {
+      return i18n.t("providers.driver.pi.summary");
+    },
     customModelPlaceholder: "anthropic/claude-sonnet-4-6",
     docsUrl: "https://github.com/badlogic/pi-mono",
     defaultAccent: "#ec4899",
@@ -115,7 +128,9 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     defaultBinary: "agy",
     loginCommandDisplay: "agy acp --login",
     profileEnvVar: "GEMINI_HOME",
-    summary: "Google Antigravity ACP agent runtime.",
+    get summary() {
+      return i18n.t("providers.driver.antigravity.summary");
+    },
     customModelPlaceholder: "gemini-2.5-pro",
     docsUrl: "https://antigravity.google",
     defaultAccent: "#f59e0b",

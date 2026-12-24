@@ -89,20 +89,20 @@
 </script>
 
 <div class="flex h-full min-h-0" data-testid="settings-hub">
-  <aside class="flex w-56 shrink-0 flex-col border-e border-line bg-chrome p-2.5" aria-label="Settings sections">
+  <aside class="flex w-56 shrink-0 flex-col border-e border-line bg-chrome p-2.5" aria-label={i18n.t("settings.sections")}>
     <div class="relative mb-2">
       <Icon name="search" size={13} class="pointer-events-none absolute top-1/2 start-2.5 -translate-y-1/2 text-faint" />
       <input
         type="search"
         class="field !h-8 !ps-8 text-xs"
-        placeholder="Search settings…"
-        aria-label="Search settings"
+        placeholder={i18n.t("settings.searchPlaceholder")}
+        aria-label={i18n.t("settings.search")}
         bind:value={query}
         data-testid="settings-search"
       />
     </div>
 
-    <nav class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto" aria-label="Settings navigation">
+    <nav class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto" aria-label={i18n.t("settings.nav")}>
       {#if query.trim()}
         <!-- Search jumps straight to a page. -->
         <div class="flex flex-col gap-px" data-testid="settings-search-results">
@@ -118,13 +118,13 @@
               {#if hit.pageLabel !== hit.sectionLabel}<span class="truncate text-2xs text-faint">{hit.sectionLabel}</span>{/if}
             </button>
           {:else}
-            <p class="px-2 py-1 text-xs text-muted">No matching settings.</p>
+            <p class="px-2 py-1 text-xs text-muted">{i18n.t("settings.noMatch")}</p>
           {/each}
         </div>
       {:else}
         {#each GROUPS as group (group)}
           <div class="flex flex-col gap-px">
-            <p class="eyebrow flex h-6 items-center px-2">{group}</p>
+            <p class="eyebrow flex h-6 items-center px-2">{i18n.t(`settings.group.${group}`)}</p>
             {#each inGroup(group) as s (s.id)}
               {@const active = ui.settingsSection === s.id}
               {@const multi = s.pages.length > 1}
@@ -145,10 +145,10 @@
                     {daemon.pendingPairingCount}
                   </span>
                 {/if}
-                {#if multi}<Icon name="chevronRight" size={12} class="shrink-0 text-faint transition-transform duration-150 {active ? 'rotate-90' : ''}" />{/if}
+                {#if multi}<Icon name="chevronRight" size={12} class="shrink-0 text-faint transition-transform duration-150 {active ? 'rotate-90' : 'rtl:-scale-x-100'}" />{/if}
               </button>
               {#if active && multi}
-                <ul class="mb-1 flex flex-col gap-px ps-[1.4375rem]" aria-label="{s.label} pages">
+                <ul class="mb-1 flex flex-col gap-px ps-[1.4375rem]" aria-label={i18n.t("settings.pagesOf", { section: s.label })}>
                   {#each s.pages as p (p.id)}
                     {@const current = ui.settingsPage === p.id}
                     <li>
@@ -176,7 +176,7 @@
 
   <div class="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="settings-content" data-section={section.id} data-page={page.id}>
     <header class="mx-auto w-full shrink-0 px-6 pt-5 {OWN_HEADING.has(key) ? 'pb-2' : 'pb-4'} {width}" data-testid="settings-page-header">
-      <nav class="flex items-center gap-1 text-xs text-faint" aria-label="Breadcrumb">
+      <nav class="flex items-center gap-1 text-xs text-faint" aria-label={i18n.t("settings.breadcrumb")}>
         <span>{section.label}</span>
         {#if section.pages.length > 1}
           <Icon name="chevronRight" size={11} class="shrink-0 rtl:-scale-x-100" />
@@ -205,13 +205,13 @@
         <div class="mx-auto flex max-w-[44rem] flex-col gap-3 px-6 pb-6" data-testid="settings-autonomy">
           <section class="card flex flex-wrap items-center justify-between gap-x-6 gap-y-3 p-4">
             <div class="min-w-0 flex-1 basis-64">
-              <p class="text-[13px] font-medium">Autonomy level</p>
+              <p class="text-[13px] font-medium">{i18n.t("dial.slider")}</p>
               <p class="mt-0.5 text-xs leading-relaxed text-muted">{i18n.t("dial.help")}</p>
             </div>
             <AutonomyDial surface="settings" />
           </section>
           <p class="px-1 text-xs leading-relaxed text-muted">
-            {i18n.t("dial.min")} · {i18n.t("dial.max")}. The Autonomy control in the status bar changes this same value.
+            {i18n.t("settings.autonomyNote", { min: i18n.t("dial.min"), max: i18n.t("dial.max") })}
           </p>
         </div>
       {:else if key === "agents/messaging"}
@@ -229,20 +229,20 @@
       {:else if section.id === "tamma-ai"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6">
           <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">
-            Tamma AI is an optional online service that plans how work gets split up. The work itself still runs on this computer through your own accounts, set up under
-            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "providers", page: "accounts" })}>Providers</button>.
+            {i18n.t("settings.tammaAiNote")}
+            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "providers", page: "accounts" })}>{i18n.t("settings.section.providers")}</button>
           </div>
           <TammaAiPanel />
         </div>
       {:else}
         <section class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6" data-testid="settings-about">
           <dl class="card divide-y divide-line text-[13px]">
-            <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">Version</dt><dd class="font-mono text-xs">{version}</dd></div>
+            <div class="flex items-center justify-between gap-4 px-4 py-3"><dt class="text-muted">{i18n.t("settings.version")}</dt><dd class="font-mono text-xs" dir="ltr">{version}</dd></div>
           </dl>
           <!-- For support only: the version of the part of Tamma that runs the work. -->
           <details class="px-1 text-xs text-muted" data-testid="about-details">
-            <summary class="cursor-pointer select-none">Details</summary>
-            <p class="mt-1.5 font-mono">app {version} · core {daemon.state.live?.daemon?.version ?? "not running"}</p>
+            <summary class="cursor-pointer select-none">{i18n.t("settings.details")}</summary>
+            <p class="mt-1.5 font-mono">{i18n.t("settings.versions", { app: i18n.ltr(version), core: daemon.state.live?.daemon?.version ? i18n.ltr(daemon.state.live.daemon.version) : i18n.t("settings.coreStopped") })}</p>
           </details>
         </section>
       {/if}

@@ -3,7 +3,8 @@
  * modeled on T3 Code's `AddProviderInstanceDialog.logic.ts`.
  */
 
-export const ADD_PROVIDER_WIZARD_STEPS = ["Provider", "Setup & Identity", "Sign in"] as const;
+/** The wizard's steps, as catalog keys (translate with `i18n.t`). */
+export const ADD_PROVIDER_WIZARD_STEPS = ["providers.add.step.provider", "providers.add.step.setup", "providers.add.step.signIn"] as const;
 
 export type WizardNavigation =
   | { readonly kind: "navigate"; readonly step: number }

@@ -146,19 +146,19 @@
 >
   <div class="thread-col relative">
     {#if ui.usageCard}
-      <section class="card mb-2 p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
+      <section class="card mb-2 p-3" aria-label={i18n.t("composer.limits")} data-testid="usage-limits-card">
         <div class="mb-2 flex items-center gap-2">
           <Icon name="usage" size={14} class="text-faint" />
-          <span class="text-[13px] font-semibold">Usage limits</span>
-          <span class="font-mono text-2xs text-faint">/usage-limits</span>
-          <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={() => ui.openUsage("limits")}>Open full view</button>
-          <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)}><Icon name="x" size={14} /></button>
+          <span class="text-[13px] font-semibold">{i18n.t("composer.limits")}</span>
+          <code class="font-mono text-2xs text-faint">/usage-limits</code>
+          <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={() => ui.openUsage("limits")}>{i18n.t("composer.limitsOpen")}</button>
+          <button type="button" class="icon-btn" aria-label={i18n.t("composer.limitsDismiss")} onclick={() => (ui.usageCard = false)}><Icon name="x" size={14} /></button>
         </div>
         <div class="max-h-72 overflow-y-auto"><LimitsSnapshot showContext /></div>
       </section>
     {/if}
     {#if matches.length}
-      <div class="pop-surface absolute inset-x-6 bottom-full z-10 mb-1 p-1" role="listbox" aria-label="Commands" data-testid="slash-menu">
+      <div class="pop-surface absolute inset-x-6 bottom-full z-10 mb-1 p-1" role="listbox" aria-label={i18n.t("composer.commands")} data-testid="slash-menu">
         {#each matches as c, i (c.name)}
           <button
             type="button"
@@ -187,18 +187,18 @@
         disabled={!projectId}
       ></textarea>
       <div class="flex items-center gap-1 ps-2 pe-2 pb-2 text-2xs text-muted">
-        <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0} onclick={openCommands}><Icon name="slash" size={15} /></button>
+        <button type="button" class="icon-btn" aria-label={i18n.t("composer.commands")} title={draft ? i18n.t("composer.commandsBlocked") : i18n.t("composer.commandsHint")} disabled={!projectId || draft.length > 0} onclick={openCommands}><Icon name="slash" size={15} /></button>
         <button
           type="button"
           class="flex h-7 max-w-48 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg"
-          title="The AI account Tamma is using. Click to manage providers."
+          title={i18n.t("composer.providerTitle")}
           data-testid="composer-provider"
           onclick={() => ui.showSettings("providers", "accounts")}
         >
-          <Icon name="cpu" size={13} class="shrink-0" /><span class="truncate">{providerLabel || "Choose a provider"}</span>
+          <Icon name="cpu" size={13} class="shrink-0" /><span class="truncate">{providerLabel || i18n.t("composer.chooseProvider")}</span>
         </button>
         {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
-        <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
+        <span class="ms-auto hidden shrink-0 sm:inline"><kbd class="kbd">{SEND_HINT}</kbd> {i18n.t("composer.toSend")}</span>
         {#if session}<button class="btn btn-sm ms-1.5 shrink-0 !rounded-full" type="button" onclick={cancel}><Icon name="stop" size={11} />{i18n.t("chat.stop")}</button>{/if}
         <button
           type="submit"

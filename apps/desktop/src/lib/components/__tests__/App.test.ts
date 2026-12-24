@@ -7,6 +7,7 @@ import { isMacPlatform } from "../../keybindings";
 import { updates } from "../../stores/updates.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
+import { copy, copyRe } from "../../../test/copy";
 
 // Pick ⌘ vs Ctrl exactly as the app does (jsdom's UA reflects the host OS).
 const mac = isMacPlatform(navigator.userAgent);
@@ -37,7 +38,7 @@ describe("Locked 4-zone shell", () => {
     }
     expect(screen.getByTestId("subthread-dock")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /@astra/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Done sub-threads \(2\)/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: copy("dock.doneLabel", { count: 2 }) })).toBeInTheDocument();
     expect(screen.queryByTestId("right-pane")).toBeNull();
     expect(screen.getByTestId("branch-pill")).toHaveTextContent("PR #2");
     expect(screen.getByRole("button", { name: /Autonomy dial 75/ })).toBeInTheDocument();
@@ -55,16 +56,16 @@ describe("Locked 4-zone shell", () => {
   it("⌘J collapses the dock to a 1-line live strip; ⌘⇧B opens the right pane", async () => {
     await renderShell();
     press("j");
-    await waitFor(() => expect(screen.getByTestId("dock-strip")).toHaveTextContent(/Sub-threads\s*2 running\s*1 waiting/));
+    await waitFor(() => expect(screen.getByTestId("dock-strip")).toHaveTextContent(new RegExp(`${copy("dock.agents")}\\s*${copy("dock.running", { count: 2 })}\\s*${copy("dock.waiting", { count: 1 })}`)));
     expect(screen.queryByTestId("subthread-dock")).toBeNull();
 
     press("B", { shift: true });
     const pane = await screen.findByTestId("right-pane");
-    for (const tab of ["Decisions", "Browser", "Simulator", "Diff / PR"]) {
-      expect(within(pane).getByRole("tab", { name: new RegExp(tab) })).toBeInTheDocument();
+    for (const tab of ["lawh", "browser", "simulator", "diff"] as const) {
+      expect(within(pane).getByRole("tab", { name: copy(`right.tab.${tab}`) })).toBeInTheDocument();
     }
-    expect(within(pane).getByRole("button", { name: /Open Externally ↗/ })).toBeInTheDocument();
-    expect(within(pane).getByRole("switch", { name: "Auto-open" })).toBeInTheDocument();
+    expect(within(pane).getByRole("button", { name: copyRe("right.external") })).toBeInTheDocument();
+    expect(within(pane).getByRole("switch", { name: copy("right.autoOpen") })).toBeInTheDocument();
   });
 
   it("⌘\\ Zen hides left, right and bottom together, then restores", async () => {

@@ -3,6 +3,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { TauriShell } from "./tauri-transport";
 import { TransportError, type ConnectionInfo, type EventSink, type Transport, type Unsubscribe } from "./transport";
 import type { CommandArgs, CommandName, CommandResult, DaemonInfo } from "./types";
+import { i18n } from "../i18n/i18n.svelte";
 
 /** tammad wire features (`daemon.status`, …) → contract capability ids. */
 const FEATURE_CAPS: Record<string, string> = {
@@ -52,7 +53,7 @@ export class NativeTransport implements Transport {
         native: true,
         handshake: liveHandshake(status.daemon),
         daemonStatus: status,
-        note: `Connected · Tamma ${status.daemon.version}`,
+        note: i18n.t("connection.connected", { version: i18n.ltr(status.daemon.version) }),
       };
     }
     this.live = false;
@@ -63,12 +64,12 @@ export class NativeTransport implements Transport {
         outcome: "rejected",
         error: {
           code: "IPC.HELLO.MALFORMED",
-          message: status.reason ?? "Tamma isn't running",
+          message: status.reason ?? i18n.t("connection.notRunning"),
           server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
         },
       },
       daemonStatus: status,
-      note: status.reason ?? "Tamma is offline",
+      note: status.reason ?? i18n.t("connection.offlineNote"),
     };
   }
 
@@ -111,12 +112,12 @@ export class OfflineTransport implements Transport {
         outcome: "rejected",
         error: {
           code: "IPC.HELLO.MALFORMED",
-          message: "This only works in the Tamma desktop app",
+          message: i18n.t("connection.desktopOnly"),
           server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
         },
       },
       daemonStatus: null,
-      note: "Tamma isn't connected",
+      note: i18n.t("error.DAEMON.NOT_CONNECTED"),
     };
   }
 
@@ -125,7 +126,7 @@ export class OfflineTransport implements Transport {
   }
 
   async request<K extends CommandName>(command: K, _args: CommandArgs<K>): Promise<CommandResult<K>> {
-    throw new TransportError("DAEMON.NOT_CONNECTED", `'${command}' needs Tamma to be connected`);
+    throw new TransportError("DAEMON.NOT_CONNECTED", i18n.t("connection.needed"));
   }
 
   close(): void {}

@@ -5,6 +5,7 @@
   CLI's own login flow in an interactive terminal. Never asks for API keys.
 -->
 <script lang="ts">
+  import { i18n } from "../../../i18n/i18n.svelte";
   import { Dialog } from "bits-ui";
   import { daemon } from "../../../stores/daemon.svelte";
   import Icon from "../../primitives/Icon.svelte";
@@ -84,8 +85,8 @@
     step >= 1 ? draft.label.trim() || resolvedInstanceId : null,
     createdInstance
       ? activeDetection?.authState === "authenticated"
-        ? "Signed in"
-        : "Optional"
+        ? i18n.t("providerSetup.auth.authenticated")
+        : i18n.t("providers.add.optional")
       : null,
   ]);
 
@@ -175,7 +176,7 @@
 
   async function createInstance(): Promise<void> {
     if (daemonOffline) {
-      error = "Reconnect Tamma before adding a provider.";
+      error = i18n.t("providers.add.offline");
       return;
     }
     if (instanceIdError) {
@@ -250,12 +251,12 @@
     >
       <div class="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
         <div>
-          <Dialog.Title class="text-base font-semibold text-fg">Add provider</Dialog.Title>
+          <Dialog.Title class="text-base font-semibold text-fg">{i18n.t("providers.add")}</Dialog.Title>
           <Dialog.Description class="mt-0.5 text-xs text-muted">
-            Connect a local CLI subscription. Tamma never stores API keys here — sign in directly through the provider's CLI.
+            {i18n.t("providers.add.body")}
           </Dialog.Description>
         </div>
-        <Dialog.Close class="icon-btn !size-7 text-muted" aria-label="Close">
+        <Dialog.Close class="icon-btn !size-7 text-muted" aria-label={i18n.t("common.close")}>
           <Icon name="x" size={14} />
         </Dialog.Close>
       </div>
@@ -279,7 +280,7 @@
 
         {#if step === 0}
           <div class="flex flex-col gap-3" data-testid="wizard-panel-provider">
-            <div class="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Choose a CLI provider">
+            <div class="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label={i18n.t("providers.add.choose")}>
               {#each FEATURED_DRIVERS as item (item.driverKind)}
                 {@const det = providerSettingsStore.detectionsByDriver[item.driverKind]}
                 {@const ver = getProviderVersionLabel(det?.version)}
@@ -308,12 +309,12 @@
                     <span class="ms-auto flex items-center gap-1 text-2xs">
                       {#if det?.installed}
                         <span class="inline-block size-1.5 rounded-full bg-ok"></span>
-                        <span class="font-mono text-ok">{ver ?? "Installed"}</span>
+                        <span class="font-mono text-ok">{ver ?? i18n.t("providers.add.installed")}</span>
                       {:else if det}
                         <span class="inline-block size-1.5 rounded-full bg-faint"></span>
-                        <span class="text-faint">Not found</span>
+                        <span class="text-faint">{i18n.t("discovery.missing")}</span>
                       {:else if probingAll}
-                        <span class="text-faint">Checking…</span>
+                        <span class="text-faint">{i18n.t("common.checking")}</span>
                       {/if}
                     </span>
                   </div>
@@ -331,10 +332,10 @@
                   onclick={() => (showMore = !showMore)}
                 >
                   <Icon name={showMore ? "chevronDown" : "chevronRight"} size={12} />
-                  {showMore ? "Hide additional providers" : `Show more (${MORE_DRIVERS.length})`}
+                  {showMore ? i18n.t("providers.add.less") : i18n.t("providers.add.more", { count: MORE_DRIVERS.length })}
                 </button>
                 {#if showMore}
-                  <div class="mt-2 grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Additional CLI providers">
+                  <div class="mt-2 grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label={i18n.t("providers.add.moreLabel")}>
                     {#each MORE_DRIVERS as item (item.driverKind)}
                       {@const det = providerSettingsStore.detectionsByDriver[item.driverKind]}
                       {@const ver = getProviderVersionLabel(det?.version)}
@@ -363,9 +364,9 @@
                           <span class="ms-auto flex items-center gap-1 text-2xs">
                             {#if det?.installed}
                               <span class="inline-block size-1.5 rounded-full bg-ok"></span>
-                              <span class="font-mono text-ok">{ver ?? "Installed"}</span>
+                              <span class="font-mono text-ok">{ver ?? i18n.t("providers.add.installed")}</span>
                             {:else if det}
-                              <span class="text-faint">Not found</span>
+                              <span class="text-faint">{i18n.t("discovery.missing")}</span>
                             {/if}
                           </span>
                         </div>
@@ -378,7 +379,7 @@
             {/if}
 
             <p class="text-xs text-faint">
-              <label><input type="checkbox" bind:checked={separateAccount} /> Add another account with a separate sign-in</label>
+              <label><input type="checkbox" bind:checked={separateAccount} /> {i18n.t("providers.add.separate")}</label>
             </p>
           </div>
         {:else if step === 1}
@@ -392,13 +393,13 @@
                   ></span>
                   <span class="font-medium text-fg">
                     {#if probingBinary}
-                      Checking {selectedMeta.defaultBinary}…
+                      {i18n.t("providers.add.checking", { binary: i18n.ltr(selectedMeta.defaultBinary) })}
                     {:else if activeDetection?.installed}
-                      {selectedMeta.label} detected{activeDetection.version ? ` (v${activeDetection.version})` : ""}
+                      {activeDetection.version ? i18n.t("providers.add.foundVersion", { provider: selectedMeta.label, version: i18n.ltr(activeDetection.version) }) : i18n.t("providers.add.found", { provider: selectedMeta.label })}
                     {:else if activeDetection}
-                      {selectedMeta.defaultBinary} not found on PATH
+                      {i18n.t("providers.status.missingDetail", { binary: i18n.ltr(selectedMeta.defaultBinary) })}
                     {:else}
-                      {selectedMeta.label} CLI
+                      {selectedMeta.label}
                     {/if}
                   </span>
                 </div>
@@ -409,19 +410,19 @@
                   data-testid="wizard-detect-btn"
                   onclick={() => void probeSelected(draft.binaryPath)}
                 >
-                  <Icon name="refresh" size={11} />Detect
+                  <Icon name="refresh" size={11} />{i18n.t("providers.binary.detect")}
                 </button>
               </div>
               {#if activeDetection?.binaryPath}
-                <p class="truncate font-mono text-2xs text-muted">{activeDetection.binaryPath}</p>
+                <p class="truncate font-mono text-2xs text-muted" dir="ltr">{activeDetection.binaryPath}</p>
               {:else if activeDetection && !activeDetection.installed}
                 <p class="text-xs text-muted">
-                  Install <code class="font-mono text-fg">{selectedMeta.defaultBinary}</code> or enter its full path below. You can still finish adding this instance now.
+                  {i18n.t("providers.add.install")} <code class="font-mono text-fg">{selectedMeta.defaultBinary}</code>
                 </p>
               {/if}
 
               <label class="mt-1 flex flex-col gap-1 text-xs">
-                <span class="text-2xs font-medium text-muted">CLI binary path (optional override)</span>
+                <span class="text-2xs font-medium text-muted">{i18n.t("providers.add.binaryPath")}</span>
                 <input
                   type="text"
                   class="field !h-8 font-mono text-xs"
@@ -437,7 +438,7 @@
             <!-- Identity -->
             <div class="flex flex-wrap items-end gap-3">
               <div class="flex flex-col gap-1">
-                <span class="text-2xs font-medium text-muted">Accent</span>
+                <span class="text-2xs font-medium text-muted">{i18n.t("providers.accent.title")}</span>
                 <ProviderAccentColorPicker
                   displayName={draft.label || selectedMeta.label}
                   value={draft.accentColor}
@@ -446,7 +447,7 @@
               </div>
 
               <label class="flex min-w-48 flex-1 flex-col gap-1 text-xs">
-                <span class="text-2xs font-medium text-muted">Display name</span>
+                <span class="text-2xs font-medium text-muted">{i18n.t("providers.displayName")}</span>
                 <input
                   type="text"
                   class="field !h-8 text-xs"
@@ -459,7 +460,7 @@
             </div>
 
             <label class="flex flex-col gap-1 text-xs">
-              <span class="text-2xs font-medium text-muted">Instance ID</span>
+              <span class="text-2xs font-medium text-muted">{i18n.t("providers.add.id")}</span>
               <input
                 type="text"
                 class="field !h-8 font-mono text-xs"
@@ -472,7 +473,7 @@
                 <span class="text-2xs text-danger">{instanceIdError}</span>
               {:else}
                 <span class="text-2xs text-faint">
-                  Identifies this account in Tamma.
+                  {i18n.t("providers.add.idHelp")}
                 </span>
               {/if}
             </label>
@@ -480,7 +481,7 @@
         {:else if createdInstance}
           <div class="flex flex-col gap-3" data-testid="wizard-panel-signin">
             <div class="rounded-lg border border-ok/30 bg-ok/10 px-3 py-2 text-xs text-ok">
-              Added <strong>{createdInstance.displayName}</strong> (<code class="font-mono">{createdInstance.instanceId}</code>).
+              {i18n.t("providers.add.added")} <strong>{createdInstance.displayName}</strong> (<code class="font-mono">{createdInstance.instanceId}</code>)
             </div>
 
             <ProviderAuthenticationSection
@@ -496,17 +497,17 @@
 
       <div class="flex items-center justify-between gap-2 border-t border-line px-5 py-3">
         {#if step === 0}
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => (open = false)}>Cancel</button>
+          <button type="button" class="btn btn-sm btn-ghost" onclick={() => (open = false)}>{i18n.t("common.cancel")}</button>
           <button
             type="button"
             class="btn btn-sm btn-primary"
             data-testid="wizard-next-btn"
             onclick={() => navigateTo(1)}
           >
-            Continue
+            {i18n.t("common.continue")}
           </button>
         {:else if step === 1}
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => navigateTo(0)}>Back</button>
+          <button type="button" class="btn btn-sm btn-ghost" onclick={() => navigateTo(0)}>{i18n.t("common.back")}</button>
           <button
             type="button"
             class="btn btn-sm btn-primary"
@@ -514,17 +515,17 @@
             data-testid="wizard-create-btn"
             onclick={() => void createInstance()}
           >
-            {creating ? "Adding…" : "Add & sign in"}
+            {creating ? i18n.t("providers.add.adding") : i18n.t("providers.add.submit")}
           </button>
         {:else}
-          <span class="text-2xs text-faint">You can also sign in or switch accounts later from Settings → Providers.</span>
+          <span class="text-2xs text-faint">{i18n.t("providers.add.later")}</span>
           <button
             type="button"
             class="btn btn-sm btn-primary"
             data-testid="wizard-done-btn"
             onclick={finish}
           >
-            {activeDetection?.authState === "authenticated" ? "Done" : "Finish"}
+            {activeDetection?.authState === "authenticated" ? i18n.t("common.done") : i18n.t("providers.add.finish")}
           </button>
         {/if}
       </div>

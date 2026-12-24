@@ -5,7 +5,8 @@
   one or all at once. Escape cancels recording.
 -->
 <script lang="ts">
-  import { DEFAULT_BINDINGS, SHORTCUT_ACTIONS, SHORTCUT_TITLES, chordFromEvent, chordLabel, isMacPlatform, type ShortcutAction } from "../../keybindings";
+  import { i18n } from "../../i18n/i18n.svelte";
+  import { DEFAULT_BINDINGS, SHORTCUT_ACTIONS, chordFromEvent, chordLabel, isMacPlatform, shortcutTitle, type ShortcutAction } from "../../keybindings";
   import { ui } from "../../stores/ui.svelte";
 
   const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent);
@@ -14,7 +15,7 @@
 
   const rows = $derived.by(() => {
     void ui.keysVersion;
-    return SHORTCUT_ACTIONS.map((a) => ({ action: a, title: SHORTCUT_TITLES[a], label: ui.keys.label(a, isMac), custom: ui.keys.isCustom(a), fallback: chordLabel(DEFAULT_BINDINGS[a], isMac) }));
+    return SHORTCUT_ACTIONS.map((a) => ({ action: a, title: shortcutTitle(a), label: ui.keys.label(a, isMac), custom: ui.keys.isCustom(a), fallback: chordLabel(DEFAULT_BINDINGS[a], isMac) }));
   });
 
   function onKeydown(e: KeyboardEvent): void {
@@ -31,12 +32,12 @@
     const action = recording;
     const r = ui.setBinding(action, chord);
     if (r.ok) {
-      message = { level: "info", text: `${SHORTCUT_TITLES[action]} is now ${chordLabel(chord, isMac)}.` };
+      message = { level: "info", text: i18n.t("keys.changed", { action: shortcutTitle(action), keys: i18n.ltr(chordLabel(chord, isMac)) }) };
       recording = null;
     } else if (r.reason === "conflict") {
-      message = { level: "error", text: `${chordLabel(chord, isMac)} is already used by “${SHORTCUT_TITLES[r.with]}”. Pick another chord or reset that one first.` };
+      message = { level: "error", text: i18n.t("keys.conflict", { keys: i18n.ltr(chordLabel(chord, isMac)), action: shortcutTitle(r.with) }) };
     } else {
-      message = { level: "error", text: "Use a modifier (⌘/Ctrl, Alt) with a letter, digit or symbol — or a function key." };
+      message = { level: "error", text: i18n.t("keys.invalid") };
     }
   }
 </script>
@@ -45,18 +46,18 @@
 
 <div class="mx-auto max-w-2xl p-5" data-testid="keybindings-editor">
   <div class="mb-3 flex items-center gap-2">
-    <p class="flex-1 text-xs text-muted">Shortcuts are stored on this device. ⌘ means Ctrl on Windows and Linux.</p>
-    <button type="button" class="btn btn-sm btn-ghost" onclick={() => { ui.resetBindings(); message = { level: "info", text: "All shortcuts reset to defaults." }; }}>Reset all</button>
+    <p class="flex-1 text-xs text-muted">{i18n.t("keys.note")}</p>
+    <button type="button" class="btn btn-sm btn-ghost" onclick={() => { ui.resetBindings(); message = { level: "info", text: i18n.t("keys.resetAllDone") }; }}>{i18n.t("keys.resetAll")}</button>
   </div>
   {#if message}
     <p class="mb-3 rounded-md border px-3 py-2 text-xs {message.level === 'error' ? 'border-danger/50 text-danger' : 'border-line text-muted'}" role={message.level === "error" ? "alert" : "status"} data-testid="keybinding-message">{message.text}</p>
   {/if}
   <table class="w-full text-sm">
     <thead>
-      <tr class="text-left text-2xs text-muted">
-        <th class="py-1.5 font-semibold">Action</th>
-        <th class="py-1.5 font-semibold">Shortcut</th>
-        <th class="py-1.5"><span class="sr-only">Controls</span></th>
+      <tr class="text-start text-2xs text-muted">
+        <th class="py-1.5 text-start font-semibold">{i18n.t("keys.action")}</th>
+        <th class="py-1.5 text-start font-semibold">{i18n.t("keys.shortcut")}</th>
+        <th class="py-1.5"><span class="sr-only">{i18n.t("keys.controls")}</span></th>
       </tr>
     </thead>
     <tbody>
@@ -65,15 +66,15 @@
           <td class="py-2">{row.title}</td>
           <td class="py-2">
             {#if recording === row.action}
-              <span class="kbd animate-pulse" aria-live="polite">Press keys…</span>
+              <span class="kbd animate-pulse" aria-live="polite">{i18n.t("keys.recording")}</span>
             {:else}
-              <span class="kbd" data-testid="binding-{row.action}">{row.label}</span>
-              {#if row.custom}<span class="ml-1.5 text-2xs text-muted">(default {row.fallback})</span>{/if}
+              <kbd class="kbd" data-testid="binding-{row.action}">{row.label}</kbd>
+              {#if row.custom}<span class="ms-1.5 text-2xs text-muted">{i18n.t("keys.default", { keys: i18n.ltr(row.fallback) })}</span>{/if}
             {/if}
           </td>
-          <td class="py-2 text-right whitespace-nowrap">
-            <button type="button" class="btn btn-sm btn-ghost" aria-label="Change shortcut for {row.title}" onclick={() => { recording = row.action; message = null; }}>Change</button>
-            <button type="button" class="btn btn-sm btn-ghost" disabled={!row.custom} aria-label="Reset shortcut for {row.title}" onclick={() => ui.resetBindings(row.action)}>Reset</button>
+          <td class="py-2 text-end whitespace-nowrap">
+            <button type="button" class="btn btn-sm btn-ghost" aria-label={i18n.t("keys.changeFor", { action: row.title })} onclick={() => { recording = row.action; message = null; }}>{i18n.t("keys.change")}</button>
+            <button type="button" class="btn btn-sm btn-ghost" disabled={!row.custom} aria-label={i18n.t("keys.resetFor", { action: row.title })} onclick={() => ui.resetBindings(row.action)}>{i18n.t("common.reset")}</button>
           </td>
         </tr>
       {/each}

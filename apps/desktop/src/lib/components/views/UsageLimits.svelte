@@ -6,6 +6,7 @@
   checks are throttled to one per five minutes).
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { isMacPlatform, resolveUsageShortcut } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -47,32 +48,32 @@
 
 <div class="mx-auto flex max-w-6xl flex-col gap-4 p-5" data-testid="usage-limits">
   <div class="flex flex-wrap items-center gap-2">
-    <div class="seg" role="tablist" aria-label="Usage and Limits">
-      <button type="button" role="tab" id="usage-tab-btn" aria-selected={ui.usageTab === "usage"} aria-controls="usage-panel" onclick={() => (ui.usageTab = "usage")}>Usage <span class="kbd ml-1">U</span></button>
-      <button type="button" role="tab" id="limits-tab-btn" aria-selected={ui.usageTab === "limits"} aria-controls="usage-panel" onclick={() => (ui.usageTab = "limits")}>Limits <span class="kbd ml-1">L</span></button>
+    <div class="seg" role="tablist" aria-label={i18n.t("usageLimits.title")}>
+      <button type="button" role="tab" id="usage-tab-btn" aria-selected={ui.usageTab === "usage"} aria-controls="usage-panel" onclick={() => (ui.usageTab = "usage")}>{i18n.t("usageLimits.tab.usage")} <kbd class="kbd ms-1">U</kbd></button>
+      <button type="button" role="tab" id="limits-tab-btn" aria-selected={ui.usageTab === "limits"} aria-controls="usage-panel" onclick={() => (ui.usageTab = "limits")}>{i18n.t("usageLimits.tab.limits")} <kbd class="kbd ms-1">L</kbd></button>
     </div>
     {#if ui.usageTab === "usage"}
-      <label class="ml-2 flex items-center gap-1.5 text-xs text-muted">
+      <label class="ms-2 flex items-center gap-1.5 text-xs text-muted">
         <Icon name="server" size={13} />
-        <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={ui.usageEnv} aria-label="Environment">
-          <option value="all">All environments</option>
+        <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={ui.usageEnv} aria-label={i18n.t("limits.account.environment")}>
+          <option value="all">{i18n.t("usageLimits.allEnvironments")}</option>
           {#each envs as env (env)}
             <option value={env}>{env}</option>
           {/each}
         </select>
       </label>
-      <div class="seg" role="radiogroup" aria-label="Range">
+      <div class="seg" role="radiogroup" aria-label={i18n.t("usageLimits.range")}>
         {#each USAGE_RANGES as r, i (r)}
-          <button type="button" role="radio" aria-checked={ui.usageRange === r} title="{r} (⌘⇧{i + 1})" onclick={() => ui.setUsageRange(r)}>{r}</button>
+          <button type="button" role="radio" aria-checked={ui.usageRange === r} title={i18n.t("usageLimits.rangeTitle", { range: i18n.t(`usageLimits.range.${r}`), shortcut: i18n.ltr(`⌘⇧${i + 1}`) })} onclick={() => ui.setUsageRange(r)}>{i18n.t(`usageLimits.range.${r}`)}</button>
         {/each}
       </div>
     {/if}
-    <span class="ml-auto text-2xs text-faint" data-testid="checked-at">
-      {usage.loading ? "Checking…" : usage.checkedAt ? `Checked ${formatCountdown(now - usage.checkedAt)} ago` : "Not checked yet"}
+    <span class="ms-auto text-2xs text-faint" data-testid="checked-at">
+      {usage.loading ? i18n.t("common.checking") : usage.checkedAt ? i18n.t("time.checkedAgo", { duration: formatCountdown(now - usage.checkedAt) }) : i18n.t("usageLimits.notChecked")}
     </span>
-    <button type="button" class="btn btn-sm" onclick={() => void refresh()} disabled={usage.loading} aria-label="Refresh usage and limits"><Icon name="refresh" size={13} />Refresh</button>
+    <button type="button" class="btn btn-sm" onclick={() => void refresh()} disabled={usage.loading} aria-label={i18n.t("usageLimits.refresh")}><Icon name="refresh" size={13} />{i18n.t("common.refresh")}</button>
   </div>
-  {#if usage.error}<p class="text-xs text-warn" role="alert">Limits check failed: {usage.error} — showing the last reading.</p>{/if}
+  {#if usage.error}<p class="text-xs text-warn" role="alert">{i18n.t("usageLimits.failed", { reason: usage.error })}</p>{/if}
 
   <div id="usage-panel" role="tabpanel" aria-labelledby={ui.usageTab === "usage" ? "usage-tab-btn" : "limits-tab-btn"}>
     {#if ui.usageTab === "usage"}

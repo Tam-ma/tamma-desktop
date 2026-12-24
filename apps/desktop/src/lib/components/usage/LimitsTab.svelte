@@ -5,6 +5,7 @@
   PROVIDER.QUOTA.RECOVERED switch-back indicator).
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
@@ -23,9 +24,9 @@
 <div class="flex flex-col gap-4" data-testid="limits-tab">
   {#if usage.pools.length === 0}
     <div class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-line p-6 text-center text-[13px] text-muted">
-      <p>No AI providers configured yet. Add a CLI subscription, API key, or local model server to start.</p>
+      <p>{i18n.t("limits.empty")}</p>
       <button type="button" class="btn btn-sm btn-primary" onclick={() => ui.showSettings("providers", "accounts")}>
-        <Icon name="plus" size={13} />Configure AI providers
+        <Icon name="plus" size={13} />{i18n.t("limits.configure")}
       </button>
     </div>
   {:else}
@@ -36,10 +37,10 @@
     </div>
   {/if}
   <p class="-mt-2 text-2xs text-faint">
-    Hatched accent previews what the next reset hands back. Hatched grey is unknown, never 0%. When a weekly window is exhausted the session window reads 0% until the weekly reset.
+    {i18n.t("limits.legend")}
   </p>
   {#if daemon.state.context}
-    <section class="rounded-xl border border-line bg-surface-2 p-3.5" aria-label="Thread context window"><ContextBar context={daemon.state.context} /></section>
+    <section class="rounded-xl border border-line bg-surface-2 p-3.5" aria-label={i18n.t("limits.context.thread")}><ContextBar context={daemon.state.context} /></section>
   {/if}
   <FailoverChain {now} />
   <ProvidersDashboard />

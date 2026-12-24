@@ -83,7 +83,14 @@ export class I18nStore {
   /** Reactive lookup: reading `locale` makes every caller re-render on switch. */
   t(key: MessageKey, params?: Params): string {
     const catalog = CATALOGS[this.locale];
-    return format(catalog[key] ?? en[key] ?? key, params);
+    return format(catalog[key] ?? en[key] ?? key, params && this.localized(params));
+  }
+
+  /** Numbers passed to a message are written in the active locale's digits; pass a string to keep an id or version as it is. */
+  private localized(params: Params): Params {
+    const out: Params = {};
+    for (const [name, value] of Object.entries(params)) out[name] = typeof value === "number" && Number.isFinite(value) ? this.number(value) : value;
+    return out;
   }
 
   setLocale(locale: Locale): void {
@@ -105,10 +112,63 @@ export class I18nStore {
     root.dir = directionOf(this.locale);
   }
 
-  /** Locale-aware clock time ("16:02"); digits stay Latin for code-adjacent UI. */
-  time(at: number): string {
-    return new Date(at).toLocaleTimeString(this.locale === "ar" ? "ar-u-nu-latn" : "en-GB", { hour: "2-digit", minute: "2-digit" });
+  /**
+   * The BCP 47 tag handed to `Intl`. It is the system's own variant of the
+   * chosen language when there is one (`ar-EG`, `ar-AE`, `en-GB`), so digits,
+   * separators and calendars follow what that region expects: Arabic-Indic
+   * digits in Egypt or Saudi Arabia, Western digits in the Emirates or Morocco.
+   */
+  get formatLocale(): string {
+    return regionalTag(this.locale);
   }
+
+  /** A number in the active locale's digits and separators. */
+  number(value: number, options?: Intl.NumberFormatOptions): string {
+    return new Intl.NumberFormat(this.formatLocale, options).format(value);
+  }
+
+  /** A share of one (`0.42`) as a percentage ("42%", "٤٢٪"). */
+  percent(fraction: number, digits = 0): string {
+    return this.number(fraction, { style: "percent", minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+
+  /** A date and/or time in the active locale. */
+  date(at: number | Date, options: Intl.DateTimeFormatOptions = { dateStyle: "medium" }): string {
+    return new Intl.DateTimeFormat(this.formatLocale, options).format(at);
+  }
+
+  /** Locale-aware clock time ("16:02", "١٦:٠٢"). */
+  time(at: number | Date): string {
+    return this.date(at, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  }
+
+  /** "a, b and c" in the active locale. */
+  list(items: readonly string[], type: Intl.ListFormatType = "conjunction"): string {
+    return new Intl.ListFormat(this.formatLocale, { style: "long", type }).format(items);
+  }
+
+  /**
+   * Keep code, a file path, a command or a model id reading left to right when
+   * it is dropped into a right-to-left sentence. In a left-to-right locale the
+   * text is returned untouched, so copied text and assertions stay clean.
+   */
+  ltr(text: string | number): string {
+    return this.dir === "rtl" ? `\u2066${text}\u2069` : String(text);
+  }
+
+  /** Picks the `.one` or `.other` form of a counted message and fills `{count}`. */
+  count(base: CountKey, count: number, params?: Params): string {
+    return this.t(`${base}.${count === 1 ? "one" : "other"}` as MessageKey, { ...params, count });
+  }
+}
+
+/** Message families that come as a `.one` / `.other` pair. */
+export type CountKey = { [K in MessageKey]: K extends `${infer Base}.one` ? (`${Base}.other` extends MessageKey ? Base : never) : never }[MessageKey];
+
+function regionalTag(locale: Locale): string {
+  const preferred = typeof navigator === "undefined" ? [] : (navigator.languages ?? [navigator.language]);
+  const regional = preferred.find((tag) => typeof tag === "string" && (tag === locale || tag.toLowerCase().startsWith(`${locale}-`)));
+  return regional ?? locale;
 }
 
 export const i18n = new I18nStore();

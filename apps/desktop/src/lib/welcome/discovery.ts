@@ -8,6 +8,7 @@
 import type { ConnectionState } from "../stores/daemon.svelte";
 import type { LiveConnectionState, Project, ProviderAccount } from "../ipc/types";
 import { redactSecrets } from "../redact";
+import { i18n } from "../i18n/i18n.svelte";
 
 export type DiscoveryState = "checking" | "ready" | "unavailable" | "missing";
 
@@ -46,13 +47,13 @@ export interface WorktreeRow {
 
 /** Repositories: registered workspaces + the daemon's worktrees (`checking` while loading). */
 export function repoItems(projects: readonly Project[], worktrees: readonly WorktreeRow[] | null, error: string | null): DiscoveryItem[] {
-  if (error) return [{ id: "repos", label: "repositories", state: "unavailable", detail: redactSecrets(error) }];
-  if (worktrees === null) return [{ id: "repos", label: "repositories", state: "checking", detail: "" }];
+  if (error) return [{ id: "repos", label: i18n.t("welcome.step.repos"), state: "unavailable", detail: redactSecrets(error) }];
+  if (worktrees === null) return [{ id: "repos", label: i18n.t("welcome.step.repos"), state: "checking", detail: "" }];
   const items: DiscoveryItem[] = projects.filter((p) => !p.scratch).map((p) => ({ id: `repo:${p.id}`, label: p.name, state: "ready" as const, detail: p.branch ?? "" }));
   for (const w of worktrees) {
     if (!items.some((i) => i.detail === w.branch)) items.push({ id: `wt:${w.worktree_id}`, label: w.worktree_id, state: "ready", detail: w.branch });
   }
-  return items.length ? items : [{ id: "repos", label: "repositories", state: "missing", detail: "" }];
+  return items.length ? items : [{ id: "repos", label: i18n.t("welcome.step.repos"), state: "missing", detail: "" }];
 }
 
 function matches(cli: (typeof PROVIDER_CLIS)[number], a: ProviderAccount): boolean {

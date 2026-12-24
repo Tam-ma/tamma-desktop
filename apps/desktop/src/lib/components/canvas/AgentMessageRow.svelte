@@ -5,6 +5,7 @@
   - `Waiting on <thread title>…` while a wait runs (and resolved status once finished).
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import type { AgentMessageSentItem, AgentWaitItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { openThread } from "../../threads/navigate";
@@ -30,8 +31,8 @@
     if (item.outcome === "queued" || item.outcome === "queue") return "queued";
     return item.outcome || (item.mode === "steer" ? "steered" : "queued");
   });
-  const outcomeText = $derived(outcomeLabel === "steered" ? "delivered right away" : outcomeLabel);
-  const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const outcomeText = $derived(outcomeLabel === "steered" ? i18n.t("agentMessage.delivered") : outcomeLabel === "queued" ? i18n.t("agentMessage.queued") : outcomeLabel);
+  const time = (at: number) => i18n.time(at);
 </script>
 
 {#if item.kind === "agent_sent"}
@@ -43,12 +44,12 @@
   >
     <Icon name="send" size={12} class="text-agent-msg" />
     <span class="min-w-0 flex-1 truncate text-muted">
-      Sent to
+      {i18n.t("agentMessage.sentTo")}
       <button
         type="button"
         class="font-medium text-agent-msg underline-offset-2 hover:underline"
         data-testid="agent-target-link"
-        title="Open thread {resolvedTitle}"
+        title={i18n.t("agentMessage.open", { title: resolvedTitle })}
         onclick={() => onOpenThread(targetThreadId)}
       >{resolvedTitle}</button>
       <span aria-hidden="true"> · </span>
@@ -67,42 +68,42 @@
       <span class="size-1.5 shrink-0 animate-pulse rounded-full bg-agent-msg" aria-hidden="true"></span>
       <Icon name="clock" size={12} class="text-agent-msg" />
       <span class="min-w-0 flex-1 truncate text-muted">
-        Waiting on
+        {i18n.t("agentMessage.waitingOn")}
         <button
           type="button"
           class="font-medium text-agent-msg underline-offset-2 hover:underline"
           data-testid="agent-target-link"
-          title="Open thread {resolvedTitle}"
+          title={i18n.t("agentMessage.open", { title: resolvedTitle })}
           onclick={() => onOpenThread(targetThreadId)}
         >{resolvedTitle}</button>…
       </span>
     {:else if item.status === "timed_out"}
       <Icon name="clock" size={12} class="text-warn" />
       <span class="min-w-0 flex-1 truncate text-muted">
-        Waited on
+        {i18n.t("agentMessage.waitedOn")}
         <button
           type="button"
           class="font-medium text-agent-msg underline-offset-2 hover:underline"
           data-testid="agent-target-link"
-          title="Open thread {resolvedTitle}"
+          title={i18n.t("agentMessage.open", { title: resolvedTitle })}
           onclick={() => onOpenThread(targetThreadId)}
         >{resolvedTitle}</button>
         <span aria-hidden="true"> · </span>
-        <span class="font-medium text-warn" data-testid="agent-wait-outcome">timed out</span>
+        <span class="font-medium text-warn" data-testid="agent-wait-outcome">{i18n.t("agentMessage.timedOut")}</span>
       </span>
     {:else}
       <Icon name="checkCircle" size={12} class="text-ok" />
       <span class="min-w-0 flex-1 truncate text-muted">
-        Waited on
+        {i18n.t("agentMessage.waitedOn")}
         <button
           type="button"
           class="font-medium text-agent-msg underline-offset-2 hover:underline"
           data-testid="agent-target-link"
-          title="Open thread {resolvedTitle}"
+          title={i18n.t("agentMessage.open", { title: resolvedTitle })}
           onclick={() => onOpenThread(targetThreadId)}
         >{resolvedTitle}</button>
         <span aria-hidden="true"> · </span>
-        <span class="font-medium text-ok" data-testid="agent-wait-outcome">done</span>
+        <span class="font-medium text-ok" data-testid="agent-wait-outcome">{i18n.t("agentMessage.done")}</span>
       </span>
     {/if}
     <span class="shrink-0 text-2xs text-faint tabular-nums">{time(item.finishedAt ?? item.at)}</span>

@@ -4,6 +4,7 @@
  */
 import { ALL_CLI_DRIVERS } from "./providerDriverMeta";
 import type { ProviderInstance } from "./providerStatus";
+import { i18n } from "../../../i18n/i18n.svelte";
 
 export const INSTANCE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 export const MAX_CUSTOM_MODEL_LENGTH = 128;
@@ -17,15 +18,15 @@ export interface ProviderModelItem {
 
 export function validateInstanceId(id: string, existingIds: ReadonlySet<string>): string | null {
   const trimmed = id.trim();
-  if (trimmed.length === 0) return "Instance ID is required.";
-  if (trimmed.length > 64) return "Instance ID must be 64 characters or fewer.";
+  if (trimmed.length === 0) return i18n.t("providers.id.required");
+  if (trimmed.length > 64) return i18n.t("providers.id.tooLong");
   if (!INSTANCE_ID_PATTERN.test(trimmed)) {
-    return "Start with a letter or digit and use only letters, digits, '-' or '_'.";
+    return i18n.t("providers.id.invalid");
   }
   const folded = trimmed.toLowerCase();
   for (const existing of existingIds) {
     if (existing.toLowerCase() === folded) {
-      return `An instance named "${trimmed}" already exists.`;
+      return i18n.t("providers.id.taken", { id: i18n.ltr(trimmed) });
     }
   }
   return null;
@@ -182,12 +183,12 @@ export function validateCustomModelSlug(
   customSlugs: readonly string[],
 ): { readonly ok: true; readonly slug: string } | { readonly ok: false; readonly error: string } {
   const slug = raw.trim();
-  if (!slug) return { ok: false, error: "Enter a model slug." };
+  if (!slug) return { ok: false, error: i18n.t("providers.model.required") };
   if (slug.length > MAX_CUSTOM_MODEL_LENGTH) {
-    return { ok: false, error: `Model slugs must be ${MAX_CUSTOM_MODEL_LENGTH} characters or less.` };
+    return { ok: false, error: i18n.t("providers.model.tooLong", { max: MAX_CUSTOM_MODEL_LENGTH }) };
   }
-  if (/\s/.test(slug)) return { ok: false, error: "Model slugs cannot contain spaces." };
-  if (builtInSlugs.includes(slug)) return { ok: false, error: "That model is already listed." };
-  if (customSlugs.includes(slug)) return { ok: false, error: "That custom model is already saved." };
+  if (/\s/.test(slug)) return { ok: false, error: i18n.t("providers.model.spaces") };
+  if (builtInSlugs.includes(slug)) return { ok: false, error: i18n.t("providers.model.listed") };
+  if (customSlugs.includes(slug)) return { ok: false, error: i18n.t("providers.model.saved") };
   return { ok: true, slug };
 }
