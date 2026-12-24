@@ -584,7 +584,7 @@ fn change_then_tell(max_chars: u32) -> Vec<CatalogStage> {
 }
 
 /// Does the step's work the way a model does: only with a tool that can edit.
-fn append_when_it_may_edit(req: &tamma_providers::driver::TurnRequest) {
+fn append_when_it_may_edit(req: &tamma_providers::driver::TurnRequest, worktree: &std::path::Path) {
     let may_edit = req.allowed_tools.as_ref().is_none_or(|t| {
         t.iter()
             .any(|t| matches!(t.as_str(), "Edit" | "Write" | "Bash"))
@@ -594,7 +594,7 @@ fn append_when_it_may_edit(req: &tamma_providers::driver::TurnRequest) {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(req.cwd.as_ref().unwrap().join("work.log"))
+            .open(worktree.join("work.log"))
             .unwrap();
         writeln!(f, "worked").unwrap();
     }
@@ -609,13 +609,15 @@ async fn a_repair_turn_edits_nothing_and_a_later_step_reads_the_corrected_local_
                        "for_approval": LOCAL_CANARY.repeat(3)})
     .to_string();
     let previous = first.clone();
+    let worktree = w.worktree.clone();
     w.account.next_turn_from(move |req| {
-        append_when_it_may_edit(req);
+        append_when_it_may_edit(req, &worktree);
         reply(first)
     });
     // The corrected reply still names the file the step left in the worktree.
-    w.account.next_turn_from(|req| {
-        append_when_it_may_edit(req);
+    let worktree = w.worktree.clone();
+    w.account.next_turn_from(move |req| {
+        append_when_it_may_edit(req, &worktree);
         reply(
             json!({"status": "done", "summary": "Changed", "files": [{"path": "work.log"}],
                    "for_approval": LOCAL_CANARY})
@@ -630,7 +632,7 @@ async fn a_repair_turn_edits_nothing_and_a_later_step_reads_the_corrected_local_
 
     let turns = w.account.requests();
     assert_eq!(turns.len(), 3, "the change, its repair, the next step");
-    let log = std::fs::read_to_string(turns[0].cwd.as_ref().unwrap().join("work.log")).unwrap();
+    let log = std::fs::read_to_string(w.worktree.join("work.log")).unwrap();
     assert_eq!(log, "worked\n", "the step's work was done once");
     assert_eq!(turns[1].allowed_tools, Some(vec!["Read".to_owned()]));
     assert!(
@@ -655,8 +657,9 @@ async fn a_local_field_that_never_fits_fails_the_step_and_sends_no_value() {
     let w = world().await;
     w.mock.set_catalog_flow(FLOW, change_then_tell(5));
     for _ in 0..2 {
-        w.account.next_turn_from(|req| {
-            append_when_it_may_edit(req);
+        let worktree = w.worktree.clone();
+        w.account.next_turn_from(move |req| {
+            append_when_it_may_edit(req, &worktree);
             reply(json!({"for_approval": LOCAL_CANARY}).to_string())
         });
     }
@@ -669,7 +672,7 @@ async fn a_local_field_that_never_fits_fails_the_step_and_sends_no_value() {
     assert_eq!(receipts[0]["notes"], "output_invalid");
     let turns = w.account.requests();
     assert_eq!(turns.len(), 2);
-    let log = std::fs::read_to_string(turns[0].cwd.as_ref().unwrap().join("work.log")).unwrap();
+    let log = std::fs::read_to_string(w.worktree.join("work.log")).unwrap();
     assert_eq!(log, "worked\n", "the step's work was done once");
     let wire = serde_json::to_string(&w.mock.request_bodies()).unwrap();
     assert!(

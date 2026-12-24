@@ -20,7 +20,7 @@ use tamma_workflows::issues::IssueRef;
 use tamma_workflows::triage_markers::{TriageChild, MAX_TRIAGE_CHILDREN};
 use zeroize::Zeroizing;
 
-use super::{turn_restriction_gap, DaemonExecutor, Delivery, TurnPermissions};
+use super::{turn_restriction_gap, DaemonExecutor, Delivery, TurnExtra, TurnPermissions};
 
 /// The governance action every tracker write of a triage run goes through.
 const TRIAGE_ACTION: &str = "agent-action:triage-issue";
