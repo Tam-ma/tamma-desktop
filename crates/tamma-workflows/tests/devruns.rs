@@ -221,6 +221,15 @@ fn get(wf: &Workflows, run: &str) -> Value {
     wf.devruns_get(json!({"run_id": run})).unwrap()
 }
 
+/// A run's closed values for an assert message: its status, stage and wait reason, never
+/// its documents or messages.
+fn run_codes(r: &Value) -> String {
+    format!(
+        "status={} stage={} wait={}",
+        r["status"], r["stage"], r["wait"]["reason_code"]
+    )
+}
+
 fn respond(wf: &Workflows, run: &str, choice: &str) -> Value {
     let r = get(wf, run);
     wf.devruns_respond(
@@ -2497,9 +2506,201 @@ fn on_tamma_ai_an_unconfirmed_red_edit_sends_the_step_s_own_hash() {
             .all(|s| !s.contains("red_edit_unconfirmed")),
         "the local fact is not sent"
     );
+    // The names the fault keeps stay on this computer: no receipt sent carries them.
+    assert!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .all(|s| !s.contains("README.md")),
+        "the fault's file names are not sent"
+    );
     let events = f.h.events_of("DEVRUN.REFUSAL.UNCONFIRMED");
     assert_eq!(events.len(), 1, "the fault is recorded on Tamma AI too");
     assert_eq!(events[0]["fileCount"], 1);
+}
+
+/// A run from an earlier build that kept no base commit, paused at green: the facts lose their
+/// base, as such a run's do. `green` is what the green turn after the pause writes.
+fn no_base_run_at_green(f: &Fx, wf: &Workflows, green: &[(&str, &str)]) -> String {
+    script_coding_design_red(&f.agent);
+    let pause = || tamma_workflows::ports::PortError::retryable("No account for this turn now.");
+    f.agent.fail(Kind::Coding, coding::GREEN, pause());
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        green,
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = start_coding(f, wf);
+    let _ = wf.devrun_drive(&id);
+    let db = state_db(f);
+    let text: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut stored: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        stored["base_oid"].is_string(),
+        "the run recorded a base at start"
+    );
+    stored["base_oid"] = Value::Null;
+    db.execute(
+        "UPDATE dev_run_data SET facts = ?1 WHERE run_id = ?2",
+        rusqlite::params![stored.to_string(), &id],
+    )
+    .unwrap();
+    id
+}
+
+fn commit_repo(repo: &Path, msg: &str) {
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(repo).args(["add", "-A"]).run().unwrap();
+    git.cmd(repo)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            msg,
+        ])
+        .run()
+        .unwrap();
+}
+
+fn head_of(repo: &Path) -> String {
+    tamma_git::Git::system()
+        .unwrap()
+        .cmd(repo)
+        .args(["rev-parse", "HEAD"])
+        .run()
+        .unwrap()
+        .text()
+}
+
+/// A run that kept no base commit, whose step changes a tracked test: Tamma cannot tell the
+/// change from the test as it was, so the run waits on the person with a choice that settles it
+/// (the commit checked out now becomes the base, and the step runs again) or Stop. It never
+/// loops on "Try again" and never reads a later HEAD for the base by itself.
+#[test]
+fn a_run_without_a_base_that_changes_a_tracked_test_asks_for_one() {
+    let f = fx();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(
+        f.repo.join("tests/old_test.rs"),
+        "#[test]\nfn old() { assert_eq!(1 + 1, 2); }\n",
+    )
+    .unwrap();
+    commit_repo(&f.repo, "base");
+    let wf = f.open();
+    let id = no_base_run_at_green(
+        &f,
+        &wf,
+        &[
+            (
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+            ("tests/old_test.rs", "#[test]\nfn old() {}\n"),
+        ],
+    );
+    let _ = wf.devrun_drive(&id);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{}", run_codes(&r));
+    assert_eq!(
+        r["wait"]["reason_code"],
+        "no_base_commit",
+        "{}",
+        run_codes(&r)
+    );
+    let choices: Vec<String> = r["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(choices, vec!["use_current_commit", coding::CHOICE_ABORT]);
+    // Nothing restored: there is no base to restore from.
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/old_test.rs")).unwrap(),
+        "#[test]\nfn old() {}\n"
+    );
+    let greens = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.kind == Kind::Coding && c.stage == coding::GREEN)
+            .count()
+    };
+    let before = greens();
+
+    respond(&wf, &id, "use_current_commit");
+    let r = get(&wf, &id);
+    assert!(r["wait"].is_null(), "{}", run_codes(&r));
+    let text: String = state_db(&f)
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        stored["base_oid"].as_str(),
+        Some(head_of(&f.repo).as_str()),
+        "the commit checked out now is the run's base"
+    );
+    let _ = wf.devrun_drive(&id);
+    assert!(greens() > before, "the step runs again against the base");
+    let r = get(&wf, &id);
+    assert_ne!(
+        r["wait"]["reason_code"],
+        "no_base_commit",
+        "{}",
+        run_codes(&r)
+    );
+}
+
+/// The no-base question is asked only where a tracked test changed: a step of such a run that
+/// changes only product code goes on.
+#[test]
+fn a_run_without_a_base_that_changes_only_product_code_is_not_asked() {
+    let f = fx();
+    let wf = f.open();
+    let id = no_base_run_at_green(
+        &f,
+        &wf,
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    let _ = wf.devrun_drive(&id);
+    let r = get(&wf, &id);
+    assert_ne!(
+        r["wait"]["reason_code"],
+        "no_base_commit",
+        "{}",
+        run_codes(&r)
+    );
+    assert!(
+        f.agent
+            .calls()
+            .iter()
+            .any(|c| c.kind == Kind::Coding && c.stage == coding::REFACTOR),
+        "the run went past green: {}",
+        run_codes(&r)
+    );
 }
 
 /// The 0.1.70 benchmark's layout (`cod-01a2a395`) on Tamma AI: tracked tests that read a data
@@ -2573,11 +2774,14 @@ fn on_tamma_ai_the_benchmark_layout_sends_green_red_s_own_hash() {
     for i in 1..=17 {
         new_test.push_str(&format!("test('ac{i}_moves_a_booking', () => {{}});\n"));
     }
+    // Red also adds a failing test to a tracked test file, as the benchmark's did: a base file
+    // touched, so red's base discovery guards the data file the tracked tests read.
+    let smoke = format!("{}test('ac18_moves_a_booking', () => {{}});\n", tracked(5));
     f.agent.on_with_files(
         Kind::Coding,
         coding::RED,
-        json!({"status": "succeeded", "fail_reason": "assertion", "document": "17 failing tests.", "checks": ok_checks_coding(coding::RED)}),
-        &[("test/move.test.js", &new_test)],
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "18 failing tests.", "checks": ok_checks_coding(coding::RED)}),
+        &[("test/move.test.js", &new_test), ("test/smoke.test.js", &smoke)],
     );
     f.agent.on_with_files(
         Kind::Coding,
@@ -2598,13 +2802,16 @@ fn on_tamma_ai_the_benchmark_layout_sends_green_red_s_own_hash() {
         .push(0, "test result: ok. 23 passed; 0 failed; 0 ignored");
     let failing: String = (1..=17)
         .map(|i| format!("    move::ac{i}_moves_a_booking\n"))
+        .chain(std::iter::once(
+            "    smoke::ac18_moves_a_booking\n".to_owned(),
+        ))
         .collect();
     f.runner.push(
         1,
-        &format!("failures:\n{failing}\ntest result: FAILED. 23 passed; 17 failed; 0 ignored"),
+        &format!("failures:\n{failing}\ntest result: FAILED. 23 passed; 18 failed; 0 ignored"),
     );
     f.runner
-        .push(0, "test result: ok. 40 passed; 0 failed; 0 ignored");
+        .push(0, "test result: ok. 41 passed; 0 failed; 0 ignored");
     let id = start_coding(&f, &wf);
     let _ = wf.devrun_drive(&id);
     assert_eq!(get(&wf, &id)["engine"], "brain");
@@ -2625,18 +2832,17 @@ fn on_tamma_ai_the_benchmark_layout_sends_green_red_s_own_hash() {
             .filter_map(|e| e.as_str().or_else(|| e[0].as_str()).map(str::to_owned))
             .collect()
     };
-    // Green's change to tracked source runs base discovery, which reaches the data file the
-    // tracked tests read; the guarded list stays the one red recorded, so it is not wider.
     assert!(
-        names(&facts["tracked_test_files"])
+        names(&facts["guarded_test_files"])
             .iter()
             .any(|p| p == "data/rooms.json"),
-        "base discovery reaches the data file"
+        "base discovery guards the data file"
     );
-    assert_eq!(
-        names(&facts["guarded_test_files"]),
-        names(&facts["red_snapshots"][0]["files"]),
-        "one list: green's is red's record"
+    assert!(
+        names(&facts["red_snapshots"][0]["files"])
+            .iter()
+            .any(|p| p == "data/rooms.json"),
+        "red's record has it too"
     );
 
     let receipts: Vec<Value> = sent
@@ -5095,7 +5301,7 @@ fn a_revision_without_new_tests_keeps_the_existing_tests_unchanged() {
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["status"], "completed", "{}", run_codes(&r));
     // A revision that writes no new tests is not refused for it (gridcalc-sort v0.1.54: the
     // card counted "no new tests" as a refusal the policy never made), and the card is told
     // it is a revision, so it does not read 0 tests written as a test-first result.
@@ -9431,7 +9637,7 @@ fn requested_behaviour_change_updates_existing_test_via_red_review_and_records_a
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["status"], "completed", "{}", run_codes(&r));
     assert_eq!(
         std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
         UPDATED_ICS,
@@ -12090,8 +12296,10 @@ fn monorepo_nested_node_modules_are_copied_into_base_verify_scratch() {
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
     assert_eq!(
-        r["status"], "completed",
-        "monorepo nested node_modules must be available in base-verify scratch: {r}"
+        r["status"],
+        "completed",
+        "monorepo nested node_modules must be available in base-verify scratch: {}",
+        run_codes(&r)
     );
     assert_eq!(
         std::fs::read_to_string(repo.join("packages/sub/tests/ics.test.js")).unwrap(),

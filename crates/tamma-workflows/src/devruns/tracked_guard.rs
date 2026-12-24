@@ -137,6 +137,9 @@ pub(crate) enum TrackedGuardError {
 /// Result of passing the cheap filter + per-test citation gate for tracked test/helper edits.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValidatedTrackedEdits {
+    /// The run's base commit these edits were told against: base verification runs on it and
+    /// a refused edit is restored from it.
+    pub base: String,
     pub changed_files: Vec<String>,
     /// Pre-existing tests that were altered (not pure additive strengthening) and MUST fail
     /// when run against the `base` implementation.
@@ -3349,7 +3352,7 @@ pub(crate) fn validate_assertion_decisions(
 }
 
 /// Validates ALL edits to pre-existing tracked tests and tracked test helpers against the pre-run
-/// baseline (`facts.base_tracked_snapshot`, falling back to `base_oid`).
+/// baseline (`facts.base_tracked_snapshot`, falling back to `base`, the run's base commit).
 ///
 /// Returns `Ok(ValidatedTrackedEdits)` when cheap filter + citation pass (with
 /// `needs_base_verification()` set whenever any altered test/helper must be proven to fail on
@@ -3360,17 +3363,11 @@ pub(crate) fn validate_assertion_decisions(
 pub(crate) fn validate_tracked_test_changes(
     git: Option<&tamma_git::Git>,
     root: &Path,
+    base: &str,
     facts: &Facts,
     reason: Option<&str>,
     requirements_corpus: &str,
 ) -> std::result::Result<ValidatedTrackedEdits, TrackedGuardError> {
-    // No base commit: the tests as they were cannot be told. HEAD is no stand-in, since the
-    // run may have committed its own edit there, so the check cannot run.
-    let Some(base) = facts.base_oid.as_deref() else {
-        return Err(TrackedGuardError::Unavailable(
-            "the run has no base commit".into(),
-        ));
-    };
     let tracked_paths: Vec<String> = if !facts.tracked_test_files.is_empty() {
         facts.tracked_test_files.clone()
     } else {
@@ -3385,7 +3382,10 @@ pub(crate) fn validate_tracked_test_changes(
         .0
     };
     if tracked_paths.is_empty() {
-        return Ok(ValidatedTrackedEdits::default());
+        return Ok(ValidatedTrackedEdits {
+            base: base.to_owned(),
+            ..ValidatedTrackedEdits::default()
+        });
     }
 
     let edits = find_base_tracked_edits(
@@ -3398,7 +3398,10 @@ pub(crate) fn validate_tracked_test_changes(
     )
     .map_err(TrackedGuardError::Unavailable)?;
     if edits.is_empty() {
-        return Ok(ValidatedTrackedEdits::default());
+        return Ok(ValidatedTrackedEdits {
+            base: base.to_owned(),
+            ..ValidatedTrackedEdits::default()
+        });
     }
 
     let changed_files: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
@@ -3422,6 +3425,7 @@ pub(crate) fn validate_tracked_test_changes(
     });
     if all_pure_strengthening && reason.map(str::trim).is_some_and(|r| !r.is_empty()) {
         return Ok(ValidatedTrackedEdits {
+            base: base.to_owned(),
             changed_files,
             altered_tests_needing_base_fail: Vec::new(),
             helper_or_shared_needs_base_fail: false,
@@ -3543,6 +3547,7 @@ pub(crate) fn validate_tracked_test_changes(
     }
 
     Ok(ValidatedTrackedEdits {
+        base: base.to_owned(),
         changed_files,
         altered_tests_needing_base_fail,
         helper_or_shared_needs_base_fail,

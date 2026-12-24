@@ -692,6 +692,10 @@ pub struct Facts {
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]
     pub base_verify_escalation: Option<String>,
+    /// Transient: the step changed tests (these files) of a run that kept no base commit (one
+    /// started by an earlier build), so the change cannot be told from the tests as they were.
+    #[serde(skip)]
+    pub no_base_commit: Option<Vec<String>>,
     /// Persistent restore journal written to the run store BEFORE in-place base verification
     /// swaps working-tree files to their `base` versions. Cleared once restored; if the process
     /// crashes or is cancelled mid-verification, the next drive/cancel replays it first.
