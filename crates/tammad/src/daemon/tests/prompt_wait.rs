@@ -530,10 +530,15 @@ async fn a_planning_run_waits_in_the_real_threads_and_goes_on_when_the_daemon_pu
     let daemon = crate::start(config).await.unwrap();
     let wf = daemon.state.workflows.as_ref().unwrap().clone();
     let threads = daemon.state.threads.as_ref().unwrap().clone();
-    until("the index came, its own prompt still downloading", || {
-        let p = threads.store_prompts();
-        p.seq.is_some() && p.downloading.contains(&own)
-    })
+    // The index is published in the middle of the first check, which then tries the prompt
+    // files: the link is said only at its end, so the file is put in the store after that.
+    until(
+        "the first check ended, its prompt still downloading",
+        || {
+            let p = threads.store_prompts();
+            p.seq.is_some() && p.downloading.contains(&own) && wf.prompt_store_link().is_some()
+        },
+    )
     .await;
     // The file is in the store now: only a check started by the run's wait brings it (the
     // next one by the clock is a minute or more away).

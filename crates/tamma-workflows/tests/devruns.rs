@@ -15892,3 +15892,39 @@ fn a_cycle_stopped_while_its_coding_child_waits_leaves_nothing_to_drive() {
         assert_eq!(child_run(&wf, remote)["status"], "cancelled");
     }
 }
+
+/// A coding stage whose role prompt is still downloading waits before it does anything: red's
+/// test baseline does not run until its prompt came, and then runs once, before red's turn.
+#[test]
+fn a_stage_waiting_for_its_prompt_runs_no_test_baseline_before_it() {
+    let f = fx();
+    let wf = f.open();
+    let store = DownloadingStore::install(&wf, &["tester/write-tests"]);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert!(wf.waits_for_prompts(), "red waits for its prompt");
+    let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
+    assert_eq!(stages, [coding::DESIGN]);
+    assert!(
+        f.runner.calls.lock().unwrap().is_empty(),
+        "no test baseline before the stage's prompt came"
+    );
+
+    store.arrive(&wf, &["tester/write-tests"]);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "completed");
+    let calls = f.agent.calls();
+    assert_eq!(calls[1].stage, coding::RED);
+    // The baseline (PASS4) then red's own run (RED2): the baseline ran once.
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["summary"]["tests_written"], 2, "{run}");
+}
