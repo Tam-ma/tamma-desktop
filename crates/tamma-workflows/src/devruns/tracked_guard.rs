@@ -325,11 +325,28 @@ pub(crate) fn snapshot_baseline_files(
     root: &Path,
     paths: &[String],
 ) -> (Vec<(String, Option<String>)>, bool) {
+    let (out, unreadable) = snapshot_baseline_files_listing(git, root, paths);
+    (out, !unreadable.is_empty())
+}
+
+/// [`snapshot_baseline_files`], with the paths that could not be kept in place of the flag. A
+/// path under something that is not a folder (a tracked folder the person replaced with a file
+/// or a symbolic link) is missing, not unreadable: nothing can be there, and nothing is ever read
+/// or written through it ([`trusted::contained_file`] refuses it).
+pub(crate) fn snapshot_baseline_files_listing(
+    git: &tamma_git::Git,
+    root: &Path,
+    paths: &[String],
+) -> (Vec<(String, Option<String>)>, Vec<String>) {
     let mut out = Vec::with_capacity(paths.len());
-    let mut incomplete = false;
+    let mut unreadable = Vec::new();
     for path in paths {
         let Some(full) = trusted::contained_file(root, path) else {
-            incomplete = true;
+            if trusted::under_a_non_folder(root, path) {
+                out.push((path.clone(), None));
+            } else {
+                unreadable.push(path.clone());
+            }
             continue;
         };
         match std::fs::symlink_metadata(&full) {
@@ -344,7 +361,7 @@ pub(crate) fn snapshot_baseline_files(
                     ));
                 }
                 Err(_) => {
-                    incomplete = true;
+                    unreadable.push(path.clone());
                 }
             },
             Ok(meta) if meta.is_file() => {
@@ -358,13 +375,13 @@ pub(crate) fn snapshot_baseline_files(
                     Some(o) => {
                         let oid = String::from_utf8_lossy(&o.stdout).trim().to_owned();
                         if oid.is_empty() {
-                            incomplete = true;
+                            unreadable.push(path.clone());
                         } else {
                             out.push((path.clone(), Some(oid)));
                         }
                     }
                     None => {
-                        incomplete = true;
+                        unreadable.push(path.clone());
                     }
                 }
             }
@@ -373,11 +390,11 @@ pub(crate) fn snapshot_baseline_files(
                 out.push((path.clone(), None));
             }
             Err(_) => {
-                incomplete = true;
+                unreadable.push(path.clone());
             }
         }
     }
-    (out, incomplete)
+    (out, unreadable)
 }
 
 /// Reads the baseline entry for `path`, preferring the pre-run working-tree snapshot (`snapshot`)
@@ -1938,8 +1955,11 @@ fn replace_exact_block(haystack: &str, base_block: &str, now_block: &str) -> Opt
 }
 
 /// Finds all base-tracked test files or tracked test helpers whose pre-existing tests, shared
-/// scaffolding, or helper code differ from the pre-run baseline (`snapshot`, falling back to
-/// `base` only when `!snapshot_incomplete`), using ONE batched `git cat-file --batch` call.
+/// scaffolding, or helper code differ from the pre-run baseline (`snapshot`, else `base`), using
+/// ONE batched `git cat-file --batch` call. With `snapshot_incomplete`, a file the snapshot does
+/// not hold may have been changed before the run: one that is as at `base` is unchanged either
+/// way, and one that differs is an `Err` (its state before the run cannot be told), never
+/// skipped.
 /// Symlinks whose target is unchanged are preserved without false diffs; symlinks overwritten
 /// with regular files or changed targets ARE reported so they can be restored as symlinks.
 pub(crate) fn find_base_tracked_edits(
@@ -1966,6 +1986,8 @@ pub(crate) fn find_base_tracked_edits(
     let mut specs = Vec::new();
     let mut expected_file_blobs: BTreeSet<String> = BTreeSet::new();
     let mut symlink_baselines: BTreeMap<String, String> = BTreeMap::new();
+    // Compared with `base` though the incomplete snapshot may have missed them.
+    let mut unknown_before: BTreeSet<&str> = BTreeSet::new();
     for path in tracked_paths {
         if let Some(snap_val) = snap_map.get(path.as_str()) {
             match snap_val {
@@ -1979,7 +2001,10 @@ pub(crate) fn find_base_tracked_edits(
                 }
                 None => {}
             }
-        } else if !snapshot_incomplete {
+        } else {
+            if snapshot_incomplete {
+                unknown_before.insert(path.as_str());
+            }
             if let Some((mode, oid)) = base_tree.get(path) {
                 if mode == "120000" {
                     specs.push((format!("__sym__:{path}"), oid.clone()));
@@ -2034,6 +2059,15 @@ pub(crate) fn find_base_tracked_edits(
         if diff.is_existing_modified() {
             edits.push(diff);
         }
+    }
+    if let Some(e) = edits
+        .iter()
+        .find(|e| unknown_before.contains(e.path.as_str()))
+    {
+        return Err(format!(
+            "the record of the files before the run is incomplete, so Tamma cannot tell whether `{}` was changed before the run",
+            e.path
+        ));
     }
     Ok(edits)
 }

@@ -42,6 +42,12 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
   - In a checkout Tamma's guarded git read refuses (partial clone, own hook settings, grafts, a work tree elsewhere), every editing turn failed `floor_unavailable`. The flow's change list now falls back to plain `git status` plus `git diff --name-only <base> HEAD`, as before, and still fails closed if that fails.
   - The copies' ids were told only in the project's thread, which a run may not write to. The step's note names them too, and a symbolic link by its target.
   - A failed `git status` at the start recorded an empty baseline as complete. The record is now incomplete, so the guard cannot run.
+  - The flow's fallback listing is `git status`, as main had, plus `git diff --name-only <base> HEAD`, which is new: it finds a new test committed in the turn.
+
+- Its re-check at cdeda49f1 found that the incomplete record could turn the native guard off: red's own record only replaced it on a dirty tree, and `find_base_tracked_edits` skips every file an incomplete record does not hold. Red's record (and the direct-fix one) now always replaces it, and red stops if its own record is incomplete. A long refusal clips only the edits' summary, never the copies' ids.
+- Its next check at a1303398c found the same hole one step later: a `git status` that failed at red's record (or a one-session run's, or a direct fix's) left the guard off for green, and the new stop could not be recovered from. Now the step stops before its model with nothing saved, so "Try again" records afresh, and `find_base_tracked_edits` refuses (never skips) an edit to a test an incomplete record does not hold.
+- After merging #1138, Stop on `base_verification_unavailable` no longer ended the run: that card is a stop made on this computer, but its answer went to the coding policy, which held no such wait. It is now in the driver's person-only stop lists, so Stop ends the run here.
+- Its final check at ceec1e39d found that "Try again" on that card stalled a Tamma AI run: the retry was sent to Tamma AI as an answer, but Tamma AI holds the step, not a wait. "Try again" now runs the step again on this computer, as it does after a command could not run. It also found that a tracked folder replaced with a link left every record incomplete (now: the files under it are missing), that a long note could cut the copies' ids (now the list of files put back shortens first), and that the existing-test check skipped an incomplete record when no test was listed. The card now names the files it could not read and says the step has not started. A direct fix that records again before each green is #1198.
 
 ## What we learned
 - Putting a whole file back to undo a test edit also undoes the product code beside the test. Restore only what the refusal is about, or leave the file and keep refusing.
@@ -55,9 +61,12 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - A guard that skips what it cannot read is a guard that is off. Fail closed.
 - A stricter way to read git that refuses some checkouts needs the old way as its fallback. Otherwise those checkouts fail every check, for good.
 - A note the person needs belongs in the step's own record, not only in a channel the run may not write to.
+- A stop that saves half its work can't be retried. Save nothing, so "Try again" starts clean.
+- A stop raised on this computer must be answered on this computer. Tamma AI never held that wait, so an answer sent to it goes nowhere.
 
 ## Open
 - Runs on Tamma AI are not covered: #1176.
+- A direct fix records again before each green until discovery is done: #1198.
 - The staged and one-session paths list what changed from `git status`, so a weakened test that is already committed is not seen there: #1177.
 - A flow run compares with its base commit, so if the person merges main into the worktree by hand mid-run, or `worktree.integrate` or `thread.merge_back` brings other commits into a running run's checkout, other people's changes to existing tests are refused and put back (a copy of each is kept in git first). No run on this computer syncs mid-run on its own: `sync_branch` runs only in Tamma AI delivery. #1177 fixes this with the synced base #1176 records (`effective_base`).
 - `approve_red_edit` followed by a `verify_gate` on Tamma AI has no test of its own; it records its approval the same way red_review does, which is tested.
@@ -65,3 +74,4 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - If Tamma restarts in the middle of a read-only step's turn, what the turn wrote is not checked as a read-only step's edit after the restart. Filed separately, with the two builders of the no-base stop.
 - The snapshot's copies are unreferenced git objects. A `git gc --prune=now` mid-run would leave every check `floor_unavailable`.
 - Verify's new-test proof runs a base checkout on every verify that has new tests, cache hit or not. It could be cached by worktree fingerprint later.
+- A flow run records only at its start: if one changed file could not be kept then, its editing checks cannot run for the rest of the run (`floor_unavailable`).

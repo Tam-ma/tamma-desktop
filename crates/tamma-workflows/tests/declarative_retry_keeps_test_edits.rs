@@ -867,6 +867,27 @@ fn new_tests_that_pass_on_base_are_caught_after_a_commit_step() {
     assert_eq!(ran.turns, 4);
 }
 
+/// #1158 re-review F3: where the guarded read is refused, a new test the step committed is
+/// found by the fallback's `git diff --name-only <base> HEAD` (`git status` shows nothing):
+/// it passes on the base too, so it never reaches done.
+#[test]
+fn where_the_guarded_read_is_refused_committed_new_tests_that_pass_on_base_are_caught() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            adds: Some((NEW_TEST_FILE, NEW_TEST)),
+            commit: true,
+            names_a_hook: true,
+            ..Turns::default()
+        },
+    );
+    assert_ne!(ran.status, "completed", "{}", ran.view);
+    assert_asks_the_person(&ran, "max_rounds");
+    let notes = ran.facts_at_end["notes"].as_str().unwrap_or_default();
+    assert!(notes.contains("already pass on base"), "{notes}");
+}
+
 /// A run an earlier version started never takes its base from HEAD (the run may have
 /// committed there): with no base commit recorded it can only be stopped.
 #[test]
