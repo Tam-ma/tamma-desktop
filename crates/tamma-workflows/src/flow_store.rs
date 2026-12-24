@@ -378,6 +378,8 @@ pub struct Skipped {
     pub version: FlowVersion,
     pub sha256: String,
     pub reason: String,
+    /// Its `min_desktop` names a newer Tamma: the version is not meant for this app.
+    pub for_newer_app: bool,
 }
 
 /// What the saved index and files give now.
@@ -701,11 +703,16 @@ impl FlowStore {
                 },
                 None => continue,
             };
+            let for_newer_app = matches!(
+                listed.min_desktop,
+                Some(MinDesktop::Version(min_ver)) if min_ver > self.app_version
+            );
             out.skipped.push(Skipped {
                 id: id.to_owned(),
                 version: *version,
                 sha256: listed.sha256.clone(),
                 reason,
+                for_newer_app,
             });
         }
 
@@ -717,11 +724,13 @@ impl FlowStore {
             }
             match try_version(*version, listed, out) {
                 TryResult::Done => return,
+                // Only versions without `min_desktop` come here.
                 TryResult::Skip(reason) => out.skipped.push(Skipped {
                     id: id.to_owned(),
                     version: *version,
                     sha256: listed.sha256.clone(),
                     reason,
+                    for_newer_app: false,
                 }),
             }
         }
@@ -887,8 +896,8 @@ pub enum Notice {
 }
 
 impl Notice {
-    /// The mailbox kind of the message.
-    fn kind(self) -> &'static str {
+    /// The mailbox kind of the message, also its code.
+    pub fn kind(self) -> &'static str {
         match self {
             Notice::Missing => "flows.missing",
             Notice::Unusable => "flows.unusable",
