@@ -515,6 +515,16 @@ enum NotTaken {
 }
 
 impl NotTaken {
+    /// The thread's route and `reply_kind` for it: a closed code, never text. None of them is a
+    /// reply on how to answer the approval ([`crate::orc::asks::HOW_TO_ANSWER`]).
+    fn code(self) -> &'static str {
+        match self {
+            NotTaken::NotFirst => "not_first",
+            NotTaken::NotShown => "not_shown",
+            NotTaken::Other => "not_taken",
+        }
+    }
+
     /// The reply, in the language of the person's `text`.
     fn reply(self, text: &str) -> &'static str {
         let arabic = crate::orc::asks::reads_arabic(text);
@@ -3888,7 +3898,7 @@ impl Workflows {
                     },
                     "not_exact",
                 )),
-                Plan::NotTaken(why) => Ok((why.reply(text), "not_first")),
+                Plan::NotTaken(why) => Ok((why.reply(text), why.code())),
                 Plan::Which => Ok((ROUTE_QUESTION_TAMMA, "ask")),
                 Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };
@@ -3898,7 +3908,10 @@ impl Workflows {
                 Ok((reply, name)) => (reply, name, name),
                 Err(_) => (ROUTE_QUESTION, "ask", "ask_after_failed_answer"),
             };
-            answered = !matches!(name, "ask" | "not_exact" | "not_first");
+            answered = !matches!(
+                name,
+                "ask" | "not_exact" | "not_first" | "not_shown" | "not_taken"
+            );
             (reply.to_owned(), name, kind)
         };
         let now = self.now();

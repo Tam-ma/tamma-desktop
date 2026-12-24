@@ -2753,7 +2753,8 @@ fn an_approval_in_the_thread_while_another_run_waits_on_the_person_approves_noth
     );
     let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED").len();
     let r = person_says_on(&wf, &thread, "approve");
-    assert_eq!(r["requirements"]["route"], "not_first");
+    // Two decisions open: the thread says so by its code (#1109 re-review F), not "not first".
+    assert_eq!(r["requirements"]["route"], "not_taken");
     let at = get(&wf, &run);
     assert_eq!(at["status"], "active");
     assert_eq!(at["waiting_for_you"], true, "the card stays");
@@ -2781,7 +2782,7 @@ fn an_approval_in_the_thread_with_no_open_wait_approves_nothing() {
     .unwrap();
     drop(db);
     let r = person_says_on(&wf, &thread, "approve");
-    assert_eq!(r["requirements"]["route"], "not_first");
+    assert_eq!(r["requirements"]["route"], "not_taken");
     assert_eq!(get(&wf, &run)["status"], "active");
 }
 
@@ -2791,7 +2792,7 @@ fn an_approval_in_the_thread_with_no_open_wait_approves_nothing() {
 /// check is never skipped), approve nothing and leave the card.
 #[test]
 fn an_approval_in_the_thread_is_told_the_reason_it_was_not_taken() {
-    let not_taken = |setup: &str| {
+    let not_taken = |setup: &str, route: &str| {
         let h = Harness::new();
         let model = Model::new();
         let wf = open(&h, &model, None, 3);
@@ -2801,9 +2802,20 @@ fn an_approval_in_the_thread_is_told_the_reason_it_was_not_taken() {
         db.execute(setup, [&run]).unwrap();
         drop(db);
         let r = person_says_on(&wf, &thread, "approve");
-        assert_eq!(r["requirements"]["route"], "not_first", "setup {setup}");
+        // The route and the reply's `reply_kind` are the refusal's own code (#1109 re-review F).
+        assert_eq!(r["requirements"]["route"], route, "case={route}");
         let at = get(&wf, &run);
-        assert_eq!(at["status"], "active", "setup {setup}");
+        assert_eq!(at["status"], "active", "case={route}");
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let kind: String = db
+            .query_row(
+                "SELECT json_extract(body, '$.reply_kind') FROM orc_messages
+                 WHERE message_id = ?1",
+                [r["reply_id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, route, "case={route} reply_kind");
         assert_eq!(at["waiting_for_you"], true, "the card stays");
         r["reply"].as_str().unwrap().to_owned()
     };
@@ -2811,6 +2823,7 @@ fn an_approval_in_the_thread_is_told_the_reason_it_was_not_taken() {
     let reply = not_taken(
         "DELETE FROM receipts WHERE scope = 'inputs.kept.orc.wait_shown'
          AND command_id = 'requirements:' || ?1",
+        "not_shown",
     );
     assert!(
         reply.contains("were not posted in this chat"),
@@ -2818,9 +2831,45 @@ fn an_approval_in_the_thread_is_told_the_reason_it_was_not_taken() {
     );
     assert!(!reply.contains("more was said"), "case=not_shown");
     // No document: the word cannot name the version it approves.
-    let reply = not_taken("UPDATE requirements_data SET document = NULL WHERE run_id = ?1");
+    let reply = not_taken(
+        "UPDATE requirements_data SET document = NULL WHERE run_id = ?1",
+        "not_taken",
+    );
     assert!(reply.contains("as they are now"), "case=no_document");
     assert!(!reply.contains("more was said"), "case=no_document");
+}
+
+/// Fable #1109 re-review, B: a run that Tamma's `workflow.start` call starts shows its approval
+/// during that call, and the tool result names the workflow under `result`. That turn's
+/// closing words ("Started …", no question) are the showing turn's own, so the person's
+/// "approve" right after them, passed on, approves the document.
+#[test]
+fn a_run_started_by_the_turn_lets_its_closing_words_stand_before_the_persons_approval() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 50);
+    tamma_says(&h, "Started the invoice export.", vec![start_work()]);
+    let r = person_says(&wf, "Let people export invoices");
+    let started = r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "workflow.start")
+        .cloned()
+        .expect("a workflow.start result");
+    assert_eq!(started["status"], "completed", "code {}", started["code"]);
+    let work = started["result"]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let at = get(&wf, &run);
+    assert_eq!(at["stage"], "approve", "case=waits_for_approval");
+    assert_eq!(at["waiting_for_you"], true, "case=with_the_person");
+    let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
+    assert_eq!(result["status"], "completed", "{}", brief(&result));
+    assert_eq!(get(&wf, &run)["status"], "completed", "case=approved");
 }
 
 /// A run in its own sub-thread that waits for the person's approval of its document. The
@@ -9033,6 +9082,10 @@ enum RoundBy {
     WholeRound,
     /// The person in chat; the Orchestrator passes the reply on with its reading of it.
     Relayed,
+    /// The person on the card, the round then stored without who gave it (as kept before
+    /// rounds said so). Only with points that repeat the questions' own text: a link is read
+    /// when the document is written, and a legacy round had no author then either.
+    Unrecorded,
 }
 
 /// The s1 roombook run up to the open-points card: the person answers the round (`answer` for
@@ -9114,6 +9167,43 @@ fn roombook_open_points_written(
             "openPoints": open_points
         }),
     );
+    // Sent back when a linked point's question has the person's own answer (`linked_open_points`):
+    // the writer states those decisions under assumptions, naming the question, and keeps the
+    // rest open. Unused when nothing is sent back.
+    if !echo {
+        let theirs = |id: &str| matches!(by, RoundBy::Card) && answer(id).is_some();
+        let mut decided = Vec::new();
+        let mut still_open = Vec::new();
+        for (point, id, chose) in [
+            (moved, "r1q5", "It keeps its moved time"),
+            (
+                london,
+                "r1q2",
+                "Any booking that crosses midnight is allowed",
+            ),
+        ] {
+            if theirs(id) {
+                decided.push(
+                    json!({"about": point, "chose": chose, "keeps_existing": false,
+                    "changes": "Bookings that cross midnight are no longer refused",
+                    "why": "The person left it to Tamma", "ask_id": id}),
+                );
+            } else {
+                still_open.push(json!({"point": point, "restates": id, "description": point}));
+            }
+        }
+        model.push(
+            "write",
+            json!({
+                "issueId": "local",
+                "summary": "Move a room booking or a recurring series.",
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking or a series can be moved.", "asks": asks}],
+                "outOfScope": [],
+                "assumptions": decided,
+                "openPoints": still_open
+            }),
+        );
+    }
     let (work, run) = start(
         &wf,
         "Let people move a booking instead of cancelling and re-booking, recurring meetings included. Fix the London room, our 24-hour night desk: bookings that cross midnight are refused.",
@@ -9154,7 +9244,7 @@ fn roombook_open_points_written(
         tamma_says(&h, "Passed on.", vec![]);
     };
     match by {
-        RoundBy::Card => {
+        RoundBy::Card | RoundBy::Unrecorded => {
             wf.requirements_respond(
                 json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
                 "local:test",
@@ -9203,6 +9293,29 @@ fn roombook_open_points_written(
             assert!(model.last_prompt("incorporate").contains(LEFT_TO_TAMMA));
         }
     }
+    if by == RoundBy::Unrecorded {
+        assert!(
+            echo,
+            "a legacy round with links is not a state any run reaches"
+        );
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let rounds: String = db
+            .query_row(
+                "SELECT answers FROM requirements_data WHERE run_id = ?1",
+                [&run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut rounds: Value = serde_json::from_str(&rounds).unwrap();
+        for round in rounds.as_array_mut().unwrap() {
+            round.as_object_mut().unwrap().remove("by");
+        }
+        db.execute(
+            "UPDATE requirements_data SET answers = ?2 WHERE run_id = ?1",
+            rusqlite::params![run, rounds.to_string()],
+        )
+        .unwrap();
+    }
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve");
     // The person sees the points as written, without the link.
@@ -9223,8 +9336,10 @@ fn roombook_open_points_written(
 /// Bench run s1 (orch-claude-opus-5): the person answered round questions r1q5 and r1q2 with
 /// "No preference … Use your judgment", the draft turned both into open points, the person
 /// approved the requirements, and an "Open points in the requirements" card asked both again
-/// (13:25:08). An open point that restates a round question names its id (`restates`); the
-/// person's own answer to that question settles it, so approving never opens a second card.
+/// (13:25:08). An open point that restates a round question names its id (`restates`). The
+/// person's own answer to that question does not settle it: the write goes back for Tamma's
+/// concrete decision, stated as its assumption with the answer it rests on, which the person
+/// approves on the card; approving never opens a second card.
 #[test]
 fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_again() {
     let card = roombook_open_points_after_card_approval(|id| {
@@ -9240,8 +9355,8 @@ fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_agai
     );
 }
 
-/// A link settles a point only with the person's own answer to its question: a question they
-/// skipped leaves its point open, and the card asks it (once).
+/// A link leads to Tamma's decision only from the person's own answer to its question: a
+/// question they skipped leaves its point open, and the card asks it (once).
 #[test]
 fn a_linked_open_point_whose_question_the_person_skipped_is_still_asked() {
     let card = roombook_open_points_after_card_approval(|id| match id {
@@ -9279,9 +9394,9 @@ fn asks_both_linked_points(card: &Value) {
     );
 }
 
-/// #1109 review: a link settles a point only with the person's own answer to its question on
-/// the card. Answers the Orchestrator gave by itself, or a note for the whole round, settle no
-/// linked point: the card asks both.
+/// #1109 review: a link leads to Tamma's decision only from the person's own answer to its
+/// question on the card. Answers the Orchestrator gave by itself, or a note for the whole round,
+/// leave the linked points open: the card asks both.
 #[test]
 fn linked_open_points_stay_open_after_answers_that_are_not_the_persons_own() {
     let left = |_: &str| Some(LEFT_TO_TAMMA);
@@ -9302,8 +9417,8 @@ fn a_chat_reply_passed_on_settles_no_linked_open_point() {
 
 /// #1109 review (Fable, MEDIUM 4): an open point written as a question's own text, with no
 /// `restates`, is settled by text only by the person's own answer to that question on the card.
-/// The Orchestrator's answers, a note for the whole round, or its reading of a chat reply settle
-/// nothing: the card asks both points.
+/// The Orchestrator's answers, a note for the whole round, its reading of a chat reply, or a
+/// round that does not say who gave it (`by_person`), settle nothing: the card asks both points.
 #[test]
 fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answer() {
     let left = |_: &str| Some(LEFT_TO_TAMMA);
@@ -9311,7 +9426,12 @@ fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answ
         roombook_open_points_written(RoundBy::Card, left, true),
         Value::Null
     );
-    for by in [RoundBy::Orchestrator, RoundBy::WholeRound, RoundBy::Relayed] {
+    for by in [
+        RoundBy::Orchestrator,
+        RoundBy::WholeRound,
+        RoundBy::Relayed,
+        RoundBy::Unrecorded,
+    ] {
         let card = roombook_open_points_written(by, left, true);
         let questions: Vec<&str> = card["subject"]["questions"]
             .as_array()
@@ -9334,7 +9454,8 @@ fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answ
 /// as open points 1–3 without naming them, and the open-points card asked them again. The
 /// questions, answers and points are the run's, word for word. With `linked` the writer names
 /// each reworded point's question (`restates`, the write step's output shape since #1109): the
-/// person's card answers settle them, and the card asks only the new point. Without it (what
+/// write goes back, the writer states Tamma's decisions from the person's card answers as its
+/// assumptions, and the card asks only the new point. Without it (what
 /// 0.1.70's writer gave) the reworded points are still asked: a link is the only way a
 /// rewording is known to repeat a question.
 fn moved_meeting_open_points(linked: bool) -> Vec<String> {
@@ -9383,6 +9504,30 @@ fn moved_meeting_open_points(linked: bool) -> Vec<String> {
             "openPoints": open_points
         }),
     );
+    if linked {
+        // Sent back (`linked_open_points`): the decisions from the person's card answers go
+        // under assumptions, naming their questions; the unlinked point stays open.
+        let decide = |point: &str, id: &str, chose: &str| {
+            json!({"about": point, "chose": chose, "keeps_existing": true,
+                "why": "The person left it to Tamma", "ask_id": id})
+        };
+        model.push(
+            "write",
+            json!({
+                "issueId": "local",
+                "summary": "Move a booking to another time, day or room, recurring meetings included.",
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking or a series can be moved.", "asks": asks}],
+                "outOfScope": [],
+                "assumptions": [
+                    "A move keeps the booking's identity (its id and feed UID) and increases SEQUENCE.",
+                    decide(length, "r1q4", "Same elapsed (UTC) time"),
+                    decide(moved, "r1q5", "It shifts from its current time"),
+                    decide(london, "r1q3", "Only an end of exactly 00:00 is allowed"),
+                ],
+                "openPoints": [room]
+            }),
+        );
+    }
     let (work, run) = start(
         &wf,
         "Move a booking instead of cancelling and re-booking, recurring meetings included. A moved meeting keeps its length. Fix the London room, our 24-hour night desk.",
@@ -9423,7 +9568,7 @@ fn moved_meeting_open_points(linked: bool) -> Vec<String> {
 }
 
 #[test]
-fn reworded_open_points_the_writer_links_are_settled_by_the_persons_card_answers() {
+fn reworded_open_points_the_writer_links_become_tammas_decisions_from_the_persons_card_answers() {
     let asked = moved_meeting_open_points(true);
     assert_eq!(asked.len(), 1);
     assert!(

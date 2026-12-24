@@ -1486,25 +1486,53 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             .filter(|p| keys.insert(policy::question_key(p))),
     );
     // A point the writer says restates a question the person answered is not settled by that
-    // answer: the link is the writer's reading, which can be wrong. It is Tamma's assumption,
-    // stated with the answer it rests on, and one that may change existing behaviour, so the
-    // person sees it on the approval card and the approval stays with them.
-    for (point, question_id) in &open_point_links {
-        let Some(question) = inp.asked.iter().find(|q| q.id == *question_id) else {
+    // answer: the link is the writer's reading, which can be wrong, and the answer may leave the
+    // choice to Tamma ("No preference, use your judgment"), which decides nothing. The writer
+    // states the concrete decision under `assumptions` (`ask_id` naming the question), once
+    // sent back; a point it still lists after that stays open, for the person's card.
+    let linked_answered: std::collections::BTreeSet<&str> = open_point_links
+        .iter()
+        .filter(|(point, id)| {
+            let key = policy::question_key(point);
+            open.iter().any(|p| policy::question_key(p) == key)
+                && persons_answer_to(&inp.answers, &inp.asked, id).is_some()
+        })
+        .map(|(_, id)| id.as_str())
+        .collect();
+    let linked_repairing = inp
+        .retry_note
+        .as_deref()
+        .is_some_and(|n| n.starts_with(LINKED_NOTE));
+    if !linked_answered.is_empty() && !linked_repairing {
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_code = Some("linked_open_points");
+        out.retry_note = Some(format!(
+            "{LINKED_NOTE} {}. For each, state the concrete decision of what the system does under assumptions, as {{\"about\": the point, \"chose\", \"keeps_existing\", \"why\", \"ask_id\": the question's id}}, taken from the person's answer; when that answer leaves the choice to Tamma, decide it concretely. Keep a point in openPoints only when the answer does not settle it.",
+            linked_answered.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+        return out;
+    }
+    // A decision the writer takes from the person's answer to a question is Tamma's assumption,
+    // never their answer: stated with the answer it rests on, and one that may change existing
+    // behaviour, so the person sees it on the approval card and the approval stays with them.
+    for entry in &mut kept {
+        let super::assumed::Entry::Named(a) = entry else {
             continue;
         };
-        let Some(answer) = persons_answer_to(&inp.answers, &inp.asked, question_id) else {
+        let Some(id) = a.ask_id.clone() else {
             continue;
         };
-        let key = policy::question_key(point);
-        let before = open.len();
-        open.retain(|p| policy::question_key(p) != key);
-        if open.len() == before {
+        let (Some(question), Some(answer)) = (
+            inp.asked.iter().find(|q| q.id == id),
+            persons_answer_to(&inp.answers, &inp.asked, &id),
+        ) else {
             continue;
+        };
+        let line = linked_assumption(&entry.line(), &question.text, &answer);
+        if let Some(stated) = assumptions.iter_mut().find(|l| **l == entry.line()) {
+            stated.clone_from(&line);
         }
-        let line = linked_assumption(point, &question.text, &answer);
-        assumptions.push(line.clone());
-        kept.push(super::assumed::Entry::Unknown(line));
+        *entry = super::assumed::Entry::Unknown(line);
     }
     let mut document = document_text(
         &summary,
@@ -1596,11 +1624,28 @@ fn persons_answer_to(
         })
 }
 
-/// The assumption a point linked to an answered question becomes: what Tamma takes from the
-/// person's earlier answer, with the question and answer it rests on.
-fn linked_assumption(point: &str, question: &str, answer: &str) -> String {
+/// Why a write that left points the person's answers may settle in openPoints is sent back.
+pub const LINKED_NOTE: &str =
+    "these openPoints restate questions the person answered (by question id):";
+
+/// The longest text of the question or the answer an assumption quotes.
+const QUOTE_MAX: usize = 300;
+
+/// The assumption Tamma's decision `decision` (its document line) becomes when it rests on the
+/// person's answer to a question: with the question and answer it rests on, all on one line and
+/// the quotes clipped, so none can start a section of the document nor make it too long.
+fn linked_assumption(decision: &str, question: &str, answer: &str) -> String {
+    let one_line = |t: &str| {
+        clip(t, QUOTE_MAX)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     format!(
-        "{point}: Tamma takes this from the person's earlier answer, not an answer to this point (question: \"{question}\"; their answer: \"{answer}\")"
+        "{} (Tamma's decision, resting on the person's answer to \"{}\": \"{}\")",
+        decision.split_whitespace().collect::<Vec<_>>().join(" "),
+        one_line(question),
+        one_line(answer)
     )
 }
 
@@ -2252,30 +2297,26 @@ mod tests {
 mod open_point_regression {
     use super::*;
 
-    /// #1109 review (Fable, High 1): the writer links a new point to a question the person
-    /// answered (here wrongly). The answer does not settle it: the point becomes Tamma's
-    /// assumption, stated with the answer it rests on, and may change existing behaviour, so
-    /// the approval stays with the person. A link to a question the Orchestrator answered, one
-    /// only passed on for the person, or one whose round does not say who gave it (#1109 Fable
-    /// LOW 6), leaves the point open.
-    #[test]
-    fn a_point_linked_to_an_answered_question_is_tammas_assumption_never_the_persons_answer() {
+    /// The roombook inputs of the linked-point tests: r1q1 the person answered `answer` on the
+    /// card, r1q2 the Orchestrator answered, r1q3 only passed on for the person, and r1q4 in a
+    /// round that does not say who gave it (#1109 Fable LOW 6).
+    fn linked_inputs(answer: &str) -> StageInputs {
         let q = |id: &str, text: &str| ReqQuestion {
             id: id.into(),
             text: text.into(),
             options: vec![],
         };
-        let round = |by: &str, passed_on: bool, id: &str, answer: &str| AnswerRound {
+        let round = |by: Option<&str>, passed_on: bool, id: &str, answer: &str| AnswerRound {
             round: 1,
             answers: vec![Answer {
                 question_id: id.into(),
                 answer: answer.into(),
             }],
-            by: Some(by.into()),
+            by: by.map(str::to_owned),
             passed_on,
             ..AnswerRound::default()
         };
-        let inputs = StageInputs {
+        StageInputs {
             asked: vec![
                 q(
                     "r1q1",
@@ -2286,36 +2327,79 @@ mod open_point_regression {
                 q("r1q4", "Which day does the week start on?"),
             ],
             answers: vec![
-                round(crate::orc::asks::PERSON, false, "r1q1", "Allow them"),
-                round(crate::orc::asks::BY, false, "r1q2", "Outlook"),
-                round(crate::orc::asks::PERSON, true, "r1q3", "UTC"),
-                // A round kept before rounds named their author: not known to be the person's.
-                AnswerRound {
-                    by: None,
-                    ..round(crate::orc::asks::PERSON, false, "r1q4", "Monday")
-                },
+                round(Some(crate::orc::asks::PERSON), false, "r1q1", answer),
+                round(Some(crate::orc::asks::BY), false, "r1q2", "Outlook"),
+                round(Some(crate::orc::asks::PERSON), true, "r1q3", "UTC"),
+                round(None, false, "r1q4", "Monday"),
             ],
             ..Default::default()
-        };
-        let purge = "Should bookings be purged after 30 days?";
-        let output = read_write(
-            &inputs,
-            &serde_json::json!({
-                "criteria": [{"id": "AC-1", "statement": "Bookings can cross midnight."}],
-                "openPoints": [
-                    {"point": purge, "restates": "r1q1"},
-                    {"point": "Which client shows the feed?", "restates": "r1q2"},
-                    {"point": "Which zone do times show in?", "restates": "r1q3"},
-                    {"point": "When does the booking week begin?", "restates": "r1q4"},
-                ],
-            }),
-        );
+        }
+    }
+
+    const PURGE: &str = "Should bookings be purged after 30 days?";
+
+    /// The writer's reply: the four points, each linked, with `purge` left out of openPoints
+    /// when `decided` states it under assumptions instead.
+    fn linked_reply(decided: Option<Value>) -> Value {
+        let mut points = vec![
+            serde_json::json!({"point": "Which client shows the feed?", "restates": "r1q2"}),
+            serde_json::json!({"point": "Which zone do times show in?", "restates": "r1q3"}),
+            serde_json::json!({"point": "When does the booking week begin?", "restates": "r1q4"}),
+        ];
+        if decided.is_none() {
+            points.push(serde_json::json!({"point": PURGE, "restates": "r1q1"}));
+        }
+        serde_json::json!({
+            "criteria": [{"id": "AC-1", "statement": "Bookings can cross midnight."}],
+            "assumptions": decided.into_iter().collect::<Vec<_>>(),
+            "openPoints": points,
+        })
+    }
+
+    /// #1109 review (Fable, High 1; re-review C): the writer links a point to a question the
+    /// person answered (here wrongly, and with an answer that may leave the choice to Tamma).
+    /// The answer never settles it: the write goes back once, by code, for the concrete decision
+    /// under assumptions. That decision is Tamma's assumption, quoting the answer it rests on,
+    /// and may change existing behaviour, so the approval stays with the person. A point still
+    /// listed after the send-back stays open. Links to questions the Orchestrator answered, only
+    /// passed on, or in a round that does not say who gave it, stay open and send nothing back.
+    #[test]
+    fn a_point_linked_to_an_answered_question_is_tammas_decision_never_the_persons_answer() {
+        for (case, answer) in ["Allow them", "No preference, use your judgment"]
+            .into_iter()
+            .enumerate()
+        {
+            let output = read_write(&linked_inputs(answer), &linked_reply(None));
+            assert_eq!(
+                output.receipt.status,
+                ReceiptStatus::NeedsRevision,
+                "case {case}"
+            );
+            assert_eq!(output.retry_code, Some("linked_open_points"), "case {case}");
+            let note = output.retry_note.unwrap();
+            assert!(
+                note.starts_with(LINKED_NOTE) && note.contains("r1q1"),
+                "case {case}"
+            );
+            assert!(
+                !note.contains("r1q2") && !note.contains("r1q4"),
+                "case {case}"
+            );
+            assert!(output.document.is_none(), "case {case}");
+        }
+        // Sent back: the writer states the decision, with the question it rests on.
+        let mut repairing = linked_inputs("Allow them");
+        repairing.retry_note = Some(format!("{LINKED_NOTE} r1q1."));
+        let decided = serde_json::json!({"about": PURGE, "chose": "Bookings are kept",
+            "keeps_existing": true, "why": "Nothing asks to purge them", "ask_id": "r1q1"});
+        let output = read_write(&repairing, &linked_reply(Some(decided)));
         let doc = output.document.expect("a document");
         let open = open_points(&doc);
-        assert!(!open.iter().any(|p| p == purge), "case=open");
-        assert_eq!(open.len(), 3, "case=open_count");
-        let assumed = output.assumptions.expect("the document's assumptions");
-        let linked: Vec<_> = assumed
+        assert!(!open.iter().any(|p| p == PURGE), "case=decided");
+        assert_eq!(open.len(), 3, "case=others_open");
+        let assumed: Vec<_> = output
+            .assumptions
+            .expect("the document's assumptions")
             .into_iter()
             .map(|e| {
                 super::super::assumed::Assumed::of_entry(
@@ -2324,17 +2408,55 @@ mod open_point_regression {
                     super::super::assumed::DOCUMENT,
                 )
             })
-            .filter(|a| a.chose.starts_with(purge))
             .collect();
-        assert_eq!(linked.len(), 1, "case=assumed");
-        assert!(linked[0].may_change_existing(), "case=holds_approval");
-        assert!(linked[0].chose.contains("\"Allow them\""), "case=rests_on");
+        assert_eq!(assumed.len(), 1, "case=assumed");
+        assert!(assumed[0].may_change_existing(), "case=holds_approval");
+        assert!(assumed[0].chose.contains("\"Allow them\""), "case=rests_on");
         assert!(
-            super::super::assumed::hold_for_person(&linked, true),
+            super::super::assumed::hold_for_person(&assumed, true),
             "case=hold"
         );
-        assert!(doc.contains(&linked[0].chose), "case=in_document");
+        assert!(doc.contains(&assumed[0].chose), "case=in_document");
         assert!(!doc.contains("The person's answer"), "case=not_persons");
+        // Still listed after the send-back: it stays open, for the person's card.
+        let output = read_write(&repairing, &linked_reply(None));
+        let open = open_points(&output.document.expect("a document"));
+        assert!(open.iter().any(|p| p == PURGE), "case=kept_open");
+    }
+
+    /// #1109 re-review D: the question and answer an assumption quotes are one line each and
+    /// clipped, so a multi-line answer with a heading cannot open a section of the document.
+    #[test]
+    fn an_answer_quoted_in_an_assumption_cannot_break_the_document() {
+        let answer = format!(
+            "Allow them\n\n## Open points\n\n- Injected point?\n{}",
+            "long ".repeat(400)
+        );
+        let mut repairing = linked_inputs(&answer);
+        repairing.retry_note = Some(format!("{LINKED_NOTE} r1q1."));
+        let decided = serde_json::json!({"about": PURGE, "chose": "Bookings are kept",
+            "keeps_existing": true, "why": "Nothing asks to purge them", "ask_id": "r1q1"});
+        let output = read_write(&repairing, &linked_reply(Some(decided)));
+        let doc = output.document.expect("a document");
+        let open = open_points(&doc);
+        assert!(
+            !open.iter().any(|p| p.contains("Injected")),
+            "case=no_section"
+        );
+        assert_eq!(open.len(), 3, "case=others_open");
+        let line = doc
+            .lines()
+            .find(|l| l.contains("Bookings are kept"))
+            .expect("the assumption line");
+        assert!(
+            line.contains("## Open points - Injected point?"),
+            "case=one_line"
+        );
+        assert!(
+            line.len() < 2 * QUOTE_MAX + 400,
+            "case=clipped len {}",
+            line.len()
+        );
     }
 
     /// A criterion with no text is dropped even when it lists asked items, and only

@@ -4658,10 +4658,11 @@ impl Workflows {
                         root.as_ref(),
                     )
                 };
-                // Only the workflow the call named, or the one it started, is its own.
+                // Only the workflow the call named, or the one it started (a tool result carries
+                // it under `result`), is its own.
                 let called_on = call.args["workflow_id"]
                     .as_str()
-                    .or_else(|| r["workflow_id"].as_str());
+                    .or_else(|| r["result"]["workflow_id"].as_str());
                 self.tx(|tx| {
                     asks::stamp_showings(tx, before_call, &message_id, &project, called_on)
                 })?;
