@@ -561,3 +561,119 @@ async fn a_step_with_a_stage_prompt_gets_its_reply_format_and_repair_note_in_its
         "the repair turn's step part names the problem"
     );
 }
+
+const LOCAL_CANARY: &str = "CANARY-LOCAL-VALUE-1173";
+
+/// A step that may edit, with only local fields, and a later step whose brief fills from one.
+fn change_then_tell(max_chars: u32) -> Vec<CatalogStage> {
+    let mut change = step(
+        "change",
+        Role::Implementer,
+        Some(json!({"local": {"for_approval": {"max_chars": max_chars}}})),
+        None,
+    );
+    if let ExactCall::ProviderTurn { allowed_tools, .. } = &mut change.exact_calls[0] {
+        *allowed_tools = vec!["read".into(), "edit".into()];
+    }
+    let mut tell = step("tell", Role::Planner, None, None);
+    tell.brief_fill = Some(json!({"fill": "## tell\nTell: {change.for_approval}"}));
+    vec![
+        CatalogStage::Step(Box::new(change)),
+        CatalogStage::Step(Box::new(tell)),
+    ]
+}
+
+/// Does the step's work the way a model does: only with a tool that can edit.
+fn append_when_it_may_edit(req: &tamma_providers::driver::TurnRequest) {
+    let may_edit = req.allowed_tools.as_ref().is_none_or(|t| {
+        t.iter()
+            .any(|t| matches!(t.as_str(), "Edit" | "Write" | "Bash"))
+    });
+    if may_edit {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(req.cwd.as_ref().unwrap().join("work.log"))
+            .unwrap();
+        writeln!(f, "worked").unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_turn_edits_nothing_and_a_later_step_reads_the_corrected_local_field() {
+    let w = world().await;
+    w.mock.set_catalog_flow(FLOW, change_then_tell(40));
+    // The step's work is done by its first turn, whose reply is too long.
+    let first = json!({"status": "done", "summary": "Changed", "files": [{"path": "work.log"}],
+                       "for_approval": LOCAL_CANARY.repeat(3)})
+    .to_string();
+    let previous = first.clone();
+    w.account.next_turn_from(move |req| {
+        append_when_it_may_edit(req);
+        reply(first)
+    });
+    // The corrected reply still names the file the step left in the worktree.
+    w.account.next_turn_from(|req| {
+        append_when_it_may_edit(req);
+        reply(
+            json!({"status": "done", "summary": "Changed", "files": [{"path": "work.log"}],
+                   "for_approval": LOCAL_CANARY})
+            .to_string(),
+        )
+    });
+    w.account.next_turn_from(|_| reply("Told.".into()));
+
+    let exec = w.executor("acme/ledger#29");
+    let result = w.svc.run_from_chat(start_params(), exec).await.unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+
+    let turns = w.account.requests();
+    assert_eq!(turns.len(), 3, "the change, its repair, the next step");
+    let log = std::fs::read_to_string(turns[0].cwd.as_ref().unwrap().join("work.log")).unwrap();
+    assert_eq!(log, "worked\n", "the step's work was done once");
+    assert_eq!(turns[1].allowed_tools, Some(vec!["Read".to_owned()]));
+    assert!(
+        turns[1].input.contains(&previous),
+        "the repair turn has the reply it corrects"
+    );
+    assert!(
+        turns[2]
+            .input
+            .contains(&format!("## tell\nTell: {LOCAL_CANARY}")),
+        "the next step reads the corrected field from the saved output"
+    );
+    let wire = serde_json::to_string(&w.mock.request_bodies()).unwrap();
+    assert!(
+        !wire.contains(LOCAL_CANARY),
+        "no local value leaves this computer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_field_that_never_fits_fails_the_step_and_sends_no_value() {
+    let w = world().await;
+    w.mock.set_catalog_flow(FLOW, change_then_tell(5));
+    for _ in 0..2 {
+        w.account.next_turn_from(|req| {
+            append_when_it_may_edit(req);
+            reply(json!({"for_approval": LOCAL_CANARY}).to_string())
+        });
+    }
+    let exec = w.executor("acme/ledger#30");
+    let result = w.svc.run_from_chat(start_params(), exec).await.unwrap();
+    assert_ne!(result["status"], "completed", "{result}");
+    let receipts = w.mock.receipts();
+    assert_eq!(receipts.len(), 1, "the next step never ran");
+    assert_eq!(receipts[0]["status"], "failed");
+    assert_eq!(receipts[0]["notes"], "output_invalid");
+    let turns = w.account.requests();
+    assert_eq!(turns.len(), 2);
+    let log = std::fs::read_to_string(turns[0].cwd.as_ref().unwrap().join("work.log")).unwrap();
+    assert_eq!(log, "worked\n", "the step's work was done once");
+    let wire = serde_json::to_string(&w.mock.request_bodies()).unwrap();
+    assert!(
+        !wire.contains(LOCAL_CANARY),
+        "no local value leaves this computer"
+    );
+}

@@ -21,7 +21,7 @@ struct Matched {
     sha: String,
 }
 
-/// Engine 8 for one step: its `output.report` contract and its `hash` rule as the directive
+/// Engine 8 for one step: its `output` contract and its `hash` rule as the directive
 /// declares them, the hash a `match` step found just before it ran, and how its replies fared.
 pub(super) struct Engine8 {
     pub(super) contract: Option<OutputContract>,
@@ -36,7 +36,7 @@ pub(super) struct Engine8 {
     snapshot: Option<(String, LocalStageOutput)>,
     /// The repair turns the step's replies still have (`output.repair_turns`, in all).
     repairs_left: u8,
-    /// Whether every reply so far gave a report that fits (`None`: no turn replied).
+    /// Whether every reply so far gave the values the step declares (`None`: no turn replied).
     report_ok: Option<bool>,
     /// The role the step's last provider turn ran as: its output is saved under it.
     turn_role: Option<String>,
@@ -89,16 +89,14 @@ const HASH_NOTES: [&str; 2] = ["hash_changed", "hash_missing"];
 
 impl Engine8 {
     /// A step this client cannot run under engine 8 yet: a seats or `for_each` step that
-    /// declares `output` or `hash`, or any step with `output.local` caps. It is refused before
-    /// any call runs (`blocked`, `unsupported`), never run without its declarations.
+    /// declares `output` or `hash`, or any step with `output.local` `sections` or `documents`.
+    /// It is refused before any call runs (`blocked`, `unsupported`), never run without its
+    /// declarations.
     pub(super) fn unsupported(directive: &StepDirective) -> Option<StepReceipt> {
         let repeats =
             !directive.seats.is_empty() || directive.pass.is_some() || directive.for_each.is_some();
-        let local = directive
-            .output
-            .as_ref()
-            .is_some_and(|o| o.get("local").is_some());
-        if !local && !(repeats && (directive.output.is_some() || directive.hash.is_some())) {
+        let lists = step_output::declares_local_lists(directive);
+        if !lists && !(repeats && (directive.output.is_some() || directive.hash.is_some())) {
             return None;
         }
         let mut r = empty_failed_receipt(None, None);
@@ -193,10 +191,13 @@ impl Engine8 {
         self.report_ok = Some(self.report_ok.unwrap_or(true) && fits);
     }
 
-    /// Reads a provider turn's declared report from its JSON reply. When it does not fit and
-    /// the step has a repair turn left, the turn runs once more with a note naming each problem
-    /// (a `match` step rechecks its hash first). Any reply that does not fit makes the step's
-    /// report invalid. A turn that did not succeed is not read: only the values the executor
+    /// Reads a provider turn's declared report from its JSON reply and holds its local fields to
+    /// their caps. When it does not fit and the step has a repair turn left, one more turn
+    /// corrects the reply, with a note naming each problem and no tool to repeat the step's
+    /// work with ([`ExactCallExecutor::correct_reply`]; a `match` step rechecks its hash first).
+    /// Any reply that does not fit makes the step's report invalid; when the step declares only
+    /// local fields, the cell has no report to judge, so the call fails here. A turn that did
+    /// not succeed is not read: only the values the executor
     /// computed are kept, for the cell to route on. A turn the executor refused because the
     /// locked output changed under it gets the hash recomputed, for the receipt.
     pub(super) fn report_from_reply(
@@ -255,23 +256,34 @@ impl Engine8 {
                         directive: &directive,
                         cancel: ctx.cancel,
                     };
-                    o = exec.execute(&repair, call);
+                    let Some(corrected) = exec.correct_reply(&repair, call, &reply) else {
+                        return self.invalid(contract, o);
+                    };
+                    o = corrected;
                 }
-                Judged::Repair(_) | Judged::Invalid => {
-                    o.report.clear();
-                    o.note.get_or_insert_with(|| "output_invalid".to_owned());
-                    self.reply_fits(false);
-                    return o;
-                }
+                Judged::Repair(_) | Judged::Invalid => return self.invalid(contract, o),
             }
         }
+    }
+
+    /// The outcome of a turn whose reply does not fit and gets no more repair.
+    fn invalid(&mut self, contract: &OutputContract, mut o: CallOutcome) -> CallOutcome {
+        o.report.clear();
+        o.note.get_or_insert_with(|| "output_invalid".to_owned());
+        if contract.local_only() {
+            o.status = CallStatus::Failed;
+        }
+        self.reply_fits(false);
+        o
     }
 
     /// Fills the receipt's `sha256` report fields and its `hashes` with the app's own hashes
     /// of the step turn's saved output, and keeps a lock of exactly that output. On a
     /// succeeded receipt, a report that does not fit (any reply's, or, when no turn replied,
     /// what the app computed) leaves it without a report or a result, so the cell judges it
-    /// `output_invalid`. A receipt that did not succeed keeps only the values the app computed
+    /// `output_invalid`; a step with only local fields has no report the cell could miss, so its
+    /// receipt says `failed` itself. A receipt that did not succeed keeps only the values the
+    /// app computed
     /// (the cell routes a step it sends back on them). With `result_from`, the result is that
     /// field or nothing.
     pub(super) fn after(
@@ -302,8 +314,10 @@ impl Engine8 {
             if succeeded {
                 let judged = match self.report_ok {
                     Some(ok) => ok,
-                    // No turn replied: every value is the app's own (git-commit-push's
-                    // `outcome`), and each must be there and fit.
+                    // No turn replied, so nothing gave the local fields.
+                    None if !contract.local.is_empty() => false,
+                    // Every value is the app's own (git-commit-push's `outcome`), and each
+                    // must be there and fit.
                     None => match contract.computed_values(&receipt.report, &contract.app_fields())
                     {
                         Some(report) => {
@@ -320,6 +334,9 @@ impl Engine8 {
                 if !fits {
                     receipt.report.clear();
                     add_note(receipt, "output_invalid");
+                    if contract.local_only() {
+                        receipt.status = ReceiptStatus::Failed;
+                    }
                 }
             } else {
                 receipt.report = contract
@@ -511,6 +528,9 @@ mod tests {
             (r.status, r.notes.as_deref()),
             (ReceiptStatus::Failed, Some("output_invalid"))
         );
+        let bad_local = directive(Some(json!({"local": {"a": {"max_chars": 0}}})), None);
+        let r = Engine8::before(&fake, "run", &bad_local).err().unwrap();
+        assert_eq!(r.notes.as_deref(), Some("output_invalid"));
         let bad_hash = directive(None, Some(json!({"lock": "Not An Id"})));
         let r = Engine8::before(&fake, "run", &bad_hash).err().unwrap();
         assert_eq!(r.notes.as_deref(), Some("hash_missing"));
@@ -731,6 +751,38 @@ mod tests {
             assert_eq!(o.note.as_deref(), Some("output_invalid"));
             assert_eq!(e.report_ok, Some(false));
         }
+    }
+
+    #[test]
+    fn a_step_with_only_local_fields_fails_when_its_reply_never_fits() {
+        const CANARY: &str = "CANARY-LOCAL-TEXT";
+        let d = directive(
+            Some(json!({"local": {"summary": {"max_chars": 5}}})),
+            Some(json!({"lock": "proposal"})),
+        );
+        let bad = json!({"summary": CANARY}).to_string();
+        let fake = Fake {
+            replies: Mutex::new(vec![reply(&bad), reply(&bad)]),
+            ..Default::default()
+        };
+        let mut e = Engine8::before(&fake, "run", &d).ok().unwrap();
+        let o = run_turn(&mut e, &fake, &d);
+        assert_eq!(o.status, CallStatus::Failed);
+        let mut r = build_receipt_of(o);
+        e.after(&mut r, &fake, "run", "draft");
+        assert_eq!(r.status, ReceiptStatus::Failed);
+        assert_eq!(r.notes.as_deref(), Some("output_invalid"));
+        assert!(r.hashes.is_empty(), "nothing is locked");
+        assert!(
+            !serde_json::to_string(&r).unwrap().contains("CANARY"),
+            "the receipt carries no local text"
+        );
+        // A step whose calls gave no reply at all never passes either.
+        let e = Engine8::before(&fake, "run", &d).ok().unwrap();
+        let mut r = succeeded();
+        e.after(&mut r, &fake, "run", "draft");
+        assert_eq!(r.status, ReceiptStatus::Failed);
+        assert_eq!(r.notes.as_deref(), Some("output_invalid"));
     }
 
     #[test]

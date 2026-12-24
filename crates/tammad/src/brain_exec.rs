@@ -481,7 +481,7 @@ impl DaemonExecutor {
         allowed_tools: &[String],
         max_turns: Option<u16>,
         delivery: &mut Delivery,
-        extra_input: Option<&str>,
+        extra: TurnExtra<'_>,
     ) -> CallOutcome {
         let permissions = match TurnPermissions::for_call(role, allowed_tools) {
             Ok(p) => p,
@@ -554,9 +554,9 @@ impl DaemonExecutor {
         };
         let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
         input.push_str(&assembled_brief);
-        if let Some(extra) = extra_input {
+        if let Some(text) = extra.input {
             input.push_str("\n\n");
-            input.push_str(extra);
+            input.push_str(text);
         }
         // The change under work, read before an implementing step starts a new one: a review
         // operation reviews it and the repairer repairs it.
@@ -1044,7 +1044,9 @@ Return a JSON object with:
                             .unwrap_or_else(|| cwd.clone());
                         let text_to_keep = match self.maybe_materialize_step_result(
                             &raw_text,
-                            !permissions.write && !matrix_mutates_tree,
+                            !permissions.write
+                                && !matrix_mutates_tree
+                                && !extra.names_worktree_files,
                             &scratch_for_step,
                             Some(&cwd),
                             &d.stage_id,
@@ -2678,7 +2680,7 @@ impl ExactCallExecutor for DaemonExecutor {
         call: &ExactCall,
         target: &tamma_brain_client::ForEachTarget<'_>,
     ) -> CallOutcome {
-        self.execute_inner(ctx, call, Some(target))
+        self.execute_inner(ctx, call, Some(target), None)
     }
 
     fn execute_seat_review(
@@ -2703,7 +2705,46 @@ impl ExactCallExecutor for DaemonExecutor {
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
     // through that role's ranking on this computer (Settings → AI accounts → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
-        self.execute_inner(ctx, call, None)
+        self.execute_inner(ctx, call, None, None)
+    }
+
+    /// The turn keeps the step's own harness read tools (`read`, `grep`, `glob`) and nothing
+    /// else, so it cannot edit, run or send anything again; the worktree floor holds it to
+    /// that. The stages this app runs itself (a triage stage, `sync`) have no reply of a model
+    /// alone to correct.
+    fn correct_reply(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        previous_reply: &str,
+    ) -> Option<CallOutcome> {
+        use tamma_workflows::brain_tools::{lookup_harness_tool, HarnessToolKind};
+        let stage = ctx.directive.stage_id.as_str();
+        if stage == "sync" || tamma_brain_client::is_desktop_triage_stage(stage) {
+            return None;
+        }
+        let mut reading = call.clone();
+        let ExactCall::ProviderTurn {
+            role,
+            allowed_tools,
+            skill,
+            ..
+        } = &mut reading
+        else {
+            return None;
+        };
+        // The reply may name files the step wrote in the worktree, as the first one could.
+        let names_worktree_files = TurnPermissions::for_call(*role, allowed_tools)
+            .is_ok_and(|p| p.write || p.has_non_readonly_matrix_action);
+        allowed_tools.retain(|name| {
+            lookup_harness_tool(name).is_some_and(|t| t.kind == HarnessToolKind::Read)
+        });
+        *skill = None;
+        let correction = Correction {
+            previous_reply,
+            names_worktree_files,
+        };
+        Some(self.execute_inner(ctx, &reading, None, Some(&correction)))
     }
 
     fn prepare_child_inputs(
@@ -3521,6 +3562,7 @@ Return a JSON object with:
         ctx: &StepContext<'_>,
         call: &ExactCall,
         target: Option<&tamma_brain_client::ForEachTarget<'_>>,
+        correction: Option<&Correction<'_>>,
     ) -> CallOutcome {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
@@ -3604,13 +3646,25 @@ Return a JSON object with:
                                 }
                             }
                         }
+                        if let Some(c) = correction {
+                            if !extra.is_empty() {
+                                extra.push_str("\n\n");
+                            }
+                            extra.push_str(&tamma_brain_client::step_output::previous_reply_note(
+                                c.previous_reply,
+                            ));
+                        }
                         self.provider_turn(
                             ctx,
                             *role,
                             allowed_tools,
                             *max_turns,
                             &mut delivery,
-                            (!extra.is_empty()).then_some(extra.as_str()),
+                            TurnExtra {
+                                input: (!extra.is_empty()).then_some(extra.as_str()),
+                                names_worktree_files: correction
+                                    .is_some_and(|c| c.names_worktree_files),
+                            },
                         )
                     }
                 },
@@ -3699,6 +3753,23 @@ Return a JSON object with:
         }
         outcome
     }
+}
+
+/// What a model turn gets besides its step's directive.
+#[derive(Default, Clone, Copy)]
+struct TurnExtra<'a> {
+    /// Text put after the step's brief.
+    input: Option<&'a str>,
+    /// The turn only corrects the reply of a step that could write: it edits nothing, and its
+    /// reply may still name the files that step left in the worktree.
+    names_worktree_files: bool,
+}
+
+/// A turn that only corrects an earlier turn's reply ([`ExactCallExecutor::correct_reply`]).
+struct Correction<'a> {
+    previous_reply: &'a str,
+    /// The corrected step could change the worktree, so its reply may name files there.
+    names_worktree_files: bool,
 }
 
 /// Translate recognized remote tool names — harness tools (`read`, `edit`, `bash`, ...) and

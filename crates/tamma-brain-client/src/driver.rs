@@ -334,6 +334,32 @@ pub enum SeatReviewOutcome {
 pub trait ExactCallExecutor: Send + Sync + 'static {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
 
+    /// Runs `call` (a provider turn that already ran for this step) once more, only to correct
+    /// `previous_reply`: `ctx`'s brief says what was wrong with it. The step's work is done, so
+    /// the turn must be unable to repeat it: it gets no tool that can change anything. `None`
+    /// when this executor cannot correct the call's reply without repeating its work.
+    ///
+    /// By default the turn runs with no tools at all.
+    fn correct_reply(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        _previous_reply: &str,
+    ) -> Option<CallOutcome> {
+        let mut call = call.clone();
+        let ExactCall::ProviderTurn {
+            allowed_tools,
+            skill,
+            ..
+        } = &mut call
+        else {
+            return None;
+        };
+        allowed_tools.clear();
+        *skill = None;
+        Some(self.execute(ctx, &call))
+    }
+
     /// Executes one seat of an Engine 10 multi-seat review step (`StepDirective.seats`) with
     /// strict cross-provider author exclusion: no seat may use a provider that produced the
     /// work in this run; a seat that cannot be filled that way returns

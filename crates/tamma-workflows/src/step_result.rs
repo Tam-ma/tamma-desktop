@@ -88,7 +88,21 @@ pub struct StepResult {
     /// untruncated to `<scratch_dir>/steps/<stage_id>/<attempt>/result.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_json_path: Option<String>,
+    /// The reply's other top-level fields, as it gave them: a flow declares its own
+    /// (`output.report`, `output.local`), and later steps read them from the saved result.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
+
+/// The top-level fields of the saved result that are this module's own.
+const OWN_FIELDS: [&str; 6] = [
+    "status",
+    "summary",
+    "data",
+    "files",
+    "full_json_path",
+    "data_omitted_inline",
+];
 
 impl StepResult {
     /// Canonical `data.approved` boolean when present.
@@ -548,12 +562,19 @@ pub fn parse_and_materialize(
         }
     }
 
+    let extra = obj
+        .iter()
+        .filter(|(name, _)| !OWN_FIELDS.contains(&name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+
     Ok(StepResult {
         status,
         summary: summary.to_owned(),
         data,
         files,
         full_json_path: None,
+        extra,
     })
 }
 
@@ -708,6 +729,30 @@ mod tests {
     }
 
     #[test]
+    fn a_flows_own_top_level_fields_stay_in_the_saved_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = MaterializeContext {
+            read_only: true,
+            scratch_dir: dir.path(),
+            worktree: None,
+            stage_id: "plan",
+            attempt: 1,
+        };
+        let raw = r#"{"status": "done", "summary": "Planned", "for_approval": "Item 1",
+                      "full_json_path": "/elsewhere", "data_omitted_inline": true}"#;
+        let saved = parse_and_materialize(raw, &ctx)
+            .unwrap()
+            .serialize_preserving_full(dir.path(), "plan", 1)
+            .unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["for_approval"], "Item 1");
+        assert!(
+            saved.get("full_json_path").is_none() && saved.get("data_omitted_inline").is_none(),
+            "a reply never sets this module's own fields: {saved}"
+        );
+    }
+
+    #[test]
     fn broken_json_and_missing_required_field_produce_repair_prompts() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = MaterializeContext {
@@ -813,6 +858,7 @@ mod tests {
             data,
             files: Vec::new(),
             full_json_path: None,
+            extra: Map::new(),
         };
         let serialized = res
             .serialize_preserving_full(dir.path(), "plan", 1)

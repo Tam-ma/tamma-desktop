@@ -439,8 +439,17 @@ impl DaemonExecutor {
         if let Some(ask) = stage_instructions(stage) {
             extra.push_str(&ask);
         }
-        let mut outcome =
-            self.provider_turn(ctx, role, allowed_tools, max_turns, delivery, Some(&extra));
+        let mut outcome = self.provider_turn(
+            ctx,
+            role,
+            allowed_tools,
+            max_turns,
+            delivery,
+            TurnExtra {
+                input: Some(&extra),
+                ..Default::default()
+            },
+        );
         drop(extra);
         if outcome.status != CallStatus::Succeeded {
             return outcome;
