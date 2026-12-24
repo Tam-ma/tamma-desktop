@@ -526,9 +526,11 @@ fn a_restarted_remote_debug_step_uses_the_local_brief_and_reuses_the_existing_qu
         rusqlite::params![format!("{id}:ambiguity:g{generation}"),id,generation,json!({"clarifications":{"clarified_requirement":"Include credit notes in the total."}}).to_string()]).unwrap();
     seed_debug_wait(&db, "saved-debug", id, "billing");
     db.execute("UPDATE dev_runs SET engine='brain',phase='step',step_seq=7,bookmark_token='old-token' WHERE run_id='saved-debug'",[]).unwrap();
+    // The base commit a started run records: the repository's HEAD.
+    let base = common::git(&repo, &["rev-parse", "HEAD"]);
     db.execute(
-        "UPDATE dev_run_data SET worktree=?1 WHERE run_id='saved-debug'",
-        [repo.to_str()],
+        "UPDATE dev_run_data SET worktree=?1,facts=?2 WHERE run_id='saved-debug'",
+        rusqlite::params![repo.to_str(), json!({"base_oid": base}).to_string()],
     )
     .unwrap();
     drop(wf);
