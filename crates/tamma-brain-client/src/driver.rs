@@ -584,6 +584,9 @@ fn or_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
     }
 }
 
+/// The note of a `commit` that found nothing to commit.
+const NOTHING_TO_COMMIT: &str = "git_action.nothing_to_commit";
+
 /// The outcome a delivery action reports when its executor did not set one: ran → `done`,
 /// waiting for approval → `needs_approval`, refused → `denied`. A failed or unfinished action
 /// reports none (the receipt status says it failed).
@@ -1373,6 +1376,8 @@ pub struct RemoteRunDriver {
     retry: RetryPolicy,
     waits: HumanWaits,
     event_poll: Duration,
+    /// See [`Self::with_nothing_to_do_announced`].
+    nothing_to_do_announced: bool,
     /// Per-run start inputs kept in RAM for Engine 9 local `{input.<name>}` template filling.
     run_inputs: Arc<Mutex<HashMap<String, BTreeMap<String, ReportValue>>>>,
 }
@@ -1400,6 +1405,7 @@ impl RemoteRunDriver {
             retry: RetryPolicy::default(),
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
+            nothing_to_do_announced: false,
             run_inputs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1433,6 +1439,16 @@ impl RemoteRunDriver {
     /// How often a paused run reads its events.
     pub fn with_event_poll(mut self, every: Duration) -> Self {
         self.event_poll = every.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Whether the cell announces that it takes `action_outcome: nothing_to_do` on a `commit`
+    /// stage. Off, a commit with nothing to commit is reported `failed` with its note only.
+    ///
+    /// Tam-ma/tamma#893 does not say yet how a cell announces it, so nothing in the app turns
+    /// this on: reading the announcement is all that is left to add.
+    pub fn with_nothing_to_do_announced(mut self, announced: bool) -> Self {
+        self.nothing_to_do_announced = announced;
         self
     }
 
@@ -1558,24 +1574,35 @@ impl RemoteRunDriver {
                             ..Default::default()
                         },
                     )?;
-                    // `directive` is moved in and dropped inside; only the receipt returns.
-                    let (receipt, unsupported, no_workspace) = self
-                        .execute_step(
-                            run_id,
-                            &workflow_id,
-                            depth,
-                            is_triage,
-                            directive,
-                            &mut for_each_history,
-                        )
-                        .await?;
+                    // A receipt kept for this step: it ran, and Tamma stopped before the cell
+                    // took its second report (see `report_step`). It is only reported.
+                    let (receipt, unsupported, no_workspace) =
+                        match self.store.kept_resend(run_id)? {
+                            Some(kept) => (kept, false, false),
+                            // `directive` is moved in and dropped inside; only the receipt
+                            // returns.
+                            None => {
+                                self.execute_step(
+                                    run_id,
+                                    &workflow_id,
+                                    depth,
+                                    is_triage,
+                                    directive,
+                                    &mut for_each_history,
+                                )
+                                .await?
+                            }
+                        };
                     let resp = self
-                        .next(NextStepRequest {
-                            run_token: run_token.clone(),
-                            step_seq: seq,
-                            stage_id: stage,
-                            receipt,
-                        })
+                        .report_step(
+                            run_id,
+                            NextStepRequest {
+                                run_token: run_token.clone(),
+                                step_seq: seq,
+                                stage_id: stage,
+                                receipt,
+                            },
+                        )
                         .await?;
                     if unsupported {
                         return Err(BrainClientError::RestrictionsUnenforced);
@@ -1959,6 +1986,7 @@ impl RemoteRunDriver {
         }
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
+        let nothing_to_do_announced = self.nothing_to_do_announced;
         let run_id = run_id.to_owned();
         let workflow_id = workflow_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
@@ -2060,6 +2088,12 @@ impl RemoteRunDriver {
                     ExactCall::GitAction { .. } => {
                         if o.action_outcome.is_some() {
                             keyless_outcome = o.action_outcome;
+                            action = None;
+                        } else if nothing_to_do_announced
+                            && o.note.as_deref() == Some(NOTHING_TO_COMMIT)
+                        {
+                            // The status and the note stay as for a cell that does not know it.
+                            keyless_outcome = Some(ActionOutcome::NothingToDo);
                             action = None;
                         }
                         None
@@ -2797,6 +2831,38 @@ impl RemoteRunDriver {
             return Err(BrainClientError::Stopping);
         }
         Ok((receipt, unsupported, no_workspace))
+    }
+
+    /// Reports a step's receipt. A gateway that was rolled back in the middle of a run refuses
+    /// `nothing_to_do` with a 400: the same receipt then goes once more without it (`failed`
+    /// and its note). Any other error, and any error of that second receipt, is the caller's.
+    ///
+    /// The second receipt is kept before it is sent, so a driver that takes the run up after a
+    /// stop sends that one, and neither the refused value nor the step's calls again.
+    ///
+    /// ASSUMPTION, not confirmed by tamma-brain yet: a 400 leaves the step open, with the same
+    /// run token and step number, for a different receipt.
+    async fn report_step(
+        &self,
+        run_id: &str,
+        mut req: NextStepRequest,
+    ) -> BrainResult<NextStepResponse> {
+        match self.next(req.clone()).await {
+            Err(e)
+                if e.http_status() == Some(400)
+                    && req.receipt.action_outcome == Some(ActionOutcome::NothingToDo) =>
+            {
+                tracing::warn!(
+                    run_id = %run_id,
+                    step_seq = req.step_seq,
+                    "the gateway refused `nothing_to_do`; reporting the step as failed"
+                );
+                req.receipt.action_outcome = None;
+                self.store.keep_resend(run_id, &req.receipt)?;
+                self.next(req).await
+            }
+            other => other,
+        }
     }
 
     async fn next(&self, req: NextStepRequest) -> BrainResult<NextStepResponse> {

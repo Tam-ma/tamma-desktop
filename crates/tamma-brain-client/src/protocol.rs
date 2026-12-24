@@ -1592,6 +1592,9 @@ pub enum ActionOutcome {
     NeedsApproval,
     /// Refused; the workflow takes its fallback (not a run failure).
     Denied,
+    /// A `commit` stage found nothing to commit (Tam-ma/tamma#893): never `done`. Sent only to a
+    /// cell that announces it.
+    NothingToDo,
 }
 
 impl ActionOutcome {
@@ -1600,6 +1603,7 @@ impl ActionOutcome {
             ActionOutcome::Done => "done",
             ActionOutcome::NeedsApproval => "needs_approval",
             ActionOutcome::Denied => "denied",
+            ActionOutcome::NothingToDo => "nothing_to_do",
         }
     }
 
@@ -1608,6 +1612,7 @@ impl ActionOutcome {
             "done" => Some(ActionOutcome::Done),
             "needs_approval" => Some(ActionOutcome::NeedsApproval),
             "denied" => Some(ActionOutcome::Denied),
+            "nothing_to_do" => Some(ActionOutcome::NothingToDo),
             _ => None,
         }
     }

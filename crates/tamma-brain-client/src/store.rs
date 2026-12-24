@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
-use crate::protocol::{SeatTier, WorkflowCatalogResponse};
+use crate::protocol::{SeatTier, StepReceipt, WorkflowCatalogResponse};
 
 /// Default production Brain origin.
 pub const DEFAULT_BRAIN_URL: &str = "https://brain.tamma.dev";
@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS brain_runs (
     delivers_changes   INTEGER,
     next_flow_id       TEXT,
     next_flow_version  TEXT,
+    resend_receipt     TEXT,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
@@ -420,6 +421,8 @@ impl BrainStore {
                 last_error_code = COALESCE(?9, last_error_code),
                 next_flow_id = COALESCE(?10, next_flow_id),
                 next_flow_version = COALESCE(?11, next_flow_version),
+                resend_receipt = CASE WHEN ?5 IS NULL OR ?5 IS run_token
+                    THEN resend_receipt END,
                 updated_at = ?12
              WHERE run_id = ?1",
             params![
@@ -438,6 +441,34 @@ impl BrainStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Keeps the receipt to send again for the step the run is at, before it is sent. It holds
+    /// what goes over the wire: codes, ids and hashes. A new run token means the cell took the
+    /// step, and [`Self::update_run`] drops the kept receipt in the same write.
+    pub fn keep_resend(&self, run_id: &str, receipt: &StepReceipt) -> BrainResult<()> {
+        let json =
+            serde_json::to_string(receipt).map_err(|e| BrainClientError::Local(e.to_string()))?;
+        self.lock()?.execute(
+            "UPDATE brain_runs SET resend_receipt = ?2, updated_at = ?3 WHERE run_id = ?1",
+            params![run_id, json, now()],
+        )?;
+        Ok(())
+    }
+
+    /// The receipt [`Self::keep_resend`] kept for the step the run is still at.
+    pub fn kept_resend(&self, run_id: &str) -> BrainResult<Option<StepReceipt>> {
+        let json: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT resend_receipt FROM brain_runs WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        json.map(|j| serde_json::from_str(&j).map_err(|e| BrainClientError::Local(e.to_string())))
+            .transpose()
     }
 
     pub fn run(&self, run_id: &str) -> BrainResult<Option<RunRecord>> {
@@ -626,6 +657,10 @@ fn migrate(conn: &Connection) -> BrainResult<()> {
             "next_flow_version",
             "ALTER TABLE brain_runs ADD COLUMN next_flow_version TEXT",
         ),
+        (
+            "resend_receipt",
+            "ALTER TABLE brain_runs ADD COLUMN resend_receipt TEXT",
+        ),
     ] {
         if !run_cols.iter().any(|c| c == name) {
             conn.execute(ddl, [])?;
@@ -746,6 +781,49 @@ mod tests {
         ] {
             assert!(!cols.iter().any(|c| c == banned), "{banned}");
         }
+    }
+
+    #[test]
+    fn a_kept_receipt_lasts_until_the_cell_takes_the_step() {
+        let s = BrainStore::open_in_memory().unwrap();
+        s.insert_run(&NewRun {
+            run_id: "r1",
+            parent_run_id: None,
+            depth: 0,
+            workflow_id: "made-up",
+            pack_version: "p@1",
+            workflow_version: "1",
+            stage_id: "save_it",
+            step_seq: 1,
+            run_token: "tok-1",
+            delivers_changes: None,
+        })
+        .unwrap();
+        assert_eq!(s.kept_resend("r1").unwrap(), None);
+        assert_eq!(s.kept_resend("unknown").unwrap(), None);
+        let receipt: StepReceipt = serde_json::from_str(
+            r#"{"status": "failed", "notes": "git_action.nothing_to_commit"}"#,
+        )
+        .unwrap();
+        s.keep_resend("r1", &receipt).unwrap();
+        let update = |status, run_token| {
+            s.update_run(
+                "r1",
+                &RunUpdate {
+                    status,
+                    run_token,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        // A stop, and the same step taken up again.
+        update(Some(status::INTERRUPTED), None);
+        update(Some(status::RUNNING), Some("tok-1"));
+        assert_eq!(s.kept_resend("r1").unwrap(), Some(receipt));
+        // The cell's answer to it.
+        update(Some(status::RUNNING), Some("tok-2"));
+        assert_eq!(s.kept_resend("r1").unwrap(), None);
     }
 
     #[test]
