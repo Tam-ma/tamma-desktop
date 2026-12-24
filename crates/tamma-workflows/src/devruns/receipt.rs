@@ -189,6 +189,11 @@ pub struct CodingReceipt {
     /// as the round before means the fix changed nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_sha256: Option<String>,
+    /// Tamma's own: the checklist items recorded `failed` because Tamma did not accept their
+    /// `n/a`. That is a refusal of the claim, not a check that ran and failed, so the local
+    /// policy never counts it as a measured failure. Stays on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub na_refused: Option<Vec<String>>,
     /// Local only: the red-test hash above differs from the one the run is held to, and Tamma's
     /// check of the files found no guarded file that differs from red's record
     /// (Tam-ma/tamma#875). The hash is the step's own; the local policy judges the step by the
@@ -360,6 +365,12 @@ pub struct StepReceipt {
     /// True when Tamma's own worktree inspection observed UI/frontend file changes (local only).
     #[serde(default, skip_serializing)]
     pub ui_changed: bool,
+    /// True when `tests_passed` is Tamma's own measurement: it ran the test command and saw it
+    /// end. Otherwise it is the agent's report, or nothing ran. Set by the driver only, and kept
+    /// with the receipt the step leaves for a resumed advance (it decides what a failure
+    /// counts toward); never sent to the server (`tests_passed` goes only when it is set).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_measured: bool,
 }
 
 impl StepReceipt {
@@ -380,6 +391,7 @@ impl StepReceipt {
             missing_tool: None,
             worktree_changed: false,
             ui_changed: false,
+            tests_measured: false,
         }
     }
 
@@ -464,6 +476,21 @@ mod tests {
             StepReceipt::with_status(Status::Blocked).outcome(),
             Outcome::Blocked
         );
+    }
+
+    /// A resumed advance reads the receipt the step left (`pending_receipt`): whether Tamma
+    /// measured the tests itself must survive it, or a failure Tamma saw is read as a refusal.
+    #[test]
+    fn whether_tamma_measured_the_tests_survives_the_kept_receipt() {
+        let mut r = StepReceipt::with_status(Status::Failed);
+        r.tests_passed = Some(false);
+        assert!(!serde_json::to_string(&r)
+            .unwrap()
+            .contains("tests_measured"));
+        r.tests_measured = true;
+        let kept: StepReceipt = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(kept.tests_measured);
+        assert_eq!(kept.tests_passed, Some(false));
     }
 
     #[test]
