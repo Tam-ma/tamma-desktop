@@ -1209,12 +1209,9 @@ fn a_flow_turned_off_deep_in_what_a_flow_starts_refuses_its_start_before_any_ste
     assert_eq!(ran["status"], "completed", "{ran}");
 }
 
-/// Flows that start each other deeper than a run may start child runs are refused up front
-/// through `workflow.shared.run` (`flow_too_deep`), with no flow named and nothing run.
-#[test]
-fn a_flow_whose_starts_nest_too_deep_refuses_its_start_before_any_step() {
-    let h = harness();
-    let (wf, registry) = open(&h, &project(&h), false);
+/// The sample flows, with the sample starting a chain of flows one level deeper than a run may
+/// start child runs (made past the load's checks).
+fn nesting_too_deep() -> Loaded {
     let range = FlowRange::try_from("^1.0".to_owned()).unwrap();
     let mut flows = turned_off(&[]);
     let base = flows.flow(SAMPLE).unwrap().clone();
@@ -1233,6 +1230,17 @@ fn a_flow_whose_starts_nest_too_deep_refuses_its_start_before_any_step() {
             .collect();
         flows.flows.push(flow);
     }
+    flows
+}
+
+/// Flows that start each other deeper than a run may start child runs are refused up front
+/// through `workflow.shared.run` (`flow_too_deep`), with no flow named and nothing run.
+#[test]
+fn a_flow_whose_starts_nest_too_deep_refuses_its_start_before_any_step() {
+    let h = harness();
+    let (wf, registry) = open(&h, &project(&h), false);
+    let flows = nesting_too_deep();
+    let depth = usize::from(tamma_core::MAX_WORKFLOW_DEPTH);
     let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request",
                      "wait": true});
     let refused = wf.shared_flow_run_in(&flows, ask, "local:test").unwrap();
@@ -1401,6 +1409,50 @@ fn a_kept_start_its_flow_does_not_run_says_why_by_how_the_flow_came() {
     assert_eq!(held_lines(&h).last(), Some(&kind(HeldStartEnd::Recent)));
     assert_eq!(held_lines(&h).len(), 4);
     assert_eq!(sample_runs_and_kept(&h), (1, 0));
+}
+
+/// Re-review of #1116 (1): a kept start whose flow comes switched off in the flow store, or
+/// nesting too deep, ends saying so, never that the store no longer offers it. One whose flow
+/// the index lists as switched off while its file still downloads is not kept waiting for it,
+/// and a new start of that flow is refused with its reason, never kept.
+#[test]
+fn a_kept_start_whose_flow_comes_switched_off_or_too_deep_says_so() {
+    use tamma_workflows::prompt_wait::HeldStartEnd;
+    let kind = |end: HeldStartEnd| end.kind().to_owned();
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+
+    // Its flow comes, switched off.
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(turned_off(&[SAMPLE]));
+    assert_eq!(held_lines(&h), [kind(HeldStartEnd::TurnedOff)]);
+    // The index lists it switched off, its file still downloading: the kept start ends now.
+    let listed_off = Loaded {
+        downloading: [SAMPLE.to_owned()].into(),
+        turned_off: [SAMPLE.to_owned()].into(),
+        ..Default::default()
+    };
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(listed_off);
+    assert_eq!(
+        held_lines(&h),
+        [kind(HeldStartEnd::TurnedOff), kind(HeldStartEnd::TurnedOff)]
+    );
+    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request"});
+    let answer = wf.shared_flow_start(ask, "local:test").unwrap();
+    assert_eq!(answer["reason"], "flow_turned_off", "{answer}");
+    assert_eq!(answer["held"], Value::Null, "{answer}");
+    // The flows it starts come nesting too deep.
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(nesting_too_deep());
+    assert_eq!(held_lines(&h).last(), Some(&kind(HeldStartEnd::TooDeep)));
+    assert_eq!(held_lines(&h).len(), 3);
+    assert_eq!(sample_runs_and_kept(&h), (0, 0));
+    assert!(!held_lines(&h).contains(&kind(HeldStartEnd::Unavailable)));
 }
 
 /// How kept start `id` ended, by what a cancel of it answers: its run started, or it is gone

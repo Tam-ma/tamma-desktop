@@ -1727,6 +1727,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           notice === "prompts.cannot_save" ||
           notice === "flows.held_unavailable" ||
           notice === "flows.held_off" ||
+          notice === "flows.held_turned_off" ||
+          notice === "flows.held_too_deep" ||
           notice === "flows.held_invalid" ||
           notice === "flows.held_recent" ||
           notice === "flows.held_expired" ||

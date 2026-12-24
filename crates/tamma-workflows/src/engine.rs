@@ -4938,7 +4938,8 @@ impl Workflows {
     /// Work runs waiting for a flow the store turned off (`flow_off`) that [`Self::flow_off_hold`]
     /// no longer holds go on: running again (`WORKFLOW.RUN.RESUMED`, `resumed_by: flow_on`), and
     /// kicked. One still held whose reason changed (the store could not be read, or can be again
-    /// with the flow still off) says the new reason once. Returns the runs released.
+    /// with the flow still off) says the new reason once; one held by another flow of its tree
+    /// for the same reason records that flow and says nothing. Returns the runs released.
     pub fn resume_flow_off_waits(&self) -> Result<Vec<String>> {
         let flows = self.shared_flows();
         type Hold = Option<(&'static str, Option<String>)>;
@@ -4992,10 +4993,12 @@ impl Workflows {
                         // Why it waits, when that is about the store, not the flow.
                         let now_store =
                             (reason != crate::shared_flows::TURNED_OFF).then_some(reason);
-                        if now_store != store.as_deref() {
-                            // The flow that holds it now, when one does; an index that cannot
-                            // be read names none, and the one recorded stays.
-                            let flow_id = held_by.or(flow_id);
+                        let changed = now_store != store.as_deref();
+                        // The flow that holds it now, when one does; an index that cannot be
+                        // read names none, and the one recorded stays. Another flow of its tree
+                        // holding it for the same reason is recorded without saying it again.
+                        let held = held_by.or_else(|| flow_id.clone());
+                        if changed || held != flow_id {
                             tx.execute(
                                 "UPDATE workflows SET updated_at = ?3, escalation = json_set(
                                      CASE WHEN ?2 IS NULL
@@ -5003,10 +5006,12 @@ impl Workflows {
                                           ELSE json_set(escalation, '$.flow_off.store', ?2) END,
                                      '$.flow_off.flow_id', ?4)
                                  WHERE workflow_id = ?1",
-                                params![id, now_store, now, flow_id],
+                                params![id, now_store, now, held],
                             )?;
+                        }
+                        if changed {
                             let wf = load_workflow(tx, &id)?;
-                            say_flow_off(tx, &wf, &run, flow_id.as_deref(), reason, &now)?;
+                            say_flow_off(tx, &wf, &run, held.as_deref(), reason, &now)?;
                         }
                     }
                 }

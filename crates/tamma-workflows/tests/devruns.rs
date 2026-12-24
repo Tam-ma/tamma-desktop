@@ -16006,6 +16006,14 @@ fn a_changed_reason_records_and_says_the_flow_that_holds_the_work_now() {
     assert_eq!(said["reason"], "flow_turned_off");
     assert_eq!(said["message"], CODING_OFF_TEXT);
     assert_eq!(flow_off_said(&f.h, &work), (2, 2));
+    // Another flow of its tree holds it now, for the same reason: recorded, said no more.
+    wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert_eq!(
+        status(&wf, &work)["escalation"],
+        json!({"flow_off": {"run": "coding", "flow_id": coding::LOCAL_WORKFLOW_ID}})
+    );
+    assert_eq!(flow_off_said(&f.h, &work), (2, 2));
 }
 
 /// #1116 with #1124: work whose coding flow is off while red's prompt is still downloading.
@@ -16068,6 +16076,64 @@ fn work_waiting_on_both_the_switch_and_a_prompt_says_each_and_goes_on_as_each_cl
         assert_past_implement(&wf, &work);
         assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{reason}");
         assert!(!wf.waits_for_prompts(), "{reason}");
+    }
+}
+
+/// #1116 re-review: the other order. Work meets the switch first and waits on it; then a
+/// prompt only a coding stage needs (red's) starts downloading. Switched on, the work goes on
+/// to that prompt's wait, and the switch is not said again; once the prompt comes it ends. A
+/// restart between the two waits keeps the switch's wait as it was, said once, and the
+/// prompt's wait still comes after it.
+#[test]
+fn work_meeting_the_switch_first_then_a_coding_prompt_waits_for_each_in_turn() {
+    for restart in [false, true] {
+        let f = fx();
+        let mut wf = f.open();
+        let mut store = DownloadingStore::install(&wf, &[]);
+        wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+        script_coding_design_red(&f.agent);
+        script_coding_rest(&f.agent, 1);
+        f.runner.push(0, PASS4);
+        f.runner.push(101, RED2);
+        let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+        // The switch first: the work waits on it, said once, and no prompt is waited for.
+        assert_eq!(work_status(&wf, &work), "waiting", "restart {restart}");
+        assert!(!wf.waits_for_prompts(), "restart {restart}");
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "restart {restart}");
+        // Red's prompt starts downloading while it waits on the switch.
+        store.relist(&wf, &["tester/write-tests"]);
+        assert_eq!(work_status(&wf, &work), "waiting", "restart {restart}");
+        if restart {
+            drop(wf);
+            wf = f.open();
+            store = DownloadingStore::install(&wf, &["tester/write-tests"]);
+            wf.set_shared_flows(turned_off(&[coding::LOCAL_WORKFLOW_ID]));
+            assert_eq!(work_status(&wf, &work), "waiting");
+            assert_eq!(
+                status(&wf, &work)["escalation"],
+                json!({"flow_off": {"run": "coding", "flow_id": coding::LOCAL_WORKFLOW_ID}})
+            );
+            assert_eq!(flow_off_said(&f.h, &work), (1, 1));
+        }
+        // Switched on: it goes on to the prompt's wait, running, with no run started yet.
+        wf.set_shared_flows(Default::default());
+        assert_eq!(work_status(&wf, &work), "running", "restart {restart}");
+        wf.drive(&work).unwrap();
+        assert!(wf.waits_for_prompts(), "restart {restart}");
+        assert_eq!(work_status(&wf, &work), "running", "restart {restart}");
+        assert!(devruns(&wf).is_empty(), "restart {restart}");
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "restart {restart}");
+        // The prompt comes: it goes on by itself and ends, with nothing more said of the switch.
+        store.arrive(&wf, &["tester/write-tests"]);
+        wf.drive(&work).unwrap();
+        assert!(!wf.waits_for_prompts(), "restart {restart}");
+        assert_eq!(
+            run_of(&wf, "coding")["status"],
+            "completed",
+            "restart {restart}"
+        );
+        assert_past_implement(&wf, &work);
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "restart {restart}");
     }
 }
 

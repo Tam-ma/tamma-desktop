@@ -95,6 +95,11 @@ downloaded and kept, so:
   `flow_disabled`.
 - `workflow.list` lists it under `unavailable` with `reason` (`flow_turned_off`, `flow_too_deep`,
   or `flow_disabled` for a broken one) and a plain `text`, never under `definitions`.
+- A person's start of a flow the store may still bring is kept until it comes; one the index
+  lists as off (it, or a flow it starts) is not kept, even while its file downloads: it is
+  refused as above. A start kept before that ends without a run when its flow is known to be
+  off, and its project's chat says why: `flows.held_turned_off` (switched off in the flow
+  store) or `flows.held_too_deep`, never that the store no longer offers it.
 - Turned on again, the next start runs it.
 - The load gate keeps reading its limits from the check flow while that flow is off: off
   refuses new check runs, never the check itself. A hold still starts the check's stop flow
@@ -147,7 +152,8 @@ refuses: it fails closed. The built-in path does not run in its place.
   and releases the work if its tree is on, with no restart or click; an index with the flow
   still off says that again. Each time why it waits changes, the wait records the flow of its
   tree that holds it now (`flow_off.flow_id`; one the store's index can't be read for keeps the
-  last) and its `WORKFLOW.RUN.WAITING` names it as `bookmark_id`. A sign-in to Tamma AI that happened, or hosted Lawh online
+  last) and its `WORKFLOW.RUN.WAITING` names it as `bookmark_id`. When another flow of its tree
+  holds it for the same reason, `flow_off.flow_id` is updated to it and nothing is said again. A sign-in to Tamma AI that happened, or hosted Lawh online
   again, is such a connection back. An address or client the app cannot use is never fetched: there Cancel, or a
   restart that can read the store, ends the wait. With no flow store in use at all, nothing can be
   off, and the work goes on.
@@ -168,7 +174,10 @@ refuses: it fails closed. The built-in path does not run in its place.
   part of that run.
 - A stage whose prompt is still downloading waits for it first (`PROMPT.DOWNLOADING`): no
   run is asked for yet, so nothing is said of the switch. Once the prompt is here, the start
-  meets the switch and the work waits on `flow_off` as above, until the flow is on.
+  meets the switch and the work waits on `flow_off` as above, until the flow is on. In the
+  other order (the switch first, then a prompt a coding stage needs starts downloading), the
+  work waits on the switch, and once the flow is on it waits for the prompt; a restart between
+  the two keeps the switch's wait as it was, said once.
 - With no entry for these ids, no `enabled` in it, or one broken in another way, the built-in
   path runs as before. An explicit JSON `false` refuses. `enabled` is read before anything else
   in an entry: an entry that says `false` stays off however broken the rest of it is (its

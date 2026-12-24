@@ -546,6 +546,8 @@ export const en = {
   "prompts.cannot_save": "Tamma can't save prompts on this computer; check free disk space. Your request starts as soon as they're saved.",
   "flows.held_unavailable": "A request that waited for Tamma's flows didn't start: the flow store no longer offers what it needs.",
   "flows.held_off": "A request that waited for Tamma's flows didn't start: the definition of the flow it needs came, and this version of Tamma can't use it.",
+  "flows.held_turned_off": "A request that waited for Tamma's flows didn't start: the flow it needs is switched off in the flow store.",
+  "flows.held_too_deep": "A request that waited for Tamma's flows didn't start: the flows it needs start each other more levels deep than Tamma allows.",
   "flows.held_invalid": "A request that waited for Tamma's flows didn't start: the flow that came doesn't take this kind of request.",
   "flows.held_recent": "A request that waited for Tamma's flows didn't run again: it ran a moment ago, and that result stands.",
   "flows.held_expired": "A request that waited for Tamma's flows didn't start: it waited too long. Ask for it again if you still need it.",

@@ -847,6 +847,8 @@ describe("live projection", () => {
     "prompts.cannot_save",
     "flows.held_unavailable",
     "flows.held_off",
+    "flows.held_turned_off",
+    "flows.held_too_deep",
     "flows.held_invalid",
     "flows.held_recent",
     "flows.held_expired",
