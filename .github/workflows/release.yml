@@ -216,8 +216,20 @@ jobs:
           set -euo pipefail
           if [ -z "${APPLE_CERTIFICATE:-}" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            # No Apple certificate: sign the whole app without one ("-"). Left out, the app keeps
+            # only its linker signature, and macOS on Apple Silicon calls the download damaged.
+            export APPLE_SIGNING_IDENTITY="-"
           fi
           pnpm tauri build --target "$BUILD_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.release.conf.json -- --locked
+
+      # What macOS checks first when someone opens a downloaded app.
+      - name: Check the macOS app's signature covers the whole app
+        if: runner.os == 'macOS'
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict --verbose=2 "apps/desktop/src-tauri/target/${BUILD_TARGET}/release/bundle/macos/"*.app
 
       # Unpacks the NSIS installer and the MSI, and fails if the app, tammad.exe or tamma.exe
       # they install does not embed icons/icon.ico.
