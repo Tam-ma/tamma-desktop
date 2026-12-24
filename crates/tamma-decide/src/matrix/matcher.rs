@@ -18890,6 +18890,9 @@ fn parse_git_config_into(
     //             die(_(include_depth_advice), MAX_INCLUDE_DEPTH, path, ...);
     // `access_or_die` lets ENOENT and ENOTDIR through, so a missing file is skipped at any depth.
     if includes.stack.len() > MAX_GIT_CONFIG_INCLUDE_DEPTH {
+        if walk_deadline.passed() {
+            return GitConfigRead::TimedOut;
+        }
         return match super::host_disk::metadata(path) {
             Err(e)
                 if matches!(
@@ -18902,13 +18905,44 @@ fn parse_git_config_into(
             _ => GitConfigRead::FailedClosed,
         };
     }
-    let canon = super::host_disk::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
+    if path == Path::new("/dev/null") {
+        return GitConfigRead::Clean;
+    }
+    if walk_deadline.passed() {
+        return GitConfigRead::TimedOut;
+    }
+    // One look tells a missing file, the cheap way to stall this walk (a config can name
+    // thousands), before anything else is asked of the disk about it.
+    let meta = super::host_disk::metadata(path);
+    let missing = matches!(&meta, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let canon = if missing {
+        normalize_path(path)
+    } else {
+        super::host_disk::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
+    };
     if includes.stack.contains(&canon) {
         return GitConfigRead::FailedClosed;
     }
+    if missing {
+        if !includes.stack.is_empty() {
+            // Read from an include line, which pushed this path last.
+            if let Some(target) = includes.targets.last_mut() {
+                target.missing = true;
+            }
+        }
+        return if require_exists {
+            GitConfigRead::FailedClosed
+        } else {
+            GitConfigRead::Clean
+        };
+    }
+    let Ok(meta) = meta else {
+        return GitConfigRead::FailedClosed;
+    };
     includes.stack.push(canon);
     let result = parse_git_config_file(
         path,
+        &meta,
         collect_remotes,
         require_exists,
         remotes,
@@ -18925,6 +18959,14 @@ fn parse_git_config_into(
 /// top file are read, and an eleventh that exists stops git.
 const MAX_GIT_CONFIG_INCLUDE_DEPTH: usize = 10;
 
+/// A file an include line names ([`GitConfigIncludes::targets`]).
+struct GitConfigIncludeTarget {
+    path: PathBuf,
+    /// The read found nothing there (a link that leads nowhere counts), so `path` has no real
+    /// place of its own: the disk is not asked for it again.
+    missing: bool,
+}
+
 /// What following `[include]`/`[includeIf]` needs while one config and its includes are read.
 struct GitConfigIncludes<'a> {
     /// The git dir of the repo the command runs in, as git may see it, for `gitdir:`/`gitdir/i:`:
@@ -18938,7 +18980,7 @@ struct GitConfigIncludes<'a> {
     /// Every include path met, resolved, whether the file exists or not: a file the agent may
     /// write before git reads it makes the config one Tamma cannot judge
     /// ([`git_config_includes_writable`]).
-    targets: Vec<PathBuf>,
+    targets: Vec<GitConfigIncludeTarget>,
     /// The files being read, outermost first (canonical): including one of them is a cycle.
     stack: Vec<PathBuf>,
     /// Include paths met so far, counted toward `MAX_GIT_CONFIG_ENTRIES` so the number of files
@@ -19019,6 +19061,9 @@ impl<'a> GitConfigIncludes<'a> {
 /// `/tmp`, that. A target that can't be resolved at all, or one met past the walk deadline,
 /// counts as writable.
 fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchContext) -> bool {
+    if includes.targets.is_empty() {
+        return false;
+    }
     let sandboxed_tmp = !cfg!(windows) && ctx.sandbox_verified && ctx.private_tmp_mounted;
     let given: Vec<PathBuf> = [
         ctx.run_root.as_deref(),
@@ -19041,153 +19086,247 @@ fn git_config_includes_writable(includes: &GitConfigIncludes<'_>, ctx: &MatchCon
     .collect();
     let resolved_roots: Vec<PathBuf> = given
         .iter()
-        .filter_map(|r| git_config_resolved_location(r))
+        .filter_map(|r| git_config_resolved_location(r, None))
         .collect();
+    let mut walk = IncludeTargetWalk::new(given, resolved_roots, includes.walk_deadline);
     includes
         .targets
         .iter()
-        .any(|t| path_touches_writable_root(t, &given, &resolved_roots, includes.walk_deadline))
+        .any(|t| walk.touches_writable_root(t))
 }
 
-/// Walks `target` component-by-component, following symlinks as the kernel does, and returns
-/// `true` if ANY traversed intermediate path or the final resolved location lies inside a
-/// writable root (`given` or `resolved_roots`), or if resolution fails/times out/loops.
-/// This catches both `..` traversals through a writable directory (`/run/sub/../../home/x`)
-/// and bounce-out symlinks that pass through a writable directory (`/ext/link_to_run/out`).
-fn path_touches_writable_root(
-    target: &Path,
-    given: &[PathBuf],
-    resolved_roots: &[PathBuf],
-    walk_deadline: &WalkDeadline,
-) -> bool {
-    const MAX_SYMLINK_HOPS: usize = 40;
-    enum Step {
-        Prefix(std::ffi::OsString),
-        Root,
-        Cur,
-        Parent,
-        Normal(std::ffi::OsString),
+/// One step of a path being walked.
+enum PathStep {
+    Prefix(std::ffi::OsString),
+    Root,
+    Cur,
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+impl PathStep {
+    fn of(c: Component<'_>) -> Self {
+        match c {
+            Component::Prefix(p) => Self::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => Self::Root,
+            Component::CurDir => Self::Cur,
+            Component::ParentDir => Self::Parent,
+            Component::Normal(s) => Self::Normal(s.to_os_string()),
+        }
     }
-    fn push_front(queue: &mut std::collections::VecDeque<Step>, path: &Path) {
-        let steps: Vec<Step> = path
-            .components()
-            .map(|c| match c {
-                std::path::Component::Prefix(p) => Step::Prefix(p.as_os_str().to_os_string()),
-                std::path::Component::RootDir => Step::Root,
-                std::path::Component::CurDir => Step::Cur,
-                std::path::Component::ParentDir => Step::Parent,
-                std::path::Component::Normal(s) => Step::Normal(s.to_os_string()),
-            })
-            .collect();
-        for s in steps.into_iter().rev() {
-            queue.push_front(s);
+}
+
+/// Where the walk of a path got to without touching a writable root.
+#[derive(Clone, Default)]
+struct WalkedTo {
+    cur: PathBuf,
+    /// Links followed so far.
+    hops: usize,
+}
+
+/// Judges the include targets of one config read ([`git_config_includes_writable`]). A config
+/// can name thousands of files in one folder, so each folder is walked and resolved once.
+struct IncludeTargetWalk<'a> {
+    /// The writable roots as given, and as the disk resolves them.
+    given: Vec<PathBuf>,
+    resolved_roots: Vec<PathBuf>,
+    walk_deadline: &'a WalkDeadline,
+    /// Where the walk of each target's folder ended (`None`: it touches a writable root, or
+    /// can't be told). Keyed by the folder's bytes as written, like the caches of
+    /// [`PathEvalState`].
+    walked: FastMap<&'a std::ffi::OsStr, Option<WalkedTo>>,
+    /// Each target's folder as [`git_config_real_location`] gives it.
+    resolved: FastMap<&'a std::ffi::OsStr, Option<PathBuf>>,
+}
+
+impl<'a> IncludeTargetWalk<'a> {
+    fn new(
+        given: Vec<PathBuf>,
+        resolved_roots: Vec<PathBuf>,
+        walk_deadline: &'a WalkDeadline,
+    ) -> Self {
+        Self {
+            given,
+            resolved_roots,
+            walk_deadline,
+            walked: FastMap::default(),
+            resolved: FastMap::default(),
         }
     }
 
-    let inside = |p: &Path| {
-        given.iter().any(|r| super::plat_path::within(p, r))
-            || resolved_roots
-                .iter()
-                .any(|r| super::plat_path::within(p, r))
-    };
-
-    if walk_deadline.passed() {
-        return true;
-    }
-    let written = normalize_path(target);
-    if inside(&written) {
-        return true;
+    fn inside(&self, p: &Path) -> bool {
+        self.given
+            .iter()
+            .chain(&self.resolved_roots)
+            .any(|r| super::plat_path::within(p, r))
     }
 
-    let mut queue = std::collections::VecDeque::new();
-    push_front(&mut queue, target);
-    let mut cur = PathBuf::new();
-    let mut hops = 0usize;
-
-    while let Some(step) = queue.pop_front() {
-        if walk_deadline.passed() {
+    /// Walks `target` component-by-component, following symlinks as the kernel does, and returns
+    /// `true` if ANY traversed intermediate path or the final resolved location lies inside a
+    /// writable root (`given` or `resolved_roots`), or if resolution fails/times out/loops.
+    /// This catches both `..` traversals through a writable directory (`/run/sub/../../home/x`)
+    /// and bounce-out symlinks that pass through a writable directory (`/ext/link_to_run/out`).
+    fn touches_writable_root(&mut self, target: &'a GitConfigIncludeTarget) -> bool {
+        if self.walk_deadline.passed() {
             return true;
         }
-        match step {
-            Step::Prefix(p) => {
-                cur = PathBuf::from(p);
-            }
-            Step::Root => {
-                cur.push(std::path::Component::RootDir.as_os_str());
-            }
-            Step::Cur => {}
-            Step::Parent => {
-                cur.pop();
-                if !cur.as_os_str().is_empty() && inside(&cur) {
-                    return true;
-                }
-            }
-            Step::Normal(seg) => {
-                cur.push(&seg);
-                if inside(&cur) {
-                    return true;
-                }
-                match super::host_disk::symlink_metadata(&cur) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        hops += 1;
-                        if hops > MAX_SYMLINK_HOPS {
-                            return true;
-                        }
-                        let Ok(link_target) = super::host_disk::read_link(&cur) else {
-                            return true;
-                        };
-                        let restarts_root = link_target.components().next().is_some_and(|c| {
-                            matches!(
-                                c,
-                                std::path::Component::Prefix(_) | std::path::Component::RootDir
-                            )
-                        });
-                        if restarts_root {
-                            cur.clear();
-                        } else {
-                            cur.pop();
-                        }
-                        push_front(&mut queue, &link_target);
-                    }
-                    Ok(_) => {
-                        if let Ok(real) = super::host_disk::canonicalize(&cur) {
-                            if inside(&real) {
-                                return true;
-                            }
-                            cur = real;
-                        }
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) => {}
-                    Err(_) => return true,
-                }
-            }
+        if self.inside(&normalize_path(&target.path)) {
+            return true;
+        }
+        let Some(end) = self.walk_target(&target.path) else {
+            return true;
+        };
+        if !end.cur.as_os_str().is_empty() && self.inside(&end.cur) {
+            return true;
+        }
+        match self.resolve_target(target) {
+            Some(real) => self.inside(&real),
+            None => true,
         }
     }
 
-    if !cur.as_os_str().is_empty() && inside(&cur) {
-        return true;
+    /// `target`'s folder and file name, when it ends in a name. The steps to `target` are then
+    /// the steps to the folder and that name, so what the folder gave can be used again.
+    fn folder_and_name(target: &'a Path) -> Option<(&'a Path, &'a std::ffi::OsStr)> {
+        match target.components().next_back()? {
+            Component::Normal(name) => Some((target.parent()?, name)),
+            _ => None,
+        }
     }
-    match git_config_resolved_location(target) {
-        Some(real) => inside(&real),
-        None => true,
+
+    fn walk_target(&mut self, target: &'a Path) -> Option<WalkedTo> {
+        let Some((folder, name)) = Self::folder_and_name(target) else {
+            return self.walk(WalkedTo::default(), target.components().map(PathStep::of));
+        };
+        let from = match self.walked.get(folder.as_os_str()) {
+            Some(hit) => hit.clone(),
+            None => {
+                let end = self.walk(WalkedTo::default(), folder.components().map(PathStep::of));
+                self.walked.insert(folder.as_os_str(), end.clone());
+                end
+            }
+        }?;
+        self.walk(from, std::iter::once(PathStep::Normal(name.to_os_string())))
+    }
+
+    /// Takes `steps` on from `at`. `None` as soon as a path on the way is inside a writable root
+    /// or can't be told, or the deadline passes.
+    fn walk(&self, at: WalkedTo, steps: impl Iterator<Item = PathStep>) -> Option<WalkedTo> {
+        const MAX_SYMLINK_HOPS: usize = 40;
+        let WalkedTo { mut cur, mut hops } = at;
+        let mut queue: VecDeque<PathStep> = steps.collect();
+        while let Some(step) = queue.pop_front() {
+            if self.walk_deadline.passed() {
+                return None;
+            }
+            match step {
+                PathStep::Prefix(p) => {
+                    cur = PathBuf::from(p);
+                }
+                PathStep::Root => {
+                    cur.push(Component::RootDir.as_os_str());
+                }
+                PathStep::Cur => {}
+                PathStep::Parent => {
+                    cur.pop();
+                    if !cur.as_os_str().is_empty() && self.inside(&cur) {
+                        return None;
+                    }
+                }
+                PathStep::Normal(seg) => {
+                    cur.push(&seg);
+                    if self.inside(&cur) {
+                        return None;
+                    }
+                    match super::host_disk::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            hops += 1;
+                            if hops > MAX_SYMLINK_HOPS {
+                                return None;
+                            }
+                            let link_target = super::host_disk::read_link(&cur).ok()?;
+                            let restarts_root = link_target.components().next().is_some_and(|c| {
+                                matches!(c, Component::Prefix(_) | Component::RootDir)
+                            });
+                            if restarts_root {
+                                cur.clear();
+                            } else {
+                                cur.pop();
+                            }
+                            let link_steps: Vec<PathStep> =
+                                link_target.components().map(PathStep::of).collect();
+                            for s in link_steps.into_iter().rev() {
+                                queue.push_front(s);
+                            }
+                        }
+                        Ok(_) => {
+                            if let Ok(real) = super::host_disk::canonicalize(&cur) {
+                                if self.inside(&real) {
+                                    return None;
+                                }
+                                cur = real;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+        Some(WalkedTo { cur, hops })
+    }
+
+    /// [`git_config_resolved_location`] of `target`.
+    fn resolve_target(&mut self, target: &'a GitConfigIncludeTarget) -> Option<PathBuf> {
+        let Some((folder, name)) = Self::folder_and_name(&target.path) else {
+            return git_config_resolved_location(&target.path, Some(self.walk_deadline));
+        };
+        if !target.missing {
+            if let Ok(real) = super::host_disk::canonicalize(&target.path) {
+                return Some(normalize_path(&real));
+            }
+        }
+        let real_folder = match self.resolved.get(folder.as_os_str()) {
+            Some(hit) => hit.clone(),
+            None => {
+                let real = git_config_real_location(folder, Some(self.walk_deadline));
+                self.resolved.insert(folder.as_os_str(), real.clone());
+                real
+            }
+        }?;
+        Some(normalize_path(&real_folder.join(name)))
     }
 }
 
 /// Where `path` is on disk: its nearest existing folder resolved through links, with the rest
 /// appended. A `..` is resolved after the link before it, as the kernel does (`lnk/../x` is in
-/// the folder that holds `lnk`'s target). `None` when nothing on the way can be resolved.
-fn git_config_resolved_location(path: &Path) -> Option<PathBuf> {
+/// the folder that holds `lnk`'s target). `None` when nothing on the way can be resolved, or
+/// when `walk_deadline` passes first: a path can name thousands of folders that don't exist, and
+/// each is one more look.
+fn git_config_resolved_location(
+    path: &Path,
+    walk_deadline: Option<&WalkDeadline>,
+) -> Option<PathBuf> {
+    git_config_real_location(path, walk_deadline).map(|p| normalize_path(&p))
+}
+
+/// [`git_config_resolved_location`] with any `..` after the existing folder left in, so a name
+/// can still be added to it.
+fn git_config_real_location(path: &Path, walk_deadline: Option<&WalkDeadline>) -> Option<PathBuf> {
     let mut cur = path;
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     loop {
+        if walk_deadline.is_some_and(WalkDeadline::passed) {
+            return None;
+        }
         if let Ok(real) = super::host_disk::canonicalize(cur) {
             let mut out = real;
             out.extend(rest.iter().rev());
-            return Some(normalize_path(&out));
+            return Some(out);
         }
         rest.push(cur.components().next_back()?.as_os_str());
         cur = cur.parent()?;
@@ -19544,10 +19683,12 @@ impl Wildmatch<'_> {
     }
 }
 
-/// [`parse_git_config_into`] for one file already on the include stack.
+/// [`parse_git_config_into`] for one file already on the include stack, which is there
+/// (`meta`).
 #[allow(clippy::too_many_arguments)]
 fn parse_git_config_file(
     path: &Path,
+    meta: &std::fs::Metadata,
     collect_remotes: bool,
     require_exists: bool,
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
@@ -19570,23 +19711,6 @@ fn parse_git_config_file(
     }
     let included = includes.stack.len() > 1;
 
-    if path == Path::new("/dev/null") {
-        return GitConfigRead::Clean;
-    }
-    if walk_deadline.passed() {
-        return GitConfigRead::TimedOut;
-    }
-    let meta = match super::host_disk::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return if require_exists {
-                GitConfigRead::FailedClosed
-            } else {
-                GitConfigRead::Clean
-            }
-        }
-        Err(_) => return GitConfigRead::FailedClosed,
-        Ok(m) => m,
-    };
     // Real git warns and treats a directory in `GIT_CONFIG_GLOBAL` / optional global config
     // as empty rather than aborting; required repo `.git/config` or non-regular files (FIFOs,
     // sockets, oversized files) still fail closed.
@@ -19794,7 +19918,10 @@ fn parse_git_config_file(
                             else {
                                 return GitConfigRead::FailedClosed;
                             };
-                            includes.targets.push(target.clone());
+                            includes.targets.push(GitConfigIncludeTarget {
+                                path: target.clone(),
+                                missing: false,
+                            });
                             if *onbranch {
                                 includes.onbranch_depth += 1;
                             }
@@ -20142,8 +20269,11 @@ fn load_global_git_url_rules(
                 break;
             }
         }
-        if git_config_includes_writable(&includes, ctx) {
+        if !rules.failed_closed && git_config_includes_writable(&includes, ctx) {
             rules.failed_closed = true;
+            if walk_deadline.passed() {
+                ctx.note_out_of_time(OutOfTime::GitConfigRead);
+            }
         }
     }
 
@@ -20228,8 +20358,11 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
     {
         cfg.failed_closed = true;
     }
-    if git_config_includes_writable(&includes, ctx) {
+    if !cfg.failed_closed && git_config_includes_writable(&includes, ctx) {
         cfg.failed_closed = true;
+        if walk_deadline.passed() {
+            ctx.note_out_of_time(OutOfTime::GitConfigRead);
+        }
     }
 
     if let Ok(mut s) = ctx.eval_state.lock() {
@@ -26460,6 +26593,61 @@ mod out_of_time_tests {
     }
 
     #[test]
+    fn placing_an_include_stops_at_the_deadline() {
+        // One include can name a file under thousands of folders that don't exist, and finding
+        // the nearest one that does takes a look for each.
+        const FOLDERS: usize = 300;
+        let (_tmp, root) = repo();
+        let mut path = root.join("no");
+        path.extend(std::iter::repeat_n("x", FOLDERS));
+        let steps = path.components().count();
+        let target = GitConfigIncludeTarget {
+            path,
+            missing: true,
+        };
+        let judge = |checks: usize| {
+            let deadline = after_checks(checks);
+            let (touches, reads) = crate::matrix::measure_reads(|| {
+                IncludeTargetWalk::new(Vec::new(), Vec::new(), &deadline)
+                    .touches_writable_root(&target)
+            });
+            (touches, reads.disk_calls)
+        };
+        let (touches, all) = judge(10 * steps);
+        assert!(!touches, "in no writable root");
+        // Checks: on entry, one for each step, then one for each folder looked for: `FOLDERS`
+        // that don't exist and the one that does.
+        let (touches, some) = judge(1 + steps + 10);
+        assert!(
+            touches,
+            "stopped while looking for the folder: fails closed"
+        );
+        assert_eq!(all - some, FOLDERS + 1 - 10, "of {all} looks");
+    }
+
+    #[test]
+    fn a_missing_include_past_the_depth_limit_stops_at_the_deadline() {
+        let (_tmp, root) = repo();
+        let read = |checks: usize| {
+            let deadline = after_checks(checks);
+            let mut includes = GitConfigIncludes::new(Vec::new(), None, &deadline);
+            includes.stack = vec![root.join("x"); MAX_GIT_CONFIG_INCLUDE_DEPTH + 1];
+            parse_git_config_into(
+                &root.join("missing.inc"),
+                true,
+                false,
+                &mut BTreeMap::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &deadline,
+                &mut includes,
+            )
+        };
+        assert_eq!(read(1), GitConfigRead::Clean);
+        assert_eq!(read(0), GitConfigRead::TimedOut);
+    }
+
+    #[test]
     fn the_refs_read_says_time_ran_out_inside_its_line_loop() {
         let (_tmp, root) = repo();
         git(
@@ -26608,6 +26796,53 @@ mod out_of_time_tests {
         let ctx = tripping_after(&root, 1);
         assert!(load_global_git_url_rules(&env, &repo, &ctx).failed_closed);
         assert_eq!(ctx.out_of_time(), Some(OutOfTime::GitConfigRead));
+    }
+
+    #[test]
+    fn placing_the_includes_of_a_config_says_time_ran_out() {
+        let (_tmp, root) = repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = tamma_core::paths::canonicalize(elsewhere.path()).unwrap();
+        let include = format!(
+            "[include]\n\tpath = {}/missing.inc\n",
+            elsewhere.display().to_string().replace('\\', "/")
+        );
+        let global = elsewhere.join("global.gitconfig");
+        std::fs::write(&global, &include).unwrap();
+        let config = root.join(".git/config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + &include).unwrap();
+        let env = vec![
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string()),
+        ];
+        let load_global = |ctx: &MatchContext| {
+            let repo = resolve_git_repo_for_dir(&root, ctx).unwrap();
+            load_global_git_url_rules(&env, &repo, ctx).failed_closed
+        };
+        let load_repo = |ctx: &MatchContext| {
+            let repo = resolve_git_repo_for_dir(&root, ctx).unwrap();
+            load_repo_git_config_remotes(&repo, ctx).failed_closed
+        };
+        type Load<'a> = &'a dyn Fn(&MatchContext) -> bool;
+        for (what, load) in [("global", &load_global as Load), ("repo", &load_repo)] {
+            let ctx = tripping_after(&root, 1000);
+            assert!(!load(&ctx), "{what}: with time");
+            assert_eq!(ctx.out_of_time(), None, "{what}: with time");
+            // Checks: on entry, at physical and logical line 0, on reading the include, then
+            // while finding where the include is.
+            let all = checks_made(&ctx, 1000);
+            assert!(all > 5, "{what}: {all} checks");
+            for checks in 4..all {
+                let ctx = tripping_after(&root, checks);
+                assert!(load(&ctx), "{what}: {checks} of {all} checks");
+                assert_eq!(
+                    ctx.out_of_time(),
+                    Some(OutOfTime::GitConfigRead),
+                    "{what}: {checks} of {all} checks"
+                );
+            }
+        }
     }
 
     #[test]
