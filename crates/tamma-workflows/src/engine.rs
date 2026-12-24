@@ -9366,6 +9366,26 @@ impl Workflows {
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         self.authorize_cloud_action_inner(workflow, action, None, title, None, false, cancelled)
+            .map(CloudAnswer::allows)
+    }
+
+    /// [`Self::authorize_cloud_action`] for a step that reports a refusal as one: it tells a
+    /// person's or a rule's "no" from a question that could not be asked or was never answered.
+    /// `card`, when given, is what the approval says about the action.
+    pub fn ask_cloud_action(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        title: &str,
+        card: Option<CardSummary<'_>>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CloudAnswer> {
+        match self
+            .authorize_cloud_action_inner(workflow, action, None, title, card, false, cancelled)
+        {
+            Err(e) if e.stable_code() == Some(GOVERNANCE_DENIED) => Ok(CloudAnswer::Refused),
+            answer => answer,
+        }
     }
 
     /// Like [`Self::authorize_cloud_action`], but forces an explicit human approval card even
@@ -9380,6 +9400,7 @@ impl Workflows {
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         self.authorize_cloud_action_inner(workflow, action, None, title, None, true, cancelled)
+            .map(CloudAnswer::allows)
     }
 
     /// The project's checks pinned at the run's base commit, as a local stage turn pins them
@@ -9416,6 +9437,7 @@ impl Workflows {
             false,
             cancelled,
         )
+        .map(CloudAnswer::allows)
     }
 
     /// [`Self::authorize_cloud_action_at_level`] whose card, when it asks, says what the call
@@ -9443,6 +9465,7 @@ impl Workflows {
             false,
             cancelled,
         )
+        .map(CloudAnswer::allows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9455,19 +9478,26 @@ impl Workflows {
         summary: Option<CardSummary<'_>>,
         force_human: bool,
         cancelled: impl Fn() -> bool,
-    ) -> Result<bool> {
+    ) -> Result<CloudAnswer> {
         let decide = |c: &Connection| match level {
             None => crate::policy::decide(c, action),
             Some(level) => crate::policy::decide_at_level(c, action, level),
         };
+        // With nobody to ask, the rules alone answer: what needs a person is refused.
+        let by_the_rules = |c: &Connection| -> Result<CloudAnswer> {
+            Ok(match decide(c)?.decision {
+                Decision::Automated => CloudAnswer::Allowed,
+                Decision::Human | Decision::Denied => CloudAnswer::Refused,
+            })
+        };
         let Some(wf) = workflow else {
             if force_human {
-                return Ok(false);
+                return Ok(CloudAnswer::Refused);
             }
-            return self.read(|c| Ok(decide(c)?.decision == Decision::Automated));
+            return self.read(by_the_rules);
         };
         if wf.params.get("person").and_then(Value::as_bool) == Some(false) {
-            return self.read(|c| Ok(decide(c)?.decision == Decision::Automated));
+            return self.read(by_the_rules);
         }
         if cancelled()
             || !self.read(|c| {
@@ -9475,7 +9505,7 @@ impl Workflows {
                 Ok(current.status == "running" && current.generation == wf.generation)
             })?
         {
-            return Ok(false);
+            return Ok(CloudAnswer::NotAsked);
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
         let stage_id = new_id();
@@ -9512,10 +9542,10 @@ impl Workflows {
             level,
         )?;
         match gate {
-            None => Ok(true),
+            None => Ok(CloudAnswer::Allowed),
             Some(Step::Waiting { bookmark_id, .. }) => loop {
                 if cancelled() {
-                    return Ok(false);
+                    return Ok(CloudAnswer::NotAsked);
                 }
                 let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;
                 match bookmark {
@@ -9523,13 +9553,23 @@ impl Workflows {
                         std::thread::sleep(std::time::Duration::from_millis(50))
                     }
                     Some(b) => {
-                        return Ok(b.response.is_some_and(|r| r["decision"] == "accept")
-                            && self.read(|c| Ok(decide(c)?.decision != Decision::Denied))?)
+                        let answer = b.response.as_ref().and_then(|r| r["decision"].as_str());
+                        return Ok(match answer {
+                            // Closed without an answer (the run ended under it).
+                            None => CloudAnswer::NotAsked,
+                            Some("accept")
+                                if self
+                                    .read(|c| Ok(decide(c)?.decision != Decision::Denied))? =>
+                            {
+                                CloudAnswer::Allowed
+                            }
+                            Some(_) => CloudAnswer::Refused,
+                        });
                     }
-                    None => return Ok(false),
+                    None => return Ok(CloudAnswer::NotAsked),
                 }
             },
-            Some(_) => Ok(false),
+            Some(_) => Ok(CloudAnswer::Refused),
         }
     }
 
@@ -9589,13 +9629,30 @@ impl Workflows {
     }
 
     /// The commit a flow asks for as a step of its own: [`Self::cloud_commit`], put on the run's
-    /// branch and read back from git. `None` when the branch already has everything the worktree
-    /// holds: nothing is committed then. A merge that is still open is refused: this commit
+    /// branch and read back from git. A merge that is still open is refused: this commit
     /// has one parent, so it would lose the merge.
+    ///
+    /// Work an agent committed on the run's branch itself is committed: with nothing left in the
+    /// worktree the step's commit is the branch as it is, after the same guard over every commit
+    /// on it. `None` when the branch has nothing new since the last commit Tamma knows
+    /// ([`Self::last_known_commit`]). `asked_at`, when given, is where the branch was when the
+    /// commit was approved: one that moved since is refused.
     ///
     /// The same `turn` again (a restart before the step was reported) finds the commit it made
     /// and makes no other.
-    pub fn cloud_commit_step(&self, wf: &WorkflowRow, turn: &str) -> Result<Option<Value>> {
+    pub fn cloud_commit_step(
+        &self,
+        wf: &WorkflowRow,
+        turn: &str,
+        asked_at: Option<&str>,
+    ) -> Result<Option<Value>> {
+        if let Some(asked_at) = asked_at {
+            if self.cloud_head(wf)?.as_deref() != Some(asked_at) {
+                return Err(WorkflowError::conflict(
+                    "The run's branch moved after its commit was approved.",
+                ));
+            }
+        }
         let Some(change) = self.cloud_commit_checked(wf, turn, None, true)? else {
             return Ok(None);
         };
@@ -9628,6 +9685,103 @@ impl Workflows {
         Ok(Some(change))
     }
 
+    /// Where the run's own checkout is; `None` without one.
+    fn cloud_head(&self, wf: &WorkflowRow) -> Result<Option<String>> {
+        let Some(ws) = self.cfg.ports.workspace.as_ref() else {
+            return Ok(None);
+        };
+        let Some(rec) = existing_checkout(ws, wf).map_err(WorkflowError::from_git)? else {
+            return Ok(None);
+        };
+        let root = ws
+            .active_path(&rec.worktree_id)
+            .map_err(WorkflowError::from_git)?;
+        let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
+        git.head(&root).map_err(WorkflowError::from_git)
+    }
+
+    /// The last commit under `head` that Tamma knows for this run: its own last commit or sync,
+    /// or the run's base when there is none or `head` is not built on it.
+    fn last_known_commit(
+        &self,
+        wf: &WorkflowRow,
+        rec: &tamma_git::WorktreeRecord,
+        git: &tamma_git::Git,
+        root: &std::path::Path,
+        head: &str,
+    ) -> Result<String> {
+        let kept = self.read(|c| {
+            Ok(load_workflow(c, &wf.workflow_id)?
+                .outputs
+                .get("implement")
+                .and_then(|v| v["head"].as_str())
+                .map(str::to_owned))
+        })?;
+        Ok(kept
+            .filter(|k| {
+                tamma_git::runner::is_full_oid(k) && git.is_ancestor(root, k, head).unwrap_or(false)
+            })
+            .unwrap_or_else(|| rec.resolved_base_oid.clone()))
+    }
+
+    /// What an agent committed on the run's branch itself since the last commit Tamma knows,
+    /// for the approval of a commit step to say. `None` when it committed nothing.
+    pub fn cloud_agent_commits(&self, wf: &WorkflowRow) -> Result<Option<AgentCommits>> {
+        let Some(ws) = self.cfg.ports.workspace.as_ref() else {
+            return Ok(None);
+        };
+        let Some(rec) = existing_checkout(ws, wf).map_err(WorkflowError::from_git)? else {
+            return Ok(None);
+        };
+        let root = ws
+            .active_path(&rec.worktree_id)
+            .map_err(WorkflowError::from_git)?;
+        let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
+        let Some(head) = git.head(&root).map_err(WorkflowError::from_git)? else {
+            return Ok(None);
+        };
+        let since = self.last_known_commit(wf, &rec, &git, &root, &head)?;
+        if since == head {
+            return Ok(None);
+        }
+        let read = |args: &[&str]| -> Result<String> {
+            Ok(git
+                .cmd(&root)
+                .args(args.iter().copied())
+                .run()
+                .map_err(WorkflowError::from_git)?
+                .text())
+        };
+        let commits = read(&[
+            "log",
+            "--no-show-signature",
+            "--format=%h %s",
+            "--end-of-options",
+            &format!("{since}..{head}"),
+        ])?;
+        let files = read(&[
+            "diff",
+            "--name-only",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            &since,
+            &head,
+        ])?;
+        let commits: Vec<String> = commits.lines().map(str::to_owned).collect();
+        Ok((!commits.is_empty()).then(|| AgentCommits {
+            head,
+            commits,
+            files: files
+                .split('\0')
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }))
+    }
+
     /// Whether [`Self::cloud_commit_step`] already made its commit for `turn`.
     pub fn cloud_commit_made(&self, wf: &WorkflowRow, turn: &str) -> bool {
         self.cfg.ports.workspace.as_ref().is_some_and(|ws| {
@@ -9651,8 +9805,9 @@ impl Workflows {
             .ok_or_else(|| WorkflowError::conflict("Nothing was committed"))
     }
 
-    /// `only_changes`: `None`, and no commit, when `HEAD` already holds the snapshot. Otherwise
-    /// it is sealed all the same (a delivery needs a commit to name).
+    /// `only_changes`: a snapshot `HEAD` already holds gets no commit of its own. It is `HEAD`
+    /// when an agent put something new there, and `None` when nothing is new. Without
+    /// `only_changes` it is sealed all the same (a delivery needs a commit to name).
     fn cloud_commit_checked(
         &self,
         wf: &WorkflowRow,
@@ -9716,6 +9871,8 @@ impl Workflows {
             ));
         }
         let parent = snap.head.as_deref().unwrap_or(&rec.resolved_base_oid);
+        // The agent committed all of it already.
+        let mut committed_already = false;
         if only_changes && cp.reviewed_commit.is_none() {
             let merging = git
                 .cmd(&root)
@@ -9728,8 +9885,14 @@ impl Workflows {
                     "A merge is still open in the run's worktree; nothing was committed.",
                 ));
             }
-            if commit_tree_oid(&git, &root, parent)?.as_deref() == Some(snap.tree.as_str()) {
-                return Ok(None);
+            let holds = |commit: &str| -> Result<bool> {
+                Ok(commit_tree_oid(&git, &root, commit)?.as_deref() == Some(snap.tree.as_str()))
+            };
+            if holds(parent)? {
+                if holds(&self.last_known_commit(wf, &rec, &git, &root, parent)?)? {
+                    return Ok(None);
+                }
+                committed_already = true;
             }
         }
         let head = if let Some(head) = &cp.reviewed_commit {
@@ -9754,21 +9917,24 @@ impl Workflows {
                 )
                 .map_err(WorkflowError::from_git)?;
             }
-            let head = git
-                .cmd(&root)
-                .repository_identity()
-                .map_err(git_err)?
-                .args([
-                    "commit-tree",
-                    &snap.tree,
-                    "-p",
-                    parent,
-                    "-m",
-                    "Implement the requested change",
-                ])
-                .run()
-                .map_err(git_err)?
-                .text();
+            let head = if committed_already {
+                parent.to_owned()
+            } else {
+                git.cmd(&root)
+                    .repository_identity()
+                    .map_err(git_err)?
+                    .args([
+                        "commit-tree",
+                        &snap.tree,
+                        "-p",
+                        parent,
+                        "-m",
+                        "Implement the requested change",
+                    ])
+                    .run()
+                    .map_err(git_err)?
+                    .text()
+            };
             ws.pin_reviewed(&cp, &head).map_err(git_err)?;
             head
         };
@@ -11117,7 +11283,7 @@ impl Workflows {
             Decision::Denied => {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
-                    "GOVERNANCE.DENIED",
+                    GOVERNANCE_DENIED,
                     "Project policy does not allow this action.",
                 ))
             }
@@ -15426,6 +15592,37 @@ fn exact_strings_is_fixable(local: &Value) -> bool {
         .unwrap_or_default();
     let open: Vec<&Value> = proofs.iter().filter(|p| p["verdict"] != "proven").collect();
     open.is_empty() || open.iter().any(|p| p["verdict"] != "input_also_holds")
+}
+
+/// The stable code of an action the project's policy does not allow at all.
+const GOVERNANCE_DENIED: &str = "GOVERNANCE.DENIED";
+
+/// What came of asking for one cloud-directed operation ([`Workflows::ask_cloud_action`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudAnswer {
+    Allowed,
+    /// The person said no, or the rules do not allow it.
+    Refused,
+    /// Nobody refused: the run is not the current one or not running, or its question closed
+    /// without an answer.
+    NotAsked,
+}
+
+impl CloudAnswer {
+    fn allows(self) -> bool {
+        self == CloudAnswer::Allowed
+    }
+}
+
+/// Commits on the run's branch that Tamma did not make ([`Workflows::cloud_agent_commits`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCommits {
+    /// Where the branch is.
+    pub head: String,
+    /// `<short id> <subject>`, newest first.
+    pub commits: Vec<String>,
+    /// The files they change, all together.
+    pub files: Vec<String>,
 }
 
 /// The two texts of an approval card that says what a call is: `shared`, the task's summary,

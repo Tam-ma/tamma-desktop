@@ -1823,12 +1823,14 @@ Return a JSON object with:
     }
 
     /// A stage whose own call is `commit`. It reports what git holds:
-    /// * `done`: the run's branch is at a commit of what the worktree holds. A restart between
+    /// * `done`: the run's branch is at a commit of what the worktree holds, made here or by an
+    ///   agent since Tamma's last one (the approval then says what is in it). A restart between
     ///   the commit and its report finds that commit: no second one, and nobody is asked again.
-    /// * `denied`: the person or the rules refused; nothing was committed.
-    /// * [`NOTHING_TO_COMMIT`], with no outcome: the branch already has everything. The cell
+    /// * `denied`: the person or the rules refused; nothing was committed here.
+    /// * [`NOTHING_TO_COMMIT`], with no outcome: the branch has nothing new. The cell
     ///   has no outcome for it, so it is not reported as one of the others.
-    /// * `failed`, or `blocked` for a secret file, with no outcome: nothing was committed.
+    /// * `failed`, or `blocked` for a secret file, with no outcome: nothing was committed, or
+    ///   the question could not be asked.
     fn commit_step(
         &self,
         ctx: &StepContext<'_>,
@@ -1838,24 +1840,38 @@ Return a JSON object with:
         delivery: &mut Delivery,
     ) -> CallOutcome {
         use tamma_brain_client::protocol::ActionOutcome;
+        use tamma_workflows::engine::CloudAnswer;
+        let mut asked_at = None;
         if !w.cloud_commit_made(wf, turn) {
-            let cancelled = || ctx.cancel.is_cancelled();
-            match w.authorize_cloud_action(Some(wf), COMMIT_ACTION, COMMIT_TITLE, cancelled) {
-                Ok(true) => {}
-                Ok(false) => {
+            let own = match w.cloud_agent_commits(wf) {
+                Ok(own) => own,
+                Err(e) => return commit_failed(&e),
+            };
+            let card = own.as_ref().map(agent_commits_card);
+            let answer = w.ask_cloud_action(
+                Some(wf),
+                COMMIT_ACTION,
+                COMMIT_TITLE,
+                card.as_ref().map(CardText::as_summary),
+                || ctx.cancel.is_cancelled(),
+            );
+            match answer {
+                Ok(CloudAnswer::Allowed) => {}
+                Ok(CloudAnswer::Refused) => {
                     return CallOutcome {
                         action_outcome: Some(ActionOutcome::Denied),
                         ..CallOutcome::blocked("governance.denied")
                     }
                 }
-                // Nobody refused: the question could not be asked.
+                Ok(CloudAnswer::NotAsked) => return CallOutcome::failed("git_action.failed"),
                 Err(e) => return commit_failed(&e),
             }
+            asked_at = own.map(|own| own.head);
         }
         if !self.ensure_worktree(ctx) {
             return CallOutcome::failed("git_action.failed");
         }
-        match w.cloud_commit_step(wf, turn) {
+        match w.cloud_commit_step(wf, turn, asked_at.as_deref()) {
             Ok(Some(change)) => {
                 delivery.invalidate_verification();
                 delivery.change = Some(change);
@@ -6640,6 +6656,36 @@ fn shell_card_summary_from_value(
         command_local_truncated: local_fmt.omitted,
         command_shared: shared_fmt.display,
         command_shared_truncated: shared_fmt.omitted,
+    }
+}
+
+/// What a commit step's approval says when an agent already committed on the run's branch: how
+/// much, and on this computer's card also which commits and files.
+fn agent_commits_card(own: &tamma_workflows::engine::AgentCommits) -> CardText {
+    let some = |n: usize, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    let shared = format!(
+        "The agent already made {} on this run's branch, changing {}. They count as this step's \
+         commit, with anything not committed yet.",
+        some(own.commits.len(), "commit", "commits"),
+        some(own.files.len(), "file", "files"),
+    );
+    let list = |items: &[String]| {
+        format_command_display(&items.join(", "), redact_secrets, MAX_CARD_COMMAND_CHARS).display
+    };
+    CardText {
+        local: format!(
+            "{shared}\nCommits: {}\nFiles: {}",
+            list(&own.commits),
+            list(&own.files)
+        ),
+        shared,
+        command_local: String::new(),
+        command_local_truncated: 0,
+        command_shared: String::new(),
+        command_shared_truncated: 0,
     }
 }
 
