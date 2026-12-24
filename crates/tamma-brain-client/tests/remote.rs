@@ -2484,9 +2484,12 @@ async fn a_commit_stage_reports_the_outcome_git_gave_and_never_guesses_done() {
     use tamma_brain_client::protocol::{ActionOutcome, Role};
     struct CommitExec;
     impl ExactCallExecutor for CommitExec {
-        fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+        fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+            if matches!(call, ExactCall::GitAction { action_key, .. } if action_key == "push") {
+                return CallOutcome::failed("git_action.failed");
+            }
             match ctx.directive.stage_id.as_str() {
-                "made" | "push" => CallOutcome {
+                "made" | "push" | "then_push" => CallOutcome {
                     action_outcome: Some(ActionOutcome::Done),
                     ..CallOutcome::default()
                 },
@@ -2499,20 +2502,22 @@ async fn a_commit_stage_reports_the_outcome_git_gave_and_never_guesses_done() {
             }
         }
     }
-    let commit = || {
-        vec![ExactCall::GitAction {
-            action_key: "commit".into(),
-            base_ref: None,
-            allow_detached: None,
-        }]
+    let git = |key: &str| ExactCall::GitAction {
+        action_key: key.into(),
+        base_ref: None,
+        allow_detached: None,
     };
     let fixture = "h.e30.s";
     let mock = MockBrain::start(fixture, MARKER).await.unwrap();
-    let stages = ["made", "push", "refused", "nothing", "unsaid"];
+    let stages = ["made", "push", "refused", "nothing", "unsaid", "then_push"];
     for stage in stages {
+        let mut calls = vec![git("commit")];
+        if stage == "then_push" {
+            calls.push(git("push"));
+        }
         mock.set_playbook(
             &format!("commit-{stage}"),
-            vec![(stage, Role::Orchestrator, commit())],
+            vec![(stage, Role::Orchestrator, calls)],
             MARKER,
         );
     }
@@ -2542,6 +2547,8 @@ async fn a_commit_stage_reports_the_outcome_git_gave_and_never_guesses_done() {
             json!({"status": "blocked", "notes": "governance.denied", "action_outcome": "denied"}),
             json!({"status": "failed", "notes": "git_action.nothing_to_commit"}),
             json!({"status": "succeeded"}),
+            // The push failed: the commit's `done` is not the step's.
+            json!({"status": "failed", "notes": "git_action.failed"}),
         ]
     );
 }

@@ -2134,9 +2134,11 @@ impl RemoteRunDriver {
                     _ => None,
                 };
                 if let Some(key) = key {
+                    // An earlier call's outcome is not this one's: a commit that was done says
+                    // nothing of the push after it that failed.
+                    keyless_outcome = None;
                     if let Some(out) = derive_action_outcome(&o) {
                         action = Some((key.to_owned(), out));
-                        keyless_outcome = None;
                     }
                 }
                 // A reply that never gave the step's declared values: what comes after it would
@@ -2172,6 +2174,9 @@ impl RemoteRunDriver {
                             break;
                         }
                         let o = exec.execute(&ctx, call);
+                        // A `commit` here is not named on the receipt's `action_outcome`: the cell
+                        // takes `after_calls` from `calls` only, and reads that field for a
+                        // stage's own `call`.
                         if matches!(call, ExactCall::TrackerAction { .. })
                             && matches!(
                                 o.action_outcome,

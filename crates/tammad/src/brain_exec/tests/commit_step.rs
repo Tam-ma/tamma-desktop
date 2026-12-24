@@ -67,6 +67,10 @@ impl Run {
     /// Runs a step that makes `calls`, up to and including its `commit`, on a new executor, as
     /// after a restart: nothing an earlier one held in memory is left.
     fn step(&self, step_seq: u32, calls: Vec<ExactCall>) -> CallOutcome {
+        tokio::task::block_in_place(|| self.step_blocking(step_seq, calls))
+    }
+
+    fn step_blocking(&self, step_seq: u32, calls: Vec<ExactCall>) -> CallOutcome {
         let exec = DaemonExecutor::new(
             Some(self.w.hub.clone()),
             Some(self.repo.clone()),
@@ -85,7 +89,7 @@ impl Run {
             directive: &directive,
             cancel: &cancel,
         };
-        tokio::task::block_in_place(|| exec.execute(&ctx, &commit_call()))
+        exec.execute(&ctx, &commit_call())
     }
 
     fn commit(&self, step_seq: u32) -> CallOutcome {
@@ -102,6 +106,73 @@ impl Run {
             &self.wt,
             &["rev-list", "--count", &format!("{}..HEAD", self.base)],
         )
+    }
+
+    /// An agent commits everything the worktree holds, with its own git: none of Tamma's guards.
+    fn agent_commits(&self, message: &str) -> String {
+        for args in [&["add", "-A"][..], &["commit", "-q", "-m", message]] {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=Agent"])
+                .args(["-c", "user.email=agent@example.invalid"])
+                .args(["-c", "core.hooksPath=/nonexistent"])
+                .args(args)
+                .current_dir(&self.wt)
+                .status()
+                .unwrap();
+            assert!(done.success(), "{args:?}");
+        }
+        self.head()
+    }
+
+    /// At this level a commit needs a person.
+    fn asks(&self) {
+        self.w
+            .wf
+            .governance_dial_set(json!({"value": 0}), "desktop")
+            .unwrap();
+    }
+
+    /// Runs the commit step while a person answers its card, and gives that card as this
+    /// computer shows it.
+    fn commit_answered(&self, step_seq: u32, response: &str) -> (CallOutcome, serde_json::Value) {
+        std::thread::scope(|s| {
+            let step = s.spawn(|| self.step_blocking(step_seq, vec![commit_call()]));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let card = loop {
+                let inbox = self
+                    .w
+                    .wf
+                    .task_inbox_local(json!({"workflow_id": self.row.workflow_id, "state": "all"}))
+                    .unwrap();
+                let open = inbox["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["title"] == COMMIT_TITLE && t["state"] == "pending")
+                    .cloned();
+                if let Some(card) = open {
+                    break card;
+                }
+                if step.is_finished() {
+                    panic!("no card: {:?}", step.join().unwrap().note);
+                }
+                assert!(std::time::Instant::now() < deadline, "no card opened");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            self.w
+                .wf
+                .task_respond(
+                    json!({
+                        "task_id": card["task_id"],
+                        "expected_revision": card["revision"],
+                        "command_id": format!("cmd-{}", card["task_id"].as_str().unwrap()),
+                        "response": response,
+                    }),
+                    "local:test",
+                )
+                .unwrap();
+            (step.join().unwrap(), card)
+        })
     }
 
     /// The branch is where the run started: no commit was made.
@@ -271,6 +342,145 @@ async fn a_commit_after_a_models_turn_is_unchanged() {
     };
     let out = run.step(4, vec![turn, commit_call()]);
     assert_eq!(out.status, CallStatus::Succeeded, "{:?}", out.note);
+    assert_eq!(out.action_outcome, None);
+    run.assert_no_commit();
+}
+
+/// Work the agent committed itself is committed: the step does not fail for it, and what it
+/// reports is the branch as it is, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_that_committed_everything_itself_is_done() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    run.agent_commits("first");
+    std::fs::write(run.wt.join("new.md"), "new\n").unwrap();
+    let head = run.agent_commits("second");
+
+    let out = run.commit(4);
+
+    assert_eq!(out.status, CallStatus::Succeeded, "{:?}", out.note);
+    assert_eq!(out.action_outcome, Some(ActionOutcome::Done));
+    assert_eq!(run.head(), head, "no commit of its own on top");
+    assert_eq!(run.commits(), "2");
+
+    // A restart before the report finds it, and another step has nothing new.
+    assert_eq!(run.commit(4).action_outcome, Some(ActionOutcome::Done));
+    let again = run.commit(5);
+    assert_eq!(again.note.as_deref(), Some("git_action.nothing_to_commit"));
+    assert_eq!(again.action_outcome, None);
+
+    // The same after a commit of Tamma's own.
+    std::fs::write(run.wt.join("notes.md"), "tamma\n").unwrap();
+    assert_eq!(run.commit(6).action_outcome, Some(ActionOutcome::Done));
+    assert_eq!(
+        run.commit(7).note.as_deref(),
+        Some("git_action.nothing_to_commit")
+    );
+    std::fs::write(run.wt.join("notes.md"), "agent\n").unwrap();
+    let head = run.agent_commits("third");
+    assert_eq!(run.commit(8).action_outcome, Some(ActionOutcome::Done));
+    assert_eq!(run.head(), head);
+    assert_eq!(run.commits(), "4");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_that_committed_a_part_gets_the_rest_committed_on_top() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    let part = run.agent_commits("a part");
+    std::fs::write(run.wt.join("new.md"), "new\n").unwrap();
+
+    let out = run.commit(4);
+
+    assert_eq!(
+        out.action_outcome,
+        Some(ActionOutcome::Done),
+        "{:?}",
+        out.note
+    );
+    assert_eq!(run.commits(), "2");
+    assert_eq!(git(&run.wt, &["rev-parse", "HEAD~1"]), part);
+    assert_eq!(git(&run.wt, &["show", "HEAD:new.md"]), "new");
+    assert_eq!(git(&run.wt, &["status", "--porcelain"]), "");
+}
+
+/// The agent's commits get the guard of Tamma's own: a secret one of them added counts, also
+/// when a later one deleted it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_in_an_agents_commit_is_blocked() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("canary-secret.env"), "TOKEN=canary-value\n").unwrap();
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    run.agent_commits("with a secret");
+    std::fs::remove_file(run.wt.join("canary-secret.env")).unwrap();
+    run.agent_commits("without it");
+
+    let out = run.commit(4);
+
+    assert_eq!(out.status, CallStatus::Blocked);
+    assert_eq!(out.note.as_deref(), Some(BLOCKED_SECRET));
+    assert_eq!(out.action_outcome, None);
+}
+
+/// The approval says what the agent committed: the counts wherever the card goes, the commits
+/// and files only on this computer's card. A no is a no, and a yes is for what was shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_approval_shows_the_agents_commits() {
+    let asked = || async {
+        let run = Run::new().await;
+        run.asks();
+        std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+        let head = run.agent_commits("CANARY-SUBJECT");
+        (run, head)
+    };
+    let (run, _) = asked().await;
+    let (out, card) = tokio::task::block_in_place(|| run.commit_answered(4, "reject"));
+    assert_eq!(out.action_outcome, Some(ActionOutcome::Denied));
+    assert_eq!(out.status, CallStatus::Blocked);
+    let shared = card["summary"].as_str().unwrap();
+    assert!(
+        shared.contains("1 commit on this run's branch, changing 1 file."),
+        "{shared}"
+    );
+    assert!(
+        !shared.contains("CANARY") && !shared.contains("notes.md"),
+        "{shared}"
+    );
+    let local = card["subject"]["local_summary"].as_str().unwrap();
+    assert!(
+        local.contains("CANARY-SUBJECT") && local.contains("notes.md"),
+        "{local}"
+    );
+
+    let (run, head) = asked().await;
+    let (out, _) = tokio::task::block_in_place(|| run.commit_answered(5, "accept"));
+    assert_eq!(
+        out.action_outcome,
+        Some(ActionOutcome::Done),
+        "{:?}",
+        out.note
+    );
+    assert_eq!(run.head(), head);
+
+    // Moved after it was approved: refused, whatever the worktree holds.
+    let moved = run
+        .w
+        .wf
+        .cloud_commit_step(&run.row, "commit-run-commit-6", Some(&run.base));
+    assert!(moved.is_err());
+}
+
+/// `denied` is a person's or a rule's no. A question that could not be asked is neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_could_not_be_asked_is_not_a_no() {
+    let mut run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    run.row.generation += 1;
+
+    let out = run.commit(4);
+
+    assert_eq!(out.status, CallStatus::Failed);
+    assert_eq!(out.note.as_deref(), Some("git_action.failed"));
     assert_eq!(out.action_outcome, None);
     run.assert_no_commit();
 }
