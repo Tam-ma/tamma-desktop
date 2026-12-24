@@ -19,6 +19,7 @@ agent: claude
 - A folder's birth time proves nothing, because the agent can delete and make the folder again. Unix change time cannot be set by a program; Windows' times can, so there the pin and the person's copy are the stronger check.
 - An answer kept for one decision (`looked_once`) needs everything the answer depends on in its key. Keyed by path alone, it leaked from the run's context into the scratch folder's.
 - Replaying a saved run on the branch and on `main` side by side found what no test did: `git cat-file -t` asked the person because only the model used to clear it.
+- A rule for every chat question also binds a question that has no card. After #1109 a reply that is not the first one is refused with "give them the card", and a step's held command has none, so one line from Tamma would have left the step waiting for good. The question is asked again in chat instead.
 
 ## Keep doing
 - For every guard in a check that allows something, turn it off once and see a test fail.

@@ -463,16 +463,21 @@ async fn a_flow_that_is_off_is_logged_once() {
     let chosen = flows.with_store(|s| s.choose()).await;
     // What is logged is what this gives; the log itself is not read, as tests in other threads
     // can switch a log line off.
-    let count = |flows: &Flows| {
-        let (skipped, off) = flows.not_logged(&chosen);
-        (skipped.len(), off.len())
+    let count = |flows: &Flows, chosen: &Chosen| {
+        let (skipped, off, turned_off) = flows.not_logged(chosen);
+        (skipped.len(), off.len(), turned_off.len())
     };
-    assert_eq!(count(&flows), (1, 1));
-    assert_eq!(count(&flows), (0, 0));
+    assert_eq!(count(&flows, &chosen), (1, 1, 0));
+    assert_eq!(count(&flows, &chosen), (0, 0, 0));
+    // A flow the store turned off is logged once too, apart from one that is broken.
+    let mut turned_off = Chosen::default();
+    turned_off.loaded.turned_off.insert(ONE.to_owned());
+    assert_eq!(count(&flows, &turned_off), (0, 0, 1));
+    assert_eq!(count(&flows, &turned_off), (0, 0, 0));
     // A check logs them: after it there is nothing left to log.
     let flows = open().await.unwrap();
     assert!(flows.check().await);
-    assert_eq!(count(&flows), (0, 0));
+    assert_eq!(count(&flows, &chosen), (0, 0, 0));
 }
 
 /// The 0.1.70 failure through the daemon's own check: a prompt in the hashed path form the live
@@ -1161,7 +1166,9 @@ fn the_saved_flows_are_set_before_the_workflows_recover() {
     runtime.block_on(async {
         let shutdown = CancellationToken::new();
         let store = Some((&config, saved));
-        let recovery = crate::daemon::start_workflow_background(wf, store, None, shutdown);
+        let connected = Arc::default();
+        let recovery =
+            crate::daemon::start_workflow_background(wf, store, None, connected, shutdown);
         recovery.await.await.unwrap();
     });
     let counts = lock(&clock.counts).clone();
@@ -1187,7 +1194,9 @@ async fn a_shutdown_stops_the_checks_and_waits_for_the_work_that_is_running() {
     let hour = Some(Duration::from_secs(3600));
     let store = Some((&config, saved));
     let wf = workflows(dir.path());
-    let background = crate::daemon::start_workflow_background(wf, store, hour, shutdown.clone());
+    let connected = Arc::default();
+    let background =
+        crate::daemon::start_workflow_background(wf, store, hour, connected, shutdown.clone());
     let mut background = background.await;
     // The other end opens only once the check reads.
     let mut options = std::fs::OpenOptions::new();
@@ -1689,6 +1698,172 @@ async fn the_store_key_sets_and_every_page_fit_the_frame_with_the_largest_index(
     );
     assert!(pages > 1, "{pages} pages");
     daemon.shutdown().await;
+}
+
+/// #1116 review, M3: what a daemon start gives the workflows decides whether work waiting on a
+/// turned-off flow may go on. The last good index saved here is used first, with no network;
+/// a store that is in use but has none it can read (an address it cannot use, a saved index
+/// signed by a key it no longer trusts) is published as having no index, so that work stays
+/// waiting; and the next check that reads an index publishes it, with no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_with_no_readable_index_is_published_as_none_until_a_check_reads_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf = workflows(dir.path());
+    // An address this app cannot use.
+    let p = Publisher::new();
+    let unusable = p.config("ftp://127.0.0.1/production/");
+    assert!(Flows::open(&unusable, dir.path().join("flows"), wf.clone())
+        .await
+        .is_none());
+    assert!(wf.shared_flows().no_index);
+    assert_eq!(
+        wf.shared_flows().never_asked,
+        Some(tamma_workflows::devruns::FLOW_STORE_ADDRESS_UNUSABLE)
+    );
+
+    // A good check saves the index; a new daemon uses it before asking anything, even with
+    // the store unreachable.
+    let (server, p) = (Server::start(), Publisher::new());
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    let config = p.config(&server.address);
+    // Started again with a usable address: what it reads is published, and it is asked.
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    assert!(flows.await.unwrap().check().await);
+    assert!(!wf.shared_flows().no_index);
+    assert_eq!(wf.shared_flows().never_asked, None);
+    wf.set_shared_flows(Default::default());
+    *lock(&server.fail_unasked) = true;
+    server.asked();
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    assert!(server.asked().is_empty(), "opening asks for nothing");
+    assert!(!wf.shared_flows().no_index);
+    assert_eq!(running(&wf), ["1.0.0"]);
+    drop(flows);
+
+    // The key changed: the saved index is no longer trusted, so none is readable.
+    let next = Publisher::new();
+    let config = next.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    assert!(wf.shared_flows().no_index);
+    // The store still fails: still none.
+    assert!(!flows.check().await);
+    assert!(wf.shared_flows().no_index);
+    // It answers with an index the new key signed: the next check publishes it.
+    *lock(&server.fail_unasked) = false;
+    let (index, files) = next.publish(2, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    assert!(flows.check().await);
+    assert!(!wf.shared_flows().no_index);
+    assert_eq!(running(&wf), ["1.0.0"]);
+}
+
+/// #1116 review: no HTTP client for the store means it is never asked in this session: it is
+/// published as having no index, and why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_without_an_http_client_is_published_as_never_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf = workflows(dir.path());
+    let (server, p) = (Server::start(), Publisher::new());
+    let config = p.config(&server.address);
+    let no_client = || Err("no TLS backend".to_owned());
+    let flows = Flows::open_with(&config, dir.path().join("flows"), wf.clone(), no_client);
+    assert!(flows.await.is_none());
+    let published = wf.shared_flows();
+    assert!(published.no_index);
+    assert_eq!(
+        published.never_asked,
+        Some(tamma_workflows::devruns::FLOW_STORE_CLIENT_UNUSABLE)
+    );
+    assert!(server.asked().is_empty());
+}
+
+/// #1116 review: a connection coming back (a sign-in, hosted Lawh online) after a good check
+/// checks the store at once, not at the next check due (about an hour away), and what it reads
+/// is published. The waits are for what was published, never for a guess at how fast a runner
+/// is: a check publishes the index before it downloads the version, so the version running is
+/// what is waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_back_checks_the_store_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf = workflows(dir.path());
+    let (server, p) = (Server::start(), Publisher::new());
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    let config = p.config(&server.address);
+    let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
+    let flows = flows.await.unwrap();
+    let (shutdown, connected) = (
+        CancellationToken::new(),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let task = flows.start(shutdown.clone(), connected.clone());
+    // The first check, at start, goes well: the next is due in about an hour.
+    while running(&wf).is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(running(&wf), ["1.0.0"]);
+    let (index, files) = p.publish(2, &["1.0.0", "2.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
+    let reconnected = tokio::time::Instant::now();
+    connected.notify_one();
+    while running(&wf) != ["2.0.0"] {
+        assert!(
+            reconnected.elapsed() < FIRST_RETRY,
+            "checked only when the next check was due, not on the reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+/// #1116 review: after a failed check, a connection back does not ask the store again before
+/// [`FIRST_RETRY`] has passed since it, however often it comes (a sign-in shown pending, polled
+/// every second or two, once did); after that it checks at once. After a good check it checks
+/// at once.
+#[tokio::test(start_paused = true)]
+async fn after_a_failure_a_connection_back_waits_for_the_first_retry() {
+    let connected = tokio::sync::Notify::new();
+    // Three failures in a row: the backoff alone is four first retries or more.
+    let start = tokio::time::Instant::now();
+    connected.notify_one();
+    pause(wait_after(3, 0.0), 3, &connected).await;
+    assert_eq!(start.elapsed(), FIRST_RETRY);
+
+    let start = tokio::time::Instant::now();
+    let late = async {
+        tokio::time::sleep(FIRST_RETRY * 2).await;
+        connected.notify_one();
+    };
+    tokio::join!(pause(wait_after(3, 0.0), 3, &connected), late);
+    assert_eq!(start.elapsed(), FIRST_RETRY * 2);
+
+    let start = tokio::time::Instant::now();
+    connected.notify_one();
+    pause(wait_after(0, 0.0), 0, &connected).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    // A wait already shorter than the floor (a run waits for prompts) is never made longer.
+    let short = FIRST_RETRY / 4;
+    let start = tokio::time::Instant::now();
+    connected.notify_one();
+    pause(short, 2, &connected).await;
+    assert_eq!(start.elapsed(), short);
 }
 
 /// Review of #1124 (round 4 M2): a paired device's kept start whose record could not be read

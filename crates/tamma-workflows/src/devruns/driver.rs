@@ -1475,14 +1475,19 @@ impl Workflows {
         self.dev_backend(kind, &row.engine)
     }
 
+    /// The store's declarative flow a new local run of `kind` uses, when it loaded. One the
+    /// store turned off is still it: a new run of it was refused in [`Self::devrun_start`], and
+    /// only a hand-off inside a run already going gets here.
     fn local_declarative_flow(&self, kind: Kind) -> Option<crate::shared_flows::SharedFlow> {
-        lock(&self.shared_flows)
-            .startable(kind.local_workflow_id())
-            .filter(|f| f.has_model_stages())
-            .cloned()
+        let flows = lock(&self.shared_flows);
+        let id = kind.local_workflow_id();
+        if flows.broken(id).is_some() {
+            return None;
+        }
+        flows.flow(id).filter(|f| f.has_model_stages()).cloned()
     }
 
-    fn dev_backend_for_new(&self, kind: Kind) -> Arc<dyn DevBackend> {
+    pub(crate) fn dev_backend_for_new(&self, kind: Kind) -> Arc<dyn DevBackend> {
         match lock(&self.dev_brain).iter().find(|b| b.kind() == kind) {
             Some(b) if b.available() => b.clone(),
             _ => Arc::new(self.dev_local(kind)),
@@ -1514,8 +1519,14 @@ impl Workflows {
 
     /// Records a new run (or returns the one this attempt already started). The caller records
     /// the id, then drives it with [`Workflows::devrun_kick`].
+    ///
+    /// A new run on this computer while the flow store turned a flow of its tree off is refused
+    /// ([`super::FLOW_TURNED_OFF`], [`super::flow_off`]), never replaced by the built-in one.
+    /// The run this attempt already started is still found, and a hand-off inside a run
+    /// already going (`parent_run_id`) is part of that run: both go on.
     pub fn devrun_start(&self, start: &DevStart) -> Result<String> {
-        self.devrun_start_with(start, self.dev_backend_for_new(start.kind))
+        let backend = self.dev_backend_for_new(start.kind);
+        self.devrun_start_with(start, backend)
     }
 
     /// A `desktop-coding` child that an issue cycle on Tamma AI spawned: Desktop drives it
@@ -1722,6 +1733,10 @@ impl Workflows {
             }
             init
         });
+        // Checked only for a new top-level row below: a hand-off never reaches it.
+        let refused = (backend.engine() == "local")
+            .then(|| super::flow_off(&self.shared_flows(), kind))
+            .flatten();
         let made = self.tx(|tx| {
             // One run per attempt: the work run's stage reuses the run it started (a crash
             // between starting it and recording it starts no second one), and a hand-off
@@ -1757,6 +1772,11 @@ impl Workflows {
                         store::for_work_stage(tx, &start.work_workflow_id, &start.work_stage)?
                     {
                         return Ok((existing.run_id, false));
+                    }
+                    // Only a new row is refused: the run found above goes on.
+                    if let Some(off) = &refused {
+                        tracing::info!(flow = %off.flow_id, reason = off.reason, "a new run was refused: a flow it needs is not on in the flow store");
+                        return Err(super::flow_turned_off(kind, off));
                     }
                     if let Some(explicit) = &start.thread_id {
                         explicit.clone()
@@ -8766,18 +8786,8 @@ impl Workflows {
                                 );
                                 let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
                                 if let Some(mid) = shown_msg_id.as_deref() {
-                                    let step_is_file_issue = data
-                                        .facts
-                                        .step_meta
-                                        .as_ref()
-                                        .is_some_and(|m| m.is_file_issue)
-                                        && row.stage == wait_ref.stage_id;
-                                    let approval_key = super::file_issue::is_approval_wait_for(
-                                        wait_ref,
-                                        step_is_file_issue,
-                                    )
-                                    .then_some(data.facts.file_issue_asked.as_deref())
-                                    .flatten();
+                                    // An issue filing is decided on its card only, so no
+                                    // version is pinned for a chat reply.
                                     crate::orc::asks::record_wait_shown(
                                         tx,
                                         crate::orc::asks::DEVRUN,
@@ -8785,7 +8795,7 @@ impl Workflows {
                                         &wait_id,
                                         &row.project_id,
                                         mid,
-                                        approval_key,
+                                        None,
                                     )?;
                                 }
                             } else {
@@ -9256,20 +9266,25 @@ impl Workflows {
                 .as_ref()
                 .is_some_and(|m| m.is_file_issue)
                 && row.stage == wait.stage_id;
-            if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
-                && choice == super::file_issue::CHOICE_APPROVE
-            {
+            let file_issue_wait = super::file_issue::is_approval_wait_for(&wait, step_is_file_issue);
+            // An issue filing is decided on its card only: never from a chat reply passed on,
+            // to file or to skip.
+            if file_issue_wait && person_message_id.is_some() {
+                return Err(WorkflowError::invalid(
+                    "An issue filing is decided on its card only, never from a chat message. Give it to the person with workflow.ask_person.",
+                ));
+            }
+            // And by the person: the Orchestrator neither files it nor skips it.
+            if file_issue_wait && by_orchestrator {
+                return Err(WorkflowError::invalid("Only the person can approve filing this issue, or skip it: give it to them with workflow.ask_person."));
+            }
+            if file_issue_wait && choice == super::file_issue::CHOICE_APPROVE {
                 // The person's approval of a filing is recorded here, on this computer: it is
                 // what lets the step the server sends again file the issue.
-                if by_orchestrator {
-                    return Err(WorkflowError::invalid("Only the person can approve filing this issue: give it to them with workflow.ask_person."));
-                }
                 let mut d = run_facts;
                 d.facts.file_issue_approved = d.facts.file_issue_asked.clone();
                 store::save_facts(tx, &p.run_id, &d.facts)?;
-            } else if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
-                && choice == super::file_issue::CHOICE_SKIP
-            {
+            } else if file_issue_wait && choice == super::file_issue::CHOICE_SKIP {
                 let mut d = run_facts;
                 d.facts.file_issue_asked = None;
                 d.facts.file_issue_approved = None;
@@ -9300,36 +9315,17 @@ impl Workflows {
             }
             let mut person_words = None;
             if let Some(msg_id) = person_message_id {
-                let (intent, required_key) = if super::file_issue::is_approval_wait_for(
-                    &wait,
-                    step_is_file_issue,
-                ) && choice == super::file_issue::CHOICE_APPROVE
-                {
-                    let key = store::data(tx, &p.run_id)?
-                        .facts
-                        .file_issue_asked
-                        .filter(|k| !k.is_empty())
-                        .ok_or_else(|| {
-                            WorkflowError::invalid(
-                                "The pending issue filing details are missing, so it cannot be approved from chat.",
-                            )
-                        })?;
-                    (crate::orc::asks::PersonReplyIntent::FileIssueApprove, Some(key))
-                } else if super::file_issue::is_approval_wait_for(&wait, step_is_file_issue)
-                    && choice == super::file_issue::CHOICE_SKIP
-                {
-                    (crate::orc::asks::PersonReplyIntent::FileIssueSkip, None)
-                } else if choice == coding::CHOICE_ABORT {
-                    (crate::orc::asks::PersonReplyIntent::StopRun, None)
+                let intent = if choice == coding::CHOICE_ABORT {
+                    crate::orc::asks::PersonReplyIntent::StopRun
                 } else if choice == coding::CHOICE_RETRY
                     && matches!(
                         wait.reason_code.as_deref(),
                         Some(shell::CANNOT_RUN_COMMANDS | BASE_VERIFY_UNAVAILABLE)
                     )
                 {
-                    (crate::orc::asks::PersonReplyIntent::RetryRun, None)
+                    crate::orc::asks::PersonReplyIntent::RetryRun
                 } else {
-                    (crate::orc::asks::PersonReplyIntent::Answer, None)
+                    crate::orc::asks::PersonReplyIntent::Answer
                 };
                 person_words = Some(crate::orc::asks::verify_and_consume_person_reply(
                     tx,
@@ -9340,7 +9336,7 @@ impl Workflows {
                     &row.project_id,
                     msg_id,
                     intent,
-                    required_key.as_deref(),
+                    None,
                 )?
                 .receipt);
             }
@@ -9529,6 +9525,14 @@ impl Workflows {
         } else {
             "coding"
         };
+        // An issue filing is the person's, on its card: never put to them in chat.
+        let step_is_file_issue = store::data(tx, &row.run_id)?
+            .facts
+            .step_meta
+            .as_ref()
+            .is_some_and(|m| m.is_file_issue)
+            && row.stage == wait.stage_id;
+        let card_only = super::file_issue::is_approval_wait_for(wait, step_is_file_issue);
         let message_id = crate::orc::asks::hold(
             tx,
             &wf,
@@ -9546,6 +9550,7 @@ impl Workflows {
                 note,
                 task: Value::Null,
                 draft_document: None,
+                card_only,
             },
             now,
         )?;
@@ -9571,7 +9576,6 @@ impl Workflows {
         }) else {
             return Ok(false);
         };
-        crate::orc::asks::settled(tx, crate::orc::asks::DEVRUN, run_id)?;
         devrun_event(
             tx,
             "DEVRUN.RUN.WAITING",
@@ -9585,14 +9589,6 @@ impl Workflows {
         let chat_note = crate::orc::asks::format_wait_chat_note(note, wait, include_body);
         let shown_msg_id = thread_note(tx, &row, &chat_note, now)?;
         if let Some(mid) = shown_msg_id.as_deref() {
-            let approval_key = store::data(tx, run_id).ok().and_then(|d| {
-                let step_is_file_issue =
-                    d.facts.step_meta.as_ref().is_some_and(|m| m.is_file_issue)
-                        && row.stage == wait.stage_id;
-                super::file_issue::is_approval_wait_for(wait, step_is_file_issue)
-                    .then_some(d.facts.file_issue_asked)
-                    .flatten()
-            });
             crate::orc::asks::record_wait_shown(
                 tx,
                 crate::orc::asks::DEVRUN,
@@ -9600,7 +9596,7 @@ impl Workflows {
                 &wait.wait_id,
                 &row.project_id,
                 mid,
-                approval_key.as_deref(),
+                None,
             )?;
         }
         self.sync_work_sub_thread(tx, &row)?;

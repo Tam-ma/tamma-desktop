@@ -39,6 +39,27 @@ pub const ROUTES: &[&str] = &["answer", "new_request", "dismiss"];
 /// The question for a held message that could reply to Tamma's own chat question.
 pub const ROUTE_QUESTION_TAMMA: &str =
     "Is this your reply to Tamma, or an answer to the requirements questions?";
+/// The reply to a generic yes ("looks good", "ok") at the approval: what Tamma understood, and
+/// how to approve (the card stays with the person).
+const NOT_EXACT_IN_THREAD: &str = "I read that as a yes, but nothing is approved yet. To approve the requirements, reply with the single word \"approve\" or press Approve on the card.";
+/// [`NOT_EXACT_IN_THREAD`] for a reply written in Arabic.
+const NOT_EXACT_IN_THREAD_AR: &str = "فهمت أنك توافق، لكن لم تتم الموافقة بعد. للموافقة على المتطلبات ردّ بكلمة واحدة: «موافق»، أو اضغط زر الموافقة على البطاقة.";
+/// The reply to an approval word that is not the person's first reply to the document: Tamma
+/// asked or was asked something else since, so the approval is taken from the card only.
+const NOT_FIRST_IN_THREAD: &str = "Nothing is approved yet: more was said in this chat after the requirements were posted, so please press Approve on the card to approve them.";
+/// [`NOT_FIRST_IN_THREAD`] for a reply written in Arabic.
+const NOT_FIRST_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: قيل في هذه المحادثة شيء آخر بعد نشر المتطلبات، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
+/// The reply to an approval word for requirements this chat never showed (the run does not
+/// post to it, or the word came first): the approval is taken from the card only.
+const NOT_SHOWN_IN_THREAD: &str = "Nothing is approved yet: these requirements were not posted in this chat before your reply, so please press Approve on the card to approve them.";
+/// [`NOT_SHOWN_IN_THREAD`] for a reply written in Arabic.
+const NOT_SHOWN_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: لم تُنشر هذه المتطلبات في هذه المحادثة قبل ردك، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
+/// The reply to an approval word that cannot approve the requirements as they are now for
+/// any other reason (another version, another open decision, a message already used, no
+/// document): the approval is taken from the card only.
+const NOT_TAKEN_IN_THREAD: &str = "Nothing is approved yet: a chat reply cannot approve these requirements as they are now, so please press Approve on the card to approve them.";
+/// [`NOT_TAKEN_IN_THREAD`] for a reply written in Arabic.
+const NOT_TAKEN_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: لا يمكن لرد في المحادثة الموافقة على هذه المتطلبات بصيغتها الحالية، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
 /// Longest answer, note or change kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
 
@@ -330,6 +351,14 @@ fn thread_note(
     Ok(Some(id))
 }
 
+/// The digest of run `run_id`'s current document while the run waits for its approval.
+pub(crate) fn approval_document_sha256(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    if store::load(conn, run_id)?.stage != APPROVE {
+        return Ok(None);
+    }
+    Ok(current_document_sha256(&store::data(conn, run_id)?))
+}
+
 fn current_document_sha256(data: &store::LocalData) -> Option<String> {
     data.document
         .as_deref()
@@ -468,6 +497,86 @@ enum Plan {
     Run(ChatRoute),
     /// Held: the person says whether it replies to Tamma or answers the run's questions.
     Which,
+    /// An approval word the thread cannot take ([`not_first`], and why): nothing is approved,
+    /// and the card stays.
+    NotTaken(NotTaken),
+}
+
+/// Why the thread did not take an approval word: each has its own reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotTaken {
+    /// More was said in the chat after the requirements were shown.
+    NotFirst,
+    /// The chat never showed them, or the word came before they were.
+    NotShown,
+    /// Any other refusal: another version, another open decision, a message already used, no
+    /// open wait or no document.
+    Other,
+}
+
+impl NotTaken {
+    /// The thread's route and `reply_kind` for it: a closed code, never text. None of them is a
+    /// reply on how to answer the approval ([`crate::orc::asks::HOW_TO_ANSWER`]).
+    fn code(self) -> &'static str {
+        match self {
+            NotTaken::NotFirst => "not_first",
+            NotTaken::NotShown => "not_shown",
+            NotTaken::Other => "not_taken",
+        }
+    }
+
+    /// The reply, in the language of the person's `text`.
+    fn reply(self, text: &str) -> &'static str {
+        let arabic = crate::orc::asks::reads_arabic(text);
+        match (self, arabic) {
+            (NotTaken::NotFirst, false) => NOT_FIRST_IN_THREAD,
+            (NotTaken::NotFirst, true) => NOT_FIRST_IN_THREAD_AR,
+            (NotTaken::NotShown, false) => NOT_SHOWN_IN_THREAD,
+            (NotTaken::NotShown, true) => NOT_SHOWN_IN_THREAD_AR,
+            (NotTaken::Other, false) => NOT_TAKEN_IN_THREAD,
+            (NotTaken::Other, true) => NOT_TAKEN_IN_THREAD_AR,
+        }
+    }
+}
+
+/// Whether the person's approval word `message_id` in the requirements thread may not approve
+/// `row`'s open wait: the same gate as a reply the Orchestrator passes on
+/// ([`crate::orc::asks::verify_person_reply`]): shown in chat, the person's first reply after
+/// it, this wait the only one open when they wrote and now, and the version they saw. It
+/// fails closed: a refusal, no open wait, or no document to name the version, leaves the card.
+fn not_first(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    message_id: &str,
+) -> Result<Option<NotTaken>> {
+    let Some(wait) = row.wait.as_ref() else {
+        return Ok(Some(NotTaken::Other));
+    };
+    // The version check needs the document: without it the word cannot name what it approves.
+    let Some(sha) = approval_document_sha256(tx, &row.run_id)? else {
+        return Ok(Some(NotTaken::Other));
+    };
+    match crate::orc::asks::verify_person_reply(
+        tx,
+        crate::orc::asks::REQUIREMENTS,
+        &row.run_id,
+        &wait.wait_id,
+        &row.project_id,
+        message_id,
+        crate::orc::asks::PersonReplyIntent::RequirementsApprove,
+        Some(sha.as_str()),
+    ) {
+        Ok(_) => Ok(None),
+        Err(e) if e.code == tamma_core::ErrorCode::InvalidParams => {
+            let code = e.data.as_ref().and_then(|d| d["code"].as_str());
+            Ok(Some(match code {
+                Some(crate::orc::asks::REPLY_NOT_FIRST) => NotTaken::NotFirst,
+                Some(crate::orc::asks::REPLY_NOT_SHOWN) => NotTaken::NotShown,
+                _ => NotTaken::Other,
+            }))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// "No held message with that id": already routed, dismissed, or never held. The code lets
@@ -494,7 +603,6 @@ pub(crate) fn release_held(
     }) else {
         return Ok(false);
     };
-    crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
     event(
         tx,
         "REQUIREMENTS.RUN.WAITING",
@@ -753,8 +861,24 @@ fn evaluate_approval_policy_with_warn(
     Ok(Ok(stricter))
 }
 
-/// Where why a requirements write was sent back is kept for its next attempt.
+/// Where why a requirements write was sent back is kept for its next attempt: `{"note", "code",
+/// "codes"}`, `codes` every code since the last written document.
 const RETRY_SCOPE: &str = "requirements.retry";
+
+/// The codes a kept retry record says the write was sent back for. A record saved before
+/// `codes` was kept names only its last `code`.
+fn sent_back_codes(record: &Value) -> Vec<String> {
+    match record["codes"].as_array() {
+        Some(codes) => codes
+            .iter()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect(),
+        None => record["code"]
+            .as_str()
+            .map(|c| vec![c.to_owned()])
+            .unwrap_or_default(),
+    }
+}
 /// The earlier stages the current step reads (`reads_stages`), kept until the next step.
 const READS_SCOPE: &str = "requirements.reads_stages";
 /// Where every change the person asked for at approval is kept, in order (keyed by the
@@ -1038,29 +1162,45 @@ pub(crate) fn approved_requirements(
             answer: qa.answer,
         });
     }
-    // Only the person's rounds settle points: what Tamma chose for a question it was asked is
-    // its assumption, and a point the document still leaves open stays open for the person.
-    for round in data.answers.iter().filter(|r| r.by_person()) {
-        for question in data.questions.iter().filter(|q| {
-            q.id.starts_with(&format!("r{}q", round.round))
-                || round.answers.iter().any(|a| a.question_id == q.id)
-        }) {
-            let answer = round
-                .answers
+    // Only the person's own answer settles a point, and only a point that is the question
+    // itself. A point the writer linked to an answered question (`restates`) was written as
+    // Tamma's assumption, never left open (`stages::read_write`). What Tamma chose for a
+    // question it was asked is its assumption (#1113), and a round with no `by` settles nothing. The person's chat message
+    // passed on settles no point (`passed_on`), whatever the round asked: the open-points card
+    // asks again. A reply to the whole round answers its question only when the round asked
+    // exactly one; otherwise it only informs.
+    for round in data
+        .answers
+        .iter()
+        .filter(|r| r.by_person() && !r.passed_on)
+    {
+        let prefix = format!("r{}q", round.round);
+        let mut asked = data.questions.iter().filter(|q| q.id.starts_with(&prefix));
+        let whole_round = round
+            .round_reply()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .and_then(|n| match (asked.next(), asked.next()) {
+                (Some(only), None) => Some((only.id.clone(), n.to_owned())),
+                _ => None,
+            });
+        let per_question = round
+            .answers
+            .iter()
+            .map(|a| (a.question_id.clone(), a.answer.trim().to_owned()));
+        for (question_id, text) in per_question.chain(whole_round) {
+            let Some(question) = data
+                .questions
                 .iter()
-                .find(|a| a.question_id == question.id)
-                .map(|a| a.answer.as_str())
-                .filter(|text| !text.trim().is_empty())
-                // A busy note informs the document but settles no question of its round.
-                .or(round.round_reply())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
-            if let Some(answer) = answer {
-                settled.push(crate::open_points::Settled {
-                    point: question.text.clone(),
-                    answer: answer.to_owned(),
-                });
-            }
+                .find(|q| q.id == question_id)
+                .filter(|_| !text.is_empty())
+            else {
+                continue;
+            };
+            settled.push(crate::open_points::Settled {
+                point: question.text.clone(),
+                answer: text.to_owned(),
+            });
         }
     }
     let unanswered_points = crate::open_points::unanswered(&document, &settled);
@@ -1606,6 +1746,13 @@ impl Workflows {
             Some(id) => self.read(|c| load_workflow(c, id)).ok(),
             None => None,
         };
+        // Why this write was sent back, and every code it was sent back for since its last
+        // written document.
+        let retry = if row.stage == WRITE {
+            self.read(|c| crate::inputs::kept(c, RETRY_SCOPE, &row.run_id))?
+        } else {
+            None
+        };
         let inp = StageInputs {
             issue_id: work.as_ref().map(|w| w.issue_id.clone()),
             request: data.request.clone(),
@@ -1622,10 +1769,10 @@ impl Workflows {
             round: row.round,
             is_bug: data.is_bug,
             document: data.document.clone(),
-            retry_note: self
-                .read(|c| crate::inputs::kept(c, RETRY_SCOPE, &row.run_id))?
-                .and_then(|v| v["note"].as_str().map(str::to_owned))
-                .filter(|_| row.stage == WRITE),
+            retry_note: retry
+                .as_ref()
+                .and_then(|v| v["note"].as_str().map(str::to_owned)),
+            sent_back: retry.as_ref().map(sent_back_codes).unwrap_or_default(),
             earlier: self.read(|c| earlier_run(c, row))?,
             settled_in_chat: settled_in_chat(work.as_ref()),
             asked_items: if row.stage == WRITE {
@@ -1868,12 +2015,20 @@ impl Workflows {
             // Why a write was sent back reaches the next attempt; a written document clears it.
             if row.stage == WRITE {
                 match &out.retry_note {
-                    Some(note) => crate::inputs::keep(
-                        tx,
-                        RETRY_SCOPE,
-                        &row.run_id,
-                        &json!({"note": note, "code": out.retry_code}),
-                    )?,
+                    Some(note) => {
+                        let mut codes = inp.sent_back.clone();
+                        if let Some(code) = out.retry_code {
+                            if !codes.iter().any(|c| c == code) {
+                                codes.push(code.to_owned());
+                            }
+                        }
+                        crate::inputs::keep(
+                            tx,
+                            RETRY_SCOPE,
+                            &row.run_id,
+                            &json!({"note": note, "code": out.retry_code, "codes": codes}),
+                        )?
+                    }
                     None if out.document.is_some() => {
                         crate::inputs::forget(tx, RETRY_SCOPE, &row.run_id)?
                     }
@@ -2682,6 +2837,7 @@ impl Workflows {
                 note,
                 task: Value::Null,
                 draft_document: draft_document.as_deref(),
+                card_only: false,
             },
             now,
         )?;
@@ -3051,6 +3207,7 @@ impl Workflows {
                     informs_only: informs_only && person_note.is_some(),
                     note: person_note,
                     by: Some(crate::orc::asks::PERSON.to_owned()),
+                    passed_on: person_words.is_some(),
                     ..AnswerRound::default()
                 });
             }
@@ -3066,26 +3223,21 @@ impl Workflows {
                     ..AnswerRound::default()
                 });
             }
-            // When the person approves requirements that carry `## Open points` with explicit
-            // person-authored answer text (verified chat `person_words` on forwarded chat
-            // approvals, or direct card `note` when there is no forwarded chat message), record
-            // ONLY the points that text actually addresses so unanswered points stay open.
+            // When the person approves requirements that carry `## Open points` with a note on the
+            // card that answers them, record ONLY the points that text actually addresses so
+            // unanswered points stay open.
             if row.stage == APPROVE
                 && choice == policy::CHOICE_APPROVE
                 && !automated_only
                 && crate::open_points::may_answer(by)
             {
-                let answer_text = if person_words.is_some() {
-                    person_words
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| is_substantive_open_point_answer(s))
-                } else {
-                    approve_note
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| is_substantive_open_point_answer(s))
-                };
+                // A chat approval is an exact phrase only (see `crate::orc::asks`): it answers
+                // no open point. The person's note on the card can.
+                let answer_text = approve_note
+                    .as_deref()
+                    .filter(|_| person_words.is_none())
+                    .map(str::trim)
+                    .filter(|s| is_substantive_open_point_answer(s));
                 if let (Some(work_id), Some(doc), Some(ans)) = (
                     row.work_workflow_id.as_deref(),
                     data.document.as_deref(),
@@ -3693,6 +3845,15 @@ impl Workflows {
                 ChatTarget::Run(route) => Plan::Run(route),
                 ChatTarget::AskWhich => Plan::Which,
             };
+            // An approval word is taken only as the person's first reply to the document, as a
+            // reply the Orchestrator passes on (`crate::orc::asks::not_first_reply`).
+            let plan = match plan {
+                Plan::Run(ChatRoute::Approve) => match not_first(tx, &row, message_id)? {
+                    Some(why) => Plan::NotTaken(why),
+                    None => plan,
+                },
+                _ => plan,
+            };
             let held = !author.person || matches!(plan, Plan::Run(ChatRoute::Ask) | Plan::Which);
             if held {
                 // Only an asked question can be ambiguous, and only the person's message is asked about.
@@ -3712,9 +3873,10 @@ impl Workflows {
             .map(|w| w.wait_id.clone())
             .unwrap_or_default();
         let mut answered = false;
-        let (reply, route_name) = if !author.person {
+        let (reply, route_name, reply_kind) = if !author.person {
             (
                 "Tamma is waiting for the person's answers in this thread, so this message was not taken as an answer.".to_owned(),
+                "refused",
                 "refused",
             )
         } else {
@@ -3767,13 +3929,31 @@ impl Workflows {
                         },
                     )
                     .map(|_| ("Tamma is changing the requirements as you asked.", "change")),
+                // A generic yes approves nothing: the person is told how to approve, and the
+                // card stays.
+                Plan::Run(ChatRoute::NotExact) => Ok((
+                    if crate::orc::asks::reads_arabic(text) {
+                        NOT_EXACT_IN_THREAD_AR
+                    } else {
+                        NOT_EXACT_IN_THREAD
+                    },
+                    "not_exact",
+                )),
+                Plan::NotTaken(why) => Ok((why.reply(text), why.code())),
                 Plan::Which => Ok((ROUTE_QUESTION_TAMMA, "ask")),
                 Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };
             // An answer that can no longer be applied (the run moved meanwhile) is held too.
-            let (reply, name) = outcome.unwrap_or((ROUTE_QUESTION, "ask"));
-            answered = name != "ask";
-            (reply.to_owned(), name)
+            // Its card is no "how to answer" reply: the person's words were a real answer.
+            let (reply, name, kind) = match outcome {
+                Ok((reply, name)) => (reply, name, name),
+                Err(_) => (ROUTE_QUESTION, "ask", "ask_after_failed_answer"),
+            };
+            answered = !matches!(
+                name,
+                "ask" | "not_exact" | "not_first" | "not_shown" | "not_taken"
+            );
+            (reply.to_owned(), name, kind)
         };
         let now = self.now();
         let response = self.tx(|tx| {
@@ -3805,7 +3985,11 @@ impl Workflows {
                     direction: "outbound",
                     project_id: project,
                     kind,
-                    body: json!({"text": reply, "run_id": row.run_id, "message_id": message_id}),
+                    // `reply_kind` names the reply: only how to answer the approval
+                    // (`not_exact`) and the card asking where a held message goes (`ask`) leave
+                    // the person's next message their first reply (`asks::not_first_reply`).
+                    body: json!({"text": reply, "run_id": row.run_id, "message_id": message_id,
+                        "reply_kind": reply_kind}),
                     correlation_id: command_id,
                     causation_id: Some(message_id),
                 },
@@ -3997,6 +4181,7 @@ impl Workflows {
                     unwritten,
                     // The person's own held message: `requirements_route` refuses an agent.
                     by: Some(crate::orc::asks::PERSON.to_owned()),
+                    ..AnswerRound::default()
                 });
                 row.updated_at_ms = now_ms;
                 store::save(tx, &row)?;
@@ -4416,6 +4601,22 @@ impl Drop for TurnTemp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1109 re-review, blocker 2: the codes a write was sent back for since its last document.
+    /// A retry record saved before `codes` was kept still names its one code.
+    #[test]
+    fn a_retry_record_names_every_code_and_an_older_one_its_last() {
+        assert_eq!(
+            sent_back_codes(&json!({"note": "n", "code": "linked_open_points"})),
+            ["linked_open_points"]
+        );
+        assert!(sent_back_codes(&json!({"note": "n", "code": null})).is_empty());
+        assert_eq!(
+            sent_back_codes(&json!({"note": "n", "code": "asked_items",
+                "codes": ["deferred_assumptions", "asked_items"]})),
+            ["deferred_assumptions", "asked_items"]
+        );
+    }
 
     #[test]
     fn the_persons_note_and_tammas_in_one_round_have_their_own_ids() {

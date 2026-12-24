@@ -422,6 +422,19 @@ fn the_orchestrator_may_refuse_a_steps_command_and_remembers_nothing() {
     assert!(bridge.held_command(&held(&h, &run, "turn-orc", &retry)));
     assert_eq!(step_question_messages(&h).len(), 1, "asked twice");
     // The person's yes, later: remembered as theirs, and the new try runs.
+    // Tamma wrote in chat since ("Done."), so this one may answer that: nothing is decided, and
+    // the question is asked again, once, however often the old reply is passed on.
+    let unclear = person_replies(&h, &wf, "allow");
+    for _ in 0..2 {
+        let out = orchestrator_calls(&h, &wf, answer(&run, "allow", Some(&unclear)), "thanks");
+        assert_eq!(out["status"], "failed", "{out}");
+        assert_eq!(step_question_messages(&h).len(), 2);
+    }
+    assert!(remembered(&h, &key_of(&h, &req)).is_none());
+    assert_eq!(resumes.answers().len(), 1);
+    let unclear = person_replies(&h, &wf, "allow");
+    orchestrator_calls(&h, &wf, answer(&run, "allow", Some(&unclear)), "thanks");
+    assert_eq!(step_question_messages(&h).len(), 3);
     let yes = person_replies(&h, &wf, "allow");
     let out = orchestrator_calls(&h, &wf, answer(&run, "allow", Some(&yes)), "thanks");
     assert_eq!(out["result"]["answered_by"], "person", "{out}");
@@ -550,4 +563,38 @@ fn the_main_chat_question_masks_secret_values() {
         "an event carries the secret"
     );
     assert!(step_question_messages(&h)[0].1.contains("acme-cloud login"));
+}
+
+/// The turn the question wakes may say it in its own words: the person's "allow" after them is
+/// still their first reply to the question. A question of its own in those words is not excused.
+#[test]
+fn the_woken_turns_own_words_do_not_void_the_persons_reply() {
+    for (words, taken) in [
+        ("A step waits on your answer above.", true),
+        ("Shall I open a pull request?", false),
+    ] {
+        let h = Harness::new();
+        let resumes = resumes(&h);
+        let wf = open(&h, &resumes);
+        let run = orchestrators_run(&h, &wf);
+        let bridge = AgentChannelBridge::start(&wf);
+        assert!(bridge.held_command(&held(&h, &run, "turn-w", &bash("req-w", UNLISTED))));
+        let n = sql(&h)
+            .execute(
+                "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body,
+                    causation_id, state, created_at)
+                 SELECT 'm-words', 'chat', 'outbound', 'proj', 'orc', json_object('text', ?1),
+                    message_id, 'recorded', created_at
+                 FROM orc_messages WHERE channel = 'trigger' AND kind = 'run.asks'
+                 ORDER BY seq DESC LIMIT 1",
+                [words],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let yes = person_replies(&h, &wf, "allow");
+        let out = orchestrator_calls(&h, &wf, answer(&run, "allow", Some(&yes)), "thanks");
+        assert_eq!(out["status"] == "completed", taken, "{words}: {out}");
+        assert_eq!(resumes.answers().len(), usize::from(taken), "{words}");
+        assert_eq!(step_question_messages(&h).len(), 2 - usize::from(taken));
+    }
 }

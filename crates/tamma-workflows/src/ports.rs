@@ -3697,6 +3697,10 @@ impl HubChat {
     }
 }
 
+/// A string argument of a [`ScriptedChat`] tool call that stands for the id of the message
+/// the turn answers (a test cannot know it before the person's message is recorded).
+pub const TURN_MESSAGE_ID: &str = "$TURN_MESSAGE_ID";
+
 /// Deterministic test double: queued replies, then a fixed acknowledgement.
 #[derive(Debug, Default)]
 pub struct ScriptedChat {
@@ -3770,6 +3774,15 @@ impl ChatModel for ScriptedChat {
         );
         reply.provider_instance_id.get_or_insert(instance);
         reply.models.resolved.get_or_insert(model);
+        for call in &mut reply.tool_calls {
+            if let Some(args) = call.args.as_object_mut() {
+                for v in args.values_mut() {
+                    if v.as_str() == Some(TURN_MESSAGE_ID) {
+                        *v = Value::String(req.message_id.clone());
+                    }
+                }
+            }
+        }
         Ok(reply)
     }
 }

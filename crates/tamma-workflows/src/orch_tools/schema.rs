@@ -460,6 +460,10 @@ pub fn existing_tool_schema(name: &str) -> Option<Value> {
                     json!({"type": "array", "description": "Your own choices, shown as Tamma's assumptions: [{about, chose, keeps_existing, why, ask_id?, changes?}]. keeps_existing is false when the choice changes what the system does today; ask_id names an open question it answers. Given with an answer or a change, never with approve."}),
                 ),
                 ("note", str_prop("Optional plain-language guidance.")),
+                (
+                    "person_message_id",
+                    str_prop("Optional message_id of the person's own chat reply being passed on."),
+                ),
             ],
             &["workflow_id"],
         ),
