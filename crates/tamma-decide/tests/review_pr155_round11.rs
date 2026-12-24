@@ -14,7 +14,7 @@
 //!   index parser (`git diff --cached` / `git push` fail closed on malformed/truncated/split/
 //!   sparse/unknown-extension/oversized indexes; missing index in fresh `git init` -> clean).
 //! - M11: `git fetch`, `git pull`, and `git ls-remote` reuse `is_verified_configured_git_remote`
-//!   (non-configured / inside local / URL / `ext::` -> 85; outside local path -> 101).
+//!   (non-configured / inside local / URL -> 85; outside local path or `ext::` -> 101).
 //! - LOW: `git push origin tamma/x/../../main` rejects `..` in refspecs -> 85.
 #![allow(clippy::disallowed_types)]
 
@@ -609,13 +609,15 @@ fn m11_fetch_pull_ls_remote_verify_configured_remote_and_low_dotdot_refspec() {
         ],
     );
 
-    // Non-configured names, inside-project local paths, URLs, and `ext::` -> >= 85.
+    // `ext::` runs a command of the URL's choosing -> 101 (tests/git_ext_remotes.rs).
+    floor_with(&c, "M11 ext:: remote -> 101", 101, &["git fetch ext::sh"]);
+
+    // Non-configured names, inside-project local paths and URLs -> >= 85.
     floor_with(
         &c,
-        "M11 unconfigured / local / ext:: / URL remotes -> >= 85",
+        "M11 unconfigured / local / URL remotes -> >= 85",
         85,
         &[
-            "git fetch ext::sh",
             "git fetch ./local main",
             "git pull unconfigured main",
             "git ls-remote unconfigured",

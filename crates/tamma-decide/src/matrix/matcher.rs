@@ -18070,7 +18070,8 @@ fn rewrite_git_remote_url(
 /// remote (`Some(name)`) or all configured remotes (`None`, e.g. `git fetch --all` or bare
 /// `git fetch`), applying both repo and global/XDG `insteadOf`/`pushInsteadOf` rules:
 /// - Local path or `file://` URL outside the project -> `RemoteUrlRisk::OutsideProject` (101)
-/// - Local path or `file://` URL inside the project, `ext::...`, or failed-closed config -> `InsideProjectOrLocal` (85)
+/// - `ext::...` (runs a command), as a configured URL or a command-line operand -> `OutsideProject` (101)
+/// - Local path or `file://` URL inside the project, or failed-closed config -> `InsideProjectOrLocal` (85)
 /// - Network URL -> `SafeNetwork`
 fn evaluate_configured_remote_url_risk(
     repo: &GitRepoInfo,
@@ -18100,8 +18101,10 @@ fn evaluate_configured_remote_url_risk(
 
     let check_url = |raw_url: &str| -> RemoteUrlRisk {
         let resolved_url = rewrite_git_remote_url(raw_url, &cfg, &global_rules, is_push);
-        if resolved_url.starts_with("ext::") {
-            return RemoteUrlRisk::InsideProjectOrLocal;
+        // `ext::<command>` runs a command of the URL's choosing: as far as a fetch or push can
+        // reach.
+        if git_url_is_ext(&resolved_url) {
+            return RemoteUrlRisk::OutsideProject;
         }
         let local_path = git_remote_as_local_path(&resolved_url).or_else(|| {
             if !resolved_url.contains("://") && !resolved_url.contains(':') {
@@ -18131,6 +18134,9 @@ fn evaluate_configured_remote_url_risk(
                     worst = worse_remote_url_risk(worst, check_url(u));
                 }
             }
+        } else if git_url_is_ext(&rewrite_git_remote_url(name, &cfg, &global_rules, is_push)) {
+            // `git fetch ext::…` given on the command line (or a URL a rule rewrites to one).
+            worst = RemoteUrlRisk::OutsideProject;
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
@@ -18151,6 +18157,12 @@ fn evaluate_configured_remote_url_risk(
         }
     }
     worst
+}
+
+/// Whether git reaches `url` through the `ext::` remote helper, which runs a command. Compared
+/// without regard to case, so `EXT::` is not read as a safe network URL.
+fn git_url_is_ext(url: &str) -> bool {
+    url.get(..5).is_some_and(|t| t.eq_ignore_ascii_case("ext::"))
 }
 
 /// Returns true if `<name>`, `<name>.git`, or `<name>/.git` exists relative to `cwd` (or matches
