@@ -171,6 +171,11 @@ pub struct WorktreeRecord {
     pub requested_base_ref: String,
     pub resolved_base_ref: Option<String>,
     pub resolved_base_oid: String,
+    /// The base-branch commits [`Workspace::sync_branch`](crate::Workspace::sync_branch) set out
+    /// to merge into this worktree, oldest first, each recorded before its merge. Never a commit
+    /// of the run: see [`Workspace::effective_base`](crate::Workspace::effective_base).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced_base_oids: Vec<String>,
     /// The checkout started from the freshly fetched remote default branch.
     #[serde(default)]
     pub started_from_origin: bool,

@@ -228,6 +228,78 @@ fn sync_branch_conflict_aborts_merge_and_leaves_worktree_clean() {
     assert!(!content.contains("<<<<<<<"));
 }
 
+/// The base a run's own changes are measured against moves only with a sync Tamma ran, survives
+/// a restart, and never follows what an agent does to `HEAD`.
+#[test]
+fn the_effective_base_is_the_recorded_sync_never_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+    let config = || WorkspaceConfig::new(tmp.path().join("worktrees"));
+    let ws = Workspace::open(config()).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo,
+            workflow_id: "wf-effective-base".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let wt = rec.worktree_path.clone();
+    let base = |ws: &Workspace| {
+        ws.effective_base(&ws.get(&rec.worktree_id).unwrap())
+            .unwrap()
+    };
+    let started = rec.resolved_base_oid.clone();
+    assert_eq!(base(&ws), started);
+
+    std::fs::write(wt.join("feature.txt"), "from branch\n").unwrap();
+    git(&wt, &["add", "feature.txt"]);
+    git(&wt, &["commit", "-m", "feature commit"]);
+    let own = git(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(base(&ws), started, "the run's own commit is no base");
+
+    push_commit_to_origin(tmp.path(), &bare, "base.txt", "from base\n", "base update");
+    let BranchSyncOutcome::Synced { base_oid, .. } = ws.sync_branch(&rec.worktree_id).unwrap()
+    else {
+        panic!("expected Synced");
+    };
+    assert_eq!(base(&ws), base_oid);
+    drop(ws);
+    let ws = Workspace::open(config()).unwrap();
+    assert_eq!(base(&ws), base_oid, "the synced base survives a restart");
+
+    // Back to before the sync: the branch no longer holds what it brought in.
+    git(&wt, &["reset", "--hard", &own]);
+    assert_eq!(base(&ws), started);
+}
+
+/// A merge that stopped on a conflict brought nothing in.
+#[test]
+fn a_sync_that_conflicts_does_not_move_the_effective_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo,
+            workflow_id: "wf-base-conflict".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    std::fs::write(rec.worktree_path.join("shared.txt"), "branch line\n").unwrap();
+    git(&rec.worktree_path, &["commit", "-a", "-m", "branch edit"]);
+    push_commit_to_origin(tmp.path(), &bare, "shared.txt", "base line\n", "base edit");
+    assert!(matches!(
+        ws.sync_branch(&rec.worktree_id).unwrap(),
+        BranchSyncOutcome::Conflict { .. }
+    ));
+    let now = ws.get(&rec.worktree_id).unwrap();
+    assert_eq!(ws.effective_base(&now).unwrap(), rec.resolved_base_oid);
+}
+
 #[test]
 fn sync_branch_works_in_local_only_repo_without_remote() {
     let tmp = tempfile::tempdir().unwrap();
