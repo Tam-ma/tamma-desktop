@@ -83,6 +83,9 @@ struct InspectRunner {
     /// When set, a lint run rewrites `tests/greet_test.rs` with this content (simulating a
     /// fixing linter like `eslint --fix` / `rustfmt`).
     fix_test_on_lint: Mutex<Option<String>>,
+    /// The next run leaves the checkout's git index unreadable until [`InspectRunner::fix_index`].
+    break_index: Mutex<bool>,
+    broken_index: Mutex<Option<(PathBuf, Vec<u8>)>>,
 }
 
 impl InspectRunner {
@@ -92,7 +95,23 @@ impl InspectRunner {
             always_pass,
             overrides: Mutex::new(std::collections::VecDeque::new()),
             fix_test_on_lint: Mutex::new(None),
+            break_index: Mutex::new(false),
+            broken_index: Mutex::new(None),
         })
+    }
+
+    fn break_index_on_next_run(&self) {
+        *self.break_index.lock().unwrap() = true;
+    }
+
+    fn fix_index(&self) {
+        let (path, bytes) = self
+            .broken_index
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a broken index");
+        std::fs::write(path, bytes).unwrap();
     }
 
     fn push_test_override(&self, outcome: CommandOutcome) {
@@ -119,6 +138,12 @@ impl CommandRunner for InspectRunner {
         let has_impl = impl_contents
             .as_deref()
             .is_some_and(|c| c.contains("\"hi\""));
+        if std::mem::take(&mut *self.break_index.lock().unwrap()) {
+            let index = cwd.join(".git/index");
+            let kept = std::fs::read(&index).unwrap();
+            std::fs::write(&index, b"not an index").unwrap();
+            *self.broken_index.lock().unwrap() = Some((index, kept));
+        }
         self.runs.lock().unwrap().push(ObservedRun {
             argv: argv.to_vec(),
             cwd: cwd.to_path_buf(),
@@ -2469,6 +2494,65 @@ fn a_session_edit_tamma_s_guard_refused_cannot_be_approved() {
         );
     }
     let id = start_session(&wf, &repo, &base_oid, None);
+    wf.devrun_drive(&id).unwrap();
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(
+        run["wait"]["reason_code"],
+        coding::RED_TESTS_EDITED,
+        "{run}"
+    );
+    let ids: Vec<&str> = run["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["restore_red_tests", "abort"], "{run}");
+}
+
+/// #1158 re-check: `git status` fails at the one-session run's record (after the baseline test
+/// run). The session stops before its model with nothing saved; "Try again" records afresh, and
+/// the session's loosened existing test is still refused.
+#[test]
+fn a_failed_status_at_the_session_s_record_stops_before_the_session_and_try_again_goes_on() {
+    let (_h, repo, agent, runner, wf, _) = setup(false);
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("tests/old_test.rs"),
+        "#[test]\nfn old() { assert_eq!(1, 1); }\n",
+    )
+    .unwrap();
+    git_commit(&repo, "an old test");
+    let base_oid = git_run(&repo, &["rev-parse", "HEAD"]);
+    for first in [true, false, false] {
+        session_that_edits(
+            &agent,
+            first,
+            Some(("tests/old_test.rs", "#[test]\nfn old() {}\n")),
+        );
+    }
+    let id = start_session(&wf, &repo, &base_oid, None);
+    runner.break_index_on_next_run();
+    wf.devrun_drive(&id).unwrap();
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(
+        run["wait"]["reason_code"], "base_verification_unavailable",
+        "{run}"
+    );
+    let question = run["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("could not read the state of the working folder")
+            && question.contains("The step has not started"),
+        "{question}"
+    );
+    assert!(agent.turns().is_empty(), "the session ran without a record");
+
+    runner.fix_index();
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": run["wait"]["wait_id"], "choice": coding::CHOICE_RETRY}),
+        "local:test",
+    )
+    .unwrap();
     wf.devrun_drive(&id).unwrap();
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
     assert_eq!(

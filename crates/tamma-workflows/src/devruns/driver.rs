@@ -38,6 +38,10 @@ const MAX_ANSWER_CHARS: usize = 8_000;
 /// The stop of a run from an older Tamma that recorded no base commit, in a worktree Tamma
 /// holds no record of: its tests cannot be checked, and only Stop is offered.
 pub(crate) const NO_BASE_COMMIT: &str = "no_base_commit";
+/// The wait a step stops at when its tests cannot be held to what they were (Try again or
+/// Stop): a changed existing test that cannot be checked against the base, or a record of the
+/// working folder Tamma could not take. A stop made on this computer: Stop ends the run here.
+const BASE_VERIFY_UNAVAILABLE: &str = "base_verification_unavailable";
 /// Why a step that reads the run's base found none (every step's base is settled before it runs).
 const NO_BASE_COMMIT_REASON: &str = "no base commit was recorded for this run";
 /// Who answers a coding run's `needs_debug` wait: Desktop, from the debug run it started.
@@ -1017,6 +1021,7 @@ fn stop_not_cancelled(
                     | shell::CANNOT_RUN_COMMANDS
                     | missing_tool::MISSING_TOOL
                     | NO_BASE_COMMIT
+                    | BASE_VERIFY_UNAVAILABLE
             )
         )
     });
@@ -1694,7 +1699,7 @@ impl Workflows {
                 .map(|o| o.text())
                 .filter(|s| !s.is_empty())
         });
-        let facts = Facts {
+        let mut facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
             single_session,
@@ -1705,6 +1710,10 @@ impl Workflows {
             declarative_flow_sha256,
             ..Facts::default()
         };
+        // What the worktree holds before any step, next to the base commit: the person's own
+        // uncommitted changes are the baseline the run is held to, never an edit of its own.
+        let start_git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        record_pre_run_baseline(start_git.as_ref(), &start.worktree, &mut facts);
         let worktree = start.worktree.to_string_lossy().into_owned();
         let init = spawned.map(|(init, brief, brain_role)| {
             lock(&self.dev_briefs).insert(run_id.clone(), brief);
@@ -2982,6 +2991,131 @@ impl Workflows {
         }
     }
 
+    /// Verify's checks of the tests against the base commit, before anything else: the
+    /// tracked tests compared with the pre-run baseline (an edit is put back), then the run's
+    /// new tests run on the base. `None` when both pass; otherwise the refusal code and note.
+    fn verify_tests_against_base(
+        &self,
+        row: &DevRunRow,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        base_ref: &str,
+        facts: &mut Facts,
+    ) -> Result<Option<(&'static str, String)>> {
+        let guarded = git
+            .map(|g| trusted::tracked_test_files(g, root))
+            .unwrap_or_default();
+        if let Err(reason) = flow_discovery(git, root, base_ref, &guarded, facts) {
+            return Ok(Some((
+                FLOOR_UNAVAILABLE,
+                format!("Verify could not find the tests the base commit tracks: {reason}"),
+            )));
+        }
+        let refused =
+            super::worktree_floors::existing_tests_floor(&super::worktree_floors::FloorCheck {
+                git,
+                root,
+                base_ref,
+                dirty_before: &facts.dirty_before,
+                before_fp: None,
+                after_fp: None,
+                read_only: false,
+                tracked_test_files: &facts.tracked_test_files,
+                base_tracked_snapshot: &facts.base_tracked_snapshot,
+                base_tracked_snapshot_incomplete: facts.base_tracked_snapshot_incomplete,
+                run_changes: &[],
+            });
+        let found = match refused {
+            Ok(None) => None,
+            Ok(Some(edits)) => {
+                let all = edits.files.len();
+                let files = drop_accepted_red_files(root, facts, edits.files);
+                let detail = if files.len() == all {
+                    edits.detail
+                } else {
+                    files.join(", ")
+                };
+                if files.is_empty() {
+                    None
+                } else {
+                    let put_back =
+                        match self.restore_with_copies(row, git, root, base_ref, facts, &files)? {
+                            Some(p) => {
+                                facts.put_back_copies = p.copies.clone();
+                                p.note_within(put_back_budget(VERIFY_REFUSED_HEAD, "). "))
+                            }
+                            None => format!("{COPY_FAILED}."),
+                        };
+                    Some((
+                        coding::RED_TESTS_EDITED,
+                        refusal_note(VERIFY_REFUSED_HEAD, &detail, &format!("). {put_back}")),
+                    ))
+                }
+            }
+            Err(reason) => Some((
+                FLOOR_UNAVAILABLE,
+                format!("Verify could not check the pre-existing tests: {reason}"),
+            )),
+        };
+        // New tests that pass on the base prove nothing: a retry that changed nothing after
+        // the floor refused them must not pass verify on them either (#1153).
+        Ok(found.or_else(|| self.new_tests_pass_on_base(row, root, git, base_ref, facts)))
+    }
+
+    /// Verify's proof that the tests the run added since it started fail on `base_ref`, as
+    /// the post-turn floor proves them for the turn that added them: every file the run changed
+    /// from the base, committed or not ([`run_changes_from_base`]). A file the person had
+    /// changed before the run and the run left alone is not the run's. `None` when there are
+    /// no new tests or they fail on the base; otherwise the refusal code and note.
+    fn new_tests_pass_on_base(
+        &self,
+        row: &DevRunRow,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        base_ref: &str,
+        facts: &Facts,
+    ) -> Option<(&'static str, String)> {
+        let Some(changed) = run_changes_from_base(git, root, base_ref, &facts.dirty_before) else {
+            return Some((
+                FLOOR_UNAVAILABLE,
+                format!("Verify could not run the new tests on the base: {RUN_CHANGES_UNKNOWN}."),
+            ));
+        };
+        let new_tests =
+            super::worktree_floors::files_with_added_tests(git, root, base_ref, &changed);
+        if new_tests.is_empty() {
+            return None;
+        }
+        let Some(cmd) = facts.test_command.as_ref().filter(|c| !c.is_empty()) else {
+            return Some((
+                FLOOR_UNAVAILABLE,
+                "Verify could not run the new tests on the base: no configured test command".into(),
+            ));
+        };
+        match self.prove_new_tests_fail_on_base(
+            root,
+            &row.run_id,
+            row.step_seq,
+            git,
+            base_ref,
+            &new_tests,
+            cmd,
+        ) {
+            Ok(true) => None,
+            Ok(false) => Some((
+                "new_tests_pass_on_base",
+                format!(
+                    "Verify refused: new tests in {} already pass on base commit `{base_ref}` (new tests must fail on the old code and pass on the new).",
+                    new_tests.join(", ")
+                ),
+            )),
+            Err(reason) => Some((
+                FLOOR_UNAVAILABLE,
+                format!("Verify could not run the new tests on the base: {reason}"),
+            )),
+        }
+    }
+
     /// Runs `cmd` in a scratch checkout of `rev` in the run's private temp folder, never in
     /// the run worktree, with the worktree's dependency folders cloned (APFS `cp -c`) or
     /// linked in. When `overlay` is given, only safe, confined test files from `root` are
@@ -3736,6 +3870,45 @@ impl Workflows {
         } else {
             checks.to_vec()
         };
+        // Verify compares the tracked tests with the base and runs the run's new tests on the
+        // base before anything else, cache included (#1153): an existing test edited and not
+        // put back never passes, and neither do new tests the base passes too. An edit is put
+        // back, so the step verify sends the work to starts from the tests as they were.
+        if let Some(asked) = self.flow_pre_run(row, git.as_ref(), &root, &mut facts)? {
+            return self.devrun_pre_run_stop(row, facts, &asked);
+        }
+        let base_ref = run_base(&facts)?;
+        let found =
+            self.verify_tests_against_base(row, &root, git.as_ref(), &base_ref, &mut facts)?;
+        if let Some((code, note)) = found {
+            facts.verify_cache = None;
+            facts.notes = Some(clip(&note, coding::MAX_NOTES_CHARS));
+            // A refusal, not a measured failure: no `tests_passed`, so it never counts toward
+            // debugging (tamma#873). A check that could not run is a failed step; a refused
+            // result is a revision.
+            let mut receipt = StepReceipt::with_status(if code == FLOOR_UNAVAILABLE {
+                Status::Failed
+            } else {
+                Status::NeedsRevision
+            });
+            receipt.notes = Some(code.into());
+            let now_ms = self.now_ms();
+            return self.tx(|tx| {
+                let mut r = store::load(tx, &row.run_id)?;
+                if r.status != status::ACTIVE
+                    || r.phase != phase::STEP
+                    || r.step_seq != row.step_seq
+                {
+                    return Ok(None);
+                }
+                r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+                r.updated_at_ms = now_ms;
+                store::save(tx, &r)?;
+                facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+                store::save_facts(tx, &row.run_id, &facts)?;
+                Ok(Some(receipt))
+            });
+        }
         let fp_before = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
 
         // Reuse cached passing verify_gate result only for checks that are actually configured
@@ -3972,7 +4145,8 @@ impl Workflows {
     /// Runs any declarative local (engine >=3) or Brain 2.0.0 model stage without hardcoding
     /// stage names. Applies the shared worktree safety floors whenever the step actually changed
     /// the worktree (read-only mutation = fail, existing-test guard, unconditional
-    /// new-tests-fail-on-base proof, verify-cache invalidation).
+    /// new-tests-fail-on-base proof, verify-cache invalidation); an editing step that changed
+    /// nothing still gets the existing-test guard, and a refused edit is put back.
     fn devrun_declarative_model_stage(
         &self,
         row: &DevRunRow,
@@ -4077,6 +4251,9 @@ impl Workflows {
         }
         let mut facts = data.facts.clone();
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        if let Some(asked) = self.flow_pre_run(row, git.as_ref(), &root, &mut facts)? {
+            return self.devrun_pre_run_stop(row, facts, &asked);
+        }
         // The base the run recorded when it started; a later HEAD is never taken for it.
         let base_ref = run_base(&facts)?;
         let dirty_before_turn = git
@@ -4240,31 +4417,29 @@ impl Workflows {
         // Capture worktree safety floors AFTER EVERY turn outcome (success, provider error,
         // interruption, daemon stopping, or quota limit) so edits made before a failure can
         // never survive uninspected or leave a stale verify_gate cache behind.
-        let dirty_now = git
-            .as_ref()
-            .map(|g| trusted::dirty_files(g, &root))
-            .unwrap_or_default();
-        let mut changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty_now);
-        for p in trusted::changed_between(&dirty_before_turn, &dirty_now) {
-            if !changed_since_start.contains(&p) {
-                changed_since_start.push(p);
-            }
-        }
         let mut guarded = tracked_tests_before;
         if let Some(g) = git.as_ref() {
             guarded.extend(trusted::tracked_test_files(g, &root));
         }
         guarded.sort();
         guarded.dedup();
-        let discovery_err = ensure_base_discovery_if_needed(
-            git.as_ref(),
-            &root,
-            Some(&base_ref),
-            &changed_since_start,
-            &guarded,
-            &mut facts,
-        )
-        .err();
+        // An editing step is checked against its base commit: what the run changed from the
+        // base to the worktree (an edit committed in the turn included, which `git status`
+        // alone misses), with the tests and helpers the base tracks found every time.
+        // An unchanged turn is compared again too: an edit refused and left in place (#1153)
+        // is refused on every later turn until it is put back.
+        let mut run_changes = Vec::new();
+        let discovery_err = if meta.read_only {
+            None
+        } else {
+            match run_changes_from_base(git.as_ref(), &root, &base_ref, &facts.dirty_before) {
+                None => Some(RUN_CHANGES_UNKNOWN.to_owned()),
+                Some(changes) => {
+                    run_changes = changes;
+                    flow_discovery(git.as_ref(), &root, &base_ref, &guarded, &mut facts).err()
+                }
+            }
+        };
 
         let after_fp = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
         let check = super::worktree_floors::FloorCheck {
@@ -4278,6 +4453,7 @@ impl Workflows {
             tracked_test_files: &facts.tracked_test_files,
             base_tracked_snapshot: &facts.base_tracked_snapshot,
             base_tracked_snapshot_incomplete: facts.base_tracked_snapshot_incomplete,
+            run_changes: &run_changes,
         };
         let test_cmd = facts.test_command.clone();
         let floor_outcome = match discovery_err {
@@ -4402,11 +4578,28 @@ impl Workflows {
                 receipt.notes = Some("read_only_mutated_worktree".into());
                 receipt.worktree_changed = true;
             }
-            super::worktree_floors::FloorOutcome::ExistingTestsEdited { detail, .. } => {
+            super::worktree_floors::FloorOutcome::ExistingTestsEdited { detail, files } => {
                 facts.verify_cache = None;
-                facts.notes = Some(clip(&detail, coding::MAX_NOTES_CHARS));
+                // The refused edit is put back from the pre-run baseline, as the native path
+                // does, so the next attempt starts from the tests as they were and a retry
+                // that changes nothing is never judged on the edit (#1153).
+                let restored =
+                    self.restore_with_copies(row, git.as_ref(), &root, &base_ref, &facts, &files)?;
+                if let Some(p) = &restored {
+                    facts.put_back_copies = p.copies.clone();
+                }
+                let tail = match restored {
+                    None => format!(". {COPY_FAILED}."),
+                    Some(p) => match p.note_within(put_back_budget("", ". ")) {
+                        n if n.is_empty() => String::new(),
+                        n => format!(". {n}"),
+                    },
+                };
+                facts.notes = Some(refusal_note("", &detail, &tail));
+                // A refusal, not a measured failure: tamma#873's code for edited tests, and
+                // no `tests_passed`, so it never counts toward debugging.
                 receipt.status = Status::NeedsRevision;
-                receipt.notes = Some("existing_tests_edited".into());
+                receipt.notes = Some(coding::RED_TESTS_EDITED.into());
                 receipt.worktree_changed = true;
             }
             super::worktree_floors::FloorOutcome::NewTestsPassOnBase { detail, .. } => {
@@ -4420,7 +4613,7 @@ impl Workflows {
                 facts.verify_cache = None;
                 facts.notes = Some(clip(&reason, coding::MAX_NOTES_CHARS));
                 receipt.status = Status::Failed;
-                receipt.notes = Some("floor_unavailable".into());
+                receipt.notes = Some(FLOOR_UNAVAILABLE.into());
                 receipt.worktree_changed = true;
             }
             super::worktree_floors::FloorOutcome::Clean {
@@ -4824,24 +5017,14 @@ impl Workflows {
             facts.baseline_ran = before
                 .as_ref()
                 .map(|o| trusted::ran_tests(o).into_iter().collect());
-            facts.dirty_before = git
-                .as_ref()
-                .map(|g| trusted::dirty_files(g, &root))
-                .unwrap_or_default();
-            // Snapshot ONLY pre-existing dirty files (`facts.dirty_before`) BEFORE the model runs:
-            // O(#dirty_before) (zero git calls on a clean repo!) while preserving every uncommitted
-            // user edit AND preserving symlinks via `SYMLINK_SNAPSHOT_PREFIX` (never aborting the
-            // whole snapshot when a symlink sits under `tests/`). Any clean file's pre-run content
-            // is identical to `base_oid`.
-            let dirty_before_paths: Vec<String> =
-                facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
-            if let Some(g) = git.as_ref() {
-                if !dirty_before_paths.is_empty() {
-                    let (snap, incomplete) =
-                        tracked_guard::snapshot_baseline_files(g, &root, &dirty_before_paths);
-                    facts.base_tracked_snapshot = snap;
-                    facts.base_tracked_snapshot_incomplete = incomplete;
-                }
+            // The files already changed and a snapshot of them, BEFORE the model runs: this
+            // record replaces the one taken at the start, an incomplete one included. A later
+            // flow step (a verify_gate after a native red) holds the run to it. One Tamma
+            // could not take stops the step before its model, with nothing saved, so "Try
+            // again" takes it afresh.
+            let unreadable = record_pre_run_baseline(git.as_ref(), &root, &mut facts);
+            if facts.base_tracked_snapshot_incomplete {
+                return self.devrun_unread_folder_stop(row, data.facts.clone(), &unreadable);
             }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
@@ -4851,19 +5034,11 @@ impl Workflows {
             && !facts.base_discovery_done
             && facts.tracked_test_files.is_empty()
         {
-            facts.dirty_before = git
-                .as_ref()
-                .map(|g| trusted::dirty_files(g, &root))
-                .unwrap_or_default();
-            let dirty_before_paths: Vec<String> =
-                facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
-            if let Some(g) = git.as_ref() {
-                if !dirty_before_paths.is_empty() {
-                    let (snap, incomplete) =
-                        tracked_guard::snapshot_baseline_files(g, &root, &dirty_before_paths);
-                    facts.base_tracked_snapshot = snap;
-                    facts.base_tracked_snapshot_incomplete = incomplete;
-                }
+            // As before red: this record replaces the one taken at the start, and one Tamma
+            // could not take stops the step before its model.
+            let unreadable = record_pre_run_baseline(git.as_ref(), &root, &mut facts);
+            if facts.base_tracked_snapshot_incomplete {
+                return self.devrun_unread_folder_stop(row, data.facts.clone(), &unreadable);
             }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
@@ -5513,6 +5688,162 @@ impl Workflows {
         })
     }
 
+    /// A flow run's record of what was there before it, from the run's start. A run an earlier
+    /// version started has none: a test that differs from the base then may be an edit that
+    /// version left, and is never adopted as the person's. `Some` names those files (or why
+    /// they could not be compared) for the card, which can only stop the run; nothing differing
+    /// records the baseline silently. Such a run never takes HEAD as its base (a turn may have
+    /// committed there).
+    fn flow_pre_run(
+        &self,
+        row: &DevRunRow,
+        git: Option<&tamma_git::Git>,
+        root: &Path,
+        facts: &mut Facts,
+    ) -> Result<Option<UnrecordedTests>> {
+        if facts.pre_run_recorded {
+            return Ok(None);
+        }
+        let why = |why: &str| {
+            Ok(Some(UnrecordedTests {
+                files: Vec::new(),
+                why: Some(why.to_owned()),
+            }))
+        };
+        let Some(g) = git else {
+            return why(GIT_UNAVAILABLE);
+        };
+        // Every step's base is settled before it runs (`devrun_base_or_stop`).
+        let base = run_base(facts)?;
+        match tests_differing_from_base(g, root, &base) {
+            Ok(files) if files.is_empty() => {
+                record_pre_run_baseline(git, root, facts);
+                let saved = facts.clone();
+                self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+                Ok(None)
+            }
+            Ok(files) => Ok(Some(UnrecordedTests { files, why: None })),
+            Err(reason) => why(&reason),
+        }
+    }
+
+    /// Puts `files` back as they were before the run, keeping a copy of each in git first and
+    /// saying where in this computer's thread ([`Self::note_copies`]): an edit put back may be
+    /// the person's, made in the same checkout while the run waited. A file that holds product
+    /// code beside its tests is left as it is ([`holds_product_code`]): putting it back whole
+    /// would take the run's product change with it, and the refusal stands on every later turn
+    /// and at verify until its tests are as they were. `None` when a copy could not be kept:
+    /// then nothing is put back.
+    fn restore_with_copies(
+        &self,
+        row: &DevRunRow,
+        git: Option<&tamma_git::Git>,
+        root: &Path,
+        base_ref: &str,
+        facts: &Facts,
+        files: &[String],
+    ) -> Result<Option<PutBack>> {
+        let Some(put_back) = put_back_with_copies(git, root, base_ref, facts, files) else {
+            return Ok(None);
+        };
+        self.note_copies(row, &put_back.copies)?;
+        Ok(Some(put_back))
+    }
+
+    /// Tells the person, in this computer's thread when the run tells the project's thread,
+    /// where the copies of the files a restore put back are kept. The step's note says it too
+    /// ([`PutBack::note`]), so it is told when the run tells no thread.
+    fn note_copies(&self, row: &DevRunRow, lines: &[String]) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let text = format!(
+            "Before restoring, Tamma kept a copy of each file in git:\n{}",
+            lines.join("\n")
+        );
+        let now = self.now();
+        self.tx(|tx| thread_note(tx, row, &text, &now).map(|_| ()))
+    }
+
+    /// Stops a flow run an earlier version started at #1135's no-base card, which can only stop
+    /// the run: its tests differ from the base (or could not be compared) and nothing tells
+    /// whose they are. The question names the files; events and the thread note carry fixed
+    /// text only.
+    fn devrun_pre_run_stop(
+        &self,
+        row: &DevRunRow,
+        facts: Facts,
+        asked: &UnrecordedTests,
+    ) -> Result<Option<StepReceipt>> {
+        let now_ms = self.now_ms();
+        let now = self.now();
+        let question = match &asked.why {
+            None => format!(
+                "This run was started by an earlier version of Tamma, which did not record the tests as they were before the run. These test files differ from the commit the run started from: {}. They may be your own changes or an edit an earlier step left, and Tamma cannot tell which, so it changed nothing and the run can only be stopped.",
+                asked.files.join(", ")
+            ),
+            Some(why) => format!(
+                "This run was started by an earlier version of Tamma, which did not record the tests as they were before the run, and Tamma could not compare the tests with the commit the run started from: {why}. The run can only be stopped."
+            ),
+        };
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE
+                || r.phase != phase::STEP
+                || r.step_seq != row.step_seq
+                || r.pending_receipt.is_some()
+            {
+                return Ok(None);
+            }
+            let wait_id = format!("wait-no-base-{}", r.step_seq);
+            r.phase = phase::HUMAN.into();
+            r.waiting_for = "human".into();
+            r.wait = Some(crate::requirements::ReqWait {
+                wait_id: wait_id.clone(),
+                stage_id: r.stage.clone(),
+                kind: "escalation".into(),
+                reason_code: Some(NO_BASE_COMMIT.into()),
+                question: question.clone(),
+                options: vec![crate::requirements::WaitChoice::new(
+                    coding::CHOICE_ABORT,
+                    "Stop the run",
+                )],
+                questions: Vec::new(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
+                expires_at_ms: None,
+            });
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            store::save_facts(tx, &row.run_id, &facts)?;
+            devrun_event(
+                tx,
+                "DEVRUN.RUN.WAITING",
+                &r,
+                json!({"waitId": wait_id, "reasonCode": NO_BASE_COMMIT, "questions": 0}),
+            )?;
+            let headline = "This run was started by an earlier version of Tamma, and its tests cannot be held to what they were before it. Tamma changed nothing; the card says why. The run can only be stopped.";
+            let chat_note = match r.wait.as_ref() {
+                Some(wait_ref) => crate::orc::asks::format_wait_chat_note(headline, wait_ref, false),
+                None => headline.to_owned(),
+            };
+            let shown_msg_id = thread_note(tx, &r, &chat_note, &now)?;
+            if let Some(mid) = shown_msg_id.as_deref() {
+                crate::orc::asks::record_wait_shown(
+                    tx,
+                    crate::orc::asks::DEVRUN,
+                    &r.run_id,
+                    &wait_id,
+                    &r.project_id,
+                    mid,
+                    None,
+                )?;
+            }
+            Ok(None)
+        })
+    }
+
     /// Stops the run at a wait for the person: its agent cannot run commands (`seen` is the
     /// last failure of the streak). The wait's question carries the shell's words; events and
     /// the thread note carry fixed text only.
@@ -5595,7 +5926,65 @@ impl Workflows {
         facts: Facts,
         reason: &str,
     ) -> Result<Option<StepReceipt>> {
-        const BASE_VERIFY_UNAVAILABLE: &str = "base_verification_unavailable";
+        // An incomplete record puts nothing back (`restore_paths_from_baseline` refuses it), so
+        // the card says so instead of claiming a restore.
+        let (question, headline) = if facts.base_tracked_snapshot_incomplete {
+            (
+                format!(
+                    "An existing tracked test differs from the commit the run started from, and Tamma's record of the files as they were before the run is incomplete, so it cannot tell whether the run changed it: {reason} Tamma refused the change and put nothing back. Put the test back as it was and try again, or stop."
+                ),
+                "An existing tracked test differs from the commit the run started from, and Tamma cannot tell whether the run changed it. Tamma refused the change, put nothing back, and is waiting on your decision.".to_owned(),
+            )
+        } else {
+            (
+                format!(
+                    "Existing tracked test(s) were modified, but Tamma could not verify the change against the base implementation: {reason} Tamma refused and restored the existing test(s) rather than accepting them unverified. Review and guide how to proceed, or stop."
+                ),
+                format!(
+                    "Existing tracked test(s) were edited, but Tamma could not run them against the base implementation to verify the behaviour change ({reason}). Tamma refused and restored the existing test(s) and is waiting on your decision."
+                ),
+            )
+        };
+        self.devrun_base_verify_wait(row, facts, question, headline)
+    }
+
+    /// Stops a step before its model runs when Tamma could not record the working folder as
+    /// it is (`git status` failed, or a changed file could not be read): its tests could not
+    /// be held to what they were. `facts` is the run's record as it was, saved unchanged, so
+    /// "Try again" records afresh. The question and the thread note carry fixed text only.
+    fn devrun_unread_folder_stop(
+        &self,
+        row: &DevRunRow,
+        facts: Facts,
+        unreadable: &[String],
+    ) -> Result<Option<StepReceipt>> {
+        // The names are on the card only (this computer's wait), never in the thread or an
+        // event.
+        let which = if unreadable.is_empty() {
+            "git could not list its changes".to_owned()
+        } else {
+            format!(
+                "these changed files could not be read: {}",
+                listed(unreadable, ", ")
+            )
+        };
+        self.devrun_base_verify_wait(
+            row,
+            facts,
+            format!("Tamma could not read the state of the working folder before this step ({which}), so it cannot hold the tests to what they were. The step has not started. Try again; if this happens again, check that the folder and its files can be read, or stop."),
+            "Tamma could not read the state of the working folder before this step. The step has not started; it is waiting for you to try again or stop.".into(),
+        )
+    }
+
+    /// The `base_verification_unavailable` wait (Try again or Stop) with `question` on its card
+    /// and `headline` in the thread.
+    fn devrun_base_verify_wait(
+        &self,
+        row: &DevRunRow,
+        facts: Facts,
+        question: String,
+        headline: String,
+    ) -> Result<Option<StepReceipt>> {
         let now_ms = self.now_ms();
         let now = self.now();
         self.tx(|tx| {
@@ -5615,9 +6004,7 @@ impl Workflows {
                 stage_id: r.stage.clone(),
                 kind: "escalation".into(),
                 reason_code: Some(BASE_VERIFY_UNAVAILABLE.into()),
-                question: format!(
-                    "Existing tracked test(s) were modified, but Tamma could not verify the change against the base implementation: {reason} Tamma refused and restored the existing test(s) rather than accepting them unverified. Review and guide how to proceed, or stop."
-                ),
+                question: question.clone(),
                 options: vec![
                     crate::requirements::WaitChoice::new(coding::CHOICE_RETRY, "Try again"),
                     crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
@@ -5637,12 +6024,11 @@ impl Workflows {
                 &r,
                 json!({"waitId": wait_id, "reasonCode": BASE_VERIFY_UNAVAILABLE, "questions": 0}),
             )?;
-            let headline = format!(
-                "Existing tracked test(s) were edited, but Tamma could not run them against the base implementation to verify the behaviour change ({reason}). Tamma refused and restored the existing test(s) and is waiting on your decision."
-            );
             let chat_note = match r.wait.as_ref() {
-                Some(wait_ref) => crate::orc::asks::format_wait_chat_note(&headline, wait_ref, false),
-                None => headline,
+                Some(wait_ref) => {
+                    crate::orc::asks::format_wait_chat_note(&headline, wait_ref, false)
+                }
+                None => headline.clone(),
             };
             let shown_msg_id = thread_note(tx, &r, &chat_note, &now)?;
             if let Some(mid) = shown_msg_id.as_deref() {
@@ -8938,7 +9324,7 @@ impl Workflows {
                 } else if choice == coding::CHOICE_RETRY
                     && matches!(
                         wait.reason_code.as_deref(),
-                        Some(shell::CANNOT_RUN_COMMANDS | "base_verification_unavailable")
+                        Some(shell::CANNOT_RUN_COMMANDS | BASE_VERIFY_UNAVAILABLE)
                     )
                 {
                     (crate::orc::asks::PersonReplyIntent::RetryRun, None)
@@ -8986,6 +9372,7 @@ impl Workflows {
                         | coding::ROUND_CAP_REACHED
                         | coding::RED_TESTS_EDITED
                         | NO_BASE_COMMIT
+                        | BASE_VERIFY_UNAVAILABLE
                 )
             );
             let mut cancel_root = None;
@@ -9019,10 +9406,18 @@ impl Workflows {
                     )?;
                 }
                 cancel_root = Some(root_run_id(tx, &row)?);
-            } else if reason == Some(shell::CANNOT_RUN_COMMANDS) {
-                let mut d = store::data(tx, &p.run_id)?;
-                d.facts.shell_failures.clear();
-                store::save_facts(tx, &p.run_id, &d.facts)?;
+            } else if matches!(
+                reason,
+                Some(shell::CANNOT_RUN_COMMANDS | BASE_VERIFY_UNAVAILABLE)
+            ) {
+                // A stop made on this computer: the backend (Tamma AI too) still holds the
+                // step, never a wait, so "Try again" runs the step again here. The worktree is
+                // as the step left it: a stop after the model keeps what it wrote.
+                if reason == Some(shell::CANNOT_RUN_COMMANDS) {
+                    let mut d = store::data(tx, &p.run_id)?;
+                    d.facts.shell_failures.clear();
+                    store::save_facts(tx, &p.run_id, &d.facts)?;
+                }
                 row.phase = phase::STEP.into();
                 row.waiting_for = "step".into();
                 row.wait = None;
@@ -9595,12 +9990,13 @@ impl Workflows {
             }
             let held = r.wait.as_ref().map(|w| w.wait_id.as_str());
             // A stop this computer made on its own (the agent's shell refuses every command, or
-            // the run kept no base commit to check its tests against): the server still holds
-            // the step it stopped at.
+            // the run kept no base commit to check its tests against, or one an earlier version
+            // started cannot hold its tests to what they were): the server still holds the step
+            // it stopped at.
             let local_stop = r.phase == phase::HUMAN
                 && matches!(
                     r.wait.as_ref().and_then(|w| w.reason_code.as_deref()),
-                    Some(shell::CANNOT_RUN_COMMANDS | NO_BASE_COMMIT)
+                    Some(shell::CANNOT_RUN_COMMANDS | NO_BASE_COMMIT | BASE_VERIFY_UNAVAILABLE)
                 );
             match (a.waiting_for.as_str(), &a.wait) {
                 ("human", Some(w)) if r.phase == phase::HUMAN && held == Some(w.wait_id.as_str()) => {
@@ -11105,6 +11501,317 @@ fn guarded_with_changes(facts: &Facts, changed: &[String]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// What a flow run an earlier version started stops on: the test files that differ
+/// from the base, or why they could not be compared.
+struct UnrecordedTests {
+    files: Vec<String>,
+    why: Option<String>,
+}
+
+/// The test files in `root` that differ from `base`: the tests and helpers the base tracks,
+/// edited or removed, and test files the base does not have.
+fn tests_differing_from_base(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let listed = trusted::tracked_test_files(git, root);
+    let (tracked, _) =
+        tracked_guard::base_tracked_test_and_helper_files(Some(git), root, base, &listed, &[])?;
+    let mut files: Vec<String> =
+        tracked_guard::find_base_tracked_edits(Some(git), root, base, &[], false, &tracked)?
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+    let base_tree = tracked_guard::ls_tree_base_entries(git, root, base)?;
+    files.extend(listed.into_iter().filter(|p| !base_tree.contains_key(p)));
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Why a flow run's tests cannot be compared when git cannot be run.
+const GIT_UNAVAILABLE: &str = "git is not available";
+
+/// Why a refused edit was not put back: a copy of every file comes first.
+const COPY_FAILED: &str = "Tamma could not keep a copy of every file, so it put none back";
+
+/// Why a flow run's tests cannot be checked when git cannot list what changed since the base.
+const RUN_CHANGES_UNKNOWN: &str = "Tamma could not list the files changed since the base commit";
+
+/// The receipt note of a flow step whose checks could not run.
+const FLOOR_UNAVAILABLE: &str = "floor_unavailable";
+
+/// What the run changed from `base` to the worktree ([`trusted::changed_paths_since`]: an edit
+/// committed since `base` included), less the files the person had changed before the run
+/// (`dirty_before`) that are still exactly as they were. `None` when git cannot tell.
+fn run_changes_from_base(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    base: &str,
+    dirty_before: &[(String, String)],
+) -> Option<Vec<String>> {
+    let changed = trusted::changed_paths_since(git?, root, base)?;
+    let unchanged_since_start = |p: &str| {
+        dirty_before
+            .iter()
+            .any(|(path, hash)| path == p && *hash == current_hash(root, p))
+    };
+    Some(
+        changed
+            .into_iter()
+            .filter(|p| !unchanged_since_start(p))
+            .collect(),
+    )
+}
+
+/// The tests and helpers `base` tracks, found once per flow run whatever the step changed:
+/// an edit committed in a turn leaves nothing for a change-driven discovery to see.
+fn flow_discovery(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    base: &str,
+    guarded: &[String],
+    facts: &mut Facts,
+) -> std::result::Result<(), String> {
+    if facts.base_discovery_done {
+        return Ok(());
+    }
+    let (tracked, _) = tracked_guard::base_tracked_test_and_helper_files(
+        git,
+        root,
+        base,
+        guarded,
+        &facts.base_tracked_snapshot,
+    )?;
+    facts.tracked_test_files = tracked;
+    facts.base_discovery_done = true;
+    Ok(())
+}
+
+/// Records what the worktree holds before the run's first step, as the native path does
+/// again before red: the files already changed, and a snapshot of them. The person's own
+/// uncommitted changes are then the baseline the run is held to, never an edit of the run's,
+/// and are never put back (#1153). Taken when the run starts; a flow run an earlier version
+/// started takes it at its first step when no test differs from the base
+/// (`Workflows::flow_pre_run`).
+///
+/// Returns the changed files that could not be kept: the stop names them on its card, here
+/// only, never to a server.
+fn record_pre_run_baseline(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    facts: &mut Facts,
+) -> Vec<String> {
+    let listed = git.map(|g| trusted::try_dirty_files(g, root));
+    // `git status` failed: there is no record of what was there, and an empty one would read
+    // as complete. The existing-test check then cannot run rather than compare with nothing.
+    if matches!(listed, Some(None)) {
+        facts.dirty_before = Vec::new();
+        facts.base_tracked_snapshot = Vec::new();
+        facts.base_tracked_snapshot_incomplete = true;
+        facts.pre_run_recorded = true;
+        return Vec::new();
+    }
+    facts.dirty_before = listed.flatten().unwrap_or_default();
+    let paths: Vec<String> = facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
+    // Both fields from this recording, always: an earlier record (an incomplete one included)
+    // never stands beside it. A clean tree has nothing to keep: every file is as at the base.
+    // Only pre-existing changed files are snapshot (no git call on a clean tree), symbolic links
+    // by their target (`SYMLINK_SNAPSHOT_PREFIX`).
+    let (snapshot, unreadable) = match git {
+        Some(g) if !paths.is_empty() => {
+            tracked_guard::snapshot_baseline_files_listing(g, root, &paths)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    facts.base_tracked_snapshot = snapshot;
+    facts.base_tracked_snapshot_incomplete = !unreadable.is_empty();
+    facts.pre_run_recorded = true;
+    unreadable
+}
+
+/// Puts `files` back as they were before the run ([`Workflows::restore_with_copies`]), keeping
+/// a copy of each in git first. A file that holds product code beside its tests is left as it
+/// is ([`holds_product_code`]). `None` when a copy could not be kept: then nothing is put back.
+fn put_back_with_copies(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    base_ref: &str,
+    facts: &Facts,
+    files: &[String],
+) -> Option<PutBack> {
+    let (left, whole): (Vec<String>, Vec<String>) = files
+        .iter()
+        .cloned()
+        .partition(|p| holds_product_code(root, p));
+    let mut copies = Vec::new();
+    if let Some(g) = git {
+        let (kept, incomplete) = tracked_guard::snapshot_baseline_files(g, root, &whole);
+        if incomplete {
+            return None;
+        }
+        copies = copy_lines(&kept);
+    }
+    let restored = tracked_guard::restore_paths_from_baseline(
+        git,
+        root,
+        base_ref,
+        &facts.base_tracked_snapshot,
+        facts.base_tracked_snapshot_incomplete,
+        &whole,
+    );
+    Some(PutBack {
+        restored,
+        left,
+        copies,
+    })
+}
+
+/// Where each copy [`tracked_guard::snapshot_baseline_files`] kept is: a file's is a git object
+/// (`git cat-file -p <id>`); a symbolic link's is its target, which is named. A file that was
+/// not there has no copy.
+fn copy_lines(kept: &[(String, Option<String>)]) -> Vec<String> {
+    kept.iter()
+        .filter_map(|(path, id)| {
+            let id = id.as_deref()?;
+            Some(
+                match id.strip_prefix(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) {
+                    Some(target) => format!("{path}: a link to {target}"),
+                    None => format!("{path}: git cat-file -p {id}"),
+                },
+            )
+        })
+        .collect()
+}
+
+/// What a restore after a refusal did ([`put_back_with_copies`]).
+#[derive(Debug, Default)]
+struct PutBack {
+    /// Put back as they were before the run.
+    restored: Vec<String>,
+    /// Left as they are: they hold product code beside their tests.
+    left: Vec<String>,
+    /// Where the copy of each file put back is kept ([`copy_lines`]).
+    copies: Vec<String>,
+}
+
+/// The most files or copies a refusal's note names; the rest are counted, and the full list
+/// of copies is kept in the run's facts (`Facts::put_back_copies`).
+const NOTE_LIST_MAX: usize = 8;
+
+/// `items` joined with `sep`, the first [`NOTE_LIST_MAX`] of them, then "and N more".
+fn listed(items: &[String], sep: &str) -> String {
+    listed_at_most(items, sep, NOTE_LIST_MAX)
+}
+
+/// `items` joined with `sep`, the first `max` of them, then "and N more".
+fn listed_at_most(items: &[String], sep: &str, max: usize) -> String {
+    let shown = items[..items.len().min(max)].join(sep);
+    match items.len().saturating_sub(max) {
+        0 => shown,
+        more => format!("{shown}{sep}and {more} more"),
+    }
+}
+
+impl PutBack {
+    /// What the refusal's note says about it: names and git object ids, no content, each list
+    /// at most [`NOTE_LIST_MAX`] long, in at most `budget` characters where it can be: the list
+    /// of files put back is shortened first, down to their count, so the copies' ids stay.
+    fn note_within(&self, budget: usize) -> String {
+        let mut shown = NOTE_LIST_MAX;
+        loop {
+            let note = self.note_naming(shown);
+            if shown == 0 || note.chars().count() <= budget {
+                return note;
+            }
+            shown /= 2;
+        }
+    }
+
+    /// The note, naming at most `shown` of the files put back (none: only their count).
+    fn note_naming(&self, shown: usize) -> String {
+        let mut parts = Vec::new();
+        if !self.restored.is_empty() {
+            let files = match shown {
+                0 => format!("{} files", self.restored.len()),
+                _ => listed_at_most(&self.restored, ", ", shown),
+            };
+            parts.push(format!("Tamma put {files} back as it was before the run."));
+        }
+        if !self.copies.is_empty() {
+            parts.push(format!(
+                "Before putting anything back, Tamma kept a copy in git: {}.",
+                listed(&self.copies, "; ")
+            ));
+        }
+        if !self.left.is_empty() {
+            parts.push(format!(
+                "Tamma left {} as it is, since it holds product code too: put its tests back as they were before the run, or the step stays refused.",
+                listed(&self.left, ", ")
+            ));
+        }
+        parts.join(" ")
+    }
+}
+
+/// How verify's refusal of an edited existing test begins.
+const VERIFY_REFUSED_HEAD: &str = "Verify refused: pre-existing tests were edited (";
+
+/// The most room kept for the edits' summary in a refusal's note when what was put back
+/// needs the rest.
+const REFUSAL_DETAIL_ROOM: usize = 120;
+
+/// How long a [`PutBack`] note may be in a refusal that begins `head` and puts `sep` before
+/// it: what is left once the summary has [`REFUSAL_DETAIL_ROOM`].
+fn put_back_budget(head: &str, sep: &str) -> usize {
+    coding::MAX_NOTES_CHARS
+        .saturating_sub(head.chars().count() + sep.chars().count() + REFUSAL_DETAIL_ROOM)
+}
+
+/// A refusal's note, `head` + `detail` + `tail`, at most [`coding::MAX_NOTES_CHARS`]: only
+/// `detail` (the edits' summary, which can be long) is clipped, so what was put back and where
+/// its copies are (`tail`) is never cut off.
+fn refusal_note(head: &str, detail: &str, tail: &str) -> String {
+    let room = coding::MAX_NOTES_CHARS.saturating_sub(head.chars().count() + tail.chars().count());
+    clip(
+        &format!("{head}{}{tail}", clip(detail, room)),
+        coding::MAX_NOTES_CHARS,
+    )
+}
+
+/// Whether `path`, now, holds product code beside its tests: a source file that is not a test
+/// path whose test part ([`trusted::test_part`]) is not the whole file.
+fn holds_product_code(root: &Path, path: &str) -> bool {
+    !trusted::is_test_path(path)
+        && std::fs::read(root.join(path)).is_ok_and(|b| trusted::test_part(path, &b) != b)
+}
+
+/// `files` less red's guarded tests when they are as the native path accepted them: red's own
+/// record, or a change red_review or the person approved (`approved_red_changes`). Such a file
+/// is no edit for a later check of the tests against the base to refuse.
+fn drop_accepted_red_files(root: &Path, facts: &Facts, files: Vec<String>) -> Vec<String> {
+    let accepted = red_hash(root, facts).is_some_and(|now| {
+        facts.red_tests_sha256.as_deref() == Some(now.as_str())
+            || facts.held_red_sha256.as_deref() == Some(now.as_str())
+            || facts.approved_red_changes.iter().any(|a| a.sha256 == now)
+    });
+    if !accepted {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|p| !facts.guarded_test_files.contains(p))
+        .collect()
+}
+
+/// A file's hash as [`trusted::dirty_files`] records it: the sha256 of its bytes, or `deleted`.
+fn current_hash(root: &Path, rel: &str) -> String {
+    std::fs::read(root.join(rel))
+        .map(|b| crate::requirements::stages::sha256_hex(&b))
+        .unwrap_or_else(|_| "deleted".to_owned())
 }
 
 /// The run's base commit, which every check of the tests as they were reads. Every step's base
@@ -13871,5 +14578,250 @@ diff --git a/src/greet.rs b/src/greet.rs
             faults.last().unwrap().step_sha256,
             format!("s{}", store::RefusalFault::MAX_KEPT)
         );
+    }
+
+    /// A committed repo with `test/app.test.js`, for the restore tests below.
+    fn repo_with_a_test() -> (tempfile::TempDir, PathBuf, tamma_git::Git, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("test")).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(&repo).args(["init", "-q"]).run().unwrap();
+        for (k, v) in [("user.email", "t@example.com"), ("user.name", "Test")] {
+            git.cmd(&repo).args(["config", k, v]).run().unwrap();
+        }
+        std::fs::write(
+            repo.join("test/app.test.js"),
+            "test('a', () => { check(); });\n",
+        )
+        .unwrap();
+        git.cmd(&repo).args(["add", "."]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "-m", "init"])
+            .run()
+            .unwrap();
+        let base = git
+            .cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .text()
+            .trim()
+            .to_owned();
+        (dir, repo, git, base)
+    }
+
+    /// #1158 re-review: when a copy of any file cannot be kept, nothing is put back, the files
+    /// it could copy included.
+    #[test]
+    fn when_a_copy_cannot_be_kept_nothing_is_put_back() {
+        let (_dir, repo, git, base) = repo_with_a_test();
+        let weakened = "test('a', () => {});\n";
+        std::fs::write(repo.join("test/app.test.js"), weakened).unwrap();
+        // A path outside the worktree has no copy to keep.
+        let files = vec![
+            "test/app.test.js".to_owned(),
+            "../outside.test.js".to_owned(),
+        ];
+        let put_back = put_back_with_copies(Some(&git), &repo, &base, &Facts::default(), &files);
+        assert!(put_back.is_none(), "{put_back:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("test/app.test.js")).unwrap(),
+            weakened,
+            "a file was put back without a copy of every file"
+        );
+        // With every copy kept, the file is put back and its copy named.
+        let files = vec!["test/app.test.js".to_owned()];
+        let put_back =
+            put_back_with_copies(Some(&git), &repo, &base, &Facts::default(), &files).unwrap();
+        assert_eq!(put_back.restored, files);
+        assert_ne!(
+            std::fs::read_to_string(repo.join("test/app.test.js")).unwrap(),
+            weakened
+        );
+        assert!(
+            put_back
+                .note_within(usize::MAX)
+                .contains("test/app.test.js: git cat-file -p "),
+            "{}",
+            put_back.note_within(usize::MAX)
+        );
+    }
+
+    /// #1158 re-review 5: a symbolic link's copy is named by its target, never as a git object.
+    #[test]
+    fn a_link_s_copy_is_named_by_its_target() {
+        let kept = vec![
+            (
+                "test/link.test.js".to_owned(),
+                Some(format!(
+                    "{}../shared.js",
+                    tracked_guard::SYMLINK_SNAPSHOT_PREFIX
+                )),
+            ),
+            ("test/a.test.js".to_owned(), Some("0123abcd".to_owned())),
+            ("test/gone.test.js".to_owned(), None),
+        ];
+        assert_eq!(
+            copy_lines(&kept),
+            [
+                "test/link.test.js: a link to ../shared.js",
+                "test/a.test.js: git cat-file -p 0123abcd",
+            ]
+        );
+    }
+
+    /// #1158 re-review 4: when `git status` fails at the run's start, the record of what was
+    /// there is incomplete, never an empty record read as complete.
+    #[test]
+    fn a_failed_status_at_start_leaves_the_record_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not a repository: `git status` fails.
+        let git = tamma_git::Git::system().unwrap();
+        let mut facts = Facts::default();
+        record_pre_run_baseline(Some(&git), dir.path(), &mut facts);
+        assert!(facts.pre_run_recorded);
+        assert!(facts.base_tracked_snapshot_incomplete);
+        // A repository: the record is complete.
+        let (_d, repo, git, _) = repo_with_a_test();
+        let mut facts = Facts::default();
+        record_pre_run_baseline(Some(&git), &repo, &mut facts);
+        assert!(!facts.base_tracked_snapshot_incomplete);
+    }
+
+    /// #1158 re-review F2: a long summary of the edits is clipped, never what was put back and
+    /// where its copies are.
+    #[test]
+    fn a_long_refusal_keeps_the_copies_it_names() {
+        let detail = "x".repeat(coding::MAX_NOTES_CHARS * 2);
+        let tail = ". Tamma put a.test.js back as it was before the run. Before putting anything back, Tamma kept a copy in git: a.test.js: git cat-file -p 0123abcd.";
+        let note = refusal_note("Verify refused: (", &detail, tail);
+        assert!(note.ends_with(tail), "{note}");
+        assert!(note.starts_with("Verify refused: (x"), "{note}");
+        assert_eq!(note.chars().count(), coding::MAX_NOTES_CHARS);
+        // A short one is whole.
+        assert_eq!(refusal_note("h ", "d", " t"), "h d t");
+    }
+
+    /// #1158 re-review F4: a note whose restore put nothing back never says it kept copies
+    /// "first", and names them all the same.
+    #[test]
+    fn a_note_with_copies_and_nothing_put_back_names_the_copies() {
+        let p = PutBack {
+            restored: Vec::new(),
+            left: Vec::new(),
+            copies: vec!["a.test.js: git cat-file -p 0123abcd".to_owned()],
+        };
+        assert_eq!(
+            p.note_within(usize::MAX),
+            "Before putting anything back, Tamma kept a copy in git: a.test.js: git cat-file -p 0123abcd."
+        );
+    }
+
+    /// #1158 re-check 3: a refusal that put back many files names the first few and counts the
+    /// rest, so its copies always fit; the full list is kept in the facts.
+    #[test]
+    fn a_note_with_many_files_counts_the_rest() {
+        let files: Vec<String> = (0..20).map(|i| format!("test/t{i}.test.js")).collect();
+        let p = PutBack {
+            restored: files.clone(),
+            left: Vec::new(),
+            copies: files
+                .iter()
+                .map(|f| format!("{f}: git cat-file -p {}", "a".repeat(40)))
+                .collect(),
+        };
+        let note = p.note_within(usize::MAX);
+        assert!(note.contains("test/t7.test.js, and 12 more back"), "{note}");
+        assert!(note.contains("; and 12 more."), "{note}");
+        assert!(!note.contains("test/t8.test.js"), "{note}");
+        let full = refusal_note("", &"d".repeat(3000), &format!(". {note}"));
+        assert!(full.ends_with(&note), "{full}");
+    }
+
+    /// #1158 re-check F2: a tracked folder the person replaced with a symbolic link before the
+    /// run (uncommitted) leaves the files under it missing, not unreadable: the record is
+    /// complete, and a restore never writes through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_replaced_by_a_link_is_recorded_as_missing_and_never_written_through() {
+        let (_dir, repo, git, base) = repo_with_a_test();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::remove_dir_all(repo.join("test")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.join("test")).unwrap();
+        let mut facts = Facts::default();
+        let unreadable = record_pre_run_baseline(Some(&git), &repo, &mut facts);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert!(!facts.base_tracked_snapshot_incomplete, "{facts:?}");
+        assert!(facts
+            .base_tracked_snapshot
+            .iter()
+            .any(|(p, o)| p == "test/app.test.js" && o.is_none()));
+        let restored = tracked_guard::restore_paths_from_baseline(
+            Some(&git),
+            &repo,
+            &base,
+            &facts.base_tracked_snapshot,
+            facts.base_tracked_snapshot_incomplete,
+            &["test/app.test.js".to_owned()],
+        );
+        assert!(restored.is_empty(), "{restored:?}");
+        assert!(
+            !outside.path().join("app.test.js").exists(),
+            "a restore wrote through the link"
+        );
+    }
+
+    /// #1158 re-check F2: a changed file that cannot be read leaves the record incomplete, and
+    /// its name comes back for the stop's card.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_changed_file_is_named_for_the_card() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, repo, git, _base) = repo_with_a_test();
+        let file = repo.join("test/app.test.js");
+        std::fs::write(&file, "test('add', () => {});\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            return; // running as root: every file can be read
+        }
+        let mut facts = Facts::default();
+        let unreadable = record_pre_run_baseline(Some(&git), &repo, &mut facts);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(unreadable, vec!["test/app.test.js".to_owned()]);
+        assert!(facts.base_tracked_snapshot_incomplete);
+    }
+
+    /// #1158 re-check F3: over the note's budget, the list of files put back is shortened
+    /// first, so the copies' ids stay.
+    #[test]
+    fn over_the_budget_the_put_back_list_shortens_before_the_copies() {
+        let copies: Vec<String> = (0..8)
+            .map(|i| format!("t{i}: git cat-file -p {}", "a".repeat(40)))
+            .collect();
+        let budget = coding::MAX_NOTES_CHARS - 10;
+        for (depth, named) in [(40, true), (300, false)] {
+            let files: Vec<String> = (0..8)
+                .map(|i| format!("test/{}/t{i}.test.js", "deep/".repeat(depth)))
+                .collect();
+            let p = PutBack {
+                restored: files.clone(),
+                left: Vec::new(),
+                copies: copies.clone(),
+            };
+            assert!(p.note_within(usize::MAX).chars().count() > budget);
+            let note = p.note_within(budget);
+            assert!(note.chars().count() <= budget, "{note}");
+            for c in &copies {
+                assert!(note.contains(c.as_str()), "{note}");
+            }
+            assert!(!note.contains(files[7].as_str()), "{note}");
+            if named {
+                assert!(note.contains(files[0].as_str()), "{note}");
+                assert!(note.contains("more back"), "{note}");
+            } else {
+                assert!(note.contains("Tamma put 8 files back"), "{note}");
+            }
+        }
     }
 }
