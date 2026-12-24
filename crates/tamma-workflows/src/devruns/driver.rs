@@ -1516,7 +1516,8 @@ impl Workflows {
     /// here, through the Tamma AI backend, like a coding run of its own (the values the flow
     /// trusts are measured here), from the step the spawn carried to its end. Returns how it
     /// ended and its final token (the parent's completion proof). A child never waits for a
-    /// person: the cell escalates instead.
+    /// person: the cell escalates instead. It does wait for a prompt still downloading, in this
+    /// call, until the prompt comes or `stopped` (then it ends cancelled).
     pub fn devrun_run_child(
         &self,
         child: DevChild,
@@ -1572,8 +1573,32 @@ impl Workflows {
             lock(&self.dev_brain_roles).remove(&id);
             lock(&self.dev_file_issues).remove(&id);
         } else {
-            // A spawn retried after this child stopped short goes on from where it is.
-            self.recorded_drive(&id, || self.devrun_drive(&id))?;
+            // A spawn retried after this child stopped short goes on from where it is. A stage
+            // whose prompt is still downloading waits here, with the cycle: the child is never
+            // driven in the background, and goes on in this call when the prompt comes. The
+            // cycle stopping meanwhile stops it, its wait forgotten, so nothing is left to drive.
+            let _inline = self.drive_inline(&id);
+            let cycle_stopped = || {
+                stopped()
+                    || lock(&self.live_children)
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(false)
+            };
+            loop {
+                self.recorded_drive(&id, || self.devrun_drive(&id))?;
+                match self.wait_inline(&id, &cycle_stopped) {
+                    crate::prompt_wait::InlineWait::Again => continue,
+                    crate::prompt_wait::InlineWait::NotWaiting => break,
+                    crate::prompt_wait::InlineWait::Stopped => {
+                        self.devrun_stop(&id)?;
+                        lock(&self.dev_briefs).remove(&id);
+                        lock(&self.dev_brain_roles).remove(&id);
+                        lock(&self.dev_file_issues).remove(&id);
+                        break;
+                    }
+                }
+            }
         }
         let row = self.read(|c| store::load(c, &id))?;
         if row.status == status::ACTIVE {
@@ -1965,6 +1990,12 @@ impl Workflows {
                                 Err(e)
                                     if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) =>
                                 {
+                                    return Ok(row.status);
+                                }
+                                // Its prompt is still downloading: the run waits as it is,
+                                // never stalled, and goes on when the prompt comes.
+                                Err(e) if crate::prompt_wait::is_downloading(&e) => {
+                                    self.wait_for_prompts(&row.run_id, &row.project_id, &e);
                                     return Ok(row.status);
                                 }
                                 Err(e)
@@ -4176,46 +4207,12 @@ impl Workflows {
             .clone()
             .map(PathBuf::from)
             .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
-        if let Some(ws) = &self.cfg.ports.workspace {
-            if let Some(wt) = ws.worktree_containing(&root) {
-                ws.recheck_deps(&wt.worktree_id).map_err(|e| {
-                    WorkflowError::coded(
-                        tamma_core::ErrorCode::Conflict,
-                        "IMPLEMENT.DEPS.FAILED",
-                        e.to_string(),
-                    )
-                })?;
-            }
-        }
         let work = match row.work_workflow_id.as_deref() {
             Some(id) => self.read(|c| load_workflow(c, id)).ok(),
             None => None,
         };
-        let mut facts = data.facts.clone();
-        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
-        if let Some(asked) = self.flow_pre_run(row, git.as_ref(), &root, &mut facts)? {
-            return self.devrun_pre_run_stop(row, facts, &asked);
-        }
-        // The base the run recorded when it started; a later HEAD is never taken for it.
-        let base_ref = run_base(&facts)?;
-        let dirty_before_turn = git
-            .as_ref()
-            .map(|g| trusted::dirty_files(g, &root))
-            .unwrap_or_default();
-        let tracked_tests_before = git
-            .as_ref()
-            .map(|g| trusted::tracked_test_files(g, &root))
-            .unwrap_or_default();
-        let before_fp = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
-
-        let raw_brief = if !facts.brief.is_empty() {
-            facts.brief.clone()
-        } else {
-            lock(&self.dev_briefs)
-                .get(&row.run_id)
-                .cloned()
-                .unwrap_or_default()
-        };
+        // The stage's role prompt first: a stage that waits for it (`PROMPT.DOWNLOADING`) has
+        // done nothing yet, so no dependency check or worktree snapshot runs twice.
         let role = meta
             .role
             .as_deref()
@@ -4241,6 +4238,42 @@ impl Workflows {
         let role_prompt = match source {
             Some(src) => Some(src(repo.as_deref(), &prompt_role, &prompt_action)?),
             None => None,
+        };
+        if let Some(ws) = &self.cfg.ports.workspace {
+            if let Some(wt) = ws.worktree_containing(&root) {
+                ws.recheck_deps(&wt.worktree_id).map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
+        let mut facts = data.facts.clone();
+        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        if let Some(asked) = self.flow_pre_run(row, git.as_ref(), &root, &mut facts)? {
+            return self.devrun_pre_run_stop(row, facts, &asked);
+        }
+        // The base the run recorded when it started; a later HEAD is never taken for it.
+        let base_ref = run_base(&facts)?;
+        let dirty_before_turn = git
+            .as_ref()
+            .map(|g| trusted::dirty_files(g, &root))
+            .unwrap_or_default();
+        let tracked_tests_before = git
+            .as_ref()
+            .map(|g| trusted::tracked_test_files(g, &root))
+            .unwrap_or_default();
+        let before_fp = super::worktree_floors::worktree_fingerprint(git.as_ref(), &root);
+
+        let raw_brief = if !facts.brief.is_empty() {
+            facts.brief.clone()
+        } else {
+            lock(&self.dev_briefs)
+                .get(&row.run_id)
+                .cloned()
+                .unwrap_or_default()
         };
 
         let mut prompt = String::new();
@@ -4884,6 +4917,59 @@ impl Workflows {
             .clone()
             .map(PathBuf::from)
             .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        let work = match row.work_workflow_id.as_deref() {
+            Some(id) => self.read(|c| load_workflow(c, id)).ok(),
+            None => None,
+        };
+        // The stage's role prompt first: a stage that waits for it (`PROMPT.DOWNLOADING`) has
+        // done nothing yet, so no dependency check, test baseline or snapshot runs twice. The
+        // restored-red note added to the brief below never names another prompt.
+        let raw_brief = if row.engine == "local" {
+            data.facts.brief.clone()
+        } else {
+            lock(&self.dev_briefs)
+                .get(&row.run_id)
+                .cloned()
+                .unwrap_or_else(|| stages::default_brief(kind, &stage, &data.labels))
+        };
+        let (role, action) = match stages::prompt_cell(kind, &stage, &raw_brief, data.facts.is_bug)
+        {
+            Some((_, act))
+                if kind == Kind::Coding
+                    && stage == coding::SESSION
+                    && data.facts.direct_fix_reason.is_some()
+                    && act == "implement-tdd" =>
+            {
+                ("developer".to_owned(), "implement-fix".to_owned())
+            }
+            Some(cell) => cell,
+            None => {
+                return Err(WorkflowError::internal(format!(
+                    "no {} stage {stage}",
+                    kind.as_str()
+                )));
+            }
+        };
+        let repo = work
+            .as_ref()
+            .and_then(|w| w.params["repo_path"].as_str())
+            .map(PathBuf::from);
+        let source = lock(&self.role_prompts).clone();
+        let role_prompt = match (crate::role_prompts::builtin_cell(&role, &action), source) {
+            // The role prompt must resolve (from the store or an override), as for every other
+            // stage: no store means a loud error, never the built-in text alone.
+            (Some(builtin), Some(src)) => {
+                let resolved = src(repo.as_deref(), &role, &action)?;
+                if resolved.contains("Implement the task test-first in a single session") {
+                    Some(resolved)
+                } else {
+                    Some(format!("{resolved}\n\n{builtin}"))
+                }
+            }
+            (Some(builtin), None) => Some(builtin.to_owned()),
+            (None, Some(src)) => Some(src(repo.as_deref(), &role, &action)?),
+            (None, None) => None,
+        };
         if let Some(ws) = &self.cfg.ports.workspace {
             if let Some(wt) = ws.worktree_containing(&root) {
                 ws.recheck_deps(&wt.worktree_id).map_err(|e| {
@@ -4895,10 +4981,6 @@ impl Workflows {
                 })?;
             }
         }
-        let work = match row.work_workflow_id.as_deref() {
-            Some(id) => self.read(|c| load_workflow(c, id)).ok(),
-            None => None,
-        };
         let mut facts = data.facts.clone();
         // The red tests the run is held to now (its snapshot is never pruned).
         if kind == Kind::Coding {
@@ -5006,14 +5088,6 @@ impl Workflows {
                 self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
             }
         }
-        let raw_brief = if row.engine == "local" {
-            facts.brief.clone()
-        } else {
-            lock(&self.dev_briefs)
-                .get(&row.run_id)
-                .cloned()
-                .unwrap_or_else(|| stages::default_brief(kind, &stage, &data.labels))
-        };
         let brief = match facts
             .red_restored
             .as_ref()
@@ -5021,43 +5095,6 @@ impl Workflows {
         {
             Some(restore) => with_restored_note(raw_brief, &stage, restore),
             None => raw_brief,
-        };
-        let (role, action) = match stages::prompt_cell(kind, &stage, &brief, facts.is_bug) {
-            Some((_, act))
-                if kind == Kind::Coding
-                    && stage == coding::SESSION
-                    && facts.direct_fix_reason.is_some()
-                    && act == "implement-tdd" =>
-            {
-                ("developer".to_owned(), "implement-fix".to_owned())
-            }
-            Some(cell) => cell,
-            None => {
-                return Err(WorkflowError::internal(format!(
-                    "no {} stage {stage}",
-                    kind.as_str()
-                )));
-            }
-        };
-        let repo = work
-            .as_ref()
-            .and_then(|w| w.params["repo_path"].as_str())
-            .map(PathBuf::from);
-        let source = lock(&self.role_prompts).clone();
-        let role_prompt = match (crate::role_prompts::builtin_cell(&role, &action), source) {
-            // The role prompt must resolve (from the store or an override), as for every other
-            // stage: no store means a loud error, never the built-in text alone.
-            (Some(builtin), Some(src)) => {
-                let resolved = src(repo.as_deref(), &role, &action)?;
-                if resolved.contains("Implement the task test-first in a single session") {
-                    Some(resolved)
-                } else {
-                    Some(format!("{resolved}\n\n{builtin}"))
-                }
-            }
-            (Some(builtin), None) => Some(builtin.to_owned()),
-            (None, Some(src)) => Some(src(repo.as_deref(), &role, &action)?),
-            (None, None) => None,
         };
         use crate::inputs::InputKind;
         let definition = match (kind, row.engine == "local") {
@@ -9611,6 +9648,7 @@ impl Workflows {
         with_reason: bool,
         wake: bool,
     ) -> Result<()> {
+        self.forget_prompt_wait(run_id);
         let now_ms = self.now_ms();
         let (remote, wake_after, children, turns) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;

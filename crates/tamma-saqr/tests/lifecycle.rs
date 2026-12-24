@@ -522,15 +522,21 @@ fn revocation_and_identity_survive_restart() {
         let h = host_at(dir.path(), clock.clone());
         h.pair(&phone);
         h.pair(&other);
+        assert!(h.saqr.device_active(&phone.device_id).unwrap());
         let s = h.session(&phone).unwrap();
         let frame = s
             .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 3_600_000)
             .unwrap();
         h.call("device.revoke", json!({"deviceId": phone.device_id}))
             .unwrap();
+        // A revoked device is no longer allowed (a start it asked for is not made: #1124).
+        assert!(!h.saqr.device_active(&phone.device_id).unwrap());
         (h.saqr.host_id().unwrap(), frame)
     };
     let h = host_at(dir.path(), clock);
+    assert!(!h.saqr.device_active(&phone.device_id).unwrap());
+    assert!(h.saqr.device_active(&other.device_id).unwrap());
+    assert!(!h.saqr.device_active("never-paired").unwrap());
     assert_eq!(
         h.saqr.host_id().unwrap(),
         host_id,

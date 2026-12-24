@@ -57,6 +57,8 @@ pub mod codes {
     pub const PROMPT_NOT_FOUND: &str = "PROMPT.NOT_FOUND";
     pub const PROMPT_UNKNOWN: &str = "PROMPT.UNKNOWN_ROLE_ACTION";
     pub const PROMPT_TEMPLATE: &str = "PROMPT.TEMPLATE_INVALID";
+    /// The prompt store may still bring a prompt the stage needs: the stage waits for it.
+    pub const PROMPT_DOWNLOADING: &str = "PROMPT.DOWNLOADING";
     /// A prompt's text is more than one IPC reply carries.
     pub const PROMPT_TOO_LARGE: &str = "PROMPT.TOO_LARGE";
     pub const IMPORT_FORMAT: &str = "IMPORT.UNSUPPORTED_FORMAT";
