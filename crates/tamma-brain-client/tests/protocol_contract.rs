@@ -154,9 +154,11 @@ fn every_step_example_optional_fields_round_trip_on_step_directive() {
 /// parsers (`step_output`), with the declared fields, `result_from` and hash rule.
 #[test]
 fn every_step_output_and_hash_example_parses_for_the_driver() {
-    use tamma_brain_client::step_output::{FieldType, HashRule, OutputContract};
+    use tamma_brain_client::step_output::{
+        declares_local_lists, FieldType, HashRule, OutputContract,
+    };
     let f = load_fixture();
-    let (mut outputs, mut locks, mut matches) = (0, 0, 0);
+    let (mut outputs, mut local_lists, mut locks, mut matches) = (0, 0, 0, 0);
     for (idx, raw_step) in f.steps.iter().enumerate() {
         let mut d: StepDirective = serde_json::from_value(json!({
             "step_id": "s", "step_seq": 1, "stage_id": "x", "pack_version": "p",
@@ -167,11 +169,20 @@ fn every_step_output_and_hash_example_parses_for_the_driver() {
         .unwrap();
         d.output = raw_step.get("output").cloned();
         d.hash = raw_step.get("hash").cloned();
+        // The driver refuses a step with `output.local.sections` or `.documents` before it
+        // reads the rest (it cannot check them); what is left of the example must still parse.
+        if declares_local_lists(&d) {
+            local_lists += 1;
+            let local = d.output.as_mut().unwrap()["local"].as_object_mut().unwrap();
+            local.retain(|name, _| !matches!(name.as_str(), "sections" | "documents"));
+        }
         let contract =
             OutputContract::of(&d).unwrap_or_else(|_| panic!("steps[{idx}].output does not parse"));
         if let Some(c) = contract {
             outputs += 1;
             let declared = raw_step["output"]["report"].as_object().unwrap();
+            let local = d.output.as_ref().unwrap()["local"].as_object();
+            assert_eq!(c.local.len(), local.map_or(0, |l| l.len()), "steps[{idx}]");
             assert_eq!(c.fields.len(), declared.len(), "steps[{idx}]");
             assert_eq!(
                 c.result_from.as_deref(),
@@ -203,8 +214,8 @@ fn every_step_output_and_hash_example_parses_for_the_driver() {
         }
     }
     assert!(
-        outputs > 0 && locks > 0 && matches > 0,
-        "{outputs} {locks} {matches}"
+        outputs > 0 && local_lists > 0 && locks > 0 && matches > 0,
+        "{outputs} {local_lists} {locks} {matches}"
     );
 }
 
