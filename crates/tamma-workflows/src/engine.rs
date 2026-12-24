@@ -169,6 +169,21 @@ pub(crate) fn existing_checkout(
         .find(|r| r.workflow_id == wf.workflow_id))
 }
 
+/// The tree of `commit` as git has it; `None` when the repository has no such commit.
+fn commit_tree_oid(
+    git: &tamma_git::Git,
+    root: &std::path::Path,
+    commit: &str,
+) -> Result<Option<String>> {
+    let out = git
+        .cmd(root)
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{commit}^{{commit}}^{{tree}}"))
+        .run_allow_fail()
+        .map_err(WorkflowError::from_git)?;
+    Ok(out.success().then(|| out.text()))
+}
+
 /// The branch a run's checkout lands on: the person's current branch when the run started
 /// from their `HEAD` (not from a fresh origin fetch), otherwise the resolved base ref. Implement
 /// and the docs step record it as `base_branch`, which the landing checks compare with the
@@ -9509,7 +9524,59 @@ impl Workflows {
 
     /// Seal a local snapshot, using the same reviewed-object pin as the ADL implementation.
     pub fn cloud_commit(&self, wf: &WorkflowRow, turn: &str) -> Result<Value> {
-        self.cloud_commit_checked(wf, turn, None)
+        self.cloud_commit_checked(wf, turn, None, false)?
+            .ok_or_else(|| WorkflowError::conflict("Nothing was committed"))
+    }
+
+    /// The commit a flow asks for as a step of its own: [`Self::cloud_commit`], put on the run's
+    /// branch and read back from git. `None` when the branch already has everything the worktree
+    /// holds: nothing is committed then. A merge that is still open is refused: this commit
+    /// has one parent, so it would lose the merge.
+    ///
+    /// The same `turn` again (a restart before the step was reported) finds the commit it made
+    /// and makes no other.
+    pub fn cloud_commit_step(&self, wf: &WorkflowRow, turn: &str) -> Result<Option<Value>> {
+        let Some(change) = self.cloud_commit_checked(wf, turn, None, true)? else {
+            return Ok(None);
+        };
+        let ws = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .ok_or_else(|| WorkflowError::conflict("Missing workspace"))?;
+        let (Some(id), Some(head), Some(tree)) = (
+            change["worktree_id"].as_str(),
+            change["head"].as_str(),
+            change["tree"].as_str(),
+        ) else {
+            return Err(WorkflowError::conflict("Incomplete commit"));
+        };
+        ws.materialize_commit(id, head, tree)
+            .map_err(WorkflowError::from_git)?;
+        let rec = ws.get(id).map_err(WorkflowError::from_git)?;
+        let root = ws.active_path(id).map_err(WorkflowError::from_git)?;
+        let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
+        let on_branch = git.head(&root).map_err(WorkflowError::from_git)?;
+        if on_branch.as_deref() != Some(head)
+            || commit_tree_oid(&git, &root, head)?.as_deref() != Some(tree)
+        {
+            return Err(WorkflowError::conflict(
+                "The run's branch does not have the commit.",
+            ));
+        }
+        Ok(Some(change))
+    }
+
+    /// Whether [`Self::cloud_commit_step`] already made its commit for `turn`.
+    pub fn cloud_commit_made(&self, wf: &WorkflowRow, turn: &str) -> bool {
+        self.cfg.ports.workspace.as_ref().is_some_and(|ws| {
+            existing_checkout(ws, wf)
+                .ok()
+                .flatten()
+                .and_then(|rec| ws.checkpoint_for_turn(&rec.worktree_id, turn).ok())
+                .is_some_and(|cp| cp.reviewed_commit.is_some())
+        })
     }
 
     /// [`Self::cloud_commit`], refusing (a conflict, nothing committed) when the snapshot it
@@ -9520,15 +9587,19 @@ impl Workflows {
         turn: &str,
         expected_tree: &str,
     ) -> Result<Value> {
-        self.cloud_commit_checked(wf, turn, Some(expected_tree))
+        self.cloud_commit_checked(wf, turn, Some(expected_tree), false)?
+            .ok_or_else(|| WorkflowError::conflict("Nothing was committed"))
     }
 
+    /// `only_changes`: `None`, and no commit, when `HEAD` already holds the snapshot. Otherwise
+    /// it is sealed all the same (a delivery needs a commit to name).
     fn cloud_commit_checked(
         &self,
         wf: &WorkflowRow,
         turn: &str,
         expected_tree: Option<&str>,
-    ) -> Result<Value> {
+        only_changes: bool,
+    ) -> Result<Option<Value>> {
         let ws = self
             .cfg
             .ports
@@ -9585,6 +9656,22 @@ impl Workflows {
             ));
         }
         let parent = snap.head.as_deref().unwrap_or(&rec.resolved_base_oid);
+        if only_changes && cp.reviewed_commit.is_none() {
+            let merging = git
+                .cmd(&root)
+                .args(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+                .run_allow_fail()
+                .map_err(git_err)?
+                .success();
+            if merging {
+                return Err(WorkflowError::conflict(
+                    "A merge is still open in the run's worktree; nothing was committed.",
+                ));
+            }
+            if commit_tree_oid(&git, &root, parent)?.as_deref() == Some(snap.tree.as_str()) {
+                return Ok(None);
+            }
+        }
         let head = if let Some(head) = &cp.reviewed_commit {
             head.clone()
         } else {
@@ -9650,7 +9737,7 @@ impl Workflows {
             "branch": rec.branch
         });
         self.save_stage_state(&wf.workflow_id, "implement", &change)?;
-        Ok(change)
+        Ok(Some(change))
     }
 
     /// Bring a cloud workflow's managed worktree branch up to date with its base branch.

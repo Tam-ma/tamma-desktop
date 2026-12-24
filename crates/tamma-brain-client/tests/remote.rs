@@ -2476,6 +2476,76 @@ async fn tracker_action_denial_never_attributes_to_delivery_action_and_overrides
     );
 }
 
+/// A stage whose call is `commit`: the receipt carries the outcome its executor read from git,
+/// without an `action_key` (even on a stage named after a delivery action). An executor that
+/// gave none is not reported as `done`, however well the call ran.
+#[tokio::test]
+async fn a_commit_stage_reports_the_outcome_git_gave_and_never_guesses_done() {
+    use tamma_brain_client::protocol::{ActionOutcome, Role};
+    struct CommitExec;
+    impl ExactCallExecutor for CommitExec {
+        fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            match ctx.directive.stage_id.as_str() {
+                "made" | "push" => CallOutcome {
+                    action_outcome: Some(ActionOutcome::Done),
+                    ..CallOutcome::default()
+                },
+                "refused" => CallOutcome {
+                    action_outcome: Some(ActionOutcome::Denied),
+                    ..CallOutcome::blocked("governance.denied")
+                },
+                "nothing" => CallOutcome::failed("git_action.nothing_to_commit"),
+                _ => CallOutcome::default(),
+            }
+        }
+    }
+    let commit = || {
+        vec![ExactCall::GitAction {
+            action_key: "commit".into(),
+            base_ref: None,
+            allow_detached: None,
+        }]
+    };
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let stages = ["made", "push", "refused", "nothing", "unsaid"];
+    for stage in stages {
+        mock.set_playbook(
+            &format!("commit-{stage}"),
+            vec![(stage, Role::Orchestrator, commit())],
+            MARKER,
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(CommitExec)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    for stage in stages {
+        svc.run_start(start_params(&format!("commit-{stage}"), true))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        mock.receipts(),
+        [
+            json!({"status": "succeeded", "action_outcome": "done"}),
+            json!({"status": "succeeded", "action_outcome": "done"}),
+            json!({"status": "blocked", "notes": "governance.denied", "action_outcome": "denied"}),
+            json!({"status": "failed", "notes": "git_action.nothing_to_commit"}),
+            json!({"status": "succeeded"}),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn git_commit_push_no_remote_reports_no_remote_outcome_and_keeps_other_cases_unchanged() {
     use tamma_brain_client::protocol::{ActionOutcome, ReportValue, Role};
