@@ -525,14 +525,69 @@ fn silent_red_edit(f: &Fx) {
     f.runner.push(0, PASS);
 }
 
-/// A wave of green attempts that edit the red test without a reason, then fail their tests: the
-/// last attempt failed, so debugging takes it; its failure is mostly the edit
-/// (`red_tests_edited`), which tells a second wave of it apart from failing tests.
-fn edits_then_fails(f: &Fx) {
-    for _ in 1..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        silent_red_edit(f);
+/// Where a run stands, for an assert message: its stage, status, outcome and wait reason
+/// only (no step replies or outputs).
+fn where_run_is(run: &Value) -> String {
+    format!(
+        "stage={} status={} outcome={} wait={} debug_rounds={}",
+        run["stage"],
+        run["status"],
+        run["outcome_code"],
+        run["wait"]["reason_code"],
+        run["debug_rounds"]
+    )
+}
+
+/// A wave of green attempts whose tests fail in Tamma's own runs: measured failures
+/// (`tests_not_passing`), which hand the run to debugging. Refusals (a silent red-test edit,
+/// an attempt Tamma refused) never do: only Tamma's own failing runs count.
+fn tests_fail_wave(f: &Fx) {
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(f);
     }
-    failing_green(f);
+}
+
+/// A wave of green attempts whose tests pass, but verify reports its `run` check failed each
+/// time: measured failures too (`verify:check_failed`), told apart from failing tests. Run
+/// after a debug round, green's one test run passes (queued here); refactor, verify and the
+/// next greens reuse it on the unchanged worktree.
+fn verify_fails_wave(f: &Fx) {
+    let failed_verify = json!({"status": "succeeded", "checks": [
+        {"id": "build", "status": "done", "evidence": "npm run build: done"},
+        {"id": "tests", "status": "done", "evidence": "npm test: all passed"},
+        {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+        {"id": "run", "status": "failed", "evidence": "moving a booking on the page answered 500"},
+        {"id": "logs", "status": "done", "evidence": "read the log: one error line"},
+        {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+        {"id": "data", "status": "done", "evidence": "read the data file back after the move"}
+    ]});
+    green(f, &[(CODE_FILE, CODE)], None);
+    f.runner.push(0, PASS);
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": checks(coding::REFACTOR)}),
+    );
+    for i in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        f.agent
+            .on(Kind::Coding, coding::VERIFY, failed_verify.clone());
+        if i + 1 < coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+            green(f, &[(CODE_FILE, CODE)], None);
+        }
+    }
+}
+
+/// Green's other code, after [`verify_fails_wave`] left `CODE`'s passing run cached.
+const CODE_RETRY: &str =
+    "exports.move = async function move(db, id, to) { await db.move(id, to); };\n";
+
+/// A wave of failing green attempts after [`verify_fails_wave`]: green writes other code (so
+/// no cached pass stands for it), and its tests fail.
+fn tests_fail_wave_after_a_pass(f: &Fx) {
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        green(f, &[(CODE_FILE, CODE_RETRY)], None);
+        f.runner.push(1, FAIL);
+    }
 }
 
 #[test]
@@ -540,18 +595,19 @@ fn the_same_failure_after_a_debug_round_escalates_without_a_second_debug_run() {
     let f = fx();
     let wf = f.open();
     script_design_red(&f);
-    // Wave 1: green edits the red test without a reason, then its tests fail.
-    edits_then_fails(&f);
+    // Wave 1: green's tests fail in Tamma's own runs.
+    tests_fail_wave(&f);
     script_debug_hunt(&f, false);
     // Wave 2, after the debug round: the same failure again.
-    edits_then_fails(&f);
+    tests_fail_wave(&f);
     let id = f.start(&wf);
     let run = get(&wf, &id);
-    assert_eq!(run["status"], "escalated", "{run}");
+    assert_eq!(run["status"], "escalated", "{}", where_run_is(&run));
     assert_eq!(
         run["outcome_code"],
         coding::REPEATING_DEBUG_HANDOFF,
-        "{run}"
+        "{}",
+        where_run_is(&run)
     );
     assert_eq!(debug_runs(&wf).len(), 1, "no second debug run");
     assert_eq!(
@@ -572,22 +628,30 @@ fn a_third_debug_hand_off_escalates_even_for_a_new_failure() {
         failing_green(&f);
     }
     script_debug_hunt(&f, false);
-    // Round 2: green edits the red test without a reason, then its tests fail.
-    edits_then_fails(&f);
+    // Round 2: the tests pass, but verify's `run` check fails each time.
+    verify_fails_wave(&f);
     script_debug_hunt(&f, false);
     // Round 3: the tests fail again (a failure other than round 2's).
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        failing_green(&f);
-    }
+    tests_fail_wave_after_a_pass(&f);
     let id = f.start(&wf);
     let run = get(&wf, &id);
-    assert_eq!(run["status"], "escalated", "{run}");
-    assert_eq!(run["outcome_code"], coding::DEBUG_ROUNDS_SPENT, "{run}");
+    assert_eq!(run["status"], "escalated", "{}", where_run_is(&run));
+    assert_eq!(
+        run["outcome_code"],
+        coding::DEBUG_ROUNDS_SPENT,
+        "{}",
+        where_run_is(&run)
+    );
     let debugs = debug_runs(&wf);
     assert_eq!(
         debugs.len(),
         coding::MAX_DEBUG_ROUNDS as usize,
-        "{debugs:?}"
+        "{}",
+        debugs
+            .iter()
+            .map(where_run_is)
+            .collect::<Vec<_>>()
+            .join("; ")
     );
     assert!(debugs.iter().all(|d| d["status"] == "completed"));
 }
@@ -1037,9 +1101,10 @@ fn coding_runs(wf: &Workflows) -> Vec<Value> {
 /// second coding run (`/c1`) started.
 fn assert_work_escalated(wf: &Workflows, work: &str, code: &str) -> Value {
     let runs = coding_runs(wf);
-    assert_eq!(runs.len(), 1, "no continuation started: {runs:?}");
-    assert_eq!(runs[0]["status"], "escalated", "{}", runs[0]);
-    assert_eq!(runs[0]["outcome_code"], code, "{}", runs[0]);
+    let at = runs.iter().map(where_run_is).collect::<Vec<_>>().join("; ");
+    assert_eq!(runs.len(), 1, "no continuation started: {at}");
+    assert_eq!(runs[0]["status"], "escalated", "{at}");
+    assert_eq!(runs[0]["outcome_code"], code, "{at}");
     let task = pending_task(wf, work);
     assert_eq!(task["kind"], "escalation", "{task}");
     assert_eq!(task["subject"]["evidence"]["can_accept"], false, "{task}");
@@ -1084,9 +1149,9 @@ fn work_run_escalates_on_a_repeating_debug_hand_off_and_reject_stops_it() {
     let f = fx();
     let wf = f.open();
     script_design_red(&f);
-    edits_then_fails(&f);
+    tests_fail_wave(&f);
     script_debug_hunt(&f, false);
-    edits_then_fails(&f);
+    tests_fail_wave(&f);
     let work = f.start_work(&wf);
     let task = assert_work_escalated(&wf, &work, coding::REPEATING_DEBUG_HANDOFF);
     common::respond(&wf, &task, "reject", json!({"feedback": "Stop here."}));
@@ -1110,11 +1175,9 @@ fn work_run_escalates_when_debug_rounds_are_spent_and_a_revision_runs_once_with_
         failing_green(&f);
     }
     script_debug_hunt(&f, false);
-    edits_then_fails(&f);
+    verify_fails_wave(&f);
     script_debug_hunt(&f, false);
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        failing_green(&f);
-    }
+    tests_fail_wave_after_a_pass(&f);
     let work = f.start_work(&wf);
     let task = assert_work_escalated(&wf, &work, coding::DEBUG_ROUNDS_SPENT);
     let designs = f.calls(Kind::Coding, coding::DESIGN).len();
@@ -1180,11 +1243,9 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
         failing_green(&f);
     }
     script_debug_hunt(&f, false);
-    edits_then_fails(&f);
+    verify_fails_wave(&f);
     script_debug_hunt(&f, false);
-    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
-        failing_green(&f);
-    }
+    tests_fail_wave_after_a_pass(&f);
     // The Orchestrator's run: started for the person's request in chat.
     let work = wf
         .workflow_start(
@@ -1205,8 +1266,9 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
         .unwrap()
         .to_owned();
     let runs = coding_runs(&wf);
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    assert_eq!(runs[0]["outcome_code"], coding::DEBUG_ROUNDS_SPENT);
+    let at = runs.iter().map(where_run_is).collect::<Vec<_>>().join("; ");
+    assert_eq!(runs.len(), 1, "{at}");
+    assert_eq!(runs[0]["outcome_code"], coding::DEBUG_ROUNDS_SPENT, "{at}");
     // No card reached the person: the escalation is held for the Orchestrator.
     let inbox = wf.task_inbox(json!({"workflow_id": work})).unwrap();
     assert_eq!(

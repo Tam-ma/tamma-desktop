@@ -107,7 +107,7 @@ impl Answered {
         self.asked.push(key(&t.tool));
     }
 
-    /// The person chose to skip the checks that need the program last asked about.
+    /// The answer to the card skipped the checks that need the program last asked about.
     pub fn skip_last(&mut self) {
         self.skipped.extend(self.asked.last().cloned());
     }
@@ -157,10 +157,11 @@ pub fn options(t: &MissingTool) -> Vec<WaitChoice> {
     ]
 }
 
-/// What the next turns are told once the person chose to skip the checks that need `tool`.
+/// What the next turns are told once the answer to the missing-tool card skipped the checks that
+/// need `tool` (the person or the Orchestrator may have given it).
 pub fn skip_note(tool: &str) -> String {
     format!(
-        "The person chose to skip the checks that need {tool}: {tool} is not available here. Do not run, install or look for {tool} again. Report each check that needs it as n/a (not_applicable) with the reason \"{tool} is not available\", and finish the rest of the step."
+        "The answer to the missing-tool question was to skip the checks that need {tool}: {tool} is not available here. Do not run, install or look for {tool} again. Report each check that needs it as n/a (not_applicable) with the reason \"{tool} is not available\", and finish the rest of the step."
     )
 }
 

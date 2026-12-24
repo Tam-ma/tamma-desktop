@@ -82,24 +82,40 @@ impl BrainDev {
 ///
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
 /// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
-/// `turn_stopped` and the coding receipt's `already_passing`, which are cleared first (neither is
-/// serialized when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell`
-/// fills every field to keep it so.
+/// `turn_stopped`, `tests_measured` and the coding receipt's `already_passing`,
+/// `head_red_tests_sha256`, `na_refused` and `red_edit_unconfirmed`, which are cleared first (none
+/// is serialized when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
+/// A `false` `tests_passed` goes only when Tamma measured it (ran the test command itself): the
+/// agent's word that its tests fail is no result for the cell to count. A `true` goes as it is:
+/// with no test command the agent's word is all there is, and the cell requires `true` at green,
+/// refactor and verify (as the local policy accepts it).
+///
+/// An `n/a` Tamma did not accept (`na_refused`) is kept locally as a failed item; it goes as
+/// `n/a` with no evidence, which the cell reads as an evidence gap: a refusal, never a measured
+/// failure. An item that really failed (a build Tamma ran included) goes as `failed`.
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
     // Whether the turn was stopped is the local policy's business, not the cell's; the names of
     // the new tests that already pass are the project's, and stay on this computer.
     let r = StepReceipt {
         turn_stopped: false,
-        coding: r
-            .coding
-            .clone()
-            .map(|c| tamma_workflows::devruns::receipt::CodingReceipt {
+        tests_measured: false,
+        tests_passed: r.tests_passed.filter(|passed| *passed || r.tests_measured),
+        coding: r.coding.clone().map(|mut c| {
+            let refused = c.na_refused.take().unwrap_or_default();
+            for x in c.checks.iter_mut().flatten() {
+                if refused.contains(&x.id) {
+                    x.status = "n/a".into();
+                    x.evidence = String::new();
+                }
+            }
+            tamma_workflows::devruns::receipt::CodingReceipt {
                 already_passing: None,
                 head_red_tests_sha256: None,
                 // The local policy's fact; Tamma AI gets the step's own hash as it is.
                 red_edit_unconfirmed: None,
                 ..c
-            }),
+            }
+        }),
         ..r.clone()
     };
     serde_json::to_value(&r)
@@ -577,6 +593,63 @@ mod tests {
         }
     }
 
+    /// An `n/a` Tamma did not accept goes to the cell as `n/a` with no evidence (an evidence gap
+    /// there, a refusal), never as `failed`; a build Tamma ran that failed still goes as
+    /// `failed`, and Tamma's measured `tests_passed` goes as it is.
+    #[test]
+    fn a_refused_na_goes_as_an_evidence_gap_and_a_real_failure_as_failed() {
+        // Hex digits only: a digest reference is `sha256:<64 hex>`.
+        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut r = StepReceipt::with_status(Status::Succeeded);
+        r.tests_measured = true;
+        r.tests_passed = Some(true);
+        r.coding = Some(CodingReceipt {
+            checks: Some(vec![
+                CodingCheck {
+                    id: "build".into(),
+                    status: "failed".into(),
+                    evidence: digest('b'),
+                },
+                CodingCheck {
+                    id: "data".into(),
+                    status: "failed".into(),
+                    evidence: digest('d'),
+                },
+                CodingCheck {
+                    id: "logs".into(),
+                    status: "done".into(),
+                    evidence: digest('e'),
+                },
+            ]),
+            na_refused: Some(vec!["data".into()]),
+            ..CodingReceipt::default()
+        });
+        let wire = wire_receipt(&r);
+        let v = serde_json::to_value(&wire).unwrap();
+        let check = |id: &str| {
+            v["coding"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            check("data"),
+            json!({"id": "data", "status": "n/a", "evidence": ""})
+        );
+        assert_eq!(check("build")["status"], "failed");
+        assert_eq!(check("build")["evidence"], digest('b'));
+        assert_eq!(check("logs")["status"], "done");
+        assert_eq!(wire.tests_passed, Some(true));
+        assert!(wire.coding.as_ref().unwrap().is_closed());
+        assert!(!v.to_string().contains("na_refused"));
+        // The local receipt keeps the item as Tamma recorded it.
+        let local = r.coding.as_ref().unwrap().checks.as_ref().unwrap();
+        assert_eq!(local[1].status, "failed");
+    }
+
     #[test]
     fn a_step_tamma_ai_moved_past_halts_the_run_instead_of_resending_forever() {
         for (code, halt) in [
@@ -638,6 +711,29 @@ mod tests {
         assert_eq!(v["documents"][0]["kind"], "test_report");
         assert!(v["documents"][0].get("summary").is_none());
         assert_eq!(v["coding"]["tests_failed"], 2);
+        // The agent's word that its tests fail is no result: only Tamma's own run goes.
+        assert_eq!(wire.tests_passed, None);
+        r.tests_measured = true;
+        assert_eq!(wire_receipt(&r).tests_passed, Some(false));
+    }
+
+    /// A green that passes with no test command: Tamma ran nothing, so it goes on the agent's
+    /// word, as the local policy takes it. The cell requires `tests_passed: true` at green,
+    /// refactor and verify, so it must go, or such a run could never pass green on Tamma AI.
+    #[test]
+    fn a_green_pass_with_no_test_command_goes_as_passed() {
+        let mut r = StepReceipt::with_status(Status::Succeeded);
+        r.tests_passed = Some(true);
+        r.tests_measured = false;
+        r.coding = Some(CodingReceipt {
+            red_tests_sha256: Some("b".repeat(64)),
+            ..CodingReceipt::default()
+        });
+        let wire = wire_receipt(&r);
+        assert_eq!(wire.tests_passed, Some(true));
+        assert!(wire.coding.as_ref().unwrap().is_closed());
+        let json = serde_json::to_value(&wire).unwrap().to_string();
+        assert!(!json.contains("tests_measured"), "{json}");
     }
 
     /// `wire_receipt`'s invariant: every field and every enum variant converts. The struct
@@ -695,6 +791,7 @@ mod tests {
             already_passing: Some(vec!["test/sort.test.js > ac3 sorts".into()]),
             tests_total: Some(44),
             change_sha256: Some("d".repeat(64)),
+            na_refused: Some(vec!["data".into()]),
             red_edit_unconfirmed: Some(tamma_workflows::devruns::receipt::UnconfirmedRedEdit {
                 held_sha256: "e".repeat(64),
                 files: vec!["data/rooms.json".into()],
@@ -761,6 +858,7 @@ mod tests {
                 }),
                 worktree_changed: true,
                 ui_changed: true,
+                tests_measured: true,
             };
             let wire = wire_receipt(&r);
             assert!(serde_json::to_value(&wire)
@@ -771,10 +869,13 @@ mod tests {
             let wire_json = serde_json::to_value(&wire).unwrap().to_string();
             assert!(!wire_json.contains("already_passing"), "{wire_json}");
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
+            assert!(!wire_json.contains("na_refused"));
             assert!(!wire_json.contains("red_edit_unconfirmed"));
             assert!(!wire_json.contains(&"e".repeat(64)));
             assert!(!wire_json.contains("worktree_changed"), "{wire_json}");
             assert!(!wire_json.contains("ui_changed"), "{wire_json}");
+            assert!(!wire_json.contains("tests_measured"), "{wire_json}");
+            assert_eq!(wire.tests_passed, Some(true));
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
             // The risk assessment stays on this computer; the progress measures go to the cell.
             assert!(!wire_json.contains("RISK_REASON_STAYS_HERE"), "{wire_json}");
