@@ -420,16 +420,19 @@ pub(crate) async fn dispatch(
             // check (`project-added`) both start in the background, side by side; neither
             // waits for the other.
             if let (Ok(added), true, Some(wf)) = (&r, is_add, state.workflows.clone()) {
+                use tamma_workflows::shared_flows::{trigger::PROJECT_ADDED, REPOS_DISCOVER};
                 let discover = serde_json::json!({
-                    "flow_id": tamma_workflows::shared_flows::REPOS_DISCOVER,
+                    "flow_id": REPOS_DISCOVER,
                     "project_id": added["project_id"],
-                    "trigger": tamma_workflows::shared_flows::trigger::PROJECT_ADDED,
+                    "trigger": PROJECT_ADDED,
+                    // One ask: kept while the flow downloads, it is one start.
+                    "command_id": format!("{REPOS_DISCOVER}:{PROJECT_ADDED}"),
                     "wait": true,
                 });
                 let principal = principal_for_check.clone();
                 let wf = wf.clone();
                 tokio::task::spawn_blocking(move || {
-                    let out = wf.shared_flow_run(discover, &principal);
+                    let out = wf.shared_flow_start(discover, &principal);
                     if let Some(reason) = discovery_not_run(&out) {
                         tracing::warn!(%reason, "repository discovery did not start");
                     }

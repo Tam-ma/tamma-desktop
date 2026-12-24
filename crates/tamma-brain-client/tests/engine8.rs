@@ -6,7 +6,7 @@
 //! * a `match` step hashes its locked output once and fills its brief from those same bytes;
 //! * a repair turn on a `match` step rechecks the hash first;
 //! * a step gets one repair turn in all (unless its flow names another number), and any
-//!   report that does not fit makes the step's report invalid;
+//!   report that does not fit makes the step's report invalid and stops its later calls;
 //! * a review the executor sends back keeps the progress it computed, for the cell to route on.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tamma_brain_client::mock::{CatalogStage, MockBrain};
-use tamma_brain_client::protocol::{DocumentKind, ExactCall, StepDirective};
+use tamma_brain_client::protocol::{ActionOutcome, DocumentKind, ExactCall, StepDirective};
 use tamma_brain_client::{
     Artifact, BrainConfig, BrainResult, BrainService, CallOutcome, CallStatus, ConfigureParams,
     ExactCallExecutor, LocalStageOutput, RegisterParams, ReportValue, RetryPolicy, RunStartParams,
@@ -45,6 +45,8 @@ struct Scripted {
     locks: Mutex<HashMap<(String, String), SavedRow>>,
     on_turn: Mutex<Option<OnTurn>>,
     calls: Mutex<usize>,
+    /// The key of every `git_action`, in order. Each one is done.
+    git_actions: Mutex<Vec<String>>,
     /// Every turn is a review the executor sends back with this computed progress (as the
     /// daemon does for a rejecting review).
     sends_back: Mutex<Option<&'static str>>,
@@ -83,6 +85,13 @@ impl ExactCallExecutor for Scripted {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         *self.calls.lock().unwrap() += 1;
         let stage = ctx.directive.stage_id.clone();
+        if let ExactCall::GitAction { action_key, .. } = call {
+            self.git_actions.lock().unwrap().push(action_key.clone());
+            return CallOutcome {
+                action_outcome: Some(ActionOutcome::Done),
+                ..Default::default()
+            };
+        }
         let ExactCall::ProviderTurn { .. } = call else {
             return CallOutcome::blocked("unsupported");
         };
@@ -409,10 +418,10 @@ async fn a_step_gets_one_repair_turn_in_all_and_any_invalid_report_spoils_it() {
     assert!(result.to_string().contains("output_invalid"), "{result}");
     assert!(receipts[0].get("report").is_none(), "{receipts:?}");
 
-    // The first turn's report stays wrong after its repair; the second turn's good report does
-    // not hide it.
+    // The first turn's report stays wrong after its repair: the second turn does not run.
     let exec = Scripted::replying(&[bad.clone(), bad.clone(), good.clone()]);
     let (result, receipts) = run(two_turns(), exec.clone()).await;
+    assert_eq!(exec.turns().len(), 2, "{:?}", exec.stages());
     assert_eq!(result["status"], "escalated", "{result}");
     assert!(result.to_string().contains("output_invalid"), "{result}");
     assert!(receipts[0].get("report").is_none(), "{receipts:?}");
@@ -463,4 +472,51 @@ async fn a_review_sent_back_keeps_its_computed_progress_and_result_for_the_cell(
     assert!(receipts[0]
         .get("notes")
         .is_none_or(|n| !n.to_string().contains("output_invalid")));
+}
+
+/// A push after a report nobody could read acts on nothing: it never runs, whether it is one of
+/// the step's own calls or one of its `after_calls`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_that_stays_invalid_stops_the_steps_later_calls() {
+    let push = json!({"type": "git_action", "action_key": "push"});
+    let flow = |after: bool| {
+        let mut extra = json!({"exact_calls": [turn(), push.clone()],
+            "output": {"report": {"kind": {"enum": ["bug", "feature"]}}}});
+        if after {
+            extra["after_calls"] = json!(1);
+        }
+        vec![CatalogStage::Step(Box::new(step("draft", extra)))]
+    };
+    let bad = json!({"kind": "chore"});
+    let good = json!({"kind": "bug"});
+    for after in [false, true] {
+        let exec = Scripted::replying(&[bad.clone(), bad.clone()]);
+        let (result, receipts) = run(flow(after), exec.clone()).await;
+        assert!(
+            exec.git_actions.lock().unwrap().is_empty(),
+            "after {after}: nothing was pushed"
+        );
+        assert_ne!(result["status"], "completed", "after {after}: {result}");
+        assert_eq!(receipts[0]["notes"], "output_invalid", "{receipts:?}");
+        assert!(receipts[0].get("report").is_none(), "{receipts:?}");
+        assert!(
+            receipts[0].get("action_outcome").is_none(),
+            "no word of an action that did not run: {receipts:?}"
+        );
+        if after {
+            assert_eq!(receipts[0]["status"], "failed", "{receipts:?}");
+            assert_eq!(
+                receipts[0]["calls"],
+                json!([{"id": "call-0", "status": "skipped"}]),
+                "{receipts:?}"
+            );
+        }
+
+        // A reply its repair turn put right goes on to the push, once.
+        let exec = Scripted::replying(&[bad.clone(), good.clone()]);
+        let (result, receipts) = run(flow(after), exec.clone()).await;
+        assert_eq!(result["status"], "completed", "after {after}: {result}");
+        assert_eq!(*exec.git_actions.lock().unwrap(), ["push"]);
+        assert_eq!(receipts[0]["report"], good, "{receipts:?}");
+    }
 }

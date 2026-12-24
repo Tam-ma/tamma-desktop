@@ -1012,6 +1012,8 @@ fn pending_tasks(c: &Connection, wf: &WorkflowRow) -> Result<Vec<String>> {
 pub(crate) struct CodingLive {
     pub approvals: usize,
     pub driving: std::collections::HashSet<String>,
+    /// The runs whose stage waits for prompts still downloading ([`crate::prompt_wait`]).
+    pub prompt_waits: std::collections::BTreeSet<String>,
 }
 
 /// The closed reason a stalled coding run gives: its last call failed and no driver holds it
@@ -1067,6 +1069,11 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
     } else {
         CODING_STALLED_CALL_FAILED
     });
+    // Its stage waits for a prompt still downloading: it is not working, it waits, and says why
+    // with the code.
+    let waiting_for_prompts = !waiting_for_person
+        && !stalled
+        && runs.iter().any(|r| live.prompt_waits.contains(&r.run_id));
     let approvals = live.approvals;
     let kind = crate::devruns::Kind::parse(&current.kind).unwrap_or(crate::devruns::Kind::Coding);
     let mut out = json!({
@@ -1074,8 +1081,10 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
         "kind": current.kind,
         "step": current.stage,
         "step_label": kind.stage_label(&current.stage, asks(current)),
-        "running": !waiting_for_person && !stalled && approvals == 0,
+        "running": !waiting_for_person && !stalled && !waiting_for_prompts && approvals == 0,
         "waiting_for_person": waiting_for_person,
+        "waiting_for_prompts": waiting_for_prompts,
+        "waiting_code": waiting_for_prompts.then_some(crate::ports::PROMPTS_DOWNLOADING),
         "pending_approvals": approvals,
         "stalled": stalled,
         "stalled_reason": stalled_reason,
@@ -1098,8 +1107,9 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
 
 /// What a waiting run waits on: `person` (a task or card, a coding run's question, or a tool
 /// approval), `coding` (only its coding run, which works on its own now), `stalled` (its
-/// coding run stopped on a failed call and nothing drives it), or nothing known here (an
-/// account's limits, a requirements run). `None` while the run is not waiting.
+/// coding run stopped on a failed call and nothing drives it), `prompts` (its coding run waits
+/// for prompts still downloading, and goes on by itself when they come), or nothing known here
+/// (an account's limits, a requirements run). `None` while the run is not waiting.
 fn waiting_on(wf: &WorkflowRow, tasks: bool, coding: Option<&Value>) -> Option<&'static str> {
     if wf.status != "waiting" {
         return None;
@@ -1111,6 +1121,8 @@ fn waiting_on(wf: &WorkflowRow, tasks: bool, coding: Option<&Value>) -> Option<&
         Some("person")
     } else if coding.is_some_and(|c| c["stalled"] == true) {
         Some("stalled")
+    } else if coding.is_some_and(|c| c["waiting_for_prompts"] == true) {
+        Some("prompts")
     } else if coding.is_some_and(|c| c["running"] == true) {
         Some("coding")
     } else {
@@ -1129,11 +1141,19 @@ fn stage_work_state(state: &str) -> &'static str {
     }
 }
 
-fn workflow_work_state(status: &str, waiting_on: Option<&str>, has_pending: bool) -> String {
+/// A run's work state. `prompts`: its own stage waits for prompts still downloading, so it
+/// waits rather than works.
+fn workflow_work_state(
+    status: &str,
+    waiting_on: Option<&str>,
+    has_pending: bool,
+    prompts: bool,
+) -> String {
     match status {
         "completed" | "dry_run_completed" => "completed".into(),
         "failed" | "rejected" => "failed".into(),
         "cancelled" => "cancelled".into(),
+        "running" if prompts => "waiting".into(),
         "running" => "working".into(),
         "waiting" | "escalated" => match waiting_on {
             Some("coding") => "working".into(),
@@ -3073,6 +3093,7 @@ impl Workflows {
         CodingLive {
             approvals: self.coding_approvals(workflow_id),
             driving: self.devruns_driving(),
+            prompt_waits: self.prompt_waiting_runs(),
         }
     }
 
@@ -3234,6 +3255,11 @@ impl Workflows {
                 v["parent_workflow_id"] = json!(parent_id);
             }
             v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
+            // Its own stage waits for prompts still downloading: it waits, saying why with the
+            // code, and goes on by itself when they come.
+            let prompts = live.prompt_waits.contains(&wf.workflow_id);
+            v["waiting_for_prompts"] = json!(prompts);
+            v["waiting_code"] = json!(prompts.then_some(crate::ports::PROMPTS_DOWNLOADING));
             v["coding"] = json!(coding);
             if let Some(req) = requirements {
                 v["requirements"] = req;
@@ -3345,7 +3371,12 @@ impl Workflows {
                 "kind": "workflow",
                 "role_id": wf.definition_id,
                 "title": title,
-                "work_state": workflow_work_state(&wf.status, on, !tasks.is_empty()),
+                "work_state": workflow_work_state(
+                    &wf.status,
+                    on,
+                    !tasks.is_empty(),
+                    live.prompt_waits.contains(&wf.workflow_id),
+                ),
                 "status": wf.status,
                 "waiting_on": on,
                 "pending_tasks": tasks,
@@ -3385,7 +3416,9 @@ impl Workflows {
                 let stage = wf.graph.get(wf.stage_index).map(|s| s.id().to_owned());
                 Ok((wf.status, on, tasks, stage))
             })?;
-            let active = status == "running" || (status == "waiting" && on == Some("coding"));
+            // Waiting on its coding run, or for prompts that come by themselves, is not settled.
+            let active = status == "running"
+                || (status == "waiting" && matches!(on, Some("coding" | "prompts")));
             let done = !active;
             if done {
                 return Ok(json!({
@@ -3393,7 +3426,12 @@ impl Workflows {
                     "kind": "workflow",
                     "workflow_id": workflow_id,
                     "status": status,
-                    "work_state": workflow_work_state(&status, on, !pending.is_empty()),
+                    "work_state": workflow_work_state(
+                        &status,
+                        on,
+                        !pending.is_empty(),
+                        live.prompt_waits.contains(workflow_id),
+                    ),
                     "waiting_on": on,
                     "pending_tasks": pending,
                     "stage": stage,
@@ -3412,7 +3450,12 @@ impl Workflows {
                     "kind": "workflow",
                     "workflow_id": workflow_id,
                     "status": status,
-                    "work_state": workflow_work_state(&status, on, !pending.is_empty()),
+                    "work_state": workflow_work_state(
+                        &status,
+                        on,
+                        !pending.is_empty(),
+                        live.prompt_waits.contains(workflow_id),
+                    ),
                     "waiting_on": on,
                     "pending_tasks": pending,
                     "stage": stage,
@@ -3439,6 +3482,7 @@ impl Workflows {
         })?;
         // Live turns and drivers are read outside the store's connection.
         let driving = self.devruns_driving();
+        let prompt_waits = self.prompt_waiting_runs();
         let live: Vec<CodingLive> = workflows
             .iter()
             .map(|w| CodingLive {
@@ -3447,6 +3491,7 @@ impl Workflows {
                     _ => 0,
                 },
                 driving: driving.clone(),
+                prompt_waits: prompt_waits.clone(),
             })
             .collect();
         self.read(|c| {
@@ -3831,6 +3876,12 @@ impl Workflows {
     /// already cancelled run cancels and cleans up nothing twice.
     pub fn workflow_cancel(&self, raw: Value, principal: &str) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
+        // A store flow start kept until its flow comes: cancelled, it never starts.
+        if crate::prompt_wait::is_held_id(&p.workflow_id) {
+            return self.cancel_held_start(&p.workflow_id);
+        }
+        // Cancelled, it waits for no prompt any more.
+        self.forget_prompt_wait(&p.workflow_id);
         let now = self.now();
         let normalized = json!({"workflow_id": p.workflow_id, "reason": p.reason});
         struct CancelInFlightGuard<'a> {
@@ -4034,6 +4085,15 @@ impl Workflows {
                 // The daemon is stopping mid-step: the run stays as it is and goes on after
                 // the restart.
                 Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => return Err(e),
+                // The stage's prompt is still downloading: the run waits for it as it is, and
+                // is driven again when it comes. A drive asked meanwhile goes on at once.
+                Err(e) if crate::prompt_wait::is_downloading(&e) => {
+                    self.wait_for_prompts(workflow_id, &wf.project_id, &e);
+                    if !claim.finish(true) {
+                        continue;
+                    }
+                    return Ok(wf.status);
+                }
                 Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
                     // Every account for this step is out of usage: wait for a reset, never fail.
                     match self.wait_for_limits(&wf, &e)? {
