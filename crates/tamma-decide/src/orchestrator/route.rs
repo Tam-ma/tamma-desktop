@@ -8,10 +8,9 @@
 //!   files with a reason the agent can act on ([`RouteRule::ReadOnlyStep`]).
 //! - **Unclear** asks go to the Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]):
 //!   the rules escalated them only because they could not read the act, not by policy.
-//!   That is a tool the harness does not have, a program the command map does not know, a
-//!   shell command the engine could not take apart or reduce (`unknown`, `shell.opaque`, level
-//!   101), or a level above
-//!   the dial that comes only from parts the rules could not read (a file written then read or
+//!   That is a tool the harness does not have, a shell command the engine could not take
+//!   apart or reduce (`unknown`, `shell.opaque`, level 101) whose programs the command map
+//!   lists, or a level above the dial that comes only from parts the rules could not read (a file written then read or
 //!   run, or a structural disqualifier such as `$(…)` naming the files a program reads, which
 //!   the rules place at `fs.read.outside`), in a step that may edit or in a read-only one (the
 //!   read-only step's own guard is classed by the judge from the actions the model names). The
@@ -44,6 +43,10 @@
 //!   policy or scope guard holds it too. The engine decides by the levels of the actions the
 //!   model names (`mcp.read.unverified`, `mcp.write.unverified`, ...).
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
+//! - A shell call that runs a program the command map does not list (`ACTION.MISSING`), as a
+//!   part or inside a structure the engine could not read, goes to the person as always-ask,
+//!   with no model call: only the map says what a program does, and the model's word that an
+//!   unlisted program stays on this computer is never enough (supervisor's rule for #1100).
 //! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
 //!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
 //!   every dial, and goes to the person as a guard, with no model call
@@ -119,7 +122,60 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         routing.kind = Some(RouteKind::Unclear);
         routing.answer = None;
     }
+    // A form matched but a `when` fact of its action did not hold: the rules could not settle
+    // what the call does. The person answers, as for a script the rules cannot read; the model
+    // never maps it. Not when the folder a `cd` goes back to is unknown: every word's facts
+    // then fail for that alone, and the model sees the whole call told the folder is unknown,
+    // while the engine reads each word itself (recorded ask 38).
+    if routing.to == RouteTo::Judge && !unknown_folder_only(ask) && when_fact_failed(ask) {
+        routing.to = RouteTo::Person;
+        routing.rule = RouteRule::AlwaysAsk;
+        routing.kind = Some(RouteKind::AlwaysAsk);
+        routing.answer = None;
+    }
     routing
+}
+
+/// Whether a part of a shell call matched a form whose action's `when` facts did not hold
+/// ([`crate::matrix::command_map::WHEN_FACT_FAILED`]), and those facts are ones the model's
+/// list cannot settle ([`unsettled_beyond_targets`]).
+fn when_fact_failed(ask: &Ask<'_>) -> bool {
+    ask.shell
+        && ask
+            .rules
+            .shape
+            .iter()
+            .flat_map(|s| s.parts.iter())
+            .any(|p| {
+                p.reason == crate::matrix::command_map::WHEN_FACT_FAILED
+                    && unsettled_beyond_targets(p)
+            })
+}
+
+/// The `when` facts the engine reads from the paths and hosts a model's list names (where a
+/// path is, whether git tracks it, what a host is, whether a request sends a body): a failed
+/// one is settled by the targets the list names, as for any other part the rules could not
+/// read (`cat` on a path behind `nohup`).
+const TARGET_FACTS: &[&str] = &["path.scope", "path.tracked", "url.host", "request.body"];
+
+/// Whether `part`'s program has a form, for its subcommand, whose action's `when` names a fact
+/// no list of paths and hosts settles: a container's mounts, a database's place, what SQL does
+/// (`docker compose up`, `sqlite3`). Read from the command map and the matrix.
+fn unsettled_beyond_targets(part: &PartDecision) -> bool {
+    let matrix = crate::matrix::shipped_matrix();
+    let Some(forms) = crate::matrix::CommandMap::builtin_ref().forms_for(&part.command) else {
+        return false;
+    };
+    forms
+        .iter()
+        .filter(|f| {
+            part.subcommand.as_deref().is_none_or(|sub| {
+                f.subcommand.first().map(String::as_str) == Some(sub)
+                    || f.subcommand.join(" ") == sub
+            })
+        })
+        .filter_map(|f| matrix.action_by_id(&f.action_id))
+        .any(|a| a.when.keys().any(|k| !TARGET_FACTS.contains(&k.as_str())))
 }
 
 /// [`route`], by the rules alone.
@@ -132,6 +188,7 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
         answer,
         asked_by: ask.asked_by.clone(),
         judge: None,
+        in_main_chat: false,
         // The kinds the router tells apart by what an ask is; the other rules are the reason.
         kind: match rule {
             RouteRule::AlwaysAsk => Some(RouteKind::AlwaysAsk),
@@ -156,7 +213,11 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
     // Unclear to the rules: the model maps it, unless the engine reads a command in it above
     // the dial itself.
     let unclear = || {
-        if known_escalation(ask) {
+        if known_escalation(ask)
+            || runs_unlisted_program(ask)
+            || runs_unread_program_path(ask)
+            || runs_fetched_package(ask)
+        {
             routing(RouteTo::Person, RouteRule::AlwaysAsk, None)
         } else if ask.policy.held_beyond_reading() || read_only_write(ask) {
             // A policy or scope guard holds it too, or a read-only step's line writes the
@@ -167,12 +228,11 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
             routing(RouteTo::Judge, RouteRule::Unclear, None)
         }
     };
-    // A tool the harness does not have, a command the engine could not take apart, or a
-    // program the command map does not know, whose other parts are all within the dial: the
-    // rules cannot read it either way.
+    // A tool the harness does not have, or a command the engine could not take apart whose
+    // other parts are all within the dial: the rules cannot read it either way. (A program the
+    // command map does not know is always-ask below: the person answers it, never the model.)
     if guard == ReasonCode::UnknownAction
         || (unreadable_shell(&ask.rules.action_id) && ask.shell && read_parts_within_dial(ask))
-        || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
     {
         return unclear();
     }
@@ -327,6 +387,98 @@ fn only_unread_parts_reach(ask: &Ask<'_>) -> bool {
     parts.any(|p| unread(p) && p.level >= ask.level) && read_parts_within_dial(ask)
 }
 
+/// Whether a shell call runs a program the command map does not list (`ACTION.MISSING`), as a
+/// part the rules read or as a command inside a structure they could not (`eval`, a `case`,
+/// behind a wrapper). Only the command map says what a program does; the model's reading of an
+/// unlisted one (a deploy named a local run, or a read) is never enough to run it, so the
+/// person answers, and the model is not asked (supervisor's rule for #1100: an unlisted
+/// program just asks). Their answer is remembered for the command as written
+/// ([`crate::approval_memory`]).
+fn runs_unlisted_program(ask: &Ask<'_>) -> bool {
+    if !ask.shell {
+        return false;
+    }
+    fn unlisted<'a>(mut parts: impl Iterator<Item = &'a PartDecision>) -> bool {
+        parts.any(|p| p.reason == ACTION_MISSING)
+    }
+    if unlisted(ask.rules.shape.iter().flat_map(|s| s.parts.iter())) {
+        return true;
+    }
+    // The commands as the engine's parser reads them, so a quoted `(a|b)` or `{print $2}`
+    // is never taken for a command of its own; the text split only where it cannot read them.
+    super::shell::parsed_segments(ask.input, ask.root)
+        .unwrap_or_else(|| segments(ask.input))
+        .into_iter()
+        .flat_map(|seg| match seg {
+            // Each command, and whether it is the one the segment's wrappers run in the end.
+            Segment::Runs(commands) => {
+                let last = commands.len().saturating_sub(1);
+                commands
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| (c, i == last))
+                    .collect::<Vec<_>>()
+            }
+            Segment::Hidden => Vec::new(),
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .iter()
+        .any(|(command, innermost)| {
+            // The command, and the program word alone of the one the wrappers run: a command
+            // the engine cannot read on its own (`frobnicate a >&2 <&0`) still names its
+            // program. A wrapper's own word (`nohup`, `env`) names no program; the command it
+            // runs is checked as itself.
+            let program = command
+                .split_whitespace()
+                .next()
+                .filter(|_| *innermost)
+                .unwrap_or(command.as_str());
+            [command.as_str(), program].iter().any(|c| {
+                let audit = ask
+                    .policy
+                    .decide("Bash", &serde_json::json!({ "command": c }), false);
+                unlisted(audit.shape.iter().flat_map(|s| s.parts.iter()))
+            })
+        })
+}
+
+/// Whether a shell call runs a package a launcher may download first (`npx vite` with no
+/// `--no`, `npx -y`, `bunx`, `bun x`, `pnpm dlx`, `yarn dlx`, `pkg@1.0`): what runs is not the
+/// project's own program, even when the map lists its name, so the model's reading of that
+/// name is never enough. The person answers, and the model is not asked. Read from the command
+/// map's launcher table ([`crate::matrix::CommandMap::launched`]).
+fn runs_fetched_package(ask: &Ask<'_>) -> bool {
+    ask.shell
+        && super::shell::parsed_segments(ask.input, ask.root)
+            .unwrap_or_else(|| segments(ask.input))
+            .into_iter()
+            .flat_map(|seg| match seg {
+                Segment::Runs(commands) => commands,
+                Segment::Hidden => Vec::new(),
+            })
+            .any(|command| {
+                let words = command.split_whitespace().collect::<Vec<_>>();
+                matches!(
+                    crate::matrix::CommandMap::builtin_ref().launched(&words, 0),
+                    crate::matrix::command_map::Launched::Runs { fetches: true, .. }
+                )
+            })
+}
+
+/// Whether a shell call runs a program by a path the rules cannot read: a script whose body
+/// the part-by-part pass did not read whole (`./x.sh`, `bash scripts/x.sh`), or any other
+/// program file (`bin/tool`, `/tmp/ls`). The rules decide a script they read; one they cannot
+/// read is the person's, and the model is not asked (owner's rule for #1100).
+fn runs_unread_program_path(ask: &Ask<'_>) -> bool {
+    ask.shell
+        && ask
+            .rules
+            .shape
+            .iter()
+            .flat_map(|s| s.parts.iter())
+            .any(|p| p.command == crate::matrix::command_map::UNTRUSTED_PATH)
+}
+
 /// Whether a shell call the engine could not read whole has a command in it, between its
 /// separators and with its wrappers off, that the engine reads above the dial itself (`ssh
 /// host ls` inside a `case` or behind `env`). The person answers, and the model is not asked.
@@ -334,10 +486,16 @@ fn known_escalation(ask: &Ask<'_>) -> bool {
     if !ask.shell {
         return false;
     }
-    let commands = segments(ask.input).into_iter().flat_map(|seg| match seg {
-        Segment::Runs(commands) => commands,
-        Segment::Hidden => Vec::new(),
-    });
+    // The commands as the engine's parser reads them, as [`runs_unlisted_program`] does: a
+    // quoted `(a|b)` is no command of its own, and the call's folder (`cwd`, `workdir`) is
+    // not a command at all. The text is split only where the parser cannot read it.
+    let commands = super::shell::parsed_segments(ask.input, ask.root)
+        .unwrap_or_else(|| segments(ask.input))
+        .into_iter()
+        .flat_map(|seg| match seg {
+            Segment::Runs(commands) => commands,
+            Segment::Hidden => Vec::new(),
+        });
     let backquoted = super::shell::backquoted(ask.input);
     commands
         .collect::<std::collections::BTreeSet<_>>()

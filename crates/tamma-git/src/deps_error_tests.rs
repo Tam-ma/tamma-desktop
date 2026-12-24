@@ -398,3 +398,31 @@ fn unavailable_clone_operations_return_an_error_and_leave_the_destination_absent
         assert!(!target.exists());
     }
 }
+
+/// A program the agent changed before a second install, and that the install left alone, is not
+/// pinned as Tamma's; one an earlier or the later install wrote is.
+#[test]
+fn an_install_pins_only_the_programs_it_put_there() {
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(15));
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("node_modules/.bin");
+    let started = tamma_core::unix_ms_ceil();
+    pause();
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["kept", "changed"] {
+        std::fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+    }
+    let mut installs = vec![(started, tamma_core::unix_ms_ceil())];
+    assert_eq!(installed_dep_bin_pins(tmp.path(), &installs).len(), 2);
+    pause();
+    std::fs::write(bin.join("changed"), "#!/bin/sh\nid\n").unwrap();
+    pause();
+    let started = tamma_core::unix_ms_ceil();
+    pause();
+    std::fs::write(bin.join("new"), "#!/bin/sh\n").unwrap();
+    installs.push((started, tamma_core::unix_ms_ceil()));
+    let pinned: Vec<String> = installed_dep_bin_pins(tmp.path(), &installs)
+        .into_keys()
+        .collect();
+    assert_eq!(pinned, ["node_modules/.bin/kept", "node_modules/.bin/new"]);
+}

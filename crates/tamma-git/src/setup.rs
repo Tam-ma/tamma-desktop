@@ -479,6 +479,8 @@ impl Workspace {
             project_root: Some(project_root.to_path_buf()),
             linked_targets: Vec::new(),
             dep_bin_pins: std::collections::BTreeMap::new(),
+            installs_ms: Vec::new(),
+            installing_since_ms: None,
             pending_reason: Some("awaiting_approval".into()),
             install_gen: None,
         }
@@ -518,6 +520,7 @@ impl Workspace {
             self.set_deps_record(&rec.worktree_id, record.clone())?;
             return Ok(record);
         };
+        record.installing_since_ms = Some(tamma_core::unix_ms_ceil());
         match self.spawn_deps_install(rec, project_root, plan) {
             Ok(child) => {
                 // Serialize `gen_id` allocation, manifest `install_gen` persistence, and
@@ -854,10 +857,13 @@ impl Workspace {
             project_root: Some(project_root.clone()),
             linked_targets: Vec::new(),
             dep_bin_pins: std::collections::BTreeMap::new(),
+            installs_ms: Vec::new(),
+            installing_since_ms: None,
             pending_reason: None,
             install_gen: None,
         };
 
+        let started_ms = tamma_core::unix_ms_ceil();
         match self.spawn_deps_install(&rec, &project_root, &plan) {
             Ok(mut child) => {
                 let deadline = Instant::now() + SETUP_TIMEOUT;
@@ -878,7 +884,10 @@ impl Workspace {
                 if ok {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
-                    record.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                    record.installs_ms = vec![(started_ms, tamma_core::unix_ms_ceil())];
+                    record.keep_installs_of(stored_deps.as_ref());
+                    record.dep_bin_pins =
+                        deps::installed_dep_bin_pins(&rec.worktree_path, &record.installs_ms);
                 }
             }
             Err(_) => {
@@ -950,9 +959,10 @@ impl Workspace {
         }
     }
 
-    fn set_deps_record(&self, worktree_id: &str, deps: DepsRecord) -> Result<()> {
+    fn set_deps_record(&self, worktree_id: &str, mut deps: DepsRecord) -> Result<()> {
         self.mutate(|m| {
             if let Some(rec) = m.worktree_mut(worktree_id) {
+                deps.keep_installs_of(rec.deps.as_ref());
                 rec.deps = Some(deps);
                 rec.updated_at = tamma_core::now_rfc3339();
             }
@@ -1262,6 +1272,7 @@ fn allocate_and_persist_deps_install_gen(
         let existing = rec.deps.as_ref().and_then(|d| d.install_gen).unwrap_or(0);
         let next_gen = existing.saturating_add(1).max(counter_gen);
         record.install_gen = Some(next_gen);
+        record.keep_installs_of(rec.deps.as_ref());
         rec.deps = Some(record.clone());
         rec.updated_at = tamma_core::now_rfc3339();
         assigned = Some(next_gen);
@@ -1309,7 +1320,12 @@ fn finalize_deps_install_record(
             if live_inputs.is_some() && live_inputs == deps.inputs_sha256 {
                 deps.mode = mode_after_install;
                 deps.outcome = DepsOutcome::Ready;
-                deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                if let Some(started_ms) = deps.installing_since_ms.take() {
+                    deps.installs_ms
+                        .push((started_ms, tamma_core::unix_ms_ceil()));
+                }
+                deps.dep_bin_pins =
+                    deps::installed_dep_bin_pins(&rec.worktree_path, &deps.installs_ms);
                 deps.pending_reason = None;
                 deps.install_gen = None;
             } else {
@@ -1433,6 +1449,15 @@ mod tests {
         )
         .expect("inputs sha");
         let same_digest = "same-plan-digest-for-gen-race";
+        // An earlier install of the run's.
+        ws.set_deps_record(
+            &rec.worktree_id,
+            DepsRecord {
+                installs_ms: vec![(5, 9)],
+                ..DepsRecord::default()
+            },
+        )
+        .expect("set the earlier install");
         ws.set_deps_record(
             &rec.worktree_id,
             DepsRecord {
@@ -1444,6 +1469,7 @@ mod tests {
                 plan_digest: Some(same_digest.into()),
                 pending_reason: Some("installing".into()),
                 install_gen: Some(2),
+                installing_since_ms: Some(20),
                 ..DepsRecord::default()
             },
         )
@@ -1497,6 +1523,13 @@ mod tests {
         assert_eq!(after_current.mode, DepsMode::Installed);
         assert_eq!(after_current.pending_reason, None);
         assert_eq!(after_current.install_gen, None);
+        // The install's own time is kept beside the earlier one: what an agent changed between
+        // the two is neither's.
+        assert_eq!(after_current.installs_ms.len(), 2);
+        assert_eq!(after_current.installs_ms[0], (5, 9));
+        assert_eq!(after_current.installs_ms[1].0, 20);
+        assert!(after_current.installs_ms[1].1 > 20);
+        assert_eq!(after_current.installing_since_ms, None);
 
         // Daemon restart monotonicity: even after reopening `Workspace` (fresh process counter) or
         // passing a low counter value (1) while disk holds `install_gen = Some(42)`, allocation

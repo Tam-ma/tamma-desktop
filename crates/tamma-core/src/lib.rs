@@ -72,6 +72,16 @@ pub const MAX_WORKFLOW_DEPTH: u8 = 3;
 /// belongs in the content-addressed blob store and is referenced by digest.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 256 * 1024;
 
+/// The first whole Unix millisecond after now: every file written so far changed at or before
+/// it, whatever part of a millisecond the file system keeps.
+pub fn unix_ms_ceil() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .map_or(0, |ms| ms.saturating_add(1))
+}
+
 /// Current UTC time as an RFC 3339 string with millisecond precision.
 pub fn now_rfc3339() -> String {
     format_timestamp(time::OffsetDateTime::now_utc())

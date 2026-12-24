@@ -1254,6 +1254,74 @@ pub fn build_command_no_window(
     Ok(cmd)
 }
 
+/// How long [`build_git_command_no_window`] keeps the `git` it found for one `PATH`.
+const GIT_FOUND_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The `git` last found ([`launch_target`]), with the `PATH` and `PATHEXT` it was found for
+/// and when.
+type GitFound = std::sync::Mutex<Option<(String, String, std::time::Instant, PathBuf)>>;
+
+/// [`build_command_no_window`] for `git`, finding it on `PATH` at most once every
+/// [`GIT_FOUND_AGE`] for the same `PATH` and `PATHEXT`. A check such as a clean checkout starts
+/// several `git` processes in a row, and on Windows each search of `PATH` reads every folder's
+/// long name, permissions and each `PATHEXT` spelling. The `git` kept is still checked as
+/// usable each time ([`tamma_core::tool_path::usable_program`]); a `.cmd` or `.bat` `git` is
+/// never kept.
+pub fn build_git_command_no_window(
+    args: &[String],
+    env: &[(String, String)],
+) -> std::io::Result<Cmd> {
+    static FOUND: GitFound = std::sync::Mutex::new(None);
+    git_command_in(args, env, &FOUND)
+}
+
+fn git_command_in(
+    args: &[String],
+    env: &[(String, String)],
+    found: &GitFound,
+) -> std::io::Result<Cmd> {
+    let key = (
+        env_lookup(env, "PATH").unwrap_or_default().to_owned(),
+        env_lookup(env, "PATHEXT").unwrap_or_default().to_owned(),
+    );
+    let kept = found
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(path, ext, at, _)| {
+            (path, ext) == (&key.0, &key.1) && at.elapsed() < GIT_FOUND_AGE
+        })
+        .map(|(.., git)| git.clone())
+        .filter(|git| tamma_core::tool_path::usable_program(git));
+    let found_now = || {
+        let git = resolve_executable_in_env("git", env, cfg!(windows))
+            .filter(|g| !is_windows_batch_shim(g))?;
+        *found.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            key.0.clone(),
+            key.1.clone(),
+            std::time::Instant::now(),
+            git.clone(),
+        ));
+        Some(git)
+    };
+    let Some(git) = kept.or_else(found_now) else {
+        return build_command_no_window("git", args, env);
+    };
+    #[cfg(test)]
+    {
+        GIT_SPAWNS.with(|n| n.set(n.get() + 1));
+        GIT_SPAWN_ARGS.with(|a| a.borrow_mut().push(args.to_vec()));
+    }
+    let mut cmd = Cmd::new(git);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+    }
+    Ok(cmd)
+}
+
 fn env_lookup_os<'a>(
     env: &'a [(std::ffi::OsString, std::ffi::OsString)],
     key: &str,
@@ -2377,6 +2445,52 @@ fn turn_cli_with(
 
 #[cfg(test)]
 mod tests {
+    /// One check's `git` processes find `git` once: the next one within the age is the same
+    /// file, a `git` that is gone or a different `PATH` is looked up again.
+    #[cfg(unix)]
+    #[test]
+    fn git_is_found_once_for_a_path_and_again_when_it_is_gone_or_the_path_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dirs = tempfile::tempdir().unwrap();
+        let dirs = tamma_core::paths::canonicalize(dirs.path()).unwrap();
+        let git_in = |name: &str| {
+            let dir = dirs.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let git = dir.join("git");
+            std::fs::write(&git, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (dir, git)
+        };
+        let (a, a_git) = git_in("a");
+        let env = |dirs: &[&std::path::Path]| {
+            let path = std::env::join_paths(dirs).unwrap();
+            vec![("PATH".to_owned(), path.into_string().unwrap())]
+        };
+        let found = super::GitFound::new(None);
+        let program = |env: &[(String, String)]| {
+            std::path::PathBuf::from(
+                super::git_command_in(&[], env, &found)
+                    .unwrap()
+                    .get_program(),
+            )
+        };
+        let first = dirs.join("first");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ab = env(&[&first, &a]);
+        assert_eq!(program(&ab), a_git);
+        // Kept: the same `PATH` gives the same `git` with no search, though one is now earlier.
+        let (_, first_git) = git_in("first");
+        assert_eq!(program(&ab), a_git);
+        // Gone: looked up again.
+        std::fs::remove_file(&a_git).unwrap();
+        assert_eq!(program(&ab), first_git);
+        // Another `PATH`: looked up for it.
+        let (c, c_git) = git_in("c");
+        assert_eq!(program(&env(&[&c, &first])), c_git);
+    }
+
     #[test]
     fn a_launch_that_hits_a_full_disk_is_the_disk_full_kind() {
         let full = std::io::Error::from(std::io::ErrorKind::StorageFull);

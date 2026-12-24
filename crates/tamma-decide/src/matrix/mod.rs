@@ -3,9 +3,14 @@
 //!
 //! Embedded from `action-matrix-v2.toml` (schema `tamma.action-matrix/2`).
 
+mod built;
 pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
+mod compose;
+mod db_clients;
+mod dep_bin;
+pub use dep_bin::InstalledDeps;
 pub mod env_facts;
 pub mod git_config_secrets;
 pub mod git_write;

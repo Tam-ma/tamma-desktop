@@ -15,8 +15,12 @@ use std::sync::{mpsc, Condvar};
 const WRITE_THEN_READ: &str = "npm run test > out.txt 2>&1; echo done; grep x out.txt";
 /// A structural disqualifier: `nohup` in front of a known program (`shell.run`, 85).
 const DISQUALIFIED: &str = "nohup cat src/a.txt";
-/// A program the command map does not know (`ACTION.MISSING`, 85).
+/// A program the command map does not know (`ACTION.MISSING`, 85): the person's, never the
+/// model's (#1100).
 const UNKNOWN_PROGRAM: &str = "frobnicate --all";
+/// An opaque structure whose programs the command map lists (`shell.opaque`, 101): the
+/// model's to map.
+const OPAQUE: &str = "printf 'src/a.txt' | xargs echo";
 
 /// The model's list for a one-part ask: it reads `out.txt`, within the dial.
 const ALLOW: &str = r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt","src/a.txt","test"]}]}]}"#;
@@ -163,7 +167,9 @@ pub(super) fn ask_at(
         }
         asked.join().unwrap()
     });
-    let audit = run.audits()[before].clone();
+    // A read the rules allow leaves no decision of its own (reads are summed up at the turn's
+    // end): then there is none, and a test that looks for one fails on what it finds.
+    let audit = run.audits().get(before).cloned().unwrap_or_default();
     (turn, decision, audit)
 }
 
@@ -277,7 +283,7 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let cases = [
         (bash("dq", DISQUALIFIED), "shell.run", 85),
-        (bash("missing", UNKNOWN_PROGRAM), "shell.run", 85),
+        (bash("opaque", OPAQUE), "shell.opaque", 101),
         (
             ApprovalRequest {
                 request_id: "tool".into(),
@@ -673,10 +679,7 @@ fn an_opaque_command_is_mapped_and_one_hiding_a_value_goes_to_the_person() {
     let judge = FakeJudge::new(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     for i in 0..2 {
-        let req = bash(
-            &format!("xargs-{i}"),
-            "printf 'src/a.txt' | xargs frobnicate",
-        );
+        let req = bash(&format!("xargs-{i}"), OPAQUE);
         let (_, decision, a) = ask_in(&run, &format!("wf-opaque-{i}"), "implement", true, &req);
         assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
         assert_eq!(a["actionId"], "shell.opaque", "{a}");
@@ -816,10 +819,12 @@ fn a_substitution_that_names_the_files_read_is_not_cleared_by_a_list() {
 fn a_delete_with_no_path_in_a_read_only_step_is_not_cleared_by_a_list() {
     let run = Run::new();
     let reply = r#"{"parts":[{"part":1,"actions":[{"action":"fs.delete"}]}]}"#;
-    run.judged_by(FakeJudge::new(reply), Duration::from_secs(60));
-    let req = bash("del", "frobnicate --delete build");
+    let judge = FakeJudge::new(reply);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let req = bash("del", "printf build | xargs echo");
     let (_, decision, a) = ask_in(&run, "wf-del", "verify", false, &req);
     assert!(!decision.is_allow(), "{a}");
+    assert_eq!(judge.calls(), 1, "the list was never mapped: {a}");
 }
 
 /// `ssh host ls` is always-ask (`effect:env.shell`, 101) when the engine reads it. Inside a
@@ -1057,12 +1062,12 @@ fn every_ask_records_one_reason_it_asked() {
         ),
         implement(
             "judged, allowed",
-            |_| bash("frob-ok", UNKNOWN_PROGRAM),
+            |_| bash("frob-ok", DISQUALIFIED),
             "unclear",
         ),
         path(
             "judged, escalated",
-            |_| bash("frob-esc", UNKNOWN_PROGRAM),
+            |_| bash("frob-esc", DISQUALIFIED),
             "implement",
             true,
             Some(ESCALATING),
@@ -1070,7 +1075,7 @@ fn every_ask_records_one_reason_it_asked() {
         ),
         path(
             "judged, unreadable",
-            |_| bash("frob-bad", UNKNOWN_PROGRAM),
+            |_| bash("frob-bad", DISQUALIFIED),
             "implement",
             true,
             Some("no"),
@@ -1079,7 +1084,7 @@ fn every_ask_records_one_reason_it_asked() {
         // No model call: always-ask (owner's ruling).
         path(
             "no judge",
-            |_| bash("frob-none", UNKNOWN_PROGRAM),
+            |_| bash("frob-none", DISQUALIFIED),
             "implement",
             true,
             None,
@@ -1173,7 +1178,7 @@ fn unclear_is_not_recorded_for_an_ask_the_model_was_never_called_on() {
         "wf-nojudge-kind",
         "implement",
         true,
-        &bash("nj", UNKNOWN_PROGRAM),
+        &bash("nj", DISQUALIFIED),
     );
     assert!(!decision.is_allow(), "{a}");
     assert_eq!(a["routing"]["judge"]["outcome"], "unavailable", "{a}");
@@ -1186,7 +1191,7 @@ fn unclear_is_not_recorded_for_an_ask_the_model_was_never_called_on() {
     run.judged_by(judge.clone(), Duration::from_secs(60));
     // A command past 16 KB is `shell.oversize` (#584), the person's unasked; a description
     // past it is not the command, but the model would be shown it.
-    let mut big = bash("big", UNKNOWN_PROGRAM);
+    let mut big = bash("big", DISQUALIFIED);
     big.input["description"] = serde_json::Value::String("a".repeat(20_000));
     let (_, _, a) = ask_in(&run, "wf-big-kind", "implement", true, &big);
     assert_eq!(judge.calls(), 0, "{a}");
@@ -1390,7 +1395,7 @@ fn a_turn_on_a_judge_key_never_calls_the_judge() {
     let judge = FakeJudge::new(READ_CLI);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let key = crate::orchestrator_judge::judge_key();
-    let req = bash("unknown-program", UNKNOWN_PROGRAM);
+    let req = bash("unread", DISQUALIFIED);
     let (_, decision, a) = ask_in(&run, &key, "implement", true, &req);
     assert!(!decision.is_allow(), "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");

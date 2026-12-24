@@ -188,6 +188,12 @@ pub struct CheckReview {
     pub confirmed: Option<ProjectChecks>,
 }
 
+/// The shortest a held command waits for the person ([`ReadPolicy::held_command_wait`]).
+pub const HELD_COMMAND_WAIT_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest a held command waits for the person, and the default: the longest any approval
+/// waits ([`crate::turns::TurnStartSpec`]'s bound).
+pub const HELD_COMMAND_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(3_600);
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPolicy {
     pub dial: u8,
@@ -255,6 +261,11 @@ pub struct ReadPolicy {
     /// it, where it starts a step's turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workflow_step: bool,
+    /// How long a workflow step's held command waits for the person's answer in the main chat
+    /// before the agent is told it still waits ([`Self::held_command_wait`]), from the step's
+    /// spec. `None`: the longest, [`HELD_COMMAND_WAIT_MAX`]. The question itself never expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_command_wait_ms: Option<u64>,
     /// The run's own evidence folder under Tamma's data home, when present (also included in
     /// `read_roots` for read access). Stored explicitly so prompt notes never guess by path shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,6 +317,16 @@ pub struct ReadPolicy {
     /// dependency binary revokes `test.run` (30) and requires human review.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dep_bin_pins: BTreeMap<String, String>,
+    /// Unix milliseconds up to which only the person or Tamma wrote the run's dependency
+    /// folders: when the run's checkout was made. A dependency's program written or changed
+    /// later, and not while Tamma installed them ([`Self::deps_installs_ms`]), is not taken as
+    /// the installed one ([`tamma_decide::matrix::InstalledDeps`]). `None`: the turn's own
+    /// start is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps_installed_by_ms: Option<u64>,
+    /// The first and last Unix millisecond of each time Tamma installed the run's dependencies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps_installs_ms: Vec<(u64, u64)>,
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`, so approval checks
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
@@ -631,6 +652,7 @@ impl ReadPolicy {
         .with_run_commits(self.revisions.clone())
         .with_sandbox_verified(eff_sandbox)
         .with_private_tmp_mounted(private_tmp_active)
+        .with_installed_deps(self.installed_deps())
         // The project's host lists are read (one short database read) only for shell
         // requests, the only ones the secret scan reads.
         .with_net(if matches!(req.tool_name.as_str(), "Bash" | "shell") {
@@ -1246,7 +1268,13 @@ impl ReadPolicy {
                         .as_ref()
                         .zip(validated_cwd.as_ref())
                         .is_some_and(|(r, cwd)| {
-                            shell_mentions_protected_dep_path(r, cwd, command, &self.shell_env())
+                            shell_mentions_protected_dep_path(
+                                &match_ctx,
+                                r,
+                                cwd,
+                                command,
+                                &self.shell_env(),
+                            )
                         });
                 if mutates_protected_dep {
                     let raised = classify_call(
@@ -1739,6 +1767,28 @@ impl ReadPolicy {
         out
     }
 
+    /// How long a workflow step's held command waits for the person in the main chat: the
+    /// spec's bound, at least [`HELD_COMMAND_WAIT_MIN`] and at most [`HELD_COMMAND_WAIT_MAX`].
+    pub fn held_command_wait(&self) -> std::time::Duration {
+        self.held_command_wait_ms
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(HELD_COMMAND_WAIT_MAX)
+            .clamp(HELD_COMMAND_WAIT_MIN, HELD_COMMAND_WAIT_MAX)
+    }
+
+    /// The working folder a request runs in, relative to the run's (or its scratch) folder, as
+    /// its remembered-decision key holds it ([`Self::memory_key`]): empty for the top.
+    pub fn memory_folder(&self, root: Option<&Path>, req: &ApprovalRequest) -> String {
+        use tamma_decide::approval_memory::CwdClass;
+        match self.cwd_place(root, req) {
+            (CwdClass::Run, folder, _) => folder.unwrap_or_default(),
+            (class, folder, _) => match folder {
+                Some(f) => format!("{}/{f}", class.as_str()),
+                None => class.as_str().to_owned(),
+            },
+        }
+    }
+
     /// The remembered-decision key of a request this policy classified as `decision_req`
     /// ([`tamma_decide::approval_memory::rememberable_key`], which is also the guard), with
     /// where it runs. `Err` when the request can't be remembered.
@@ -1778,154 +1828,24 @@ impl ReadPolicy {
         Ok(key)
     }
 
-    /// The shape under which the Orchestrator remembers its model's allow of an unclear shell
-    /// call (Layer 3), so the next call of the same shape is answered with no model call
+    /// The shape under which the Orchestrator remembers its model's allow of an unclear call
+    /// (Layer 3), so the next call of the same shape is answered with no model call
     /// ([`crate::orchestrator_judge::replay`]). `None` for a call that may not be remembered.
     ///
-    /// Only one command, with no shell operator, redirect, substitution, variable, wildcard or
-    /// escape, whose one part is a program the command map does not know (`ACTION.MISSING`) and
-    /// nothing else holds: not always-ask, refused, forced to the person for another reason,
-    /// held by a hard guard (extra grants, a changed check, a change of user) or by any guard
-    /// besides its being unread, run in the run's own folder, and nothing
-    /// [`tamma_decide::approval_memory::shape_key`] refuses (a path out of the project, a host,
-    /// inline code, a wildcard or folder argument, an option it could not read, a prefix).
-    ///
-    /// The key is not the lossy shape the person's memory groups by: it pins every word in its
-    /// place, the program, each option as written (`--mode=check`, `-1`) and each other word
-    /// (`lint`, `deploy`), except a word that names a file or folder already in the run (it has
-    /// a `/` or a `.`), which stands as `<path>`. Those paths are classed again on every replay.
-    /// It also names the dial, whether the step may edit, and the read actions the model named
-    /// ([`JUDGE_MEMORY_ACTIONS`]): only a read is ever remembered. The stored key is a digest; the
-    /// shape shown in Settings is the value-free one.
+    /// Only a tool on an MCP server the action map does not know ([`Self::mcp_judge_shape`]). A
+    /// shell call's unread program is never the model's to answer: a program the command map
+    /// does not list goes to the person, whose answer is remembered for the command as written
+    /// ([`Self::memory_key`]).
     pub(crate) fn judge_shape(
         &self,
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<JudgeShape> {
         let canonical = crate::tool_actions::canonical(req);
-        if canonical.tool_name.starts_with("mcp__") {
-            return self.mcp_judge_shape(root, req, &canonical);
-        }
-        if !matches!(canonical.tool_name.as_str(), "Bash" | "shell")
-            || crate::orchestrator_route::elevates(req)
-            || self.held_by_hard_guard(root, req)
-            || self.held_beyond_reading(root, req)
-        {
+        if !canonical.tool_name.starts_with("mcp__") {
             return None;
         }
-        let root = tamma_core::paths::canonicalize(root?).ok()?;
-        // The run's own folder only: no other key names where it runs.
-        if let Some(cwd) = canonical.input.get("cwd").filter(|v| !v.is_null()) {
-            let here = cwd
-                .as_str()
-                .and_then(|c| tamma_core::paths::canonicalize(root.join(c)).ok());
-            if here.as_deref() != Some(root.as_path()) {
-                return None;
-            }
-        }
-        let command = canonical.input["command"].as_str()?;
-        if command.len() > 1024
-            || command.contains([
-                '|', ';', '&', '<', '>', '(', ')', '$', '`', '\\', '\n', '\r', '*', '?', '[', ']',
-                '{', '}', '~', '#', '!',
-            ])
-        {
-            return None;
-        }
-        let parts = tamma_decide::matrix::shell_parts(command, Some(&root), &self.shell_env())?;
-        let [part] = parts.as_slice() else {
-            return None;
-        };
-        let words = shlex::split(command)?;
-        if part.redirects || part.dynamic.iter().any(|d| *d) || part.argv != words {
-            return None;
-        }
-        let program = words.first()?;
-        if words.len() > 64 || program.contains(['/', '=']) || program.starts_with('-') {
-            return None;
-        }
-        let decision_req = self.classify_decision("", "", Some(&root), &canonical);
-        let action = &decision_req.action;
-        let [read] = action.parts.as_slice() else {
-            return None;
-        };
-        if read.reason != tamma_decide::matrix::ACTION_MISSING
-            || read.level >= tamma_decide::decision::ALWAYS_HUMAN
-            || read.action_id == UNKNOWN_ACTION
-            || read.action_id == SHELL_OPAQUE
-            || read.raised_by.is_some()
-            || read.command != *program
-        {
-            return None;
-        }
-        // The map's own `ACTION.MISSING` forces the person on the primary entry: that is the
-        // call being unread, which the model mapped. Any other forced person holds it.
-        let held = |e: &ActionEntry| {
-            let forced = e.force_human
-                && e.force_reason.as_ref().map(DecisionReason::code)
-                    != Some(tamma_decide::decision::ReasonCode::ActionMissing);
-            e.refused || e.is_unknown() || e.is_always_human() || forced
-        };
-        if held(&action.primary)
-            || action.additional.iter().any(held)
-            || action
-                .primary
-                .level
-                .is_none_or(|l| l >= tamma_decide::decision::ALWAYS_HUMAN)
-        {
-            return None;
-        }
-        let shown = tamma_decide::approval_memory::shape_key(
-            &decision_req,
-            tamma_decide::approval_memory::CwdClass::Run,
-            "",
-        )
-        .ok()?;
-        let mut paths = Vec::new();
-        let pinned = words
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                let path_like = i > 0
-                    && !w.starts_with('-')
-                    && w.contains(['/', '.'])
-                    && !w.starts_with('/')
-                    && !w.split('/').any(|c| c == "..")
-                    && std::fs::symlink_metadata(root.join(w)).is_ok();
-                if path_like {
-                    if !paths.contains(w) {
-                        paths.push(w.clone());
-                    }
-                    "\u{0}path".to_owned()
-                } else {
-                    w.clone()
-                }
-            })
-            .collect::<Vec<_>>();
-        let keys = JUDGE_MEMORY_ACTIONS
-            .iter()
-            .map(|actions| {
-                let canonical = serde_json::json!({
-                    "v": 1,
-                    "dial": self.dial,
-                    "edits": self.worktree_edits,
-                    "actions": actions,
-                    "words": pinned,
-                });
-                let digest =
-                    <sha2::Sha256 as sha2::Digest>::digest(canonical.to_string().as_bytes());
-                tamma_decide::approval_memory::ShapeKey {
-                    key: format!("judge:v1:{}", hex::encode(digest)),
-                    shape: format!("{} (mapped by the Orchestrator)", shown.shape),
-                    action_id: shown.action_id.clone(),
-                }
-            })
-            .collect();
-        Some(JudgeShape {
-            paths,
-            keys,
-            sets: JUDGE_MEMORY_ACTIONS,
-        })
+        self.mcp_judge_shape(root, req, &canonical)
     }
 
     /// [`Self::judge_shape`] of a call to a tool on an MCP server the action map does not know
@@ -1990,7 +1910,6 @@ impl ReadPolicy {
             })
             .collect();
         Some(JudgeShape {
-            paths: Vec::new(),
             keys,
             sets: JUDGE_MEMORY_MCP_ACTIONS,
         })
@@ -2872,6 +2791,21 @@ impl ReadPolicy {
             || scratch.is_some_and(|s| scoped_path(s, cwd, arg).is_some())
     }
 
+    /// What tells an installed dependency's program from one the agent wrote or changed.
+    fn installed_deps(&self) -> tamma_decide::matrix::InstalledDeps {
+        let at = |ms| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms));
+        tamma_decide::matrix::InstalledDeps {
+            by: self.deps_installed_by_ms.and_then(at),
+            installs: self
+                .deps_installs_ms
+                .iter()
+                .filter_map(|(from, to)| at(*from).zip(at(*to)))
+                .collect(),
+            pins: std::sync::Arc::new(self.dep_bin_pins.clone()),
+            original: self.project_root.clone(),
+        }
+    }
+
     /// Where a shell request runs: the run folder, its scratch folder, its read roots, the
     /// confirmed commands and, when the command names a loopback address, the ports the run's own
     /// processes listen on (B8).
@@ -2899,7 +2833,8 @@ impl ReadPolicy {
             .with_private_tmp_mounted(
                 self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
             )
-            .with_net(self.net.policy());
+            .with_net(self.net.policy())
+            .with_installed_deps(self.installed_deps());
         // What git in the run starts for a diff, read once from its settings, for the map's
         // patch-diff form. Not read, both stay off and that form does not match.
         // Avoid spawning `git config` for non-git commands that merely mention `.git` / `.github`
@@ -3707,17 +3642,41 @@ fn targets_protected_dep_path(root: &Path, cwd: &Path, arg: &str) -> bool {
 }
 
 fn shell_mentions_protected_dep_path(
+    ctx: &MatchContext,
     root: &Path,
     cwd: &Path,
     command: &str,
     env: &InheritedEnv,
 ) -> bool {
+    // A part's program that is an installed program of the project's dependencies
+    // (`node_modules/.bin/vitest run`, `node node_modules/vitest/vitest.mjs`) runs it, as `npx
+    // --no vitest run` does: that word, once per part it starts, is not a change to the
+    // dependency folder. Every other mention is. A plain `cd` before it moves where it is
+    // looked for; the classifier places it itself, so a wrong guess here allows nothing.
+    let mut programs: Vec<String> = Vec::new();
     if let Some(argvs) = shell_part_argvs(command, env) {
+        let mut at = cwd.to_path_buf();
         for argv in argvs {
-            for w in argv {
-                if targets_protected_dep_path(root, cwd, &w) {
-                    return true;
+            if let [cd, dir] = argv.as_slice() {
+                if cd == "cd" {
+                    at = at.join(dir);
                 }
+            }
+            // Past the settings in front (`CI=1 node_modules/.bin/vitest run`).
+            let first = argv
+                .iter()
+                .position(|w| w.split('/').next().is_none_or(|w| !w.contains('=')))
+                .unwrap_or(0);
+            for (i, w) in argv.iter().enumerate() {
+                if !targets_protected_dep_path(root, cwd, w) {
+                    continue;
+                }
+                let place = i.checked_sub(first);
+                if place.is_some_and(|p| ctx.runs_installed_dependency(&argv[first], p, w, &at)) {
+                    programs.push(w.clone());
+                    continue;
+                }
+                return true;
             }
         }
     }
@@ -3727,7 +3686,12 @@ fn shell_mentions_protected_dep_path(
     {
         let tok = raw.trim_matches(|c| matches!(c, '\'' | '"'));
         if !tok.is_empty() && targets_protected_dep_path(root, cwd, tok) {
-            return true;
+            match programs.iter().position(|p| p == tok) {
+                Some(at) => {
+                    programs.swap_remove(at);
+                }
+                None => return true,
+            }
         }
     }
     false
@@ -6069,11 +6033,6 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     Some(false)
 }
 
-/// The read actions a judge's allow may be remembered for (Layer 3), as sets the model's list
-/// names: nothing that writes, deletes, runs a program, reaches a host or costs money.
-pub(crate) const JUDGE_MEMORY_ACTIONS: &[&[&str]] =
-    &[&["fs.read"], &["git.read"], &["fs.read", "git.read"]];
-
 /// Argument names that carry an operation, a query or code: a call to an MCP tool with any of
 /// them (at any depth) is never answered from memory ([`mcp_argument_shape`]).
 const MCP_OPERATION_ARGUMENTS: &[&str] = &[
@@ -6254,10 +6213,9 @@ pub(crate) fn proxied_tool_info(request_id: &str) -> Option<serde_json::Value> {
 pub(crate) const JUDGE_MEMORY_MCP_ACTIONS: &[&[&str]] = &[&["mcp.read.unverified"]];
 
 /// A call's Layer-3 shape ([`ReadPolicy::judge_shape`]): its keys, one for each set of read
-/// actions in [`JUDGE_MEMORY_ACTIONS`], and the run's files it names, in order.
+/// actions in [`JUDGE_MEMORY_MCP_ACTIONS`].
 #[derive(Debug, Clone)]
 pub(crate) struct JudgeShape {
-    pub paths: Vec<String>,
     keys: Vec<tamma_decide::approval_memory::ShapeKey>,
     /// The read sets `keys` stand for, in order.
     sets: &'static [&'static [&'static str]],
@@ -9046,14 +9004,17 @@ mod tests {
                     // #315: plain git reads of the worktree as on main, while git here starts
                     // no external diff or text conversion program.
                     "git show HEAD",
+                    // A filter that reads only its input (#1117: jq is listed).
+                    "cat 'sample file' | jq '.name'",
                 ],
             ),
             (
                 false,
                 vec![
-                    // jq is not in the command map (its `env` builtin reads secrets):
-                    // ACTION.MISSING.
-                    "cat 'sample file' | jq '.name'",
+                    // jq is listed for its filters that read only their input (#1117); one
+                    // that names the environment (`env`, `$ENV`) matches no form.
+                    "cat 'sample file' | jq env",
+                    "cat 'sample file' | jq '$ENV.HOME'",
                     "ls |",
                     "| ls",
                     "ls | | head",
@@ -10929,9 +10890,13 @@ fn v2_shell_decides_live_part_by_part() {
             .map(|k| k.key)
     );
     assert!(p75.memory_key_of(Some(root.path()), &net_wide).is_err());
-    assert!(p75
-        .memory_key_of(Some(root.path()), &bash("frobnicate --all"))
-        .is_err());
+    // A program the command map does not list is kept for its words, never for the program.
+    let unlisted = |c: &str| {
+        p75.memory_key_of(Some(root.path()), &bash(c))
+            .expect("rememberable")
+            .key
+    };
+    assert_ne!(unlisted("frobnicate --all"), unlisted("frobnicate --none"));
     assert!(p75.memory_key_of(Some(root.path()), &bash("ls")).is_ok());
     let mut net = bash("ls");
     net.input["networkApprovalContext"] = json!({"host": "example.com"});
@@ -11418,6 +11383,54 @@ mod review_pr320_round4 {
             .is_ok());
         assert!(policy.memory_key_of(root, &bash("ls")).is_ok());
     }
+
+    /// A dependency's program in a real folder of the run, with no pin: neither its body (a
+    /// harmless `echo`) nor its name (a test runner's `#!/usr/bin/env node`) lets it run. The
+    /// shell reader once read such a body as the call, and an unpinned (or tampered)
+    /// `node_modules/.bin/vitest` passed at any dial a read passes.
+    #[cfg(unix)]
+    #[test]
+    fn an_unpinned_dependency_program_is_never_read_into_an_allow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        for (path, body) in [
+            ("node_modules/.bin/vitest", "#!/bin/sh\necho ok\n"),
+            (
+                "node_modules/.bin/tsc",
+                "#!/usr/bin/env node\nrequire('../typescript/tsc')\n",
+            ),
+            (
+                ".venv/bin/pytest",
+                "#!/usr/bin/env python3\nimport pytest\n",
+            ),
+            ("vendor/bundle/ruby/bin/rake", "#!/bin/sh\necho ok\n"),
+        ] {
+            let full = wt.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, body).unwrap();
+        }
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        for (i, command) in [
+            "./node_modules/.bin/vitest",
+            "sh node_modules/.bin/vitest",
+            "./node_modules/.bin/tsc --noEmit",
+            ".venv/bin/pytest -q",
+            "vendor/bundle/ruby/bin/rake",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = bash(command);
+            let dec = policy.classify_decision("p", "r", Some(&wt), &r);
+            assert_ne!(dec.action.primary.action_id, "test.run", "case {i}");
+            assert!(!policy.allows(Some(&wt), &r), "case {i}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn linked_deps_writes_are_fs_write_outside_101_and_dep_bins_are_test_run_30() {
@@ -12461,7 +12474,14 @@ mod heredoc_data_353 {
             "cat > a.txt <<-'EOF'\n\tx\n\tEOF\nsh ./after.sh",
         ] {
             let programs = part_programs(&repo, cmd);
-            assert!(programs.iter().any(|p| p == "sh"), "{cmd}: {programs:?}");
+            // Read as a command: `sh` by name, or, since scripts are read by their body
+            // (#1100), the script path the rules cannot read (`./after.sh` is not there).
+            assert!(
+                programs
+                    .iter()
+                    .any(|p| p == "sh" || p == tamma_decide::matrix::command_map::UNTRUSTED_PATH),
+                "{cmd}: {programs:?}"
+            );
             for dial in [25, 75] {
                 assert!(!repo.runs(dial, cmd), "{cmd} at {dial}");
             }

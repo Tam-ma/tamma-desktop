@@ -12,8 +12,8 @@ use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN};
 use crate::state::ToolKind;
 
 use super::command_map::{
-    build_command_shape, ArgKind, CommandMap, CommandShape, FormGuard, FormValidationHost,
-    MapRejectionReason, SegmentMapOutcome,
+    build_command_shape, AppEnvValue, ArgKind, CommandMap, CommandShape, FormGuard,
+    FormValidationHost, Launched, MapRejectionReason, SegmentMapOutcome,
 };
 use super::git_write::{GitWriteKind, ShellGitWrite};
 use super::inherited_env::InheritedEnv;
@@ -323,6 +323,9 @@ pub struct MatchContext {
     /// when `sandbox_verified == true`, backends that cannot remap `/tmp` (like macOS
     /// Seatbelt) leave this `false` so literal `/tmp` stays outside the run.
     pub private_tmp_mounted: bool,
+    /// What the caller knows of the run's installed dependencies, so a program in one is only
+    /// taken as the installed one when the agent did not write or change it.
+    pub installed: super::dep_bin::InstalledDeps,
     /// Set by the caller after reading the run's git settings: git there starts no external
     /// diff or text conversion program (`diff.external`, `diff.<driver>.command`/`.textconv`,
     /// `GIT_EXTERNAL_DIFF`). Defaults to `false`.
@@ -458,6 +461,7 @@ impl Default for MatchContext {
             net_target: None,
             sandbox_verified: false,
             private_tmp_mounted: false,
+            installed: super::dep_bin::InstalledDeps::default(),
             git_no_diff_program: false,
             git_no_other_program: false,
             git_config_clean: false,
@@ -902,6 +906,28 @@ impl MatchContext {
     pub fn with_net(mut self, net: crate::netscan::NetPolicy) -> Self {
         self.net = net;
         self
+    }
+
+    pub fn with_installed_deps(mut self, installed: super::dep_bin::InstalledDeps) -> Self {
+        self.installed = installed;
+        self
+    }
+
+    /// Whether `word`, at place `at` of a command that starts with `program` and runs from
+    /// `cwd`, is an installed program of the project's dependencies that the command runs
+    /// (`node_modules/.bin/vitest run`, `node node_modules/vitest/vitest.mjs`).
+    pub fn runs_installed_dependency(
+        &self,
+        program: &str,
+        at: usize,
+        word: &str,
+        cwd: &Path,
+    ) -> bool {
+        match at {
+            0 => super::dep_bin::installed_program(word, cwd, self).is_some(),
+            1 => program == "node" && super::dep_bin::installed_script(word, cwd, self),
+            _ => false,
+        }
     }
 
     pub fn with_private_tmp_mounted(mut self, mounted: bool) -> Self {
@@ -4388,32 +4414,43 @@ struct StrippedCommand {
     stripped_wrapper: bool,
     chdir_override: Option<String>,
     repeated_chdir: bool,
-    /// `npm exec --offline -- CMD …` was taken off: `CMD` may be a binary of the project's own
-    /// `node_modules/.bin`, so the command runs code the run may have written
-    /// ([`npm_exec_offline_args`]).
+    /// A package manager's launcher that never downloads was taken off (`npm exec --offline --
+    /// CMD …`, `npx --no CMD`, `pnpm exec CMD`, `yarn exec CMD`): `CMD` may be a binary of the
+    /// project's own `node_modules/.bin`, so the command runs code the run may have written
+    /// ([`launcher_args`]).
     npm_exec: bool,
 }
 
-/// Where the command of `npm exec --offline [-q|--no] -- CMD …` starts, after `argv[at] ==
-/// "npm"`: the run's own binaries (or `PATH`'s), never a package fetched from the registry.
-/// `--offline` is required (it refuses any network request) and `--` must end npm's own options;
-/// any other option (`--package`, `--call`, `--yes`, a config like `--registry`) is not read.
-fn npm_exec_offline_args(argv: &[String], at: usize) -> Option<usize> {
-    if argv.get(at + 1).map(String::as_str) != Some("exec") {
+/// `argv` with the output flags right after a trusted program taken off
+/// ([`CommandMap::output_flags_end`]), so the command map reads its subcommand (`cargo -q
+/// test` as `cargo test`). Any other word ends them.
+fn drop_output_flags(mut argv: Vec<String>) -> Vec<String> {
+    if !argv.first().is_some_and(|w| is_trusted_command_path(w)) {
+        return argv;
+    }
+    let end = CommandMap::builtin_ref().output_flags_end(&argv, 0);
+    argv.drain(1..end);
+    argv
+}
+
+/// Where the command a package manager's launcher at `argv[at]` runs starts, for a launcher
+/// that cannot fetch it ([`CommandMap::launched`]): `npx --no CMD`, `pnpm -s exec CMD`, `yarn
+/// exec CMD`, `npm exec --offline -- CMD`. Each runs the project's own binary (or `PATH`'s).
+/// A launcher that may fetch a package and run it (`npx CMD`, `npx -y`, `bunx`, `bun x`,
+/// `pnpm dlx`, `yarn dlx`), or one with a flag the map does not list (`--package`, `-c`,
+/// `--call`, a config such as `--registry`), is not read: the launcher stays as written (an
+/// opaque wrapper, or a program the map does not list). `CMD` is then classified as the
+/// program it names, never below a local run, and only inside a verified sandbox.
+fn launcher_args(argv: &[String], at: usize) -> Option<usize> {
+    if !argv.get(at).is_some_and(|w| is_trusted_command_path(w)) {
         return None;
     }
-    let mut offline = false;
-    let mut i = at + 2;
-    while let Some(word) = argv.get(i) {
-        i += 1;
-        match word.as_str() {
-            "--" => return (offline && i < argv.len()).then_some(i),
-            "--offline" => offline = true,
-            "--no" | "-q" | "--quiet" | "--silent" | "-s" => {}
-            _ => return None,
+    match CommandMap::builtin_ref().launched(argv, at) {
+        Launched::Runs { at, fetches: false } => {
+            argv.get(at).filter(|cmd| !cmd.starts_with('-')).map(|_| at)
         }
+        _ => None,
     }
-    None
 }
 
 /// A `NAME=value` word, or a `NAME+=value` one, which appends to the variable: its value is
@@ -4524,6 +4561,29 @@ fn is_inert_runtime_env(name: &str, value: &str) -> bool {
         && !is_git_code_exec_env_var(name)
         && !is_command_value_env_var(name)
 }
+
+/// Whether `name=value` in front of a command is a setting only the project's own code reads: an
+/// [`is_inert_runtime_env`] one, or a name of the map's `app_env` with a value it allows (`DATA_FILE`
+/// with a path in the run or its temporary folder). It leaves a local run what it is; in front
+/// of anything else it disqualifies, as any other name does.
+fn is_app_env(matrix: &ActionMatrix, ctx: &MatchContext, name: &str, value: &str) -> bool {
+    if is_inert_runtime_env(name, value) {
+        return true;
+    }
+    match CommandMap::builtin_ref().app_env(name) {
+        Some(AppEnvValue::PathInRun) => {
+            !value.is_empty()
+                && !value.contains(['`', '(', '*', '?', '['])
+                && classify_edit(matrix, ctx, value, &super::ShippedLevels).action_id == "fs.write"
+        }
+        Some(AppEnvValue::LoopbackHost) => matches!(value, "127.0.0.1" | "localhost" | "::1"),
+        None => false,
+    }
+}
+
+/// The actions that run the project's own code on this computer: its tests, its scripts, its
+/// server.
+const LOCAL_RUNS: &[&str] = &["test.run", "shell.run.local", "process.server"];
 
 /// Git environment variables that redirect config, hooks, diff/pager/editor execution, or repo
 /// location — escalated to `fs.write.git_hooks` (90) at minimum.
@@ -4787,17 +4847,15 @@ fn strip_wrappers_argv(
         }
         let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
 
-        // `npm exec --offline -- CMD …` runs `CMD` as written (from the project's
-        // `node_modules/.bin` first): the command is `CMD`, floored where it is classified.
-        // Only a trusted `npm` (by name, or in a system bin folder): `./npm` or a copy in the
+        // A package manager's launcher that never downloads (`npm exec --offline -- CMD …`,
+        // `npx --no CMD`, `pnpm exec CMD`) runs `CMD` as written: the command is `CMD`, floored where it is classified.
+        // Only a trusted launcher (by name, or in a system bin folder): `./npm` or a copy in the
         // scratch folder is a program of its own, which `untrusted_command_path` judges.
-        if base == "npm" && is_trusted_command_path(word) {
-            if let Some(at) = npm_exec_offline_args(&argv, i) {
-                npm_exec = true;
-                stripped_wrapper = true;
-                i = at;
-                continue;
-            }
+        if let Some(at) = launcher_args(&argv, i) {
+            npm_exec = true;
+            stripped_wrapper = true;
+            i = at;
+            continue;
         }
 
         // `su -c "<cmd>"` (or `su -lc`, `su -ec`, etc.)
@@ -5056,7 +5114,7 @@ fn strip_wrappers_argv(
     }
 
     let rest = if i < argv.len() {
-        argv[i..].to_vec()
+        drop_output_flags(argv[i..].to_vec())
     } else {
         Vec::new()
     };
@@ -7485,6 +7543,26 @@ fn wget_effects(args: &[String], out: &mut NetEffects) {
     }
 }
 
+/// Whether `argv` is a shell running a script file: `sh`, `bash`, `zsh` or `dash`, option
+/// clusters that change no input (`-e`, `-eux`), then a file. `-c`, `-n`, `-s` and any other
+/// option is not a script file run, and neither is a shell with no file (it reads stdin).
+fn shell_runs_script_file(argv: &[String]) -> bool {
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if !matches!(base, "sh" | "bash" | "zsh" | "dash") {
+        return false;
+    }
+    for w in &argv[1..] {
+        if w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b)) {
+            continue;
+        }
+        return !w.starts_with(['-', '+']);
+    }
+    false
+}
+
 /// One command of a flattened shell script (see [`shell_parts`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellPart {
@@ -7512,7 +7590,10 @@ pub fn shell_parts(
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd, env)
+    // Each command as written: a caller of this reads a script it runs itself, with its own
+    // bounds (a link out of the repository, depth, file count) and record of the files read.
+    let super::normalize::Split::Parts(flat) =
+        super::normalize::without_script_files(|| super::normalize::split(command, None, cwd, env))
     else {
         return None;
     };
@@ -7778,7 +7859,10 @@ fn collect_shell_git_writes(
 }
 
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
-/// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
+/// raised to `shell.run` (H6); remove an id here to let it follow the dial again. A local
+/// Xcode build (`xcode.build`) and a container whose compose file reads as local
+/// (`container.run`) are left out: running the project's own app never asks at the default
+/// dial (owner), and what reading shows to go further is a different action that asks.
 pub(crate) const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
 
 /// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
@@ -15235,6 +15319,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::Text => true,
             ArgKind::SedScript => super::command_map::sed_script_is_safe(value),
             ArgKind::AwkProgram => super::command_map::awk_program_is_safe(value),
+            ArgKind::JqFilter => super::command_map::jq_filter_is_safe(value),
             ArgKind::AwkVarAssign => {
                 let Some((_, val)) = super::command_map::awk_var_assign_name_ok(value) else {
                     return false;
@@ -15576,7 +15661,30 @@ fn classify_bash_segment_inner(
     let parsed_unquoted = parsed.argv_unquoted.clone();
     let parsed_unquoted_expands = parsed.argv_unquoted_expands.clone();
     let parsed_starts_with_glob = parsed.argv_starts_with_glob;
-    let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+    let mut stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+    // An installed program of the project's dependencies run by its path
+    // (`node_modules/.bin/vitest run`) is that program, as `npx --no vitest run` runs it
+    // ([`super::dep_bin`]): floored and sandboxed as a launcher's program is. A launcher's
+    // program the agent wrote or changed is not the installed one: it is that file, a path the
+    // rules cannot read. In an `env -C` folder neither is looked for here.
+    if let (None, Some(root), Some(program)) = (
+        &stripped.chdir_override,
+        ctx.run_root.as_deref(),
+        stripped.argv.first().cloned(),
+    ) {
+        let cwd = ctx.cwd.as_deref().unwrap_or(root);
+        if stripped.npm_exec {
+            if let Some(file) = super::dep_bin::changed_launched_program(&program, cwd, ctx) {
+                stripped.argv[0] = file;
+                stripped.npm_exec = false;
+            }
+        }
+        if let Some(name) = super::dep_bin::installed_program(&stripped.argv[0], cwd, ctx) {
+            stripped.argv[0] = name;
+            stripped.npm_exec = true;
+            stripped.stripped_wrapper = true;
+        }
+    }
     let arg_offset = parsed_argv_len.saturating_sub(stripped.argv.len());
     let stripped_starts_var = if arg_offset <= parsed_starts_with_var.len() {
         &parsed_starts_with_var[arg_offset..]
@@ -15598,9 +15706,36 @@ fn classify_bash_segment_inner(
         && !stripped.stripped_wrapper
         && is_local_code_runtime(raw_cmd0_pre)
         && raw_argv0_full == raw_cmd0_pre;
+    // The same before any other local run (`DATA_FILE="$TMPDIR/v.json" npm start`), once its
+    // form says it is one ([`LOCAL_RUNS`], below).
+    let may_run_own_code = ctx.sandbox_verified
+        && !stripped.elevated
+        && !stripped.opaque
+        && (!stripped.stripped_wrapper || stripped.npm_exec)
+        && raw_argv0_full == raw_cmd0_pre;
+    let app_env: BTreeSet<String> = if may_run_own_code {
+        stripped
+            .env_assignments
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|k| {
+                // Every value the line gives the name: the shell keeps the last.
+                !is_harmless_env_var(k)
+                    && stripped
+                        .env_assignments
+                        .iter()
+                        .filter(|(n, _)| n == *k)
+                        .all(|(n, v)| is_app_env(matrix, ctx, n, v))
+            })
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let has_non_harmless_env = stripped.env_assignments.iter().any(|(k, v)| {
         !is_harmless_env_var(k)
             && !(runs_own_code && is_inert_runtime_env(k, v))
+            && !app_env.contains(k)
             && !is_safe_read_ifs_prefix(
                 raw_cmd0_pre,
                 raw_argv0_full,
@@ -15646,8 +15781,36 @@ fn classify_bash_segment_inner(
     // Structural rule A2: command words containing `/` or `\` outside trusted system bin dirs
     // (`./ls`, `src/ls`, `/tmp/ls`, `bin/rg`, `./git`) floor at `shell.run` (85) unless they are
     // an explicitly confirmed project test/preview command.
-    let untrusted_command_path = !raw_argv0_full.is_empty()
+    // The project's own wrapper of a listed tool (`./gradlew`, the map's `project_wrappers`)
+    // is a script of the run's, as `node x.js` runs one, read by its own forms.
+    // A shell running a script file (`bash scripts/x.sh`) is read the same way: the
+    // part-by-part pass opens a script whose body it reads whole, so one left here is a program
+    // the rules cannot read, as `./x.sh` is (owner's rule for #1100).
+    // A program the project built in this run (`target/debug/app`, `./a.out`) is the app
+    // running, as `cargo run` runs it: a local run, not a path the rules cannot read
+    // ([`super::built`]).
+    let built_program = !raw_argv0_full.is_empty()
         && !is_trusted_command_path(raw_argv0_full)
+        // The call's own folder: an `env -C` folder is read later, and a program there is not
+        // found here, so it stays a path the rules cannot read.
+        && match (
+            ctx.cwd.as_deref().or(ctx.run_root.as_deref()),
+            ctx.run_root.as_deref(),
+        ) {
+            (Some(cwd), Some(root)) => super::built::built_in_this_run(
+                raw_argv0_full,
+                cwd,
+                root,
+                ctx.scratch_root.as_deref(),
+                &ctx.inherited_env,
+            ),
+            _ => false,
+        };
+    let untrusted_command_path = ((!raw_argv0_full.is_empty()
+        && !is_trusted_command_path(raw_argv0_full)
+        && !CommandMap::builtin_ref().is_project_wrapper(raw_argv0_full)
+        && !built_program)
+        || shell_runs_script_file(&stripped.argv))
         && !is_confirmed_project_command;
 
     let raw_cmd0 = stripped
@@ -16082,7 +16245,7 @@ fn classify_bash_segment_inner(
         || peeled_git_unsafe
         || git_remote_disqualified
         || stripped.saw_nohup
-        // `npm exec` may run a binary of the project's own: only inside a verified sandbox.
+        // A launcher runs a binary of the project's own: only inside a verified sandbox.
         || (stripped.npm_exec && !eff_ctx.sandbox_verified);
 
     // H6: the secret scan reads every `curl`/`wget` part: where it goes, what it sends that
@@ -16112,7 +16275,7 @@ fn classify_bash_segment_inner(
     };
 
     let mut matched_in_phase_a = false;
-    let phase_a_base: Classification = if map.is_empty() {
+    let mut phase_a_base: Classification = if map.is_empty() {
         let mut fb = bash_fallback(
             matrix,
             eff_ctx,
@@ -16150,6 +16313,22 @@ fn classify_bash_segment_inner(
             let mut cls =
                 build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
             cls.matched_form_id = Some("project.test_command".to_owned());
+            cls
+        } else {
+            bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1)
+        }
+    } else if built_program {
+        if let Some(act) = matrix.action_by_id("shell.run.local") {
+            matched_in_phase_a = true;
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            // H6, as for any local run: outside a verified sandbox it asks like a script.
+            if !eff_ctx.sandbox_verified {
+                if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+                    cls.level = cls.level.max(floor);
+                }
+            }
+            cls.matched_form_id = Some("project.built_program".to_owned());
             cls
         } else {
             bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1)
@@ -16254,6 +16433,23 @@ fn classify_bash_segment_inner(
         }
     };
 
+    // An app's own setting is only its own in front of a local run: before anything else the
+    // command is read as with any other name.
+    let app_env_kept = LOCAL_RUNS.contains(&phase_a_base.action_id.as_str());
+    if !app_env.is_empty() && !app_env_kept && !runs_own_code && matched_in_phase_a {
+        matched_in_phase_a = false;
+        phase_a_base = bash_fallback(matrix, eff_ctx, resolver, stripped.elevated, true, 0, 1);
+        phase_a_base.command_shape = Some(build_command_shape(
+            argv,
+            raw_argv0_full,
+            false,
+            untrusted_command_path,
+            MapRejectionReason::StructuralDisqualifier,
+            &phase_a_base.action_id,
+            phase_a_base.level,
+        ));
+    }
+
     // =========================================================================
     // PHASE B: Strictly monotonic raise-only pass (NEVER lowers below Phase A).
     // =========================================================================
@@ -16319,6 +16515,7 @@ fn classify_bash_segment_inner(
         .filter(|(k, v)| {
             !is_safe_read_ifs_prefix(cmd0, raw_argv0_full, stripped.stripped_wrapper, k, v)
                 && !(runs_own_code && is_inert_runtime_env(k, v))
+                && !(app_env_kept && app_env.contains(k))
         })
         .cloned()
         .collect();
@@ -16327,8 +16524,8 @@ fn classify_bash_segment_inner(
     {
         consider(env_cls);
     }
-    // `npm exec --offline -- CMD` may run a binary of the project's own `node_modules/.bin`
-    // whatever `CMD` is named: the run's own code, so never less than a local run.
+    // A launcher runs a binary of the project's own `node_modules/.bin` whatever `CMD` is
+    // named: never less than a local run.
     if stripped.npm_exec {
         if let Some(act) = matrix.action_by_id("shell.run.local") {
             consider(build_classification(
@@ -21771,15 +21968,55 @@ fn infer_bash_facts(
             );
         }
     }
+    // `docker compose up` starts what the project's compose files say: read them, and the
+    // engine it talks to (owner's rule for #1100). Anything not read is the risky case.
     if matches!(cmd0, "docker" | "podman")
         && argv.get(1).map(String::as_str) == Some("compose")
         && argv.get(2).map(String::as_str) == Some("up")
     {
+        let read = cwd.map_or(super::compose::ComposeFacts::RISKY, |dir| {
+            super::compose::up_in(dir, ctx.home_dir.as_deref(), &ctx.inherited_env, |p| {
+                let resolved = resolve_logical_paths_ctx(p, Some(dir), ctx);
+                !resolved.is_empty()
+                    && resolved
+                        .iter()
+                        .all(|r| !r.unplaceable && infer_path_scope(r, ctx) == Some("run"))
+            })
+        });
         if !facts.contains_key("container.privileged") {
-            facts.set("container.privileged", "false");
+            facts.set(
+                "container.privileged",
+                if read.privileged { "true" } else { "false" },
+            );
         }
+        // A privileged service reaches the host as a mount outside the run does: both make it
+        // `container.run.host` (95), never a generic `shell.run` from a failed `when`.
         if !facts.contains_key("mounts.outside_project") {
-            facts.set("mounts.outside_project", "false");
+            facts.set(
+                "mounts.outside_project",
+                if read.outside || read.privileged {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+        }
+    }
+
+    // A local database client: where it connects and what its SQL or command does, from its
+    // words and the environment it inherits ([`super::db_clients`]). Unsettled facts stay
+    // unknown, so the matrix's worst case asks.
+    if super::db_clients::CLIENTS.contains(&cmd0) {
+        let (db_env, class) = super::db_clients::facts(cmd0, argv, &ctx.inherited_env, cmd_env);
+        if let Some(db_env) = db_env {
+            if !facts.contains_key("db.env") {
+                facts.set("db.env", db_env);
+            }
+        }
+        if let Some(class) = class {
+            if !facts.contains_key("sql.class") {
+                facts.set("sql.class", class);
+            }
         }
     }
 
@@ -24965,6 +25202,311 @@ mod tests {
             ])
             .with_preview_commands(vec![vec!["npm".into(), "run".into(), "dev".into()]])
             .with_log_fallbacks(false)
+    }
+
+    fn words(command: &str) -> Vec<String> {
+        command.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Only output flags of the program come off, and only before its subcommand; a flag that
+    /// points it elsewhere, or a value the table does not list, stops the peel.
+    #[test]
+    fn output_flags_come_off_and_nothing_else_does() {
+        for (command, peeled) in [
+            ("cargo -q test", "cargo test"),
+            ("cargo --color never -v build", "cargo build"),
+            ("cargo --color=always test", "cargo test"),
+            ("npm --loglevel warn test", "npm test"),
+            ("pnpm -s dev", "pnpm dev"),
+            ("pnpm --reporter=silent dev", "pnpm dev"),
+            ("docker --log-level warn compose up", "docker compose up"),
+            ("cargo --color purple test", "cargo --color purple test"),
+            (
+                "cargo --manifest-path x/Cargo.toml test",
+                "cargo --manifest-path x/Cargo.toml test",
+            ),
+            (
+                "docker -H ssh://prod compose up",
+                "docker -H ssh://prod compose up",
+            ),
+            ("pnpm --dir ../other dev", "pnpm --dir ../other dev"),
+            ("cargo test -q", "cargo test -q"),
+            ("./cargo -q test", "./cargo -q test"),
+            ("git -q status", "git -q status"),
+        ] {
+            assert_eq!(
+                drop_output_flags(words(command)),
+                words(peeled),
+                "{command}"
+            );
+        }
+    }
+
+    /// A launcher is peeled only when it never downloads: `npx` with `--no`, `--no-install` or
+    /// `--offline`, `pnpm exec`, `yarn exec`, `npm exec --offline --` (the command map's
+    /// `launchers`). Its program starts at the index returned.
+    #[test]
+    fn only_a_launcher_that_never_downloads_is_peeled() {
+        for (command, at) in [
+            ("npx --no vite", Some(2)),
+            ("npx --no-install -q jest --ci", Some(3)),
+            ("npx --offline vitest run", Some(2)),
+            ("pnpm exec vitest run", Some(2)),
+            ("yarn exec jest", Some(2)),
+            ("npm exec --offline -- vitest run", Some(4)),
+            ("npx vite", None),
+            ("npx --yes vite", None),
+            ("npx -y vite", None),
+            ("npx --no -p pkg vite", None),
+            ("npx --no @scope/pkg", None),
+            ("npx --no -- vite", Some(3)),
+            // The launcher's own output flags come off first: the same table the router reads.
+            ("pnpm -s exec vitest run", Some(3)),
+            ("pnpm --reporter=silent exec vitest", Some(3)),
+            ("npm --silent exec --offline -- vitest run", Some(5)),
+            ("npx --no vite@5", None),
+            ("npm exec --offline --yes -- vite", None),
+            ("pnpm --dir ../x exec vitest", None),
+            ("pnpm dlx vite", None),
+            ("yarn dlx vite", None),
+            ("npm exec vite", None),
+            ("npm exec --offline vite", None),
+            ("bunx vite", None),
+            ("./npx --no vite", None),
+            // Windows program files are the same launchers (`launcher_suffixes`).
+            ("npx.cmd --no vite", Some(2)),
+            ("NPX.EXE --no-install vite", Some(2)),
+            ("pnpm.cmd exec vitest run", Some(2)),
+            ("npx.cmd vite", None),
+            ("bunx.exe vite", None),
+        ] {
+            assert_eq!(launcher_args(&words(command), 0), at, "{command}");
+        }
+    }
+
+    /// Peeling never lowers a call: a package `npx` may download is as high as before.
+    #[test]
+    fn peeling_never_lowers_a_download() {
+        let ctx = test_ctx();
+        let level = |command: &str| {
+            let call = ToolCall::Bash {
+                command: command.into(),
+            };
+            classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+            .level
+        };
+        for command in ["npx evil-pkg", "npx -y evil-pkg", "npx --no evil-pkg@1.0"] {
+            assert_eq!(level(command), 101, "{command}");
+        }
+    }
+
+    /// A Bazel target (`//...`, `//src:app`) is a label, not a path: on Windows a word that
+    /// starts `//` is also a network path, which would make an everyday build ask. The build and
+    /// the test are local runs (their forms) on every OS.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_bazel_target_is_a_label_on_every_os() {
+        let root = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(root.path()).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dropped: Vec<_> = CommandMap::builtin_ref()
+            .dropped_forms()
+            .iter()
+            .filter_map(|d| d.form_id.as_deref())
+            .filter(|id| id.starts_with("bazel"))
+            .collect();
+        assert!(dropped.is_empty(), "dropped at load: {dropped:?}");
+        for (i, command) in [
+            "bazel build //...",
+            "bazel test //...",
+            "bazel build //src:app",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ctx = MatchContext::for_run(&root)
+                .with_scratch_root(scratch.path())
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+                .with_log_fallbacks(false);
+            let call = ToolCall::Bash {
+                command: command.into(),
+            };
+            let cls = classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            assert_eq!(
+                cls.action_id, "shell.run.local",
+                "case {i}: {} {} {:?}",
+                cls.action_id, cls.level, cls.matched_by
+            );
+        }
+    }
+
+    /// A program the project built in this run, run by its path, is a local run (the app
+    /// running, as `cargo run` runs it); an untracked binary that is not in a build folder, one
+    /// git tracks, or a script there, is a path the rules cannot read.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_program_built_in_this_run_is_a_local_run() {
+        let root = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(root.path()).unwrap();
+        // A project git tracks files in: with no index at all, what git tracks is unknown,
+        // and unknown counts as tracked.
+        std::fs::write(root.join("README.md"), "x\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "README.md"][..]] {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/app"), b"\x7fELF....").unwrap();
+        std::fs::write(root.join("tool"), b"\x7fELF....").unwrap();
+        let classify = |command: &str| {
+            let ctx = MatchContext::for_run(&root)
+                .with_scratch_root(scratch.path())
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+                .with_sandbox_verified(true)
+                .with_log_fallbacks(false);
+            let call = ToolCall::Bash {
+                command: command.into(),
+            };
+            classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+        };
+        for (i, command) in ["target/debug/app", "./target/debug/app --port 8080"]
+            .into_iter()
+            .enumerate()
+        {
+            let cls = classify(command);
+            assert_eq!(cls.action_id, "shell.run.local", "case {i}");
+            assert!(cls.level < 75, "case {i}: {}", cls.level);
+        }
+        let cls = classify("./tool");
+        assert_ne!(cls.action_id, "shell.run.local");
+        assert!(cls.level >= 85, "{}", cls.level);
+    }
+
+    /// A local build and a plain local `docker compose up` run the way they did in v0.1.70,
+    /// sandbox or not (owner: running apps never asks at the default dial). Only what reading
+    /// shows to go further asks without a sandbox: a privileged service, a mount outside the
+    /// run, an archive export that can upload, or Apple's upload tools.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_local_build_and_a_plain_compose_file_run_without_a_sandbox() {
+        let level = |files: &[(&str, &str)], command: &str, verified: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            for (file, text) in files {
+                std::fs::write(tmp.path().join(file), text).unwrap();
+            }
+            let ctx = MatchContext::for_run(tmp.path())
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+                .with_sandbox_verified(verified)
+                .with_log_fallbacks(false);
+            let call = ToolCall::Bash {
+                command: command.into(),
+            };
+            classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+            .level
+        };
+        let plain = [("compose.yaml", "services:\n  web:\n    image: nginx\n")];
+        for (i, command) in [
+            "xcodebuild build",
+            "xcodebuild -scheme App -destination platform=macOS test",
+            "docker compose up",
+            "docker compose up -d --build web",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outside = level(&plain, command, false);
+            assert!(outside < 75, "case {i} outside the sandbox: {outside}");
+            assert_eq!(outside, level(&plain, command, true), "case {i}");
+        }
+        for (i, (files, command)) in [
+            (
+                &[(
+                    "compose.yaml",
+                    "services:\n  web:\n    image: x\n    privileged: true\n",
+                )][..],
+                "docker compose up",
+            ),
+            (
+                &[(
+                    "compose.yaml",
+                    "services:\n  web:\n    image: x\n    volumes: [\"/:/host\"]\n",
+                )][..],
+                "docker compose up",
+            ),
+            (&[][..], "docker compose up"),
+            (
+                &plain[..],
+                "xcodebuild -exportArchive -archivePath App.xcarchive",
+            ),
+            (&plain[..], "xcodebuild -scheme App archive"),
+            (&plain[..], "xcrun altool --upload-app -f App.ipa"),
+            (&plain[..], "xcrun notarytool submit App.zip"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let asks = level(files, command, false);
+            assert!(asks > 75, "case {i}: {asks}");
+        }
+        // A compose file reading shows to reach the host is `container.run.host` (95), never
+        // the generic `shell.run` a failed `when` would leave.
+        for (i, text) in [
+            "services:\n  web:\n    image: x\n    privileged: true\n",
+            "services:\n  web:\n    image: x\n    volumes: [\"/:/host\"]\n",
+            "services: [web\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("compose.yaml"), text).unwrap();
+            let ctx = MatchContext::for_run(tmp.path())
+                .with_inherited_env(crate::matrix::InheritedEnv::empty_known())
+                .with_sandbox_verified(true)
+                .with_log_fallbacks(false);
+            let call = ToolCall::Bash {
+                command: "docker compose up -d".into(),
+            };
+            let cls = classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &call,
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            assert_eq!(cls.action_id, "container.run.host", "case {i}");
+        }
     }
 
     /// A name with a hidden direction mark (U+202E) is a plain name in the run, on every OS:

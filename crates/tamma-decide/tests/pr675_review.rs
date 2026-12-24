@@ -11,6 +11,7 @@
 #[path = "support/gridcalc_v0154.rs"]
 mod gridcalc;
 use gridcalc::{layout, Layout};
+use tamma_decide::matrix::command_map::UNTRUSTED_PATH;
 use tamma_decide::matrix::Classification;
 
 fn parts(c: &Classification) -> Vec<String> {
@@ -45,6 +46,9 @@ fn wrong(l: &Layout, lines: &[&str], ask: bool) -> Vec<String> {
 #[test]
 fn a_shell_option_after_the_script_is_no_syntax_check() {
     let l = checkout();
+    // Scripts are read by their body (#1100): one that writes, so running it is never the
+    // read a syntax check is.
+    std::fs::write(l.wt.join("scripts/check.sh"), "touch built.txt\n").unwrap();
     for sh in ["sh", "bash", "zsh", "dash"] {
         let c = l.classify(&format!("{sh} scripts/check.sh -n"), true);
         let run = l.classify(&format!("{sh} scripts/check.sh"), true);
@@ -168,4 +172,61 @@ fn an_export_a_loader_runtime_or_tool_reads_is_no_read() {
         true,
     );
     assert!(w.is_empty(), "{w:#?}");
+}
+
+/// A dependency's program is never read by its body or its name: a harmless `echo` or a test
+/// runner's `#!` line in `node_modules`, `.venv` or `vendor/bundle` (at any depth) says nothing
+/// of what runs next. A script that stands for nothing (only a `#!` line) is not read as the `:`
+/// an empty script is. Each call keeps the file as written, never a read or a test run; the
+/// router then puts it to the person (`local_run_tests`).
+#[test]
+fn a_dependency_s_program_or_an_empty_script_is_never_read() {
+    let l = checkout();
+    for (path, body) in [
+        ("node_modules/.bin/echoer", "#!/bin/sh\necho ok\n"),
+        (
+            "node_modules/.bin/vitest",
+            "#!/usr/bin/env node\nimport('../vitest/vitest.mjs')\n",
+        ),
+        (
+            ".venv/bin/pytest",
+            "#!/usr/bin/env python3\nimport pytest\n",
+        ),
+        ("vendor/bundle/ruby/bin/rake", "#!/bin/sh\necho ok\n"),
+        ("packages/a/node_modules/.bin/tool", "#!/bin/sh\necho ok\n"),
+        ("scripts/empty", "#!/bin/sh\n"),
+    ] {
+        let full = l.wt.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, body).unwrap();
+    }
+    for (i, (line, file)) in [
+        ("./node_modules/.bin/echoer", "node_modules/.bin/echoer"),
+        ("sh node_modules/.bin/echoer", "node_modules/.bin/echoer"),
+        ("node_modules/.bin/vitest run", "node_modules/.bin/vitest"),
+        (".venv/bin/pytest -q", ".venv/bin/pytest"),
+        ("vendor/bundle/ruby/bin/rake", "vendor/bundle/ruby/bin/rake"),
+        (
+            "packages/a/node_modules/.bin/tool",
+            "packages/a/node_modules/.bin/tool",
+        ),
+        ("./scripts/empty", "scripts/empty"),
+        ("sh scripts/empty", "scripts/empty"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = l.classify(line, true);
+        let p = parts(&c);
+        // Each part is the file as written (or the matcher's name for a path it cannot read),
+        // never a command out of the body (`echo ok`, `:`).
+        assert!(
+            !p.is_empty()
+                && p.iter()
+                    .all(|t| t.contains(file) || t.starts_with(&format!("{UNTRUSTED_PATH}:"))),
+            "case {i}: {p:?}"
+        );
+        assert!(!c.action_id.starts_with("fs.read"), "case {i}: {p:?}");
+        assert_ne!(c.action_id, "test.run", "case {i}: {p:?}");
+    }
 }

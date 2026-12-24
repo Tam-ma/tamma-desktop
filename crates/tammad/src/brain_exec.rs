@@ -451,6 +451,15 @@ impl DaemonExecutor {
         Some(self.worktree.get_or_init(|| path).clone())
     }
 
+    /// When only the person or Tamma wrote the run's dependency folders.
+    fn deps_installed(&self) -> (Option<u64>, Vec<(u64, u64)>) {
+        self.workflows
+            .upgrade()
+            .zip(self.workflow.as_ref())
+            .map(|(w, run)| w.run_deps_installed(&run.workflow_id))
+            .unwrap_or_default()
+    }
+
     fn root(&self) -> Option<PathBuf> {
         let path = self
             .worktree
@@ -717,6 +726,7 @@ Return a JSON object with:
         // the name the Brain sent.
         let routed = role.canonical().as_str();
         let step_scope = StepToolScope::from_permissions(&permissions);
+        let (deps_installed_by_ms, deps_installs_ms) = self.deps_installed();
         let spec = TurnSpec {
             stage_id: Some(d.stage_id.clone()),
             place: tamma_providers::hub::TurnPlace {
@@ -731,6 +741,8 @@ Return a JSON object with:
             // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
+                deps_installed_by_ms,
+                deps_installs_ms,
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd.clone()),
@@ -3139,6 +3151,7 @@ Return a JSON object with:
         let mut workflow_id = format!("brain-{}-s{}-seat-{}", ctx.run_id, d.step_seq, seat_index);
         workflow_id.truncate(128);
         let step_scope = StepToolScope::from_permissions(&permissions);
+        let (deps_installed_by_ms, deps_installs_ms) = self.deps_installed();
         let spec = TurnSpec {
             stage_id: Some(d.stage_id.clone()),
             place: tamma_providers::hub::TurnPlace {
@@ -3151,6 +3164,8 @@ Return a JSON object with:
             required_session: None,
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
+                deps_installed_by_ms,
+                deps_installs_ms,
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd),
@@ -5540,6 +5555,25 @@ fn decide_outside_allowlist_call(
                     Some(tamma_decide::decision::ALWAYS_HUMAN),
                     OUT_OF_TIME_HOLD_TITLE,
                 )
+            } else if when_fact_unsettled(&classified) {
+                // A form matched but a `when` fact of its action did not hold: the rules could
+                // not settle what the call does, so it is not out of the step's bounds either.
+                // The person sees the command and answers; nothing refuses it here. A step
+                // scope refusal named the generic fallback, not the call, so it is set aside
+                // when the call is that one part.
+                if classified.action.parts.len() <= 1 {
+                    hard_refusal = None;
+                }
+                summary = Some(shell_card_summary_from_value(
+                    &canonical.input["command"],
+                    &winning.action_id,
+                    &classify_policy.commands,
+                ));
+                (
+                    winning.action_id,
+                    Some(tamma_decide::decision::ALWAYS_HUMAN),
+                    UNSETTLED_HOLD_TITLE,
+                )
             } else {
                 call_out_of_time = out_of_time;
                 hard_refusal = Some(held_refusal_message(
@@ -6220,15 +6254,6 @@ fn escape_invisible(text: &str) -> String {
     out
 }
 
-/// A command with secret-shaped values, personal details and local paths hidden, as history
-/// text hides them, but read from the command as the shell gets it: nothing is stripped first,
-/// so a control character inside a secret cannot split it past the redactor.
-fn redact_command(command: &str) -> String {
-    let redacted = tamma_core::redact::redact(command);
-    let personal = tamma_core::redact::redact_personal(&redacted);
-    tamma_core::redact::redact_local_paths(&personal).into_owned()
-}
-
 /// `text` with each run of spaces and tabs as one space and each run of line breaks as one,
 /// so padding never pushes part of a command out of the person's view. Only ASCII spaces,
 /// tabs and line breaks are left to collapse ([`escape_invisible`] wrote every other).
@@ -6475,7 +6500,11 @@ fn shell_card_summary_from_value(
     confirmed: &[Vec<String>],
 ) -> CardText {
     let local_fmt = format_command_value(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
-    let shared_fmt = format_command_value(command, redact_command, MAX_GATE_COMMAND_CHARS);
+    let shared_fmt = format_command_value(
+        command,
+        tamma_core::redact::redact_command,
+        MAX_GATE_COMMAND_CHARS,
+    );
     CardText {
         local: card_text(
             &local_fmt,
@@ -6488,7 +6517,7 @@ fn shell_card_summary_from_value(
             &shared_fmt,
             action,
             confirmed,
-            redact_command,
+            tamma_core::redact::redact_command,
             "Values that look like secrets, personal details or local folders are hidden.",
         ),
         command_local: local_fmt.display,
@@ -6511,7 +6540,11 @@ fn redact_secrets(command: &str) -> String {
 /// [`FormattedCommand`] so their truncation counts never contradict each other.
 fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> CardText {
     let local_fmt = format_command_display(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
-    let shared_fmt = format_command_display(command, redact_command, MAX_GATE_COMMAND_CHARS);
+    let shared_fmt = format_command_display(
+        command,
+        tamma_core::redact::redact_command,
+        MAX_GATE_COMMAND_CHARS,
+    );
     CardText {
         local: card_text(
             &local_fmt,
@@ -6524,7 +6557,7 @@ fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) ->
             &shared_fmt,
             action,
             confirmed,
-            redact_command,
+            tamma_core::redact::redact_command,
             "Values that look like secrets, personal details or local folders are hidden.",
         ),
         command_local: local_fmt.display,
@@ -6756,6 +6789,23 @@ fn should_retry(
 /// shell commands are always refused as out of time on read-only steps. The other floors (a
 /// secret, a rule, the floor, a refused entry, a changed check) already make the refusal not
 /// time's. Both paths ask this.
+/// The title of a step's command held because the rules could not settle what it does.
+const UNSETTLED_HOLD_TITLE: &str = "Run this command? Tamma could not tell what it reaches.";
+
+/// Whether the rules matched a form for a part of the call but could not settle a `when` fact
+/// of its action ([`tamma_decide::matrix::command_map::WHEN_FACT_FAILED`]), and nothing in it
+/// is refused or reaches a secret: such a call is the person's, never a refusal as out of the
+/// step's bounds.
+fn when_fact_unsettled(decision: &tamma_decide::decision::DecisionRequest) -> bool {
+    decision
+        .action
+        .parts
+        .iter()
+        .any(|p| p.reason == tamma_decide::matrix::command_map::WHEN_FACT_FAILED)
+        && !decision.action.all_entries().any(|e| e.refused)
+        && !action_has_secret(&decision.action)
+}
+
 fn may_put_to_person(step_allows_writes: bool, request: &ApprovalRequest) -> bool {
     step_allows_writes || tamma_providers::driver::reads_files_only(request)
 }
@@ -6807,7 +6857,11 @@ fn file_tool_target(tool: &str, input: &serde_json::Value) -> Option<String> {
 fn file_tool_card(tool: &str, input: &serde_json::Value) -> Option<CardText> {
     let target = file_tool_target(tool, input)?;
     let local_fmt = format_command_display(&target, redact_secrets, MAX_CARD_COMMAND_CHARS);
-    let shared_fmt = format_command_display(&target, redact_command, MAX_GATE_COMMAND_CHARS);
+    let shared_fmt = format_command_display(
+        &target,
+        tamma_core::redact::redact_command,
+        MAX_GATE_COMMAND_CHARS,
+    );
     Some(CardText {
         local: file_tool_card_text(
             tool,

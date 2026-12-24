@@ -59,6 +59,26 @@ const MAX_DEPTH: usize = 8;
 pub(crate) const MAX_NESTING: usize = 64;
 /// More parts than this is left to the whole-command path and its own caps.
 const MAX_PARTS: usize = 256;
+/// The largest script file whose body is read as the command ([`State::script_body`]).
+const MAX_SCRIPT_BYTES: u64 = 64 * 1024;
+/// Most script files read inside one another while one body is tried
+/// ([`State::script_body`]): a script that runs itself stops here.
+const MAX_SCRIPT_TRIALS: usize = 4;
+
+thread_local! {
+    /// How many script bodies are being tried on this thread, one inside another.
+    static SCRIPT_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with no script file read as its body ([`State::script_body`],
+/// [`State::interpreted`]): for a caller that reads each script itself, with its own bounds
+/// and record of what it read (`hook_commands`), and wants each command as written.
+pub(crate) fn without_script_files<T>(f: impl FnOnce() -> T) -> T {
+    let kept = SCRIPT_TRIALS.with(|t| t.replace(MAX_SCRIPT_TRIALS));
+    let out = f();
+    SCRIPT_TRIALS.with(|t| t.set(kept));
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
@@ -617,6 +637,7 @@ fn new_state(
         status_assigned: false,
         scratch: scratch.map(shell_spelling),
         cwd: cwd.map(shell_spelling),
+        start: cwd.map(shell_spelling),
         oldpwd: None,
         first_sure_cd: None,
         nested_shell: false,
@@ -644,6 +665,7 @@ fn new_state(
         listing_slot: ListingSlot::None,
         fns: BTreeMap::new(),
         calling: Vec::new(),
+        positional: None,
         dry: false,
         why: None,
         dynamic: None,
@@ -3529,6 +3551,9 @@ struct State {
     status_assigned: bool,
     scratch: Option<String>,
     cwd: Option<String>,
+    /// The folder the call starts in (the run's), which no `cd` changes: a script is read by
+    /// its body only inside it ([`file_within`]).
+    start: Option<String>,
     /// `$OLDPWD` while it is known: the folder a sure `cd` (see `sure_cd`) left, until anything
     /// else may change directory or the script sets `OLDPWD`. `cd -` goes back there.
     oldpwd: Option<String>,
@@ -3603,6 +3628,10 @@ struct State {
     fns: BTreeMap<String, (Vec<Tok>, bool)>,
     /// The functions being run now, so a function that calls itself is read once.
     calling: Vec<String>,
+    /// The words a script read by its body was run with, while that body is read and nothing
+    /// in it may change them (`script_positionals`): `$1`…`$9` and `"$@"` are those words.
+    /// `None` anywhere else (the agent's own line, a function, a `-c` script).
+    positional: Option<Vec<String>>,
     /// Set while a loop is read once ahead of its real reading ([`State::unbind_loop`]).
     dry: bool,
     /// Why the pass stopped, when it knows.
@@ -4147,10 +4176,13 @@ impl State {
                         i += 2;
                         continue;
                     }
-                    // Positional and special parameters (`$1`, `$@`, `$*`, `$0`, `$-`): not
-                    // known here.
+                    // Positional and special parameters (`$1`, `$@`, `$*`, `$0`, `$-`): known
+                    // only in a script's body read with the words it was run with.
                     if n.is_ascii_digit() || matches!(n, b'@' | b'*' | b'-') {
-                        push_unread(&mut out, in_double, b.get(i + 2));
+                        match self.positional_text(n, in_double, word) {
+                            Some(text) => out.push_str(&text),
+                            None => push_unread(&mut out, in_double, b.get(i + 2)),
+                        }
                         i += 2;
                         continue;
                     }
@@ -4871,7 +4903,162 @@ impl State {
         Some(())
     }
 
+    /// `$N` (`n` its byte) as written back in a script's body read with the words it was run
+    /// with (`State::positional`): `$1`…`$9` as the word (an unset one empty, but never an
+    /// empty word dropped outside quotes), and a whole word `"$@"` as each word in its own
+    /// quotes, where words are split. `None` (not known here) for `$0`, `$*`, `$-`, `"$@"` with
+    /// no words or inside a longer word, and outside such a body.
+    fn positional_text(&self, n: u8, in_double: bool, word: &str) -> Option<String> {
+        let args = self.positional.as_ref()?;
+        match n {
+            b'1'..=b'9' => {
+                let v = args.get(usize::from(n - b'1')).cloned().unwrap_or_default();
+                substitute(&Value::Literal(v), in_double)
+            }
+            b'@' if in_double
+                && word == "\"$@\""
+                && self.split_words
+                && !self.ifs_changed
+                && !args.is_empty() =>
+            {
+                let words = args
+                    .iter()
+                    .map(|a| substitute(&Value::Literal(a.clone()), true))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(words.join(&format!("\"{WORD_BREAK}\"")))
+            }
+            _ => None,
+        }
+    }
+
     /// Flattens a substitution or inner script into the parts list, as code that may not run.
+    /// The body of a shell script file `program` runs (`bash -e scripts/x.sh a`, `./x.sh`),
+    /// when this pass reads it whole: a file in the folder the call runs in (a relative path,
+    /// never through `..`), at most [`MAX_SCRIPT_BYTES`], text, and, run by its path, with a
+    /// shell's `#!` line. `None` for anything else, or a body this pass cannot read: the call
+    /// then stays as written. The project's Gradle wrapper is read by its own forms.
+    fn script_body(
+        &self,
+        program: &str,
+        is_shell: bool,
+        args: &[&str],
+        depth: usize,
+    ) -> Option<String> {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        let file = if is_shell {
+            // Only option clusters that change no input come before the file (`-e`, `-eux`);
+            // `-c`, `-n`, `-s`, `-i`, `-o`, long options and `+` options are not a script run.
+            let mut file = None;
+            for w in args {
+                let w = literal(w)?;
+                if w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b))
+                {
+                    continue;
+                }
+                file = Some(w);
+                break;
+            }
+            file?
+        } else {
+            if !program.contains('/')
+                || super::CommandMap::builtin_ref().is_project_wrapper(program)
+            {
+                return None;
+            }
+            program.to_owned()
+        };
+        if file.is_empty()
+            || file.starts_with(['/', '-', '+', '~', '\\'])
+            || file.split('/').any(|seg| seg == "..")
+        {
+            return None;
+        }
+        let cwd = self.cwd.as_deref()?;
+        let path = file_within(Path::new(self.start.as_deref()?), Path::new(cwd), &file)?;
+        let meta = super::host_disk::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
+            return None;
+        }
+        let body = lf_body(super::host_disk::read_to_string(&path).ok()?)?;
+        if body.contains('\0') || (!is_shell && !shell_shebang(body.lines().next().unwrap_or(""))) {
+            return None;
+        }
+        let trials = SCRIPT_TRIALS.with(std::cell::Cell::get);
+        if trials >= MAX_SCRIPT_TRIALS {
+            return None;
+        }
+        let scratch = self.scratch.as_deref().map(Path::new);
+        SCRIPT_TRIALS.with(|t| t.set(trials + 1));
+        // A body with no command in it is not read as one that does nothing: a script that
+        // stands for nothing is not the run's own work (`node_modules/.bin/x` that is only a
+        // `#!` line), and stays a path the rules cannot read. The reader writes an empty
+        // script as `:` ([`State::read_all`]), so a body of only `:` parts runs nothing.
+        let read = matches!(
+            split_from(&body, scratch, Some(Path::new(cwd)), None, &self.env),
+            Split::Parts(flat) if flat.parts.iter().any(|p| p.text.trim() != ":")
+        );
+        SCRIPT_TRIALS.with(|t| t.set(trials));
+        read.then_some(body)
+    }
+
+    /// The command a script of another language run by its path stands for, read from its
+    /// `#!` line ([`interpreter_of`]): a file in the folder the call runs in (a relative path,
+    /// never through `..`), at most [`MAX_SCRIPT_BYTES`], text. Named as a program that only runs
+    /// code (every form of it a local run, a server or a test: `vitest`, `pytest`, `rails`), it
+    /// is that program with the same words; otherwise its interpreter runs the file (`node`,
+    /// `python3`). `None` for anything else: the call stays as written and asks.
+    fn interpreted(&self, program: &str, args: &[&str]) -> Option<String> {
+        if SCRIPT_TRIALS.with(std::cell::Cell::get) >= MAX_SCRIPT_TRIALS {
+            return None;
+        }
+        if !program.contains('/')
+            || program.starts_with(['/', '-', '+', '~', '\\'])
+            || program.split('/').any(|seg| seg == "..")
+            || super::CommandMap::builtin_ref().is_project_wrapper(program)
+        {
+            return None;
+        }
+        let cwd = self.cwd.as_deref()?;
+        let path = file_within(Path::new(self.start.as_deref()?), Path::new(cwd), program)?;
+        let meta = super::host_disk::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
+            return None;
+        }
+        let body = super::host_disk::read_to_string(&path).ok()?;
+        if body.contains('\0') {
+            return None;
+        }
+        let interpreter = interpreter_of(body.lines().next().unwrap_or(""), Path::new(cwd))?;
+        let args = args
+            .iter()
+            .map(|w| literal(w))
+            .collect::<Option<Vec<_>>>()?;
+        let map = super::CommandMap::builtin_ref();
+        let name = program.rsplit('/').next().unwrap_or(program);
+        let runs_code_only = |cmd: &str| {
+            // Every form runs code (or prints the version), and one does: never a reader
+            // (`which`, `cat`) that a script of the same name would pass for.
+            let runs = |a: &str| matches!(a, "shell.run.local" | "process.server" | "test.run");
+            map.forms_for(cmd).is_some_and(|forms| {
+                forms
+                    .iter()
+                    .all(|f| runs(&f.action_id) || f.action_id == "fs.read.toolchain")
+                    && forms.iter().any(|f| runs(&f.action_id))
+            })
+        };
+        let mut words = if runs_code_only(name) {
+            vec![name.to_owned()]
+        } else if map.forms_for(&interpreter).is_some() {
+            vec![interpreter, program.to_owned()]
+        } else {
+            return None;
+        };
+        words.extend(args);
+        Some(words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" "))
+    }
+
     fn inner(&mut self, script: &str, depth: usize, parts: &mut Vec<Part>) -> Option<()> {
         let script = join_continuations(script);
         let toks = match lex_checked(&script) {
@@ -5202,7 +5389,10 @@ impl State {
                 if !self.calling.contains(&program) {
                     self.calling.push(program.clone());
                     self.cond += 1;
+                    // A function has its own `$1`…: the call's words, not the script's.
+                    let outer = self.positional.take();
                     let r = self.seq(&body, depth + 1, parts);
+                    self.positional = outer;
                     self.cond -= 1;
                     self.calling.pop();
                     r?;
@@ -5275,7 +5465,49 @@ impl State {
         if is_shell && bare && heredocs.is_empty() {
             if let Some(script) = literal_c_script(&words[1..]) {
                 self.nested_shell = true;
-                return self.inner(&script, depth, parts);
+                // `sh -c SCRIPT a b` has its own `$0`, `$1`…
+                let outer = self.positional.take();
+                let r = self.inner(&script, depth, parts);
+                self.positional = outer;
+                return r;
+            }
+        }
+        // A shell script file of the run's, run by a shell (`bash scripts/x.sh`) or by its path
+        // (`./x.sh`): its body is the command, as a `-c` script is, when this pass reads the
+        // body whole. Only output that goes nowhere may be redirected (`2>&1`, `>/dev/null`):
+        // a file the script's output goes to is not one of its body's parts. A script whose
+        // body is not read stays as written, and the router puts it to the person.
+        // A prefix only the run's own code reads (`DEBUG_RETRIES=1 sh x.sh`) changes no program
+        // the body runs (`env_name_is_inert`); its value is not bound.
+        let quiet = assigns
+            .iter()
+            .all(|(n, _)| super::command_map::env_name_is_inert(n))
+            && here_strings.is_empty()
+            && heredocs.is_empty()
+            && redirs
+                .iter()
+                .all(|(_, target)| target.as_deref().is_none_or(|t| t == "/dev/null"));
+        if quiet {
+            if let Some(body) = self.script_body(&program, is_shell, &words[1..], depth) {
+                self.nested_shell = true;
+                for (n, _) in &assigns {
+                    self.overrides(n);
+                    self.vars.remove(n);
+                }
+                let positional = script_positionals(is_shell, &words[1..], &body);
+                let outer = std::mem::replace(&mut self.positional, positional);
+                let r = self.inner(&body, depth, parts);
+                self.positional = outer;
+                return r;
+            }
+            // A script of another language run by its path, with a `#!` line the rules read: the
+            // program it is (`node_modules/.bin/vitest run` is `vitest run`), or its
+            // interpreter running it (`scripts/build.py` is `python3 scripts/build.py`).
+            if !is_shell && depth < MAX_DEPTH {
+                if let Some(command) = self.interpreted(&program, &words[1..]) {
+                    self.nested_shell = true;
+                    return self.inner(&command, depth, parts);
+                }
             }
         }
         // `eval` of literal words runs those words joined by spaces, like `bash -c`.
@@ -5547,6 +5779,14 @@ impl State {
         // Every name these may set stops holding a known value (an option word unbinds
         // nothing that was bound).
         for w in &words[idx + 1..] {
+            // `export RUN_ID=$(uuidgen)`: a plain name whose value is not known sets that name
+            // only, when nothing in the value can set another (`${X:=…}`, `$((X=1))`).
+            if let Some(n) = literal(w).is_none().then(|| assigned_name(w)).flatten() {
+                self.overrides(n);
+                self.vars.remove(n);
+                self.fns.remove(n);
+                continue;
+            }
             let Some(l) = literal(w) else {
                 self.forget_all();
                 return;
@@ -5580,6 +5820,14 @@ impl State {
         self.oldpwd = None;
         self.cdpath = true;
     }
+}
+
+/// The name a setter's word `NAME=VALUE` sets when `NAME` is plain and `VALUE`, not known here,
+/// cannot set another name: no `${…}` (`${X:=v}` assigns `X`) and no arithmetic (`$((X=1))`,
+/// `$[X=1]`).
+fn assigned_name(word: &str) -> Option<&str> {
+    let (name, value) = word.split_once('=')?;
+    (is_name(name) && !["${", "$((", "$["].iter().any(|s| value.contains(s))).then_some(name)
 }
 
 /// Whether `words[n]` is the program text of `node`, `python`, `python3` or `perl` inline
@@ -5754,6 +6002,58 @@ pub(crate) const PROCESS_PIPE: &str = "/dev/fd/tamma-process-pipe";
 /// for a process substitution's pipe, whatever its spelling.
 pub(crate) fn spells_process_pipe(command: &str) -> bool {
     command.contains("tamma-process-pipe")
+}
+
+/// `body` with Windows line ends (`\r\n`, a checkout with `core.autocrlf`) read as the line
+/// ends they stand for, so `set -e\r\n` is `set -e`. `None` for a `\r` anywhere else: the
+/// shell reads that as part of a word, and the body is not read.
+fn lf_body(body: String) -> Option<String> {
+    if !body.contains('\r') {
+        return Some(body);
+    }
+    let lf = body.replace("\r\n", "\n");
+    (!lf.contains('\r')).then_some(lf)
+}
+
+/// The words a script read by its body runs with, `$1` first: the words after the file for a
+/// shell (`sh -e x.sh a b`), after the program for a script run by its path. `None` when one
+/// is not a literal, or the body may change them or read them another way: `shift`,
+/// `getopts`, `set` with anything but shell options (`set -- a`), `eval`, `source` or `.`.
+fn script_positionals(is_shell: bool, args: &[&str], body: &str) -> Option<Vec<String>> {
+    let mut rest = args;
+    if is_shell {
+        let at = args.iter().position(|w| {
+            !(w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b)))
+        })?;
+        rest = &args[at + 1..];
+    }
+    let words = rest
+        .iter()
+        .map(|w| literal(w))
+        .collect::<Option<Vec<_>>>()?;
+    let commands = body.split(|c: char| "\n;&|(){}`'\"".contains(c));
+    let keeps = commands.map(str::split_whitespace).all(|mut cmd| {
+        let mut ok = true;
+        while let Some(w) = cmd.next() {
+            match w {
+                "shift" | "getopts" | "eval" | "source" | "." => ok = false,
+                "set" => {
+                    ok &= cmd.by_ref().all(|o| {
+                        (o.len() > 1
+                            && o.starts_with('-')
+                            && o[1..].bytes().all(|b| b"euxEo".contains(&b)))
+                            || matches!(
+                                o,
+                                "errexit" | "nounset" | "pipefail" | "xtrace" | "errtrace"
+                            )
+                    });
+                }
+                _ => {}
+            }
+        }
+        ok
+    });
+    keeps.then_some(words)
 }
 
 /// Appends [`UNREAD_VALUE`], keeping a following name character out of the variable's name.
@@ -6079,6 +6379,92 @@ pub(crate) fn c_script_operand<T: AsRef<str>>(
 
 /// The script of `-c SCRIPT` when every option before it is a plain flag cluster (`-c`, `-lc`,
 /// `-ec`, `-xc`, `-euc`) and the script is a literal word.
+/// Whether `line` is a `#!` line that runs a POSIX-family shell (`#!/bin/sh`,
+/// `#!/usr/bin/env bash`, `#!/bin/bash -eu`): its interpreter, then only option clusters of
+/// `e`, `u`, `x` and `v`.
+fn shell_shebang(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("#!") else {
+        return false;
+    };
+    let mut words = rest.split_whitespace();
+    let shells = ["sh", "bash", "zsh", "dash"];
+    let interpreter = match words.next() {
+        Some("/usr/bin/env") => words.next(),
+        Some(path) => [
+            "/bin/",
+            "/usr/bin/",
+            "/usr/local/bin/",
+            "/opt/homebrew/bin/",
+        ]
+        .iter()
+        .find_map(|dir| path.strip_prefix(dir)),
+        None => None,
+    };
+    interpreter.is_some_and(|name| shells.contains(&name))
+        && words.all(|w| {
+            w.len() > 1 && w.starts_with('-') && w[1..].bytes().all(|b| b"euxv".contains(&b))
+        })
+}
+
+/// The file `rel` names under `cwd`, as it resolves through every link, when that is inside
+/// `start`, the folder the call starts in: a script linked out of the folder
+/// (`scripts/check.sh` -> `/tmp/x.sh`), or one in a folder a `cd` entered outside it (the
+/// project's original checkout), is not read as one of the run's own, and stays a path the
+/// rules cannot read. Nor is a file in one of the command map's dependency folders
+/// (`node_modules/.bin/vitest`, however it is reached): it is the dependency's, and what it
+/// does is never read here. It runs without a question only as the installed program of a
+/// declared dependency, unchanged ([`super::dep_bin`]).
+fn file_within(start: &Path, cwd: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    let base = super::host_disk::canonicalize(start).ok()?;
+    let target = super::host_disk::canonicalize(cwd.join(rel)).ok()?;
+    let inside = target.strip_prefix(&base).ok()?;
+    if super::CommandMap::builtin_ref().in_dependency_folder(inside) {
+        return None;
+    }
+    Some(target)
+}
+
+/// The program a `#!` line runs, when the rules read it: `/usr/bin/env NAME`, or a program
+/// in a system folder (`/usr/bin/python3`) or in the run folder `cwd` (a project's virtual
+/// environment, `.venv/bin/python3`), with no option after it. A versioned Python
+/// (`python3.12`) is `python3`. Shells are read by [`shell_shebang`], not here.
+fn interpreter_of(line: &str, cwd: &Path) -> Option<String> {
+    const SYSTEM: &[&str] = &[
+        "/bin/",
+        "/usr/bin/",
+        "/usr/local/bin/",
+        "/opt/homebrew/bin/",
+    ];
+    let mut words = line.strip_prefix("#!")?.split_whitespace();
+    let first = words.next()?;
+    let name = if first == "/usr/bin/env" {
+        words.next()?.to_owned()
+    } else if let Some(name) = SYSTEM.iter().find_map(|dir| first.strip_prefix(dir)) {
+        name.to_owned()
+    } else {
+        let path = Path::new(first);
+        if !path.is_absolute() || !path.starts_with(cwd) || first.split('/').any(|seg| seg == "..")
+        {
+            return None;
+        }
+        path.file_name()?.to_str()?.to_owned()
+    };
+    if words.next().is_some() || name.contains('/') || name.starts_with('-') {
+        return None;
+    }
+    let name = match name.as_str() {
+        n if n.starts_with("python3.") && n[8..].bytes().all(|b| b.is_ascii_digit()) => {
+            "python3".to_owned()
+        }
+        "python" => "python3".to_owned(),
+        _ => name,
+    };
+    if matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash") {
+        return None;
+    }
+    Some(name)
+}
+
 fn literal_c_script(args: &[&str]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {

@@ -4354,6 +4354,8 @@ match    = [
             "Bash(podman run * -v ~*)",
             "Bash(podman run * -v~*)",
             "Bash(podman run * --mount*)",
+            "Bash(docker compose up*)",
+            "Bash(podman compose up*)",
         ]
 when     = { "mounts.outside_project" = true }
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["command"] }

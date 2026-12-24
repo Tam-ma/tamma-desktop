@@ -1424,6 +1424,22 @@ fn gate_cargo_test_until(
     tool: (&str, tamma_providers::tool_actions::ToolSet),
     deadline: std::time::Instant,
 ) -> Option<(String, u8)> {
+    gate_cargo_test_timed(repo_root, pin, tool, deadline).0
+}
+
+/// [`gate_cargo_test_until`], with how long the classification and the gate's own decision
+/// took: where the gate's time goes when it is more than a walk of the checkout.
+fn gate_cargo_test_timed(
+    repo_root: &Path,
+    pin: &tamma_providers::project_checks::ProjectChecks,
+    tool: (&str, tamma_providers::tool_actions::ToolSet),
+    deadline: std::time::Instant,
+) -> (
+    Option<(String, u8)>,
+    std::time::Duration,
+    std::time::Duration,
+) {
+    use std::time::{Duration, Instant};
     let policy = tamma_providers::approvals::ReadPolicy {
         dial: 75,
         worktree_edits: false,
@@ -1439,11 +1455,20 @@ fn gate_cargo_test_until(
         suggestions: None,
         tool_set: Some(tool.1),
     };
-    let classified =
-        bounded_classification_with_preclassified(&policy, Some(repo_root), &request, None)?;
+    // As the gate's entry does before it classifies: the call's checks are remembered for it,
+    // so the pinned check is verified once for the call, not once per place that asks.
+    policy.checkout_memo.asking(&request.request_id);
+    let started = Instant::now();
+    let Some(classified) =
+        bounded_classification_with_preclassified(&policy, Some(repo_root), &request, None)
+    else {
+        return (None, started.elapsed(), Duration::ZERO);
+    };
+    let classify = started.elapsed();
     let winning =
         tamma_decide::decision::DecisionModule::with_rules(policy.dial).preview(&classified);
-    shell_gate_from_classified(
+    let started = Instant::now();
+    let gated = shell_gate_from_classified(
         &policy,
         Some(repo_root),
         &request,
@@ -1451,15 +1476,18 @@ fn gate_cargo_test_until(
         &classified,
         winning,
         Some(deadline),
-    )
+    );
+    (gated, classify, started.elapsed())
 }
 
 /// R3-4, both sides of the deadline, with the deadline given rather than raced: on the clean
 /// 15k checkout an expired gate deadline stops the checkout verification and the pinned
 /// `cargo test` fails closed (`shell.run.local`), and a generous one lets it finish, so the
-/// same call stays `test.run`. The 5 s bound guards only against a gross regression in the
-/// full verification: about 0.5 s on macOS, so 10x that, which covers a shared runner several
-/// times slower (a Windows runner has run 7x slow).
+/// same call stays `test.run`. Its time is measured against the walk of the same checkout it
+/// makes (`ProjectChecks::live_until`), timed beside it on the same machine, each the fastest
+/// of three: the gate is that walk and a little more, so a gross regression (the checkout
+/// walked again and again, work per file) shows as many walks, however slow or busy the runner
+/// is. A clock limit did not: a busy Windows runner took 21 s for what macOS does in 0.5 s.
 ///
 /// The command comes through `Bash`, read with the POSIX grammar on every OS, so this holds on
 /// Windows too. A generic `shell` on Windows (PowerShell, cmd) is never split into parts: no
@@ -1486,19 +1514,95 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
     let expired = gate_cargo_test_until(&repo_root, &pin, bash, Instant::now());
     assert_eq!(expired, Some(("shell.run.local".to_owned(), 85)));
 
-    const REGRESSION_BOUND: Duration = Duration::from_secs(5);
-    let started = Instant::now();
-    let generous = gate_cargo_test_until(&repo_root, &pin, bash, started + Duration::from_secs(60));
-    let took = started.elapsed();
-    assert_eq!(
-        generous.as_ref().map(|(id, _)| id.as_str()),
-        Some(TEST_RUN),
-        "a clean checkout verified in time keeps its pinned check: {generous:?}"
-    );
+    // The gate's time against the work it must do, timed beside it on the same machine: one
+    // walk of the checkout (the pinned files), and Git comparing every tracked file's content
+    // with the base (`git status` against an index read fresh from the base, which holds no
+    // file stats: TAM-110, since an agent can forge stats). Each the fastest of five,
+    // interleaved so a busy spell slows all. On top of that the gate asks Git a few small things
+    // (its settings, `HEAD`, the index's flags, the base's gitlinks), side by side: about four
+    // starts of Git's time in all, the starts competing. It may take a few walks' time besides:
+    // more is the checkout walked again, Git calls one after another, or work per file.
+    const MAX_WALKS: u32 = 4;
+    const GIT_CALLS: u32 = 4;
+    let mut walk = Duration::MAX;
+    let mut content = Duration::MAX;
+    let mut start_git = Duration::MAX;
+    // Not part of the bound: how long finding `git` on `PATH` takes, for the message.
+    let mut find_git = Duration::MAX;
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let mut took = Duration::MAX;
+    let (mut classify, mut gate) = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        let started = Instant::now();
+        let live =
+            tamma_providers::project_checks::ProjectChecks::live_until(&repo_root, true, None);
+        walk = walk.min(started.elapsed());
+        assert!(live.is_some(), "the checkout walk finished");
+        content = content.min(content_compared(&repo_root));
+        let started = Instant::now();
+        let version = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .expect("git");
+        start_git = start_git.min(started.elapsed());
+        let started = Instant::now();
+        let found = tamma_providers::detect::resolve_executable_in_env("git", &env, cfg!(windows));
+        find_git = find_git.min(started.elapsed());
+        assert!(found.is_some(), "git is on PATH");
+        assert!(version.status.success(), "git starts");
+        let started = Instant::now();
+        let (generous, c, g) =
+            gate_cargo_test_timed(&repo_root, &pin, bash, started + Duration::from_secs(120));
+        took = took.min(started.elapsed());
+        classify = classify.min(c);
+        gate = gate.min(g);
+        assert_eq!(
+            generous.as_ref().map(|(id, _)| id.as_str()),
+            Some(TEST_RUN),
+            "a clean checkout verified in time keeps its pinned check: {generous:?}"
+        );
+    }
     assert!(
-        took <= REGRESSION_BOUND,
-        "the full verification of the 15k checkout took {took:?}"
+        took <= content + start_git * GIT_CALLS + walk * MAX_WALKS,
+        "the gate on the 15k checkout took {took:?}, more than Git's content comparison of it \
+         ({content:?}), {GIT_CALLS} starts of Git ({start_git:?} each) and {MAX_WALKS} walks of \
+         it ({walk:?} each): classification {classify:?}, the gate's decision {gate:?}; finding \
+         git on PATH {find_git:?}"
     );
+}
+
+/// How long Git takes to compare every tracked file of `repo_root` with `HEAD` by content: an
+/// index read fresh from `HEAD` (no file stats, so every file is hashed), then `git status`
+/// against it, as the gate's clean check does.
+fn content_compared(repo_root: &Path) -> std::time::Duration {
+    let index = tempfile::tempdir().unwrap();
+    let index = index.path().join("index");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_root)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed");
+        out.stdout
+    };
+    let started = std::time::Instant::now();
+    git(&["read-tree", "HEAD"]);
+    let status = git(&[
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=matching",
+    ]);
+    let took = started.elapsed();
+    assert!(status.is_empty(), "the checkout is as at HEAD");
+    took
 }
 
 /// R3-4, through the driver: on the tracked 15k checkout, a Planner's `cargo test` is refused

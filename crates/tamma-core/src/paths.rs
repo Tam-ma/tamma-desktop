@@ -76,6 +76,25 @@ pub fn other_canonicalizers(source: &str) -> Vec<usize> {
     found
 }
 
+/// When the file `meta` describes was last written, changed or put in place. Unix's change time
+/// cannot be set by a program; Windows has none here, so it is the later of the two times there
+/// is, which a program can set.
+#[cfg(unix)]
+pub fn last_change(meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+}
+
+/// When the file `meta` describes was last written, changed or put in place. Unix's change time
+/// cannot be set by a program; Windows has none here, so it is the later of the two times there
+/// is, which a program can set.
+#[cfg(not(unix))]
+pub fn last_change(meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    Some(meta.modified().ok()?.max(meta.created().ok()?))
+}
+
 /// `look()`, a look at the disk about `path` of the given `kind`, taken once while a
 /// [`DiskScope`] is open on this thread (each later ask gets the same answer until it closes),
 /// and every time when none is.

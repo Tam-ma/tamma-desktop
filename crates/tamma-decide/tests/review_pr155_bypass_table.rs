@@ -435,7 +435,8 @@ fn section7_default_dial_behaviours_with_trusted_facts() {
         ("git clean -fd", "shell.run", 85),
         ("git rebase origin/main", "git.rebase", 45),
         // Round 7 B4: `docker compose up` is floored at 85 because the compose file controls it.
-        ("docker compose up -d", "shell.run", 85),
+        // With no compose file to read it is the risky case, container.run.host (#1117).
+        ("docker compose up -d", "container.run.host", 95),
     ];
     let mut missed = Vec::new();
     for (cmd, want_id, want_level) in rows {
@@ -476,7 +477,7 @@ fn section7_unknown_facts_stay_conservative_without_git_metadata() {
             ("git rm src/old.ts", "fs.delete", 30),
             ("git clean -fd", "shell.run", 85),
             ("git rebase origin/main", "shell.run", 85),
-            ("docker compose up -d", "shell.run", 85),
+            ("docker compose up -d", "container.run.host", 95),
         ],
     );
 }

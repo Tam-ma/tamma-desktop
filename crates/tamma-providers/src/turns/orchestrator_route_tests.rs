@@ -950,6 +950,8 @@ mod gridcalc_v0154_tests;
 mod gridcalc_v0160_tests;
 mod guard_triage_tests;
 mod judged_tests;
+mod local_run_tests;
+mod main_chat_tests;
 mod mcp_proxy_tests;
 
 /// REVIEW (#578 r2): roombook 888's shape (dropped from this PR because #579 "answers it"),

@@ -96,6 +96,19 @@ pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// The first `n` bytes of a file (fewer when it is shorter); offline, no file exists.
+pub fn read_head(path: impl AsRef<Path>, n: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    if offline() {
+        return absent();
+    }
+    let mut head = Vec::with_capacity(n);
+    std::fs::File::open(path)?
+        .take(u64::try_from(n).unwrap_or(u64::MAX))
+        .read_to_end(&mut head)?;
+    Ok(head)
+}
+
 /// `std::fs::read_to_string`; offline, no file exists.
 pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     if offline() {

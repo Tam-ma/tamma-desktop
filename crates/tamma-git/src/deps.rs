@@ -349,6 +349,14 @@ pub struct DepsRecord {
     /// captured when Tamma clones, links, or installs dependencies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dep_bin_pins: BTreeMap<String, String>,
+    /// When Tamma cloned, linked or installed them: the first and last Unix millisecond of each
+    /// time, oldest first. What changed in a dependency folder at any other time was not
+    /// Tamma's install. Kept from one record to the next ([`Self::keep_installs_of`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installs_ms: Vec<(u64, u64)>,
+    /// When the install that is running now started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installing_since_ms: Option<u64>,
     /// Why a pending install is waiting (`"installing"` | `"awaiting_approval"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reason: Option<String>,
@@ -359,6 +367,18 @@ pub struct DepsRecord {
 }
 
 impl DepsRecord {
+    /// Keeps `previous`' installs beside this record's own: files of an earlier install that a
+    /// later one left as they were are still Tamma's.
+    pub(crate) fn keep_installs_of(&mut self, previous: Option<&Self>) {
+        let own = std::mem::take(&mut self.installs_ms);
+        self.installs_ms = previous.map(|p| p.installs_ms.clone()).unwrap_or_default();
+        for install in own {
+            if !self.installs_ms.contains(&install) {
+                self.installs_ms.push(install);
+            }
+        }
+    }
+
     pub fn not_needed(ecosystem: Ecosystem) -> Self {
         Self {
             mode: DepsMode::None,
@@ -3917,6 +3937,7 @@ pub fn execute_share_bounded(
     sandbox_write_confined: bool,
     copy_deadline: Option<std::time::Duration>,
 ) -> std::io::Result<DepsRecord> {
+    let started_ms = tamma_core::unix_ms_ceil();
     let share_deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
     let canonical_wt = tamma_core::paths::canonicalize(worktree_path)?;
     let canonical_project = tamma_core::paths::canonicalize(&plan.project_root)?;
@@ -4033,6 +4054,8 @@ pub fn execute_share_bounded(
             project_root: Some(canonical_project),
             linked_targets: Vec::new(),
             dep_bin_pins,
+            installs_ms: vec![(started_ms, tamma_core::unix_ms_ceil())],
+            installing_since_ms: None,
             pending_reason: None,
             install_gen: None,
         });
@@ -4115,6 +4138,8 @@ pub fn execute_share_bounded(
             project_root: Some(canonical_project),
             linked_targets: Vec::new(),
             dep_bin_pins,
+            installs_ms: vec![(started_ms, tamma_core::unix_ms_ceil())],
+            installing_since_ms: None,
             pending_reason: None,
             install_gen: None,
         });
@@ -4160,6 +4185,8 @@ pub fn execute_share_bounded(
         project_root: Some(canonical_project),
         linked_targets,
         dep_bin_pins,
+        installs_ms: vec![(started_ms, tamma_core::unix_ms_ceil())],
+        installing_since_ms: None,
         pending_reason: None,
         install_gen: None,
     })
@@ -4228,6 +4255,33 @@ pub fn compute_dep_bin_pins(worktree_path: &Path) -> BTreeMap<String, String> {
             }
         }
     }
+    pins
+}
+
+/// [`compute_dep_bin_pins`] after an install in a checkout an agent may have written to: only
+/// the programs that one of the run's `installs` put there. One the agent wrote or changed
+/// before the install, and that the package manager left as it was, is not pinned as Tamma's.
+pub fn installed_dep_bin_pins(
+    worktree_path: &Path,
+    installs: &[(u64, u64)],
+) -> BTreeMap<String, String> {
+    let ours = |meta: std::io::Result<std::fs::Metadata>| {
+        meta.ok()
+            .and_then(|m| tamma_core::paths::last_change(&m))
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|at| {
+                installs.iter().any(|(from, to)| {
+                    std::time::Duration::from_millis(*from) <= at
+                        && at <= std::time::Duration::from_millis(*to)
+                })
+            })
+    };
+    let mut pins = compute_dep_bin_pins(worktree_path);
+    pins.retain(|rel, _| {
+        let path = worktree_path.join(rel);
+        // The link and the file it names.
+        ours(std::fs::symlink_metadata(&path)) && ours(std::fs::metadata(&path))
+    });
     pins
 }
 
