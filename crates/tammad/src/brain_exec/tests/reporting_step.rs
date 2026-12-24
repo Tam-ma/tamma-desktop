@@ -253,6 +253,34 @@ async fn every_declared_review_and_a_silent_reviewer_step_still_need_their_verdi
     }
 }
 
+/// What a turn saves says whether its step was a review, and a later change or a re-review gets the
+/// review, never the newer report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_change_and_a_re_review_get_the_review_and_not_a_newer_report() {
+    let w = world().await;
+    let exec = w.executor("#1181");
+    let mut review = read_only_step("judge", Role::Reviewer, None);
+    review.step_seq = 1;
+    let body = json!({"verdict": "request_changes", "issues": [
+        {"id": "x1", "severity": "blocking", "description": "OPEN-ISSUE"}]});
+    run(&w, &exec, &review, &body.to_string());
+    let mut report = reporting_step();
+    report.step_seq = 2;
+    let (out, _) = run(
+        &w,
+        &exec,
+        &report,
+        r#"{"fit": "fits", "note": "REPORT-ONLY"}"#,
+    );
+    assert_eq!(out.status, CallStatus::Succeeded, "{out:?}");
+
+    for role in [Role::Implementer, Role::Reviewer] {
+        let (_, prompt) = run(&w, &exec, &read_only_step("next", role, None), "done");
+        assert!(prompt.contains("OPEN-ISSUE"), "{role:?}: {prompt}");
+        assert!(!prompt.contains("REPORT-ONLY"), "{role:?}: {prompt}");
+    }
+}
+
 /// Through the driver and the mock cell: the receipt carries the declared report and result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reporting_reviewer_step_finishes_with_its_declared_result() {

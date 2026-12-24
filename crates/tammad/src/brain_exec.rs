@@ -1073,12 +1073,15 @@ Return a JSON object with:
                         };
                         if !output_unsaved && verdict != Some(None) {
                             // Kept on this computer for later steps (the server gets a hash).
-                            if let Err(e) = w.keep_cloud_output(
+                            if let Err(e) = w.keep_cloud_step(
                                 wf,
                                 ctx.run_id,
-                                role.as_str(),
-                                &d.stage_id,
-                                d.step_seq,
+                                &tamma_workflows::cloud_inputs::StepRow {
+                                    stage_id: d.stage_id.clone(),
+                                    step_seq: d.step_seq,
+                                    role: role.as_str().to_owned(),
+                                },
+                                Some(is_review),
                                 &text_to_keep,
                             ) {
                                 tracing::warn!(
@@ -2729,12 +2732,15 @@ impl ExactCallExecutor for DaemonExecutor {
             if let Ok(Some(parent_step)) =
                 w.cloud_step_output_by_stage(&wf.workflow_id, parent_run_id, stage)
             {
-                let _ = w.keep_cloud_output(
+                let _ = w.keep_cloud_step(
                     wf,
                     child_run_id,
-                    &parent_step.role,
-                    stage,
-                    parent_step.step_seq,
+                    &tamma_workflows::cloud_inputs::StepRow {
+                        stage_id: stage.clone(),
+                        step_seq: parent_step.step_seq,
+                        role: parent_step.role,
+                    },
+                    parent_step.review,
                     &parent_step.text,
                 );
             }

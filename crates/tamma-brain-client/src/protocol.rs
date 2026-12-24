@@ -1070,12 +1070,13 @@ impl StepDirective {
     }
 
     /// Whether the step's flow declares what its answer is, other than a review: an
-    /// `output.report` with no review-progress field, or an `output_schema` that is not a
-    /// review's. `output.local` alone says only what stays on this computer, not what the
-    /// answer is.
+    /// `output.report` that reads and names at least one field, with no review-progress field, or
+    /// an `output_schema` that is not a review's. `output.local` alone says only what stays on
+    /// this computer, not what the answer is.
     pub fn declares_report(&self) -> bool {
-        let report = self.output.as_ref().and_then(|o| o.get("report"));
-        (report.is_some_and(|r| !r.is_null()) && self.expects_review_progress().is_none())
+        let reports = crate::step_output::OutputContract::of(self)
+            .is_ok_and(|c| c.is_some_and(|c| !c.fields.is_empty()));
+        (reports && self.expects_review_progress().is_none())
             || self
                 .output_schema
                 .as_deref()
@@ -3459,6 +3460,12 @@ mod tests {
             json!({}),
             json!({"review_vote": false}),
             json!({"output": {"local": {"text": {"max_chars": 10}}}}),
+            // An empty or malformed report declares none.
+            json!({"output": {"report": {}}}),
+            json!({"output": {"report": null}}),
+            json!({"output": {"report": "yes"}}),
+            json!({"output": {"report": ["fit"]}}),
+            json!({"output": {"report": {"fit": {"enum": []}}}}),
         ] {
             let d = step(fields.clone());
             assert!(!d.declares_report(), "{fields}");
