@@ -162,8 +162,7 @@ fn invalid_params(t: &Threads, method: &str, params: Value) {
     assert_eq!(
         err.code,
         ErrorCode::InvalidParams,
-        "{method} accepted a spoofed field: {}",
-        err.message
+        "{method} accepted a spoofed field"
     );
 }
 
@@ -402,8 +401,7 @@ fn text_and_restart_boundaries_hold_on_agent_paths() {
         assert_eq!(err.code, ErrorCode::InvalidParams, "{method}");
         assert!(
             err.message.contains("agents cannot restart"),
-            "{method}: {}",
-            err.message
+            "{method}: not the restart refusal"
         );
     }
     // Without a token the same call is a legitimate user restart.
