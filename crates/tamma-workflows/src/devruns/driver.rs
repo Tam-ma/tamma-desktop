@@ -1012,6 +1012,8 @@ fn stop_not_cancelled(
             w.reason_code.as_deref(),
             Some(
                 debug::REPEATING
+                    | coding::RETRIES_EXHAUSTED
+                    | missing_tool::SAME_AFTER_ANSWER
                     | shell::CANNOT_RUN_COMMANDS
                     | missing_tool::MISSING_TOOL
                     | NO_BASE_COMMIT
@@ -1297,8 +1299,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                 "revision": local.as_ref().is_some_and(|s| s.is_revision_run),
                 "single_session": local.as_ref().is_some_and(|s| s.single_session),
                 // Why the run last handed the change to debugging (the policy's closed code, its
-                // stage dropped: `tests_not_passing`, `step_failed`, …), so the card says that and
-                // not that the tests kept failing.
+                // stage dropped): only a measured failure does, so it is `tests_not_passing`.
                 "handoff_failure": local.as_ref().and_then(|s| s.last_debug_failure.clone()),
             });
             if row.engine == "local" {
@@ -2213,26 +2214,15 @@ impl Workflows {
                 "{}\n\n{what_failed} Find the root cause and fix it. The last test output, from Tamma's own run of the project's tests{ran} in this run's worktree, on its files as they are there (committed or not):\n{failing}",
                 data.request
             );
-            // Tamma's own records of why it refused the attempts: never something to ask the
-            // person for (the v0.1.54 debug run asked them why an attempt was rejected for
-            // editing the failing tests).
-            let mut records: Vec<String> = local_coding_state(row)
-                .map(|s| s.refusal_record())
+            // Tamma's own record of the failing runs it measured: never something to ask the
+            // person for (the v0.1.54 debug run asked them why an attempt was rejected). Only
+            // measured failures reach debugging; a refusal has its own decision.
+            let records: Vec<String> = local_coding_state(row)
+                .map(|s| s.measured_record())
                 .unwrap_or_default();
-            if let Some(restore) = data
-                .facts
-                .red_restored
-                .as_ref()
-                .filter(|r| !r.restored.is_empty())
-            {
-                records.push(format!(
-                    "Tamma put these frozen failing-test files back as they were written, after an attempt edited them: {}.",
-                    restore.restored.join(", ")
-                ));
-            }
             if !records.is_empty() {
                 request.push_str(
-                    "\n\nTamma's own record of why it refused the earlier attempts (Tamma checked these itself; never ask the person about them):\n",
+                    "\n\nTamma's own record of the failing runs (Tamma ran these itself; never ask the person about them):\n",
                 );
                 request.push_str(
                     &records
@@ -3775,6 +3765,8 @@ impl Workflows {
                         .iter()
                         .any(|c| c.trim().eq_ignore_ascii_case("lint"));
                     receipt.tests_passed = tests_req.then_some(true);
+                    // Tamma's own run, reused for the unchanged worktree.
+                    receipt.tests_measured = tests_req;
                     receipt.lint_passed = lint_req.then_some(true);
                     // The reused report is this step's result too, for a step that reads it.
                     let report = cache.output.clone();
@@ -3935,6 +3927,7 @@ impl Workflows {
         });
         receipt.worktree_changed = !unchanged_during_verify;
         receipt.tests_passed = tests_ok.map(|ok| ok && build_ok && unchanged_during_verify);
+        receipt.tests_measured = check_families.iter().any(|f| f == "tests");
         receipt.lint_passed = lint_ok.map(|ok| ok && unchanged_during_verify);
         if !all_passed {
             facts.notes = Some(clip(&report, coding::MAX_NOTES_CHARS));
@@ -5924,6 +5917,13 @@ impl Workflows {
             for claim in na_claims {
                 if let Some(note) = trusted::na_refusal(claim, change.as_ref(), repo.as_ref()) {
                     stages::set_check(receipt, facts, stage, &claim.id, false, &note);
+                    // The item's evidence is a hash of the note: the refusal is said here.
+                    receipt
+                        .coding
+                        .get_or_insert_with(Default::default)
+                        .na_refused
+                        .get_or_insert_with(Vec::new)
+                        .push(claim.id.clone());
                     notes.push(note);
                 }
             }
@@ -6390,6 +6390,7 @@ impl Workflows {
                 // end. With no command the agent's own report drives the gate, and the card
                 // says the tests did not run.
                 facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+                receipt.tests_measured = facts.tests_ran == Some(true);
                 // Every step after red is checked against the red tests it was given, whether
                 // or not the tests could run: an unset hash would read as an edit.
                 let c = receipt.coding.get_or_insert_with(Default::default);
@@ -7019,7 +7020,9 @@ impl Workflows {
                                         .unwrap_or_else(|| {
                                             "the build command could not start".into()
                                         });
-                                    stages::set_check(receipt, facts, stage, "build", false, &msg);
+                                    // A build that never ran measured nothing: no failed `build`
+                                    // check (that would count toward debugging), only a revision
+                                    // the session is told about, which counts as a refusal.
                                     receipt.status = Status::NeedsRevision;
                                     facts.notes = Some(clip(
                                         &format!("Build failed:\n{msg}"),
@@ -7572,6 +7575,7 @@ impl Workflows {
         // Red is accepted: now run the GREEN measurement on HEAD (`root`).
         let run = self.run_test_command(work, root, facts)?;
         facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+        receipt.tests_measured = facts.tests_ran == Some(true);
         let head_sha = {
             let now = red_hash(root, facts);
             match &facts.lint_red_hash {
@@ -7954,6 +7958,7 @@ impl Workflows {
         match &run {
             Some(o) if ran(o) => {
                 receipt.tests_passed = Some(o.passed());
+                receipt.tests_measured = true;
                 facts.tests_passed = Some(o.passed());
             }
             // The test command could not start: no pass, no failure.
@@ -8340,6 +8345,8 @@ impl Workflows {
                             Some(coding::RED_TESTS_EDITED) => "The change passes its tests, but the attempts edited the failing tests written first without saying why. The card shows what changed: restore the tests and try again, have the change reviewed, or stop.",
                             r if coding::is_review_decision(r) => "The self-review keeps finding problems the fixes have not settled. The card lists the findings and the ways on.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
+                            Some(coding::RETRIES_EXHAUSTED) => "Tamma refused the attempts and nothing failed for it to debug, so it stopped instead of trying again the same way. The card says what it refused: tell it what to change, or stop.",
+                            Some(missing_tool::SAME_AFTER_ANSWER) => "The step got the same result again right after the answer, so Tamma did not try the same way again. Tell it what to change, or stop.",
                             Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: skip the checks that need it, use an alternative, or stop.",
                             Some("not_reproduced") => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
                             Some("no_root_cause") => "Tamma has not confirmed a root cause yet. Add information for one more round, or hand it to a person.",
@@ -8448,7 +8455,6 @@ impl Workflows {
                             coding::DEBUG_ESCALATED
                                 | coding::REPEATING_DEBUG_HANDOFF
                                 | coding::DEBUG_ROUNDS_SPENT
-                                | coding::NON_DEBUGGABLE_FAILURE
                         )
                         && !message.trim().is_empty();
                     // A hand-off sent back to coding: its message is the direction coding
@@ -8808,6 +8814,15 @@ impl Workflows {
             // A re-design is the Orchestrator's choice only; it is not on the person's card.
             let orc_replan = review_decision && by_orchestrator && choice == coding::CHOICE_REPLAN;
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
+                // On a red-edit card the refusal says what the card decides and its choices
+                // (the benchmark's `proceed`, meant for a missing program, landed on one).
+                if wait.reason_code.as_deref() == Some(coding::RED_TESTS_EDITED) {
+                    return Err(WorkflowError::invalid(if by_orchestrator {
+                        coding::RED_EDIT_CHOICES
+                    } else {
+                        coding::RED_EDIT_CHOICES_PERSON
+                    }));
+                }
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
             if by != crate::orc::asks::PERSON
@@ -8963,6 +8978,8 @@ impl Workflows {
                 reason,
                 Some(
                     debug::REPEATING
+                        | coding::RETRIES_EXHAUSTED
+                        | missing_tool::SAME_AFTER_ANSWER
                         | shell::CANNOT_RUN_COMMANDS
                         | missing_tool::MISSING_TOOL
                         | coding::REVIEW_STUCK
