@@ -3614,12 +3614,22 @@ fn shell_mentions_protected_dep_path(
     command: &str,
     env: &InheritedEnv,
 ) -> bool {
+    // A part's program that is a declared program of the project's dependencies
+    // (`node_modules/.bin/vitest run`) runs it, as `npx --no vitest run` does: that word, once
+    // per part it starts, is not a change to the dependency folder. Every other mention is.
+    let mut programs: Vec<String> = Vec::new();
     if let Some(argvs) = shell_part_argvs(command, env) {
         for argv in argvs {
-            for w in argv {
-                if targets_protected_dep_path(root, cwd, &w) {
-                    return true;
+            for (i, w) in argv.iter().enumerate() {
+                if !targets_protected_dep_path(root, cwd, w) {
+                    continue;
                 }
+                if i == 0 && tamma_decide::matrix::declared_dependency_program(w, cwd, root).is_some()
+                {
+                    programs.push(w.clone());
+                    continue;
+                }
+                return true;
             }
         }
     }
@@ -3629,7 +3639,12 @@ fn shell_mentions_protected_dep_path(
     {
         let tok = raw.trim_matches(|c| matches!(c, '\'' | '"'));
         if !tok.is_empty() && targets_protected_dep_path(root, cwd, tok) {
-            return true;
+            match programs.iter().position(|p| p == tok) {
+                Some(at) => {
+                    programs.swap_remove(at);
+                }
+                None => return true,
+            }
         }
     }
     false

@@ -631,9 +631,111 @@ fn a_script_with_no_command_in_it_is_not_read() {
     }
 }
 
+/// A project added with its dependencies already installed (no pin recorded at install):
+/// `vitest` declared in `package.json` and the lockfile, `leftpad` installed and locked but not
+/// declared; `pytest` declared in a dependency group, `blackhat` in the environment only. The
+/// programs folders hold plain scripts, as pnpm and Windows write them.
+fn installed_project(root: &std::path::Path) {
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"scripts":{"test":"vitest run","build":"node build.js","dev":"vite"},
+            "devDependencies":{"vitest":"^2.0.0"}}"#,
+    );
+    write(
+        "package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{"":{"devDependencies":{"vitest":"^2.0.0"}},
+            "node_modules/vitest":{"version":"2.0.0","dev":true,"bin":{"vitest":"vitest.mjs"}},
+            "node_modules/leftpad":{"version":"1.0.0","bin":{"leftpad":"cli.js"}}}}"#,
+    );
+    for (package, bin) in [("vitest", "vitest.mjs"), ("leftpad", "cli.js")] {
+        write(
+            &format!("node_modules/{package}/package.json"),
+            &format!(r#"{{"name":"{package}","bin":{{"{package}":"{bin}"}}}}"#),
+        );
+        write(&format!("node_modules/{package}/{bin}"), "#!/usr/bin/env node\n");
+        write(
+            &format!("node_modules/.bin/{package}"),
+            &format!("#!/bin/sh\nexec node \"$(dirname \"$0\")/../{package}/{bin}\" \"$@\"\n"),
+        );
+    }
+    write(
+        "pyproject.toml",
+        "[project]\nname = \"probe\"\nversion = \"0.1\"\n[dependency-groups]\ndev = [\"pytest>=8\", \"ruff\"]\n",
+    );
+    write(".venv/pyvenv.cfg", "home = /usr/bin\n");
+    for bin in ["python", "pytest", "ruff", "blackhat"] {
+        write(&format!(".venv/bin/{bin}"), "#!/bin/sh\n");
+    }
+    write("build.js", "export {}\n");
+    write("tests/test_a.py", "def test_a():\n    pass\n");
+}
+
+/// Owner's rule (#1117): running and testing apps never asks at the default dial, in a project
+/// whose dependencies were installed before Tamma saw it too. Its own scripts, a launcher that
+/// cannot download, a program of a dependency the manifest and the lockfile declare, and a
+/// declared tool of its own environment run with no card, and the model is not asked. A program
+/// installed but not declared, a redirect into the dependency folder, and a program the map
+/// does not list (declared or not) still go to the person.
+#[test]
+fn a_projects_installed_dependencies_run_and_only_declared_ones() {
+    let runs = [
+        "npm test",
+        "npm run build",
+        "npm run dev",
+        "pnpm test",
+        "pnpm run build",
+        "yarn test",
+        "yarn run build",
+        "npx --no vitest run",
+        "npx --no-install vitest run",
+        "node_modules/.bin/vitest run",
+        "./node_modules/.bin/vitest run",
+        ".venv/bin/pytest -q",
+        ".venv/bin/pytest -q tests/test_a.py",
+        ".venv/bin/python -m pytest -q",
+    ];
+    let asks = [
+        "node_modules/.bin/leftpad",
+        "./node_modules/.bin/leftpad x",
+        "npx --no leftpad",
+        ".venv/bin/blackhat",
+        "node_modules/.bin/vitest run > node_modules/.bin/vitest",
+        "frobnicate --all",
+        // Declared, but a program the map does not list.
+        ".venv/bin/ruff check .",
+    ];
+    let mut wrong = Vec::new();
+    for (i, command) in runs.iter().chain(&asks).enumerate() {
+        let should_run = i < runs.len();
+        // A run of its own each: a registry holds only so many live turns.
+        let run = Run::new();
+        installed_project(&run.root_path());
+        let judge = FakeJudge::new(LOCAL_RUN);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        for edits in [false, true] {
+            let id = format!("installed-{i}-{edits}");
+            let req = bash(&id, command);
+            let stage = if edits { "implement" } else { "verify" };
+            let (turn, decision, a) = ask_in(&run, &format!("wf-{id}"), stage, edits, &req);
+            let ran = decision == ApprovalDecision::AllowOnce && !carded(&turn, &id);
+            let to_person = !decision.is_allow() && a["routing"]["to"] == "person";
+            if (should_run && !ran) || (!should_run && !to_person) {
+                wrong.push((*command, edits, a["actionId"].clone(), a["routing"].clone()));
+            }
+        }
+        assert_eq!(judge.calls(), 0, "the model was asked about {command}");
+    }
+    assert!(wrong.is_empty(), "wrong: {wrong:#?}");
+}
+
 /// A dependency's program is never read by its body or its name. A dependency can change outside
 /// the run (an install script, a tampered package), so a harmless body or a test runner's name
-/// says nothing of what runs next: unpinned, the person answers. Each case is a body a read or a
+/// says nothing of what runs next: undeclared, the person answers. Each case is a body a read or a
 /// test run would pass for, in a dependency folder however the call reaches it: by its path,
 /// through a shell, deep in a workspace, in another case, through a link, or after a `cd`.
 #[cfg(unix)]
@@ -883,7 +985,23 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
             copy_tree(&entry.path(), &target);
         } else if kind.is_file() {
             std::fs::copy(entry.path(), &target).unwrap();
+        } else if kind.is_symlink() {
+            copy_link(&entry.path(), &target);
         }
+    }
+}
+
+/// A link in a saved checkout (a `node_modules/.bin` entry) is made again with its own target.
+#[cfg(unix)]
+fn copy_link(from: &std::path::Path, to: &std::path::Path) {
+    std::os::unix::fs::symlink(std::fs::read_link(from).unwrap(), to).unwrap();
+}
+
+/// Windows makes no links without a privilege: the file the link names is copied in its place.
+#[cfg(windows)]
+fn copy_link(from: &std::path::Path, to: &std::path::Path) {
+    if std::fs::metadata(from).is_ok_and(|m| m.is_file()) {
+        std::fs::copy(from, to).unwrap();
     }
 }
 

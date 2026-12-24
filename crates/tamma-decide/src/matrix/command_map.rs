@@ -408,6 +408,12 @@ pub struct CommandMapSpec {
     /// its body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependency_folders: Vec<String>,
+    /// The folders, at a project's top, a package manager puts its dependencies' programs in
+    /// (`node_modules/.bin`, `.venv/bin`), and the files that declare them. A program there is
+    /// read as the program it is named for only when the project declares it
+    /// ([`super::dep_bin`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_bins: Vec<DependencyBinSpec>,
     /// Programs run by a path that are the project's own wrapper of a listed tool, read by
     /// their own forms (`./gradlew`), never as a program file the rules cannot read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -438,6 +444,27 @@ pub struct OutputFlagsSpec {
 pub struct ValuedFlagSpec {
     pub name: String,
     pub values: Vec<String>,
+}
+
+/// The files that declare the programs of a [`DependencyBinSpec`] folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclaredBy {
+    /// `package.json` names the package, a lockfile (`package-lock.json`, `pnpm-lock.yaml`,
+    /// `yarn.lock`, `bun.lock`) holds it, and its installed `package.json` lists the program.
+    Npm,
+    /// `pyproject.toml` or a `requirements*.txt` names the package the program is named for,
+    /// and a lockfile (`uv.lock`, `poetry.lock`, `pdm.lock`), when the project has one, holds it.
+    Python,
+}
+
+/// A folder of dependencies' programs at a project's top ([`CommandMapSpec::dependency_bins`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyBinSpec {
+    /// The folder, from the project's top, in `/` form (`node_modules/.bin`).
+    pub folder: String,
+    pub declared_by: DeclaredBy,
 }
 
 /// When a launcher may fetch a package from a registry and run it ([`LauncherSpec::fetch`]).
@@ -512,6 +539,8 @@ struct RawCommandMapPayload {
     #[serde(default)]
     dependency_folders: Vec<String>,
     #[serde(default)]
+    dependency_bins: Vec<DependencyBinSpec>,
+    #[serde(default)]
     project_wrappers: Vec<String>,
     #[serde(default)]
     forms: Vec<serde_json::Value>,
@@ -579,6 +608,8 @@ pub struct CommandMap {
     launcher_suffixes: Vec<String>,
     /// [`CommandMapSpec::dependency_folders`], each split into its lower-case segments.
     dependency_folders: Vec<Vec<String>>,
+    /// [`CommandMapSpec::dependency_bins`].
+    dependency_bins: Vec<DependencyBinSpec>,
     /// [`CommandMapSpec::project_wrappers`].
     project_wrappers: Vec<String>,
     dropped_forms: Vec<DroppedForm>,
@@ -2426,6 +2457,7 @@ impl CommandMap {
             launchers: Vec::new(),
             launcher_suffixes: Vec::new(),
             dependency_folders: Vec::new(),
+            dependency_bins: Vec::new(),
             project_wrappers: Vec::new(),
             dropped_forms: Vec::new(),
         }
@@ -2608,6 +2640,7 @@ impl CommandMap {
                         .collect()
                 })
                 .collect(),
+            dependency_bins: raw.dependency_bins,
             project_wrappers: raw.project_wrappers,
             dropped_forms,
         })
@@ -2813,6 +2846,21 @@ impl CommandMap {
     /// [`CommandMapSpec::project_wrappers`] (`./gradlew`).
     pub fn is_project_wrapper(&self, argv0: &str) -> bool {
         self.project_wrappers.iter().any(|w| w == argv0)
+    }
+
+    /// The map's [`CommandMapSpec::dependency_bins`].
+    pub fn dependency_bins(&self) -> &[DependencyBinSpec] {
+        &self.dependency_bins
+    }
+
+    /// `file`, a program's file name, without a Windows ending the map lists
+    /// ([`CommandMapSpec::launcher_suffixes`]), in any case (`vitest.CMD` is `vitest`).
+    pub fn without_launcher_suffix<'a>(&self, file: &'a str) -> &'a str {
+        let lower = file.to_ascii_lowercase();
+        self.launcher_suffixes
+            .iter()
+            .find(|s| lower.ends_with(s.as_str()) && lower.len() > s.len())
+            .map_or(file, |s| &file[..file.len() - s.len()])
     }
 
     /// Whether `path` passes through one of the map's [`CommandMapSpec::dependency_folders`]

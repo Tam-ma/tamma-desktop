@@ -15612,7 +15612,21 @@ fn classify_bash_segment_inner(
     let parsed_unquoted = parsed.argv_unquoted.clone();
     let parsed_unquoted_expands = parsed.argv_unquoted_expands.clone();
     let parsed_starts_with_glob = parsed.argv_starts_with_glob;
-    let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+    let mut stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+    // A declared program of the project's dependencies run by its path
+    // (`node_modules/.bin/vitest run`) is that program, as `npx --no vitest run` runs it
+    // ([`super::dep_bin`]): floored and sandboxed as a launcher's program is. In an `env -C`
+    // folder it is not found here, and stays a path the rules cannot read.
+    if stripped.chdir_override.is_none() {
+        let declared = stripped.argv.first().zip(ctx.run_root.as_deref()).and_then(|(p, root)| {
+            super::dep_bin::declared_program(p, ctx.cwd.as_deref().unwrap_or(root), root)
+        });
+        if let Some(name) = declared {
+            stripped.argv[0] = name;
+            stripped.npm_exec = true;
+            stripped.stripped_wrapper = true;
+        }
+    }
     let arg_offset = parsed_argv_len.saturating_sub(stripped.argv.len());
     let stripped_starts_var = if arg_offset <= parsed_starts_with_var.len() {
         &parsed_starts_with_var[arg_offset..]

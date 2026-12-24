@@ -26,9 +26,29 @@ project_wrappers = ["./gradlew"]
 launcher_suffixes = [".cmd", ".exe", ".ps1", ".bat"]
 # Folders a package manager installs dependencies into, anywhere in a path, in any case. A
 # script file in one is the dependency's, not the run's own work: it can change outside the
-# run, so its body is never read to decide the call (`./node_modules/.bin/vitest`). Only a
-# pin recorded when the dependency was installed lets it run without a question.
+# run, so its body is never read to decide the call (`./node_modules/.bin/vitest`): it runs
+# without a question only as a program the project declares (`dependency_bins`).
 dependency_folders = ["node_modules", ".venv", "vendor/bundle", ".yarn/cache", ".yarn/unplugged"]
+
+# The folders at a project's top that hold its dependencies' programs. A program there, run
+# by its path where the project's manifest is, is read as the program it is named for
+# (`node_modules/.bin/vitest run` as `vitest run`, `.venv/bin/pytest -q` as `pytest -q`), as
+# `npx --no` reads it, only when the project declares it: an npm program's package in
+# `package.json` and in its lockfile, a Python program's package in `pyproject.toml` or a
+# `requirements*.txt` (and in its lockfile when there is one). It is then never less than a
+# local run, only inside a verified sandbox, and a program the map does not list still asks.
+# Any other program there is a program file the rules cannot read.
+[[dependency_bins]]
+folder = "node_modules/.bin"
+declared_by = "npm"
+
+[[dependency_bins]]
+folder = ".venv/bin"
+declared_by = "python"
+
+[[dependency_bins]]
+folder = ".venv/Scripts"
+declared_by = "python"
 
 # The flags a build or package tool takes before its subcommand that change only what it
 # prints (`cargo -q test`, `npm --silent test`, `pnpm -s exec vitest run`). None of them
