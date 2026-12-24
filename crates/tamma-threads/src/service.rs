@@ -226,6 +226,7 @@ pub const METHODS: &[&str] = &[
     "config.provenance",
     "config.mounts",
     "config.prompts",
+    "config.prompt",
     "config.prompt_set",
     "config.prompt_reset",
 ];
@@ -403,6 +404,7 @@ impl Threads {
             "config.provenance" => self.config_provenance(raw),
             "config.mounts" => self.config_mounts(raw),
             "config.prompts" => self.config_prompts(raw),
+            "config.prompt" => self.config_prompt(raw),
             "config.prompt_set" => self.config_prompt_set(raw),
             "config.prompt_reset" => self.config_prompt_reset(raw),
             other => Err(ThreadsError::new(
