@@ -1,0 +1,646 @@
+{
+ "source": "Tam-ma/flows brain/write-and-prove-tests/1.0.0.json at 4c46dfc0dd2b3d5fc0cba7646f41dbca69e82a4a: tamma:catalogSpec without its texts (brief, acceptance_checks, human_approval_question)",
+ "spec": {
+  "workflow_id": "write-and-prove-tests",
+  "max_steps": 200,
+  "loops": {
+   "person": {},
+   "retries": {
+    "max": 2
+   },
+   "rounds": {
+    "max": 2
+   }
+  },
+  "outcomes": {
+   "nothing_to_test": "complete",
+   "defects_only": "complete",
+   "all_invalid": "complete",
+   "missing_input": "escalate",
+   "not_proven": "escalate",
+   "not_approved": "escalate",
+   "unknown": "escalate",
+   "fault_left": "escalate",
+   "stopped_by_person": "escalate"
+  },
+  "stages": [
+   {
+    "stage_id": "receive_plan",
+    "title": "Receive the test plan",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "result": [
+     "some",
+     "none",
+     "all_invalid",
+     "missing_input"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "receive_plan",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "receive_plan",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "return_tests"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "return_tests"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "some": "next",
+     "none": {
+      "goto": "return_tests"
+     },
+     "all_invalid": {
+      "goto": "return_tests"
+     },
+     "missing_input": {
+      "goto": "return_tests"
+     }
+    },
+    "output": {
+     "report": {
+      "plan_result": {
+       "enum": [
+        "some",
+        "none",
+        "all_invalid",
+        "missing_input"
+       ]
+      }
+     },
+     "result_from": "plan_result"
+    }
+   },
+   {
+    "stage_id": "write_tests",
+    "title": "Write the tests",
+    "role": "tester",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob",
+     "write",
+     "test_run",
+     "git_read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "receive_plan",
+     "review_tests",
+     "prove_faults"
+    ],
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "write_tests",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "write_tests",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "return_tests"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "return_tests"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "retry": "retry",
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "prove_faults",
+    "title": "Prove the tests catch faults",
+    "role": "tester",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob",
+     "write",
+     "test_run",
+     "git_read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 0,
+    "reads_stages": [
+     "receive_plan",
+     "write_tests",
+     "review_tests"
+    ],
+    "result": [
+     "proven",
+     "not_proven",
+     "none_provable",
+     "unknown"
+    ],
+    "routes": {
+     "failed": {
+      "goto": "restore_code"
+     },
+     "denied": {
+      "goto": "restore_code"
+     },
+     "proven": {
+      "goto": "review_tests"
+     },
+     "none_provable": {
+      "goto": "review_tests"
+     },
+     "not_proven": {
+      "goto": "write_tests",
+      "loop": "rounds",
+      "else": {
+       "ask": {
+        "timeout": "none",
+        "choices": {
+         "retry": {
+          "goto": "write_tests",
+          "loop": "rounds",
+          "reset": [
+           "rounds"
+          ]
+         },
+         "report": {
+          "goto": "return_tests"
+         },
+         "abort": {
+          "end": "stopped_by_person"
+         }
+        }
+       }
+      }
+     },
+     "unknown": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "check_again": "retry",
+        "leave": {
+         "goto": "return_tests"
+        }
+       }
+      }
+     }
+    },
+    "output": {
+     "report": {
+      "fault_proof": {
+       "enum": [
+        "proven",
+        "not_proven",
+        "none_provable",
+        "unknown"
+       ]
+      }
+     },
+     "result_from": "fault_proof"
+    }
+   },
+   {
+    "stage_id": "restore_code",
+    "title": "Restore the code under test",
+    "role": "developer",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "git_read",
+     "write"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "receive_plan",
+     "prove_faults",
+     "write_tests"
+    ],
+    "result": [
+     "restored",
+     "not_restored",
+     "unknown"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "restore_code",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "restore_code",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "return_tests"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "return_tests"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "retry": "retry",
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     },
+     "restored": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "prove_again": {
+         "goto": "prove_faults",
+         "loop": "person"
+        },
+        "report": {
+         "goto": "return_tests"
+        },
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     },
+     "not_restored": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "restore_again": "retry",
+        "report": {
+         "goto": "return_tests"
+        },
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     },
+     "unknown": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "check_again": "retry",
+        "leave": {
+         "goto": "return_tests"
+        }
+       }
+      }
+     }
+    },
+    "output": {
+     "report": {
+      "restore_result": {
+       "enum": [
+        "restored",
+        "not_restored",
+        "unknown"
+       ]
+      }
+     },
+     "result_from": "restore_result"
+    }
+   },
+   {
+    "stage_id": "review_tests",
+    "title": "Review the tests",
+    "role": "reviewer",
+    "kind": "review_vote",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob",
+     "git_read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "review_approved",
+    "max_retries": 2,
+    "reads_stages": [
+     "receive_plan",
+     "write_tests",
+     "prove_faults"
+    ],
+    "routes": {
+     "pass": "next",
+     "revise": {
+      "goto": "write_tests",
+      "loop": "rounds",
+      "else": {
+       "ask": {
+        "timeout": "none",
+        "choices": {
+         "retry": {
+          "goto": "write_tests",
+          "loop": "rounds",
+          "reset": [
+           "rounds"
+          ]
+         },
+         "report": {
+          "goto": "return_tests"
+         },
+         "abort": {
+          "end": "stopped_by_person"
+         }
+        }
+       }
+      }
+     },
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "review_tests",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "review_tests",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "return_tests"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "return_tests"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "retry": "retry",
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "return_tests",
+    "title": "Return the tests",
+    "role": "tester",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "receive_plan",
+     "write_tests",
+     "prove_faults",
+     "restore_code",
+     "review_tests"
+    ],
+    "result": [
+     "tested",
+     "defects_only",
+     "nothing_to_test",
+     "all_invalid",
+     "missing_input",
+     "not_proven",
+     "not_approved",
+     "unknown",
+     "fault_left"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "return_tests",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "return_tests",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "tested": "next",
+     "defects_only": {
+      "end": "defects_only"
+     },
+     "nothing_to_test": {
+      "end": "nothing_to_test"
+     },
+     "all_invalid": {
+      "end": "all_invalid"
+     },
+     "missing_input": {
+      "end": "missing_input"
+     },
+     "not_proven": {
+      "end": "not_proven"
+     },
+     "not_approved": {
+      "end": "not_approved"
+     },
+     "unknown": {
+      "end": "unknown"
+     },
+     "fault_left": {
+      "end": "fault_left"
+     }
+    },
+    "output": {
+     "report": {
+      "tests_result": {
+       "enum": [
+        "tested",
+        "defects_only",
+        "nothing_to_test",
+        "all_invalid",
+        "missing_input",
+        "not_proven",
+        "not_approved",
+        "unknown",
+        "fault_left"
+       ]
+      }
+     },
+     "result_from": "tests_result"
+    }
+   }
+  ]
+ }
+}
