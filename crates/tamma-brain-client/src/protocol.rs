@@ -90,8 +90,8 @@ pub mod limits {
     /// Each `run_context` field (characters).
     pub const MAX_RUN_CONTEXT_FIELD_CHARS: usize = 256;
     /// Root runs have depth 0; a child may be spawned only while
-    /// `child_depth <= MAX_WORKFLOW_DEPTH`.
-    pub const MAX_WORKFLOW_DEPTH: u8 = 3;
+    /// `child_depth <= MAX_WORKFLOW_DEPTH`. One bound for every crate: `tamma_core`'s.
+    pub use tamma_core::MAX_WORKFLOW_DEPTH;
     /// Earlier stage ids one step directive may declare in `reads_stages`.
     pub const MAX_READS_STAGES: usize = 8;
 }

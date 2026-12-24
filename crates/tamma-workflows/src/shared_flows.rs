@@ -62,6 +62,22 @@ pub const NOT_FETCHED: &str = "flows_not_fetched";
 /// Why a start ran nothing while the flow's chosen version is still downloading.
 pub const DOWNLOADING: &str = "flow_downloading";
 
+/// Why a start ran nothing: the flow store turned the flow off (its index entry says
+/// `"enabled": false`), or a flow its steps start, at any depth of `requires.flows`. The
+/// definition loaded: off is not broken. Runs already going go on.
+pub const TURNED_OFF: &str = "flow_turned_off";
+/// Why a new coding or debug run waits: the flow store's switch for it, or for a flow of its
+/// tree, is there but not a boolean, so whether it is on cannot be read. Held as off (fail
+/// closed); no one is said to have turned it off.
+pub const SWITCH_UNREADABLE: &str = "flow_switch_unreadable";
+/// Why a start ran nothing: the flows its steps start (`requires.flows`) nest deeper than
+/// [`tamma_core::MAX_WORKFLOW_DEPTH`] levels.
+pub const TOO_DEEP: &str = "flow_too_deep";
+/// Why a step or a start cannot use a flow whose definition did not load.
+pub const DISABLED: &str = "flow_disabled";
+/// What a person reads of a flow the flow store turned off.
+pub const TURNED_OFF_TEXT: &str = "turned off in the flow store";
+
 /// Whether `reason` is one of [`Loaded::absent`]'s "no definition available yet" reasons.
 pub(crate) fn is_absent_reason(reason: &str) -> bool {
     matches!(reason, UNAVAILABLE | NOT_FETCHED | DOWNLOADING)
@@ -641,8 +657,65 @@ pub struct Loaded {
     pub downloading: std::collections::BTreeSet<String>,
     /// No flow index was ever taken on this computer: every flow is missing, not one.
     pub no_index: bool,
+    /// With `no_index`: the store is never asked in this session, and why
+    /// ([`crate::devruns::FLOW_STORE_ADDRESS_UNUSABLE`] or
+    /// [`crate::devruns::FLOW_STORE_CLIENT_UNUSABLE`]). `None`: Tamma keeps asking it.
+    pub never_asked: Option<&'static str>,
+    /// Flows the flow store turned off (`"enabled": false`). Their definitions stay loaded, so
+    /// runs already going finish and resume on them; no new run starts.
+    pub turned_off: std::collections::BTreeSet<String>,
+    /// Flows whose `enabled` the store wrote but is not a boolean: the switch cannot be read.
+    /// Each is broken too (its entry is not usable), so off for a shared start; coding and debug,
+    /// which take the built-in path for a broken flow, are held as off on it
+    /// ([`crate::devruns::flow_off`]).
+    pub switch_unreadable: std::collections::BTreeSet<String>,
     /// No flow store answers on this computer: a flow that is not here never comes.
     pub store_off: bool,
+}
+
+/// Why a new start of a flow whose definition loaded runs nothing ([`Loaded::start_refused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The flow store turned this flow off: the start's own flow, or one its steps start.
+    TurnedOff(String),
+    /// The flows its steps start nest deeper than [`tamma_core::MAX_WORKFLOW_DEPTH`] levels.
+    TooDeep,
+}
+
+impl Refusal {
+    /// The reason code a start answers with.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Refusal::TurnedOff(_) => TURNED_OFF,
+            Refusal::TooDeep => TOO_DEEP,
+        }
+    }
+
+    /// What a person reads of why `id` cannot start.
+    pub fn text(&self, id: &str) -> String {
+        match self {
+            Refusal::TurnedOff(off) if off == id => TURNED_OFF_TEXT.to_owned(),
+            // The flow is named in the answer's `turned_off`, never in what a person reads.
+            Refusal::TurnedOff(_) => format!("a flow it starts is {TURNED_OFF_TEXT}"),
+            Refusal::TooDeep => {
+                format!(
+                    "the flows it starts nest deeper than {} levels",
+                    tamma_core::MAX_WORKFLOW_DEPTH
+                )
+            }
+        }
+    }
+}
+
+/// One flow a start cannot run, as the list of flows shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable {
+    pub id: String,
+    pub version: Option<String>,
+    /// [`DISABLED`] (its definition did not load), [`TURNED_OFF`] or [`TOO_DEEP`].
+    pub reason: &'static str,
+    /// What a person reads.
+    pub text: String,
 }
 
 impl Loaded {
@@ -680,12 +753,77 @@ impl Loaded {
         }
     }
 
-    /// The flow a start of `id` runs: none when a version of it did not load (the flow is off).
+    /// The flow a start of `id` runs: none when a version of it did not load (the flow is off),
+    /// or when the flow store turned it, or a flow it starts, off ([`Self::start_refused`]).
     pub fn startable(&self, id: &str) -> Option<&SharedFlow> {
-        if self.broken(id).is_some() {
+        if self.broken(id).is_some() || self.start_refused(id).is_some() {
             return None;
         }
         self.flow(id)
+    }
+
+    /// Whether the flow store turned `id` off.
+    pub fn is_turned_off(&self, id: &str) -> bool {
+        self.turned_off.contains(id)
+    }
+
+    /// Why a new start of `id` runs nothing before any step runs: the flow store turned it off,
+    /// or a flow its steps start, at any depth of `requires.flows` (named), or they nest deeper
+    /// than [`tamma_core::MAX_WORKFLOW_DEPTH`], the depth a run may start child runs to. Flows
+    /// that start each other never load ([`refuse_cycles`], with one leftovers step a flow and
+    /// every `requires.flows` entry started by one), and the depth limit ends the walk anyway.
+    /// A flow that is not here is passed over: its step says why when it runs.
+    pub fn start_refused(&self, id: &str) -> Option<Refusal> {
+        // Breadth first, so a flow switched off nearer the start is the one named. Every way
+        // down is walked, a flow reached by more than one once for each: the deepest way counts
+        // for the depth limit, since a run may start the flow along any of them.
+        let mut next = std::collections::VecDeque::from([(id.to_owned(), 0usize)]);
+        while let Some((at, depth)) = next.pop_front() {
+            if self.is_turned_off(&at) {
+                return Some(Refusal::TurnedOff(at));
+            }
+            let Some(flow) = self.flow(&at) else {
+                continue;
+            };
+            for child in flow.requires.flows.keys() {
+                if depth >= usize::from(tamma_core::MAX_WORKFLOW_DEPTH) {
+                    return Some(Refusal::TooDeep);
+                }
+                next.push_back((child.clone(), depth + 1));
+            }
+        }
+        None
+    }
+
+    /// Every flow here a start cannot run, once per id, with why: its definition did not load,
+    /// or [`Self::start_refused`]. The two are told apart: off is not broken.
+    pub fn unavailable(&self) -> Vec<Unavailable> {
+        let ids: std::collections::BTreeSet<&str> = self
+            .flows
+            .iter()
+            .map(|f| f.id.as_str())
+            .chain(self.broken.iter().map(|b| b.id.as_str()))
+            .chain(self.turned_off.iter().map(String::as_str))
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                if let Some(off) = self.broken(id) {
+                    return Some(Unavailable {
+                        id: id.to_owned(),
+                        version: off.version.clone(),
+                        reason: DISABLED,
+                        text: off.reason.clone(),
+                    });
+                }
+                let refused = self.start_refused(id)?;
+                Some(Unavailable {
+                    id: id.to_owned(),
+                    version: self.flow(id).map(|f| f.version.to_string()),
+                    reason: refused.reason(),
+                    text: refused.text(id),
+                })
+            })
+            .collect()
     }
 
     /// Every flow that can start, once per id, at the version a start runs.
@@ -1557,13 +1695,21 @@ impl Workflows {
     /// Makes `flows` the shared flow definitions starts use, in place of any before: the app
     /// ships none, so until the host provides them every start says the flow is unavailable.
     /// Flows that come after [`Self::recover`] also start what it could not: the stop of what
-    /// ended runs left, once. A start kept while its flow was downloading is made now that it
-    /// is here.
+    /// ended runs left, once; work that waited for a flow the store turned off goes on once
+    /// that flow is on; and a start kept while its flow was downloading is made now that it is
+    /// here.
     pub fn set_shared_flows(&self, mut flows: Loaded) {
         refuse_cycles(&mut flows);
         *crate::service::lock(&self.shared_flows) = Arc::new(flows);
         self.flows_were_provided();
         self.stop_left_processes_when_provided();
+        // Work that waited for a flow the store had turned off goes on once it is on again.
+        if let Err(e) = self.resume_flow_off_waits() {
+            tracing::warn!(
+                code = e.stable_code().unwrap_or("internal"),
+                "work waiting for a flow that is on again was not resumed"
+            );
+        }
         self.start_held_shared_flows();
     }
 
@@ -1783,15 +1929,31 @@ impl Workflows {
         Ok(answer)
     }
 
-    /// The answer to a start of a flow that cannot start: off, with its reason, or not
-    /// provided. With `hold` (the start and who asked), a flow the store may still bring is
-    /// not refused: the start is kept (`held`, `held_id`) and made when the flow comes.
+    /// The answer to a start of a flow that cannot start: broken, with its reason; turned off
+    /// in the flow store (it, or a flow it starts, named); or not provided. With `hold` (the
+    /// start and who asked), a flow the store may still bring is not refused: the start is kept
+    /// (`held`, `held_id`) and made when the flow comes.
     fn shared_flow_not_startable(
         &self,
         flows: &Loaded,
         flow_id: &str,
         hold: Option<(&Value, &str)>,
     ) -> Result<Value> {
+        if let (None, Some(refused)) = (flows.broken(flow_id), flows.start_refused(flow_id)) {
+            // Its definition loaded: nothing is broken, the store said no new run starts.
+            tracing::info!(flow = ?flow_id, reason = refused.reason(), "a start of a flow that is turned off ran nothing");
+            return Ok(json!({
+                "flow_id": flow_id,
+                "skipped": true,
+                "reason": refused.reason(),
+                "turned_off": match &refused {
+                    Refusal::TurnedOff(off) => json!(off),
+                    Refusal::TooDeep => Value::Null,
+                },
+                "why": refused.text(flow_id),
+                "workflow_id": null,
+            }));
+        }
         let Some(off) = flows.broken(flow_id) else {
             // No definition provided: nothing runs now, and the answer says so (never an
             // error, so a project opening or a person's "Scan again" shows it as a plain line).
@@ -2591,5 +2753,203 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    /// The sample flow as `id`, starting each of `starts` (its `requires.flows`). Made in
+    /// place, past the load's checks, so any tree (a cycle too) can be built.
+    fn starting(id: &str, starts: &[&str]) -> SharedFlow {
+        let mut flow = sample();
+        flow.id = id.to_owned();
+        let range = FlowRange::try_from("^1.0".to_owned()).unwrap();
+        flow.requires.flows = starts.iter().map(|s| ((*s).to_owned(), range)).collect();
+        flow
+    }
+
+    fn tree(flows: &[(&str, &[&str])], off: &[&str]) -> Loaded {
+        Loaded {
+            flows: flows.iter().map(|(id, to)| starting(id, to)).collect(),
+            turned_off: off.iter().map(|id| (*id).to_owned()).collect(),
+            ..Loaded::default()
+        }
+    }
+
+    #[test]
+    fn a_flow_turned_off_in_the_store_is_not_startable_and_is_not_broken() {
+        let loaded = tree(&[("s.a", &[]), ("s.b", &[])], &["s.a"]);
+        assert!(loaded.startable("s.a").is_none());
+        assert!(loaded.broken("s.a").is_none());
+        // Its definition stays, for the runs already going.
+        assert!(loaded.flow("s.a").is_some());
+        assert_eq!(
+            loaded.start_refused("s.a"),
+            Some(Refusal::TurnedOff("s.a".into()))
+        );
+        assert!(loaded.startable("s.b").is_some());
+        assert_eq!(loaded.start_refused("s.b"), None);
+    }
+
+    #[test]
+    fn a_flow_turned_off_anywhere_down_requires_flows_refuses_the_start_by_name() {
+        let chain: &[(&str, &[&str])] = &[
+            ("s.root", &["s.one"]),
+            ("s.one", &["s.two"]),
+            ("s.two", &["s.three"]),
+            ("s.three", &[]),
+        ];
+        // The deepest a start follows is the last level it may reach.
+        assert_eq!(chain.len() - 1, usize::from(tamma_core::MAX_WORKFLOW_DEPTH));
+        for off in ["s.one", "s.two", "s.three"] {
+            let loaded = tree(chain, &[off]);
+            assert_eq!(
+                loaded.start_refused("s.root"),
+                Some(Refusal::TurnedOff(off.into())),
+                "{off}"
+            );
+            assert!(loaded.startable("s.root").is_none(), "{off}");
+            assert_eq!(
+                Refusal::TurnedOff(off.into()).text("s.root"),
+                "a flow it starts is turned off in the flow store"
+            );
+        }
+        assert_eq!(tree(chain, &[]).start_refused("s.root"), None);
+        // A flow its steps start that is not here is its step's to tell.
+        let missing = tree(&[("s.root", &["s.gone"])], &[]);
+        assert_eq!(missing.start_refused("s.root"), None);
+    }
+
+    /// #1116 review, L3: a debug or coding tree nested too deep to start is held as off (fail
+    /// closed), named by the flow whose start it refuses.
+    #[test]
+    fn a_devrun_tree_nested_too_deep_is_held_as_off() {
+        use crate::devruns::{coding, debug, flow_off, Kind};
+        let (coding_id, debug_id) = (coding::LOCAL_WORKFLOW_ID, debug::LOCAL_WORKFLOW_ID);
+        let deep: &[(&str, &[&str])] = &[
+            ("s.one", &["s.two"]),
+            ("s.two", &["s.three"]),
+            ("s.three", &["s.four"]),
+            ("s.four", &[]),
+        ];
+        let with = |root: &str| {
+            let mut flows = vec![(root, &["s.one"][..])];
+            flows.extend_from_slice(deep);
+            tree(&flows, &[])
+        };
+        let loaded = with(coding_id);
+        assert_eq!(loaded.start_refused(coding_id), Some(Refusal::TooDeep));
+        assert_eq!(
+            flow_off(&loaded, Kind::Coding).map(|o| o.flow_id),
+            Some(coding_id.to_owned())
+        );
+        assert_eq!(flow_off(&loaded, Kind::Debug).map(|o| o.flow_id), None);
+        // Debug is in coding's tree: too deep there holds both.
+        let loaded = with(debug_id);
+        assert_eq!(
+            flow_off(&loaded, Kind::Coding).map(|o| o.flow_id),
+            Some(debug_id.to_owned())
+        );
+        assert_eq!(
+            flow_off(&loaded, Kind::Debug).map(|o| o.flow_id),
+            Some(debug_id.to_owned())
+        );
+        // Turned off is still named by the flow that is off.
+        let off = tree(&[(coding_id, &[])], &[debug_id]);
+        assert_eq!(
+            flow_off(&off, Kind::Coding).map(|o| o.flow_id),
+            Some(debug_id.to_owned())
+        );
+    }
+
+    /// #1116 re-review: a refused start's wait takes what refused it from the refusal itself,
+    /// never from a second look at flows that may have changed since.
+    #[test]
+    fn a_refusal_carries_its_flow_and_reason_to_the_wait() {
+        use crate::devruns::{flow_turned_off, refusal_of, FlowOff, Kind};
+        for (kind, flow_id, reason) in [
+            (Kind::Coding, "adl.debug", SWITCH_UNREADABLE),
+            (Kind::Debug, "adl.debug", TURNED_OFF),
+        ] {
+            let off = FlowOff {
+                flow_id: flow_id.to_owned(),
+                reason,
+            };
+            assert_eq!(
+                refusal_of(&flow_turned_off(kind, &off)),
+                Some((kind, off)),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            refusal_of(&crate::WorkflowError::invalid("another error")),
+            None
+        );
+    }
+
+    #[test]
+    fn flows_nested_deeper_than_a_run_may_start_children_refuse_the_start() {
+        let too_deep: &[(&str, &[&str])] = &[
+            ("s.root", &["s.one"]),
+            ("s.one", &["s.two"]),
+            ("s.two", &["s.three"]),
+            ("s.three", &["s.four"]),
+            ("s.four", &[]),
+        ];
+        let loaded = tree(too_deep, &[]);
+        assert_eq!(loaded.start_refused("s.root"), Some(Refusal::TooDeep));
+        assert_eq!(Refusal::TooDeep.reason(), TOO_DEEP);
+        assert_eq!(
+            Refusal::TooDeep.text("s.root"),
+            "the flows it starts nest deeper than 3 levels"
+        );
+        // From lower down the same tree fits.
+        assert_eq!(loaded.start_refused("s.one"), None);
+    }
+
+    #[test]
+    fn the_unavailable_flows_tell_broken_from_turned_off() {
+        let mut loaded = tree(
+            &[("s.on", &[]), ("s.off", &[]), ("s.parent", &["s.off"])],
+            &["s.off", "s.not_here_yet"],
+        );
+        loaded.broken.push(Broken {
+            id: "s.broken".into(),
+            version: Some("1.0.0".into()),
+            reason: "the definition cannot be read".into(),
+        });
+        let got: Vec<_> = loaded
+            .unavailable()
+            .into_iter()
+            .map(|u| (u.id, u.version, u.reason, u.text))
+            .collect();
+        let v = || Some("1.0.0".to_owned());
+        assert_eq!(
+            got,
+            [
+                (
+                    "s.broken".to_owned(),
+                    v(),
+                    DISABLED,
+                    "the definition cannot be read".to_owned()
+                ),
+                (
+                    "s.not_here_yet".to_owned(),
+                    None,
+                    TURNED_OFF,
+                    TURNED_OFF_TEXT.to_owned()
+                ),
+                (
+                    "s.off".to_owned(),
+                    v(),
+                    TURNED_OFF,
+                    TURNED_OFF_TEXT.to_owned()
+                ),
+                (
+                    "s.parent".to_owned(),
+                    v(),
+                    TURNED_OFF,
+                    "a flow it starts is turned off in the flow store".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(loaded.all_startable().len(), 1);
     }
 }

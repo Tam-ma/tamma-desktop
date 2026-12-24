@@ -436,23 +436,51 @@ impl std::fmt::Debug for Flows {
 }
 
 impl Flows {
-    /// Opens the saved flows under `root` and gives them to `workflows`. No network.
+    /// Opens the saved flows under `root` and gives them to `workflows`. No network. A store
+    /// that cannot be opened (an address or an HTTP client this app cannot use) gives them a
+    /// store with no index that is never asked, and why: a store is in use and none of it can
+    /// be read, so work waiting on a flow it turned off stays waiting (it fails closed) and the
+    /// person is told what would end it, or can cancel it.
     pub async fn open(
         config: &FlowStoreConfig,
         root: PathBuf,
         workflows: Arc<Workflows>,
     ) -> Option<Arc<Flows>> {
+        let http = || http_client(config).map_err(|e| e.to_string());
+        Self::open_with(config, root, workflows, http).await
+    }
+
+    /// [`Self::open`] with the HTTP client `http` makes.
+    async fn open_with(
+        config: &FlowStoreConfig,
+        root: PathBuf,
+        workflows: Arc<Workflows>,
+        http: impl FnOnce() -> Result<Client, String>,
+    ) -> Option<Arc<Flows>> {
+        let never_asked = |workflows: Arc<Workflows>, why: &'static str| {
+            blocking(move || {
+                workflows.set_shared_flows(tamma_workflows::shared_flows::Loaded {
+                    no_index: true,
+                    never_asked: Some(why),
+                    ..Default::default()
+                });
+            })
+        };
         let (source, channel) = match Source::parse(&config.address) {
             Ok(parsed) => parsed,
             Err(reason) => {
                 tracing::error!(reason, "the flow store address is not usable; no flows");
+                let why = tamma_workflows::devruns::FLOW_STORE_ADDRESS_UNUSABLE;
+                never_asked(workflows, why).await;
                 return None;
             }
         };
-        let http = match http_client(config) {
+        let http = match http() {
             Ok(http) => http,
-            Err(e) => {
-                tracing::error!(error = %e, "no HTTP client for the flow store; no flows");
+            Err(error) => {
+                tracing::error!(%error, "no HTTP client for the flow store; no flows");
+                let why = tamma_workflows::devruns::FLOW_STORE_CLIENT_UNUSABLE;
+                never_asked(workflows, why).await;
                 return None;
             }
         };
@@ -480,7 +508,13 @@ impl Flows {
     /// store flow start that may be made now: one whose asker could not be told at the check
     /// before (its device's record unreadable) is asked about again, soon at first, then less
     /// often. The task ends once nothing here writes any more.
-    pub fn start(self: Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
+    /// A connection coming back (`connected`: a sign-in to Tamma AI, hosted Lawh online again)
+    /// checks sooner than the next one due: see [`pause`].
+    pub fn start(
+        self: Arc<Self>,
+        shutdown: CancellationToken,
+        connected: Arc<tokio::sync::Notify>,
+    ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut failures = 0;
             let mut asker_rounds = 0;
@@ -507,7 +541,7 @@ impl Flows {
                     biased;
                     () = shutdown.cancelled() => break,
                     () = self.wake.notified() => {}
-                    () = tokio::time::sleep(wait) => {}
+                    () = pause(wait, failures, &connected) => {}
                 }
             }
             self.work.close();
@@ -656,12 +690,16 @@ impl Flows {
     }
 
     fn log(&self, chosen: &Chosen) {
-        let (skipped, broken) = self.not_logged(chosen);
+        let (skipped, broken, turned_off) = self.not_logged(chosen);
         for s in skipped {
             tracing::info!(flow = %s.id, version = %s.version, sha256 = %s.sha256, reason = %s.reason, "a flow version was passed over");
         }
         for b in broken {
             tracing::warn!(flow = %b.id, reason = %b.reason, "a flow is off");
+        }
+        for id in turned_off {
+            // Escaped, as every flow id logged from the index.
+            tracing::info!(flow = ?id, "a flow is turned off in the flow store");
         }
         let refused = self.prompts_not_logged(chosen);
         if !refused.is_empty() {
@@ -683,15 +721,21 @@ impl Flows {
             .collect()
     }
 
-    /// The versions passed over and the flows that are off that this has not returned before.
-    fn not_logged<'c>(&self, chosen: &'c Chosen) -> (Vec<&'c Skipped>, Vec<&'c Broken>) {
+    /// The versions passed over, the flows that are off, and the flows the store turned off,
+    /// that this has not returned before.
+    fn not_logged<'c>(
+        &self,
+        chosen: &'c Chosen,
+    ) -> (Vec<&'c Skipped>, Vec<&'c Broken>, Vec<&'c String>) {
         let mut logged = lock(&self.logged);
         let mut first = |id: &str, what: &str| logged.insert((id.to_owned(), what.to_owned()));
         let skipped = chosen.skipped.iter();
         let skipped = skipped.filter(|s| first(&s.id, &s.sha256)).collect();
         let broken = chosen.loaded.broken.iter();
         let broken = broken.filter(|b| first(&b.id, &b.reason)).collect();
-        (skipped, broken)
+        let turned_off = chosen.loaded.turned_off.iter();
+        let turned_off = turned_off.filter(|id| first(id, "turned_off")).collect();
+        (skipped, broken, turned_off)
     }
 
     /// Deletes the versions nothing uses any more. New runs already start on the chosen ones.
@@ -822,6 +866,22 @@ fn wait_after(failures: u32, random: f64) -> Duration {
             .saturating_mul(1 << (n - 1).min(16))
             .mul_f64(1.0 + random / 4.0)
             .min(normal),
+    }
+}
+
+/// The wait after a check, with `failures` failed ones in a row: `wait` ([`retry_wait`]), or
+/// less once `connected` is told. After a good check a connection back checks at once; after a
+/// failure, no sooner than [`FIRST_RETRY`] after it (or `wait`, when that is sooner), so however
+/// often a connection comes back the store is not asked more often than the backoff allows.
+async fn pause(wait: Duration, failures: u32, connected: &tokio::sync::Notify) {
+    let checked_at = tokio::time::Instant::now();
+    tokio::select! {
+        () = tokio::time::sleep(wait) => {}
+        () = connected.notified() => {
+            if failures > 0 {
+                tokio::time::sleep_until(checked_at + FIRST_RETRY.min(wait)).await;
+            }
+        }
     }
 }
 

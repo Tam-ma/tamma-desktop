@@ -1858,9 +1858,22 @@ impl RemoteRunDriver {
                 let ran =
                     tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &cancel))
                         .await
-                        .map_err(|_| {
-                            BrainClientError::Protocol("the child run stopped".into())
-                        })??;
+                        .map_err(|_| BrainClientError::Protocol("the child run stopped".into()))?;
+                // The child ended with the cancel token (it may have stopped before it had a
+                // row of its own): its record says cancelled, never still running.
+                let ran = match ran {
+                    Err(BrainClientError::Cancelled) => {
+                        let _ = self.store.update_run(
+                            &child_id,
+                            &RunUpdate {
+                                status: Some(status::CANCELLED),
+                                ..Default::default()
+                            },
+                        );
+                        return Err(BrainClientError::Cancelled);
+                    }
+                    other => other?,
+                };
                 let st = if ran.cancelled {
                     status::CANCELLED
                 } else {
