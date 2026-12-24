@@ -1843,7 +1843,14 @@ Return a JSON object with:
         use tamma_brain_client::protocol::ActionOutcome;
         use tamma_workflows::engine::CloudAnswer;
         let mut asked_at = None;
-        if !w.cloud_commit_made(wf, turn) {
+        let made = w.cloud_commit_made(wf, turn);
+        if !made {
+            // Before anything is asked, also when no agent committed anything: something it left
+            // running can still commit while the approval waits.
+            asked_at = match w.cloud_head(wf) {
+                Ok(at) => at,
+                Err(e) => return commit_failed(&e),
+            };
             let own = match w.cloud_agent_commits(wf) {
                 Ok(own) => own,
                 Err(e) => return commit_failed(&e),
@@ -1867,10 +1874,17 @@ Return a JSON object with:
                 Ok(CloudAnswer::NotAsked) => return CallOutcome::failed("git_action.failed"),
                 Err(e) => return commit_failed(&e),
             }
-            asked_at = own.map(|own| own.head);
         }
         if !self.ensure_worktree(ctx) {
             return CallOutcome::failed("git_action.failed");
+        }
+        if !made && asked_at.is_none() {
+            // There was no checkout yet: it is where it was just made.
+            asked_at = match w.cloud_head(wf) {
+                Ok(Some(at)) => Some(at),
+                Ok(None) => return CallOutcome::failed("git_action.failed"),
+                Err(e) => return commit_failed(&e),
+            };
         }
         match w.cloud_commit_step(wf, turn, asked_at.as_deref()) {
             Ok(Some(change)) => {
