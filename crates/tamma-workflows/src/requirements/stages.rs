@@ -1571,6 +1571,8 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // A decision the writer takes from the person's answer to a question is Tamma's assumption,
     // never their answer: stated with the answer it rests on, and one that may change existing
     // behaviour, so the person sees it on the approval card and the approval stays with them.
+    // The lines the engine built with a quote of the person's answer.
+    let mut quoted: Vec<String> = Vec::new();
     for entry in &mut kept {
         let super::assumed::Entry::Named(a) = entry else {
             continue;
@@ -1586,6 +1588,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         };
         let line = linked_assumption(&entry.line(), &question.text, &answer);
         let written = unmarked(&entry.line());
+        quoted.push(line.clone());
         if let Some(stated) = assumptions.iter_mut().find(|l| **l == written) {
             stated.clone_from(&line);
         }
@@ -1609,10 +1612,19 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // The first time, the document goes back with each one named; still so after that repair,
     // each is proposed for dropping and only the person decides (see `crate::asked`).
     // The question and answer a decision quotes are the person's words, never what the document
-    // says it leaves out: the scan reads each line up to them.
+    // says it leaves out: the scan reads each line the engine quoted in only up to the quote.
     let scanned: String = document
         .lines()
-        .map(|l| l.split_once(RESTS_ON).map_or(l, |(d, _)| d))
+        .map(|l| match l.split_once(RESTS_ON) {
+            Some((d, _))
+                if quoted
+                    .iter()
+                    .any(|q| l.strip_prefix("- ") == Some(q.as_str())) =>
+            {
+                d
+            }
+            _ => l,
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let problems = crate::asked::requirements_problems(
