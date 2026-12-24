@@ -53,7 +53,7 @@ fn input_param<'a>(wf: &'a WorkflowRow, key: &str) -> &'a Value {
 /// Full Desktop deep link for a local source: `tamma://workflow/<id>[?cursor=<seq>]` when the
 /// source belongs to a run (the route `tamma desktop` and the shell handoff already accept),
 /// else `tamma://inbox`.
-fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
+pub(crate) fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
     let Some(id) = workflow_id.filter(|id| !id.is_empty()) else {
         return "tamma://inbox".to_owned();
     };
@@ -1312,7 +1312,7 @@ fn is_arabic_status_question(lower: &str) -> bool {
             .any(|tail| tail_ok(&tail) && has_work(&tail))
 }
 
-fn is_arabic_letter(c: char) -> bool {
+pub(crate) fn is_arabic_letter(c: char) -> bool {
     ('\u{0621}'..='\u{064A}').contains(&c)
 }
 

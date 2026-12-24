@@ -13002,6 +13002,7 @@ impl Workflows {
                             note: &note,
                             task,
                             draft_document: None,
+                            card_only: false,
                         },
                         &now,
                     )?;
