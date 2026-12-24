@@ -427,13 +427,23 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
 
     /// Engine 8: keeps, with the run's saved outputs, that hash `name` in `run_id` is of the
     /// output saved as `row`, so a later `match` step or a gate's `binds` finds it after a
-    /// restart. A later lock of the same name replaces the earlier one. Fails closed by default
-    /// (the locking step then reports no hash: `hash_missing`).
+    /// restart. A later lock of the same name replaces the earlier one. It is kept right after
+    /// the turn, before the step's later calls; [`Self::settle_hash_lock`] says how the step
+    /// ended. Fails closed by default (the step then stops with `hash_missing`).
     fn keep_hash_lock(&self, _run_id: &str, _name: &str, _row: &SavedRow) -> BrainResult<()> {
         Err(BrainClientError::Local(
             "cannot keep a hash lock without an attached workflow store".into(),
         ))
     }
+
+    /// The step that locked `name` ended. When it did not succeed, the name is again of what it
+    /// was of before that step: a failed step locks nothing.
+    fn settle_hash_lock(&self, _run_id: &str, _name: &str, _succeeded: bool) -> BrainResult<()> {
+        Ok(())
+    }
+
+    /// Run `run_id` ended: its hash locks are of no more use.
+    fn drop_hash_locks(&self, _run_id: &str) {}
 
     /// The saved output hash `name` in `run_id` is of (see [`Self::keep_hash_lock`]).
     /// Defaults to `None` (fail closed: `hash_missing`).
@@ -1411,6 +1421,8 @@ pub struct RemoteRunDriver {
     retry: RetryPolicy,
     waits: HumanWaits,
     event_poll: Duration,
+    /// Cancelled when Tamma itself stops: a run cancelled by that did not end.
+    shutdown: Option<CancellationToken>,
     /// Per-run start inputs kept in RAM for Engine 9 local `{input.<name>}` template filling.
     run_inputs: Arc<Mutex<HashMap<String, BTreeMap<String, ReportValue>>>>,
 }
@@ -1438,6 +1450,7 @@ impl RemoteRunDriver {
             retry: RetryPolicy::default(),
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
+            shutdown: None,
             run_inputs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1471,6 +1484,12 @@ impl RemoteRunDriver {
     /// How often a paused run reads its events.
     pub fn with_event_poll(mut self, every: Duration) -> Self {
         self.event_poll = every.max(Duration::from_millis(1));
+        self
+    }
+
+    /// The token that is cancelled when Tamma itself stops.
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = Some(shutdown);
         self
     }
 
@@ -1539,6 +1558,12 @@ impl RemoteRunDriver {
             let result = self.drive_inner(&run_id, run_token, directive, depth).await;
             if let Ok(mut g) = self.run_inputs.lock() {
                 g.remove(&run_id);
+            }
+            // Stopped with Tamma, the run did not end: taking it up again needs its locks.
+            let left = matches!(result, Err(BrainClientError::Stopping))
+                || (result.is_err() && self.shutdown.as_ref().is_some_and(|s| s.is_cancelled()));
+            if !left {
+                self.exec.drop_hash_locks(&run_id);
             }
             match result {
                 Ok(outcome) => outcome,

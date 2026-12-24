@@ -176,11 +176,14 @@ pub fn format_unavailable_reads_stages(reads_stages: &[String]) -> String {
 /// Drops superseded attempts (older entries for a run, stage and role that already has a newer
 /// one) first, then the oldest entries if still over [`MAX_STEPS`]. An app call's output does not
 /// supersede the model turn's of the same stage. An output a kept lock names stays, whatever its
-/// age: a `match` step or a gate still needs it. So does the newest, which was just saved. The
-/// rows can then be more than [`MAX_STEPS`], by at most the locked ones. Returns the evicted
-/// `(run_id, stage_id)` pairs that no longer have any kept copy.
+/// age, and does not count: a `match` step or a gate still needs it, and a run with many locks
+/// must not lose its other outputs for them. The newest, just saved, stays too. Returns the
+/// evicted `(run_id, stage_id)` pairs that no longer have any kept copy.
 fn evict_excess(steps: &mut Vec<KeptStep>, locks: &[HashLock]) -> Vec<(String, String)> {
-    let extra = steps.len().saturating_sub(MAX_STEPS);
+    let unlocked: Vec<usize> = (0..steps.len())
+        .filter(|&i| !locks.iter().any(|l| l.names(&steps[i])))
+        .collect();
+    let extra = unlocked.len().saturating_sub(MAX_STEPS);
     if extra == 0 {
         return Vec::new();
     }
@@ -191,8 +194,9 @@ fn evict_excess(steps: &mut Vec<KeptStep>, locks: &[HashLock]) -> Vec<(String, S
             .any(|l| l.run_id == s.run_id && l.stage_id == s.stage_id && l.role == s.role)
     };
     let last = steps.len() - 1;
-    let (first, then): (Vec<usize>, Vec<usize>) = (0..last)
-        .filter(|&i| !locks.iter().any(|l| l.row.is(&l.run_id, &steps[i])))
+    let (first, then): (Vec<usize>, Vec<usize>) = unlocked
+        .into_iter()
+        .filter(|&i| i != last)
         .partition(|&i| superseded(i));
     let drop: std::collections::BTreeSet<usize> =
         first.into_iter().chain(then).take(extra).collect();
@@ -221,6 +225,28 @@ struct HashLock {
     name: String,
     #[serde(flatten)]
     row: StepRow,
+    /// Set until the locking step ends: what this name was of before the step
+    /// ([`Workflows::settle_hash_lock`]). Kept here, so a stop in between loses nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsettled: Option<Before>,
+}
+
+/// The output a hash name was of before a step that has not ended yet locked it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Before {
+    row: Option<StepRow>,
+}
+
+impl HashLock {
+    /// Whether the lock needs `s`: it is of it, or goes back to it when its step fails.
+    fn names(&self, s: &KeptStep) -> bool {
+        self.row.is(&self.run_id, s)
+            || self
+                .unsettled
+                .as_ref()
+                .and_then(|b| b.row.as_ref())
+                .is_some_and(|r| r.is(&self.run_id, s))
+    }
 }
 
 /// The hash locks kept for `workflow_id`. A list that does not read is logged (its scope and
@@ -367,7 +393,11 @@ impl Workflows {
     /// saved as `row` (engine 8 `hash.lock`), so a `match` step or a gate's `binds` finds it
     /// after a restart. A later lock of the same name in the same run replaces the earlier one.
     /// Fails when that output is not kept. A lock whose output is no longer kept is dropped (it
-    /// can match nothing), and each run keeps its own newest [`MAX_HASH_LOCKS`].
+    /// can match nothing).
+    ///
+    /// The step that locks still runs: [`Self::settle_hash_lock`] says how it ended. Until then
+    /// the lock also keeps what it replaced. Tamma can stop before that; a step that then locks
+    /// the name again still goes back to the output of the last step that succeeded.
     pub fn keep_hash_lock(
         &self,
         wf: &WorkflowRow,
@@ -387,15 +417,60 @@ impl Workflows {
                 ));
             }
             let mut locks = hash_locks(tx, &wf.workflow_id)?;
-            locks.retain(|l| {
-                !(l.run_id == run_id && l.name == name)
-                    && steps.iter().any(|s| l.row.is(&l.run_id, s))
-            });
-            locks.push(HashLock {
-                run_id: run_id.to_owned(),
-                name: name.to_owned(),
-                row: row.clone(),
-            });
+            locks.retain(|l| steps.iter().any(|s| l.names(s)));
+            match locks
+                .iter_mut()
+                .find(|l| l.run_id == run_id && l.name == name)
+            {
+                Some(l) => {
+                    let before = std::mem::replace(&mut l.row, row.clone());
+                    l.unsettled.get_or_insert(Before { row: Some(before) });
+                }
+                None => locks.push(HashLock {
+                    run_id: run_id.to_owned(),
+                    name: name.to_owned(),
+                    row: row.clone(),
+                    unsettled: Some(Before { row: None }),
+                }),
+            }
+            inputs::keep(
+                tx,
+                HASH_LOCKS_SCOPE,
+                &wf.workflow_id,
+                &serde_json::to_value(&locks)?,
+            )
+        })
+    }
+
+    /// The step that locked `name` ended. When it `succeeded` the lock stands, and the run keeps
+    /// its own newest [`MAX_HASH_LOCKS`]. When not, the name is of what it was before the step,
+    /// or of nothing: a failed step locks nothing.
+    pub fn settle_hash_lock(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        name: &str,
+        succeeded: bool,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let mut locks = hash_locks(tx, &wf.workflow_id)?;
+            let Some(at) = locks
+                .iter()
+                .position(|l| l.run_id == run_id && l.name == name)
+            else {
+                return Ok(());
+            };
+            let Some(before) = locks[at].unsettled.take() else {
+                return Ok(());
+            };
+            if succeeded {
+                let newest = locks.remove(at);
+                locks.push(newest);
+            } else if let Some(row) = before.row {
+                locks[at].row = row;
+            } else {
+                locks.remove(at);
+            }
             let in_run = locks.iter().filter(|l| l.run_id == run_id).count();
             if in_run > MAX_HASH_LOCKS {
                 let mut extra = in_run - MAX_HASH_LOCKS;
@@ -404,6 +479,25 @@ impl Workflows {
                     extra -= usize::from(drop);
                     !drop
                 });
+            }
+            inputs::keep(
+                tx,
+                HASH_LOCKS_SCOPE,
+                &wf.workflow_id,
+                &serde_json::to_value(&locks)?,
+            )
+        })
+    }
+
+    /// Run `run_id` ended: nothing matches its hashes any more, so its locks go and the outputs
+    /// they kept count like any other.
+    pub fn drop_hash_locks(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
+        self.tx(|tx| {
+            let mut locks = hash_locks(tx, &wf.workflow_id)?;
+            let before = locks.len();
+            locks.retain(|l| l.run_id != run_id);
+            if locks.len() == before {
+                return Ok(());
             }
             inputs::keep(
                 tx,
@@ -1113,8 +1207,9 @@ mod plan_binding_tests {
         w.keep_hash_lock(&wf, "waiting", "proposal", &waiting)
             .unwrap();
         for n in 0..=MAX_HASH_LOCKS {
-            w.keep_hash_lock(&wf, "busy", &format!("h{n}"), &busy)
-                .unwrap();
+            let name = format!("h{n}");
+            w.keep_hash_lock(&wf, "busy", &name, &busy).unwrap();
+            w.settle_hash_lock(&wf, "busy", &name, true).unwrap();
         }
         assert_eq!(
             w.hash_lock(&wf.workflow_id, "waiting", "proposal").unwrap(),
@@ -1186,7 +1281,11 @@ mod plan_binding_tests {
         }
         assert!(kept(&draft), "the locked output stays");
         assert!(!kept(&checks) && !kept(&row("unlocked", 2, "planner")));
-        assert_eq!(w.cloud_outputs(&wf.workflow_id).unwrap().len(), MAX_STEPS);
+        assert_eq!(
+            w.cloud_outputs(&wf.workflow_id).unwrap().len(),
+            MAX_STEPS + 1,
+            "the locked output does not count"
+        );
         assert_eq!(
             w.hash_lock(&wf.workflow_id, "run", "proposal").unwrap(),
             Some(draft.clone())
@@ -1196,17 +1295,80 @@ mod plan_binding_tests {
         assert!(evicted["run"].iter().any(|s| s == "unlocked"));
         assert!(evicted["run"].iter().all(|s| s != "draft"));
 
-        // A later lock of that name frees the earlier output.
+        // A later lock of that name frees the earlier output, once its step succeeded.
         let redraft = row("draft", 200, "planner");
         keep("planner", "draft", 200);
         w.keep_hash_lock(&wf, "run", "proposal", &redraft).unwrap();
-        keep("implementer", "last", 201);
+        keep("implementer", "more", 201);
+        assert!(kept(&draft) && kept(&redraft), "the step may still fail");
+        w.settle_hash_lock(&wf, "run", "proposal", true).unwrap();
+        keep("implementer", "last", 202);
         assert!(!kept(&draft) && kept(&redraft));
+    }
+
+    #[test]
+    fn a_step_that_fails_leaves_the_lock_that_was_there() {
+        let (_dir, w, wf) = test_workflows();
+        let lock = |r: &StepRow| w.keep_hash_lock(&wf, "run", "proposal", r).unwrap();
+        let settle = |ok| w.settle_hash_lock(&wf, "run", "proposal", ok).unwrap();
+        let locked = || w.hash_lock(&wf.workflow_id, "run", "proposal").unwrap();
+        let [first, second, third] = [1, 2, 3].map(|seq| row("draft", seq, "planner"));
+        for r in [&first, &second, &third] {
+            w.keep_cloud_output(&wf, "run", &r.role, &r.stage_id, r.step_seq, "text")
+                .unwrap();
+        }
+        lock(&first);
+        settle(false);
+        assert_eq!(locked(), None, "there was none before");
+        lock(&first);
+        settle(true);
+        lock(&second);
+        assert_eq!(locked(), Some(second.clone()));
+        settle(false);
+        assert_eq!(locked(), Some(first.clone()));
+        // Tamma stopped after the second step locked, before it ended. The next one fails: back
+        // to the last step that succeeded, not to the one nobody heard of.
+        lock(&second);
+        lock(&third);
+        settle(false);
+        assert_eq!(locked(), Some(first));
+        // Settled once, a lock stays.
+        settle(false);
+        lock(&third);
+        settle(true);
+        settle(false);
+        assert_eq!(locked(), Some(third));
+    }
+
+    #[test]
+    fn a_run_that_ended_keeps_no_locks_and_its_outputs_count_again() {
+        let (_dir, w, wf) = test_workflows();
+        for (run, n) in (0..5).map(|n| ("done", n)).chain([("other", 9)]) {
+            let r = row(&format!("s{n}"), n, "planner");
+            w.keep_cloud_output(&wf, run, "planner", &r.stage_id, n, "text")
+                .unwrap();
+            w.keep_hash_lock(&wf, run, &format!("h{n}"), &r).unwrap();
+        }
+        for n in 0..MAX_STEPS as u32 {
+            w.keep_cloud_output(&wf, "next", "planner", &format!("n{n}"), n, "text")
+                .unwrap();
+        }
+        let count = || w.cloud_outputs(&wf.workflow_id).unwrap().len();
+        assert_eq!(count(), MAX_STEPS + 6);
+        w.drop_hash_locks(&wf, "done").unwrap();
+        assert_eq!(w.hash_lock(&wf.workflow_id, "done", "h0").unwrap(), None);
+        assert!(w
+            .hash_lock(&wf.workflow_id, "other", "h9")
+            .unwrap()
+            .is_some());
+        w.keep_cloud_output(&wf, "next", "planner", "last", 99, "text")
+            .unwrap();
+        assert_eq!(count(), MAX_STEPS + 1);
     }
 
     /// With every kept output locked, the one just saved stays too.
     #[test]
-    fn the_newest_output_is_kept_when_all_others_are_locked() {
+    fn outputs_are_kept_beside_any_number_of_locked_ones() {
         let (_dir, w, wf) = test_workflows();
         for n in 0..=MAX_STEPS as u32 {
             let r = row(&format!("s{n}"), n, "planner");
@@ -1216,13 +1378,17 @@ mod plan_binding_tests {
         }
         let kept = w.cloud_outputs(&wf.workflow_id).unwrap();
         assert_eq!(kept.len(), MAX_STEPS + 1);
-        w.keep_cloud_output(&wf, "run", "planner", "next", 99, "text")
-            .unwrap();
-        let next = row("next", 99, "planner");
-        assert!(w
-            .cloud_step_output_by_row(&wf.workflow_id, "run", &next)
-            .unwrap()
-            .is_some());
+        // Saving the second does not push out the first.
+        for n in [98, 99] {
+            w.keep_cloud_output(&wf, "run", "planner", "next", n, "text")
+                .unwrap();
+        }
+        for n in [98, 99] {
+            assert!(w
+                .cloud_step_output_by_row(&wf.workflow_id, "run", &row("next", n, "planner"))
+                .unwrap()
+                .is_some());
+        }
     }
 
     #[test]
