@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
+use tamma_workflows::cloud_tests::{TestGuard, TestsBase};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
 use serde_json::{json, Value};
@@ -242,6 +243,9 @@ struct Delivery {
     /// Cached passing `verify_gate` result keyed by worktree fingerprint so an unchanged
     /// worktree never runs verify twice.
     verify_cache: Option<tamma_workflows::devruns::worktree_floors::VerifyCache>,
+    /// What the next writing turn is told about the test edit Desktop refused last, until a
+    /// writing turn leaves the existing tests as they were. Local only.
+    refused_tests: Option<Zeroizing<String>>,
 }
 
 impl Delivery {
@@ -254,6 +258,24 @@ impl Delivery {
         self.last_verify_passed = None;
         self.verify_cache = None;
     }
+}
+
+/// The run edited or removed tests or test helpers the project already had: the server's own
+/// spelling of this refusal (tamma `DesktopRefusals`).
+const EXISTING_TESTS_EDITED: &str = "existing_tests_edited";
+/// Desktop has no recorded base commit to compare the run's tests with, so nothing passes. As a
+/// blocked step, the server asks the person, who can go on or stop the work.
+const NO_BASE_COMMIT: &str = "no_base_commit";
+
+fn no_base_commit(why: String) -> CallOutcome {
+    CallOutcome::blocked_with_detail(NO_BASE_COMMIT, why)
+}
+
+/// The run's existing tests are as its recorded base holds them, or as approved.
+struct GuardedTests {
+    base: String,
+    /// What a commit of the worktree records, as checked (`None`: no complete snapshot).
+    tree: Option<String>,
 }
 
 /// Single-use action approval recorded when the person explicitly approves an `action_approval`
@@ -474,6 +496,56 @@ impl DaemonExecutor {
             .unwrap_or_default()
     }
 
+    /// The existing-test guard ([`Workflows::guard_cloud_tests`]) of this run, for a writing
+    /// turn, the check gate and a commit alike. `Ok(None)`: this executor has no managed
+    /// worktree, so nothing it holds can be committed or delivered. A refusal drops the recorded
+    /// change with its checks and approval, and keeps what was refused on this computer: the
+    /// outcome's note is a closed code.
+    fn guard_tests(
+        &self,
+        stage_id: &str,
+        delivery: &mut Delivery,
+    ) -> Result<Option<GuardedTests>, Box<CallOutcome>> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(None);
+        };
+        let rejected = match w.guard_cloud_tests(wf) {
+            TestGuard::Unmanaged => return Ok(None),
+            TestGuard::Unchanged { base, tree } => return Ok(Some(GuardedTests { base, tree })),
+            TestGuard::Refused(refused) => {
+                let detail = refused.local_detail();
+                let _ = w.keep_live_evidence(
+                    &wf.workflow_id,
+                    &format!("step:{stage_id}:{EXISTING_TESTS_EDITED}"),
+                    &detail,
+                );
+                delivery.refused_tests = Some(Zeroizing::new(refused.agent_note()));
+                CallOutcome {
+                    status: CallStatus::NeedsRevision,
+                    note: Some(EXISTING_TESTS_EDITED.into()),
+                    local_detail: Some(detail),
+                    ..Default::default()
+                }
+            }
+            TestGuard::NoBase(why) => no_base_commit(why),
+            TestGuard::Unavailable(why) => CallOutcome {
+                status: CallStatus::Failed,
+                note: Some("worktree_floors.unavailable".into()),
+                local_detail: Some(why),
+                ..Default::default()
+            },
+        };
+        tracing::warn!(
+            stage = %stage_id,
+            reason = rejected.note.as_deref().unwrap_or_default(),
+            "the existing-test guard stopped a step"
+        );
+        delivery.change = None;
+        delivery.invalidate_verification();
+        let _ = w.record_cloud_review(wf, false, &[]);
+        Err(Box::new(rejected))
+    }
+
     fn provider_turn(
         &self,
         ctx: &StepContext<'_>,
@@ -552,8 +624,24 @@ impl DaemonExecutor {
             Ok(b) => b,
             Err(reason) => return CallOutcome::failed(reason),
         };
+        // The base this turn's test edits are compared with is known before the turn is spent.
+        if permissions.write && self.worktree.get().is_some() {
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                if let TestsBase::Missing(why) = w.cloud_tests_base(wf) {
+                    return no_base_commit(why);
+                }
+            }
+        }
         let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
         input.push_str(&assembled_brief);
+        // A repairer reads it as the last check's output when the check gate refused.
+        if let Some(note) = delivery.refused_tests.as_ref().filter(|note| {
+            permissions.write
+                && !(role == Role::Repairer && delivery.check_output.contains(note.as_str()))
+        }) {
+            input.push_str("\n\n");
+            input.push_str(note);
+        }
         if let Some(extra) = extra_input {
             input.push_str("\n\n");
             input.push_str(extra);
@@ -841,19 +929,40 @@ Return a JSON object with:
         // Enforce shared worktree safety floors after EVERY worktree turn (completed, failed,
         // or errored) so partial edits before an error/abort can never survive uninspected or
         // leave a stale verify_gate cache behind.
+        let read_only = is_review_vote || !permissions.write;
+        // A turn that may edit: the existing tests against the run's recorded base, on disk and
+        // in what a commit would record, whatever the turn did to `HEAD`.
+        let mut recorded_base = None;
+        if in_worktree && !read_only {
+            match self.guard_tests(&d.stage_id, delivery) {
+                Err(rejected) => return *rejected,
+                Ok(Some(guarded)) => {
+                    delivery.refused_tests = None;
+                    recorded_base = Some(guarded.base);
+                }
+                Ok(None) => {}
+            }
+        }
         let floor_rejection: Option<CallOutcome> =
             if let (Some(g), Some(r)) = (&floor_git, &floor_root) {
                 let after_fp =
                     tamma_workflows::devruns::worktree_floors::worktree_fingerprint(Some(g), r);
-                let base_ref = self
-                    .workflow
-                    .as_ref()
-                    .and_then(|wf| wf.params["base_oid"].as_str())
+                let base_ref = recorded_base
+                    .as_deref()
+                    .or_else(|| {
+                        self.workflow
+                            .as_ref()
+                            .and_then(|wf| wf.params["base_oid"].as_str())
+                    })
                     .unwrap_or("HEAD");
                 let mut tracked_tests = tracked_tests_before;
                 tracked_tests.extend(tamma_workflows::devruns::trusted::tracked_test_files(g, r));
                 tracked_tests.sort();
                 tracked_tests.dedup();
+                // Compared above with the recorded base, approvals included.
+                if recorded_base.is_some() {
+                    tracked_tests.clear();
+                }
                 let test_cmd: Option<Vec<String>> = self.workflow.as_ref().and_then(|wf| {
                     serde_json::from_value::<Vec<String>>(wf.params["test_command"].clone())
                         .ok()
@@ -897,7 +1006,7 @@ Return a JSON object with:
                         dirty_before: &dirty_before,
                         before_fp: before_fp.as_deref(),
                         after_fp: after_fp.as_deref(),
-                        read_only: is_review_vote || !permissions.write,
+                        read_only,
                         tracked_test_files: &tracked_tests,
                         base_tracked_snapshot: &[],
                         base_tracked_snapshot_incomplete: false,
@@ -930,7 +1039,7 @@ Return a JSON object with:
                     delivery.invalidate_verification();
                     Some(CallOutcome {
                         status: CallStatus::NeedsRevision,
-                        note: Some("existing_tests.edited".into()),
+                        note: Some(EXISTING_TESTS_EDITED.into()),
                         local_detail: Some(detail),
                         ..Default::default()
                     })
@@ -1337,6 +1446,15 @@ Return a JSON object with:
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
+        // Before the checks: they pass on a weakened test. The repairer reads why nothing ran.
+        if let Err(rejected) = self.guard_tests(&ctx.directive.stage_id, delivery) {
+            if let Some(note) = &delivery.refused_tests {
+                if rejected.note.as_deref() == Some(EXISTING_TESTS_EDITED) {
+                    delivery.check_output = note.clone();
+                }
+            }
+            return *rejected;
+        }
         let verify_git = tamma_git::Git::system().ok();
         let fp_before = tamma_workflows::devruns::worktree_floors::worktree_fingerprint(
             verify_git.as_ref(),
@@ -1877,10 +1995,21 @@ Return a JSON object with:
             ) && self.ensure_worktree(ctx)
             {
                 delivery.invalidate_verification();
-                let committed = w.cloud_commit(
-                    wf,
-                    &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
-                );
+                // Before the commit, and the commit records exactly the tree that was checked:
+                // an agent's own commit of a weakened test stays behind it in the branch's
+                // history, but what is delivered never holds it.
+                let turn = format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq);
+                let committed = match self.guard_tests(&ctx.directive.stage_id, delivery) {
+                    Err(rejected) => return *rejected,
+                    Ok(None) => w.cloud_commit(wf, &turn),
+                    Ok(Some(GuardedTests { tree: None, .. })) => {
+                        delivery.change = None;
+                        return CallOutcome::failed("git_action.failed");
+                    }
+                    Ok(Some(GuardedTests {
+                        tree: Some(tree), ..
+                    })) => w.cloud_commit_tree(wf, &turn, &tree),
+                };
                 // A secret file in what the commit records: nothing is committed, and Brain
                 // reads the contract's `blocked-secret`.
                 if committed.as_ref().is_err_and(|e| e.is_blocked_secret()) {

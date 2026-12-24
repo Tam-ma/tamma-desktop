@@ -201,6 +201,21 @@ pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevR
     Ok(rows)
 }
 
+/// The local facts of every coding run a work run started, oldest first, ended ones included.
+pub(crate) fn facts_of_work(conn: &Connection, work_id: &str) -> Result<Vec<Facts>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.facts FROM dev_run_data d
+         JOIN dev_runs r ON r.run_id = d.run_id
+         WHERE r.work_workflow_id = ?1
+         ORDER BY r.started_at_ms, r.rowid",
+    )?;
+    let facts = stmt
+        .query_map([work_id], |r| r.get::<_, String>(0))?
+        .map(|raw| raw.map(|raw| facts_from_json(&raw)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(facts)
+}
+
 /// The run a work run's stage started for one attempt (`work_stage` names the stage and the
 /// attempt), if it started one: a retry after a crash reuses it instead of starting another.
 pub(crate) fn for_work_stage(
