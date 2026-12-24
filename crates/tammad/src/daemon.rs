@@ -138,6 +138,10 @@ pub struct DaemonConfig {
     pub sandbox_probe: Option<PathBuf>,
     /// Person's home folder for building OS sandbox deny rules (`~/.ssh`, `~/.claude*`, etc.).
     pub sandbox_home: Option<PathBuf>,
+    /// Reaches nothing of this computer's own ([`Self::hermetic`], and every config a test
+    /// binary makes): secrets, sign-in tokens and secret-scan keys stay in memory, the login
+    /// keychain is never opened, and this computer's identity is never read.
+    pub hermetic: bool,
 }
 
 /// Environment variable naming the `tamma` CLI used for the injected MCP bridge.
@@ -262,12 +266,23 @@ impl DaemonConfig {
     }
 
     pub fn new(state_root: StateRoot) -> Self {
+        // A test binary never reaches the real keychain: its secrets stay in memory.
+        Self::for_harness(state_root, tamma_core::os_keychain::is_test_harness())
+    }
+
+    /// A daemon on a throwaway home that reaches nothing of this computer's own, as a test
+    /// binary's does ([`Self::hermetic`] is set): secrets stay in memory (no keychain, no
+    /// 1Password), no flow store, and no machine-load gate. `tammad store-smoke` runs the shipped
+    /// binary this way.
+    pub fn hermetic(state_root: StateRoot) -> Self {
+        Self::for_harness(state_root, true)
+    }
+
+    fn for_harness(state_root: StateRoot, test_harness: bool) -> Self {
         let mut connectors = tamma_connectors::ConnectorsConfig::for_state_root(&state_root);
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
-        // A test binary never reaches the real keychain: its secrets stay in memory.
-        let test_harness = tamma_core::os_keychain::is_test_harness();
         // Secret providers (this computer's keychain through `os_store`, and 1Password), shared
         // by connector credentials, the Fast-decisions key, account keys and secret requests.
         let secrets = Arc::new(crate::secret_providers::registry(
@@ -375,6 +390,7 @@ impl DaemonConfig {
             sandbox_home: default_sandbox_home(),
             brain,
             secrets,
+            hermetic: test_harness,
             state_root,
         }
     }
@@ -426,8 +442,7 @@ fn start_keychain_check(
     let env = config.providers.env_secrets.backend() == "os-keychain";
     let saqr = config.saqr.root_key.is_none() && config.saqr_vault.is_none();
     // Entries Tamma's secret providers saved (`tamma_secrets`): only with the OS keychain.
-    let secrets = (!tamma_core::os_keychain::is_test_harness())
-        .then(|| format!("{}:", secret_scope(&config.state_root)));
+    let secrets = keychain_secret_scope(config);
     if !(jev || env || saqr || secrets.is_some()) {
         return false;
     }
@@ -1422,21 +1437,47 @@ async fn open_providers(
     }
 }
 
+/// The prefix of the entries Tamma's secret providers saved in the OS keychain
+/// (`tamma_secrets`), for the start-up keychain check; none for a hermetic daemon, whose secrets
+/// stay in memory. Only the macOS keychain has such a check.
+#[cfg(any(target_os = "macos", test))]
+fn keychain_secret_scope(config: &DaemonConfig) -> Option<String> {
+    (!config.hermetic).then(|| format!("{}:", secret_scope(&config.state_root)))
+}
+
+/// Where the secret scan's key and HMACs are kept: the OS keychain, or memory for a hermetic
+/// daemon.
+fn digest_vault(config: &DaemonConfig) -> Arc<dyn crate::net_digests::DigestVault> {
+    use crate::net_digests::{KeychainVault, MemoryVault};
+    if config.hermetic {
+        Arc::new(MemoryVault::default())
+    } else {
+        Arc::new(KeychainVault::for_state_root(config.state_root.path()))
+    }
+}
+
+/// Where the sign-in service keeps its refresh token: the OS keychain, or memory for a
+/// hermetic daemon.
+fn issuer_vault(config: &DaemonConfig) -> Arc<dyn tamma_brain_client::IssuerVault> {
+    if config.hermetic {
+        Arc::new(tamma_brain_client::MemoryVault::default())
+    } else {
+        Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
+            config.state_root.path(),
+        ))
+    }
+}
+
 /// The secret scan's HMACs: the session secret now, the stored key and identity values on a
-/// background thread. A test binary keeps them in memory and reads none of this computer's
+/// background thread. A hermetic daemon keeps them in memory and reads none of this computer's
 /// identity.
 fn open_net_digests(
     config: &DaemonConfig,
     session: &crate::ipc::UserSessionSecret,
 ) -> Arc<crate::net_digests::NetDigests> {
-    use crate::net_digests::{DigestVault, KeychainVault, MemoryVault, NetDigests};
-    let test_harness = tamma_core::os_keychain::is_test_harness();
-    let vault: Arc<dyn DigestVault> = if test_harness {
-        Arc::new(MemoryVault::default())
-    } else {
-        Arc::new(KeychainVault::for_state_root(config.state_root.path()))
-    };
-    let digests = NetDigests::new(vault);
+    use crate::net_digests::NetDigests;
+    let hermetic = config.hermetic;
+    let digests = NetDigests::new(digest_vault(config));
     digests.register(
         tamma_decide::netscan::DigestKind::TammaToken,
         session.as_str(),
@@ -1445,7 +1486,7 @@ fn open_net_digests(
     let spawned = std::thread::Builder::new()
         .name("tamma-net-digests".into())
         .spawn(move || {
-            if !test_harness {
+            if !hermetic {
                 let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                     .filter(|h| !h.is_empty())
                     .map(PathBuf::from);
@@ -1953,17 +1994,9 @@ async fn open_brain(
         .await
     {
         Ok(Ok(svc)) => {
-            // The sign-in service's refresh token lives in the OS keychain; a test binary keeps
-            // it in memory.
-            let vault: Arc<dyn tamma_brain_client::IssuerVault> =
-                if tamma_core::os_keychain::is_test_harness() {
-                    Arc::new(tamma_brain_client::MemoryVault::default())
-                } else {
-                    Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
-                        config.state_root.path(),
-                    ))
-                };
-            svc.set_issuer_vault(vault);
+            // The sign-in service's refresh token lives in the OS keychain; a hermetic daemon
+            // keeps it in memory.
+            svc.set_issuer_vault(issuer_vault(config));
             let workflows = state
                 .workflows
                 .as_ref()
@@ -2304,6 +2337,29 @@ mod tests {
     use super::*;
     mod flow_triggers;
     mod watchdog;
+
+    /// `tammad store-smoke` runs the shipped binary with [`DaemonConfig::hermetic`]: none of
+    /// the keychain's vaults is chosen, and the start-up keychain check has no Tamma entries to
+    /// look at. The same home without the flag would use the keychain's (not opened here).
+    #[test]
+    fn a_hermetic_daemon_never_opens_the_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let hermetic = DaemonConfig::hermetic(StateRoot::open(dir.path()).unwrap());
+        assert!(hermetic.hermetic);
+        assert!(format!("{:?}", digest_vault(&hermetic)).starts_with("MemoryVault"));
+        assert!(format!("{:?}", issuer_vault(&hermetic)).starts_with("MemoryVault"));
+        assert_eq!(keychain_secret_scope(&hermetic), None);
+        assert_eq!(hermetic.providers.env_secrets.backend(), "memory");
+
+        // The same home without the flag (as `tammad run` on a person's computer) uses the
+        // keychain's. Nothing is opened by building it.
+        let own = DaemonConfig::for_harness(StateRoot::open(dir.path()).unwrap(), false);
+        assert!(!own.hermetic);
+        assert_ne!(own.providers.env_secrets.backend(), "memory");
+        assert!(format!("{:?}", digest_vault(&own)).starts_with("KeychainVault"));
+        assert!(format!("{:?}", issuer_vault(&own)).starts_with("SignInKeychain"));
+        assert!(keychain_secret_scope(&own).is_some());
+    }
 
     /// The drain closes the provider hub: a thread of this daemon still running afterwards (a
     /// model refresh, a sign-in) never writes `state.json`, which the next daemon on the folder
