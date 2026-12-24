@@ -2498,6 +2498,8 @@ export const ar: Record<MessageKey, string> = {
   "devruns.status.no_root_cause": "تصحيح الأخطاء — لم يُؤكَّد السبب الجذري بعد",
   "devruns.status.handedOff": "يجري تصحيح التغيير قبل متابعته",
   "devruns.status.repeating": "{name} — النتيجة نفسها تتكرر: أخبر Tamma بما يجب تغييره، أو أوقفه",
+  "devruns.status.retries_exhausted": "{name} — رفض Tamma المحاولات: أخبره بما يجب تغييره، أو أوقفه",
+  "devruns.status.same_result_after_answer": "{name} — عادت النتيجة نفسها بعد الإجابة مباشرة: أخبر Tamma بما يجب تغييره، أو أوقفه",
   "devruns.status.cannot_run_commands": "{name} — لا يستطيع الوكيل تشغيل الأوامر",
   "devruns.status.missing_tool": "{name} — يحتاج إلى برنامج لم يستطع Tamma تثبيته: تخطَّ الفحوص التي تحتاجه، أو استخدم بديلًا، أو أوقفه",
   "devruns.status.error": "سيحاول Tamma مجددًا: {message}",

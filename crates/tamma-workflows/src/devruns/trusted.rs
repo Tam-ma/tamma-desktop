@@ -2173,16 +2173,31 @@ pub fn changed_between(before: &[(String, String)], after: &[(String, String)]) 
 /// with LF line ends, or `0` alone for a missing file (so deleting an empty file is a change),
 /// each part ended by a NUL byte.
 pub fn red_tests_sha256(root: &Path, files: &[String]) -> String {
-    hash_files(root, files, |path, bytes| match bytes {
-        Some(bytes) => [&b"1"[..], &test_part(path, &lf_only(bytes))].concat(),
-        None => b"0".to_vec(),
+    hash_files(root, files, |path, bytes| {
+        match red_hash_part(path, bytes, false) {
+            Some(part) => [&b"1"[..], &part].concat(),
+            None => b"0".to_vec(),
+        }
     })
 }
 
 /// The red tests' hash as builds before the guarded files recorded it: each whole file as read.
 /// A run recorded then is checked this way (`Facts::whole_file_red_hash`).
 pub fn whole_file_red_tests_sha256(root: &Path, files: &[String]) -> String {
-    hash_files(root, files, |_, bytes| bytes.unwrap_or_default().to_vec())
+    hash_files(root, files, |path, bytes| {
+        red_hash_part(path, bytes, true).unwrap_or_default()
+    })
+}
+
+/// What the red tests' hash reads of one file's `bytes` (`None`: missing): its test part with
+/// LF line ends, or with `whole_file` ([`whole_file_red_tests_sha256`]) the whole file, a
+/// missing one read as empty. Two files with the same part hash the same, so a check of the
+/// files compares by this and by nothing else.
+pub(crate) fn red_hash_part(path: &str, bytes: Option<&[u8]>, whole_file: bool) -> Option<Vec<u8>> {
+    if whole_file {
+        return Some(bytes.unwrap_or_default().to_vec());
+    }
+    bytes.map(|b| test_part(path, &lf_only(b)))
 }
 
 /// `part` gets each file's bytes, or `None` when it cannot be read.
@@ -4334,7 +4349,8 @@ pub fn na_refusal(
     let id = &claim.id;
     let refuse = |why: String| {
         Some(format!(
-            "`{id}` n/a was not accepted: {why} Otherwise mark `{id}` done and say what the change does."
+            "{} {why} Otherwise mark `{id}` done and say what the change does.",
+            super::coding::na_not_accepted(id)
         ))
     };
     let Some(reason) = &claim.reason else {
