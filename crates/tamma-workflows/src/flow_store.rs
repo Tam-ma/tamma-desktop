@@ -268,60 +268,6 @@ impl LoadedPrompts {
     }
 }
 
-#[cfg(test)]
-mod loaded_prompts_tests {
-    use super::*;
-
-    fn prompt(key: &str, raw: &str) -> StoredPrompt {
-        let (role, action) = key.split_once('/').unwrap();
-        StoredPrompt {
-            key: key.into(),
-            role: role.into(),
-            action: action.into(),
-            sha256: hex_sha256(raw.as_bytes()),
-            version: Some(1),
-            variables: Vec::new(),
-            raw: raw.into(),
-        }
-    }
-
-    #[test]
-    fn a_prompt_still_downloading_keeps_its_earlier_verified_copy() {
-        let previous = LoadedPrompts {
-            prompts: BTreeMap::from([
-                (
-                    "tester/write-tests".into(),
-                    prompt("tester/write-tests", "old tests"),
-                ),
-                (
-                    "planner/plan-work".into(),
-                    prompt("planner/plan-work", "old plan"),
-                ),
-                ("dropped/action".into(), prompt("dropped/action", "gone")),
-            ]),
-            seq: Some(1),
-            ..LoadedPrompts::default()
-        };
-        let next = LoadedPrompts {
-            prompts: BTreeMap::from([(
-                "planner/plan-work".into(),
-                prompt("planner/plan-work", "new plan"),
-            )]),
-            downloading: BTreeSet::from(["tester/write-tests".to_owned()]),
-            seq: Some(2),
-            ..LoadedPrompts::default()
-        }
-        .keeping_from(&previous);
-        // The changed prompt not downloaded yet answers with its earlier copy.
-        assert_eq!(next.prompts["tester/write-tests"].raw, "old tests");
-        // A prompt already downloaded is the new one; one the new index dropped is gone.
-        assert_eq!(next.prompts["planner/plan-work"].raw, "new plan");
-        assert!(!next.prompts.contains_key("dropped/action"));
-        assert!(next.downloading.contains("tester/write-tests"));
-        assert_eq!(next.seq, Some(2));
-    }
-}
-
 /// A prompt file the chosen set lacks and needs to download.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WantedPrompt {
@@ -1197,4 +1143,58 @@ fn is_real_dir(entry: &std::fs::DirEntry) -> bool {
 
 fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
     std::fs::read_dir(dir).into_iter().flatten().flatten()
+}
+
+#[cfg(test)]
+mod loaded_prompts_tests {
+    use super::*;
+
+    fn prompt(key: &str, raw: &str) -> StoredPrompt {
+        let (role, action) = key.split_once('/').unwrap();
+        StoredPrompt {
+            key: key.into(),
+            role: role.into(),
+            action: action.into(),
+            sha256: hex_sha256(raw.as_bytes()),
+            version: Some(1),
+            variables: Vec::new(),
+            raw: raw.into(),
+        }
+    }
+
+    #[test]
+    fn a_prompt_still_downloading_keeps_its_earlier_verified_copy() {
+        let previous = LoadedPrompts {
+            prompts: BTreeMap::from([
+                (
+                    "tester/write-tests".into(),
+                    prompt("tester/write-tests", "old tests"),
+                ),
+                (
+                    "planner/plan-work".into(),
+                    prompt("planner/plan-work", "old plan"),
+                ),
+                ("dropped/action".into(), prompt("dropped/action", "gone")),
+            ]),
+            seq: Some(1),
+            ..LoadedPrompts::default()
+        };
+        let next = LoadedPrompts {
+            prompts: BTreeMap::from([(
+                "planner/plan-work".into(),
+                prompt("planner/plan-work", "new plan"),
+            )]),
+            downloading: BTreeSet::from(["tester/write-tests".to_owned()]),
+            seq: Some(2),
+            ..LoadedPrompts::default()
+        }
+        .keeping_from(&previous);
+        // The changed prompt not downloaded yet answers with its earlier copy.
+        assert_eq!(next.prompts["tester/write-tests"].raw, "old tests");
+        // A prompt already downloaded is the new one; one the new index dropped is gone.
+        assert_eq!(next.prompts["planner/plan-work"].raw, "new plan");
+        assert!(!next.prompts.contains_key("dropped/action"));
+        assert!(next.downloading.contains("tester/write-tests"));
+        assert_eq!(next.seq, Some(2));
+    }
 }
