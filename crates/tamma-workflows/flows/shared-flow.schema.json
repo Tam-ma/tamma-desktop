@@ -58,7 +58,8 @@
         "properties": {
           "skip_if_completed_within_secs": { "type": "integer", "minimum": 0 },
           "outcomes": { "description": "The outcomes of a completed run's last step that count as a recent run. The loader also checks each name against the outcomes the last step's primitive can give, which this format cannot see.", "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "minItems": 1 },
-          "each_start_runs": { "description": "Every start is a run of its own, with its own input. Not with skip_if_completed_within_secs.", "type": "boolean" }
+          "each_start_runs": { "description": "Every start is a run of its own, with its own input. Not with skip_if_completed_within_secs.", "type": "boolean" },
+          "held_start_max_age_secs": { "description": "How long a start on this trigger may be kept while the flow downloads, in seconds; past it, the start ends without a run when the flow comes. Optional: not given, a kept start waits with no limit. The flow decides how long; Tamma sets no most.", "type": "integer", "minimum": 1 }
         },
         "dependentRequired": {
           "skip_if_completed_within_secs": ["outcomes"],

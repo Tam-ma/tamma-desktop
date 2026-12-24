@@ -114,7 +114,7 @@ fn landing_a_base_nothing_has_checked_out_moves_the_ref_only() {
     // Fast-forward only: a base that moved on is refused and left alone.
     let (_, other) = fx.work("w2", "refs/heads/main");
     let err = fx.ws.land_local(&fx.repo, "release", &other).unwrap_err();
-    assert!(matches!(err, GitError::Conflict(_)), "{err}");
+    assert!(matches!(err, GitError::Conflict(_)), "not a conflict");
     assert_eq!(git(&fx.repo, &["rev-parse", "release"]), head);
 }
 
@@ -180,7 +180,10 @@ fn merge_back_into_the_root_leaves_it_untouched() {
         .ws
         .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/release"))
         .unwrap_err();
-    assert!(err.to_string().contains("changed since the fork"), "{err}");
+    assert!(
+        err.to_string().contains("changed since the fork"),
+        "not the fork guard's refusal"
+    );
 }
 
 /// Runs git expecting it to stop (non-zero), as a paused rebase does.
