@@ -655,6 +655,14 @@ fn observer_tab_fixture(
                         json!({"result": {"value": true}})
                     }
                 }
+                "Network.loadNetworkResource" => {
+                    let found = params["url"].as_str().unwrap().contains("/found");
+                    json!({"resource": {
+                        "success": found,
+                        "httpStatusCode": if found { 200 } else { 404 },
+                        "stream": if found { json!("body-1") } else { Value::Null },
+                    }})
+                }
                 _ => json!({}),
             };
             peer.send(&json!({"id": request["id"], "result": result}));
@@ -796,4 +804,63 @@ fn declared_icon_history_cap_overflow_marks_loader_unknown_and_fails_closed() {
         drop(backend);
         worker.join().unwrap();
     }
+}
+
+/// The browser here never requests an icon, so what is logged comes from the backend's own check.
+#[test]
+fn icons_replaced_before_chrome_asked_for_them_are_checked_once() {
+    let icon = |name: &str| format!("http://127.0.0.1:8080/{name}");
+    let read = json!({"result": {"value": {
+        "ok": true,
+        "urls": [icon("before-load.ico"), icon("missing.ico"), icon("found.ico"), icon("now.ico")],
+        "since_load": [icon("missing.ico#a"), icon("missing.ico"), icon("found.ico"), icon("now.ico")],
+        "live": [icon("now.ico")],
+    }}});
+    let (backend, worker) = observer_tab_fixture(vec![read; 4]);
+    // No icon request is coming from this browser: don't wait for one.
+    lock(&backend.state)
+        .tabs
+        .get_mut("tab")
+        .unwrap()
+        .favicon_wait
+        .per_request = Duration::from_millis(500);
+    backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+    let logged = |entries: Vec<ConsoleEntry>| {
+        entries
+            .into_iter()
+            .map(|e| (e.level, e.url.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let missing = vec![("error".to_owned(), icon("missing.ico"))];
+    assert_eq!(logged(backend.console("tab").unwrap()), missing);
+    assert_eq!(logged(backend.console("tab").unwrap()), missing, "once");
+    let network = backend.network("tab").unwrap();
+    assert_eq!(network.len(), 1, "{network:?}");
+    assert_eq!(
+        (network[0].url.as_str(), network[0].status),
+        (icon("missing.ico").as_str(), 404)
+    );
+    assert_eq!(network[0].loader_id.as_deref(), Some("loader-1"));
+    assert_eq!(
+        network[0].request_id,
+        backend.console("tab").unwrap()[0].request_id,
+        "the console error names its request"
+    );
+    drop(backend);
+    let calls = worker.join().unwrap();
+    let requested = calls
+        .iter()
+        .filter(|c| c["method"] == "Network.loadNetworkResource")
+        .map(|c| c["params"]["url"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requested,
+        [icon("missing.ico"), icon("found.ico")],
+        "not the icon Chrome could never request, nor the one still declared"
+    );
+    let closed = calls.iter().filter(|c| c["method"] == "IO.close").count();
+    assert_eq!(
+        closed, 1,
+        "the body Chrome holds for the found icon is let go"
+    );
 }
