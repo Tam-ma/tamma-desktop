@@ -9283,7 +9283,6 @@ impl Workflows {
         with_reason: bool,
         wake: bool,
     ) -> Result<()> {
-        self.forget_prompt_wait(run_id);
         let now_ms = self.now_ms();
         let (remote, wake_after, children, turns) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
@@ -9340,6 +9339,11 @@ impl Workflows {
             };
             Ok((remote, wake_after, children, Some(turns)))
         })?;
+        // Its prompt wait is forgotten only once the cancel is recorded: a caller that drives
+        // the run itself (`devrun_run_child`) is rung by it and reads the row, which must say
+        // cancelled then, not still active. Prompts that come in between drive nothing: a pass
+        // of a run no longer active does nothing.
+        self.forget_prompt_wait(run_id);
         // A heavy step of this run waiting at the load gate leaves the queue now.
         self.wake_load_gate();
         // Stop both the run's model turn AND any in-flight local test / base-verification command.

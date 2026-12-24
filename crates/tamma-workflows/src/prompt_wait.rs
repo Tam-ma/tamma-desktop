@@ -121,7 +121,8 @@ pub enum Asker {
     CannotTell,
 }
 
-/// Called with a point and an id as a kept flow start reaches it (tests only).
+/// Called with a point and an id as a kept flow start reaches it, or as a run's prompt wait is
+/// forgotten (tests only).
 #[cfg(feature = "test-fixtures")]
 pub type HeldStartHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
@@ -217,8 +218,9 @@ pub(crate) struct PromptWaits {
     asker_not_known: std::sync::atomic::AtomicBool,
     /// Whether the daemon is stopping; none: it never is.
     stopping: Mutex<Option<KeptStartsStopping>>,
-    /// Called at named points of a kept start (`before_hold`, `before_start`), for tests that
-    /// change things in between.
+    /// Called at named points of a kept start (`before_hold`, `before_start`), and with a run's
+    /// id once its prompt wait is forgotten and its caller rung (`wait_forgotten`), for tests
+    /// that change things in between.
     #[cfg(feature = "test-fixtures")]
     held_hook: Mutex<Option<HeldStartHook>>,
 }
@@ -474,8 +476,11 @@ impl Workflows {
         let gone = lock(&self.prompt_waits.runs).remove(run_id);
         self.forget_said(gone.into_iter().map(|w| w.project_id).collect());
         // Its caller, if it drives it itself, looks again: it waits for nothing now.
-        let _inline = lock(&self.prompt_waits.inline);
-        self.prompt_waits.inline_rung.notify_all();
+        {
+            let _inline = lock(&self.prompt_waits.inline);
+            self.prompt_waits.inline_rung.notify_all();
+        }
+        self.held_hook("wait_forgotten", run_id);
     }
 
     /// If run `run_id` is driven by its caller, says its prompts came and rings the caller
@@ -973,7 +978,8 @@ impl Workflows {
     fn held_hook(&self, _point: &str, _id: &str) {}
 
     /// Calls `hook` with the point and the flow (`before_hold`) or kept start (`before_start`)
-    /// as a kept flow start reaches it.
+    /// as a kept flow start reaches it, and with a run whose prompt wait was forgotten
+    /// (`wait_forgotten`).
     #[cfg(feature = "test-fixtures")]
     pub fn on_held_start_for_tests(&self, hook: HeldStartHook) {
         *lock(&self.prompt_waits.held_hook) = Some(hook);

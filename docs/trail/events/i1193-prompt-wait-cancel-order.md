@@ -1,0 +1,33 @@
+---
+schema: 1
+kind: incident
+issue: 1193
+title: A coding child stopped while it waits for prompts ends cancelled, not "tries again"
+date: 2026-12-24
+session: 641923f6-31cd-4ade-99f2-b4027a8ada5a
+agent: claude-code
+---
+
+## What happened
+Windows CI on #1116 failed once in `a_cycle_stopped_while_its_coding_child_waits_leaves_nothing_to_drive`
+(#1124's test). `devrun_cancel_run` forgot the run's prompt wait before it recorded the
+cancel. That rang the caller in `wait_inline`, which found no wait (`NotWaiting`, checked
+before the stop), and `devrun_run_child` read the row while it was still active. The cycle got
+`DEVRUN.CHILD.STOPPED` ("The coding step stopped before it ended. Tamma tries again.") for a
+child that had been stopped on purpose. The cancel was recorded a moment later and no turn ran.
+
+Now the cancel is recorded first, and the wait is forgotten after. Prompts that come in between
+only kick a pass, which does nothing for a run that is no longer active. The test holds the stop
+just after the wait is forgotten (a test hook, `wait_forgotten`) until the child has answered,
+so it fails every time on the old order, with no sleeps.
+
+`requirements_cancel_run` and `workflow_cancel` still forget first. No caller drives those runs
+itself and reads the row once rung (`drive_inline` is used only by `devrun_run_child`).
+Forgetting first is the safer order there: no prompts that come during the cancel can kick a
+drive.
+
+## What we learned
+- When one thread wakes another, record the state the woken one reads before ringing it. If the
+  ring comes first, the woken thread can read the old state.
+- A timing race needs a test that forces the bad order. Hold the waking thread just after the
+  ring, in a test hook, until the woken one has answered. Then the old order fails every time.
