@@ -581,7 +581,7 @@ async fn output_that_cannot_be_hashed_stops_the_steps_later_calls() {
             }
 
             // Kept whole, the step goes on, and reports the hash of what the turn saved.
-            let exec = Scripted::replying(&[reply.clone()]);
+            let exec = Scripted::replying(std::slice::from_ref(&reply));
             let (result, receipts) = run(flow(), exec.clone()).await;
             assert_eq!(result["status"], "completed", "{case}: {result}");
             assert_eq!(*exec.git_actions.lock().unwrap(), ["commit", "push"]);
