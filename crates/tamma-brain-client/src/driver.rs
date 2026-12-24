@@ -1602,7 +1602,7 @@ impl RemoteRunDriver {
                     // A receipt kept for this step: it ran, and Tamma stopped before the cell
                     // took its second report (see `report_step`). It is only reported.
                     let (receipt, unsupported, no_workspace) =
-                        match self.store.kept_resend(run_id)? {
+                        match self.store.kept_resend(run_id, seq)? {
                             Some(kept) => (kept, false, false),
                             // `directive` is moved in and dropped inside; only the receipt
                             // returns.
@@ -2130,11 +2130,12 @@ impl RemoteRunDriver {
                     // the receipt says so. Its executor says what git holds; a call that only
                     // ran without an error has no outcome. Like a tracker action it has no
                     // `action_key`, so none is ever named after its stage.
-                    ExactCall::GitAction { .. } => {
+                    ExactCall::GitAction { action_key, .. } => {
                         if o.action_outcome.is_some() {
                             keyless_outcome = o.action_outcome;
                             action = None;
-                        } else if o.note.as_deref() == Some(NOTHING_TO_COMMIT)
+                        } else if action_key == "commit"
+                            && o.note.as_deref() == Some(NOTHING_TO_COMMIT)
                             && directive.accepts_action_outcome(ActionOutcome::NothingToDo)
                         {
                             // The status and the note stay as for a cell that does not know it.
@@ -2915,7 +2916,7 @@ impl RemoteRunDriver {
                     "the gateway refused `nothing_to_do`; reporting the step as failed"
                 );
                 req.receipt.action_outcome = None;
-                self.store.keep_resend(run_id, &req.receipt)?;
+                self.store.keep_resend(run_id, req.step_seq, &req.receipt)?;
                 self.next(req).await
             }
             other => other,

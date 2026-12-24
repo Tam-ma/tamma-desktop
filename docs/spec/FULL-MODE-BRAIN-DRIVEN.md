@@ -195,3 +195,9 @@ Lint commands follow the exact same separation: unambiguous base-pinned manifest
 - **SaaS-only server workflows (`CellPool::Saas`):** Server-side GitHub Actions / SaaS tenant workflows are outside this spec except where they share `BrainCellDtos.cs`.
 - **New Mobile UI chrome:** Mobile displays chat narration and `AwaitHuman` prompts through the existing `tammad` event stream; custom mobile-only flow editors are out of scope.
 - **Relaxing the zero-code privacy boundary:** Source code, repo paths, and secrets remain strictly on-device.
+
+---
+
+## 10. A Commit Step With Nothing to Commit (`nothing_to_do`)
+
+Desktop reports `action_outcome: nothing_to_do` only for the action `commit`, only when git has nothing new, and only when the step's `accepts_action_outcomes` names it. The receipt stays `failed` with `git_action.nothing_to_commit`. If the gateway refuses it with a 400, the same receipt goes once more without the value.

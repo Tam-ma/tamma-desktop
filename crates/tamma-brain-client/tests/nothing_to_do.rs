@@ -300,6 +300,35 @@ async fn a_commit_that_failed_is_not_nothing_to_do() {
     );
 }
 
+/// Only a commit has it: the same note from another git action is a failure like any other.
+#[tokio::test]
+async fn another_git_action_never_has_the_outcome() {
+    let mut step = commit_stage("save_it", 1);
+    step["exact_calls"][0]["action_key"] = json!("status");
+    let gateway = Gateway::start(vec![started_with(step), completed("tok-2")]).await;
+    assert_eq!(run(&gateway).await, (status::COMPLETED, 1));
+    assert_eq!(gateway.receipts(), [json!(["tok-1", 1, failed()])]);
+}
+
+/// A receipt kept for one step is not sent for another one, whatever its run token.
+#[tokio::test]
+async fn a_receipt_kept_for_another_step_is_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    let exec = NothingToCommit::new();
+    let gateway = Gateway::start(vec![started("made"), completed("tok-2")]).await;
+    let driver = driver(dir.path(), &gateway, store.clone(), exec.clone());
+    let (s, _) = driver.start(&start_request()).await.unwrap();
+    let other = serde_json::from_value(failed()).unwrap();
+    store.keep_resend(RUN, 7, &other).unwrap();
+    let ended = driver.drive(s.run_id, s.run_token, s.directive, 0).await;
+    assert_eq!((ended.status(), exec.calls()), (status::COMPLETED, 1));
+    assert_eq!(
+        gateway.receipts(),
+        [json!(["tok-1", 1, {"status": "succeeded", "action_outcome": "done"}])]
+    );
+}
+
 /// A gateway rolled back in the middle of a run: the step is reported again once, without the
 /// value, and the run goes on. Each later step goes by its own list: one that still names the
 /// value has its own first try, and one that no longer does gets the failed receipt at once.
@@ -426,5 +455,5 @@ async fn a_stop_between_the_refusal_and_the_resend_loses_nothing_and_repeats_not
         1,
         "only the second step ran after the restart"
     );
-    assert_eq!(store.kept_resend(RUN).unwrap(), None);
+    assert_eq!(store.kept_resend(RUN, 1).unwrap(), None);
 }
