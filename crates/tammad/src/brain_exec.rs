@@ -7723,6 +7723,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         };
         let ctx = StepContext {
@@ -7816,6 +7817,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         }
     }
@@ -8099,6 +8101,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         };
         let ctx = StepContext {

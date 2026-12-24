@@ -925,6 +925,11 @@ pub struct StepDirective {
     /// Left out when the stage declares none; redacted in `Debug`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<StagePrompt>,
+    /// The `action_outcome` values the cell takes for this step beyond `done`,
+    /// `needs_approval` and `denied` (Tam-ma/tamma#893). Left out: none. Kept as strings, so a
+    /// name this version does not know is ignored; see [`Self::accepts_action_outcome`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts_action_outcomes: Vec<String>,
 }
 
 /// Engine 13 wire prompt structure on `StepDirective.prompt`.
@@ -1049,6 +1054,13 @@ impl StagePrompt {
 }
 
 impl StepDirective {
+    /// Whether the cell announces on this step that it takes `outcome`.
+    pub fn accepts_action_outcome(&self, outcome: ActionOutcome) -> bool {
+        self.accepts_action_outcomes
+            .iter()
+            .any(|name| name == outcome.as_str())
+    }
+
     /// Whether this directive explicitly requests a review vote (`review_approved`) regardless
     /// of which specialist role runs the turn (D15-2).
     pub fn is_review_vote(&self) -> bool {
@@ -1592,8 +1604,8 @@ pub enum ActionOutcome {
     NeedsApproval,
     /// Refused; the workflow takes its fallback (not a run failure).
     Denied,
-    /// A `commit` stage found nothing to commit (Tam-ma/tamma#893): never `done`. Sent only to a
-    /// cell that announces it.
+    /// A `commit` stage found nothing to commit (Tam-ma/tamma#893): never `done`. Sent only for
+    /// a step that announces it ([`StepDirective::accepts_action_outcomes`]).
     NothingToDo,
 }
 
@@ -3405,10 +3417,48 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
+    }
+
+    /// The list never makes a step fail to parse, and only a known name in it counts.
+    #[test]
+    fn a_step_names_the_extra_action_outcomes_its_cell_takes() {
+        let step = |accepts: Option<serde_json::Value>| -> StepDirective {
+            let mut d = json!({
+                "step_id": "s", "step_seq": 1, "stage_id": "save_it", "pack_version": "p@1",
+                "workflow_version": "1", "role": "orchestrator", "compiled_brief": "",
+                "acceptance_checks": [], "max_retries": 0, "directive_hash": "h",
+                "expires_at_ms": 0, "watermark_id": "w",
+            });
+            if let Some(names) = accepts {
+                d["accepts_action_outcomes"] = names;
+            }
+            serde_json::from_value(d).unwrap()
+        };
+        for (names, accepted) in [
+            (None, false),
+            (Some(json!([])), false),
+            (Some(json!(["made_up_later"])), false),
+            (Some(json!(["nothing_to_do"])), true),
+            (Some(json!(["made_up_later", "nothing_to_do"])), true),
+        ] {
+            let d = step(names.clone());
+            assert_eq!(
+                d.accepts_action_outcome(ActionOutcome::NothingToDo),
+                accepted,
+                "{names:?}"
+            );
+            // Left out again when empty; an unknown name is kept as it came.
+            let sent = serde_json::to_value(&d).unwrap();
+            assert_eq!(
+                sent.get("accepts_action_outcomes").cloned(),
+                names.filter(|n| n != &json!([]))
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! A `commit` stage with nothing to commit (Tam-ma/tamma#893). To a cell that announces
-//! `nothing_to_do` the receipt carries it; to any other it stays `failed` with the note. A
+//! A `commit` stage with nothing to commit (Tam-ma/tamma#893). When the step's
+//! `accepts_action_outcomes` names `nothing_to_do` the receipt carries it; otherwise it is
+//! `failed` with the note only. A
 //! gateway that refuses the value with a 400 gets the same receipt once more without it, also
 //! when Tamma stopped in between, and the step never runs again for that.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -146,8 +147,13 @@ impl ExactCallExecutor for NothingToCommit {
     }
 }
 
+/// A commit stage whose cell announces `nothing_to_do`.
 fn commit_stage(stage: &str, step_seq: u32) -> Value {
-    json!({
+    commit_stage_accepting(stage, step_seq, Some(json!(["nothing_to_do"])))
+}
+
+fn commit_stage_accepting(stage: &str, step_seq: u32, accepts: Option<Value>) -> Value {
+    let mut step = json!({
         "step_id": format!("step-{stage}"), "step_seq": step_seq, "stage_id": stage,
         "pack_version": "made-up@1.0.0", "workflow_version": "1.0.0", "role": "orchestrator",
         "recommended_tier": "fast", "compiled_brief": "Save the made-up work.",
@@ -155,16 +161,24 @@ fn commit_stage(stage: &str, step_seq: u32) -> Value {
         "exact_calls": [{"type": "git_action", "action_key": "commit"}],
         "max_retries": 0, "directive_hash": "a".repeat(64), "expires_at_ms": u64::MAX,
         "watermark_id": "wm-nothing",
-    })
+    });
+    if let Some(names) = accepts {
+        step["accepts_action_outcomes"] = names;
+    }
+    step
 }
 
 fn started(stage: &str) -> Reply {
+    started_with(commit_stage(stage, 1))
+}
+
+fn started_with(directive: Value) -> Reply {
     Reply::Answer(
         200,
         json!({
             "protocol_version": "v2", "run_id": RUN, "pack_version": "made-up@1.0.0",
             "workflow_version": "1.0.0", "run_token": "tok-1", "delivers_changes": true,
-            "directive": commit_stage(stage, 1),
+            "directive": directive,
         }),
     )
 }
@@ -193,7 +207,6 @@ fn driver(
     gateway: &Gateway,
     store: Arc<BrainStore>,
     exec: Arc<NothingToCommit>,
-    announced: bool,
 ) -> RemoteRunDriver {
     store.set_enabled(true).unwrap();
     store.accept_workflow_consent().unwrap();
@@ -206,13 +219,11 @@ fn driver(
         Some(Zeroizing::new("test-seat-jwt".into())),
         store.clone(),
     );
-    RemoteRunDriver::new(client, store, exec, CancellationToken::new())
-        .with_retry(RetryPolicy {
-            attempts: 1,
-            base: Duration::from_millis(1),
-            max: Duration::from_millis(1),
-        })
-        .with_nothing_to_do_announced(announced)
+    RemoteRunDriver::new(client, store, exec, CancellationToken::new()).with_retry(RetryPolicy {
+        attempts: 1,
+        base: Duration::from_millis(1),
+        max: Duration::from_millis(1),
+    })
 }
 
 fn start_request() -> StartRunRequest {
@@ -235,11 +246,11 @@ fn start_request() -> StartRunRequest {
 }
 
 /// Starts and drives a run. Returns the status it ended with and how many calls it ran.
-async fn run(gateway: &Gateway, announced: bool) -> (&'static str, usize) {
+async fn run(gateway: &Gateway) -> (&'static str, usize) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(BrainStore::open_in_memory().unwrap());
     let exec = NothingToCommit::new();
-    let driver = driver(dir.path(), gateway, store, exec.clone(), announced);
+    let driver = driver(dir.path(), gateway, store, exec.clone());
     let (s, _) = driver.start(&start_request()).await.unwrap();
     let ended = driver.drive(s.run_id, s.run_token, s.directive, 0).await;
     (ended.status(), exec.calls())
@@ -256,11 +267,25 @@ fn nothing_to_do() -> Value {
 }
 
 #[tokio::test]
-async fn a_cell_that_announces_it_gets_the_outcome_and_any_other_the_failed_receipt() {
-    for (announced, receipt) in [(true, nothing_to_do()), (false, failed())] {
-        let gateway = Gateway::start(vec![started("save_it"), completed("tok-2")]).await;
-        assert_eq!(run(&gateway, announced).await, (status::COMPLETED, 1));
-        assert_eq!(gateway.receipts(), [json!(["tok-1", 1, receipt])]);
+async fn a_step_that_announces_it_gets_the_outcome_and_any_other_the_failed_receipt() {
+    for (accepts, receipt) in [
+        (Some(json!(["nothing_to_do"])), nothing_to_do()),
+        (
+            Some(json!(["made_up_later", "nothing_to_do"])),
+            nothing_to_do(),
+        ),
+        (None, failed()),
+        (Some(json!([])), failed()),
+        (Some(json!(["made_up_later"])), failed()),
+    ] {
+        let step = commit_stage_accepting("save_it", 1, accepts.clone());
+        let gateway = Gateway::start(vec![started_with(step), completed("tok-2")]).await;
+        assert_eq!(run(&gateway).await, (status::COMPLETED, 1), "{accepts:?}");
+        assert_eq!(
+            gateway.receipts(),
+            [json!(["tok-1", 1, receipt])],
+            "{accepts:?}"
+        );
     }
 }
 
@@ -268,7 +293,7 @@ async fn a_cell_that_announces_it_gets_the_outcome_and_any_other_the_failed_rece
 #[tokio::test]
 async fn a_commit_that_failed_is_not_nothing_to_do() {
     let gateway = Gateway::start(vec![started("broken"), completed("tok-2")]).await;
-    assert_eq!(run(&gateway, true).await, (status::COMPLETED, 1));
+    assert_eq!(run(&gateway).await, (status::COMPLETED, 1));
     assert_eq!(
         gateway.receipts(),
         [json!(["tok-1", 1, {"status": "failed", "notes": "git_action.failed"}])]
@@ -276,7 +301,8 @@ async fn a_commit_that_failed_is_not_nothing_to_do() {
 }
 
 /// A gateway rolled back in the middle of a run: the step is reported again once, without the
-/// value, and the run goes on. Each later step has its own first try.
+/// value, and the run goes on. Each later step goes by its own list: one that still names the
+/// value has its own first try, and one that no longer does gets the failed receipt at once.
 #[tokio::test]
 async fn a_gateway_that_refuses_the_value_gets_the_failed_receipt_and_the_run_goes_on() {
     let gateway = Gateway::start(vec![
@@ -289,12 +315,16 @@ async fn a_gateway_that_refuses_the_value_gets_the_failed_receipt_and_the_run_go
         refused(),
         next(
             "tok-3",
-            json!({"kind": "execute", "body": commit_stage("made", 3)}),
+            json!({"kind": "execute", "body": commit_stage_accepting("save_it", 3, None)}),
         ),
-        completed("tok-4"),
+        next(
+            "tok-4",
+            json!({"kind": "execute", "body": commit_stage("made", 4)}),
+        ),
+        completed("tok-5"),
     ])
     .await;
-    assert_eq!(run(&gateway, true).await, (status::COMPLETED, 3));
+    assert_eq!(run(&gateway).await, (status::COMPLETED, 4));
     assert_eq!(
         gateway.receipts(),
         [
@@ -302,14 +332,15 @@ async fn a_gateway_that_refuses_the_value_gets_the_failed_receipt_and_the_run_go
             json!(["tok-1", 1, failed()]),
             json!(["tok-2", 2, nothing_to_do()]),
             json!(["tok-2", 2, failed()]),
-            json!(["tok-3", 3, {"status": "succeeded", "action_outcome": "done"}]),
+            json!(["tok-3", 3, failed()]),
+            json!(["tok-4", 4, {"status": "succeeded", "action_outcome": "done"}]),
         ]
     );
 }
 
 #[tokio::test]
 async fn any_other_refusal_stays_an_error_and_is_not_sent_again() {
-    // (stage, announced, the gateway's answers, receipts sent)
+    // (stage, announced on the step, the gateway's answers, receipts sent)
     for (stage, announced, answers, sent) in [
         // A 400 to a receipt without the value.
         ("made", true, vec![refused()], 1),
@@ -327,10 +358,11 @@ async fn any_other_refusal_stays_an_error_and_is_not_sent_again() {
             1,
         ),
     ] {
-        let mut script = vec![started(stage)];
+        let accepts = announced.then(|| json!(["nothing_to_do"]));
+        let mut script = vec![started_with(commit_stage_accepting(stage, 1, accepts))];
         script.extend(answers);
         let gateway = Gateway::start(script).await;
-        let (ended, calls) = run(&gateway, announced).await;
+        let (ended, calls) = run(&gateway).await;
         assert_eq!((ended, calls), (status::FAILED, 1), "{stage} {announced}");
         assert_eq!(gateway.receipts().len(), sent, "{stage} {announced}");
     }
@@ -356,7 +388,7 @@ async fn a_stop_between_the_refusal_and_the_resend_loses_nothing_and_repeats_not
     {
         let store = Arc::new(BrainStore::open(dir.path()).unwrap());
         let exec = NothingToCommit::new();
-        let first = driver(dir.path(), &gateway, store, exec.clone(), true);
+        let first = driver(dir.path(), &gateway, store, exec.clone());
         let (s, _) = first.start(&start_request()).await.unwrap();
         tokio::select! {
             ended = first.drive(s.run_id, s.run_token, s.directive, 0) => {
@@ -373,7 +405,7 @@ async fn a_stop_between_the_refusal_and_the_resend_loses_nothing_and_repeats_not
     let row = store.run(RUN).unwrap().unwrap();
     let step: StepDirective = serde_json::from_value(commit_stage("save_it", 1)).unwrap();
     let exec = NothingToCommit::new();
-    let second = driver(dir.path(), &gateway, store.clone(), exec.clone(), true);
+    let second = driver(dir.path(), &gateway, store.clone(), exec.clone());
     let ended = second
         .drive(RUN.into(), row.run_token.unwrap(), step, 0)
         .await;

@@ -579,6 +579,7 @@ fn step_with(
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
         prompt: None,
     };
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -690,6 +691,7 @@ async fn ct3_three_to_one_majority_approve_writes_brain_labels_without_dropping_
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
         prompt: None,
     };
 
@@ -1392,6 +1394,7 @@ async fn tracker_action_on_triage_bookkeeping_stages_never_executes_triage_write
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         };
         let ctx = StepContext {

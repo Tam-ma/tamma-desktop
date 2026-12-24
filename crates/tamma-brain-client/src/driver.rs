@@ -1376,8 +1376,6 @@ pub struct RemoteRunDriver {
     retry: RetryPolicy,
     waits: HumanWaits,
     event_poll: Duration,
-    /// See [`Self::with_nothing_to_do_announced`].
-    nothing_to_do_announced: bool,
     /// Per-run start inputs kept in RAM for Engine 9 local `{input.<name>}` template filling.
     run_inputs: Arc<Mutex<HashMap<String, BTreeMap<String, ReportValue>>>>,
 }
@@ -1405,7 +1403,6 @@ impl RemoteRunDriver {
             retry: RetryPolicy::default(),
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
-            nothing_to_do_announced: false,
             run_inputs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1439,16 +1436,6 @@ impl RemoteRunDriver {
     /// How often a paused run reads its events.
     pub fn with_event_poll(mut self, every: Duration) -> Self {
         self.event_poll = every.max(Duration::from_millis(1));
-        self
-    }
-
-    /// Whether the cell announces that it takes `action_outcome: nothing_to_do` on a `commit`
-    /// stage. Off, a commit with nothing to commit is reported `failed` with its note only.
-    ///
-    /// Tam-ma/tamma#893 does not say yet how a cell announces it, so nothing in the app turns
-    /// this on: reading the announcement is all that is left to add.
-    pub fn with_nothing_to_do_announced(mut self, announced: bool) -> Self {
-        self.nothing_to_do_announced = announced;
         self
     }
 
@@ -1986,7 +1973,6 @@ impl RemoteRunDriver {
         }
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
-        let nothing_to_do_announced = self.nothing_to_do_announced;
         let run_id = run_id.to_owned();
         let workflow_id = workflow_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
@@ -2089,8 +2075,8 @@ impl RemoteRunDriver {
                         if o.action_outcome.is_some() {
                             keyless_outcome = o.action_outcome;
                             action = None;
-                        } else if nothing_to_do_announced
-                            && o.note.as_deref() == Some(NOTHING_TO_COMMIT)
+                        } else if o.note.as_deref() == Some(NOTHING_TO_COMMIT)
+                            && directive.accepts_action_outcome(ActionOutcome::NothingToDo)
                         {
                             // The status and the note stay as for a cell that does not know it.
                             keyless_outcome = Some(ActionOutcome::NothingToDo);
@@ -2840,8 +2826,8 @@ impl RemoteRunDriver {
     /// The second receipt is kept before it is sent, so a driver that takes the run up after a
     /// stop sends that one, and neither the refused value nor the step's calls again.
     ///
-    /// ASSUMPTION, not confirmed by tamma-brain yet: a 400 leaves the step open, with the same
-    /// run token and step number, for a different receipt.
+    /// By the contract (Tam-ma/tamma#893) that 400 records nothing and leaves the step open: the
+    /// same run token and step number take the different receipt.
     async fn report_step(
         &self,
         run_id: &str,
