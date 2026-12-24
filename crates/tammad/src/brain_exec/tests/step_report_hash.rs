@@ -67,6 +67,7 @@ fn step(stage: &str, role: Role, output: Option<Value>, hash: Option<Value>) -> 
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
         prompt: None,
     }
 }
