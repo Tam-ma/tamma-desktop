@@ -40,3 +40,4 @@ Approving from a phrase prefix with a free tail: the tail can say no. Guessing a
 
 ## Open
 An open point the writer does not link is still asked, even when an answer covered it.
+A supplied point (a seed, at the round cap) is accounted for only by a decision whose `about` is its exact text and whose `ask_id` names a question the person answered. When the writer rewords the seed, the reworded point and the seed can both show on one card, and the person is asked once more. The write contract asks for the exact text and the `ask_id`; nothing matches a rewording to its seed.

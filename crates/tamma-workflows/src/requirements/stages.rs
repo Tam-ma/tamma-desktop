@@ -687,6 +687,9 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             }
             contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion or by \"personChecks\". Group related ASK-n items into cohesive, non-overlapping criteria (one criterion per distinct behaviour listing all ASK-n ids it covers, typically 5–8 criteria unless the work genuinely has more distinct behaviours) rather than splitting into one criterion per sentence. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
             contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), an optional \"source\" (where it comes from: \"request\", \"answer\" for an answer the person gave, \"existing\" for behaviour the system has today, or \"assumption\" for a choice Tamma made), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope), \"assumptions\" (a list of every assumption made, each an object {\"about\": the question or rule it settles, \"chose\": the concrete decision of what the system does, \"keeps_existing\": true when it keeps what the system does today and false when it changes it, \"changes\": what existing behaviour changes (when keeps_existing is false), \"why\": one line}; each a concrete decision, never one left to the implementer, to be decided later or to existing patterns; empty when none), \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none) and optional \"personChecks\" (a list of purely external checks that cannot be automated or verified in this repo — for example, how a third-party calendar app, physical device, or external service behaves after refresh — each {\"statement\": \"...\", \"dependency\": \"...\", \"limitation\": \"not_installed\" | \"no_account_or_credentials\" | \"no_physical_device\" | \"no_network_access\" | \"production_only\", \"reason\": \"...\", \"asks\": [\"ASK-n\"]}; NEVER put repo-implementable work or mixed repo+external asks exclusively in \"personChecks\" — keep all repo-side behaviour such as stable UIDs, endpoints, or feed output in \"criteria\").\n");
+            // Read by `read_write`: a decision for a supplied point or an asked question counts
+            // only with that point's exact text and the question's id.
+            contract.push_str("When an assumption decides a supplied open point or a question already asked, give \"about\" as that point's exact text and add \"ask_id\": the question's id (for example r1q5).\n");
             contract.push_str(&format!(
                 "Use the compact \"checklist\" form (a single concise 1-sentence \"statement\" per criterion — do not emit multi-field given-when-then blocks) and write 5–8 cohesive criteria covering all ASK-n ids unless the work genuinely has more distinct behaviours. Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
@@ -1456,9 +1459,11 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             super::assumed::Entry::Unknown(_) => None,
         })
         .collect();
+    // The same test as the quote below: a point is accounted for only by a decision the document
+    // states with the question and answer it rests on.
     let decided: std::collections::BTreeSet<&str> = stated
         .iter()
-        .filter(|(id, _)| persons_answer_to(&inp.answers, &inp.asked, id).is_some())
+        .filter(|(id, _)| rests_on(inp, id).is_some())
         .map(|(_, about)| about.as_str())
         .collect();
     let skipped = decides_open_points(inp.assumption_reason.as_deref());
@@ -1580,10 +1585,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         let Some(id) = a.ask_id.clone() else {
             continue;
         };
-        let (Some(question), Some(answer)) = (
-            inp.asked.iter().find(|q| q.id == id),
-            persons_answer_to(&inp.answers, &inp.asked, &id),
-        ) else {
+        let Some((question, answer)) = rests_on(inp, &id) else {
             continue;
         };
         let line = linked_assumption(&entry.line(), &question.text, &answer);
@@ -1664,6 +1666,15 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     out.asked_proposals = asked_proposals;
     out.assumptions = Some(kept);
     out
+}
+
+/// The question `question_id` asked in this run and the person's own answer to it, when a
+/// decision naming it (`ask_id`) rests on that answer: the one test for quoting the answer and
+/// for accounting for a point by that decision.
+fn rests_on<'a>(inp: &'a StageInputs, question_id: &str) -> Option<(&'a ReqQuestion, String)> {
+    let question = inp.asked.iter().find(|q| q.id == question_id)?;
+    let answer = persons_answer_to(&inp.answers, &inp.asked, question_id)?;
+    Some((question, answer))
 }
 
 /// The person's own latest answer to the question `question_id`: on the card or in a message
