@@ -189,6 +189,11 @@ impl Engine8 {
         }
     }
 
+    /// Whether a turn's reply did not fit and has no repair left: the step runs no further call.
+    pub(super) fn reply_invalid(&self) -> bool {
+        self.report_ok == Some(false)
+    }
+
     fn reply_fits(&mut self, fits: bool) {
         self.report_ok = Some(self.report_ok.unwrap_or(true) && fits);
     }

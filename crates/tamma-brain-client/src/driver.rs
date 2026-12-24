@@ -2127,7 +2127,11 @@ impl RemoteRunDriver {
                         tracker_outcome = None;
                     }
                 }
-                let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
+                // A reply that never gave the step's declared values: what comes after it would
+                // act on a report nobody could read.
+                let stop = o.status != CallStatus::Succeeded
+                    || o.review_approved == Some(false)
+                    || engine8.reply_invalid();
                 outcomes.push(o);
                 if stop {
                     main_failed = true;
