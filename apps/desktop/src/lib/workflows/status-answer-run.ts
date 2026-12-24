@@ -2,7 +2,8 @@ import type { WorkflowRunState } from "../ipc/types";
 
 /**
  * The `status-answer` flow's definition ids (tammad `status_answer::DEFINITION_ID` and its alias).
- * Read only for runs whose start event predates the `status_check` mark (0.1.70 and earlier).
+ * Read only for runs whose events predate the `status_check` mark (0.1.70 and earlier); every
+ * newer run event carries the mark.
  */
 export const STATUS_ANSWER_DEFINITIONS: readonly string[] = ["status-answer", "adl.status-answer"];
 

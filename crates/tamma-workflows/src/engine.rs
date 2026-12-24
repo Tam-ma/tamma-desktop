@@ -547,13 +547,13 @@ pub struct WorkflowDefinition {
     /// The flow's runs read how the project stands; they are not work. Their runs, and the
     /// events tagged with them, never go into the Orchestrator's prompt (its recent events,
     /// sub-agents and their tasks, and its count of active runs), and Desktop leaves them out
-    /// of the Overview and the project's status. Carried onto each run's params and its
-    /// `WORKFLOW.RUN.STARTED` as [`STATUS_CHECK`].
+    /// of the Overview and the project's status. Carried onto each run's params as
+    /// [`STATUS_CHECK`], and from there onto every run event.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub status_check: bool,
 }
 
-/// The flow key, run param and `WORKFLOW.RUN.STARTED` field that marks a status check
+/// The flow key, run param and run-event field (on every run event) that marks a status check
 /// ([`WorkflowDefinition::status_check`]).
 pub const STATUS_CHECK: &str = "status_check";
 

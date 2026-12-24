@@ -549,9 +549,9 @@ export interface WorkflowRunState {
   definitionId: string | null;
   issueId: string | null;
   /**
-   * Whether the run is a status check (its flow's `status_check`, on `WORKFLOW.RUN.STARTED`):
-   * it reads how the work stands and is not work. Absent when the start event predates the
-   * mark (0.1.70 and earlier).
+   * Whether the run is a status check (its flow's `status_check`, on every run event): it
+   * reads how the work stands and is not work. Absent when the run's events predate the mark
+   * (0.1.70 and earlier).
    */
   statusCheck?: boolean;
   source?: "local" | "tamma_ai";
