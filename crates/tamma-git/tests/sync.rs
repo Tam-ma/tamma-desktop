@@ -504,10 +504,14 @@ fn a_base_whose_sides_conflict_is_the_newest_alone() {
     commit_locally(&repo, "both.txt");
     let rec = worktree(&ws, repo.clone(), "wf-parted-conflict");
     push_commit_to_origin(tmp.path(), &bare, "both.txt", "theirs\n", "base update");
-    assert!(matches!(
-        ws.sync_branch(&rec.worktree_id, LandsOn::Remote).unwrap(),
-        BranchSyncOutcome::Conflict { .. }
-    ));
+    let (synced, log) = with_logs(|| ws.sync_branch(&rec.worktree_id, LandsOn::Remote).unwrap());
+    assert!(matches!(synced, BranchSyncOutcome::Conflict { .. }));
+    // The merge of the two sides was tried, and the log says it was given up.
+    assert_eq!(
+        log.matches("code=\"parted_bases_not_merged\"").count(),
+        1,
+        "{log}"
+    );
     // The agent merges it and settles the conflict itself.
     let wt = &rec.worktree_path;
     git(wt, &["merge", "-X", "theirs", "--no-edit", "origin/main"]);
@@ -520,6 +524,30 @@ fn a_base_whose_sides_conflict_is_the_newest_alone() {
             .unwrap(),
         git(&repo, &["rev-parse", "origin/main"])
     );
+}
+
+/// What `run` returns, and what it logged on this thread.
+fn with_logs<T>(run: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let to = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || to.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, run);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
 }
 
 /// The merge of two sides of the base branch has the repository's identity and a pinned date: a
