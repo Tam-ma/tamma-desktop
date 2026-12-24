@@ -52,7 +52,9 @@ Fable's review of `910f9e10` found the cause of about 40 CI reds: the tracked-te
 refused to compare with HEAD, but only the one-session step and direct fix recorded a base
 commit, so every other run without one stopped at green. Every run now records its HEAD as the
 base when it starts, before any turn. Every `"HEAD"` stand-in for the base is gone; the base
-travels with the validated edits, and a read with no base takes no diff. A first answer for a run from an earlier build that kept no base offered "Use the current
+travels with the validated edits.
+
+A first answer for a run from an earlier build that kept no base offered "Use the current
 commit as the base". The next review (Fable, then the shepherd's ruling) removed it: no answer
 may turn a later HEAD into the base. Before every step, a run with no base takes the commit
 its worktree was made from, `resolved_base_oid` in Tamma's record of the worktree (set when the
