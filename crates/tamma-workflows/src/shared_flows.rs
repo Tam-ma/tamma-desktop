@@ -64,6 +64,10 @@ pub const DOWNLOADING: &str = "flow_downloading";
 /// `"enabled": false`), or a flow its steps start, at any depth of `requires.flows`. The
 /// definition loaded: off is not broken. Runs already going go on.
 pub const TURNED_OFF: &str = "flow_turned_off";
+/// Why a new coding or debug run waits: the flow store's switch for it, or for a flow of its
+/// tree, is there but not a boolean, so whether it is on cannot be read. Held as off (fail
+/// closed); no one is said to have turned it off.
+pub const SWITCH_UNREADABLE: &str = "flow_switch_unreadable";
 /// Why a start ran nothing: the flows its steps start (`requires.flows`) nest deeper than
 /// [`tamma_core::MAX_WORKFLOW_DEPTH`] levels.
 pub const TOO_DEEP: &str = "flow_too_deep";
@@ -653,6 +657,11 @@ pub struct Loaded {
     /// Flows the flow store turned off (`"enabled": false`). Their definitions stay loaded, so
     /// runs already going finish and resume on them; no new run starts.
     pub turned_off: std::collections::BTreeSet<String>,
+    /// Flows whose `enabled` the store wrote but is not a boolean: the switch cannot be read.
+    /// Each is broken too (its entry is not usable), so off for a shared start; coding and debug,
+    /// which take the built-in path for a broken flow, are held as off on it
+    /// ([`crate::devruns::flow_off`]).
+    pub switch_unreadable: std::collections::BTreeSet<String>,
 }
 
 /// Why a new start of a flow whose definition loaded runs nothing ([`Loaded::start_refused`]).
@@ -756,7 +765,9 @@ impl Loaded {
     /// every `requires.flows` entry started by one), and the depth limit ends the walk anyway.
     /// A flow that is not here is passed over: its step says why when it runs.
     pub fn start_refused(&self, id: &str) -> Option<Refusal> {
-        // Breadth first, so each flow is met at its shallowest depth.
+        // Breadth first, so a flow switched off nearer the start is the one named. Every way
+        // down is walked, a flow reached by more than one once for each: the deepest way counts
+        // for the depth limit, since a run may start the flow along any of them.
         let mut next = std::collections::VecDeque::from([(id.to_owned(), 0usize)]);
         while let Some((at, depth)) = next.pop_front() {
             if self.is_turned_off(&at) {
@@ -2724,15 +2735,15 @@ mod tests {
         };
         let loaded = with(coding_id);
         assert_eq!(loaded.start_refused(coding_id), Some(Refusal::TooDeep));
-        assert_eq!(flow_off(&loaded, Kind::Coding), Some(coding_id.to_owned()));
-        assert_eq!(flow_off(&loaded, Kind::Debug), None);
+        assert_eq!(flow_off(&loaded, Kind::Coding).map(|o| o.flow_id), Some(coding_id.to_owned()));
+        assert_eq!(flow_off(&loaded, Kind::Debug).map(|o| o.flow_id), None);
         // Debug is in coding's tree: too deep there holds both.
         let loaded = with(debug_id);
-        assert_eq!(flow_off(&loaded, Kind::Coding), Some(debug_id.to_owned()));
-        assert_eq!(flow_off(&loaded, Kind::Debug), Some(debug_id.to_owned()));
+        assert_eq!(flow_off(&loaded, Kind::Coding).map(|o| o.flow_id), Some(debug_id.to_owned()));
+        assert_eq!(flow_off(&loaded, Kind::Debug).map(|o| o.flow_id), Some(debug_id.to_owned()));
         // Turned off is still named by the flow that is off.
         let off = tree(&[(coding_id, &[])], &[debug_id]);
-        assert_eq!(flow_off(&off, Kind::Coding), Some(debug_id.to_owned()));
+        assert_eq!(flow_off(&off, Kind::Coding).map(|o| o.flow_id), Some(debug_id.to_owned()));
     }
 
     #[test]
@@ -2751,17 +2762,6 @@ mod tests {
             Refusal::TooDeep.text("s.root"),
             "the flows it starts nest deeper than 3 levels"
         );
-        // Met at its shallowest depth: a short way to the same flow is the one that counts.
-        let short_way = tree(
-            &[
-                ("s.root", &["s.one", "s.three"]),
-                ("s.one", &["s.two"]),
-                ("s.two", &["s.three"]),
-                ("s.three", &[]),
-            ],
-            &[],
-        );
-        assert_eq!(short_way.start_refused("s.root"), None);
         // From lower down the same tree fits.
         assert_eq!(loaded.start_refused("s.one"), None);
     }

@@ -224,6 +224,7 @@ jobs:
               "platform": platform, "source": source, "release": release or None,
               "status": last.get("status") or ("passed" if outcome == "success" else "failed"),
               "failures": last.get("failures", []), "refusals": last.get("refusals", {}),
+              "turned_off": last.get("turned_off", []),
           }))
           PY
 

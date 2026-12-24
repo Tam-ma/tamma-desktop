@@ -457,7 +457,7 @@ impl Flows {
     /// Checks now, then about every hour until `shutdown`; sooner after a failure. The task
     /// ends once nothing here writes any more.
     /// A connection coming back (`connected`: a sign-in to Tamma AI, hosted Lawh online again)
-    /// checks at once instead of at the next one due.
+    /// checks sooner than the next one due: see [`pause`].
     pub fn start(
         self: Arc<Self>,
         shutdown: CancellationToken,
@@ -475,8 +475,7 @@ impl Flows {
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
-                    () = tokio::time::sleep(wait_after(failures, random())) => {}
-                    () = connected.notified() => {}
+                    () = pause(failures, &connected) => {}
                 }
             }
             self.work.close();
@@ -711,6 +710,22 @@ fn wait_after(failures: u32, random: f64) -> Duration {
             .saturating_mul(1 << (n - 1).min(16))
             .mul_f64(1.0 + random / 4.0)
             .min(normal),
+    }
+}
+
+/// The wait after a check, with `failures` failed ones in a row: [`wait_after`], or less once
+/// `connected` is told. After a good check a connection back checks at once; after a failure,
+/// no sooner than [`FIRST_RETRY`] after it, so however often a connection comes back the store
+/// is not asked more often than the failure backoff allows at its shortest.
+async fn pause(failures: u32, connected: &tokio::sync::Notify) {
+    let checked_at = tokio::time::Instant::now();
+    tokio::select! {
+        () = tokio::time::sleep(wait_after(failures, random())) => {}
+        () = connected.notified() => {
+            if failures > 0 {
+                tokio::time::sleep_until(checked_at + FIRST_RETRY).await;
+            }
+        }
     }
 }
 

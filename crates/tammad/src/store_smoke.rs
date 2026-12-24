@@ -159,7 +159,8 @@ pub struct StoreCounts {
     pub prompts_listed: usize,
     pub prompts_taken: usize,
     pub prompts_refused: usize,
-    /// `id@version` of each flow new runs use.
+    /// `id@version` of each flow a new run can start: not one the store switched off, nor one
+    /// that starts such a flow.
     pub flows: Vec<String>,
     /// The ids of the flows the store switched off: kept for runs already going, never started.
     pub turned_off: Vec<String>,
@@ -209,9 +210,8 @@ pub fn counts(chosen: &Chosen) -> StoreCounts {
         prompts_refused: chosen.refused_prompts.len(),
         flows: chosen
             .loaded
-            .flows
-            .iter()
-            .filter(|f| !chosen.loaded.is_turned_off(&f.id))
+            .all_startable()
+            .into_iter()
             .map(|f| format!("{}@{}", f.id, f.version))
             .collect(),
         turned_off: chosen.loaded.turned_off.iter().cloned().collect(),
@@ -285,6 +285,15 @@ pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
         out.push(Failure::new(
             "flows.none_listed",
             format!("the index lists no flow this version runs ({newer} versions for a newer app)"),
+        ));
+    } else if !loaded.flows.is_empty() && loaded.all_startable().is_empty() {
+        // Every flow that loaded is switched off in the store, or starts one that is: the
+        // person could start none. One flow off among others that start is the store's choice,
+        // not this release's defect: it is listed in the counts as off.
+        let off: Vec<&str> = loaded.turned_off.iter().map(String::as_str).collect();
+        out.push(Failure::new(
+            "flows.none_startable",
+            format!("no loaded flow can start; turned off [{}]", off.join(", ")),
         ));
     }
     for b in &chosen.loaded.broken {
@@ -397,6 +406,7 @@ pub fn report(result: &Result<Passed, Vec<Failure>>, home: &Path, say: &dyn Fn(&
                 "prompts_listed": passed.store.prompts_listed,
                 "prompts_taken": passed.store.prompts_taken,
                 "flows": passed.store.flows,
+                "turned_off": passed.store.turned_off,
                 "stage": passed.turn.stage,
                 "prompt": passed.turn.prompt_key,
                 "prompt_sha256": passed.turn.prompt_sha256,

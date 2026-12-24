@@ -2209,7 +2209,7 @@ fn say_flow_off(
         crate::devruns::FLOW_STORE_UNREADABLE => FLOW_STORE_UNREADABLE_TEXT,
         crate::devruns::FLOW_STORE_ADDRESS_UNUSABLE => FLOW_STORE_ADDRESS_UNUSABLE_TEXT,
         crate::devruns::FLOW_STORE_CLIENT_UNUSABLE => FLOW_STORE_CLIENT_UNUSABLE_TEXT,
-        _ => flow_off_text(run),
+        _ => flow_off_text(run, reason),
     };
     let stage = wf.graph.get(wf.stage_index).map(StageDef::id);
     wf_event(
@@ -2234,15 +2234,28 @@ fn flow_off_run(e: &WorkflowError) -> Option<&str> {
         .flatten()
 }
 
-/// What the person is told while their work waits for a flow the store turned off: the kind of
-/// run the work waits to start (`run`), whichever flow of its tree is off.
-fn flow_off_text(run: &str) -> &'static str {
-    if crate::devruns::Kind::parse(run) == Some(crate::devruns::Kind::Debug) {
-        "Debugging is switched off in Tamma's flow store at the moment. Your request is kept: \
-         it goes on by itself once debugging is switched back on."
-    } else {
-        "Coding is switched off in Tamma's flow store at the moment. Your request is kept: it \
-         goes on by itself once coding is switched back on."
+/// What the person is told while their work waits for a flow the store turned off, or whose
+/// switch it cannot read (`reason` [`crate::shared_flows::SWITCH_UNREADABLE`]: never said to be
+/// turned off): the kind of run the work waits to start (`run`), whichever flow of its tree.
+fn flow_off_text(run: &str, reason: &str) -> &'static str {
+    let debug = crate::devruns::Kind::parse(run) == Some(crate::devruns::Kind::Debug);
+    match (debug, reason == crate::shared_flows::SWITCH_UNREADABLE) {
+        (true, false) => {
+            "Debugging is switched off in Tamma's flow store at the moment. Your request is \
+             kept: it goes on by itself once debugging is switched back on."
+        }
+        (false, false) => {
+            "Coding is switched off in Tamma's flow store at the moment. Your request is kept: \
+             it goes on by itself once coding is switched back on."
+        }
+        (true, true) => {
+            "Tamma can't read whether debugging is switched on in its flow store at the moment. \
+             Your request is kept: it goes on by itself once the flow store says debugging is on."
+        }
+        (false, true) => {
+            "Tamma can't read whether coding is switched on in its flow store at the moment. \
+             Your request is kept: it goes on by itself once the flow store says coding is on."
+        }
     }
 }
 
@@ -4859,7 +4872,7 @@ impl Workflows {
                     .unwrap_or(crate::devruns::FLOW_STORE_UNREADABLE),
             )
         } else {
-            crate::devruns::flow_off(flows, kind).map(|_| crate::shared_flows::TURNED_OFF)
+            crate::devruns::flow_off(flows, kind).map(|off| off.reason)
         }
     }
 
@@ -6403,7 +6416,7 @@ impl Workflows {
                 Ok(None)
             }
             Step::Waiting { bookmark_id, kind } => {
-                let flow_off_id = if kind == crate::devruns::FLOW_OFF_GATE {
+                let flow_off = if kind == crate::devruns::FLOW_OFF_GATE {
                     crate::devruns::Kind::parse(&bookmark_id)
                         .and_then(|run| crate::devruns::flow_off(&self.shared_flows(), run))
                 } else {
@@ -6446,10 +6459,18 @@ impl Workflows {
                         usize::from(was_running)
                     } else if kind == crate::devruns::FLOW_OFF_GATE {
                         // The run it waits to start (`bookmark_id`, its kind) and the flow of its
-                        // tree that is off, so turning the tree on again finds it.
-                        let esc = serde_json::to_string(&json!({
-                            "flow_off": {"run": bookmark_id, "flow_id": flow_off_id},
-                        }))?;
+                        // tree that is off, so turning the tree on again finds it; and why, when
+                        // that is about the store (a switch it cannot read), as a later check
+                        // records it ([`Self::resume_flow_off_waits`]).
+                        let mut held = json!({"run": bookmark_id,
+                                              "flow_id": flow_off.as_ref().map(|o| &o.flow_id)});
+                        if let Some(off) = flow_off
+                            .as_ref()
+                            .filter(|o| o.reason != crate::shared_flows::TURNED_OFF)
+                        {
+                            held["store"] = json!(off.reason);
+                        }
+                        let esc = serde_json::to_string(&json!({"flow_off": held}))?;
                         tx.execute(
                             "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
                              WHERE workflow_id = ?1 AND status = 'running'",
@@ -6468,11 +6489,14 @@ impl Workflows {
                         }
                         if kind == crate::devruns::FLOW_OFF_GATE {
                             // Said plainly: the work is not done and has not failed, it waits.
-                            let text = flow_off_text(&bookmark_id);
+                            let reason = flow_off
+                                .as_ref()
+                                .map_or(crate::shared_flows::TURNED_OFF, |o| o.reason);
+                            let text = flow_off_text(&bookmark_id, reason);
                             // What it waits on is the flow that is off (the step's own
                             // `bookmark_id` is the kind of run it waits to start).
-                            payload["bookmark_id"] = json!(flow_off_id);
-                            payload["reason"] = json!(crate::shared_flows::TURNED_OFF);
+                            payload["bookmark_id"] = json!(flow_off.as_ref().map(|o| &o.flow_id));
+                            payload["reason"] = json!(reason);
                             payload["run"] = json!(bookmark_id);
                             payload["message"] = json!(text);
                             crate::orc::thread_note_listing(tx, wf, "run.paused", stage.id(), text, None, &now)?;

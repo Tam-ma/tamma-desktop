@@ -343,6 +343,9 @@ struct Index {
     /// else in their entry: off stays off however broken the rest of the entry is. No new run
     /// starts; a usable version is still chosen and kept, so runs already going finish.
     off: BTreeSet<String>,
+    /// The flows whose `enabled` is there but not a JSON boolean: the switch cannot be read.
+    /// Their entry is broken ([`entry`]); coding and debug are held as off on it.
+    unreadable: BTreeSet<String>,
     prompts: BTreeMap<String, ListedPrompt>,
     refused_prompts: Vec<RefusedPrompt>,
 }
@@ -604,6 +607,7 @@ impl FlowStore {
         };
         out.prompts.seq = Some(index.seq);
         out.loaded.turned_off = index.off.clone();
+        out.loaded.switch_unreadable = index.unreadable.clone();
         out.prompts.listed = index.prompts.len() + index.refused_prompts.len();
         out.prompts.refused = index
             .refused_prompts
@@ -890,6 +894,11 @@ impl FlowStore {
                 .filter(|(_, e)| e.get("enabled") == Some(&Value::Bool(false)))
                 .map(|(id, _)| id.clone())
                 .collect(),
+            unreadable: flows
+                .iter()
+                .filter(|(_, e)| !matches!(e.get("enabled"), None | Some(Value::Bool(_))))
+                .map(|(id, _)| id.clone())
+                .collect(),
             prompts,
             refused_prompts,
         })
@@ -1048,7 +1057,7 @@ fn entry(id: &str, e: &Value) -> Option<Entry> {
     let active = version(e["active"].as_str()?)?;
     // `enabled` is a JSON boolean (read into `Index::off`); one not written counts as on.
     // Anything else, such as the string "false", is not the contract's: the entry is broken,
-    // and not off.
+    // and its switch unreadable (`Index::unreadable`), not turned off.
     if !matches!(e.get("enabled"), None | Some(Value::Bool(_))) {
         return None;
     }

@@ -70,7 +70,7 @@ started with it.
 | More than eight signatures | Only the first eight are looked at |
 | The ETag cannot be saved | The index is taken; the next check asks without one |
 | One flow's entry in the index is not usable | That flow is off |
-| An entry's `enabled` is there and is not a JSON boolean | The entry is not usable |
+| An entry's `enabled` is there and is not a JSON boolean | The entry is not usable, and its switch cannot be read (`switch_unreadable`): `adl.coding` and `adl.debug` are held as off on it |
 
 ## Turned off in the store
 
@@ -131,7 +131,7 @@ refuses: it fails closed. The built-in path does not run in its place.
   store check, and the daemon's start once its saved index is loaded), on every drive of the
   waiting run (a person's restart, a recovery after a daemon start), on each sign-in to Tamma
   AI (`brain.auth.set_session`, `brain.auth.enroll_test_seat`, a `brain.login.status` that
-  answers), and once more right after the wait is written.
+  answers `completed`; never one still pending), and once more right after the wait is written.
 - It fails closed. With a flow store in use but no index of it readable (none saved, a damaged
   one, one signed by a key this app no longer trusts, an address or HTTP client it cannot use),
   whether the tree is on again is not known, so the work stays waiting: its escalation gains
@@ -142,15 +142,17 @@ refuses: it fails closed. The built-in path does not run in its place.
   used: start it with a usable one; there is no Settings field for it) and
   `flow_store_client_unusable` (no HTTP client: restart). The person can cancel in each case. The last good index saved on this computer is used first, with no network, so
   that holds only when there is none. Tamma keeps checking on its own (at start, then about
-  every hour, sooner after a failure, and at once when a connection comes back), and the first check that reads an index publishes it
+  every hour, sooner after a failure, and sooner when a connection comes back: at once after a good check, and after a failed
+  one no sooner than the first retry, 60 s after it), and the first check that reads an index publishes it
   and releases the work if its tree is on, with no restart or click; an index with the flow
-  still off says that again. A sign-in to Tamma AI, or hosted Lawh online again, checks the
-  store at once. An address or client the app cannot use is never fetched: there Cancel, or a
+  still off says that again. A sign-in to Tamma AI that happened, or hosted Lawh online
+  again, is such a connection back. An address or client the app cannot use is never fetched: there Cancel, or a
   restart that can read the store, ends the wait. With no flow store in use at all, nothing can be
   off, and the work goes on.
 - Only work already waiting fails closed. A new start with no readable index is not refused:
   it runs as it always did. A flow whose entry is gone, or broken
-  without `"enabled": false`, is on: the built-in path runs. The person can also cancel it: a
+  with no `enabled` or with `"enabled": true`, is on: the built-in path runs. One whose switch
+  cannot be read, for `adl.coding` or `adl.debug`, is held as off (see below). The person can also cancel it: a
   cancelled run stays cancelled when the flow comes back on.
 - Only a new run is refused: the run a stage attempt already started (a crash between starting
   it and recording it) is found and goes on.
@@ -162,12 +164,21 @@ refuses: it fails closed. The built-in path does not run in its place.
   second wait event or note.
 - A run already going finishes, and a debug hand-off inside a coding run already going is
   part of that run.
-- With no entry for these ids, or a broken one, the built-in path runs as before. Only an
-  explicit JSON `false` refuses. `enabled` is read before anything else in an entry: an entry
-  that says `false` stays off however broken the rest of it is (its `active` not listed, a path
-  that is not the contract's, versions that fail to load). It is listed as broken and stays
-  off, so new work is still refused and never falls back to the built-in path. Any other value,
-  such as the string `"false"`, is no switch: that entry is broken, and not off.
+- With no entry for these ids, no `enabled` in it, or one broken in another way, the built-in
+  path runs as before. An explicit JSON `false` refuses. `enabled` is read before anything else
+  in an entry: an entry that says `false` stays off however broken the rest of it is (its
+  `active` not listed, a path that is not the contract's, versions that fail to load). It is
+  listed as broken and stays off, so new work is still refused and never falls back to the
+  built-in path.
+- A switch that is there but is not a JSON boolean (the string `"false"`, `"yes"`, `0`,
+  `null`, an object) cannot be read. The entry is broken, which keeps any other flow off, and
+  `adl.coding` and `adl.debug` are held as off on it too (fail closed): a new run is refused
+  (`DEVRUN.FLOW.TURNED_OFF` with `reason: "flow_switch_unreadable"`), and work waits on the
+  same `flow_off` wait, with the request kept and the escalation's `store` set to
+  `flow_switch_unreadable`. `WORKFLOW.RUN.WAITING` carries that `reason`, and its `message`
+  and `run.paused` note say Tamma can't read whether coding (or debugging) is switched on in
+  its flow store, never that anyone turned it off. The work goes on by itself once the store
+  publishes a valid `true` (or drops the switch, or the entry).
 - A run on Tamma AI follows Tamma AI's own index, not this one. Tamma AI work whose debug hunt
   the server named starts it on this computer; while not signed in that is a local run, and
   with a flow of its tree off it waits on `flow_off` as local work does, starting the hunt

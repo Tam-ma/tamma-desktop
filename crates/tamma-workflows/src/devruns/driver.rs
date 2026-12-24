@@ -1716,7 +1716,7 @@ impl Workflows {
                     }
                     // Only a new row is refused: the run found above goes on.
                     if let Some(off) = &refused {
-                        tracing::info!(flow = ?off, "a new run was refused: a flow it needs is turned off in the flow store");
+                        tracing::info!(flow = %off.flow_id, reason = off.reason, "a new run was refused: a flow it needs is not on in the flow store");
                         return Err(super::flow_turned_off(kind, off));
                     }
                     if let Some(explicit) = &start.thread_id {

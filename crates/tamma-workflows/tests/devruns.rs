@@ -15898,6 +15898,79 @@ fn coding_turned_off_in_the_store_keeps_the_work_waiting_and_on_again_it_goes_on
     assert_past_implement(&wf, &work);
 }
 
+/// Main's ruling on #1116: a switch the store wrote that is not a boolean keeps coding and
+/// debug off. The work waits on `flow_off` with the request kept, says the switch cannot be
+/// read (never that it was turned off), and goes on by itself once a valid `true` is published.
+/// A broken entry with no switch, or no entry, still takes the built-in path
+/// (`only_an_explicit_off_refuses_a_new_debug_or_coding_run_and_a_hand_off_goes_on`).
+#[test]
+fn a_garbled_switch_keeps_coding_and_debug_off_and_says_it_cannot_be_read() {
+    for (garbled, run, text) in [
+        (coding::LOCAL_WORKFLOW_ID, "coding", CODING_UNREADABLE_TEXT),
+        (debug::LOCAL_WORKFLOW_ID, "coding", CODING_UNREADABLE_TEXT),
+    ] {
+        let f = fx();
+        let wf = f.open();
+        let mut flows = tamma_workflows::shared_flows::load(&[(garbled, "{")]);
+        flows.switch_unreadable.insert(garbled.to_owned());
+        wf.set_shared_flows(flows.clone());
+        script_coding_design_red(&f.agent);
+        script_coding_rest(&f.agent, 1);
+        f.runner.push(0, PASS4);
+        f.runner.push(101, RED2);
+        let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+        assert_eq!(work_status(&wf, &work), "waiting", "{garbled}");
+        assert!(devruns(&wf).is_empty(), "{garbled}");
+        assert!(f.agent.calls().is_empty(), "{garbled}");
+        let said = f.h.events_of("WORKFLOW.RUN.WAITING");
+        let said = said.last().unwrap();
+        assert_eq!(said["gate"], "flow_off", "{garbled}");
+        assert_eq!(said["bookmark_id"], garbled);
+        assert_eq!(said["reason"], "flow_switch_unreadable", "{garbled}");
+        assert_eq!(said["run"], run);
+        assert_eq!(said["message"], text, "{garbled}");
+        assert!(!text.contains("switched off"), "{text}");
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{garbled}");
+        assert_eq!(
+            status(&wf, &work)["escalation"],
+            json!({"flow_off": {"run": run, "flow_id": garbled,
+                                "store": "flow_switch_unreadable"}}),
+            "{garbled}"
+        );
+        // The same store again says nothing twice.
+        wf.set_shared_flows(flows);
+        assert_eq!(work_status(&wf, &work), "waiting", "{garbled}");
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{garbled}");
+        // A valid `true` (here no store entry: the built-in path): it goes on by itself.
+        wf.set_shared_flows(Default::default());
+        assert_eq!(work_status(&wf, &work), "running", "{garbled}");
+        wf.drive(&work).unwrap();
+        assert_past_implement(&wf, &work);
+    }
+    // A new debug run asked for directly is refused with the reason, not as turned off.
+    let f = fx();
+    let wf = f.open();
+    let mut flows = tamma_workflows::shared_flows::Loaded::default();
+    flows.switch_unreadable.insert(debug::LOCAL_WORKFLOW_ID.to_owned());
+    wf.set_shared_flows(flows);
+    let spec = DevStart {
+        work_stage: "debug/devrun".to_owned(),
+        ..start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]))
+    };
+    let err = wf.devrun_start(&spec).unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.FLOW.TURNED_OFF"));
+    assert_eq!(err.data.as_ref().unwrap()["reason"], "flow_switch_unreadable");
+    assert_eq!(
+        err.message,
+        "Tamma can't read whether debugging is switched on in its flow store at the moment."
+    );
+    assert!(devruns(&wf).is_empty());
+}
+
+const CODING_UNREADABLE_TEXT: &str = "Tamma can't read whether coding is switched on in its flow \
+     store at the moment. Your request is kept: it goes on by itself once the flow store says \
+     coding is on.";
+
 #[test]
 fn a_coding_run_going_when_the_store_turns_coding_off_finishes_and_its_work_goes_on() {
     let f = fx();

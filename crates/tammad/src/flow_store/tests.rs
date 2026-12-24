@@ -1537,18 +1537,21 @@ async fn a_store_without_an_http_client_is_published_as_never_asked() {
     assert!(server.asked().is_empty());
 }
 
-/// #1116 review: a connection coming back (a sign-in, hosted Lawh online) checks the store at
-/// once, not at the next check due, and what it reads is published. After a failed check the
-/// next one is [`FIRST_RETRY`] or more away, so a publish seen sooner after the reconnect came
-/// from it. The waits are for what was published, never for a guess at how fast a runner is:
-/// a check publishes the index before it downloads the version, so the version running is
+/// #1116 review: a connection coming back (a sign-in, hosted Lawh online) after a good check
+/// checks the store at once, not at the next check due (about an hour away), and what it reads
+/// is published. The waits are for what was published, never for a guess at how fast a runner
+/// is: a check publishes the index before it downloads the version, so the version running is
 /// what is waited for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_back_checks_the_store_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let wf = workflows(dir.path());
     let (server, p) = (Server::start(), Publisher::new());
-    *lock(&server.fail_unasked) = true;
+    let (index, files) = p.publish(1, &["1.0.0"]);
+    server.put("index.json", 200, None, &index);
+    for (path, bytes) in &files {
+        server.put(path, 200, None, bytes);
+    }
     let config = p.config(&server.address);
     let flows = Flows::open(&config, dir.path().join("flows"), wf.clone());
     let flows = flows.await.unwrap();
@@ -1557,28 +1560,52 @@ async fn a_connection_back_checks_the_store_at_once() {
         Arc::new(tokio::sync::Notify::new()),
     );
     let task = flows.start(shutdown.clone(), connected.clone());
-    // The first check, at start, fails.
-    while server.asked().is_empty() {
+    // The first check, at start, goes well: the next is due in about an hour.
+    while running(&wf).is_empty() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(wf.shared_flows().no_index);
-    *lock(&server.fail_unasked) = false;
-    let (index, files) = p.publish(1, &["1.0.0"]);
+    assert_eq!(running(&wf), ["1.0.0"]);
+    let (index, files) = p.publish(2, &["1.0.0", "2.0.0"]);
     server.put("index.json", 200, None, &index);
     for (path, bytes) in &files {
         server.put(path, 200, None, bytes);
     }
     let reconnected = tokio::time::Instant::now();
     connected.notify_one();
-    while running(&wf).is_empty() {
+    while running(&wf) != ["2.0.0"] {
         assert!(
             reconnected.elapsed() < FIRST_RETRY,
-            "checked only when the retry was due, not on the reconnect"
+            "checked only when the next check was due, not on the reconnect"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!wf.shared_flows().no_index);
-    assert_eq!(running(&wf), ["1.0.0"]);
     shutdown.cancel();
     task.await.unwrap();
+}
+
+/// #1116 review: after a failed check, a connection back does not ask the store again before
+/// [`FIRST_RETRY`] has passed since it, however often it comes (a sign-in shown pending, polled
+/// every second or two, once did); after that it checks at once. After a good check it checks
+/// at once.
+#[tokio::test(start_paused = true)]
+async fn after_a_failure_a_connection_back_waits_for_the_first_retry() {
+    let connected = tokio::sync::Notify::new();
+    // Three failures in a row: the backoff alone is four first retries or more.
+    let start = tokio::time::Instant::now();
+    connected.notify_one();
+    pause(3, &connected).await;
+    assert_eq!(start.elapsed(), FIRST_RETRY);
+
+    let start = tokio::time::Instant::now();
+    let late = async {
+        tokio::time::sleep(FIRST_RETRY * 2).await;
+        connected.notify_one();
+    };
+    tokio::join!(pause(3, &connected), late);
+    assert_eq!(start.elapsed(), FIRST_RETRY * 2);
+
+    let start = tokio::time::Instant::now();
+    connected.notify_one();
+    pause(0, &connected).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }

@@ -69,38 +69,64 @@ pub const FLOW_STORE_ADDRESS_UNUSABLE: &str = "flow_store_address_unusable";
 /// once a restart sets it up, or the person cancels it.
 pub const FLOW_STORE_CLIENT_UNUSABLE: &str = "flow_store_client_unusable";
 
-/// The flow that keeps a new `kind` run on this computer from starting: the first one the flow
-/// store turned off in its tree, as a shared flow's start walks `requires.flows`. A coding run
-/// hands off to debug, so debug is in coding's tree. A tree nested too deep to start
+/// What keeps a new run of a kind from starting ([`flow_off`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlowOff {
+    /// The flow of its tree that is off, or whose switch cannot be read.
+    pub flow_id: String,
+    /// [`crate::shared_flows::TURNED_OFF`], or [`crate::shared_flows::SWITCH_UNREADABLE`].
+    pub reason: &'static str,
+}
+
+/// What keeps a new `kind` run on this computer from starting: the first flow of its tree the
+/// flow store turned off, as a shared flow's start walks `requires.flows`, or whose switch is
+/// there but not a boolean (it cannot be read: held as off, fail closed). A coding run hands
+/// off to debug, so debug is in coding's tree. A tree nested too deep to start
 /// ([`crate::shared_flows::Refusal::TooDeep`]) is held as off too, named by the flow whose
 /// start it refuses: no new run starts on a tree that could not run. `None` when the whole
 /// tree is on.
-pub(crate) fn flow_off(flows: &crate::shared_flows::Loaded, kind: Kind) -> Option<String> {
+pub(crate) fn flow_off(flows: &crate::shared_flows::Loaded, kind: Kind) -> Option<FlowOff> {
     let tree: &[Kind] = match kind {
         Kind::Coding => &[Kind::Coding, Kind::Debug],
         Kind::Debug => &[Kind::Debug],
     };
     tree.iter().find_map(|k| {
-        flows
-            .start_refused(k.local_workflow_id())
-            .map(|refused| match refused {
+        let id = k.local_workflow_id();
+        if flows.switch_unreadable.contains(id) {
+            return Some(FlowOff {
+                flow_id: id.to_owned(),
+                reason: crate::shared_flows::SWITCH_UNREADABLE,
+            });
+        }
+        flows.start_refused(id).map(|refused| FlowOff {
+            flow_id: match refused {
                 crate::shared_flows::Refusal::TurnedOff(off) => off,
-                crate::shared_flows::Refusal::TooDeep => k.local_workflow_id().to_owned(),
-            })
+                crate::shared_flows::Refusal::TooDeep => id.to_owned(),
+            },
+            reason: crate::shared_flows::TURNED_OFF,
+        })
     })
 }
 
 /// [`FLOW_TURNED_OFF`] for a new `kind` run held back by `off` (named in the error's data as
-/// `flow_id`, which the work run's wait records, with the kind as `run`).
-pub(crate) fn flow_turned_off(kind: Kind, off: &str) -> crate::WorkflowError {
+/// `flow_id`, which the work run's wait records, with the kind as `run` and why as `reason`).
+pub(crate) fn flow_turned_off(kind: Kind, off: &FlowOff) -> crate::WorkflowError {
+    let unreadable = off.reason == crate::shared_flows::SWITCH_UNREADABLE;
     crate::WorkflowError::new(
         tamma_core::ErrorCode::Conflict,
-        match kind {
-            Kind::Debug => "Debugging is switched off in Tamma's flow store at the moment.",
-            Kind::Coding => "Coding is switched off in Tamma's flow store at the moment.",
+        match (kind, unreadable) {
+            (Kind::Debug, false) => "Debugging is switched off in Tamma's flow store at the moment.",
+            (Kind::Coding, false) => "Coding is switched off in Tamma's flow store at the moment.",
+            (Kind::Debug, true) => {
+                "Tamma can't read whether debugging is switched on in its flow store at the moment."
+            }
+            (Kind::Coding, true) => {
+                "Tamma can't read whether coding is switched on in its flow store at the moment."
+            }
         },
     )
-    .with_data(serde_json::json!({"code": FLOW_TURNED_OFF, "flow_id": off, "run": kind.as_str()}))
+    .with_data(serde_json::json!({"code": FLOW_TURNED_OFF, "flow_id": off.flow_id,
+                                  "run": kind.as_str(), "reason": off.reason}))
 }
 
 /// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks

@@ -1896,15 +1896,17 @@ impl Workflows {
         let mut going = false;
         let driven = started.and_then(|reply| {
             match (reply["workflow_id"].as_str(), reply["reason"].as_str()) {
-                // Absent, or present but refused (turned off in the store, or nesting too deep):
-                // either way nothing stops what the run left, and that is said.
-                (_, Some(reason))
-                    if crate::shared_flows::is_absent_reason(reason)
-                        || matches!(
-                            reason,
-                            crate::shared_flows::TURNED_OFF | crate::shared_flows::TOO_DEEP
-                        ) =>
-                {
+                // Absent: nothing stops what the run left, and that is said.
+                (_, Some(reason)) if crate::shared_flows::is_absent_reason(reason) => {
+                    self.say_flow_unavailable(STOP_FLOW, Some(project), trigger::RUN_ENDED, reason)
+                }
+                // Present but refused (turned off in the store, or nesting too deep): said too,
+                // and the stop is owed: the next flows that can start it sweep once
+                // ([`Self::stop_left_processes_when_provided`]).
+                (_, Some(
+                    reason @ (crate::shared_flows::TURNED_OFF | crate::shared_flows::TOO_DEEP),
+                )) => {
+                    self.left_processes_due.store(true, Ordering::SeqCst);
                     self.say_flow_unavailable(STOP_FLOW, Some(project), trigger::RUN_ENDED, reason)
                 }
                 (Some(id), _) if reply["skipped"] == false => {
