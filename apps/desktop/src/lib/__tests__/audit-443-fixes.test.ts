@@ -66,7 +66,7 @@ it("leaves the running tool alone when a completion names an unknown call", () =
 
 describe("prompt library replies", () => {
   const prompt = {
-    role: "release_engineer", action: "review-release", source: "builtin", body: "Original", stages: ["release"],
+    role: "release_engineer", action: "review-release", source: "builtin", stages: ["release"],
   };
 
   it("keeps the selected project library when a previous scope replies late", async () => {
@@ -94,10 +94,13 @@ describe("prompt library replies", () => {
   });
 
   it("keeps a draft editable and shows an error when a save returns no prompt", async () => {
-    vi.spyOn(daemon, "call").mockResolvedValueOnce({ prompts: [prompt] }).mockResolvedValueOnce(null);
+    vi.spyOn(daemon, "call")
+      .mockResolvedValueOnce({ prompts: [prompt] })
+      .mockResolvedValueOnce({ ...prompt, body: "Original" })
+      .mockResolvedValueOnce(null);
     render(PromptsPanel);
     await fireEvent.click(await screen.findByTestId("prompt-edit"));
-    await fireEvent.input(screen.getByRole("textbox"), { target: { value: "Revised" } });
+    await fireEvent.input(await screen.findByRole("textbox"), { target: { value: "Revised" } });
     await fireEvent.click(screen.getByTestId("prompt-save"));
 
     expect(screen.getByRole("textbox")).toHaveValue("Revised");

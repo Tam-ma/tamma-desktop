@@ -5,6 +5,10 @@
  * answered: built in, the person's own edit on this computer, or an edit for
  * one project that Tamma keeps in its own settings. Files a repository
  * commits are never used for these prompts.
+ *
+ * The list carries no prompt text and comes in pages (each reply must fit
+ * one IPC frame however many prompts the store holds); `config.prompt`
+ * returns one prompt's text when its editor opens.
  */
 import type { MessageKey } from "../i18n/catalog.en";
 
@@ -30,8 +34,9 @@ export interface PromptEntry {
   action: string;
   key: string;
   source: PromptSource;
-  body: string;
-  builtinBody: string;
+  /** sha256 of the text that answers, and its size in bytes. */
+  digest: string;
+  size: number;
   /** You edited it on this computer. */
   userOverride: boolean;
   /** It has an edit for the chosen project (kept by Tamma, not in the repository). */
@@ -39,13 +44,34 @@ export interface PromptEntry {
   frontMatter: PromptFrontMatter;
   /** Workflow stages that use this prompt (`plan`, `implement`, …). */
   stages: string[];
-  /** Set when the action uses its role's general prompt; `body` is that prompt. */
+  /** Set when the action uses its role's general prompt; `config.prompt` gives that prompt's text. */
   fallback?: PromptFallback;
 }
 
+/** One prompt with its text, for the editor (`config.prompt`). */
+export interface PromptDetail extends PromptEntry {
+  body: string;
+}
+
 export interface PromptLibrary {
-  commit: string;
+  /** The prompt store's index version (`seq`), or `null` before one is downloaded. */
+  seq: number | null;
   prompts: PromptEntry[];
+}
+
+/** Why the list could not be read whole, as a message key for the person's language. */
+export class PromptListError extends Error {
+  constructor(readonly key: MessageKey) {
+    super(key);
+  }
+}
+
+/** How many times the list starts over when the store changes while it is being read. */
+const LIST_ATTEMPTS = 3;
+
+/** One `config.prompts` page, and the cursor of the next (`null` on the last). */
+export interface PromptPage extends PromptLibrary {
+  nextAfter: string | null;
 }
 
 const SOURCES: readonly PromptSource[] = ["builtin", "user", "project"];
@@ -65,8 +91,9 @@ interface RawEntry {
   action?: unknown;
   key?: unknown;
   source?: unknown;
+  digest?: unknown;
+  size?: unknown;
   body?: unknown;
-  builtin_body?: unknown;
   user_override?: unknown;
   project_override?: unknown;
   front_matter?: RawFrontMatter;
@@ -88,8 +115,8 @@ export function parseEntry(raw: unknown): PromptEntry | null {
     action,
     key: str(r.key) || `roles/${role}/${action}`,
     source,
-    body: str(r.body),
-    builtinBody: str(r.builtin_body),
+    digest: str(r.digest),
+    size: typeof r.size === "number" ? r.size : 0,
     userOverride: r.user_override === true,
     projectOverride: r.project_override === true,
     frontMatter: {
@@ -103,10 +130,48 @@ export function parseEntry(raw: unknown): PromptEntry | null {
   };
 }
 
-export function parseLibrary(raw: unknown): PromptLibrary {
-  const r = (raw ?? {}) as { commit?: unknown; prompts?: unknown };
+/** A `config.prompt` reply, or `null` when it carries no usable text. */
+export function parseDetail(raw: unknown): PromptDetail | null {
+  const entry = parseEntry(raw);
+  const r = raw as RawEntry | null;
+  if (!entry || typeof r?.body !== "string" || !r.body.trim()) return null;
+  return { ...entry, body: r.body };
+}
+
+export function parsePage(raw: unknown): PromptPage {
+  const r = (raw ?? {}) as { seq?: unknown; prompts?: unknown; next_after?: unknown };
   const prompts = (Array.isArray(r.prompts) ? r.prompts : []).map(parseEntry).filter((p): p is PromptEntry => p !== null);
-  return { commit: str(r.commit), prompts };
+  const seq = typeof r.seq === "number" ? r.seq : null;
+  return { seq, prompts, nextAfter: str(r.next_after) || null };
+}
+
+/**
+ * Every page of `config.prompts`, asked for through `page(after)`. Pages from
+ * two store versions would mix two lists, so a page of another version starts
+ * the list over (a few times, then it is an error). A cursor that does not
+ * move forward would ask for the same page forever, so it is an error.
+ */
+export async function loadLibrary(page: (after?: string) => Promise<unknown>): Promise<PromptLibrary> {
+  for (let attempt = 0; attempt < LIST_ATTEMPTS; attempt++) {
+    const read = await readPages(page);
+    if (read) return read;
+  }
+  throw new PromptListError("prompts.listChanging");
+}
+
+/** The whole list from one store version, or `null` when the version changed on the way. */
+async function readPages(page: (after?: string) => Promise<unknown>): Promise<PromptLibrary | null> {
+  const first = parsePage(await page());
+  const prompts = [...first.prompts];
+  let after = first.nextAfter;
+  while (after !== null) {
+    const next = parsePage(await page(after));
+    if (next.seq !== first.seq) return null;
+    if (next.nextAfter !== null && next.nextAfter <= after) throw new PromptListError("prompts.listStuck");
+    prompts.push(...next.prompts);
+    after = next.nextAfter;
+  }
+  return { seq: first.seq, prompts };
 }
 
 /** Replaces one entry after an edit or reset. */

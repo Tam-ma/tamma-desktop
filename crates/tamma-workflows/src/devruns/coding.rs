@@ -1267,6 +1267,8 @@ impl State {
     }
 
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
+        let judged = receipt.and_then(|r| self.judged_by_held_hash(r));
+        let receipt = judged.as_ref().or(receipt);
         let mut next = self.advance_inner(receipt, now_ms);
         next.measured_failure = None;
         next.failed_items.clear();
@@ -1280,6 +1282,28 @@ impl State {
             return next.step_limit_wait();
         }
         next
+    }
+
+    /// The receipt as this policy judges it when Tamma's check of the files found no guarded
+    /// file that differs from red's record though the hash did (Tam-ma/tamma#875): the step's
+    /// red-test hash read as the one the run is held to, so the step goes on and spends no
+    /// attempt. `None` when the receipt says no such thing.
+    fn judged_by_held_hash(&self, receipt: &StepReceipt) -> Option<StepReceipt> {
+        let held = receipt
+            .coding
+            .as_ref()?
+            .red_edit_unconfirmed
+            .as_ref()?
+            .held_sha256
+            .clone();
+        let mut judged = receipt.clone();
+        let c = judged.coding.as_mut()?;
+        if self.stage == SESSION && self.direct_fix_reason.is_none() {
+            c.head_red_tests_sha256 = Some(held);
+        } else {
+            c.red_tests_sha256 = Some(held);
+        }
+        Some(judged)
     }
 
     fn advance_inner(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
@@ -6485,6 +6509,52 @@ mod tests {
             assert_eq!(failed.measured_failures.len(), 1, "{by}");
             assert_eq!(failed.answered_result, None, "{by}");
         }
+    }
+
+    /// Tamma's check of the files found no guarded file that differs from red's record, though
+    /// the step's hash did (Tam-ma/tamma#875): the receipt keeps the step's own hash and says
+    /// so, and this policy judges the step by the held hash: it goes on and spends no attempt.
+    /// Without the fact the same hash is an edit of the red tests.
+    #[test]
+    fn an_edit_the_files_do_not_confirm_is_judged_by_the_held_hash() {
+        let unconfirmed = |stage: &str| {
+            let mut r = green(true, SHA2);
+            if stage != GREEN {
+                r = StepReceipt {
+                    tests_passed: Some(true),
+                    ..ok(
+                        stage,
+                        CodingReceipt {
+                            red_tests_sha256: Some(SHA2.into()),
+                            ..CodingReceipt::default()
+                        },
+                    )
+                };
+            }
+            r.coding.as_mut().unwrap().red_edit_unconfirmed =
+                Some(super::super::receipt::UnconfirmedRedEdit {
+                    held_sha256: SHA.into(),
+                    files: vec!["data/rooms.json".into()],
+                });
+            r
+        };
+        let s = at_green().advance(Some(&unconfirmed(GREEN)), 0);
+        assert_eq!(s.stage, REFACTOR);
+        assert!(
+            s.failures.get(GREEN).is_none_or(Vec::is_empty),
+            "{:?}",
+            s.failures
+        );
+        assert_eq!(
+            s.red_tests_sha256.as_deref(),
+            Some(SHA),
+            "still held to red's"
+        );
+        let s = s.advance(Some(&unconfirmed(REFACTOR)), 0);
+        assert_eq!(s.stage, VERIFY);
+        // The same hash without the fact: an edit of the red tests.
+        let refused = at_green().advance(Some(&green(true, SHA2)), 0);
+        assert_eq!(rerun(&refused).0, Some(RED_TESTS_EDITED));
     }
 
     #[test]

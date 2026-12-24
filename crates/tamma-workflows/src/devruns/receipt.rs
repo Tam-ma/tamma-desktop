@@ -194,6 +194,21 @@ pub struct CodingReceipt {
     /// policy never counts it as a measured failure. Stays on this computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub na_refused: Option<Vec<String>>,
+    /// Local only: the red-test hash above differs from the one the run is held to, and Tamma's
+    /// check of the files found no guarded file that differs from red's record
+    /// (Tam-ma/tamma#875). The hash is the step's own; the local policy judges the step by the
+    /// held one. Never sent to Tamma AI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_edit_unconfirmed: Option<UnconfirmedRedEdit>,
+}
+
+/// An edit of the red tests the hashes show and the files do not ([`CodingReceipt`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnconfirmedRedEdit {
+    /// The hash the run is held to, which every guarded file still matches.
+    pub held_sha256: String,
+    /// The guarded files red's record and the guarded list disagree on.
+    pub files: Vec<String>,
 }
 
 /// One self-review finding as the cell reads it (`StepReceipt.review_issues`, Tamma PR #739):
