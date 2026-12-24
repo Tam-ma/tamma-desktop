@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 544 | 463 |
 | network | 125 | 125 |
-| durable_state | 756 | 305 |
-| **all** | **1428** | **893** |
+| durable_state | 757 | 306 |
+| **all** | **1429** | **894** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
