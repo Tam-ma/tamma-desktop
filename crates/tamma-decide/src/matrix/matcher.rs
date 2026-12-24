@@ -18131,6 +18131,10 @@ fn evaluate_configured_remote_url_risk(
                     worst = worse_remote_url_risk(worst, check_url(u));
                 }
             }
+        } else if rewrite_git_remote_url(name, &cfg, &global_rules, is_push) != name {
+            // Not a configured remote but a URL (`git fetch https://…`, `git fetch gh:org/repo`)
+            // that an `insteadOf`/`pushInsteadOf` rule rewrites: git goes where the rule points.
+            worst = worse_remote_url_risk(worst, check_url(name));
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
