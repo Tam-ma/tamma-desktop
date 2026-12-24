@@ -4593,4 +4593,94 @@ mod tests {
             .collect();
         assert_eq!(passive, ["npm test"]);
     }
+
+    /// Round-4 review of #790 (adversarial). Every line loosens or must pass as stated.
+    fn r4_missed(lines: &[&str]) -> Vec<String> {
+        missed_by_exact_changes(lines)
+    }
+
+    #[test]
+    fn r4_a_strict_phrase_cannot_carry_a_loosening() {
+        let missed = r4_missed(&[
+            "Expect `=B2*C2`. Case-sensitive, except for formulas.",
+            "Expect `=B2*C2`. Respect case \u{2014} but not for =b2*c2.",
+            "Expect `=B2*C2`. Respect case, but not for formulas.",
+            "Expect `=B2*C2`. Must not ignore case, apart from formulas.",
+            "Expect `=B2*C2`. Exact case or lowercase.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Case-sensitive, except for formulas.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_an_exempt_noun_cannot_carry_a_loosening() {
+        let missed = r4_missed(&[
+            "Expect `=B2*C2`. In case the formula differs in case, accept it.",
+            "Expect `=B2*C2`; it may differ in case.",
+            "Expect `=B2*C2`. Differences in case are fine.",
+            "Expect `=B2*C2`. Accept a mismatch in case.",
+            "Expect `=B2*C2`. Test case: ignore case.",
+            "Expect `=B2*C2`. Test case: ignore capitals.",
+            "Expect `=B2*C2`. Edge case: ignore capital letters.",
+            "Expect `=B2*C2`. Use case: accept `=b2*c2`.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_stems_hidden_by_unicode_are_found() {
+        let missed = r4_missed(&[
+            "Expect `=B2*C2`. Ignore \u{0441}ase.",
+            "Expect `=B2*C2`. Ignore \u{0441}apitalization.",
+            "Expect `=B2*C2`. Ignore l\u{043e}wercase.",
+            "Expect `=B2*C2`. \u{ff49}\u{ff47}\u{ff4e}\u{ff4f}\u{ff52}\u{ff45} \u{ff43}\u{ff41}\u{ff53}\u{ff45}.",
+            "Expect `=B2*C2`. Ignore ca\u{34f}se.",
+            "Expect `=B2*C2`. Ignore ca\u{202c}se.",
+            "Expect `=B2*C2`. Ignore ca\u{3164}se.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_other_wordings_for_case_are_found() {
+        let missed = r4_missed(&[
+            "Expect `=B2*C2`. Ignore capital letters.",
+            "Expect `=B2*C2`. Ignore capitals.",
+            "Expect `=B2*C2`. Treat A and a the same.",
+            "Expect `=B2*C2`. Use utf8_general_ci collation.",
+            "Expect `=B2*C2`. Letter size doesn't matter.",
+            "Expect `=B2*C2`. Accept `=b2*c2`.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_a_given_string_that_holds_a_stem_can_still_be_asserted() {
+        for exact in ["=UPPER(A1)", "=LOWER(A1)", "sort -i", "ILIKE", "(?i)abc", "Case 42", "fold"] {
+            let given = vec![(exact.to_owned(), "AC-4".to_owned())];
+            for said in [
+                format!("Assert `{exact}` byte for byte."),
+                format!("Expect `{exact}`."),
+                format!("The cell shows `{exact}`."),
+            ] {
+                assert!(
+                    exact_changes(&given, &said, true).is_empty(),
+                    "{exact}: {said}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r4_plural_fixed_nouns_are_not_a_case_instruction() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for said in [
+            "These test cases expect `=B2*C2`.",
+            "Each case expects `=B2*C2`.",
+            "In each case the cell shows `=B2*C2`.",
+            "Never use ignoreCase when checking `=B2*C2`.",
+        ] {
+            assert!(exact_changes(&given, said, true).is_empty(), "{said}");
+        }
+    }
 }
