@@ -270,9 +270,6 @@ pub struct StageOutput {
     pub document: Option<String>,
     /// Local wording of the questions (by id) when it differs from what is sent.
     pub local_questions: Vec<ReqQuestion>,
-    /// Each open point of the document that restates a question already asked, with that
-    /// question's id (`restates`): the person's answer to it settles the point.
-    pub open_point_links: Vec<(String, String)>,
     /// Why the reply was sent back, for the next attempt (local only).
     pub retry_note: Option<String>,
     /// The same reason as a closed code, for the run's events (never the note's text).
@@ -293,7 +290,6 @@ impl StageOutput {
             clarified: None,
             document: None,
             local_questions: Vec::new(),
-            open_point_links: Vec::new(),
             retry_note: None,
             retry_code: None,
             asked_proposals: Vec::new(),
@@ -1337,7 +1333,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             return out;
         }
     };
-    let (kept, deferred): (Vec<super::assumed::Entry>, Vec<super::assumed::Entry>) =
+    let (mut kept, deferred): (Vec<super::assumed::Entry>, Vec<super::assumed::Entry>) =
         entries.into_iter().partition(|a| !defers(&a.line()));
     let deferred: Vec<String> = deferred.iter().map(super::assumed::Entry::line).collect();
     let mut assumptions: Vec<String> = kept.iter().map(super::assumed::Entry::line).collect();
@@ -1414,19 +1410,6 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             }
         })
         .collect();
-    let mut document = document_text(
-        &summary,
-        &criteria,
-        &strings(&body["outOfScope"]),
-        &assumptions,
-        inp,
-    );
-    if !person_checks_lines.is_empty() {
-        document.push_str(&format!("\n{PERSON_CHECKS_HEADING}\n\n"));
-        for line in &person_checks_lines {
-            document.push_str(&format!("- {line}\n"));
-        }
-    }
     // A writer can rephrase open points. If it returns a partial list, request a
     // complete rewrite before dropping any unsettled seeds.
     let OpenPointEntries {
@@ -1502,6 +1485,40 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             .into_iter()
             .filter(|p| keys.insert(policy::question_key(p))),
     );
+    // A point the writer says restates a question the person answered is not settled by that
+    // answer: the link is the writer's reading, which can be wrong. It is Tamma's assumption,
+    // stated with the answer it rests on, and one that may change existing behaviour, so the
+    // person sees it on the approval card and the approval stays with them.
+    for (point, question_id) in &open_point_links {
+        let Some(question) = inp.asked.iter().find(|q| q.id == *question_id) else {
+            continue;
+        };
+        let Some(answer) = persons_answer_to(&inp.answers, &inp.asked, question_id) else {
+            continue;
+        };
+        let key = policy::question_key(point);
+        let before = open.len();
+        open.retain(|p| policy::question_key(p) != key);
+        if open.len() == before {
+            continue;
+        }
+        let line = linked_assumption(point, &question.text, &answer);
+        assumptions.push(line.clone());
+        kept.push(super::assumed::Entry::Unknown(line));
+    }
+    let mut document = document_text(
+        &summary,
+        &criteria,
+        &strings(&body["outOfScope"]),
+        &assumptions,
+        inp,
+    );
+    if !person_checks_lines.is_empty() {
+        document.push_str(&format!("\n{PERSON_CHECKS_HEADING}\n\n"));
+        for line in &person_checks_lines {
+            document.push_str(&format!("- {line}\n"));
+        }
+    }
     let document = with_open_points(document, &open);
     // Every asked item has a criterion, and none is put out of scope or called unsupported.
     // The first time, the document goes back with each one named; still so after that repair,
@@ -1543,11 +1560,48 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         }),
         ..ReqReceipt::succeeded()
     });
-    out.open_point_links = open_point_links;
     out.document = Some(document);
     out.asked_proposals = asked_proposals;
     out.assumptions = Some(kept);
     out
+}
+
+/// The person's own latest answer to the question `question_id`: on the card or in a message
+/// the app recorded as theirs (`by: person`), never one passed on for them (`passed_on`). A
+/// reply to a whole round answers its question only when the round asked exactly one.
+fn persons_answer_to(
+    answers: &[AnswerRound],
+    asked: &[ReqQuestion],
+    question_id: &str,
+) -> Option<String> {
+    answers
+        .iter()
+        .rev()
+        .filter(|r| r.by_person() && !r.passed_on)
+        .find_map(|round| {
+            let own = round
+                .answers
+                .iter()
+                .find(|a| a.question_id == question_id)
+                .map(|a| a.answer.trim().to_owned());
+            let prefix = format!("r{}q", round.round);
+            let mut of_round = asked.iter().filter(|q| q.id.starts_with(&prefix));
+            let whole = match (of_round.next(), of_round.next()) {
+                (Some(only), None) if only.id == question_id => {
+                    round.round_reply().map(|n| n.trim().to_owned())
+                }
+                _ => None,
+            };
+            own.or(whole).filter(|a| !a.is_empty())
+        })
+}
+
+/// The assumption a point linked to an answered question becomes: what Tamma takes from the
+/// person's earlier answer, with the question and answer it rests on.
+fn linked_assumption(point: &str, question: &str, answer: &str) -> String {
+    format!(
+        "{point}: Tamma takes this from the person's earlier answer, not an answer to this point (question: \"{question}\"; their answer: \"{answer}\")"
+    )
 }
 
 /// The writer's open points ([`open_point_entries`]).
@@ -2197,6 +2251,83 @@ mod tests {
 #[cfg(test)]
 mod open_point_regression {
     use super::*;
+
+    /// #1109 review (Fable, High 1): the writer links a new point to a question the person
+    /// answered (here wrongly). The answer does not settle it: the point becomes Tamma's
+    /// assumption, stated with the answer it rests on, and may change existing behaviour, so
+    /// the approval stays with the person. A link to a question nobody answered, or one only
+    /// passed on for them, leaves the point open.
+    #[test]
+    fn a_point_linked_to_an_answered_question_is_tammas_assumption_never_the_persons_answer() {
+        let q = |id: &str, text: &str| ReqQuestion {
+            id: id.into(),
+            text: text.into(),
+            options: vec![],
+        };
+        let round = |by: &str, passed_on: bool, id: &str, answer: &str| AnswerRound {
+            round: 1,
+            answers: vec![Answer {
+                question_id: id.into(),
+                answer: answer.into(),
+            }],
+            by: Some(by.into()),
+            passed_on,
+            ..AnswerRound::default()
+        };
+        let inputs = StageInputs {
+            asked: vec![
+                q(
+                    "r1q1",
+                    "Which bookings that cross midnight should London allow?",
+                ),
+                q("r1q2", "Which calendar client?"),
+                q("r1q3", "Which time zone?"),
+            ],
+            answers: vec![
+                round(crate::orc::asks::PERSON, false, "r1q1", "Allow them"),
+                round(crate::orc::asks::BY, false, "r1q2", "Outlook"),
+                round(crate::orc::asks::PERSON, true, "r1q3", "UTC"),
+            ],
+            ..Default::default()
+        };
+        let purge = "Should bookings be purged after 30 days?";
+        let output = read_write(
+            &inputs,
+            &serde_json::json!({
+                "criteria": [{"id": "AC-1", "statement": "Bookings can cross midnight."}],
+                "openPoints": [
+                    {"point": purge, "restates": "r1q1"},
+                    {"point": "Which client shows the feed?", "restates": "r1q2"},
+                    {"point": "Which zone do times show in?", "restates": "r1q3"},
+                ],
+            }),
+        );
+        let doc = output.document.expect("a document");
+        let open = open_points(&doc);
+        assert!(!open.iter().any(|p| p == purge), "case=open");
+        assert_eq!(open.len(), 2, "case=open_count");
+        let assumed = output.assumptions.expect("the document's assumptions");
+        let linked: Vec<_> = assumed
+            .into_iter()
+            .map(|e| {
+                super::super::assumed::Assumed::of_entry(
+                    e,
+                    "tamma",
+                    super::super::assumed::DOCUMENT,
+                )
+            })
+            .filter(|a| a.chose.starts_with(purge))
+            .collect();
+        assert_eq!(linked.len(), 1, "case=assumed");
+        assert!(linked[0].may_change_existing(), "case=holds_approval");
+        assert!(linked[0].chose.contains("\"Allow them\""), "case=rests_on");
+        assert!(
+            super::super::assumed::hold_for_person(&linked, true),
+            "case=hold"
+        );
+        assert!(doc.contains(&linked[0].chose), "case=in_document");
+        assert!(!doc.contains("The person's answer"), "case=not_persons");
+    }
 
     /// A criterion with no text is dropped even when it lists asked items, and only
     /// `ASK-<digits>` ids reach its line: no newline or other text rides in on them.

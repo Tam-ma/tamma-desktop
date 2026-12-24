@@ -26,6 +26,7 @@ use crate::engine::WorkflowRow;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::service::Workflows;
+use tamma_core::ErrorCode;
 
 /// Where held asks are kept ([`crate::inputs::keep`]), keyed by [`key`].
 pub(crate) const SCOPE: &str = "orc.held_ask";
@@ -564,7 +565,7 @@ pub(crate) fn format_wait_chat_note(
 }
 
 /// Records the `orc_messages` sequence at which `(kind, id, wait_id)` (and, for hash-bound
-/// approvals, its exact `document_sha256` / approval key) became visibly shown in `project_id`'s
+/// approvals, its exact `document_sha256`) became visibly shown in `project_id`'s
 /// main chat (`shown_message_id`). Never fabricates a shown record when no message was posted.
 pub(crate) fn record_wait_shown(
     tx: &Connection,
@@ -623,8 +624,10 @@ pub(crate) const HOW_TO_ANSWER: [&str; 2] = ["not_exact", "ask"];
 /// - The person wrote anything else in between: Tamma's reply to that may have asked them
 ///   something in plain words. Only a message the requirements thread answered with how to
 ///   answer the approval ([`HOW_TO_ANSWER`]: how to approve, or the card asking where a held
-///   message goes) does not count. Any other reply, the run's own included (a change it took),
-///   leaves it counting.
+///   message goes, once that message is no longer held) does not count. A message still held
+///   may be a change the person is waiting on ("Could you please also cover refunds?"), so it
+///   counts; a held list that cannot be read counts too. Any other reply, the run's own
+///   included (a change it took), leaves it counting.
 pub(crate) fn not_first_reply(
     tx: &Connection,
     project_id: &str,
@@ -680,7 +683,13 @@ pub(crate) fn not_first_reply(
              AND NOT EXISTS(SELECT 1 FROM orc_messages r
                  WHERE r.causation_id = m.message_id AND r.direction = 'outbound'
                    AND json_extract(r.body, '$.run_id') IS NOT NULL
-                   AND json_extract(r.body, '$.reply_kind') IN ({how_to_answer}))"
+                   AND json_extract(r.body, '$.reply_kind') IN ({how_to_answer})
+                   AND NOT (json_extract(r.body, '$.reply_kind') = 'ask'
+                       AND EXISTS(SELECT 1 FROM requirements_data d
+                           WHERE d.run_id = json_extract(r.body, '$.run_id')
+                             AND (NOT json_valid(COALESCE(d.held_message, '[]'))
+                                  OR EXISTS(SELECT 1 FROM json_each(d.held_message) h
+                                      WHERE json_extract(h.value, '$.message_id') = m.message_id)))))"
         ),
     )? {
         return Ok(Some(
@@ -716,12 +725,26 @@ pub(crate) fn last_seq(conn: &Connection) -> Result<i64> {
     )
 }
 
-/// A tool call of turn `turn_message_id` ran after `after_seq`: each wait it made a run's own
+/// A tool call of turn `turn_message_id` in `project_id` ran after `after_seq`, on the
+/// workflow `workflow_id` it named (or started): each wait of that workflow it made a run's own
 /// note show (a showing with no cause of its own) is that turn's showing, so its closing words
-/// are no later question ([`excused_turn`]).
-pub(crate) fn stamp_showings(tx: &Connection, after_seq: i64, turn_message_id: &str) -> Result<()> {
+/// are no later question ([`excused_turn`]). Another project's showing, or another run's that
+/// posted while the call ran, keeps none; a call that names no workflow stamps nothing.
+pub(crate) fn stamp_showings(
+    tx: &Connection,
+    after_seq: i64,
+    turn_message_id: &str,
+    project_id: &str,
+    workflow_id: Option<&str>,
+) -> Result<()> {
+    let Some(workflow_id) = workflow_id else {
+        return Ok(());
+    };
     for (k, mut e) in crate::inputs::kept_all(tx, SHOWN_SCOPE)? {
-        if e["shown_seq"].as_i64().is_none_or(|s| s <= after_seq) || !e["turn_message_id"].is_null()
+        if e["shown_seq"].as_i64().is_none_or(|s| s <= after_seq)
+            || !e["turn_message_id"].is_null()
+            || e["project_id"].as_str() != Some(project_id)
+            || shown_workflow(tx, &k)?.as_deref() != Some(workflow_id)
         {
             continue;
         }
@@ -738,6 +761,25 @@ pub(crate) fn stamp_showings(tx: &Connection, after_seq: i64, turn_message_id: &
         }
     }
     Ok(())
+}
+
+/// The workflow whose wait a `SHOWN_SCOPE` record (by its [`key`]) is: the work run of a
+/// requirements, coding or debugging run, or a stopped run's card's. `None` when it is
+/// not known, which stamps nothing.
+fn shown_workflow(tx: &Connection, shown_key: &str) -> Result<Option<String>> {
+    let Some((kind, id)) = shown_key.split_once(':') else {
+        return Ok(None);
+    };
+    let sql = match kind {
+        REQUIREMENTS => "SELECT work_workflow_id FROM requirements_runs WHERE run_id = ?1",
+        DEVRUN => "SELECT work_workflow_id FROM dev_runs WHERE run_id = ?1",
+        ESCALATION => "SELECT workflow_id FROM bookmarks WHERE bookmark_id = ?1",
+        _ => return Ok(None),
+    };
+    Ok(tx
+        .query_row(sql, [id], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
 }
 
 /// What kind of wait decision a forwarded person chat message is being used to authorize.
@@ -910,13 +952,22 @@ pub(crate) fn only_agreeing_words(text: &str) -> bool {
 /// into flows.
 pub(crate) const APPROVAL_SUBJECTS: [&str; 4] = ["plan", "requirements", "الخطة", "المتطلبات"];
 
-/// Whether `text` says any agreeing word ([`AGREEING_WORDS`]) or names what is approved
+/// Whether `text` says a word of an approval ([`APPROVAL_WORDS`]) or names what is approved
 /// ([`APPROVAL_SUBJECTS`]): a question that does ("Is this approved?", "Is this the plan?") is
-/// held as a question, never taken as a change.
+/// held as a question, never taken as a change. Courtesy and other agreeing words ("please",
+/// "fine", "thanks") are not about the approval: "Could you please also cover refunds?" asks
+/// for a change.
 pub(crate) fn mentions_agreement(text: &str) -> bool {
+    let approval_word = |w: &str| {
+        // The one-word approvals ("i approve" says "approve", and "i" is no approval word).
+        APPROVAL_WORDS
+            .iter()
+            .filter(|a| !a.contains(' '))
+            .any(|a| plain_alef(a) == w)
+    };
     plain_alef(&text.to_lowercase())
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| AGREEING_WORDS.contains(&w) || APPROVAL_SUBJECTS.contains(&w))
+        .any(|w| approval_word(w) || APPROVAL_SUBJECTS.contains(&w))
 }
 
 /// Whether `text` reads as an approval without being the exact word: it starts with an
@@ -1134,6 +1185,19 @@ pub(crate) struct PersonReply {
     pub receipt: String,
 }
 
+/// Why [`verify_person_reply`] refused a chat message (`data.code`; the other refusals carry
+/// none): it was not shown in chat, or the message came before it was.
+pub(crate) const REPLY_NOT_SHOWN: &str = "ORC.PERSON_REPLY.NOT_SHOWN";
+/// The message is not the person's first reply to what was shown ([`not_first_reply`]).
+pub(crate) const REPLY_NOT_FIRST: &str = "ORC.PERSON_REPLY.NOT_FIRST";
+/// The message approves another version of the document than the one open now.
+pub(crate) const REPLY_OLD_VERSION: &str = "ORC.PERSON_REPLY.OLD_VERSION";
+/// More than one decision was open when the person wrote or is open now, or which one is not
+/// known.
+pub(crate) const REPLY_AMBIGUOUS: &str = "ORC.PERSON_REPLY.AMBIGUOUS";
+/// The message already decided something.
+pub(crate) const REPLY_USED: &str = "ORC.PERSON_REPLY.USED";
+
 /// Every check of [`verify_and_consume_person_reply`], consuming nothing: the person's words
 /// when chat message `message_id` may decide `(kind, id, wait_id)` for `intent`. The
 /// requirements thread reads the same gate before it takes an approval word.
@@ -1198,7 +1262,9 @@ pub(crate) fn verify_person_reply(
     let Some(shown) = crate::inputs::kept(tx, SHOWN_SCOPE, &key(kind, id))?
         .filter(|e| e["wait_id"].as_str() == Some(wait_id))
     else {
-        return Err(WorkflowError::invalid(
+        return Err(WorkflowError::coded(
+            ErrorCode::InvalidParams,
+            REPLY_NOT_SHOWN,
             "This question has not been shown to the person in main chat yet, so a chat message cannot answer it for them.",
         ));
     };
@@ -1209,7 +1275,9 @@ pub(crate) fn verify_person_reply(
     // (`seen_seq`, it waited in the queue) does not.
     let after_shown = msg_seq > shown_seq && seen_seq.is_none_or(|s| s >= shown_seq);
     if !after_shown {
-        return Err(WorkflowError::invalid(
+        return Err(WorkflowError::coded(
+            ErrorCode::InvalidParams,
+            REPLY_NOT_SHOWN,
             "That chat message was sent before this question (or this version) was shown to the person, so it cannot answer it.",
         ));
     }
@@ -1217,13 +1285,19 @@ pub(crate) fn verify_person_reply(
         let excused = excused_turn(tx, &shown)?;
         if let Some(why) = not_first_reply(tx, project_id, shown_seq, excused.as_deref(), msg_seq)?
         {
-            return Err(WorkflowError::invalid(why));
+            return Err(WorkflowError::coded(
+                ErrorCode::InvalidParams,
+                REPLY_NOT_FIRST,
+                why,
+            ));
         }
     }
     if let Some(expected_sha) = required_document_sha256 {
         let shown_sha = shown["document_sha256"].as_str();
         if expected_sha.is_empty() || shown_sha != Some(expected_sha) {
-            return Err(WorkflowError::invalid(
+            return Err(WorkflowError::coded(
+                ErrorCode::InvalidParams,
+                REPLY_OLD_VERSION,
                 "That chat message does not approve the current version. Show the current version to the person and wait for a fresh reply.",
             ));
         }
@@ -1235,7 +1309,9 @@ pub(crate) fn verify_person_reply(
         // and any sibling wait that may have closed before consumption) AND at consumption time
         // (`with_person`).
         let created_waits = body["seen_waits"].as_array().ok_or_else(|| {
-            WorkflowError::invalid(
+            WorkflowError::coded(
+                ErrorCode::InvalidParams,
+                REPLY_AMBIGUOUS,
                 "Cannot verify which open question this chat message answered. Ask the person to confirm on the card directly.",
             )
         })?;
@@ -1246,7 +1322,9 @@ pub(crate) fn verify_person_reply(
         let current_unambiguous =
             current_waits.len() == 1 && current_waits[0].as_str() == target_key.as_str();
         if !created_unambiguous || !current_unambiguous {
-            return Err(WorkflowError::invalid(
+            return Err(WorkflowError::coded(
+                ErrorCode::InvalidParams,
+                REPLY_AMBIGUOUS,
                 "More than one question or approval was open in this project when the person wrote (or is open now), so a chat message cannot unambiguously authorize this decision. Ask the person to confirm on the card directly.",
             ));
         }
@@ -1260,7 +1338,9 @@ pub(crate) fn verify_person_reply(
         ));
     }
     if crate::inputs::kept(tx, USED_PERSON_REPLY_SCOPE, msg_id)?.is_some() {
-        return Err(WorkflowError::invalid(
+        return Err(WorkflowError::coded(
+            ErrorCode::InvalidParams,
+            REPLY_USED,
             "That chat message was already used to answer a question.",
         ));
     }
@@ -1919,8 +1999,35 @@ mod first_reply_tests {
     /// call made a run's note show it), then `rows`, then the person's "approve": whether
     /// `not_first_reply` refuses it.
     fn refused_stamped(shown_cause: Option<&str>, stamped: Option<&str>, rows: Vec<Row>) -> bool {
+        refused_held(shown_cause, stamped, rows, None)
+    }
+
+    /// [`refused_stamped`], with run `r` holding `held` (its `held_message`) when given.
+    fn refused_held(
+        shown_cause: Option<&str>,
+        stamped: Option<&str>,
+        rows: Vec<Row>,
+        held: Option<&str>,
+    ) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        if let Some(held) = held {
+            conn.execute(
+                "INSERT INTO requirements_runs
+                 (run_id, workflow_id, engine, project_id, thread_id, wire_thread_id, origin,
+                  status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
+                 VALUES ('r','desktop-requirements','local','p','t','wire-t','chat','active',
+                  'human','approve','person',2,0,0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO requirements_data (run_id, request, held_message)
+                 VALUES ('r', '-', ?1)",
+                [held],
+            )
+            .unwrap();
+        }
         let add = |id: &str, direction: &str, kind: &str, body: Value, cause: Option<&str>| {
             conn.execute(
                 "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body,
@@ -2011,6 +2118,31 @@ mod first_reply_tests {
             );
         }
         assert!(refused(None, vec![person("between")]), "no reply at all");
+    }
+
+    /// Fable #1109 review, M2: the "where does this go?" card excuses the held message only
+    /// once it is no longer held. Still held, it may be a change the person waits on, so their
+    /// "approve" after it is not their first reply; a held list that cannot be read counts too.
+    #[test]
+    fn a_message_still_held_behind_the_where_does_this_go_card_is_not_excused() {
+        let rows = || {
+            vec![
+                person("between"),
+                run_reply(json!({"text": "-", "run_id": "r", "reply_kind": "ask"})),
+            ]
+        };
+        let held = json!([{"message_id": "between", "text": "-", "person": true}]).to_string();
+        assert!(refused_held(None, None, rows(), Some(&held)), "case=held");
+        assert!(
+            refused_held(None, None, rows(), Some("not json")),
+            "case=unreadable"
+        );
+        let other = json!([{"message_id": "other", "text": "-", "person": true}]).to_string();
+        assert!(
+            !refused_held(None, None, rows(), Some(&other)),
+            "case=routed"
+        );
+        assert!(!refused_held(None, None, rows(), Some("[]")), "case=empty");
     }
 
     fn tamma(cause: &'static str, text: &str) -> Row {
@@ -2131,11 +2263,30 @@ mod first_reply_tests {
     }
 
     /// A tool call stamps its turn only on the showings it made with no cause of their own (a
-    /// run's note): an older showing, and one a turn asked itself, keep theirs.
+    /// run's note), of the workflow it named, in its project: an older showing, one a turn
+    /// asked itself, another workflow's (a background run posting while the call ran, Fable
+    /// #1109 L9) and another project's keep theirs; a call naming no workflow stamps nothing.
     #[test]
     fn a_tool_call_stamps_only_the_causeless_showings_it_made() {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        for (run, workflow) in [
+            ("old", "wf"),
+            ("note", "wf"),
+            ("asked", "wf"),
+            ("background", "wf-other"),
+            ("elsewhere", "wf"),
+        ] {
+            conn.execute(
+                "INSERT INTO dev_runs (run_id, kind, workflow_id, engine, work_workflow_id,
+                     project_id, thread_id, wire_thread_id, origin, status, phase, stage,
+                     waiting_for, started_at_ms, updated_at_ms)
+                 VALUES (?1, 'coding', 'desktop-coding', 'local', ?2, 'p', 't', 'wire-t',
+                     'chat', 'active', 'human', 'code', 'person', 0, 0)",
+                params![run, workflow],
+            )
+            .unwrap();
+        }
         let add = |id: &str, cause: Option<&str>| {
             conn.execute(
                 "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body,
@@ -2146,10 +2297,11 @@ mod first_reply_tests {
             .unwrap();
             conn.last_insert_rowid()
         };
-        let show = |run: &str, msg: &str, seq: i64| {
-            let e = json!({"wait_id": "w", "project_id": "p", "shown_message_id": msg, "shown_seq": seq});
+        let show_in = |project: &str, run: &str, msg: &str, seq: i64| {
+            let e = json!({"wait_id": "w", "project_id": project, "shown_message_id": msg, "shown_seq": seq});
             crate::inputs::keep(&conn, SHOWN_SCOPE, &key("devrun", run), &e).unwrap();
         };
+        let show = |run: &str, msg: &str, seq: i64| show_in("p", run, msg, seq);
         let old = add("old", None);
         show("old", "old", old);
         let before = last_seq(&conn).unwrap();
@@ -2157,7 +2309,12 @@ mod first_reply_tests {
         show("note", "note", note);
         let asked = add("asked", Some("other-turn"));
         show("asked", "asked", asked);
-        stamp_showings(&conn, before, "turn").unwrap();
+        let background = add("background", None);
+        show("background", "background", background);
+        let elsewhere = add("elsewhere", None);
+        show_in("p2", "elsewhere", "elsewhere", elsewhere);
+        stamp_showings(&conn, before, "turn-none", "p", None).unwrap();
+        stamp_showings(&conn, before, "turn", "p", Some("wf")).unwrap();
         let turn = |run: &str| {
             let e = crate::inputs::kept(&conn, SHOWN_SCOPE, &key("devrun", run))
                 .unwrap()
@@ -2167,6 +2324,8 @@ mod first_reply_tests {
         assert_eq!(turn("note").as_deref(), Some("turn"), "the call's note");
         assert_eq!(turn("old"), None, "an older showing");
         assert_eq!(turn("asked").as_deref(), Some("other-turn"), "an asked one");
+        assert_eq!(turn("background"), None, "another workflow's");
+        assert_eq!(turn("elsewhere"), None, "another project's");
     }
 }
 

@@ -2781,6 +2781,44 @@ fn an_approval_in_the_thread_with_no_open_wait_approves_nothing() {
     assert_eq!(get(&wf, &run)["status"], "active");
 }
 
+/// Fable #1109 review, L5 and L6: an approval word the thread cannot take is told why, from
+/// the refusal's code, never "more was said in this chat" when nothing was. Requirements the
+/// chat never showed, and a document with no version to check the word against (the version
+/// check is never skipped), approve nothing and leave the card.
+#[test]
+fn an_approval_in_the_thread_is_told_the_reason_it_was_not_taken() {
+    let not_taken = |setup: &str| {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let run = thread_document_posted(&wf, &model);
+        let thread = thread_of(&wf, &run);
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(setup, [&run]).unwrap();
+        drop(db);
+        let r = person_says_on(&wf, &thread, "approve");
+        assert_eq!(r["requirements"]["route"], "not_first", "setup {setup}");
+        let at = get(&wf, &run);
+        assert_eq!(at["status"], "active", "setup {setup}");
+        assert_eq!(at["waiting_for_you"], true, "the card stays");
+        r["reply"].as_str().unwrap().to_owned()
+    };
+    // Nothing was shown in this chat: its showing record is gone.
+    let reply = not_taken(
+        "DELETE FROM receipts WHERE scope = 'inputs.kept.orc.wait_shown'
+         AND command_id = 'requirements:' || ?1",
+    );
+    assert!(
+        reply.contains("were not posted in this chat"),
+        "case=not_shown"
+    );
+    assert!(!reply.contains("more was said"), "case=not_shown");
+    // No document: the word cannot name the version it approves.
+    let reply = not_taken("UPDATE requirements_data SET document = NULL WHERE run_id = ?1");
+    assert!(reply.contains("as they are now"), "case=no_document");
+    assert!(!reply.contains("more was said"), "case=no_document");
+}
+
 /// A run in its own sub-thread that waits for the person's approval of its document. The
 /// dial stays below the approval level (55): at or above it, a document with nothing open
 /// is approved by the dial before anyone writes (CI on fff8fc887).
@@ -8296,7 +8334,7 @@ fn a_held_approval_asked_in_chat_takes_the_persons_reply() {
             text.starts_with("Approve the requirements for the invoice export?")
                 && text.contains("reply with the single word \"approve\"")
                 && text.contains(&format!("tamma://workflow/{work}")),
-            "{text}"
+            "case=approval_shows_how"
         );
     }
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "approve");
@@ -8544,7 +8582,7 @@ fn an_approval_asked_in_arabic_tells_the_person_to_reply_with_the_arabic_word() 
         text.contains("«موافق»")
             && text.contains(&format!("tamma://workflow/{work}"))
             && !text.contains("\"approve\""),
-        "{text}"
+        "case=arabic_approval_word"
     );
     let result = person_reply_passed_on(&h, &wf, &work, "approve", "موافق");
     assert_eq!(result["status"], "completed", "{}", brief(&result));
@@ -8981,7 +9019,7 @@ const LEFT_TO_TAMMA: &str =
     "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request.";
 
 /// Who answers the roombook round, and how.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum RoundBy {
     /// The person, on the card, one answer per question.
     Card,
@@ -9254,7 +9292,8 @@ fn asks_both_linked_points(card: &Value) {
             && questions
                 .iter()
                 .any(|q| q.starts_with("Is the London room open")),
-        "{questions:?}"
+        "case=both_points_asked, count {}",
+        questions.len()
     );
 }
 
@@ -9311,7 +9350,8 @@ fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answ
         assert!(
             questions.iter().any(|q| q.starts_with(ROOMBOOK_R1Q5))
                 && questions.iter().any(|q| q.starts_with(ROOMBOOK_R1Q2)),
-            "{questions:?}"
+            "case={by:?}, count {}",
+            questions.len()
         );
     }
 }

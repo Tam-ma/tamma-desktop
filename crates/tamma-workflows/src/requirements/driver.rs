@@ -49,6 +49,17 @@ const NOT_EXACT_IN_THREAD_AR: &str = "فهمت أنك توافق، لكن لم �
 const NOT_FIRST_IN_THREAD: &str = "Nothing is approved yet: more was said in this chat after the requirements were posted, so please press Approve on the card to approve them.";
 /// [`NOT_FIRST_IN_THREAD`] for a reply written in Arabic.
 const NOT_FIRST_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: قيل في هذه المحادثة شيء آخر بعد نشر المتطلبات، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
+/// The reply to an approval word for requirements this chat never showed (the run does not
+/// post to it, or the word came first): the approval is taken from the card only.
+const NOT_SHOWN_IN_THREAD: &str = "Nothing is approved yet: these requirements were not posted in this chat before your reply, so please press Approve on the card to approve them.";
+/// [`NOT_SHOWN_IN_THREAD`] for a reply written in Arabic.
+const NOT_SHOWN_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: لم تُنشر هذه المتطلبات في هذه المحادثة قبل ردك، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
+/// The reply to an approval word that cannot approve the requirements as they are now for
+/// any other reason (another version, another open decision, a message already used, no
+/// document): the approval is taken from the card only.
+const NOT_TAKEN_IN_THREAD: &str = "Nothing is approved yet: a chat reply cannot approve these requirements as they are now, so please press Approve on the card to approve them.";
+/// [`NOT_TAKEN_IN_THREAD`] for a reply written in Arabic.
+const NOT_TAKEN_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: لا يمكن لرد في المحادثة الموافقة على هذه المتطلبات بصيغتها الحالية، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
 /// Longest answer, note or change kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
 
@@ -486,21 +497,55 @@ enum Plan {
     Run(ChatRoute),
     /// Held: the person says whether it replies to Tamma or answers the run's questions.
     Which,
-    /// An approval word that is not the person's first reply to the document: nothing is
-    /// approved, and the card stays.
+    /// An approval word the thread cannot take ([`not_first`], and why): nothing is approved,
+    /// and the card stays.
+    NotTaken(NotTaken),
+}
+
+/// Why the thread did not take an approval word: each has its own reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotTaken {
+    /// More was said in the chat after the requirements were shown.
     NotFirst,
+    /// The chat never showed them, or the word came before they were.
+    NotShown,
+    /// Any other refusal: another version, another open decision, a message already used, no
+    /// open wait or no document.
+    Other,
+}
+
+impl NotTaken {
+    /// The reply, in the language of the person's `text`.
+    fn reply(self, text: &str) -> &'static str {
+        let arabic = crate::orc::asks::reads_arabic(text);
+        match (self, arabic) {
+            (NotTaken::NotFirst, false) => NOT_FIRST_IN_THREAD,
+            (NotTaken::NotFirst, true) => NOT_FIRST_IN_THREAD_AR,
+            (NotTaken::NotShown, false) => NOT_SHOWN_IN_THREAD,
+            (NotTaken::NotShown, true) => NOT_SHOWN_IN_THREAD_AR,
+            (NotTaken::Other, false) => NOT_TAKEN_IN_THREAD,
+            (NotTaken::Other, true) => NOT_TAKEN_IN_THREAD_AR,
+        }
+    }
 }
 
 /// Whether the person's approval word `message_id` in the requirements thread may not approve
 /// `row`'s open wait: the same gate as a reply the Orchestrator passes on
 /// ([`crate::orc::asks::verify_person_reply`]): shown in chat, the person's first reply after
 /// it, this wait the only one open when they wrote and now, and the version they saw. It
-/// fails closed: a refusal, or no open wait, leaves the card.
-fn not_first(tx: &Connection, row: &RequirementsRunRow, message_id: &str) -> Result<bool> {
+/// fails closed: a refusal, no open wait, or no document to name the version, leaves the card.
+fn not_first(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    message_id: &str,
+) -> Result<Option<NotTaken>> {
     let Some(wait) = row.wait.as_ref() else {
-        return Ok(true);
+        return Ok(Some(NotTaken::Other));
     };
-    let sha = approval_document_sha256(tx, &row.run_id)?;
+    // The version check needs the document: without it the word cannot name what it approves.
+    let Some(sha) = approval_document_sha256(tx, &row.run_id)? else {
+        return Ok(Some(NotTaken::Other));
+    };
     match crate::orc::asks::verify_person_reply(
         tx,
         crate::orc::asks::REQUIREMENTS,
@@ -509,10 +554,17 @@ fn not_first(tx: &Connection, row: &RequirementsRunRow, message_id: &str) -> Res
         &row.project_id,
         message_id,
         crate::orc::asks::PersonReplyIntent::RequirementsApprove,
-        sha.as_deref(),
+        Some(sha.as_str()),
     ) {
-        Ok(_) => Ok(false),
-        Err(e) if e.code == tamma_core::ErrorCode::InvalidParams => Ok(true),
+        Ok(_) => Ok(None),
+        Err(e) if e.code == tamma_core::ErrorCode::InvalidParams => {
+            let code = e.data.as_ref().and_then(|d| d["code"].as_str());
+            Ok(Some(match code {
+                Some(crate::orc::asks::REPLY_NOT_FIRST) => NotTaken::NotFirst,
+                Some(crate::orc::asks::REPLY_NOT_SHOWN) => NotTaken::NotShown,
+                _ => NotTaken::Other,
+            }))
+        }
         Err(e) => Err(e),
     }
 }
@@ -1053,9 +1105,6 @@ fn settled_in_chat(work: Option<&WorkflowRow>) -> Vec<stages::ChatSettled> {
         .collect()
 }
 
-/// Where a run's open points that restate its questions are kept (by run id).
-const OPEN_POINT_LINKS_SCOPE: &str = "requirements.open_point_links";
-
 /// See [`approved_document`].
 pub(crate) fn approved_requirements(
     conn: &Connection,
@@ -1087,15 +1136,10 @@ pub(crate) fn approved_requirements(
             answer: qa.answer,
         });
     }
-    // An open point that restates a question of the run (`restates`), by the id of the question.
-    let links: Vec<(String, String)> =
-        match crate::inputs::kept(conn, OPEN_POINT_LINKS_SCOPE, run_id)? {
-            Some(v) => serde_json::from_value(v)?,
-            None => Vec::new(),
-        };
-    // Only the person's own answer, on the card, settles points: the question itself, and any
-    // open point that restates it. What Tamma chose for a question it was asked is its
-    // assumption (#1113), and a round with no `by` settles nothing. The person's chat message
+    // Only the person's own answer settles a point, and only a point that is the question
+    // itself. A point the writer linked to an answered question (`restates`) was written as
+    // Tamma's assumption, never left open (`stages::read_write`). What Tamma chose for a
+    // question it was asked is its assumption (#1113), and a round with no `by` settles nothing. The person's chat message
     // passed on settles no point (`passed_on`), whatever the round asked: the open-points card
     // asks again. A reply to the whole round answers its question only when the round asked
     // exactly one; otherwise it only informs.
@@ -1127,12 +1171,6 @@ pub(crate) fn approved_requirements(
             else {
                 continue;
             };
-            for (point, _) in links.iter().filter(|(_, id)| *id == question.id) {
-                settled.push(crate::open_points::Settled {
-                    point: point.clone(),
-                    answer: text.to_owned(),
-                });
-            }
             settled.push(crate::open_points::Settled {
                 point: question.text.clone(),
                 answer: text.to_owned(),
@@ -1920,12 +1958,6 @@ impl Workflows {
             }
             if let Some(doc) = &out.document {
                 d.document = Some(doc.clone());
-                crate::inputs::keep(
-                    tx,
-                    OPEN_POINT_LINKS_SCOPE,
-                    &row.run_id,
-                    &json!(out.open_point_links),
-                )?;
                 // The work run keeps the asked items its requirements were checked against,
                 // with any the person must keep or drop.
                 if let Some(work_id) = row.work_workflow_id.as_deref() {
@@ -3764,11 +3796,12 @@ impl Workflows {
             };
             // An approval word is taken only as the person's first reply to the document, as a
             // reply the Orchestrator passes on (`crate::orc::asks::not_first_reply`).
-            let plan = if plan == Plan::Run(ChatRoute::Approve) && not_first(tx, &row, message_id)?
-            {
-                Plan::NotFirst
-            } else {
-                plan
+            let plan = match plan {
+                Plan::Run(ChatRoute::Approve) => match not_first(tx, &row, message_id)? {
+                    Some(why) => Plan::NotTaken(why),
+                    None => plan,
+                },
+                _ => plan,
             };
             let held = !author.person || matches!(plan, Plan::Run(ChatRoute::Ask) | Plan::Which);
             if held {
@@ -3855,14 +3888,7 @@ impl Workflows {
                     },
                     "not_exact",
                 )),
-                Plan::NotFirst => Ok((
-                    if crate::orc::asks::reads_arabic(text) {
-                        NOT_FIRST_IN_THREAD_AR
-                    } else {
-                        NOT_FIRST_IN_THREAD
-                    },
-                    "not_first",
-                )),
+                Plan::NotTaken(why) => Ok((why.reply(text), "not_first")),
                 Plan::Which => Ok((ROUTE_QUESTION_TAMMA, "ask")),
                 Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };

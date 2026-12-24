@@ -7327,7 +7327,7 @@ fn a_held_coding_wait_asked_in_chat_takes_the_persons_reply() {
     let text = body["text"].as_str().unwrap();
     assert!(
         text.contains(&format!("wait_id {wait}")) && text.contains("person_message_id"),
-        "{text}"
+        "case=wake_names_wait_and_reply"
     );
     let question = "Should the coding run treat totals::existing_total as an existing test?";
     orc_says(
@@ -7504,7 +7504,7 @@ fn a_repeating_coding_wait_goes_to_the_orchestrator_first_and_it_answers_it() {
         text.contains("No card has gone to the person")
             && text.contains("workflow.answer")
             && text.contains("Never tell the person to answer a card for you"),
-        "{text}"
+        "case=wake_answers_itself"
     );
 
     // It answers the card itself (event 7061 said "I can't answer that card for you").
@@ -13422,7 +13422,7 @@ fn an_issue_filing_held_for_the_orchestrator_is_decided_on_its_card_only() {
         text.contains("workflow.ask_person")
             && !text.contains("chat.ask")
             && !text.contains("person_message_id"),
-        "{text}"
+        "case=card_only_wake"
     );
     let asked = |f: &Fx| {
         f.h.events_of("ORC.MESSAGE.APPENDED")

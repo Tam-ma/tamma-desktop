@@ -250,6 +250,23 @@ mod tests {
             classify_chat("Drop the CSV criterion, keep JSON only.", policy::APPROVE),
             ChatRoute::Change
         );
+        // #1109 review (Fable M2): courtesy words are no approval. A change asked politely, as
+        // a question, is a change, never held behind the "where does this go?" card.
+        for (case, change) in [
+            "Could you please also cover refunds?",
+            "Is it fine to drop CSV?",
+            "Thanks, could I also get PDF?",
+            "ممكن تضيف المرتجعات من فضلك، شكرا؟",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                classify_chat(change, policy::APPROVE),
+                ChatRoute::Change,
+                "case {case}"
+            );
+        }
         assert_eq!(
             classify_chat("New task: update the README", policy::APPROVE),
             ChatRoute::Ask
