@@ -883,3 +883,160 @@ fn an_approved_change_records_no_fault() {
         "an approved hash is no fault"
     );
 }
+
+/// A one-session run from an older Tamma that recorded no base commit.
+struct NoBase {
+    h: Harness,
+    id: String,
+    worktree: std::path::PathBuf,
+    /// The commit Tamma's record of the worktree says it was made from, when Tamma made it.
+    recorded: Option<String>,
+    status: Option<String>,
+    run: Value,
+    sessions: usize,
+}
+
+/// The base of [`one_session`], the run in a worktree Tamma made from it (`managed`) or in the
+/// repository itself, `committed_earlier` committed there as an earlier round of the run did,
+/// then the run's base dropped from its facts before its session, as an older Tamma kept none.
+fn one_session_without_a_base(managed: bool, committed_earlier: &[(&str, &str)]) -> NoBase {
+    let (mut h, repo) = Harness::new().with_git();
+    for (i, path) in TRACKED_TESTS.iter().enumerate() {
+        let full = repo.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, tracked_test(&format!("base_{i}"))).unwrap();
+    }
+    std::fs::create_dir_all(repo.join("data")).unwrap();
+    std::fs::write(repo.join(DATA_FILE), DATA).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(SOURCE_FILE), SOURCE).unwrap();
+    commit_all(&repo, "base");
+    let (worktree, recorded) = if managed {
+        let rec = h
+            .workspace
+            .clone()
+            .unwrap()
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: "wf-roombook".into(),
+                base_ref: "HEAD".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        (
+            std::fs::canonicalize(&rec.worktree_path).unwrap(),
+            Some(rec.resolved_base_oid),
+        )
+    } else {
+        (repo.clone(), None)
+    };
+    if !committed_earlier.is_empty() {
+        for (path, text) in committed_earlier {
+            std::fs::write(worktree.join(path), text).unwrap();
+        }
+        commit_all(&worktree, "an earlier round");
+    }
+
+    let agent = ScriptedDevAgent::new();
+    let runner = Arc::new(QueueRunner::default());
+    h.dev_agent = Some(agent.clone());
+    h.test_runner = Some(runner.clone());
+    let test_text = new_test();
+    agent.on_with_files(
+        Kind::Coding,
+        coding::SESSION,
+        json!({"status": "succeeded", "fail_reason": "assertion", "checks": checks(coding::SESSION)}),
+        &[(NEW_TEST_FILE, &test_text), (SOURCE_FILE, SOURCE_CHANGED)],
+    );
+    {
+        let mut q = runner.queue.lock().unwrap();
+        q.push_back((0, BASE.into()));
+        q.push_back((1, red_run()));
+        q.push_back((0, PASS.into()));
+    }
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj".into(),
+            thread_id: None,
+            work_workflow_id: "wf-roombook".into(),
+            work_stage: "implement/devrun".into(),
+            parent_run_id: None,
+            request: "Move a booking instead of cancelling and re-booking.".into(),
+            labels: vec!["tamma:feature".into()],
+            worktree: worktree.clone(),
+            origin: "chat".into(),
+            request_id: None,
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: None,
+            single_session: true,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    edit_facts(&h, &id, |facts| facts["base_oid"] = Value::Null);
+    let status = wf.devrun_drive(&id).ok();
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    let sessions = agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.kind == Kind::Coding && c.stage == coding::SESSION)
+        .count();
+    NoBase {
+        h,
+        id,
+        worktree,
+        recorded,
+        status,
+        run,
+        sessions,
+    }
+}
+
+/// With no base kept, the run takes the commit its worktree was made from, as Tamma's record of
+/// the worktree holds it, before its session; a tracked test an earlier round weakened and
+/// committed is still a change from that base, and the session is refused for it.
+#[test]
+fn a_one_session_run_without_a_base_takes_its_worktree_s_and_still_catches_a_committed_weakened_test(
+) {
+    let weakened = "const test = require('node:test');\ntest('base_5', () => {});\n";
+    let r = one_session_without_a_base(true, &[("test/smoke.test.js", weakened)]);
+    let recorded = r.recorded.clone().unwrap();
+    let head = git(&r.worktree, &["rev-parse", "HEAD"]);
+    assert_ne!(recorded, head, "the earlier round's commit is not the base");
+    assert_eq!(
+        facts_of(&r.h, &r.id)["base_oid"].as_str(),
+        Some(recorded.as_str()),
+        "the base is the worktree's recorded one, saved"
+    );
+    let stepped = r.h.events_of("DEVRUN.RUN.STEPPED");
+    assert!(
+        stepped
+            .iter()
+            .any(|e| e["rerunReason"] == "red_tests_edited" && e["attempt"] == 1),
+        "the first attempt is sent back as red_tests_edited"
+    );
+    assert_ne!(r.status.as_deref(), Some("completed"));
+}
+
+/// With no base kept and no record of the worktree, the run stops before its session and
+/// offers only Stop.
+#[test]
+fn a_one_session_run_without_a_base_or_a_worktree_record_offers_only_stop() {
+    let r = one_session_without_a_base(false, &[]);
+    assert_eq!(r.sessions, 0, "no session ran");
+    assert_eq!(r.run["status"], "active");
+    assert_eq!(r.run["wait"]["reason_code"], "no_base_commit");
+    let choices: Vec<&str> = r.run["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["id"].as_str())
+        .collect();
+    assert_eq!(choices, vec![coding::CHOICE_ABORT]);
+    assert!(facts_of(&r.h, &r.id)["base_oid"].is_null());
+}
