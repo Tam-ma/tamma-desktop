@@ -1671,6 +1671,7 @@ mod tests {
                     answer: w.into(),
                 })
                 .collect(),
+            by: Some(crate::orc::asks::PERSON.to_owned()),
             ..AnswerRound::default()
         }];
         let qa = qa_text(&asked, &answers);

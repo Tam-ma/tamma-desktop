@@ -9090,6 +9090,19 @@ fn roombook_open_points_written(
             answer(id).map(|a| json!({"question_id": id, "answer": a}))
         })
         .collect();
+    // The Orchestrator's own choices are its assumptions, one per question it settles.
+    let assumptions: Vec<Value> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|q| {
+            let id = q["id"].as_str().unwrap();
+            answer(id).map(|a| {
+                json!({"about": q["text"], "chose": a, "keeps_existing": true,
+                    "why": "The request leaves it open", "ask_id": id})
+            })
+        })
+        .collect();
     let workflow_answer = |args: Value| {
         tamma_says(
             &h,
@@ -9119,7 +9132,9 @@ fn roombook_open_points_written(
         RoundBy::Orchestrator => {
             assert_eq!(r["held_for"], "orchestrator");
             let (wake, _) = ask_wakes(&h).remove(0);
-            workflow_answer(json!({"workflow_id": work, "choice": "answer", "answers": answers}));
+            workflow_answer(
+                json!({"workflow_id": work, "choice": "answer", "assumptions": assumptions}),
+            );
             let out = wf.orc_wake("proj", &wake).unwrap();
             assert_eq!(
                 out["tool_results"][0]["status"],
@@ -9132,8 +9147,10 @@ fn roombook_open_points_written(
         }
         RoundBy::Relayed => {
             assert_eq!(r["waiting_for_you"], true);
+            // One message is one answer: the person's reply goes on whole, as their note for
+            // the round.
             workflow_answer(
-                json!({"workflow_id": work, "choice": "answer", "answers": answers,
+                json!({"workflow_id": work, "choice": "answer", "note": LEFT_TO_TAMMA,
                 "person_message_id": tamma_workflows::ports::TURN_MESSAGE_ID}),
             );
             let out = person_says(&wf, LEFT_TO_TAMMA);
