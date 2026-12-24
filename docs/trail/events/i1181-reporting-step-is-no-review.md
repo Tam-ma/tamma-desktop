@@ -21,3 +21,6 @@ Desktop took every step with the role `reviewer` for a review. A step that only 
 ## Keep doing
 - Take what a step is from what its flow declares, never from its role or stage name.
 - Give a new field on a saved row a meaning for rows that lack it, and test that.
+
+## Open
+- A `reviewer` step whose `output_schema` has a name this Desktop does not know counts as a report. A newer server with a new review schema would then run without the verdict prompt, and the run would stop at `git_action.requires_approval` with no code that says why. Nothing is delivered without an approval.
