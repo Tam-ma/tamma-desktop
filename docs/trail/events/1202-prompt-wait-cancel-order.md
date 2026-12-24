@@ -1,7 +1,7 @@
 ---
 schema: 1
-kind: incident
-issue: 1193
+kind: pr
+pr: 1202
 title: A coding child stopped with its cycle ends the cycle cancelled, not "tries again" or failed
 date: 2026-12-24
 session: 641923f6-31cd-4ade-99f2-b4027a8ada5a
