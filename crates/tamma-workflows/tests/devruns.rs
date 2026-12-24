@@ -16897,8 +16897,11 @@ fn a_child_stopped_while_it_waits_for_prompts_ends_cancelled_whatever_the_order(
         *id.lock().unwrap() = run_id.clone();
         let wf = &wf;
         let stop = s.spawn(move || wf.devrun_stop(&run_id));
-        let ran = ran.join().unwrap();
+        // The stop is let go before anything is unwrapped: a child that panicked fails the
+        // test instead of leaving the stop held for ever.
+        let ran = ran.join();
         answered.send(()).unwrap();
+        let ran = ran.unwrap();
         stop.join().unwrap().unwrap();
         let (status, _) = ran.expect("the child ended, not stopped short");
         assert_eq!(status, "cancelled");
