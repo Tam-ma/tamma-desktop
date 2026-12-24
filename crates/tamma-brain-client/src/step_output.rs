@@ -137,6 +137,8 @@ impl LocalCaps {
     }
 
     /// The characters a value at its caps has, as far as they say: each takes at least a byte.
+    /// With `max_items` alone nothing caps an entry (10,000 is the most `max_chars` may say, not
+    /// a default), so such a list counts for nothing here and only the saved output decides.
     fn at_most(&self) -> usize {
         self.max_items
             .unwrap_or(1)
@@ -524,6 +526,11 @@ impl OutputContract {
                     .iter()
                     .all(|(name, caps)| kept.get(name).is_some_and(|v| caps.fits(v)))
             })
+    }
+
+    /// Whether a field is the app's hash of the step's saved output.
+    pub fn needs_hash(&self) -> bool {
+        self.fields.iter().any(|(_, t)| *t == FieldType::Sha256)
     }
 
     /// Sets each `sha256` field to `sha256`, the app's own hash of the step's saved output,

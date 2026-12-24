@@ -10,7 +10,7 @@ agent: claude-code
 
 ## What happened
 Desktop refused every step with `output.local`. It now runs them: the reply format names each local field and its caps, repair turns correct the reply without doing the step's work again, and later steps fill from the saved output. The rules are in `docs/spec/FULL-MODE-BRAIN-DRIVEN.md`, section 9.
-- **The saved row decides.** The first version judged the reply. A 150 KB reply within its caps was then saved cut, or as a pointer to a file without the local fields, and the step still reported success. The check now reads the saved row, and a row that does not fit is dropped.
+- **The saved row decides.** The first version judged the reply. A 150 KB reply within its caps was then saved cut, or as a pointer to a file without the local fields, and the step still reported success. The check now reads the saved row, and a row that does not fit is dropped. It runs right after the turn, with the hash check of #1086 and from the same read, so a later commit or push does not run for a step that failed.
 - **Declarations that can never work are refused before any call:** caps larger than what is kept, one name in `report` and `local`, and names that a saved step result has for itself. The local log names the field.
 - **`summary`** stays allowed in `local`, because the contract's own example uses it. There it is a list. As a text it is the result's own summary, so an empty one is corrected or fails with `output_invalid`.
 - **`sections` and `documents`** are refused as `unsupported`: the contract does not say what a reply must contain to have them.
