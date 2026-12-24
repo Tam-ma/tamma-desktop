@@ -10170,7 +10170,7 @@ fn assert_stopped_unread(f: &Fx, wf: &Workflows, id: &str, stage: &str) {
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(
         question.contains("could not read the state of the working folder")
-            && question.contains("Nothing was changed")
+            && question.contains("The step has not started")
             && !question.contains("were modified"),
         "{question}"
     );
@@ -10250,6 +10250,53 @@ fn a_failed_status_at_red_s_record_stops_before_red_and_try_again_goes_on() {
         .filter(|c| c.stage == coding::GREEN)
         .count();
     assert_eq!(greens, 2, "green's weakened test was not refused");
+}
+
+/// #1158 re-check F1: on Tamma AI, `git status` fails at red's record. The step stops here
+/// before its model; Tamma AI still holds the step, so "Try again" runs it again here (never an
+/// answer to a wait Tamma AI does not hold), and the run completes.
+#[test]
+fn on_tamma_ai_a_failed_status_at_red_s_record_stops_and_try_again_completes() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // the baseline, then the record fails
+    f.runner.push(0, PASS4); // the baseline again after "Try again"
+    f.runner.push(101, RED2);
+    let id = start_coding(&f, &wf);
+    f.runner.break_index_on_next_run();
+    let _ = wf.devrun_drive(&id);
+    assert_eq!(get(&wf, &id)["engine"], "brain");
+    assert_stopped_unread(&f, &wf, &id, coding::RED);
+
+    f.runner.fix_index();
+    respond(&wf, &id, coding::CHOICE_RETRY);
+    let _ = wf.devrun_drive(&id);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == coding::RED)
+            .count(),
+        1
+    );
+    // Tamma AI held the step, not a wait: the real server refuses an answer (409), so none
+    // may be sent. (This fake would take one.)
+    let answers: Vec<String> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.contains("\"choice\""))
+        .cloned()
+        .collect();
+    assert!(
+        answers.is_empty(),
+        "an answer was sent to Tamma AI: {answers:?}"
+    );
 }
 
 /// #1158 re-check: `git status` fails at a direct fix's record, before green. Green stops before

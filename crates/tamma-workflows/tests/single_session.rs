@@ -2542,7 +2542,7 @@ fn a_failed_status_at_the_session_s_record_stops_before_the_session_and_try_agai
     let question = run["wait"]["question"].as_str().unwrap();
     assert!(
         question.contains("could not read the state of the working folder")
-            && question.contains("Nothing was changed"),
+            && question.contains("The step has not started"),
         "{question}"
     );
     assert!(agent.turns().is_empty(), "the session ran without a record");

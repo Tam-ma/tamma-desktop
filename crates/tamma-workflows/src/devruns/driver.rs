@@ -3042,17 +3042,13 @@ impl Workflows {
                         match self.restore_with_copies(row, git, root, base_ref, facts, &files)? {
                             Some(p) => {
                                 facts.put_back_copies = p.copies.clone();
-                                p.note()
+                                p.note_within(put_back_budget(VERIFY_REFUSED_HEAD, "). "))
                             }
                             None => format!("{COPY_FAILED}."),
                         };
                     Some((
                         coding::RED_TESTS_EDITED,
-                        refusal_note(
-                            "Verify refused: pre-existing tests were edited (",
-                            &detail,
-                            &format!("). {put_back}"),
-                        ),
+                        refusal_note(VERIFY_REFUSED_HEAD, &detail, &format!("). {put_back}")),
                     ))
                 }
             }
@@ -4594,7 +4590,7 @@ impl Workflows {
                 }
                 let tail = match restored {
                     None => format!(". {COPY_FAILED}."),
-                    Some(p) => match p.note() {
+                    Some(p) => match p.note_within(put_back_budget("", ". ")) {
                         n if n.is_empty() => String::new(),
                         n => format!(". {n}"),
                     },
@@ -5026,9 +5022,9 @@ impl Workflows {
             // flow step (a verify_gate after a native red) holds the run to it. One Tamma
             // could not take stops the step before its model, with nothing saved, so "Try
             // again" takes it afresh.
-            record_pre_run_baseline(git.as_ref(), &root, &mut facts);
+            let unreadable = record_pre_run_baseline(git.as_ref(), &root, &mut facts);
             if facts.base_tracked_snapshot_incomplete {
-                return self.devrun_unread_folder_stop(row, data.facts.clone());
+                return self.devrun_unread_folder_stop(row, data.facts.clone(), &unreadable);
             }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
@@ -5040,9 +5036,9 @@ impl Workflows {
         {
             // As before red: this record replaces the one taken at the start, and one Tamma
             // could not take stops the step before its model.
-            record_pre_run_baseline(git.as_ref(), &root, &mut facts);
+            let unreadable = record_pre_run_baseline(git.as_ref(), &root, &mut facts);
             if facts.base_tracked_snapshot_incomplete {
-                return self.devrun_unread_folder_stop(row, data.facts.clone());
+                return self.devrun_unread_folder_stop(row, data.facts.clone(), &unreadable);
             }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
@@ -5960,12 +5956,23 @@ impl Workflows {
         &self,
         row: &DevRunRow,
         facts: Facts,
+        unreadable: &[String],
     ) -> Result<Option<StepReceipt>> {
+        // The names are on the card only (this computer's wait), never in the thread or an
+        // event.
+        let which = if unreadable.is_empty() {
+            "git could not list its changes".to_owned()
+        } else {
+            format!(
+                "these changed files could not be read: {}",
+                listed(unreadable, ", ")
+            )
+        };
         self.devrun_base_verify_wait(
             row,
             facts,
-            "Tamma could not read the state of the working folder before this step (git could not list its changes, or a changed file could not be read), so it cannot hold the tests to what they were. Nothing was changed. Try again; if this happens again, check that the folder and its files can be read, or stop.".into(),
-            "Tamma could not read the state of the working folder before this step. Nothing was changed; it is waiting for you to try again or stop.".into(),
+            format!("Tamma could not read the state of the working folder before this step ({which}), so it cannot hold the tests to what they were. The step has not started. Try again; if this happens again, check that the folder and its files can be read, or stop."),
+            "Tamma could not read the state of the working folder before this step. The step has not started; it is waiting for you to try again or stop.".into(),
         )
     }
 
@@ -9399,10 +9406,18 @@ impl Workflows {
                     )?;
                 }
                 cancel_root = Some(root_run_id(tx, &row)?);
-            } else if reason == Some(shell::CANNOT_RUN_COMMANDS) {
-                let mut d = store::data(tx, &p.run_id)?;
-                d.facts.shell_failures.clear();
-                store::save_facts(tx, &p.run_id, &d.facts)?;
+            } else if matches!(
+                reason,
+                Some(shell::CANNOT_RUN_COMMANDS | BASE_VERIFY_UNAVAILABLE)
+            ) {
+                // A stop made on this computer: the backend (Tamma AI too) still holds the
+                // step, never a wait, so "Try again" runs the step again here. The worktree is
+                // as the step left it: a stop after the model keeps what it wrote.
+                if reason == Some(shell::CANNOT_RUN_COMMANDS) {
+                    let mut d = store::data(tx, &p.run_id)?;
+                    d.facts.shell_failures.clear();
+                    store::save_facts(tx, &p.run_id, &d.facts)?;
+                }
                 row.phase = phase::STEP.into();
                 row.waiting_for = "step".into();
                 row.wait = None;
@@ -9981,7 +9996,7 @@ impl Workflows {
             let local_stop = r.phase == phase::HUMAN
                 && matches!(
                     r.wait.as_ref().and_then(|w| w.reason_code.as_deref()),
-                    Some(shell::CANNOT_RUN_COMMANDS | NO_BASE_COMMIT)
+                    Some(shell::CANNOT_RUN_COMMANDS | NO_BASE_COMMIT | BASE_VERIFY_UNAVAILABLE)
                 );
             match (a.waiting_for.as_str(), &a.wait) {
                 ("human", Some(w)) if r.phase == phase::HUMAN && held == Some(w.wait_id.as_str()) => {
@@ -11582,7 +11597,14 @@ fn flow_discovery(
 /// and are never put back (#1153). Taken when the run starts; a flow run an earlier version
 /// started takes it at its first step when no test differs from the base
 /// (`Workflows::flow_pre_run`).
-fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Facts) {
+///
+/// Returns the changed files that could not be kept: the stop names them on its card, here
+/// only, never to a server.
+fn record_pre_run_baseline(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    facts: &mut Facts,
+) -> Vec<String> {
     let listed = git.map(|g| trusted::try_dirty_files(g, root));
     // `git status` failed: there is no record of what was there, and an empty one would read
     // as complete. The existing-test check then cannot run rather than compare with nothing.
@@ -11591,7 +11613,7 @@ fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mu
         facts.base_tracked_snapshot = Vec::new();
         facts.base_tracked_snapshot_incomplete = true;
         facts.pre_run_recorded = true;
-        return;
+        return Vec::new();
     }
     facts.dirty_before = listed.flatten().unwrap_or_default();
     let paths: Vec<String> = facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
@@ -11599,14 +11621,16 @@ fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mu
     // never stands beside it. A clean tree has nothing to keep: every file is as at the base.
     // Only pre-existing changed files are snapshot (no git call on a clean tree), symbolic links
     // by their target (`SYMLINK_SNAPSHOT_PREFIX`).
-    (
-        facts.base_tracked_snapshot,
-        facts.base_tracked_snapshot_incomplete,
-    ) = match git {
-        Some(g) if !paths.is_empty() => tracked_guard::snapshot_baseline_files(g, root, &paths),
-        _ => (Vec::new(), false),
+    let (snapshot, unreadable) = match git {
+        Some(g) if !paths.is_empty() => {
+            tracked_guard::snapshot_baseline_files_listing(g, root, &paths)
+        }
+        _ => (Vec::new(), Vec::new()),
     };
+    facts.base_tracked_snapshot = snapshot;
+    facts.base_tracked_snapshot_incomplete = !unreadable.is_empty();
     facts.pre_run_recorded = true;
+    unreadable
 }
 
 /// Puts `files` back as they were before the run ([`Workflows::restore_with_copies`]), keeping
@@ -11680,8 +11704,13 @@ const NOTE_LIST_MAX: usize = 8;
 
 /// `items` joined with `sep`, the first [`NOTE_LIST_MAX`] of them, then "and N more".
 fn listed(items: &[String], sep: &str) -> String {
-    let shown = items[..items.len().min(NOTE_LIST_MAX)].join(sep);
-    match items.len().saturating_sub(NOTE_LIST_MAX) {
+    listed_at_most(items, sep, NOTE_LIST_MAX)
+}
+
+/// `items` joined with `sep`, the first `max` of them, then "and N more".
+fn listed_at_most(items: &[String], sep: &str, max: usize) -> String {
+    let shown = items[..items.len().min(max)].join(sep);
+    match items.len().saturating_sub(max) {
         0 => shown,
         more => format!("{shown}{sep}and {more} more"),
     }
@@ -11689,14 +11718,28 @@ fn listed(items: &[String], sep: &str) -> String {
 
 impl PutBack {
     /// What the refusal's note says about it: names and git object ids, no content, each list
-    /// at most [`NOTE_LIST_MAX`] long.
-    fn note(&self) -> String {
+    /// at most [`NOTE_LIST_MAX`] long, in at most `budget` characters where it can be: the list
+    /// of files put back is shortened first, down to their count, so the copies' ids stay.
+    fn note_within(&self, budget: usize) -> String {
+        let mut shown = NOTE_LIST_MAX;
+        loop {
+            let note = self.note_naming(shown);
+            if shown == 0 || note.chars().count() <= budget {
+                return note;
+            }
+            shown /= 2;
+        }
+    }
+
+    /// The note, naming at most `shown` of the files put back (none: only their count).
+    fn note_naming(&self, shown: usize) -> String {
         let mut parts = Vec::new();
         if !self.restored.is_empty() {
-            parts.push(format!(
-                "Tamma put {} back as it was before the run.",
-                listed(&self.restored, ", ")
-            ));
+            let files = match shown {
+                0 => format!("{} files", self.restored.len()),
+                _ => listed_at_most(&self.restored, ", ", shown),
+            };
+            parts.push(format!("Tamma put {files} back as it was before the run."));
         }
         if !self.copies.is_empty() {
             parts.push(format!(
@@ -11712,6 +11755,20 @@ impl PutBack {
         }
         parts.join(" ")
     }
+}
+
+/// How verify's refusal of an edited existing test begins.
+const VERIFY_REFUSED_HEAD: &str = "Verify refused: pre-existing tests were edited (";
+
+/// The most room kept for the edits' summary in a refusal's note when what was put back
+/// needs the rest.
+const REFUSAL_DETAIL_ROOM: usize = 120;
+
+/// How long a [`PutBack`] note may be in a refusal that begins `head` and puts `sep` before
+/// it: what is left once the summary has [`REFUSAL_DETAIL_ROOM`].
+fn put_back_budget(head: &str, sep: &str) -> usize {
+    coding::MAX_NOTES_CHARS
+        .saturating_sub(head.chars().count() + sep.chars().count() + REFUSAL_DETAIL_ROOM)
 }
 
 /// A refusal's note, `head` + `detail` + `tail`, at most [`coding::MAX_NOTES_CHARS`]: only
@@ -14584,10 +14641,10 @@ diff --git a/src/greet.rs b/src/greet.rs
         );
         assert!(
             put_back
-                .note()
+                .note_within(usize::MAX)
                 .contains("test/app.test.js: git cat-file -p "),
             "{}",
-            put_back.note()
+            put_back.note_within(usize::MAX)
         );
     }
 
@@ -14656,7 +14713,7 @@ diff --git a/src/greet.rs b/src/greet.rs
             copies: vec!["a.test.js: git cat-file -p 0123abcd".to_owned()],
         };
         assert_eq!(
-            p.note(),
+            p.note_within(usize::MAX),
             "Before putting anything back, Tamma kept a copy in git: a.test.js: git cat-file -p 0123abcd."
         );
     }
@@ -14674,11 +14731,97 @@ diff --git a/src/greet.rs b/src/greet.rs
                 .map(|f| format!("{f}: git cat-file -p {}", "a".repeat(40)))
                 .collect(),
         };
-        let note = p.note();
+        let note = p.note_within(usize::MAX);
         assert!(note.contains("test/t7.test.js, and 12 more back"), "{note}");
         assert!(note.contains("; and 12 more."), "{note}");
         assert!(!note.contains("test/t8.test.js"), "{note}");
         let full = refusal_note("", &"d".repeat(3000), &format!(". {note}"));
         assert!(full.ends_with(&note), "{full}");
+    }
+
+    /// #1158 re-check F2: a tracked folder the person replaced with a symbolic link before the
+    /// run (uncommitted) leaves the files under it missing, not unreadable: the record is
+    /// complete, and a restore never writes through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_replaced_by_a_link_is_recorded_as_missing_and_never_written_through() {
+        let (_dir, repo, git, base) = repo_with_a_test();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::remove_dir_all(repo.join("test")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.join("test")).unwrap();
+        let mut facts = Facts::default();
+        let unreadable = record_pre_run_baseline(Some(&git), &repo, &mut facts);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert!(!facts.base_tracked_snapshot_incomplete, "{facts:?}");
+        assert!(facts
+            .base_tracked_snapshot
+            .iter()
+            .any(|(p, o)| p == "test/app.test.js" && o.is_none()));
+        let restored = tracked_guard::restore_paths_from_baseline(
+            Some(&git),
+            &repo,
+            &base,
+            &facts.base_tracked_snapshot,
+            facts.base_tracked_snapshot_incomplete,
+            &["test/app.test.js".to_owned()],
+        );
+        assert!(restored.is_empty(), "{restored:?}");
+        assert!(
+            !outside.path().join("app.test.js").exists(),
+            "a restore wrote through the link"
+        );
+    }
+
+    /// #1158 re-check F2: a changed file that cannot be read leaves the record incomplete, and
+    /// its name comes back for the stop's card.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_changed_file_is_named_for_the_card() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, repo, git, _base) = repo_with_a_test();
+        let file = repo.join("test/app.test.js");
+        std::fs::write(&file, "test('add', () => {});\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            return; // running as root: every file can be read
+        }
+        let mut facts = Facts::default();
+        let unreadable = record_pre_run_baseline(Some(&git), &repo, &mut facts);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(unreadable, vec!["test/app.test.js".to_owned()]);
+        assert!(facts.base_tracked_snapshot_incomplete);
+    }
+
+    /// #1158 re-check F3: over the note's budget, the list of files put back is shortened
+    /// first, so the copies' ids stay.
+    #[test]
+    fn over_the_budget_the_put_back_list_shortens_before_the_copies() {
+        let copies: Vec<String> = (0..8)
+            .map(|i| format!("t{i}: git cat-file -p {}", "a".repeat(40)))
+            .collect();
+        let budget = coding::MAX_NOTES_CHARS - 10;
+        for (depth, named) in [(40, true), (300, false)] {
+            let files: Vec<String> = (0..8)
+                .map(|i| format!("test/{}/t{i}.test.js", "deep/".repeat(depth)))
+                .collect();
+            let p = PutBack {
+                restored: files.clone(),
+                left: Vec::new(),
+                copies: copies.clone(),
+            };
+            assert!(p.note_within(usize::MAX).chars().count() > budget);
+            let note = p.note_within(budget);
+            assert!(note.chars().count() <= budget, "{note}");
+            for c in &copies {
+                assert!(note.contains(c.as_str()), "{note}");
+            }
+            assert!(!note.contains(files[7].as_str()), "{note}");
+            if named {
+                assert!(note.contains(files[0].as_str()), "{note}");
+                assert!(note.contains("more back"), "{note}");
+            } else {
+                assert!(note.contains("Tamma put 8 files back"), "{note}");
+            }
+        }
     }
 }
