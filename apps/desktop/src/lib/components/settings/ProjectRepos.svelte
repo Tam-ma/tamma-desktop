@@ -25,10 +25,12 @@
   };
 
   // Every reason a search is off has its words.
-  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanDisabled"> = {
+  const OFF: Record<RepoSearchOff, "" | "repos.scanOff" | "repos.scanDisabled" | "repos.scanTurnedOff" | "repos.scanTooDeep"> = {
     "": "",
     unavailable: "repos.scanOff",
     disabled: "repos.scanDisabled",
+    turned_off: "repos.scanTurnedOff",
+    too_deep: "repos.scanTooDeep",
   };
 
   /** A state this panel does not know is shown as missing: nothing is offered for it. */

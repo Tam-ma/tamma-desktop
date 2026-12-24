@@ -233,6 +233,10 @@ pub enum HeldStartEnd {
     Unavailable,
     /// The flow's definition came and did not load in this version of Tamma.
     Off,
+    /// The flow store switched the flow off, or a flow it starts.
+    TurnedOff,
+    /// The flows it starts nest deeper than a run may start them.
+    TooDeep,
     /// The flow that came does not take this start (its trigger, or how it runs).
     Invalid,
     /// A run a moment ago already did it; its result stands.
@@ -254,6 +258,8 @@ impl HeldStartEnd {
         match answer {
             Ok(a) if a["skipped"] == true => Some(match a["reason"].as_str() {
                 Some("recent") => HeldStartEnd::Recent,
+                Some(crate::shared_flows::TURNED_OFF) => HeldStartEnd::TurnedOff,
+                Some(crate::shared_flows::TOO_DEEP) => HeldStartEnd::TooDeep,
                 _ => HeldStartEnd::Unavailable,
             }),
             Ok(_) => None,
@@ -270,6 +276,8 @@ impl HeldStartEnd {
         match self {
             HeldStartEnd::Unavailable => "flows.held_unavailable",
             HeldStartEnd::Off => "flows.held_off",
+            HeldStartEnd::TurnedOff => "flows.held_turned_off",
+            HeldStartEnd::TooDeep => "flows.held_too_deep",
             HeldStartEnd::Invalid => "flows.held_invalid",
             HeldStartEnd::Recent => "flows.held_recent",
             HeldStartEnd::Expired => "flows.held_expired",
@@ -287,6 +295,12 @@ impl HeldStartEnd {
             }
             HeldStartEnd::Off => {
                 "A request that waited for Tamma's flows didn't start: the definition of the flow it needs came, and this version of Tamma can't use it."
+            }
+            HeldStartEnd::TurnedOff => {
+                "A request that waited for Tamma's flows didn't start: the flow it needs is switched off in the flow store."
+            }
+            HeldStartEnd::TooDeep => {
+                "A request that waited for Tamma's flows didn't start: the flows it needs start each other more levels deep than Tamma allows."
             }
             HeldStartEnd::Invalid => {
                 "A request that waited for Tamma's flows didn't start: the flow that came doesn't take this kind of request."
@@ -340,11 +354,14 @@ fn arrived(loaded: &LoadedPrompts, keys: &BTreeSet<String>) -> bool {
 }
 
 /// Whether the store may still bring flow `id`, which is not here now: a store answers on this
-/// computer, and its index has not come yet, or lists it and its file is still downloading.
+/// computer, and its index has not come yet, or lists it and its file is still downloading. One
+/// the store switched off (it, or a flow it starts) is not waited for: when its file comes, no
+/// start of it runs anyway.
 pub(crate) fn still_coming(flows: &crate::shared_flows::Loaded, id: &str) -> bool {
     !flows.store_off
         && flows.flow(id).is_none()
         && flows.broken(id).is_none()
+        && flows.start_refused(id).is_none()
         && matches!(
             flows.absent(id),
             crate::shared_flows::DOWNLOADING | crate::shared_flows::NOT_FETCHED

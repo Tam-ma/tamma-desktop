@@ -1475,14 +1475,19 @@ impl Workflows {
         self.dev_backend(kind, &row.engine)
     }
 
+    /// The store's declarative flow a new local run of `kind` uses, when it loaded. One the
+    /// store turned off is still it: a new run of it was refused in [`Self::devrun_start`], and
+    /// only a hand-off inside a run already going gets here.
     fn local_declarative_flow(&self, kind: Kind) -> Option<crate::shared_flows::SharedFlow> {
-        lock(&self.shared_flows)
-            .startable(kind.local_workflow_id())
-            .filter(|f| f.has_model_stages())
-            .cloned()
+        let flows = lock(&self.shared_flows);
+        let id = kind.local_workflow_id();
+        if flows.broken(id).is_some() {
+            return None;
+        }
+        flows.flow(id).filter(|f| f.has_model_stages()).cloned()
     }
 
-    fn dev_backend_for_new(&self, kind: Kind) -> Arc<dyn DevBackend> {
+    pub(crate) fn dev_backend_for_new(&self, kind: Kind) -> Arc<dyn DevBackend> {
         match lock(&self.dev_brain).iter().find(|b| b.kind() == kind) {
             Some(b) if b.available() => b.clone(),
             _ => Arc::new(self.dev_local(kind)),
@@ -1514,8 +1519,14 @@ impl Workflows {
 
     /// Records a new run (or returns the one this attempt already started). The caller records
     /// the id, then drives it with [`Workflows::devrun_kick`].
+    ///
+    /// A new run on this computer while the flow store turned a flow of its tree off is refused
+    /// ([`super::FLOW_TURNED_OFF`], [`super::flow_off`]), never replaced by the built-in one.
+    /// The run this attempt already started is still found, and a hand-off inside a run
+    /// already going (`parent_run_id`) is part of that run: both go on.
     pub fn devrun_start(&self, start: &DevStart) -> Result<String> {
-        self.devrun_start_with(start, self.dev_backend_for_new(start.kind))
+        let backend = self.dev_backend_for_new(start.kind);
+        self.devrun_start_with(start, backend)
     }
 
     /// A `desktop-coding` child that an issue cycle on Tamma AI spawned: Desktop drives it
@@ -1722,6 +1733,10 @@ impl Workflows {
             }
             init
         });
+        // Checked only for a new top-level row below: a hand-off never reaches it.
+        let refused = (backend.engine() == "local")
+            .then(|| super::flow_off(&self.shared_flows(), kind))
+            .flatten();
         let made = self.tx(|tx| {
             // One run per attempt: the work run's stage reuses the run it started (a crash
             // between starting it and recording it starts no second one), and a hand-off
@@ -1757,6 +1772,11 @@ impl Workflows {
                         store::for_work_stage(tx, &start.work_workflow_id, &start.work_stage)?
                     {
                         return Ok((existing.run_id, false));
+                    }
+                    // Only a new row is refused: the run found above goes on.
+                    if let Some(off) = &refused {
+                        tracing::info!(flow = %off.flow_id, reason = off.reason, "a new run was refused: a flow it needs is not on in the flow store");
+                        return Err(super::flow_turned_off(kind, off));
                     }
                     if let Some(explicit) = &start.thread_id {
                         explicit.clone()
