@@ -87,8 +87,11 @@ impl ExactCallExecutor for Script {
         let ExactCall::ProviderTurn { role, .. } = call else {
             // A call the app runs itself, as the daemon reports one that was done.
             return CallOutcome {
-                action_outcome: matches!(call, ExactCall::TrackerAction { .. })
-                    .then_some(ActionOutcome::Done),
+                action_outcome: matches!(
+                    call,
+                    ExactCall::TrackerAction { .. } | ExactCall::GitAction { .. }
+                )
+                .then_some(ActionOutcome::Done),
                 ..Default::default()
             };
         };

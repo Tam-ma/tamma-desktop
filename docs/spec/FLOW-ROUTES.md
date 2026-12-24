@@ -114,11 +114,12 @@ Missing:
    resumes a run and shows its wait again. It does not bring back the wait's `binds` or its filled
    text yet.
 5. **A `commit` call never counts as done.** The cell takes a stage's `call` only with
-   `action_outcome: done` (`missing_action_done`, `CatalogFlowPolicy.cs:1302`). Desktop sends an
-   outcome for a `git_action` only when it is a push, a pull request or a merge
+   `action_outcome: done` (`missing_action_done`, `CatalogFlowPolicy.cs:1302`). Desktop sent an
+   outcome for a `git_action` only when it was a push, a pull request or a merge
    (`is_delivery_action`, `execute_step`). Eight of the 72 versions have a `commit` stage: adr,
    add-logging, branch-sync, container-image, diagram-update, docs-task, new-project and
-   pr-review-feedback, all 1.1.0.
+   pr-review-feedback, all 1.1.0. The commit fix (`fix/commit-step-outcome`) ends this: the daemon
+   says `done` for a commit that is on the run's branch, and the driver sends what it says.
 
 ## What tamma has to add
 
@@ -155,7 +156,7 @@ is the cell's decision; Desktop checks only that the text is the locked one. #10
 
 1. Build on #1086 for the result, and #1110 for `decline`. No new protocol types: `output`,
    `report`, `result`, `options` and `orchestrator` are all there.
-2. Report the outcome of every `git_action` call, not only a delivery's.
+2. Build on the commit fix, which reports the outcome of a `commit` call.
 3. Restart: with #1094, a gate, an ask and a step with a result each resume, with one answer sent.
 4. When options carry `approves`: `is_plan_rejection_choice` and the comparison with `approve` go,
    and both places read the mark. An option without it records no approval, and is taken also when
@@ -179,7 +180,7 @@ Run on main (`ff8956087`) and with #1086 merged in:
 | `another_result_ends_the_same_flow_another_way` | fails | passes |
 | `a_reply_without_a_declared_result_is_never_sent_as_one` | fails | passes |
 | `no_choice_is_automatic_because_of_its_name` | fails | fails until #1110 |
-| `a_commit_the_flow_calls_reports_that_it_was_done` | not run | fails: part 5 above |
+| `a_commit_the_flow_calls_reports_that_it_was_done` | not run | passes with the commit fix |
 | `a_rejected_scope_change_is_still_posted_from_the_locked_text` | needs #1086 | passes |
 | `a_proposed_adr_is_still_checked_against_the_locked_text` | needs #1086 | passes |
 | `a_result_the_wire_does_not_name_is_not_guessed` | passes | passes |
