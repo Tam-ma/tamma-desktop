@@ -386,38 +386,54 @@ impl Run {
         .collect()
     }
 
+    fn blob(&self, bytes: &[u8]) -> String {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let path = file.path().to_string_lossy().into_owned();
+        let args = ["hash-object", "-w", "--no-filters", "--", &path];
+        git(&self.wt, &args).trim().to_owned()
+    }
+
     /// A finished coding run of this work run whose review approved the test file as `text`.
     fn approve_test_change(&self, text: &str) {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), text).unwrap();
-        let blob = git(
-            &self.wt,
-            &[
-                "hash-object",
-                "-w",
-                "--no-filters",
-                "--",
-                &file.path().to_string_lossy(),
-            ],
-        );
-        let sha = "a".repeat(64);
+        self.approve_change(TEST_FILE, text);
+    }
+
+    /// A coding run that starts in the worktree as it is now, and whose review approves `path`
+    /// as `text`. It records its start as the real one does: `HEAD`, and what differs from it.
+    fn approve_change(&self, path: &str, text: &str) {
+        let n = self.seq.fetch_add(1, Ordering::SeqCst);
+        let dirty = !git(&self.wt, &["status", "--porcelain", "--", path]).is_empty();
+        let before = std::fs::read(self.wt.join(path)).ok();
+        let before: Vec<_> = dirty
+            .then(|| json!([path, before.map(|bytes| self.blob(&bytes))]))
+            .into_iter()
+            .collect();
+        let sha = format!("{n:064}");
         let facts = json!({
             "base_oid": git(&self.wt, &["rev-parse", "HEAD"]).trim(),
+            "pre_run_recorded": true,
+            "base_tracked_snapshot": before,
             "approved_red_changes": [{"sha256": sha, "reason": "AC-1 changes the sum"}],
-            "red_snapshots": [{"sha256": sha, "files": [[TEST_FILE, blob.trim()]]}],
+            "red_snapshots": [{"sha256": sha, "files": [[path, self.blob(text.as_bytes())]]}],
         });
+        let child = format!("child-{n}");
         let db = rusqlite::Connection::open(&self.w.workflows_db).unwrap();
         db.execute(
             "INSERT INTO dev_runs(run_id,kind,workflow_id,engine,work_workflow_id,project_id,thread_id,
                 wire_thread_id,origin,status,phase,stage,waiting_for,started_at_ms,updated_at_ms)
-             VALUES ('child-1176','coding','desktop-coding','brain',?1,'shop','t','wire',
-                'issue','completed','done','self_review','step',0,0)",
-            [&self.exec.workflow.as_ref().unwrap().workflow_id],
+             VALUES (?1,'coding','desktop-coding','brain',?2,'shop','t','wire',
+                'issue','completed','done','self_review','step',?3,?3)",
+            rusqlite::params![
+                child,
+                self.exec.workflow.as_ref().unwrap().workflow_id,
+                n
+            ],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO dev_run_data(run_id,request,facts) VALUES ('child-1176','Made up',?1)",
-            [facts.to_string()],
+            "INSERT INTO dev_run_data(run_id,request,facts) VALUES (?1,'Made up',?2)",
+            [child, facts.to_string()],
         )
         .unwrap();
     }
@@ -788,6 +804,10 @@ impl Run {
 
     /// Someone pushes a commit with `text` as the project's test.
     fn push_upstream(&self, remote: &Path, text: &str) {
+        self.push_file(remote, TEST_FILE, text);
+    }
+
+    fn push_file(&self, remote: &Path, path: &str, text: &str) {
         let clone = tempfile::tempdir().unwrap();
         let url = remote.to_string_lossy().into_owned();
         git(clone.path(), &["clone", "-q", &url, "."]);
@@ -798,7 +818,7 @@ impl Run {
         ] {
             git(clone.path(), &["config", key, value]);
         }
-        std::fs::write(clone.path().join(TEST_FILE), text).unwrap();
+        std::fs::write(clone.path().join(path), text).unwrap();
         git(clone.path(), &["commit", "-q", "-a", "-m", "upstream"]);
         git(clone.path(), &["push", "-q", "origin", "main"]);
     }
@@ -816,8 +836,8 @@ impl Run {
 }
 
 /// [`run`] on a project with a remote, made before the run's worktree was.
-async fn run_with_remote() -> (Run, tempfile::TempDir) {
-    let mut r = run().await;
+async fn run_with_remote(files: &[(&str, &str)]) -> (Run, tempfile::TempDir) {
+    let mut r = run_with(files).await;
     let remote = r.add_remote();
     // The remote is part of the settings a worktree is recorded with.
     let mut row = r.exec.workflow.clone().unwrap();
@@ -835,7 +855,11 @@ async fn run_with_remote() -> (Run, tempfile::TempDir) {
 /// [`run_with_remote`] with a GitHub account bound to the project since the run started: its work
 /// lands on the remote.
 async fn run_landing_on_the_remote() -> (Run, tempfile::TempDir) {
-    let (r, remote) = run_with_remote().await;
+    run_landing_on_the_remote_with(&[]).await
+}
+
+async fn run_landing_on_the_remote_with(files: &[(&str, &str)]) -> (Run, tempfile::TempDir) {
+    let (r, remote) = run_with_remote(files).await;
     let forge = r.w.forge.as_ref().unwrap();
     forge.remote.store(true, Ordering::SeqCst);
     (r, remote)
@@ -892,7 +916,7 @@ async fn a_failed_fetch_brings_nothing_into_a_run_that_lands_on_the_remote() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_test_change_comes_in_and_the_run_lands_locally() {
     use tamma_workflows::ports::Forge as _;
-    let (r, _remote) = run_with_remote().await;
+    let (r, _remote) = run_with_remote(&[]).await;
     std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
     let sync = r.git_action("sync");
@@ -1301,6 +1325,135 @@ async fn an_approval_ends_when_a_sync_changes_the_test() {
     assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
     assert_eq!(status_and_note(&r.write_step(approved)), REFUSED);
     assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+}
+
+/// What a coding run finds in the worktree when it starts, and the version its review approves.
+enum Before {
+    /// The agent changed the test, and committed it or left it on disk.
+    Agent(&'static str, Committed),
+    /// A coding run whose review approved this version.
+    Child(&'static str, Committed),
+}
+
+type Committed = bool;
+
+/// An approval says what its review saw: the change from where that coding run started. It
+/// counts when that start was the base branch's version, or one approved before, and never when
+/// it was a weakened test nobody approved. The same for a test of the recorded base and for one
+/// only a newer base commit has that the agent merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_counts_only_from_a_version_that_was_accepted() {
+    use Before::{Agent, Child};
+    const FIRST: &str = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { add } = require('../app.js');\n\ntest('adds two numbers', () => {\n  assert.equal(add(2, 2), 4);\n});\n";
+    // Two more tests in the file: no edit of the one it had.
+    const MORE_TESTS: &str = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { add } = require('../app.js');\n\ntest('adds two numbers', () => {\n  assert.equal(add(1, 2), 3);\n});\n\ntest('adds zero', () => {\n  assert.equal(add(0, 2), 2);\n});\n";
+    const LAST: &str = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { add } = require('../app.js');\n\ntest('adds two numbers', () => {\n  assert.ok(add(3, 3));\n});\n";
+    // What came before, whether the approval of `LAST` counts, and otherwise what a refused
+    // test of the recorded base goes back to.
+    let cases: Vec<(&str, Vec<Before>, std::result::Result<(), &str>)> = vec![
+        ("a clean start", vec![], Ok(())),
+        ("new tests", vec![Agent(MORE_TESTS, false)], Ok(())),
+        (
+            "new tests, committed",
+            vec![Agent(MORE_TESTS, true)],
+            Ok(()),
+        ),
+        (
+            "weakened",
+            vec![Agent(WEAKENED_TEST, false)],
+            Err(BASE_TEST),
+        ),
+        (
+            "weakened, committed",
+            vec![Agent(WEAKENED_TEST, true)],
+            Err(BASE_TEST),
+        ),
+        ("a chain", vec![Child(FIRST, false)], Ok(())),
+        ("a chain, committed", vec![Child(FIRST, true)], Ok(())),
+        (
+            "weakened in the middle",
+            vec![Child(FIRST, true), Agent(WEAKENED_TEST, false)],
+            Err(FIRST),
+        ),
+        (
+            "weakened in the middle, committed",
+            vec![Child(FIRST, true), Agent(WEAKENED_TEST, true)],
+            Err(FIRST),
+        ),
+        (
+            "a chain on a weakened test",
+            vec![Agent(WEAKENED_TEST, true), Child(FIRST, true)],
+            Err(BASE_TEST),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for held in [false, true] {
+        for (name, before, expected) in &cases {
+            let what = format!("{name}, held: {held}");
+            let mut r = run().await;
+            let path = if held { NEW_TEST } else { TEST_FILE };
+            if held {
+                std::fs::write(r.repo.join(path), BASE_TEST).unwrap();
+                git(&r.repo, &["add", "-A"]);
+                git(&r.repo, &["commit", "-q", "-m", "upstream"]);
+                git(&r.wt, &["merge", "-q", "main"]);
+            }
+            for step in before {
+                let (text, committed) = match step {
+                    Agent(text, committed) => (text, committed),
+                    Child(text, committed) => {
+                        r.approve_change(path, text);
+                        (text, committed)
+                    }
+                };
+                std::fs::write(r.wt.join(path), text).unwrap();
+                if *committed {
+                    agent_commits(&r.wt);
+                }
+            }
+            r.approve_change(path, LAST);
+            std::fs::write(r.wt.join(path), LAST).unwrap();
+            r.restart();
+            let verify = r.verify();
+            let on_disk = std::fs::read_to_string(r.wt.join(path)).unwrap();
+            let (outcome, left) = match expected {
+                Ok(()) => (DONE, LAST),
+                // A test only the held commit has is never put back.
+                Err(_) if held => (REFUSED, LAST),
+                Err(back) => (REFUSED, *back),
+            };
+            if status_and_note(&verify) != outcome || on_disk != left {
+                wrong.push(format!("{what}: {:?}, on disk:\n{on_disk}", verify.status));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A coding run that could not record everything it found has approved a change from a start
+/// nobody knows. A record of the file itself is enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_from_an_unknown_start_does_not_count() {
+    for (snapshot, expected) in [(false, REFUSED), (true, DONE)] {
+        let mut r = run().await;
+        r.approve_test_change(UPSTREAM_TEST);
+        let kept = if snapshot {
+            json!([[TEST_FILE, r.blob(BASE_TEST.as_bytes())]])
+        } else {
+            json!([])
+        };
+        let db = rusqlite::Connection::open(&r.w.workflows_db).unwrap();
+        db.execute(
+            "UPDATE dev_run_data SET facts = json_set(facts,
+                '$.base_tracked_snapshot_incomplete', json('true'),
+                '$.base_tracked_snapshot', json(?1))",
+            [kept.to_string()],
+        )
+        .unwrap();
+        std::fs::write(r.wt.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+        r.restart();
+        assert_eq!(status_and_note(&r.verify()), expected, "{snapshot}");
+    }
 }
 
 /// A verify that passed is reused while `git status` lists the same, and a file can be kept out

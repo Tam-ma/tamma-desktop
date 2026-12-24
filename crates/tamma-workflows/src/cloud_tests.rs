@@ -9,7 +9,9 @@
 //!
 //! **What is compared** is both the files on disk (what the checks run) and the tree a commit of
 //! the worktree records (what ships). A test change the test-first coding run's `red_review`
-//! approved is accepted, at exactly the content it approved.
+//! approved is accepted, at exactly the content it approved, when that review saw the whole
+//! change: the coding run started from the compared version of the file, or from one an earlier
+//! approval that counts gave it ([`approved_version`]).
 //!
 //! **A refused test file is put back** from the base, or from its approved version, after the
 //! whole worktree was kept as a pinned checkpoint. Left as they are, still refused:
@@ -42,7 +44,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::devruns::store;
-use crate::devruns::tracked_guard::{self, TrackedFileChange};
+use crate::devruns::tracked_guard::{self, BaselineEntry, TrackedFileChange};
 use crate::devruns::trusted;
 use crate::engine::{existing_checkout, WorkflowRow};
 use crate::Workflows;
@@ -171,9 +173,20 @@ enum NoCompare {
     Unreadable(String),
 }
 
-/// A test change the coding run's review approved: the file's content (`None`: deleted), and the
-/// commit that coding run started from.
-type Approved = BTreeMap<String, (Option<String>, Option<String>)>;
+/// The approved versions of each test file, oldest first.
+type Approved = BTreeMap<String, Vec<Approval>>;
+
+/// A version of a test file a coding run's review approved, and where that coding run started.
+struct Approval {
+    /// The file's content (`None`: deleted).
+    blob: Option<String>,
+    /// The commit the coding run started from.
+    run_base: Option<String>,
+    /// The file as it was on disk then, when it differed from that commit.
+    before: Option<(String, Option<String>)>,
+    /// Whether that record of the files on disk is incomplete.
+    before_unknown: bool,
+}
 
 impl Workflows {
     /// The commit this run's tests are compared with, read before a turn that may edit them.
@@ -254,7 +267,7 @@ impl Workflows {
         }))
     }
 
-    /// Every test file as the coding runs of this work run approved it, the latest last.
+    /// Every version of a test file the coding runs of this work run approved, oldest first.
     fn approved_tests(&self, wf: &WorkflowRow) -> crate::error::Result<Approved> {
         let runs = self.read(|c| store::facts_of_work(c, &wf.workflow_id))?;
         let mut out = Approved::new();
@@ -268,7 +281,13 @@ impl Workflows {
                     continue;
                 };
                 for (path, blob) in &snap.files {
-                    out.insert(path.clone(), (blob.clone(), facts.base_oid.clone()));
+                    let before = facts.base_tracked_snapshot.iter().find(|(p, _)| p == path);
+                    out.entry(path.clone()).or_default().push(Approval {
+                        blob: blob.clone(),
+                        run_base: facts.base_oid.clone(),
+                        before: before.cloned(),
+                        before_unknown: facts.base_tracked_snapshot_incomplete,
+                    });
                 }
             }
         }
@@ -381,11 +400,10 @@ fn unapproved(
     let approvals: Versions = edits
         .iter()
         .filter_map(|edit| {
-            let (blob, run_base) = approved.get(&edit.path)?;
+            let blob = approved_version(c, commit, approved.get(&edit.path)?, &edit.path)?;
             // An approved deletion covers a file that is gone, not one written again.
-            let applies = (blob.is_some() || edit.now_text.is_none())
-                && approval_holds(c, commit, run_base.as_deref()?, &edit.path);
-            applies.then(|| (edit.path.clone(), blob.clone()))
+            let applies = blob.is_some() || edit.now_text.is_none();
+            applies.then(|| (edit.path.clone(), blob))
         })
         .collect();
     if approvals.is_empty() {
@@ -431,26 +449,78 @@ fn find(
     })
 }
 
-/// Whether `base` still holds `path` as it was where the approving coding run started. When the
-/// base branch has another version since, the approved one would undo it, so it no longer counts.
-fn approval_holds(c: &Compared<'_>, base: &str, run_base: &str, path: &str) -> bool {
-    if !tamma_git::runner::is_full_oid(run_base) {
-        return false;
+/// The version of `path` the last approval that counts against `commit` gave it (`None`
+/// inside: deleted). A review sees the change from where its coding run started, so it says
+/// nothing of an edit made before that. An approval counts when its run started from the version
+/// `commit` has, or from one an approval that counts gave. When the base branch has another
+/// version since, no approval of the older one counts: it would undo that change.
+fn approved_version(
+    c: &Compared<'_>,
+    commit: &str,
+    approvals: &[Approval],
+    path: &str,
+) -> Option<Option<String>> {
+    let mut accepted = vec![version_at(c, commit, &[], false, path)];
+    let mut last = None;
+    for approval in approvals {
+        let start = approval.start(c, path);
+        if accepted.iter().any(|v| is_no_edit(path, v, &start)) {
+            let given = [(path.to_owned(), approval.blob.clone())];
+            accepted.push(version_at(c, commit, &given, false, path));
+            last = Some(approval.blob.clone());
+        }
     }
-    let read = |args: &[&str]| {
-        c.git
-            .cmd(&c.root)
-            .args(args.iter().copied())
-            .run_allow_fail()
-            .ok()
-            .filter(|out| out.success())
-            .map(|out| out.text())
+    last
+}
+
+impl Approval {
+    /// `path` where the coding run started: the files it found, else its base commit. That is
+    /// what its review compared with.
+    fn start(&self, c: &Compared<'_>, path: &str) -> BaselineEntry {
+        match self.run_base.as_deref() {
+            Some(base) => version_at(c, base, self.before.as_slice(), self.before_unknown, path),
+            None => BaselineEntry::Unknown,
+        }
+    }
+}
+
+/// `path` as `snapshot` has it, else as `commit` does. `Unknown` when neither can be told.
+fn version_at(
+    c: &Compared<'_>,
+    commit: &str,
+    snapshot: &[(String, Option<String>)],
+    incomplete: bool,
+    path: &str,
+) -> BaselineEntry {
+    if !tamma_git::runner::is_full_oid(commit) {
+        return BaselineEntry::Unknown;
+    }
+    let Ok(tree) = tracked_guard::ls_tree_base_entries(&c.git, &c.root, commit) else {
+        return BaselineEntry::Unknown;
     };
-    let Some(common) = read(&["merge-base", base, run_base]) else {
-        return false;
-    };
-    let blob = |oid: &str| read(&["rev-parse", "--verify", "--quiet", &format!("{oid}:{path}")]);
-    blob(&common).is_some_and(|then| blob(base) == Some(then))
+    tracked_guard::baseline_entry_for(
+        &c.git,
+        &c.root,
+        commit,
+        snapshot,
+        incomplete,
+        Some(&tree),
+        path,
+    )
+}
+
+/// Whether this guard would take `now` as no edit of `accepted`: tests added to the file are
+/// none.
+fn is_no_edit(path: &str, accepted: &BaselineEntry, now: &BaselineEntry) -> bool {
+    match (accepted, now) {
+        (BaselineEntry::File(accepted), BaselineEntry::File(now)) => {
+            !tracked_guard::diff_tracked_file_against_base(path, accepted, Some(now))
+                .is_existing_modified()
+        }
+        (BaselineEntry::Symlink(accepted), BaselineEntry::Symlink(now)) => accepted == now,
+        (BaselineEntry::Missing, BaselineEntry::Missing) => true,
+        _ => false,
+    }
 }
 
 fn put_back(c: &Compared<'_>, wf: &WorkflowRow, found: &Found) -> RefusedTests {
