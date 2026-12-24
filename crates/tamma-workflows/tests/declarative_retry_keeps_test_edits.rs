@@ -27,6 +27,11 @@ const REINDENTED_TEST: &str = "test('add', () => {\n    expect(add(1, 2)).toBe(3
 /// The same test with Windows line ends only.
 const CRLF_TEST: &str = "test('add', () => {\r\n  expect(add(1, 2)).toBe(3);\r\n});\r\n";
 const TEST_FILE: &str = "test/app.test.js";
+/// A source file with product code and inline tests, tracked at the base.
+const LIB_FILE: &str = "src/lib.rs";
+const LIB_RS: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn adds() {\n        assert_eq!(add(1, 2), 3);\n    }\n}\n";
+/// [`LIB_RS`] with its product code changed and its inline test weakened.
+const LIB_RS_CHANGED: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a.wrapping_add(b)\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn adds() {}\n}\n";
 
 #[derive(Debug)]
 struct Passing;
@@ -238,6 +243,8 @@ fn run_with(
     }
     std::fs::write(repo.join("app.js"), "exports.add = (a, b) => a + b;\n").unwrap();
     std::fs::write(repo.join(TEST_FILE), ORIGINAL_TEST).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(LIB_FILE), LIB_RS).unwrap();
     let base_oid = committed.then(|| {
         git.cmd(&repo).args(["add", "."]).run().unwrap();
         git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
@@ -447,6 +454,34 @@ fn verify_keeps_a_copy_before_it_puts_an_edit_back() {
     let ran = run(review_then_verify(), None, first(WEAKENED_TEST));
     assert_eq!(ran.test_now, ORIGINAL_TEST, "verify put the edit back");
     assert!(kept_in_git(&ran.repo, WEAKENED_TEST), "no copy was kept");
+}
+
+/// A refused edit of a file that holds product code too is never put back whole: that would
+/// take the run's product change with it, on every refusal. The file is named and left as it
+/// is, and the refusal stands on every later turn and at verify, so the run never passes while
+/// the weakened test stands.
+#[test]
+fn a_weakened_inline_test_is_refused_without_losing_the_product_change_beside_it() {
+    let ran = run(
+        build_then_verify(),
+        None,
+        Turns {
+            adds: Some((LIB_FILE, LIB_RS_CHANGED)),
+            ..Turns::default()
+        },
+    );
+    let lib_now = std::fs::read_to_string(ran.repo.join(LIB_FILE)).unwrap();
+    assert!(
+        lib_now.contains("wrapping_add"),
+        "the run's product change was put back: {lib_now}"
+    );
+    assert_ne!(
+        ran.status, "completed",
+        "the run completed with the weakened inline test"
+    );
+    assert_asks_the_person(&ran, "max_rounds");
+    let notes = ran.view.to_string();
+    assert!(notes.contains(LIB_FILE), "the refusal names the file: {notes}");
 }
 
 /// #1158 review 5: a run records the tests as they were when it starts, before any step: the
