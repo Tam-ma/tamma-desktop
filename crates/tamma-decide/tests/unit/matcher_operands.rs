@@ -1598,26 +1598,29 @@ fn git_config_resolved_location_follows_the_kernel() {
     let base = tamma_core::paths::canonicalize(root.path()).unwrap();
     std::fs::create_dir_all(base.join("real/sub")).unwrap();
     assert_eq!(
-        super::git_config_resolved_location(&base.join("real/sub/missing/x.inc")),
+        super::git_config_resolved_location(&base.join("real/sub/missing/x.inc"), None),
         Some(base.join("real/sub/missing/x.inc"))
     );
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(base.join("real/sub"), base.join("lnk")).unwrap();
         assert_eq!(
-            super::git_config_resolved_location(&base.join("lnk/../x.inc")),
+            super::git_config_resolved_location(&base.join("lnk/../x.inc"), None),
             Some(base.join("real/x.inc"))
         );
     }
     let relative = PathBuf::from("no-such-folder-tamma-test/x.inc");
-    assert_eq!(super::git_config_resolved_location(&relative), None);
+    assert_eq!(super::git_config_resolved_location(&relative, None), None);
 
     let ctx = super::MatchContext::for_run(base.join("real"))
         .with_inherited_env(super::InheritedEnv::empty_known());
     let later =
         super::WalkDeadline::at(std::time::Instant::now() + std::time::Duration::from_secs(60));
     let mut inc = super::GitConfigIncludes::new(Vec::new(), None, &later);
-    inc.targets.push(relative);
+    inc.targets.push(super::GitConfigIncludeTarget {
+        path: relative,
+        missing: false,
+    });
     assert!(super::git_config_includes_writable(&inc, &ctx));
 }
 
@@ -1656,7 +1659,10 @@ fn an_include_met_past_the_deadline_counts_as_writable() {
     let later =
         super::WalkDeadline::at(std::time::Instant::now() + std::time::Duration::from_secs(60));
     let mut inc = super::GitConfigIncludes::new(Vec::new(), None, &later);
-    inc.targets.push(base.join("elsewhere/x.inc"));
+    inc.targets.push(super::GitConfigIncludeTarget {
+        path: base.join("elsewhere/x.inc"),
+        missing: false,
+    });
     assert!(!super::git_config_includes_writable(&inc, &ctx));
     let now = super::WalkDeadline::at(std::time::Instant::now());
     inc.walk_deadline = &now;
