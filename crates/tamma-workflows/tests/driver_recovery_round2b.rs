@@ -227,10 +227,11 @@ fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_t
             }
             // This saved wait has no record of being shown in chat (waits saved before 0.1.69
             // have none), so the word in chat approves nothing (#1109: it fails closed). The
-            // card stays, and it answers the recovered wait.
+            // card stays, and it answers the recovered wait. With no record, the reason is
+            // `not_taken` (#1109 re-review F: never a reason the app cannot show).
             assert_eq!(
                 reply["requirements"],
-                json!({"run_id":"requirements-invoices","route":"not_first"})
+                json!({"run_id":"requirements-invoices","route":"not_taken"})
             );
             let saved = wf
                 .requirements_get(json!({"run_id":"requirements-invoices"}))

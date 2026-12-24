@@ -1255,8 +1255,11 @@ pub fn open_points(document: &str) -> Vec<String> {
         "ask the person",
     ];
     for a in section("## Assumptions") {
-        let lower = a.to_lowercase();
-        if (STILL_OPEN.iter().any(|m| lower.contains(m)) || defers(&a)) && !out.contains(&a) {
+        // Only the decision says whether it is still open; the question and answer it quotes
+        // ([`linked_assumption`]) are the person's words and never make it open.
+        let decision = a.split_once(RESTS_ON).map_or(a.as_str(), |(d, _)| d);
+        let lower = decision.to_lowercase();
+        if (STILL_OPEN.iter().any(|m| lower.contains(m)) || defers(decision)) && !out.contains(&a) {
             out.push(a);
         }
     }
@@ -1663,6 +1666,9 @@ pub const LINKED_NOTE: &str =
 /// The longest text of the question or the answer an assumption quotes.
 const QUOTE_MAX: usize = 300;
 
+/// What [`linked_assumption`] puts between Tamma's decision and the question it rests on.
+const RESTS_ON: &str = " (Tamma's decision, resting on the person's answer to \"";
+
 /// The assumption Tamma's decision `decision` (its document line) becomes when it rests on the
 /// person's answer to a question: with the question and answer it rests on, all on one line and
 /// the quotes clipped, so none can start a section of the document nor make it too long.
@@ -1674,7 +1680,7 @@ fn linked_assumption(decision: &str, question: &str, answer: &str) -> String {
             .join(" ")
     };
     format!(
-        "{} (Tamma's decision, resting on the person's answer to \"{}\": \"{}\")",
+        "{}{RESTS_ON}{}\": \"{}\")",
         decision.split_whitespace().collect::<Vec<_>>().join(" "),
         one_line(question),
         one_line(answer)
