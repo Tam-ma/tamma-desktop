@@ -83,7 +83,12 @@ fn failed_sync_publication_keeps_the_persisted_head_and_generation() {
         .args(["commit", "--allow-empty", "-m", "advance"])
         .run()
         .unwrap();
-    ws.before_transaction = Some(|m| m.worktrees.clear());
+    // The transaction after the merge: the one before it recorded the base.
+    ws.before_transaction = Some(|m| {
+        if m.worktrees.iter().any(|w| !w.synced_base_oids.is_empty()) {
+            m.worktrees.clear();
+        }
+    });
     assert!(
         matches!(ws.sync_branch(&rec.worktree_id), Err(GitError::NotFound(id)) if id.contains(&rec.worktree_id))
     );
@@ -98,6 +103,30 @@ fn failed_sync_publication_keeps_the_persisted_head_and_generation() {
         reopened.get(&rec.worktree_id).unwrap().head,
         ws.git().head(&req.repo_path).unwrap()
     );
+    let merged = reopened.get(&rec.worktree_id).unwrap();
+    assert_eq!(
+        Some(reopened.effective_base(&merged).unwrap()),
+        ws.git().head(&req.repo_path).unwrap(),
+        "the merged base is known although the sync never finished"
+    );
+}
+
+#[test]
+fn a_sync_whose_base_cannot_be_recorded_merges_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ws, req) = fixture(dir.path());
+    let rec = ws.create(&req).unwrap();
+    ws.git()
+        .cmd(&req.repo_path)
+        .args(["commit", "--allow-empty", "-m", "advance"])
+        .run()
+        .unwrap();
+    ws.before_transaction = Some(|m| m.worktrees.clear());
+    assert!(matches!(
+        ws.sync_branch(&rec.worktree_id),
+        Err(GitError::NotFound(_))
+    ));
+    assert_eq!(ws.git().head(&rec.worktree_path).unwrap(), rec.head);
 }
 
 #[test]
