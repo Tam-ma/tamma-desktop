@@ -150,6 +150,64 @@ fn every_step_example_optional_fields_round_trip_on_step_directive() {
     }
 }
 
+/// Engine 8: every `output` and `hash` the contract's steps declare is read by the driver's own
+/// parsers (`step_output`), with the declared fields, `result_from` and hash rule.
+#[test]
+fn every_step_output_and_hash_example_parses_for_the_driver() {
+    use tamma_brain_client::step_output::{FieldType, HashRule, OutputContract};
+    let f = load_fixture();
+    let (mut outputs, mut locks, mut matches) = (0, 0, 0);
+    for (idx, raw_step) in f.steps.iter().enumerate() {
+        let mut d: StepDirective = serde_json::from_value(json!({
+            "step_id": "s", "step_seq": 1, "stage_id": "x", "pack_version": "p",
+            "workflow_version": "1", "role": "planner", "compiled_brief": "b",
+            "acceptance_checks": [], "max_retries": 0, "directive_hash": "0",
+            "expires_at_ms": 0, "watermark_id": "w",
+        }))
+        .unwrap();
+        d.output = raw_step.get("output").cloned();
+        d.hash = raw_step.get("hash").cloned();
+        let contract =
+            OutputContract::of(&d).unwrap_or_else(|_| panic!("steps[{idx}].output does not parse"));
+        if let Some(c) = contract {
+            outputs += 1;
+            let declared = raw_step["output"]["report"].as_object().unwrap();
+            assert_eq!(c.fields.len(), declared.len(), "steps[{idx}]");
+            assert_eq!(
+                c.result_from.as_deref(),
+                raw_step["output"]["result_from"].as_str(),
+                "steps[{idx}]"
+            );
+            for (name, t) in &c.fields {
+                let spec = &declared[name];
+                let want = match t {
+                    FieldType::Enum(values) => json!({"enum": values}),
+                    FieldType::Count => json!({"count": true}),
+                    FieldType::Bool => json!({"bool": true}),
+                    FieldType::Sha256 => json!({"sha256": true}),
+                };
+                assert_eq!(*spec, want, "steps[{idx}].output.report.{name}");
+            }
+        }
+        match HashRule::of(&d).unwrap_or_else(|_| panic!("steps[{idx}].hash does not parse")) {
+            Some(HashRule::Lock(name)) => {
+                locks += 1;
+                assert_eq!(raw_step["hash"]["lock"], name.as_str());
+            }
+            Some(HashRule::Match { name, sha256 }) => {
+                matches += 1;
+                assert_eq!(raw_step["hash"]["match"], name.as_str());
+                assert_eq!(raw_step["hash"]["sha256"], sha256.as_str());
+            }
+            None => {}
+        }
+    }
+    assert!(
+        outputs > 0 && locks > 0 && matches > 0,
+        "{outputs} {locks} {matches}"
+    );
+}
+
 #[test]
 fn unknown_exact_call_is_rejected_and_error_code_round_trips() {
     let f = load_fixture();

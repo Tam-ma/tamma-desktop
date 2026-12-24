@@ -703,6 +703,22 @@ impl BrainService {
         }
     }
 
+    /// A driver for a run on this service: its Brain client, run store, retry policy, human
+    /// waits and event poll, with `exec` running the steps. It keeps no state of its own
+    /// beyond the run it drives (engine 8 hash locks live with the executor's saved outputs).
+    pub fn driver(
+        &self,
+        exec: Arc<dyn ExactCallExecutor>,
+        cancel: CancellationToken,
+    ) -> BrainResult<RemoteRunDriver> {
+        Ok(
+            RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel)
+                .with_retry(self.cfg.retry)
+                .with_human_waits(self.waits.clone())
+                .with_event_poll(self.cfg.event_poll),
+        )
+    }
+
     /// Cancels live runs and waits (bounded) for their drivers to record the outcome.
     pub async fn shutdown(&self, timeout: std::time::Duration) {
         self.shutdown.cancel();
@@ -1702,10 +1718,7 @@ impl BrainService {
         };
         crate::client::validate_start(&req)?;
         let cancel = self.shutdown.child_token();
-        let driver = RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel.clone())
-            .with_retry(self.cfg.retry)
-            .with_human_waits(self.waits.clone())
-            .with_event_poll(self.cfg.event_poll);
+        let driver = self.driver(exec, cancel.clone())?;
         let (started, inserted, route) = match pinned {
             Some(route) => driver
                 .start_on(route, &req)

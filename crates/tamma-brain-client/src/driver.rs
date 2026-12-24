@@ -51,6 +51,9 @@ use crate::triage::{
     build_desktop_triage_receipt, is_desktop_triage_stage, DESKTOP_TRIAGE_WORKFLOW_ID,
 };
 
+mod engine8;
+use engine8::{append_to_brief, Engine8};
+
 /// Everything an executor may read while running one step. Borrowed: it cannot outlive the
 /// step, so directive content cannot be retained by an executor through this view.
 #[derive(Debug)]
@@ -59,6 +62,15 @@ pub struct StepContext<'a> {
     pub depth: u8,
     pub directive: &'a StepDirective,
     pub cancel: &'a CancellationToken,
+}
+
+/// Engine 8: one saved step output: the stage and step whose turn saved it, and the role the
+/// turn ran as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedRow {
+    pub stage_id: String,
+    pub step_seq: u32,
+    pub role: String,
 }
 
 /// Result of one `ExactCall`.
@@ -405,6 +417,28 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     /// `tracker_action.params`). Defaults to [`LocalStageOutput::Missing`] (fail closed).
     fn local_stage_output(&self, _run_id: &str, _stage_id: &str) -> LocalStageOutput {
         LocalStageOutput::Missing
+    }
+
+    /// Engine 8: the output a step's turn saved in `run_id`, exactly that row (not the newest
+    /// output of its stage). Defaults to [`LocalStageOutput::Missing`] (fail closed).
+    fn saved_step_output(&self, _run_id: &str, _row: &SavedRow) -> LocalStageOutput {
+        LocalStageOutput::Missing
+    }
+
+    /// Engine 8: keeps, with the run's saved outputs, that hash `name` in `run_id` is of the
+    /// output saved as `row`, so a later `match` step or a gate's `binds` finds it after a
+    /// restart. A later lock of the same name replaces the earlier one. Fails closed by default
+    /// (the locking step then reports no hash: `hash_missing`).
+    fn keep_hash_lock(&self, _run_id: &str, _name: &str, _row: &SavedRow) -> BrainResult<()> {
+        Err(BrainClientError::Local(
+            "cannot keep a hash lock without an attached workflow store".into(),
+        ))
+    }
+
+    /// The saved output hash `name` in `run_id` is of (see [`Self::keep_hash_lock`]).
+    /// Defaults to `None` (fail closed: `hash_missing`).
+    fn hash_lock(&self, _run_id: &str, _name: &str) -> Option<SavedRow> {
+        None
     }
 
     /// Persists the person's free-text answer locally when a wait declares
@@ -764,19 +798,23 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
 /// Engine 13 (`stage_prompts`): validates `directive.prompt` against the wire
 /// `directive.compiled_brief` byte-for-byte BEFORE applying `brief_fill`; if `brief_fill` runs,
 /// updates ONLY the `step` part inside `directive.prompt` so `role`/`action` parts stay intact.
+///
+/// `snapshot` is a stage's saved output already read (an engine 8 `match` step's locked output,
+/// exactly as it was hashed): the fill uses those bytes and never reads that stage again.
 fn fill_step_brief_and_params(
     exec: &dyn ExactCallExecutor,
     run_id: &str,
     run_inputs: &BTreeMap<String, ReportValue>,
     directive: &mut StepDirective,
     calls: &mut [ExactCall],
+    snapshot: Option<(String, LocalStageOutput)>,
 ) -> Result<(), &'static str> {
     if let Some(prompt) = directive.prompt.as_ref() {
         if prompt.validate(&directive.compiled_brief).is_err() {
             return Err(PROMPT_TEMPLATE_INVALID);
         }
     }
-    let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
+    let mut stage_cache: HashMap<String, LocalStageOutput> = snapshot.into_iter().collect();
     let mut lookup_stage = |stage: &str| -> LocalStageOutput {
         stage_cache
             .entry(stage.to_owned())
@@ -1947,6 +1985,9 @@ impl RemoteRunDriver {
         directive: StepDirective,
         for_each_history: &mut HashMap<String, ForEachStageHistory>,
     ) -> BrainResult<(StepReceipt, bool, bool)> {
+        if let Some(refused) = Engine8::unsupported(&directive) {
+            return Ok((refused, false, false));
+        }
         if !directive.seats.is_empty() || directive.pass.is_some() {
             return self
                 .execute_seats_step(run_id, depth, is_triage, directive)
@@ -1994,15 +2035,23 @@ impl RemoteRunDriver {
                     .collect()
             };
 
+            // Engine 8: the step's report contract and hash rule, from the directive. A `match`
+            // reads and hashes its locked output once, here, before anything fills from it.
+            let mut engine8 = match Engine8::before(exec.as_ref(), &run_id, &directive) {
+                Ok(e) => e,
+                Err(receipt) => return (*receipt, false, false, cancel.is_cancelled(), false),
+            };
+
             // Engine 9: fill `brief_fill` and any `tracker_action.params` `{"fill": ...}`
             // templates locally BEFORE executing any call. Filled text stays in RAM and never
-            // crosses back to Brain.
+            // crosses back to Brain. A `match` step fills from the exact bytes it hashed.
             if let Err(reason) = fill_step_brief_and_params(
                 exec.as_ref(),
                 &run_id,
                 &run_inputs,
                 &mut directive,
                 &mut calls,
+                engine8.take_snapshot(),
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),
@@ -2011,6 +2060,10 @@ impl RemoteRunDriver {
                     cancel.is_cancelled(),
                     false,
                 );
+            }
+
+            if let Some(format) = engine8.reply_format() {
+                append_to_brief(&mut directive, &format);
             }
 
             let main_end = calls.len() - raw_after_calls;
@@ -2029,6 +2082,12 @@ impl RemoteRunDriver {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
+                let o = match call {
+                    ExactCall::ProviderTurn { .. } => {
+                        engine8.report_from_reply(exec.as_ref(), &ctx, call, o)
+                    }
+                    _ => o,
+                };
                 // One delivery action per stage: a `git_action` naming it, `file_issue`, or an
                 // executor that reported an outcome on a stage named after a delivery action.
                 // `tracker_action` is matched BEFORE the delivery-stage fallback so a tracker
@@ -2178,6 +2237,7 @@ impl RemoteRunDriver {
                     crate::protocol::ReportValue::Text("no-remote".to_owned()),
                 );
             }
+            engine8.after(&mut receipt, exec.as_ref(), &run_id, &stage_id);
             (
                 receipt,
                 unsupported,
@@ -2251,6 +2311,7 @@ impl RemoteRunDriver {
                 &run_inputs,
                 &mut directive,
                 &mut template_calls,
+                None,
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),
@@ -2450,6 +2511,7 @@ impl RemoteRunDriver {
                 &run_inputs,
                 &mut directive,
                 &mut calls,
+                None,
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),

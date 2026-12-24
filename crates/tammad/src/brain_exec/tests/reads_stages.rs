@@ -859,3 +859,102 @@ async fn a_review_or_a_failed_check_that_sends_the_issue_cycle_back_reaches_the_
         "the gate's result reached a step that did not ask for it: {prompt}"
     );
 }
+
+/// Engine 8, `match`: the turn's inputs read the locked output in the same read that checks it
+/// still hashes to the value the step was given. A row changed after the driver's check and
+/// before the turn never reaches the model: the turn fails `hash_changed` without running. An
+/// app call's later output of the locked stage is never read in place of the locked one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_match_turn_reads_exactly_its_locked_output_and_only_while_it_still_hashes_the_same() {
+    let w = world().await;
+    let exec = w.executor("#42");
+    let cancel = CancellationToken::new();
+    let run_id = "run-pin-1";
+    let approved = "CANARY_APPROVED_PLAN_7731";
+    let edited = "CANARY_EDITED_PLAN_7732";
+    let app = "CANARY_APP_CHECKS_7733";
+    let run = |d: &StepDirective| {
+        tokio::task::block_in_place(|| {
+            exec.execute(
+                &StepContext {
+                    run_id,
+                    depth: 0,
+                    directive: d,
+                    cancel: &cancel,
+                },
+                &d.exact_calls[0],
+            )
+        })
+    };
+
+    // The planner's turn saves its plan, which is locked; an app call of the same step saves
+    // its own output of the stage after it.
+    w.account.next_turn_from(move |_| reply(approved.into()));
+    let draft = directive_for(1, "draft", Role::Planner, &["read"], &[]);
+    assert_eq!(run(&draft).status, CallStatus::Succeeded);
+    let row = tamma_brain_client::SavedRow {
+        stage_id: "draft".into(),
+        step_seq: 1,
+        role: "planner".into(),
+    };
+    exec.keep_hash_lock(run_id, "proposal", &row).unwrap();
+    let wf = exec.workflow.as_ref().unwrap();
+    w.wf.keep_cloud_output(
+        wf,
+        run_id,
+        tamma_workflows::cloud_inputs::APP_ROLE,
+        "draft",
+        1,
+        app,
+    )
+    .unwrap();
+
+    let mut apply = directive_for(2, "apply", Role::Planner, &["read"], &["draft"]);
+    apply.hash = Some(json!({"match": "proposal",
+        "sha256": tamma_brain_client::step_output::output_hash(approved)}));
+    let seen = Arc::new(Mutex::new(String::new()));
+    let seen_c = Arc::clone(&seen);
+    w.account.next_turn_from(move |req| {
+        *seen_c.lock().unwrap() = req.input.clone();
+        reply("applied".into())
+    });
+    assert_eq!(run(&apply).status, CallStatus::Succeeded);
+    {
+        let input = seen.lock().unwrap();
+        assert!(input.contains(approved), "the locked output is read");
+        assert!(
+            !input.contains(app),
+            "never the app's later output of the stage"
+        );
+    }
+
+    // The locked row changes after the driver checked it, before the turn reads it.
+    w.wf.keep_cloud_output(wf, run_id, "planner", "draft", 1, edited)
+        .unwrap();
+    let ran = Arc::new(Mutex::new(false));
+    let ran_c = Arc::clone(&ran);
+    w.account.next_turn_from(move |_| {
+        *ran_c.lock().unwrap() = true;
+        reply("applied".into())
+    });
+    let o = run(&apply);
+    assert_eq!(
+        (o.status, o.note.as_deref()),
+        (CallStatus::Failed, Some("hash_changed"))
+    );
+    assert!(
+        !*ran.lock().unwrap(),
+        "the model never saw the changed output"
+    );
+
+    // A lock that is gone stops the turn too.
+    let mut unlocked = apply.clone();
+    unlocked.hash = Some(json!({"match": "other",
+        "sha256": tamma_brain_client::step_output::output_hash(approved)}));
+    let o = run(&unlocked);
+    assert_eq!(
+        (o.status, o.note.as_deref()),
+        (CallStatus::Failed, Some("hash_missing"))
+    );
+    assert!(!*ran.lock().unwrap());
+}
