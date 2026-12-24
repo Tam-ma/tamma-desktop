@@ -4536,15 +4536,6 @@ fn red_reply() -> Value {
     json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)})
 }
 
-fn park_debug_intake(agent: &ScriptedDevAgent) {
-    agent.on(
-        Kind::Debug,
-        debug::INTAKE,
-        json!({"status": "succeeded", "document": "The change keeps failing.", "environment": "local",
-            "verdict": "clarify", "questions": [{"text": "Is the linter required?", "options": ["Yes", "No"]}]}),
-    );
-}
-
 #[test]
 fn a_broken_agent_shell_stops_the_run_with_its_error_instead_of_feeding_the_loop() {
     let f = fx();
@@ -4631,10 +4622,12 @@ fn stopping_at_a_broken_shell_ends_the_run() {
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
 
-/// Verify failed three times while every test Tamma ran passed: the hand-off says what failed
-/// (verification, with its reasons) and never that the tests failed.
+/// Verify failed three times while every test Tamma ran passed, lint the only check it reported
+/// failed: lint goes back to green to be fixed, never to debugging (a refusal never starts a
+/// debug run), and the person is asked with what failed (lint at verification), never told
+/// that the tests failed.
 #[test]
-fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
+fn verify_failing_while_every_test_passes_goes_to_the_person_not_to_debugging() {
     let f = fx();
     let wf = f.open();
     script_coding_design_red(&f.agent);
@@ -4674,24 +4667,31 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
             green();
         }
     }
-    park_debug_intake(&f.agent);
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    // Nothing failed: no debug run looks for a failure there is not (the 0.1.70 benchmark's
+    // `dbg-01a2a39f`); the same result three times asks the person, told what failed.
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::RETRIES_EXHAUSTED, "{r}");
     assert_eq!(r["summary"]["tests_passed"], true, "{r}");
+    assert!(
+        !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
+        "no debug run started"
+    );
     let question = r["wait"]["question"].as_str().unwrap();
-    assert!(!question.contains("against its tests"), "{question}");
     assert!(
         question.contains("verification") && question.contains("lint"),
         "{question}"
     );
-    assert!(question.contains("The tests passed"), "{question}");
-    for note in thread_notes(&f.h) {
+    assert!(!question.contains("failed its tests"), "{question}");
+    let notes = thread_notes(&f.h);
+    for note in &notes {
         assert!(!note.contains("failed its tests"), "{note}");
+        assert!(!note.contains("against its tests"), "{note}");
     }
-    // Verify ran again twice, each time because its evidence fell short (the roombook case:
-    // verify ran twice and the store could not say why).
+    // Green ran again twice, each time sent back by verify's lint failure (the roombook case:
+    // a rerun the store could not say why).
     let reruns: Vec<Value> =
         f.h.events_of("DEVRUN.RUN.STEPPED")
             .into_iter()
@@ -4699,9 +4699,9 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
             .collect();
     assert_eq!(reruns.len(), 2, "{reruns:?}");
     for (i, e) in reruns.iter().enumerate() {
-        assert_eq!(e["stage"], coding::VERIFY, "{e}");
-        assert_eq!(e["rerunReason"], "evidence_missing", "{e}");
-        assert!(e.get("rerunOf").is_none(), "{e}");
+        assert_eq!(e["stage"], coding::GREEN, "{e}");
+        assert_eq!(e["rerunReason"], coding::LINT_FAILED, "{e}");
+        assert_eq!(e["rerunOf"], coding::VERIFY, "{e}");
         assert_eq!(e["attempt"], i + 1, "{e}");
     }
 }
@@ -4973,9 +4973,10 @@ fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
     assert!(!review.contains("stale_lint_marker"), "{review}");
 }
 
-/// Round-2 review: verify #1 replies blocked and its lint run fails, so verify runs again with
-/// no green between; verify #2's lint command cannot start. Self-review is not shown verify
-/// #1's failure as the lint run after verify.
+/// Round-2 review: verify #1 replies blocked and its lint run fails; blocked is asked at once,
+/// and on the person's guidance verify runs again with no green between; verify #2's lint
+/// command cannot start. Self-review is not shown verify #1's failure as the lint run after
+/// verify.
 #[test]
 fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
     const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
@@ -5002,13 +5003,17 @@ fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
     spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["stage"], coding::VERIFY, "{r}");
+    respond(&wf, &id, "more_info");
     let calls = f.agent.calls();
     let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
     let first_verify = stages.iter().position(|s| *s == coding::VERIFY).unwrap();
     assert_eq!(
         stages[first_verify + 1],
         coding::VERIFY,
-        "verify runs again straight away: {stages:?} {}",
+        "verify runs again on the answer: {stages:?} {}",
         get(&wf, &id)
     );
     let review = calls
@@ -5411,8 +5416,8 @@ fn tests_that_could_not_run_at_verify_are_not_called_an_edit_of_the_red_tests() 
     );
 }
 
-/// Tamma's test runner could not start: the card does not say the tests passed or failed,
-/// and neither does the hand-off.
+/// Tamma's test runner could not start: the card does not say the tests passed or failed, and
+/// no debug run starts (nothing was measured failing): the same result asks the person.
 #[test]
 fn tests_that_could_not_run_are_never_reported_as_passed_or_failed() {
     let f = fx();
@@ -5429,11 +5434,14 @@ fn tests_that_could_not_run_are_never_reported_as_passed_or_failed() {
         f.runner
             .push_unstarted("spawn failed: operation not permitted");
     }
-    park_debug_intake(&f.agent);
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    assert_eq!(r["wait"]["reason_code"], coding::RETRIES_EXHAUSTED, "{r}");
+    assert!(
+        !devruns(&wf).iter().any(|c| c["kind"] == "debug"),
+        "no debug run started"
+    );
     assert_eq!(r["summary"]["tests_passed"], Value::Null, "{r}");
     assert_eq!(r["summary"]["tests_ran"], false, "{r}");
     let question = r["wait"]["question"].as_str().unwrap();
@@ -7612,8 +7620,8 @@ fn a_debug_hand_off_never_asks_the_person_for_tammas_own_records() {
         "never ask the person",
         "from Tamma's own run of the project's tests (`cargo test`) in this run's worktree",
         GREEN_FAIL,
-        "Tamma's own record of why it refused the earlier attempts",
-        "Attempt 1: the tests failed at the change. Tamma ran the project's test command itself",
+        "Tamma's own record of the failing runs",
+        "Failing run 1: the tests failed at the change. Tamma ran the project's test command itself",
     ] {
         assert!(intake.prompt.contains(want), "{want}: {}", intake.prompt);
     }
@@ -14583,8 +14591,8 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
     // Every attempt also loosens the old tracked test, citing nothing: Tamma's guard refuses it.
-    let edit_both = |f: &Fx| {
-        for _ in 0..3 {
+    let edit_both = |f: &Fx, attempts: usize| {
+        for _ in 0..attempts {
             f.agent.on_with_files(
                 Kind::Coding,
                 coding::GREEN,
@@ -14601,7 +14609,7 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
             f.runner.push(0, PASS32);
         }
     };
-    edit_both(&f);
+    edit_both(&f, 3);
     let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
     spec.work_workflow_id = work.clone();
     let id = wf.devrun_start(&spec).unwrap();
@@ -14624,8 +14632,9 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
     let (message_id, ask) = ask_for(&f, &id);
     assert_eq!(ask["options"], json!(["restore_red_tests", "abort"]));
 
-    // Approving is not a choice; the Orchestrator restores, and the same happens again.
-    edit_both(&f);
+    // Approving is not a choice; the Orchestrator restores, and the attempt right after makes
+    // the same edits: the same result after an answer, asked again at once (tamma #873).
+    edit_both(&f, 1);
     orc_says(
         &f,
         "Restore.",
@@ -14656,7 +14665,8 @@ fn an_edit_tamma_s_own_check_refused_cannot_be_approved_and_goes_to_the_person_a
             .iter()
             .filter(|c| c.stage == coding::GREEN)
             .count(),
-        6
+        4,
+        "one attempt after the restore"
     );
     assert!(!devruns(&wf).iter().any(|d| d["kind"] == "debug"));
 }
@@ -14905,20 +14915,26 @@ fn a_rejected_review_of_an_approved_edit_sends_green_back_with_red_s_tests() {
 /// Three green attempts that pass but make `edit` to red's tests: the run waits again.
 fn three_more_passing_edits(f: &Fx, edit: &str) {
     for _ in 0..3 {
-        f.agent.on_with_files(
-            Kind::Coding,
-            coding::GREEN,
-            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
-            &[
-                ("tests/greet_test.rs", edit),
-                (
-                    "src/greet.rs",
-                    "pub fn greet() -> &'static str { \"hi\" }\n",
-                ),
-            ],
-        );
-        f.runner.push(0, PASS32);
+        one_more_passing_edit(f, edit);
     }
+}
+
+/// One green attempt that passes but makes `edit` to red's tests: right after a restore, the
+/// run waits again at once.
+fn one_more_passing_edit(f: &Fx, edit: &str) {
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[
+            ("tests/greet_test.rs", edit),
+            (
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+        ],
+    );
+    f.runner.push(0, PASS32);
 }
 
 /// The Orchestrator may restore the red tests again while the attempts make a new edit each
@@ -14937,14 +14953,24 @@ fn the_orchestrator_restores_again_only_an_edit_not_restored_before() {
         }))
     };
     const OTHER_EDIT: &str = "#[test]\nfn greets() { assert!(greet().len() > 1); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
-    // The first edit is restored; the attempts then make another edit, new, so the
+    let greens = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == coding::GREEN)
+            .count()
+    };
+    // The first edit is restored; the attempt right after makes another edit, new, so the
+    // card is asked again at once (the same result after an answer, tamma #873) and the
     // Orchestrator may restore that one too.
-    three_more_passing_edits(&f, OTHER_EDIT);
+    one_more_passing_edit(&f, OTHER_EDIT);
     restore(&wf, "Keep greets() exact.").unwrap();
     wf.devrun_drive(&id).unwrap();
-    three_more_passing_edits(&f, OTHER_EDIT);
+    assert_eq!(greens(), 4, "one attempt after the restore");
+    one_more_passing_edit(&f, OTHER_EDIT);
     restore(&wf, "Still exact: return \"hi\".").unwrap();
     wf.devrun_drive(&id).unwrap();
+    assert_eq!(greens(), 5, "one attempt after the restore");
     // The attempts made that same edit again: no progress, so no restore by the Orchestrator,
     // and the run still waits for a decision.
     let r = get(&wf, &id);
@@ -14957,8 +14983,25 @@ fn the_orchestrator_restores_again_only_an_edit_not_restored_before() {
         options.iter().any(|o| o == "approve_red_edit"),
         "{options:?}"
     );
+    // The person restores, and green makes red's tests pass without editing them: the run
+    // goes on to the end. (Before #1138 an unscripted green here failed three times and the
+    // run escalated for it; a reply that fails with nothing measured is now a refusal and asks
+    // the person, so the fixture scripts the rest of the run.)
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.runner.push(0, PASS32);
+    script_coding_rest(&f.agent, 0);
     respond(&wf, &id, "restore_red_tests");
-    assert_eq!(get(&wf, &id)["wait"], Value::Null);
+    let done = get(&wf, &id);
+    assert_eq!(done["wait"], Value::Null, "{done}");
+    assert_eq!(done["status"], "completed", "{done}");
 }
 
 /// The Orchestrator approves an edit, the review of the test change rejects it, and the
@@ -15815,17 +15858,18 @@ fn unchanged_worktree_reuses_recorded_test_and_lint_results_and_reruns_after_edi
         coding::REFACTOR,
         json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
     );
-    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE, then replies blocked
+    // Verify #1 makes NO edits -> reuses GREEN's test pass, runs lint ONCE, then leaves the
+    // logs check without evidence (a blocked reply would ask the person at once, tamma #873)
     // so VERIFY #2 runs on the exact same unchanged worktree and MUST hit the lint cache!
     f.agent.on(
         Kind::Coding,
         coding::VERIFY,
-        json!({"status": "blocked", "checks": [
+        json!({"status": "succeeded", "checks": [
             {"id": "build", "status": "done", "evidence": "cargo build: finished"},
             {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
             {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
             {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
-            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "logs", "status": "done", "evidence": ""},
             {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
             {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
