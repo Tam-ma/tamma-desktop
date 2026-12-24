@@ -37,6 +37,22 @@ by Chrome, and logs a missing one as Chrome does. The 80 ms spin that 15 test ca
 Chrome time is gone. Without the product fix the two flaky tests then failed 2 of 2 runs, and a new
 test, with 13 missing icons declared in one turn, failed 3 of 3.
 
+**What was shown, and what was not.** The checkpoint was found by reading the WAL on macOS. On Windows
+a loop (run 51673758842: six runners, nothing else running, this version and main's in turn) passed
+36 of 36 for each test here, and 36 of 36 for main's version too. So the old failures did not come
+back, and the loop shows that the new tests are stable on Windows, not that they cure the flake.
+The case for the fix is the cause, and the tests that fail without it. The loop's append times
+support the cause: with checkpoints in the burst the worst append was the longer one in all 36 pairs.
+
+| Windows, 36 bursts each: median (highest) | main | this version |
+|---|---|---|
+| Median append | 11.6 ms (12.4) | 12.5 ms (13.9) |
+| p95 | 238 ms (432) | 14 ms (25) |
+| Worst append | 350 ms (2,145) | 45 ms (99) |
+
+The log doesn't say which appends checkpointed, and main's canary also flushed, so this fits the
+cause but doesn't prove it append by append.
+
 ## What we learned
 - Find out what the slow operations have in common before measuring the host. Reading the WAL after
   each append showed at once that the slowest were the ones that checkpointed.
