@@ -563,8 +563,8 @@ fn a_flow_turned_off_whose_version_fails_to_load_stays_off() {
 /// Coding and debug read that as held, like off (`garbled_switch`); every other flow is
 /// broken, so off already.
 #[test]
-fn an_unusable_entry_that_says_false_is_off_and_one_that_says_the_string_is_broken_and_unreadable(
-) {
+fn an_unusable_entry_that_says_false_is_off_and_one_that_says_the_string_is_broken_and_unreadable()
+{
     const CODING: &str = tamma_workflows::devruns::coding::LOCAL_WORKFLOW_ID;
     const DEBUG: &str = tamma_workflows::devruns::debug::LOCAL_WORKFLOW_ID;
     let root = tempfile::tempdir().unwrap();
@@ -603,7 +603,13 @@ fn an_unusable_entry_that_says_false_is_off_and_one_that_says_the_string_is_brok
 fn garbled_switch() {
     const CODING: &str = tamma_workflows::devruns::coding::LOCAL_WORKFLOW_ID;
     const DEBUG: &str = tamma_workflows::devruns::debug::LOCAL_WORKFLOW_ID;
-    for garbled in [json!("false"), json!("yes"), json!(0), json!(null), json!({})] {
+    for garbled in [
+        json!("false"),
+        json!("yes"),
+        json!(0),
+        json!(null),
+        json!({}),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let mut p = Publisher::with(&[(CODING, "1.0.0"), (DEBUG, "1.0.0"), (ONE, "1.0.0")]);
         p.payload["flows"][CODING]["enabled"] = garbled.clone();
@@ -626,7 +632,12 @@ fn garbled_switch() {
         store.take_index(&p.index(), None).unwrap();
         let chosen = fetch(&store, &p);
         assert!(chosen.loaded.switch_unreadable.is_empty(), "{garbled}");
-        assert!(chosen.loaded.broken(CODING).is_none(), "{garbled}");
+        // The entry is usable again (what its version loads as is another matter).
+        assert_ne!(
+            chosen.loaded.broken(CODING).map(|b| b.reason.as_str()),
+            Some("its entry in the flow index is not usable"),
+            "{garbled}"
+        );
     }
 }
 

@@ -2735,15 +2735,27 @@ mod tests {
         };
         let loaded = with(coding_id);
         assert_eq!(loaded.start_refused(coding_id), Some(Refusal::TooDeep));
-        assert_eq!(flow_off(&loaded, Kind::Coding).map(|o| o.flow_id), Some(coding_id.to_owned()));
+        assert_eq!(
+            flow_off(&loaded, Kind::Coding).map(|o| o.flow_id),
+            Some(coding_id.to_owned())
+        );
         assert_eq!(flow_off(&loaded, Kind::Debug).map(|o| o.flow_id), None);
         // Debug is in coding's tree: too deep there holds both.
         let loaded = with(debug_id);
-        assert_eq!(flow_off(&loaded, Kind::Coding).map(|o| o.flow_id), Some(debug_id.to_owned()));
-        assert_eq!(flow_off(&loaded, Kind::Debug).map(|o| o.flow_id), Some(debug_id.to_owned()));
+        assert_eq!(
+            flow_off(&loaded, Kind::Coding).map(|o| o.flow_id),
+            Some(debug_id.to_owned())
+        );
+        assert_eq!(
+            flow_off(&loaded, Kind::Debug).map(|o| o.flow_id),
+            Some(debug_id.to_owned())
+        );
         // Turned off is still named by the flow that is off.
         let off = tree(&[(coding_id, &[])], &[debug_id]);
-        assert_eq!(flow_off(&off, Kind::Coding).map(|o| o.flow_id), Some(debug_id.to_owned()));
+        assert_eq!(
+            flow_off(&off, Kind::Coding).map(|o| o.flow_id),
+            Some(debug_id.to_owned())
+        );
     }
 
     #[test]

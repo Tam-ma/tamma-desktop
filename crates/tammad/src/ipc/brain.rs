@@ -843,7 +843,10 @@ mod tests {
             }
             assert_eq!(v["status"], "pending", "{v}");
             assert!(!told().await, "a pending sign-in is not one");
-            assert!(std::time::Instant::now() < deadline, "sign-in never finished");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sign-in never finished"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(told().await, "a completed sign-in is one");

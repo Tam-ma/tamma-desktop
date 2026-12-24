@@ -1903,9 +1903,12 @@ impl Workflows {
                 // Present but refused (turned off in the store, or nesting too deep): said too,
                 // and the stop is owed: the next flows that can start it sweep once
                 // ([`Self::stop_left_processes_when_provided`]).
-                (_, Some(
-                    reason @ (crate::shared_flows::TURNED_OFF | crate::shared_flows::TOO_DEEP),
-                )) => {
+                (
+                    _,
+                    Some(
+                        reason @ (crate::shared_flows::TURNED_OFF | crate::shared_flows::TOO_DEEP),
+                    ),
+                ) => {
                     self.left_processes_due.store(true, Ordering::SeqCst);
                     self.say_flow_unavailable(STOP_FLOW, Some(project), trigger::RUN_ENDED, reason)
                 }

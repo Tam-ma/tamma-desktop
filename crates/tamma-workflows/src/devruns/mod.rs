@@ -115,7 +115,9 @@ pub(crate) fn flow_turned_off(kind: Kind, off: &FlowOff) -> crate::WorkflowError
     crate::WorkflowError::new(
         tamma_core::ErrorCode::Conflict,
         match (kind, unreadable) {
-            (Kind::Debug, false) => "Debugging is switched off in Tamma's flow store at the moment.",
+            (Kind::Debug, false) => {
+                "Debugging is switched off in Tamma's flow store at the moment."
+            }
             (Kind::Coding, false) => "Coding is switched off in Tamma's flow store at the moment.",
             (Kind::Debug, true) => {
                 "Tamma can't read whether debugging is switched on in its flow store at the moment."
@@ -125,8 +127,10 @@ pub(crate) fn flow_turned_off(kind: Kind, off: &FlowOff) -> crate::WorkflowError
             }
         },
     )
-    .with_data(serde_json::json!({"code": FLOW_TURNED_OFF, "flow_id": off.flow_id,
-                                  "run": kind.as_str(), "reason": off.reason}))
+    .with_data(
+        serde_json::json!({"code": FLOW_TURNED_OFF, "flow_id": off.flow_id,
+                                  "run": kind.as_str(), "reason": off.reason}),
+    )
 }
 
 /// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks

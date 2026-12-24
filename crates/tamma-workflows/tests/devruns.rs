@@ -15951,7 +15951,9 @@ fn a_garbled_switch_keeps_coding_and_debug_off_and_says_it_cannot_be_read() {
     let f = fx();
     let wf = f.open();
     let mut flows = tamma_workflows::shared_flows::Loaded::default();
-    flows.switch_unreadable.insert(debug::LOCAL_WORKFLOW_ID.to_owned());
+    flows
+        .switch_unreadable
+        .insert(debug::LOCAL_WORKFLOW_ID.to_owned());
     wf.set_shared_flows(flows);
     let spec = DevStart {
         work_stage: "debug/devrun".to_owned(),
@@ -15959,7 +15961,10 @@ fn a_garbled_switch_keeps_coding_and_debug_off_and_says_it_cannot_be_read() {
     };
     let err = wf.devrun_start(&spec).unwrap_err();
     assert_eq!(err.stable_code(), Some("DEVRUN.FLOW.TURNED_OFF"));
-    assert_eq!(err.data.as_ref().unwrap()["reason"], "flow_switch_unreadable");
+    assert_eq!(
+        err.data.as_ref().unwrap()["reason"],
+        "flow_switch_unreadable"
+    );
     assert_eq!(
         err.message,
         "Tamma can't read whether debugging is switched on in its flow store at the moment."
