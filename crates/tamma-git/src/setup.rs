@@ -884,8 +884,10 @@ impl Workspace {
                 if ok {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
-                    record.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
                     record.installs_ms = vec![(started_ms, tamma_core::unix_ms_ceil())];
+                    record.keep_installs_of(stored_deps.as_ref());
+                    record.dep_bin_pins =
+                        deps::installed_dep_bin_pins(&rec.worktree_path, &record.installs_ms);
                 }
             }
             Err(_) => {
@@ -1318,11 +1320,12 @@ fn finalize_deps_install_record(
             if live_inputs.is_some() && live_inputs == deps.inputs_sha256 {
                 deps.mode = mode_after_install;
                 deps.outcome = DepsOutcome::Ready;
-                deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
                 if let Some(started_ms) = deps.installing_since_ms.take() {
                     deps.installs_ms
                         .push((started_ms, tamma_core::unix_ms_ceil()));
                 }
+                deps.dep_bin_pins =
+                    deps::installed_dep_bin_pins(&rec.worktree_path, &deps.installs_ms);
                 deps.pending_reason = None;
                 deps.install_gen = None;
             } else {

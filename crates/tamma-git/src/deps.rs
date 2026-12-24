@@ -4258,6 +4258,33 @@ pub fn compute_dep_bin_pins(worktree_path: &Path) -> BTreeMap<String, String> {
     pins
 }
 
+/// [`compute_dep_bin_pins`] after an install in a checkout an agent may have written to: only
+/// the programs that one of the run's `installs` put there. One the agent wrote or changed
+/// before the install, and that the package manager left as it was, is not pinned as Tamma's.
+pub fn installed_dep_bin_pins(
+    worktree_path: &Path,
+    installs: &[(u64, u64)],
+) -> BTreeMap<String, String> {
+    let ours = |meta: std::io::Result<std::fs::Metadata>| {
+        meta.ok()
+            .and_then(|m| tamma_core::paths::last_change(&m))
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|at| {
+                installs.iter().any(|(from, to)| {
+                    std::time::Duration::from_millis(*from) <= at
+                        && at <= std::time::Duration::from_millis(*to)
+                })
+            })
+    };
+    let mut pins = compute_dep_bin_pins(worktree_path);
+    pins.retain(|rel, _| {
+        let path = worktree_path.join(rel);
+        // The link and the file it names.
+        ours(std::fs::symlink_metadata(&path)) && ours(std::fs::metadata(&path))
+    });
+    pins
+}
+
 /// Checks whether a project-local config file (`.npmrc`, `.yarnrc`, `.yarnrc.yml`, `bunfig.toml`,
 /// `uv.toml`, `pyproject.toml`, `poetry.toml`, `.bundle/config`, `.pnpmfile.*`, `pnpm-workspace.yaml`,
 /// `.yarn/plugins`, `.yarn/releases`, `setup.py`, `Gemfile`, etc.) sets a custom registry, hook,

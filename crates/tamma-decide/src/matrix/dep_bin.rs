@@ -384,7 +384,7 @@ impl<'a> Unchanged<'a> {
     /// agent could have, or by an install of Tamma's. Unix's change time cannot be set by a program. Windows has none here:
     /// its times can be, so there the pins and the person's copy are the stronger check.
     fn old(&self, meta: &std::fs::Metadata) -> bool {
-        last_change(meta).is_some_and(|at| {
+        tamma_core::paths::last_change(meta).is_some_and(|at| {
             self.installed.by.is_some_and(|by| at <= by)
                 || self
                     .installed
@@ -428,19 +428,6 @@ impl<'a> Unchanged<'a> {
             && self.compared <= MAX_COMPARED
             && matches!((host_disk::read(ours), host_disk::read(theirs)), (Ok(a), Ok(b)) if a == b)
     }
-}
-
-#[cfg(unix)]
-fn last_change(meta: &std::fs::Metadata) -> Option<SystemTime> {
-    use std::os::unix::fs::MetadataExt;
-    let secs = u64::try_from(meta.ctime()).ok()?;
-    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
-}
-
-#[cfg(not(unix))]
-fn last_change(meta: &std::fs::Metadata) -> Option<SystemTime> {
-    Some(meta.modified().ok()?.max(meta.created().ok()?))
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
