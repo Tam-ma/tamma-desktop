@@ -2075,7 +2075,8 @@ impl RemoteRunDriver {
             };
             let mut outcomes = Vec::with_capacity(calls.len());
             let mut action: Option<(String, ActionOutcome)> = None;
-            let mut tracker_outcome: Option<ActionOutcome> = None;
+            // Of a call that is not a delivery action: sent without an `action_key`.
+            let mut keyless_outcome: Option<ActionOutcome> = None;
             let mut main_failed = false;
             for call in &calls[..main_end] {
                 if cancel.is_cancelled() {
@@ -2103,13 +2104,24 @@ impl RemoteRunDriver {
                             o.action_outcome,
                             Some(ActionOutcome::Done | ActionOutcome::Denied)
                         ) {
-                            tracker_outcome = o.action_outcome;
+                            keyless_outcome = o.action_outcome;
                             action = None;
                         }
                         None
                     }
                     ExactCall::GitAction { action_key, .. } if is_delivery_action(action_key) => {
                         Some(action_key.as_str())
+                    }
+                    // Any other git action (a `commit`): the cell counts it as done only when
+                    // the receipt says so. Its executor says what git holds; a call that only
+                    // ran without an error has no outcome. Like a tracker action it has no
+                    // `action_key`, so none is ever named after its stage.
+                    ExactCall::GitAction { .. } => {
+                        if o.action_outcome.is_some() {
+                            keyless_outcome = o.action_outcome;
+                            action = None;
+                        }
+                        None
                     }
                     // `file_issue` reports its own outcome (done, needs_approval, denied); a
                     // client that cannot file says `blocked` with the note `unsupported`.
@@ -2124,7 +2136,7 @@ impl RemoteRunDriver {
                 if let Some(key) = key {
                     if let Some(out) = derive_action_outcome(&o) {
                         action = Some((key.to_owned(), out));
-                        tracker_outcome = None;
+                        keyless_outcome = None;
                     }
                 }
                 // A reply that never gave the step's declared values: what comes after it would
@@ -2166,7 +2178,7 @@ impl RemoteRunDriver {
                                 Some(ActionOutcome::Done | ActionOutcome::Denied)
                             )
                         {
-                            tracker_outcome = o.action_outcome;
+                            keyless_outcome = o.action_outcome;
                             action = None;
                         }
                         let call_status = classify_after_call(&o);
@@ -2205,14 +2217,14 @@ impl RemoteRunDriver {
                 || has_outcome_note("git_action.no_workspace");
             let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
                 let mut r = build_desktop_triage_receipt(&stage_id, outcomes);
-                if let Some(out) = tracker_outcome {
+                if let Some(out) = keyless_outcome {
                     r.action_key = None;
                     r.action_outcome = Some(out);
                 }
                 r
             } else {
                 let mut r = build_receipt(outcomes);
-                if let Some(out) = tracker_outcome {
+                if let Some(out) = keyless_outcome {
                     r.action_key = None;
                     r.action_outcome = Some(out);
                 } else if let Some((key, out)) = action {

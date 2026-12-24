@@ -113,6 +113,10 @@ pub fn brain_call_keys_manifest() -> Value {
 /// The note a `git_action` the staged-secret guard stopped carries: the contract's outcome
 /// (`docs/spec/REPO-HYGIENE-CONTRACT.md`), never a name.
 const BLOCKED_SECRET: &str = "blocked-secret";
+/// A `commit` stage found nothing the run's branch does not already have.
+const NOTHING_TO_COMMIT: &str = "git_action.nothing_to_commit";
+const COMMIT_ACTION: &str = "agent-action:implement-task";
+const COMMIT_TITLE: &str = "Commit the changes in this worktree?";
 use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
 use tamma_providers::ProviderHub;
 use zeroize::Zeroizing;
@@ -1792,11 +1796,7 @@ Return a JSON object with:
         if w.cloud_checkout_tree(wf).as_deref() != Some(checked.as_str()) {
             return Err(failed("the worktree changed after its checks"));
         }
-        if !self.allowed(
-            ctx,
-            "agent-action:implement-task",
-            "Commit the changes in this worktree?",
-        ) {
+        if !self.allowed(ctx, COMMIT_ACTION, COMMIT_TITLE) {
             return Err(Box::new(CallOutcome {
                 action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
                 ..CallOutcome::blocked("governance.denied")
@@ -1818,6 +1818,57 @@ Return a JSON object with:
             Err(e) => {
                 tracing::warn!(error = %e, "could not commit the checked work");
                 Err(Box::new(CallOutcome::failed("git_action.failed")))
+            }
+        }
+    }
+
+    /// A stage whose own call is `commit`. It reports what git holds:
+    /// * `done`: the run's branch is at a commit of what the worktree holds. A restart between
+    ///   the commit and its report finds that commit: no second one, and nobody is asked again.
+    /// * `denied`: the person or the rules refused; nothing was committed.
+    /// * [`NOTHING_TO_COMMIT`], with no outcome: the branch already has everything. The cell
+    ///   has no outcome for it, so it is not reported as one of the others.
+    /// * `failed`, or `blocked` for a secret file, with no outcome: nothing was committed.
+    fn commit_step(
+        &self,
+        ctx: &StepContext<'_>,
+        w: &Workflows,
+        wf: &WorkflowRow,
+        turn: &str,
+        delivery: &mut Delivery,
+    ) -> CallOutcome {
+        use tamma_brain_client::protocol::ActionOutcome;
+        if !w.cloud_commit_made(wf, turn) {
+            let cancelled = || ctx.cancel.is_cancelled();
+            match w.authorize_cloud_action(Some(wf), COMMIT_ACTION, COMMIT_TITLE, cancelled) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return CallOutcome {
+                        action_outcome: Some(ActionOutcome::Denied),
+                        ..CallOutcome::blocked("governance.denied")
+                    }
+                }
+                // Nobody refused: the question could not be asked.
+                Err(e) => return commit_failed(&e),
+            }
+        }
+        if !self.ensure_worktree(ctx) {
+            return CallOutcome::failed("git_action.failed");
+        }
+        match w.cloud_commit_step(wf, turn) {
+            Ok(Some(change)) => {
+                delivery.invalidate_verification();
+                delivery.change = Some(change);
+                CallOutcome {
+                    action_outcome: Some(ActionOutcome::Done),
+                    ..CallOutcome::default()
+                }
+            }
+            Ok(None) => CallOutcome::failed(NOTHING_TO_COMMIT),
+            Err(e) => {
+                delivery.invalidate_verification();
+                delivery.change = None;
+                commit_failed(&e)
             }
         }
     }
@@ -1875,17 +1926,14 @@ Return a JSON object with:
                         || ctx.cancel.is_cancelled(),
                     ),
                 );
-            } else if self.allowed(
-                ctx,
-                "agent-action:implement-task",
-                "Commit the changes in this worktree?",
-            ) && self.ensure_worktree(ctx)
-            {
+            }
+            let turn = format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq);
+            if commits_as_its_own_call(ctx.directive) {
+                return self.commit_step(ctx, &w, wf, &turn, delivery);
+            }
+            if self.allowed(ctx, COMMIT_ACTION, COMMIT_TITLE) && self.ensure_worktree(ctx) {
                 delivery.invalidate_verification();
-                let committed = w.cloud_commit(
-                    wf,
-                    &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
-                );
+                let committed = w.cloud_commit(wf, &turn);
                 // A secret file in what the commit records: nothing is committed, and Brain
                 // reads the contract's `blocked-secret`.
                 if committed.as_ref().is_err_and(|e| e.is_blocked_secret()) {
@@ -4087,6 +4135,27 @@ fn sanitize_id(s: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || "-_.:".contains(*c))
         .take(64)
         .collect()
+}
+
+/// Whether the flow asks for the commit itself (a stage's own `call`, or one of its
+/// `after_calls`), and not for a model's turn that Tamma commits as part of the same step.
+fn commits_as_its_own_call(d: &tamma_brain_client::protocol::StepDirective) -> bool {
+    let has = |wanted: fn(&ExactCall) -> bool| d.exact_calls.iter().any(wanted);
+    has(|c| matches!(c, ExactCall::GitAction { action_key, .. } if action_key == "commit"))
+        && (d.after_calls.unwrap_or(0) > 0 || !has(|c| matches!(c, ExactCall::ProviderTurn { .. })))
+}
+
+/// A `commit` stage that committed nothing because something went wrong. Stopping sends no
+/// receipt: the step runs again after the restart.
+fn commit_failed(e: &tamma_workflows::WorkflowError) -> CallOutcome {
+    if e.is_blocked_secret() {
+        return CallOutcome::blocked(BLOCKED_SECRET);
+    }
+    if e.stable_code() == Some(tamma_workflows::ports::DAEMON_STOPPING) {
+        return CallOutcome::failed(tamma_brain_client::STOPPING);
+    }
+    tracing::warn!(error = %e, "could not commit the run's work");
+    CallOutcome::failed("git_action.failed")
 }
 
 /// A check the machine-load gate did not let run (#959). It did not run, so it did not fail:
@@ -8985,6 +9054,7 @@ mod tests {
     }
 
     mod check_results;
+    mod commit_step;
     mod engine9_fill_open_wait;
     mod file_issue_run;
     mod full_cycle_tools;
