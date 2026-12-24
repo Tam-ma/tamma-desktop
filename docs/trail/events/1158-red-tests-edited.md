@@ -14,7 +14,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 - The floors ran only on a turn that changed the worktree, so a retry that changed nothing passed, and the run completed with the weakened test.
 - Now:
   - every editing turn runs the existing-test guard against the pre-run baseline;
-  - a refused edit is put back, as the native path already did, after a copy of it is kept in git;
+  - a refused edit is put back, as the native path already did, after a copy of it is kept in git. A file that holds product code beside its tests is named and left as it is, and stays refused until its tests are as they were, so the run's product change in it is never lost;
   - `verify_gate` runs the same guard before it reuses a cached pass.
 - The same hole held for `new_tests_pass_on_base`: a retry that changed nothing passed, and verify never ran the new tests on the base.
   - Now `verify_gate` also runs the tests the run added since it started on the base, before the cache.
@@ -39,6 +39,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
   - The `no_base_commit` stop is a stop made on this computer, so a resume no longer calls such a run out of step with Tamma AI.
 
 ## What we learned
+- Putting a whole file back to undo a test edit also undoes the product code beside the test. Restore only what the refusal is about, or leave the file and keep refusing.
 - A floor that runs only when the worktree changed misses what an earlier step left behind. A refusal that doesn't put the change back must be checked again on the next turn.
 - The native and flow paths had different floors for the same rule. When one path gets a guard, check the other.
 - The flow path has no way to approve an edit to an existing test. That approval belongs in the flow (#1149's `refusal_routes`), not in code.
@@ -51,7 +52,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 ## Open
 - Runs on Tamma AI are not covered: #1176.
 - The staged and one-session paths list what changed from `git status`, so a weakened test that is already committed is not seen there: #1177.
-- A flow run compares with its base commit, so if the person merges main into the worktree by hand mid-run, other people's changes to existing tests are refused and put back (a copy of each is kept in git first). No run on this computer syncs mid-run on its own: `sync_branch` runs only in Tamma AI delivery. #1177 fixes this with the synced base #1176 records (`effective_base`).
+- A flow run compares with its base commit, so if the person merges main into the worktree by hand mid-run, or `worktree.integrate` or `thread.merge_back` brings other commits into a running run's checkout, other people's changes to existing tests are refused and put back (a copy of each is kept in git first). No run on this computer syncs mid-run on its own: `sync_branch` runs only in Tamma AI delivery. #1177 fixes this with the synced base #1176 records (`effective_base`).
 - `approve_red_edit` followed by a `verify_gate` on Tamma AI has no test of its own; it records its approval the same way red_review does, which is tested.
 - A review step that wrote a test is not put back by the post-turn floor (`ReadOnlyMutated`). The later `verify_gate` refuses and restores it.
 - The snapshot's copies are unreferenced git objects. A `git gc --prune=now` mid-run would leave every check `floor_unavailable`.

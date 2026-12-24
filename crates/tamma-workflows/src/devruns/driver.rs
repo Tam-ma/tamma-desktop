@@ -3010,8 +3010,8 @@ impl Workflows {
                 } else {
                     let put_back =
                         match self.restore_with_copies(row, git, root, base_ref, facts, &files)? {
-                            Some(_) => "Tamma put them back as they were before the run.",
-                            None => COPY_FAILED,
+                            Some(p) => p.note(),
+                            None => format!("{COPY_FAILED}."),
                         };
                     Some((
                         coding::RED_TESTS_EDITED,
@@ -4565,15 +4565,14 @@ impl Workflows {
                     Some(base) => {
                         self.restore_with_copies(row, git.as_ref(), &root, base, &facts, &files)?
                     }
-                    None => Some(Vec::new()),
+                    None => Some(PutBack::default()),
                 };
                 let note = match restored {
                     None => format!("{detail}. {COPY_FAILED}."),
-                    Some(r) if r.is_empty() => detail,
-                    Some(r) => format!(
-                        "{detail}. Tamma put {} back as it was before the run.",
-                        r.join(", ")
-                    ),
+                    Some(p) => match p.note() {
+                        n if n.is_empty() => detail,
+                        n => format!("{detail}. {n}"),
+                    },
                 };
                 facts.notes = Some(clip(&note, coding::MAX_NOTES_CHARS));
                 // A refusal, not a measured failure: tamma#873's code for edited tests, and
@@ -5741,8 +5740,11 @@ impl Workflows {
 
     /// Puts `files` back as they were before the run, keeping a copy of each in git first and
     /// saying where in this computer's thread ([`Self::note_copies`]): an edit put back may be
-    /// the person's, made in the same checkout while the run waited. `None` when a copy could
-    /// not be kept: then nothing is put back.
+    /// the person's, made in the same checkout while the run waited. A file that holds product
+    /// code beside its tests is left as it is ([`holds_product_code`]): putting it back whole
+    /// would take the run's product change with it, and the refusal stands on every later turn
+    /// and at verify until its tests are as they were. `None` when a copy could not be kept:
+    /// then nothing is put back.
     fn restore_with_copies(
         &self,
         row: &DevRunRow,
@@ -5751,22 +5753,25 @@ impl Workflows {
         base_ref: &str,
         facts: &Facts,
         files: &[String],
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<PutBack>> {
+        let (left, whole): (Vec<String>, Vec<String>) =
+            files.iter().cloned().partition(|p| holds_product_code(root, p));
         if let Some(g) = git {
-            let (copies, incomplete) = tracked_guard::snapshot_baseline_files(g, root, files);
+            let (copies, incomplete) = tracked_guard::snapshot_baseline_files(g, root, &whole);
             if incomplete {
                 return Ok(None);
             }
             self.note_copies(row, &copies)?;
         }
-        Ok(Some(tracked_guard::restore_paths_from_baseline(
+        let restored = tracked_guard::restore_paths_from_baseline(
             git,
             root,
             base_ref,
             &facts.base_tracked_snapshot,
             facts.base_tracked_snapshot_incomplete,
-            files,
-        )))
+            &whole,
+        );
+        Ok(Some(PutBack { restored, left }))
     }
 
     /// Tells the person, in this computer's thread only, where the copies of the files a
@@ -11594,6 +11599,42 @@ fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mu
         }
     }
     facts.pre_run_recorded = true;
+}
+
+/// What a restore after a refusal did ([`Workflows::restore_with_copies`]).
+#[derive(Default)]
+struct PutBack {
+    /// Put back as they were before the run.
+    restored: Vec<String>,
+    /// Left as they are: they hold product code beside their tests.
+    left: Vec<String>,
+}
+
+impl PutBack {
+    /// What the refusal's note says about it: names only, no content.
+    fn note(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.restored.is_empty() {
+            parts.push(format!(
+                "Tamma put {} back as it was before the run.",
+                self.restored.join(", ")
+            ));
+        }
+        if !self.left.is_empty() {
+            parts.push(format!(
+                "Tamma left {} as it is, since it holds product code too: put its tests back as they were before the run, or the step stays refused.",
+                self.left.join(", ")
+            ));
+        }
+        parts.join(" ")
+    }
+}
+
+/// Whether `path`, now, holds product code beside its tests: a source file that is not a test
+/// path whose test part ([`trusted::test_part`]) is not the whole file.
+fn holds_product_code(root: &Path, path: &str) -> bool {
+    !trusted::is_test_path(path)
+        && std::fs::read(root.join(path)).is_ok_and(|b| trusted::test_part(path, &b) != b)
 }
 
 /// `files` less red's guarded tests when they are as the native path accepted them: red's own
