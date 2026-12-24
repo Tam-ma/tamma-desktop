@@ -173,44 +173,44 @@ pub fn format_unavailable_reads_stages(reads_stages: &[String]) -> String {
     out
 }
 
-/// Drops superseded attempts (older entries for a `(run_id, stage_id)` that already has a newer
-/// entry) first, then oldest unique entries if still over [`MAX_STEPS`]. Returns the evicted
+/// Drops superseded attempts (older entries for a run, stage and role that already has a newer
+/// one) first, then the oldest entries if still over [`MAX_STEPS`]. An app call's output does not
+/// supersede the model turn's of the same stage. An output a kept lock names stays, whatever its
+/// age: a `match` step or a gate still needs it. So does the newest, which was just saved. The
+/// rows can then be more than [`MAX_STEPS`], by at most the locked ones. Returns the evicted
 /// `(run_id, stage_id)` pairs that no longer have any kept copy.
-fn evict_excess(steps: &mut Vec<KeptStep>) -> Vec<(String, String)> {
-    if steps.len() <= MAX_STEPS {
+fn evict_excess(steps: &mut Vec<KeptStep>, locks: &[HashLock]) -> Vec<(String, String)> {
+    let extra = steps.len().saturating_sub(MAX_STEPS);
+    if extra == 0 {
         return Vec::new();
     }
-    // Pass 1: evict superseded attempts from oldest to newest while keeping the newest attempt
-    // of every `(run_id, stage_id)` pair intact.
-    let mut latest_idx: std::collections::BTreeMap<(String, String), usize> =
-        std::collections::BTreeMap::new();
-    for (idx, s) in steps.iter().enumerate() {
-        latest_idx.insert((s.run_id.clone(), s.stage_id.clone()), idx);
-    }
-    let mut drop_count = steps.len() - MAX_STEPS;
-    let mut kept_after_pass1 = Vec::with_capacity(steps.len());
-    for (idx, s) in steps.drain(..).enumerate() {
-        let is_latest = latest_idx
-            .get(&(s.run_id.clone(), s.stage_id.clone()))
-            .is_some_and(|&last| last == idx);
-        if drop_count > 0 && !is_latest {
-            drop_count -= 1;
-            continue;
-        }
-        kept_after_pass1.push(s);
-    }
-    *steps = kept_after_pass1;
-
-    // Pass 2: if still over `MAX_STEPS`, evict oldest surviving entries and record tombstones.
+    let superseded = |i: usize| {
+        let s = &steps[i];
+        steps[i + 1..]
+            .iter()
+            .any(|l| l.run_id == s.run_id && l.stage_id == s.stage_id && l.role == s.role)
+    };
+    let last = steps.len() - 1;
+    let (first, then): (Vec<usize>, Vec<usize>) = (0..last)
+        .filter(|&i| !locks.iter().any(|l| l.row.is(&l.run_id, &steps[i])))
+        .partition(|&i| superseded(i));
+    let drop: std::collections::BTreeSet<usize> =
+        first.into_iter().chain(then).take(extra).collect();
     let mut evicted = Vec::new();
-    if steps.len() > MAX_STEPS {
-        let extra = steps.len() - MAX_STEPS;
-        for s in steps.drain(..extra) {
-            if !s.run_id.is_empty() {
-                evicted.push((s.run_id, s.stage_id));
-            }
+    let mut index = 0;
+    steps.retain(|s| {
+        let dropped = drop.contains(&index);
+        index += 1;
+        if dropped && !s.run_id.is_empty() {
+            evicted.push((s.run_id.clone(), s.stage_id.clone()));
         }
-    }
+        !dropped
+    });
+    evicted.retain(|(run, stage)| {
+        !steps
+            .iter()
+            .any(|s| s.run_id == *run && s.stage_id == *stage)
+    });
     evicted
 }
 
@@ -316,7 +316,7 @@ impl Workflows {
                 truncated,
                 sha256,
             });
-            let evicted = evict_excess(&mut steps);
+            let evicted = evict_excess(&mut steps, &hash_locks(tx, &wf.workflow_id)?);
             let mut tombstones: std::collections::BTreeMap<String, Vec<String>> =
                 inputs::kept(tx, EVICTED_SCOPE, &wf.workflow_id)?
                     .and_then(|v| serde_json::from_value(v).ok())
@@ -1140,11 +1140,11 @@ mod plan_binding_tests {
         w.keep_cloud_output(&wf, "old", "planner", "first", 1, "plan")
             .unwrap();
         w.keep_hash_lock(&wf, "old", "proposal", &first).unwrap();
-        // Later runs' outputs evict the old run's output: its lock can match nothing.
-        for n in 0..MAX_STEPS as u32 {
-            w.keep_cloud_output(&wf, "new", "planner", &format!("s{n}"), n, "x")
-                .unwrap();
-        }
+        // The old run's output is gone (no eviction does this): its lock can match nothing.
+        w.tx(|tx| inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::json!([])))
+            .unwrap();
+        w.keep_cloud_output(&wf, "new", "planner", "s0", 0, "x")
+            .unwrap();
         let last = row("s0", 0, "planner");
         w.keep_hash_lock(&wf, "new", "h", &last).unwrap();
         assert_eq!(
@@ -1155,6 +1155,74 @@ mod plan_binding_tests {
             w.hash_lock(&wf.workflow_id, "new", "h").unwrap(),
             Some(last)
         );
+    }
+
+    /// A verify gate's `app` output of the same stage does not make the turn's look superseded,
+    /// and a locked output stays however many outputs come after it.
+    #[test]
+    fn a_locked_output_is_never_evicted() {
+        let (_dir, w, wf) = test_workflows();
+        let draft = row("draft", 1, "planner");
+        let keep = |role: &str, stage: &str, seq: u32| {
+            w.keep_cloud_output(&wf, "run", role, stage, seq, "text")
+                .unwrap();
+        };
+        let kept = |r: &StepRow| {
+            w.cloud_step_output_by_row(&wf.workflow_id, "run", r)
+                .unwrap()
+                .is_some()
+        };
+        keep("planner", "draft", 1);
+        keep(APP_ROLE, "draft", 1);
+        keep("planner", "unlocked", 2);
+        w.keep_hash_lock(&wf, "run", "proposal", &draft).unwrap();
+        let checks = row("draft", 1, APP_ROLE);
+        for n in 0..2 * MAX_STEPS as u32 {
+            keep("implementer", &format!("s{n}"), 10 + n);
+            // The oldest that is neither locked nor superseded goes first.
+            if n as usize == MAX_STEPS - 4 {
+                assert!(kept(&checks) && kept(&row("unlocked", 2, "planner")));
+            }
+        }
+        assert!(kept(&draft), "the locked output stays");
+        assert!(!kept(&checks) && !kept(&row("unlocked", 2, "planner")));
+        assert_eq!(w.cloud_outputs(&wf.workflow_id).unwrap().len(), MAX_STEPS);
+        assert_eq!(
+            w.hash_lock(&wf.workflow_id, "run", "proposal").unwrap(),
+            Some(draft.clone())
+        );
+        // Its stage still has a kept output, so nothing says that it was evicted.
+        let evicted = w.cloud_evicted(&wf.workflow_id).unwrap();
+        assert!(evicted["run"].iter().any(|s| s == "unlocked"));
+        assert!(evicted["run"].iter().all(|s| s != "draft"));
+
+        // A later lock of that name frees the earlier output.
+        let redraft = row("draft", 200, "planner");
+        keep("planner", "draft", 200);
+        w.keep_hash_lock(&wf, "run", "proposal", &redraft).unwrap();
+        keep("implementer", "last", 201);
+        assert!(!kept(&draft) && kept(&redraft));
+    }
+
+    /// With every kept output locked, the one just saved stays too.
+    #[test]
+    fn the_newest_output_is_kept_when_all_others_are_locked() {
+        let (_dir, w, wf) = test_workflows();
+        for n in 0..=MAX_STEPS as u32 {
+            let r = row(&format!("s{n}"), n, "planner");
+            w.keep_cloud_output(&wf, "run", "planner", &r.stage_id, n, "text")
+                .unwrap();
+            w.keep_hash_lock(&wf, "run", &format!("h{n}"), &r).unwrap();
+        }
+        let kept = w.cloud_outputs(&wf.workflow_id).unwrap();
+        assert_eq!(kept.len(), MAX_STEPS + 1);
+        w.keep_cloud_output(&wf, "run", "planner", "next", 99, "text")
+            .unwrap();
+        let next = row("next", 99, "planner");
+        assert!(w
+            .cloud_step_output_by_row(&wf.workflow_id, "run", &next)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
