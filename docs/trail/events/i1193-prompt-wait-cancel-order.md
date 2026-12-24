@@ -2,7 +2,7 @@
 schema: 1
 kind: incident
 issue: 1193
-title: A coding child stopped while it waits for prompts ends cancelled, not "tries again"
+title: A coding child stopped with its cycle ends the cycle cancelled, not "tries again" or failed
 date: 2026-12-24
 session: 641923f6-31cd-4ade-99f2-b4027a8ada5a
 agent: claude-code
@@ -26,8 +26,21 @@ itself and reads the row once rung (`drive_inline` is used only by `devrun_run_c
 Forgetting first is the safer order there: no prompts that come during the cancel can kick a
 drive.
 
+The wrong error marked the cycle as failed too. The child's `Protocol` error went up through the
+parent's `drive_inner`, and `drive` recorded the cycle `failed` in `brain_runs` instead of
+`cancelled`, with the child left `running` until the next start marked it `interrupted`. The same
+happened before #1124 when the cycle was cancelled after it spawned a child and before the
+child's row existed, or when the child's approval was refused because of the cancel. Now a
+child that ends with an error while its cycle's cancel is set reports
+`BrainClientError::Cancelled` (`brain_exec.rs`), and its own code is logged. The tammad test
+cancels the cycle from the coding backend's lookup, which comes after the approval and before
+the row, so the cancel lands there every time.
+
 ## What we learned
 - When one thread wakes another, record the state the woken one reads before ringing it. If the
   ring comes first, the woken thread can read the old state.
+- Map an error from a part that stopped because its caller was cancelled to the caller's cancel,
+  not to a failure. Log the part's own code, so a real error that came with the cancel still
+  shows.
 - A timing race needs a test that forces the bad order. Hold the waking thread just after the
   ring, in a test hook, until the woken one has answered. Then the old order fails every time.
