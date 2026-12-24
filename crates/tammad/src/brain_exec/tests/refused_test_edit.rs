@@ -179,6 +179,35 @@ impl Run {
         )
     }
 
+    /// A sync that succeeds. One that stops also says `changed: false`, so its status and note
+    /// come first, and what it told this computer is shown.
+    #[track_caller]
+    fn sync_done(&self) -> CallOutcome {
+        let out = self.git_action("sync");
+        assert_eq!(
+            status_and_note(&out),
+            DONE,
+            "changed: {:?}, detail: {:?}",
+            out.changed,
+            out.local_detail
+        );
+        out
+    }
+
+    /// [`Self::sync_done`] that did, or did not, change what the run is verified against.
+    #[track_caller]
+    fn sync(&self, changed: bool) -> CallOutcome {
+        let out = self.sync_done();
+        assert_eq!(
+            out.changed,
+            Some(changed),
+            "{:?}, detail: {:?}",
+            status_and_note(&out),
+            out.local_detail
+        );
+        out
+    }
+
     fn verify(&self) -> CallOutcome {
         self.step(
             "verify",
@@ -275,7 +304,7 @@ async fn a_refused_test_edit_committed_then_synced_never_passes_verify() {
     let r = run().await;
     r.refused_edit();
     r.git_action("commit");
-    r.git_action("sync");
+    r.sync_done();
     r.write_step(|_| {});
     r.git_action("commit");
     let verify = r.verify();
@@ -548,11 +577,7 @@ async fn a_test_change_from_a_sync_is_accepted_and_the_runs_own_edit_of_it_is_no
     assert_eq!(status_and_note(&r.git_action("commit")), DONE);
     std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "upstream"]);
-    let sync = r.git_action("sync");
-    assert_eq!(
-        (sync.status, sync.changed),
-        (CallStatus::Succeeded, Some(true))
-    );
+    r.sync(true);
     assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
     assert_eq!(status_and_note(&r.verify()), DONE);
     // The synced base is on disk, not in this executor.
@@ -586,12 +611,8 @@ async fn a_base_the_agent_merges_by_itself_is_refused_and_not_undone() {
     assert!(told.is_some_and(|note| note.contains("Leave them as they are")));
     assert_eq!(status_and_note(&r.verify()), REFUSED);
 
-    let sync = r.git_action("sync");
-    assert_eq!(
-        (sync.status, sync.changed),
-        (CallStatus::Succeeded, Some(true)),
-        "nothing to merge, and another base to verify against"
-    );
+    // Nothing to merge, and another base to verify against.
+    r.sync(true);
     assert_eq!(status_and_note(&r.edits_app()), DONE);
     assert_eq!(status_and_note(&r.git_action("commit")), DONE);
     assert_eq!(r.delivered_test(), UPSTREAM_TEST);
@@ -622,7 +643,7 @@ async fn a_sync_an_older_version_did_not_record_is_never_undone() {
     assert_eq!(r.test_on_disk(), WEAKENED_TEST);
 
     git(&r.wt, &["checkout", "-q", "HEAD", "--", TEST_FILE]);
-    assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+    r.sync_done();
     assert_eq!(status_and_note(&r.write_step(|_| {})), DONE);
 }
 
@@ -674,7 +695,7 @@ async fn the_older_version_of_a_test_the_base_branch_changed_is_refused() {
             }
             agent_commits(wt);
         });
-        assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+        r.sync_done();
         assert_eq!(status_and_note(&r.edits_app()), DONE);
         assert_eq!(status_and_note(&r.verify()), DONE);
     }
@@ -716,12 +737,7 @@ async fn a_test_only_a_newer_base_commit_has_is_guarded() {
         assert_eq!(status_and_note(&r.verify()), REFUSED, "{what}");
         assert_eq!(status_and_note(&r.git_action("commit")), REFUSED, "{what}");
         if synced {
-            let sync = r.git_action("sync");
-            assert_eq!(
-                (sync.status, sync.changed),
-                (CallStatus::Succeeded, Some(true)),
-                "{what}"
-            );
+            r.sync(true);
             // Recorded now, so this one goes back.
             assert_eq!(status_and_note(&r.verify()), REFUSED, "{what}");
             let on_disk = std::fs::read_to_string(r.wt.join(NEW_TEST)).unwrap();
@@ -750,11 +766,11 @@ async fn a_sync_that_only_moves_the_base_ends_the_earlier_verification() {
     assert_eq!(status_and_note(&r.verify()), DONE);
     assert!(verified());
     let head = git(&r.wt, &["rev-parse", "main"]);
-    assert_eq!(r.git_action("sync").changed, Some(true));
+    r.sync(true);
     assert!(!verified());
     git(&r.wt, &["merge-base", "--is-ancestor", head.trim(), "HEAD"]);
     assert_eq!(status_and_note(&r.verify()), DONE);
-    assert_eq!(r.git_action("sync").changed, Some(false));
+    r.sync(false);
     assert!(verified());
 }
 
@@ -767,7 +783,7 @@ async fn a_base_that_parted_and_conflicts_names_the_way_on() {
     std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
     // The remote's version becomes the base, then the agent takes the person's.
-    assert_eq!(r.git_action("sync").changed, Some(true));
+    r.sync(true);
     let out = r.write_step(|wt| {
         git(wt, &["merge", "-q", "-X", "theirs", "--no-edit", "main"]);
     });
@@ -786,7 +802,7 @@ async fn a_base_that_parted_and_conflicts_names_the_way_on() {
         &["merge", "-q", "-X", "ours", "--no-edit", "origin/main"],
     );
     git(&r.repo, &["push", "-q", "origin", "main"]);
-    assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+    r.sync_done();
     assert_eq!(status_and_note(&r.edits_app()), DONE);
     assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
 }
@@ -810,16 +826,20 @@ impl Run {
     fn push_file(&self, remote: &Path, path: &str, text: &str) {
         let clone = tempfile::tempdir().unwrap();
         let url = remote.to_string_lossy().into_owned();
-        git(clone.path(), &["clone", "-q", &url, "."]);
+        // From the clone on: set after it, a machine's own `core.autocrlf=true` has already
+        // written CRLF files, and `commit -a` records every one of them as changed.
+        let lf = "core.autocrlf=false";
+        git(clone.path(), &["clone", "-q", "-c", lf, &url, "."]);
         for (key, value) in [
             ("user.name", "Upstream"),
             ("user.email", "upstream@example.invalid"),
-            ("core.autocrlf", "false"),
         ] {
             git(clone.path(), &["config", key, value]);
         }
         std::fs::write(clone.path().join(path), text).unwrap();
         git(clone.path(), &["commit", "-q", "-a", "-m", "upstream"]);
+        let changed = git(clone.path(), &["diff", "--name-only", "HEAD~1", "HEAD"]);
+        assert_eq!(changed.trim(), path, "the upstream commit changes one file");
         git(clone.path(), &["push", "-q", "origin", "main"]);
     }
 
@@ -872,15 +892,13 @@ async fn an_unpushed_commit_stays_out_of_a_run_that_lands_on_the_remote() {
     let (r, _remote) = run_landing_on_the_remote().await;
     std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
-    let sync = r.git_action("sync");
-    assert_eq!(status_and_note(&sync), DONE);
-    assert_eq!((sync.changed, sync.local_detail), (Some(false), None));
+    assert_eq!(r.sync(false).local_detail, None);
     assert_eq!(r.test_on_disk(), BASE_TEST);
     assert_eq!(status_and_note(&r.edits_app()), DONE);
     assert_eq!(status_and_note(&r.verify()), DONE);
 
     git(&r.repo, &["push", "-q", "origin", "main"]);
-    assert_eq!(r.git_action("sync").changed, Some(true));
+    r.sync(true);
     assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
     assert_eq!(status_and_note(&r.edits_app()), DONE);
     assert_eq!(status_and_note(&r.verify()), DONE);
@@ -895,18 +913,18 @@ async fn a_failed_fetch_brings_nothing_into_a_run_that_lands_on_the_remote() {
     git(&r.repo, &["fetch", "-q", "origin"]);
     let gone = remote.path().with_extension("gone");
     std::fs::rename(remote.path(), &gone).unwrap();
-    let sync = r.git_action("sync");
-    assert_eq!(status_and_note(&sync), DONE);
-    assert_eq!(sync.changed, Some(false));
-    assert!(sync
-        .local_detail
-        .is_some_and(|d| d.contains("could not be fetched")));
+    let told = r.sync(false).local_detail;
+    assert!(
+        told.as_deref()
+            .is_some_and(|d| d.contains("could not be fetched")),
+        "{told:?}"
+    );
     assert_eq!(r.test_on_disk(), BASE_TEST);
     assert_eq!(status_and_note(&r.edits_app()), DONE);
     assert_eq!(status_and_note(&r.verify()), DONE);
 
     std::fs::rename(&gone, remote.path()).unwrap();
-    assert_eq!(r.git_action("sync").changed, Some(true));
+    r.sync(true);
     assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
     assert_eq!(status_and_note(&r.edits_app()), DONE);
 }
@@ -919,9 +937,7 @@ async fn a_local_test_change_comes_in_and_the_run_lands_locally() {
     let (r, _remote) = run_with_remote(&[]).await;
     std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
-    let sync = r.git_action("sync");
-    assert_eq!(status_and_note(&sync), DONE);
-    assert_eq!(sync.changed, Some(true));
+    r.sync(true);
     assert_eq!(status_and_note(&r.edits_app()), DONE);
     assert_eq!(status_and_note(&r.git_action("commit")), DONE);
     assert_eq!(status_and_note(&r.verify()), DONE);
@@ -975,11 +991,7 @@ async fn a_test_change_from_the_remote_is_accepted_once_tamma_synced() {
             assert_eq!(status_and_note(&out), REFUSED);
             assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
         }
-        let sync = r.git_action("sync");
-        assert_eq!(
-            (sync.status, sync.changed),
-            (CallStatus::Succeeded, Some(true))
-        );
+        r.sync(true);
         assert_eq!(status_and_note(&r.edits_app()), DONE);
         r.refused_edit();
         assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
@@ -999,7 +1011,7 @@ async fn moving_the_local_base_branch_does_not_make_a_base() {
         git(wt, &["update-ref", "refs/heads/main", "HEAD"]);
     });
     assert_eq!(status_and_note(&out), REFUSED);
-    assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+    r.sync_done();
     assert_eq!(status_and_note(&r.write_step(|_| {})), REFUSED);
     r.git_action("commit");
     let verify = r.verify();
@@ -1322,7 +1334,7 @@ async fn an_approval_ends_when_a_sync_changes_the_test() {
     std::fs::write(r.wt.join(TEST_FILE), BASE_TEST).unwrap();
     std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "upstream"]);
-    assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+    r.sync_done();
     assert_eq!(status_and_note(&r.write_step(approved)), REFUSED);
     assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
 }
@@ -1473,7 +1485,7 @@ async fn a_review_after_a_sync_that_only_moves_the_base_shows_the_runs_own_work(
             assert_eq!(status_and_note(&r.git_action("commit")), DONE);
         }
         let before = head(&r);
-        assert_eq!(r.git_action("sync").changed, Some(true));
+        r.sync(true);
         if committed_first {
             let (before, after) = (before.unwrap(), head(&r).unwrap());
             assert_eq!(before["head"], after["head"]);
@@ -1512,7 +1524,7 @@ async fn inline_tests_only_a_parted_commit_has_are_guarded() {
     r.push_file(remote.path(), "lib.rs", &base_side);
     std::fs::write(r.repo.join("lib.rs"), format!("{CODE}{TESTS}")).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
-    assert_eq!(r.git_action("sync").changed, Some(true));
+    r.sync(true);
     let merged = r.write_step(|wt| {
         git(wt, &["merge", "-q", "--no-edit", "main"]);
     });

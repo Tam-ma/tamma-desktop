@@ -9,7 +9,7 @@ agent: claude-code
 ---
 
 ## What happened
-Fixes #1176 for 0.1.72, stacked on #1158.
+Fixes #1176, first in 0.1.73, stacked on #1158.
 - On a Tamma AI run, Desktop refused a weakened test but left it in the worktree. The next steps committed it and verify passed on it.
 - The guard's base was `HEAD`. An agent that weakened a test and committed it in the same turn was never refused at all.
 - The tests alone, before the fix, showed 5 failures and a passing control.
@@ -35,6 +35,8 @@ Fixes #1176 for 0.1.72, stacked on #1158.
 - An approval says only what its review saw: the change from where that coding run started. A weakening already there, committed or just left on disk, is in no diff the reviewer reads, so an approval counts only when that start was the compared version or an earlier version that counts. The start is the file as the run found it on disk, not as its base commit has it.
 - A merge-base check between a commit and something that descends from it always passes: the merge-base is that commit.
 - A sync that only moves the base must move the recorded change's base too, or the review reads the base branch's commits as the run's work.
+- A test clone needs `core.autocrlf=false` on the `git clone` itself. Set after it, a Windows runner's `core.autocrlf=true` has already written CRLF files, `commit -a` records them all as changed, and a later merge refuses over the run's own edit. `GIT_CONFIG_SYSTEM` pointing at a file with `autocrlf = true` shows this on any computer.
+- A sync that stops (a conflict, a refused merge) also reports `changed: false`. A test that checks only `changed` hides why: check the status and note first, and print the detail.
 - The servers act on a receipt's status, not its note. A `blocked` step asks the person only on current-protocol runs; v1 runs, child runs and older catalog flows end or undo instead.
 
 ## Open
