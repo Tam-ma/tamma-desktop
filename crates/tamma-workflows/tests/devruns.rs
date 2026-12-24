@@ -17185,6 +17185,58 @@ fn a_coding_child_started_during_the_download_waits_with_its_cycle_then_goes_on(
     assert_eq!(f.agent.calls()[0].stage, "design");
 }
 
+/// Tamma stops a coding child while it waits for prompts. The child's caller, rung as the wait
+/// is forgotten, reads the run as cancelled: the cycle is told the child ended cancelled, never
+/// that it stopped short (`DEVRUN.CHILD.STOPPED`, "Tamma tries again"). The stop is held just
+/// after the wait is forgotten until the caller has answered, so the caller always reads the
+/// run before anything after that point (#1193).
+#[test]
+fn a_child_stopped_while_it_waits_for_prompts_ends_cancelled_whatever_the_order() {
+    use std::sync::mpsc;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install_without_index(&wf, &[]);
+    script_coding_design_red(&f.agent);
+    let child = spawned_child(&f, &brains[1], "run-1-coding-2");
+    let (answered, held) = mpsc::channel::<()>();
+    let held = Mutex::new(Some(held));
+    let id = Arc::new(Mutex::new(String::new()));
+    let hook_id = id.clone();
+    wf.on_held_start_for_tests(Arc::new(move |point: &str, run: &str| {
+        if point == "wait_forgotten" && *hook_id.lock().unwrap() == run {
+            if let Some(held) = held.lock().unwrap().take() {
+                held.recv().unwrap();
+            }
+        }
+    }));
+    std::thread::scope(|s| {
+        let ran = s.spawn(|| wf.devrun_run_child(child, &|| false));
+        wait_until("the child waits for its prompts", || wf.waits_for_prompts());
+        let run_id = child_run(&wf, "run-1-coding-2")["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        *id.lock().unwrap() = run_id.clone();
+        let wf = &wf;
+        let stop = s.spawn(move || wf.devrun_stop(&run_id));
+        // The stop is let go before anything is unwrapped: a child that panicked fails the
+        // test instead of leaving the stop held for ever.
+        let ran = ran.join();
+        answered.send(()).unwrap();
+        let ran = ran.unwrap();
+        stop.join().unwrap().unwrap();
+        let (status, _) = ran.expect("the child ended, not stopped short");
+        assert_eq!(status, "cancelled");
+    });
+    assert!(!wf.waits_for_prompts());
+    store.index_came(&wf);
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert!(f.agent.calls().is_empty(), "no turn ran");
+    assert_eq!(child_run(&wf, "run-1-coding-2")["status"], "cancelled");
+}
+
 /// The cycle stops while its coding child waits for prompts (its own stop, or Tamma stopping
 /// the child): the child ends cancelled, its wait forgotten, and nothing is left to drive when
 /// the prompts come.
