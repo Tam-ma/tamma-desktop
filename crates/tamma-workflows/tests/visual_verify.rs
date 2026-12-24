@@ -3075,20 +3075,20 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
     );
 }
 
-/// Brief synchronous spin inside the same JS turn (no microtask / MutationObserver checkpoint)
-/// so Chromium's browser process receives `UpdateFaviconURL` and queues `DownloadImage` before the
-/// same-turn removal or `replaceState` supersedes it, even under Windows CI CPU contention.
+/// Brief synchronous spin inside the same JS turn (no microtask / MutationObserver checkpoint),
+/// so Chromium's browser process can receive `UpdateFaviconURL` for the icon the scenario just
+/// declared, and look it up, before the same-turn removal or `replaceState` supersedes it.
 /// The spin is network-quiet, so pages that use it run their scenario through
 /// [`icon_scenario_script`].
 ///
-/// It is still a timing assumption. On a Mac with a load average of 70 to 80, spin cases
-/// failed twice in three runs of the icon tests: once Chrome sent no `/favicon.ico` at all
-/// (`headless_base_reorder_and_replace_state_same_turn_icon_checks`, replaceState case), and
-/// once the request reached the server but no 404 was collected
-/// (`headless_roundtrip_replace_state_and_frozen_base_icon_checks`, case 12). A synchronous
-/// `XMLHttpRequest` that waits for the server to answer the icon is not a fix: it made
-/// `headless_base_target_and_detached_base_icon_checks` report the automatic probe's 404 as a
-/// declared icon's (2/2 runs, against 2/2 passes with the spin).
+/// It makes the request likely, not certain. Under heavy CPU load the browser process can
+/// still be looking the first candidate up when the second change arrives, and then Chrome
+/// fetches only the final icon (traced: no request, and no cancelled one, for the
+/// intermediate icon). The page cannot wait for that inside the turn, because the download
+/// only starts once the turn ends: a synchronous `XMLHttpRequest` waiting for the server to
+/// see the request just blocked the turn until the server gave up. So the site fixture checks
+/// whether Chrome made the request the case depends on, and runs the case again when it did
+/// not (see [`scenario_visit_untested`]).
 const SAME_TURN_ICON_SPIN_JS: &str =
     "(() => { const t0 = performance.now(); while (performance.now() - t0 < 80) {} })()";
 
@@ -3124,13 +3124,66 @@ const SAME_TURN_ICON_SPIN_JS: &str =
 /// request for [`SCENARIO_DONE_PATH`], and such tests call [`assert_scenario_ran`].
 fn icon_scenario_script(wait_for: &str, scenario_js: &str, hold_until: &str) -> String {
     format!(
-        "<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('{SCENARIO_DONE_PATH}'); fetch('/__wait_path?p={hold_until}'); }}); }});</script>"
+        "{SCENARIO_REQUIRES_PREFIX}{hold_until}{SCENARIO_REQUIRES_SUFFIX}<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('{SCENARIO_DONE_PATH}'); fetch('/__wait_path?p={hold_until}'); }}); }});</script>"
     )
 }
 
 /// The marker [`icon_scenario_script`] requests once its scenario has run. The site fixture
 /// answers it with `204 No Content` and records it like any other path.
 const SCENARIO_DONE_PATH: &str = "/__scenario_done";
+
+/// [`icon_scenario_script`] names the icon request its case depends on (`hold_until`) in an
+/// HTML comment, so the site fixture can tell whether Chrome made it.
+const SCENARIO_REQUIRES_PREFIX: &str = "<!--scenario-requires:";
+const SCENARIO_REQUIRES_SUFFIX: &str = "-->";
+
+/// The most times the site fixture runs a scenario case before giving up on Chrome making the
+/// icon request the case depends on.
+const SCENARIO_ATTEMPTS: usize = 4;
+
+/// Why the last visit of a scenario page did not test its case, if it did not: the scenario
+/// never ran, or Chrome never requested the icon the case depends on.
+///
+/// Chrome's favicon handling decides on its own, in the browser process, which icon candidates
+/// it fetches. A page that changes its icons twice in one JS turn (the same-turn cases) only
+/// gets the first candidate fetched when the browser process has looked it up before the
+/// second change arrives, and under heavy CPU load it sometimes has not. The page cannot wait
+/// for that inside the turn: the download only starts after the turn ends. Such a visit says
+/// nothing about visual_verify, so the case runs again.
+fn scenario_visit_untested(
+    pages: &[(&'static str, String)],
+    visits: &[(u64, String)],
+) -> Option<String> {
+    for (page_path, html) in pages {
+        let Some(required) = html
+            .split(SCENARIO_REQUIRES_PREFIX)
+            .nth(1)
+            .and_then(|rest| rest.split(SCENARIO_REQUIRES_SUFFIX).next())
+        else {
+            continue;
+        };
+        let Some(last_visit) = visits
+            .iter()
+            .filter(|(_, path)| path == page_path)
+            .map(|(visit, _)| *visit)
+            .max()
+        else {
+            continue;
+        };
+        let seen = |want: &str| {
+            visits
+                .iter()
+                .any(|(visit, path)| *visit == last_visit && path == want)
+        };
+        if !seen(SCENARIO_DONE_PATH) {
+            return Some(format!("the scenario on {page_path} did not run"));
+        }
+        if !seen(required) {
+            return Some(format!("Chrome did not request {required} on {page_path}"));
+        }
+    }
+    None
+}
 
 /// Fails unless the page's scenario ran: the site fixture must have seen [`SCENARIO_DONE_PATH`].
 /// Without it a "no findings" result proves nothing, because the check ran before the scenario.
@@ -3140,6 +3193,58 @@ fn assert_scenario_ran(paths: &[String], case: &str, vv: &serde_json::Value) {
         "{case}: the page's scenario never ran (the server never saw {SCENARIO_DONE_PATH}), so \
          visual_verify checked the page before the scenario and its result proves nothing; \
          seen={paths:?}, vv={vv}"
+    );
+}
+
+#[test]
+fn a_scenario_visit_tests_its_case_only_when_chrome_made_the_request_it_depends_on() {
+    let page = with_script(
+        "<!doctype html><html><head></head><body></body></html>",
+        &icon_scenario_script("/ok.ico", "", "/favicon.ico"),
+    );
+    let plain = "<!doctype html><html><head></head><body></body></html>".to_owned();
+    let pages = vec![("/", page), ("/next", plain)];
+    let visits = |list: &[(u64, &str)]| -> Vec<(u64, String)> {
+        list.iter().map(|(v, p)| (*v, (*p).to_owned())).collect()
+    };
+    // The last visit of the scenario page made the request: tested.
+    assert_eq!(
+        scenario_visit_untested(
+            &pages,
+            &visits(&[
+                (1, "/"),
+                (1, "/ok.ico"),
+                (1, SCENARIO_DONE_PATH),
+                (1, "/favicon.ico"),
+                (2, "/next")
+            ]),
+        ),
+        None
+    );
+    // An earlier visit made it but the last one did not (the workflow visits the page twice,
+    // and reports the last): not tested.
+    assert!(scenario_visit_untested(
+        &pages,
+        &visits(&[
+            (1, "/"),
+            (1, SCENARIO_DONE_PATH),
+            (1, "/favicon.ico"),
+            (2, "/"),
+            (2, "/ok.ico"),
+            (2, SCENARIO_DONE_PATH),
+            (2, "/app/favicon.ico"),
+        ]),
+    )
+    .is_some_and(|why| why.contains("/favicon.ico")));
+    // The scenario never ran in the last visit: not tested.
+    assert!(
+        scenario_visit_untested(&pages, &visits(&[(1, "/"), (1, "/ok.ico")]))
+            .is_some_and(|why| why.contains("did not run"))
+    );
+    // Pages without a scenario never ask for another run.
+    assert_eq!(
+        scenario_visit_untested(&[("/next", "<p></p>".to_owned())], &visits(&[(1, "/next")])),
+        None
     );
 }
 
@@ -3219,7 +3324,41 @@ fn run_headless_site_fixture_with_retry_delay(
     (vv, paths, history)
 }
 
+/// Runs the site fixture, again (up to [`SCENARIO_ATTEMPTS`] times) while
+/// [`scenario_visit_untested`] says the run did not test its scenario case, and returns the
+/// last run. Pages without [`icon_scenario_script`] run once.
 fn run_headless_site_fixture_with_delay(
+    start_path: &'static str,
+    pages: Vec<(&'static str, String)>,
+    issue_id: &str,
+    ok_paths: &'static [&'static str],
+    interactions: Option<serde_json::Value>,
+    path_delay: Option<PathDelay>,
+) -> (serde_json::Value, Vec<String>, VisitHistory, Arrivals) {
+    let mut attempt = 1;
+    loop {
+        let run = run_headless_site_fixture_once(
+            start_path,
+            pages.clone(),
+            issue_id,
+            ok_paths,
+            interactions.clone(),
+            path_delay,
+        );
+        let Some(untested) = scenario_visit_untested(&pages, &(run.2).0) else {
+            return run;
+        };
+        assert!(
+            attempt < SCENARIO_ATTEMPTS,
+            "{issue_id}: {SCENARIO_ATTEMPTS} runs never tested the case ({untested}); seen={:?}",
+            run.1
+        );
+        eprintln!("{issue_id}: run {attempt} did not test the case ({untested}); running it again");
+        attempt += 1;
+    }
+}
+
+fn run_headless_site_fixture_once(
     start_path: &'static str,
     pages: Vec<(&'static str, String)>,
     issue_id: &str,
