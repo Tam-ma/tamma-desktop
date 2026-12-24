@@ -2485,11 +2485,17 @@ async fn a_commit_stage_reports_the_outcome_git_gave_and_never_guesses_done() {
     struct CommitExec;
     impl ExactCallExecutor for CommitExec {
         fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
-            if matches!(call, ExactCall::GitAction { action_key, .. } if action_key == "push") {
-                return CallOutcome::failed("git_action.failed");
+            let git = |key: &str| matches!(call, ExactCall::GitAction { action_key, .. } if action_key == key);
+            match ctx.directive.stage_id.as_str() {
+                "then_push" if git("push") => return CallOutcome::failed("git_action.failed"),
+                "then_check" if !git("commit") => {
+                    return CallOutcome::failed("verify_gate.unknown_check")
+                }
+                "after_push" if git("commit") => return CallOutcome::failed("git_action.failed"),
+                _ => {}
             }
             match ctx.directive.stage_id.as_str() {
-                "made" | "push" | "then_push" => CallOutcome {
+                "made" | "push" | "then_push" | "then_check" | "after_push" => CallOutcome {
                     action_outcome: Some(ActionOutcome::Done),
                     ..CallOutcome::default()
                 },
@@ -2509,12 +2515,30 @@ async fn a_commit_stage_reports_the_outcome_git_gave_and_never_guesses_done() {
     };
     let fixture = "h.e30.s";
     let mock = MockBrain::start(fixture, MARKER).await.unwrap();
-    let stages = ["made", "push", "refused", "nothing", "unsaid", "then_push"];
+    let stages = [
+        "made",
+        "push",
+        "refused",
+        "nothing",
+        "unsaid",
+        "then_push",
+        "then_check",
+        "after_push",
+    ];
     for stage in stages {
-        let mut calls = vec![git("commit")];
-        if stage == "then_push" {
-            calls.push(git("push"));
-        }
+        let calls = match stage {
+            "then_push" => vec![git("commit"), git("push")],
+            "then_check" => vec![
+                git("commit"),
+                ExactCall::VerifyGate {
+                    gate_id: stage.into(),
+                    required_checks: vec!["tests_pass".into()],
+                    checks: vec![],
+                },
+            ],
+            "after_push" => vec![git("push"), git("commit")],
+            _ => vec![git("commit")],
+        };
         mock.set_playbook(
             &format!("commit-{stage}"),
             vec![(stage, Role::Orchestrator, calls)],
@@ -2548,6 +2572,10 @@ async fn a_commit_stage_reports_the_outcome_git_gave_and_never_guesses_done() {
             json!({"status": "failed", "notes": "git_action.nothing_to_commit"}),
             json!({"status": "succeeded"}),
             // The push failed: the commit's `done` is not the step's.
+            json!({"status": "failed", "notes": "git_action.failed"}),
+            // Nor when the call that ended the step has no outcome at all.
+            json!({"status": "failed", "notes": "verify_gate.unknown_check"}),
+            // And no push that was done speaks for the commit after it.
             json!({"status": "failed", "notes": "git_action.failed"}),
         ]
     );
