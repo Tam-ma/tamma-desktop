@@ -2230,6 +2230,8 @@ pub struct NotDeliveredBody {
 }
 
 /// What the client must do next.
+// One is held at a time, and most are the largest variant.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Execute(StepDirective),
