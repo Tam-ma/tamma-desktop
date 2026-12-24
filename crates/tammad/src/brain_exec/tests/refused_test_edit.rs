@@ -185,7 +185,7 @@ impl Run {
         let out = self.write_step(|wt| std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap());
         assert_eq!(
             (out.status, out.note.as_deref()),
-            (CallStatus::NeedsRevision, Some("existing_tests.edited")),
+            (CallStatus::NeedsRevision, Some("existing_tests_edited")),
             "setup: the edit is refused: {:?}",
             out.local_detail
         );
@@ -294,7 +294,7 @@ async fn a_test_edit_committed_in_its_own_turn_is_refused() {
     });
     assert_eq!(
         (out.status, out.note.as_deref()),
-        (CallStatus::NeedsRevision, Some("existing_tests.edited")),
+        (CallStatus::NeedsRevision, Some("existing_tests_edited")),
     );
     r.git_action("commit");
     let verify = r.verify();

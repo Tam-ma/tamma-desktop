@@ -1,0 +1,409 @@
+//! The existing-test guard of a Tamma AI run (#1176): the project's own tests and test helpers
+//! in the run's worktree, compared with the commit the run started from.
+//!
+//! **The base** is what Tamma recorded, never the worktree's `HEAD`: an agent may commit, amend,
+//! reset or switch branches, and a base read from `HEAD` would then hold its own edit
+//! ([`tamma_git::Workspace::effective_base`]). It is the commit the worktree was made from, or
+//! the newest base-branch commit Tamma's own sync merged. Both are in the worktree registry, so
+//! a restart changes nothing here.
+//!
+//! **What is compared** is both the files on disk (what the checks run) and the tree a commit of
+//! the worktree records (what ships). A test change the test-first coding run's `red_review`
+//! approved is accepted, at exactly the content it approved.
+//!
+//! **A refused file is put back** from the base, or from its approved version, after the whole
+//! worktree was kept as a pinned checkpoint. A Rust source file that holds its tests beside
+//! product code is left as it is, still refused: putting it back would undo the product code.
+//!
+//! The comparison and the restore are the coding runs' own (`devruns::tracked_guard`). Nothing here
+//! goes to the server: the caller sends a closed code, and names stay on this computer.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::devruns::store;
+use crate::devruns::tracked_guard::{self, TrackedFileChange};
+use crate::devruns::trusted;
+use crate::engine::{existing_checkout, WorkflowRow};
+use crate::Workflows;
+
+/// Turn id prefix of the checkpoint kept before refused files are put back.
+const KEPT_TURN: &str = "refused-tests-";
+
+/// The most of the refused edits' summary a turn is given.
+const MAX_DETAIL: usize = 4_000;
+
+/// The commit a Tamma AI run's tests are compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestsBase {
+    /// Tamma manages no worktrees here, so no change of this run can be committed or delivered.
+    Unmanaged,
+    /// The recorded base commit.
+    Commit(String),
+    /// Worktrees are managed, and no recorded base can be read. The text stays here.
+    Missing(String),
+}
+
+/// What [`Workflows::guard_cloud_tests`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestGuard {
+    /// See [`TestsBase::Unmanaged`].
+    Unmanaged,
+    /// Every existing test is as in the base, or as approved. `tree` is what a commit of the
+    /// worktree records, and what was checked; `None` when no complete snapshot can be taken
+    /// (then nothing can be committed either).
+    Unchanged { base: String, tree: Option<String> },
+    /// Existing tests were changed or removed.
+    Refused(RefusedTests),
+    /// See [`TestsBase::Missing`]: nothing can be compared, so nothing passes.
+    NoBase(String),
+    /// The comparison could not run. The text stays here.
+    Unavailable(String),
+}
+
+/// The refused edits of existing tests. All of it stays on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedTests {
+    /// Each file and what changed in it.
+    pub detail: String,
+    /// The files put back.
+    pub restored: Vec<String>,
+    /// The files still edited: Tamma could not put them back, or left them to the agent.
+    pub left: Vec<String>,
+    /// The checkpoint that holds the worktree as it was, when files were put back.
+    pub kept: Option<String>,
+}
+
+impl RefusedTests {
+    /// What the next writing turn (and a repairer) is told.
+    pub fn agent_note(&self) -> String {
+        let mut out = String::from(
+            "Tamma refused an edit of tests or test helpers the project already had. Leave \
+existing tests as they are and make the code pass them; put new checks in new tests.",
+        );
+        if !self.restored.is_empty() {
+            out.push_str("\nTamma put these files back as they were: ");
+            out.push_str(&self.restored.join(", "));
+        }
+        if !self.left.is_empty() {
+            out.push_str("\nStill edited, and refused until you undo the test change yourself: ");
+            out.push_str(&self.left.join(", "));
+        }
+        out.push_str("\nWhat was refused: ");
+        out.extend(self.detail.chars().take(MAX_DETAIL));
+        out
+    }
+
+    /// What the person can read on this computer: the note, and where the edit was kept.
+    pub fn local_detail(&self) -> String {
+        match &self.kept {
+            Some(id) => format!(
+                "{}\nThe worktree as it was before is kept as refs/tamma/cp/{id}/before.",
+                self.agent_note()
+            ),
+            None => self.agent_note(),
+        }
+    }
+}
+
+/// One run's worktree, ready to compare.
+struct Compared<'a> {
+    ws: &'a tamma_git::Workspace,
+    rec: tamma_git::WorktreeRecord,
+    git: tamma_git::Git,
+    root: std::path::PathBuf,
+    base: String,
+}
+
+/// A test change the coding run's review approved: the file's content (`None`: deleted), and the
+/// commit that coding run started from.
+type Approved = BTreeMap<String, (Option<String>, Option<String>)>;
+
+impl Workflows {
+    /// The commit this run's tests are compared with, read before a turn that may edit them.
+    pub fn cloud_tests_base(&self, wf: &WorkflowRow) -> TestsBase {
+        match self.compared(wf) {
+            Ok(Some(c)) => TestsBase::Commit(c.base),
+            Ok(None) => TestsBase::Unmanaged,
+            Err(why) => TestsBase::Missing(why),
+        }
+    }
+
+    /// Compares the run's existing tests and test helpers with its base. Refused files are kept
+    /// in a checkpoint, then put back. See the module docs.
+    pub fn guard_cloud_tests(&self, wf: &WorkflowRow) -> TestGuard {
+        let c = match self.compared(wf) {
+            Ok(Some(c)) => c,
+            Ok(None) => return TestGuard::Unmanaged,
+            Err(why) => return TestGuard::NoBase(why),
+        };
+        let approved = match self.approved_tests(wf) {
+            Ok(a) => a,
+            Err(e) => return TestGuard::Unavailable(e.to_string()),
+        };
+        // An earlier guard that stopped halfway left its checkpoint open, and an open one
+        // refuses every later commit.
+        for cp in c.ws.checkpoints(&c.rec.worktree_id) {
+            if cp.after.is_none() && cp.turn_id.starts_with(KEPT_TURN) {
+                if let Err(e) = c.ws.checkpoint_end(&cp.checkpoint_id) {
+                    return TestGuard::Unavailable(e.to_string());
+                }
+            }
+        }
+        let tree = self.cloud_checkout_tree(wf);
+        let found = match find(&c, &approved, tree.as_deref()) {
+            Ok(f) => f,
+            Err(why) => return TestGuard::Unavailable(why),
+        };
+        if found.edits.is_empty() {
+            return TestGuard::Unchanged { base: c.base, tree };
+        }
+        TestGuard::Refused(put_back(&c, wf, &found))
+    }
+
+    fn compared(&self, wf: &WorkflowRow) -> std::result::Result<Option<Compared<'_>>, String> {
+        let Some(ws) = self.cfg.ports.workspace.as_ref() else {
+            return Ok(None);
+        };
+        let rec = existing_checkout(ws, wf)
+            .map_err(|e| e.to_string())?
+            .ok_or("this run has no recorded worktree")?;
+        let root = ws
+            .active_path(&rec.worktree_id)
+            .map_err(|e| e.to_string())?;
+        let git = ws.guarded_git(&rec).map_err(|e| e.to_string())?;
+        let base = ws.effective_base(&rec).map_err(|e| e.to_string())?;
+        let readable = tamma_git::runner::is_full_oid(&base)
+            && git
+                .cmd(&root)
+                .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
+                .run_allow_fail()
+                .is_ok_and(|out| out.success());
+        if !readable {
+            return Err("the recorded base commit of this run's worktree cannot be read".into());
+        }
+        Ok(Some(Compared {
+            ws,
+            rec,
+            git,
+            root,
+            base,
+        }))
+    }
+
+    /// Every test file as the coding runs of this work run approved it, the latest last.
+    fn approved_tests(&self, wf: &WorkflowRow) -> crate::error::Result<Approved> {
+        let runs = self.read(|c| store::facts_of_work(c, &wf.workflow_id))?;
+        let mut out = Approved::new();
+        for facts in runs {
+            for change in &facts.approved_red_changes {
+                let Some(snap) = facts
+                    .red_snapshots
+                    .iter()
+                    .find(|s| s.sha256 == change.sha256)
+                else {
+                    continue;
+                };
+                for (path, blob) in &snap.files {
+                    out.insert(path.clone(), (blob.clone(), facts.base_oid.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The refused edits, by path, and the approved versions their files go back to.
+struct Found {
+    edits: Vec<TrackedFileChange>,
+    approved: Vec<(String, Option<String>)>,
+}
+
+fn find(
+    c: &Compared<'_>,
+    approved: &Approved,
+    tree: Option<&str>,
+) -> std::result::Result<Found, String> {
+    let (tracked, _) = tracked_guard::base_tracked_test_and_helper_files(
+        Some(&c.git),
+        &c.root,
+        &c.base,
+        &[],
+        &[],
+    )?;
+    let edited = |snapshot: &[(String, Option<String>)], paths: &[String]| {
+        let mut edits = tracked_guard::find_base_tracked_edits(
+            Some(&c.git),
+            &c.root,
+            &c.base,
+            snapshot,
+            false,
+            paths,
+        )?;
+        if let Some(tree) = tree {
+            for edit in tracked_guard::find_base_tracked_edits_in_tree(
+                &c.git, &c.root, &c.base, snapshot, tree, paths,
+            )? {
+                if !edits.iter().any(|e| e.path == edit.path) {
+                    edits.push(edit);
+                }
+            }
+        }
+        Ok::<_, String>(edits)
+    };
+    let from_base = edited(&[], &tracked)?;
+    // A file that is as in the base needs no approval. Only the others are measured against
+    // what was approved.
+    let approved: Vec<(String, Option<String>)> = from_base
+        .iter()
+        .filter_map(|edit| {
+            let (blob, run_base) = approved.get(&edit.path)?;
+            // An approved deletion covers a file that is gone, not one written again.
+            let applies = (blob.is_some() || edit.now_text.is_none())
+                && approval_holds(c, run_base.as_deref()?, &edit.path);
+            applies.then(|| (edit.path.clone(), blob.clone()))
+        })
+        .collect();
+    if approved.is_empty() {
+        return Ok(Found {
+            edits: from_base,
+            approved,
+        });
+    }
+    let paths: Vec<String> = from_base.into_iter().map(|e| e.path).collect();
+    Ok(Found {
+        edits: edited(&approved, &paths)?,
+        approved,
+    })
+}
+
+/// Whether the base still holds `path` as it was where the approving coding run started. When a
+/// sync brought in another version since, the approved one would undo it, so it no longer counts.
+fn approval_holds(c: &Compared<'_>, run_base: &str, path: &str) -> bool {
+    if !tamma_git::runner::is_full_oid(run_base) {
+        return false;
+    }
+    let read = |args: &[&str]| {
+        c.git
+            .cmd(&c.root)
+            .args(args.iter().copied())
+            .run_allow_fail()
+            .ok()
+            .filter(|out| out.success())
+            .map(|out| out.text())
+    };
+    let Some(common) = read(&["merge-base", &c.base, run_base]) else {
+        return false;
+    };
+    let blob = |oid: &str| read(&["rev-parse", "--verify", "--quiet", &format!("{oid}:{path}")]);
+    blob(&common).is_some_and(|then| blob(&c.base) == Some(then))
+}
+
+fn put_back(c: &Compared<'_>, wf: &WorkflowRow, found: &Found) -> RefusedTests {
+    let detail = found
+        .edits
+        .iter()
+        .map(TrackedFileChange::summary)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let refused: Vec<String> = found.edits.iter().map(|e| e.path.clone()).collect();
+    // A `.rs` file outside the test folders is refused for the tests inside it.
+    let (mine, product): (Vec<String>, Vec<String>) = refused
+        .iter()
+        .cloned()
+        .partition(|p| trusted::is_test_path(p) || !p.ends_with(".rs"));
+    let kept = (!mine.is_empty())
+        .then(|| keep(c, wf, found, &mine))
+        .flatten();
+    if kept.is_none() {
+        // Nothing is overwritten without its copy.
+        return RefusedTests {
+            detail,
+            restored: Vec::new(),
+            left: refused,
+            kept: None,
+        };
+    }
+    tracked_guard::restore_paths_from_baseline(
+        Some(&c.git),
+        &c.root,
+        &c.base,
+        &found.approved,
+        false,
+        &mine,
+    );
+    restore_index(c, &mine);
+    // What the disk holds now decides, not what the restore reported: a file that was only
+    // dropped from the index was already right on disk.
+    let still: BTreeSet<String> = match tracked_guard::find_base_tracked_edits(
+        Some(&c.git),
+        &c.root,
+        &c.base,
+        &found.approved,
+        false,
+        &mine,
+    ) {
+        Ok(edits) => edits.into_iter().map(|e| e.path).collect(),
+        Err(_) => mine.iter().cloned().collect(),
+    };
+    let (mut left, restored): (Vec<String>, Vec<String>) =
+        mine.into_iter().partition(|p| still.contains(p));
+    left.extend(product);
+    RefusedTests {
+        detail,
+        restored,
+        left,
+        kept,
+    }
+}
+
+/// Keeps the worktree as a pinned checkpoint, so a refused edit can be read or taken back.
+/// `None` when that failed, or when the checkpoint does not hold one of `paths` as it is on disk
+/// (an ignored file is not in it).
+fn keep(c: &Compared<'_>, wf: &WorkflowRow, found: &Found, paths: &[String]) -> Option<String> {
+    let turn = format!("{KEPT_TURN}{}", uuid::Uuid::now_v7());
+    let cp =
+        c.ws.checkpoint_begin(&c.rec.worktree_id, &wf.workflow_id, &turn)
+            .and_then(|cp| c.ws.checkpoint_end(&cp.checkpoint_id))
+            .map_err(|e| tracing::warn!(error = %e, "could not keep a refused test edit"))
+            .ok()?;
+    let held = tracked_guard::ls_tree_base_entries(&c.git, &c.root, &cp.before.tree).ok()?;
+    let all_held = paths.iter().all(|p| {
+        held.contains_key(p)
+            || trusted::contained_file(&c.root, p)
+                .is_some_and(|full| std::fs::symlink_metadata(full).is_err())
+            || already_right(c, found, p)
+    });
+    if !all_held {
+        tracing::warn!("a refused test edit is not in its checkpoint: nothing was put back");
+        return None;
+    }
+    Some(cp.checkpoint_id)
+}
+
+/// Whether the file on disk needs no restore (it was only dropped from the index).
+fn already_right(c: &Compared<'_>, found: &Found, path: &str) -> bool {
+    tracked_guard::find_base_tracked_edits(
+        Some(&c.git),
+        &c.root,
+        &c.base,
+        &found.approved,
+        false,
+        &[path.to_owned()],
+    )
+    .is_ok_and(|edits| edits.is_empty())
+}
+
+/// Puts the index entries of `paths` back to the base's, so a commit records the files again when
+/// they had been dropped from the index. An approved version on disk is still what a commit
+/// records: it stages the files on disk.
+fn restore_index(c: &Compared<'_>, paths: &[String]) {
+    let reset = c
+        .git
+        .cmd(&c.root)
+        .args(["--literal-pathspecs", "reset", "-q", &c.base, "--"])
+        .args(paths.iter().map(String::as_str))
+        .run_allow_fail();
+    if !reset.is_ok_and(|out| out.success()) {
+        tracing::warn!("could not put refused test files back in the index");
+    }
+}
