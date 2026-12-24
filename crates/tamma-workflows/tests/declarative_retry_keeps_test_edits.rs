@@ -678,8 +678,10 @@ fn an_in_flight_run_with_no_test_changed_goes_on_without_asking() {
     assert_eq!(ran.test_now, ORIGINAL_TEST);
 }
 
-/// H2: an edit committed in the same turn is no way past the floor: the existing test is
-/// compared from the base commit to the worktree, so the weakened test is refused and put back.
+/// H2: on a flow run on this computer, an edit committed in the same turn is no way past the
+/// floor: the flow path compares the worktree with the base commit, not `git status`, so the
+/// weakened test is refused and put back. (The staged and one-session paths still list changes
+/// from `git status` and miss a committed edit: #1177.)
 #[test]
 fn an_edit_committed_in_the_same_turn_is_refused_and_put_back() {
     let ran = run(

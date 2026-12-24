@@ -27,6 +27,7 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
   - The existing-test guard compared with the commit, so the person's own uncommitted change to a test read as the run's edit, and the restore overwrote it.
   - Every run now records the changed files and their snapshot when it starts, next to #1135's base commit.
   - With no base commit, an editing step's floors and verify fail closed, as #1135 rules. HEAD is no stand-in.
+- What a flow step changed is measured from the base commit to the worktree, not from `git status`, so on a flow run on this computer an edit the agent committed in its turn is refused and put back too. The staged and one-session paths still list changes from `git status` (#1177).
 
 - A run an earlier version started has no recorded baseline. If any test differs from the base, or the tests cannot be compared, it stops at #1135's `no_base_commit` card, which can only stop the run. If nothing differs, it records the baseline silently.
 
@@ -49,7 +50,9 @@ Fixes #1153 for 0.1.71, stacked on #1135, for coding runs on this computer.
 
 ## Open
 - Runs on Tamma AI are not covered: #1176.
-- The guards list what changed from `git status`, so a weakened test that is already committed is not seen: #1177.
+- The staged and one-session paths list what changed from `git status`, so a weakened test that is already committed is not seen there: #1177.
+- A flow run compares with its base commit, so if the person merges main into the worktree by hand mid-run, other people's changes to existing tests are refused and put back (a copy of each is kept in git first). No run on this computer syncs mid-run on its own: `sync_branch` runs only in Tamma AI delivery. #1177 fixes this with the synced base #1176 records (`effective_base`).
+- `approve_red_edit` followed by a `verify_gate` on Tamma AI has no test of its own; it records its approval the same way red_review does, which is tested.
 - A review step that wrote a test is not put back by the post-turn floor (`ReadOnlyMutated`). The later `verify_gate` refuses and restores it.
 - The snapshot's copies are unreferenced git objects. A `git gc --prune=now` mid-run would leave every check `floor_unavailable`.
 - Verify's new-test proof runs a base checkout on every verify that has new tests, cache hit or not. It could be cached by worktree fingerprint later.
