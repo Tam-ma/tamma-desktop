@@ -771,8 +771,8 @@ mod tests {
             let wire_json = serde_json::to_value(&wire).unwrap().to_string();
             assert!(!wire_json.contains("already_passing"), "{wire_json}");
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
-            assert!(!wire_json.contains("red_edit_unconfirmed"), "{wire_json}");
-            assert!(!wire_json.contains(&"e".repeat(64)), "{wire_json}");
+            assert!(!wire_json.contains("red_edit_unconfirmed"));
+            assert!(!wire_json.contains(&"e".repeat(64)));
             assert!(!wire_json.contains("worktree_changed"), "{wire_json}");
             assert!(!wire_json.contains("ui_changed"), "{wire_json}");
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");

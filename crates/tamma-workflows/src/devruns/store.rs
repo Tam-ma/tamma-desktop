@@ -697,10 +697,6 @@ pub struct Facts {
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]
     pub base_verify_escalation: Option<String>,
-    /// Transient: the step changed tests (these files) of a run that kept no base commit (one
-    /// started by an earlier build), so the change cannot be told from the tests as they were.
-    #[serde(skip)]
-    pub no_base_commit: Option<Vec<String>>,
     /// Persistent restore journal written to the run store BEFORE in-place base verification
     /// swaps working-tree files to their `base` versions. Cleared once restored; if the process
     /// crashes or is cancelled mid-verification, the next drive/cancel replays it first.
@@ -914,7 +910,8 @@ pub struct RefusalFault {
 
 impl RefusalFault {
     /// Faults kept per run (the oldest go first; each was recorded when it went). A storage
-    /// floor that bounds the stored facts, not a policy: what a fault leads to is the flow's.
+    /// floor that bounds the stored facts. No step is judged by this list, so dropping an old
+    /// fault changes no outcome; a pair of hashes dropped and met again is recorded again.
     pub const MAX_KEPT: usize = 20;
 }
 

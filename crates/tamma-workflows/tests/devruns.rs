@@ -2553,37 +2553,18 @@ fn on_tamma_ai_an_unconfirmed_red_edit_sends_the_step_s_own_hash() {
     assert_eq!(events[0]["fileCount"], 1);
 }
 
-/// A run from an earlier build that kept no base commit, paused before `stage` (red or green):
-/// the facts lose their base, as such a run's do. `files` is what that stage's turn after the
-/// pause writes; a red runs once more after it, writing only its new test.
-fn no_base_run_paused_at(f: &Fx, wf: &Workflows, stage: &str, files: &[(&str, &str)]) -> String {
+/// A run from an earlier build that kept no base commit, paused before green: the facts lose
+/// their base, as such a run's do. `files` is what green's turn after the pause writes.
+fn no_base_run_paused_at_green(f: &Fx, wf: &Workflows, files: &[(&str, &str)]) -> String {
     let pause = || tamma_workflows::ports::PortError::retryable("No account for this turn now.");
-    if stage == coding::RED {
-        f.agent.on(
-            Kind::Coding,
-            coding::DESIGN,
-            json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
-        );
-        f.agent.fail(Kind::Coding, coding::RED, pause());
-        let red = json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)});
-        f.agent
-            .on_with_files(Kind::Coding, coding::RED, red.clone(), files);
-        f.agent.on_with_files(
-            Kind::Coding,
-            coding::RED,
-            red,
-            &[("tests/greet_test.rs", RED_TEST)],
-        );
-    } else {
-        script_coding_design_red(&f.agent);
-        f.agent.fail(Kind::Coding, coding::GREEN, pause());
-        f.agent.on_with_files(
-            Kind::Coding,
-            coding::GREEN,
-            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
-            files,
-        );
-    }
+    script_coding_design_red(&f.agent);
+    f.agent.fail(Kind::Coding, coding::GREEN, pause());
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        files,
+    );
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
@@ -2611,62 +2592,31 @@ fn no_base_run_paused_at(f: &Fx, wf: &Workflows, stage: &str, files: &[(&str, &s
     id
 }
 
-fn commit_repo(repo: &Path, msg: &str) {
-    let git = tamma_git::Git::system().unwrap();
-    git.cmd(repo).args(["add", "-A"]).run().unwrap();
-    git.cmd(repo)
-        .args([
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "-m",
-            msg,
-        ])
-        .run()
-        .unwrap();
-}
-
-fn head_of(repo: &Path) -> String {
-    tamma_git::Git::system()
-        .unwrap()
-        .cmd(repo)
-        .args(["rev-parse", "HEAD"])
-        .run()
-        .unwrap()
-        .text()
-}
-
-/// A run that kept no base commit, whose step changes a tracked test: Tamma cannot tell the
-/// change from the test as it was, so the run waits on the person with a choice that settles it
-/// (the commit checked out now becomes the base, and the step runs again) or Stop. It never
-/// loops on "Try again" and never reads a later HEAD for the base by itself.
+/// A run from an older Tamma that recorded no base commit, in a checkout Tamma's worktree
+/// records do not hold: its tests cannot be checked, so it stops before the next step, whatever
+/// that step would change, and offers only Stop. No answer, the person's or the
+/// Orchestrator's, gets it past the stop; Stop ends it and the work stays in the checkout.
 #[test]
-fn a_run_without_a_base_that_changes_a_tracked_test_asks_for_one() {
+fn a_run_without_a_base_or_a_worktree_record_offers_only_stop() {
     let f = fx();
-    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
-    std::fs::write(
-        f.repo.join("tests/old_test.rs"),
-        "#[test]\nfn old() { assert_eq!(1 + 1, 2); }\n",
-    )
-    .unwrap();
-    commit_repo(&f.repo, "base");
     let wf = f.open();
-    // Red weakens a tracked test: with no base, red's own checks have no base tree to
-    // discover it from, so only the question stops it.
-    let id = no_base_run_paused_at(
+    // The turn after the pause changes only product code: the stop does not depend on it.
+    let id = no_base_run_paused_at_green(
         &f,
         &wf,
-        coding::RED,
-        &[
-            ("tests/greet_test.rs", RED_TEST),
-            ("tests/old_test.rs", "#[test]\nfn old() {}\n"),
-        ],
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
     );
+    let turns = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.kind == Kind::Coding && c.stage == coding::GREEN)
+            .count()
+    };
+    let before = turns();
     let _ = wf.devrun_drive(&id);
     let r = get(&wf, &id);
     assert_eq!(r["status"], "active", "{}", run_codes(&r));
@@ -2682,79 +2632,32 @@ fn a_run_without_a_base_that_changes_a_tracked_test_asks_for_one() {
         .iter()
         .filter_map(|o| o["id"].as_str().map(str::to_owned))
         .collect();
-    assert_eq!(choices, vec!["use_current_commit", coding::CHOICE_ABORT]);
-    // Nothing restored: there is no base to restore from.
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("tests/old_test.rs")).unwrap(),
-        "#[test]\nfn old() {}\n"
-    );
-    let reds = || {
-        f.agent
-            .calls()
-            .iter()
-            .filter(|c| c.kind == Kind::Coding && c.stage == coding::RED)
-            .count()
-    };
-    let before = reds();
+    assert_eq!(choices, vec![coding::CHOICE_ABORT]);
+    assert_eq!(turns(), before, "no step ran after the stop");
+    let wait_id = r["wait"]["wait_id"].clone();
 
-    // The answer settles the question; the run goes on (the step runs again against the base,
-    // whose checks now see red's edit of the tracked test).
-    respond(&wf, &id, "use_current_commit");
-    let text: String = state_db(&f)
-        .query_row(
-            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
-            [&id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let stored: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        stored["base_oid"].as_str(),
-        Some(head_of(&f.repo).as_str()),
-        "the commit checked out now is the run's base"
-    );
-    let _ = wf.devrun_drive(&id);
-    assert!(reds() > before, "the step ran again against the base");
-    let r = get(&wf, &id);
-    assert_ne!(
-        r["wait"]["reason_code"],
-        "no_base_commit",
-        "{}",
-        run_codes(&r)
-    );
-}
-
-/// The no-base question is asked only where a tracked test changed: a step of such a run that
-/// changes only product code goes on.
-#[test]
-fn a_run_without_a_base_that_changes_only_product_code_is_not_asked() {
-    let f = fx();
-    let wf = f.open();
-    let id = no_base_run_paused_at(
-        &f,
-        &wf,
-        coding::GREEN,
-        &[(
-            "src/greet.rs",
-            "pub fn greet() -> &'static str { \"hi\" }\n",
-        )],
-    );
+    // Nothing but Stop is taken, from the person or the Orchestrator.
+    for choice in [coding::CHOICE_RETRY, "use_current_commit", "proceed"] {
+        let by_person = wf.devruns_respond(
+            json!({"run_id": id, "wait_id": wait_id, "choice": choice}),
+            "local:test",
+        );
+        assert!(by_person.is_err(), "{choice}");
+        let by_orchestrator = wf.devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": id, "wait_id": wait_id, "choice": choice}),
+        );
+        assert!(by_orchestrator.is_err(), "{choice}");
+    }
     let _ = wf.devrun_drive(&id);
     let r = get(&wf, &id);
-    assert_ne!(
-        r["wait"]["reason_code"],
-        "no_base_commit",
-        "{}",
-        run_codes(&r)
-    );
-    assert!(
-        f.agent
-            .calls()
-            .iter()
-            .any(|c| c.kind == Kind::Coding && c.stage == coding::REFACTOR),
-        "the run went past green: {}",
-        run_codes(&r)
-    );
+    assert_eq!(r["wait"]["wait_id"], wait_id, "{}", run_codes(&r));
+    assert_eq!(turns(), before, "no step ran after the refused answers");
+
+    // Stop ends the run; the step's work stays in the checkout.
+    respond(&wf, &id, coding::CHOICE_ABORT);
+    let _ = wf.devrun_drive(&id);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled", "{}", run_codes(&r));
 }
 
 /// The 0.1.70 benchmark's layout (`cod-01a2a395`) on Tamma AI: tracked tests that read a data
