@@ -837,7 +837,23 @@ describe("live projection", () => {
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
   });
 
-  it.each(["flows.missing", "flows.unusable"] as const)("says %s in the person's language", (kind) => {
+  it.each([
+    "flows.missing",
+    "flows.unusable",
+    "prompts.downloading",
+    "prompts.offline",
+    "prompts.failing",
+    "prompts.update_needed",
+    "prompts.cannot_save",
+    "flows.held_unavailable",
+    "flows.held_off",
+    "flows.held_invalid",
+    "flows.held_recent",
+    "flows.held_expired",
+    "flows.held_not_allowed",
+    "flows.held_asker_unknown",
+    "flows.held_failed",
+  ] as const)("says %s in the person's language", (kind) => {
     const said = (messageId: string) => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind, messageId, text: "From the daemon." });
     const s = live();
     try {

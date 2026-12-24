@@ -84,13 +84,22 @@ impl SmokeConfig {
 /// `inner`, keeping each turn once `inner` has answered it: a turn counts as reached when the
 /// agent took it.
 #[derive(Debug)]
-struct Recorded {
+pub(crate) struct Recorded {
     inner: Arc<dyn Agent>,
     calls: Mutex<Vec<AgentRequest>>,
 }
 
 impl Recorded {
-    fn calls(&self) -> Vec<AgentRequest> {
+    /// `inner`, with no turn taken yet.
+    #[cfg(test)]
+    pub(crate) fn new(inner: Arc<dyn Agent>) -> Recorded {
+        Recorded {
+            inner,
+            calls: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn calls(&self) -> Vec<AgentRequest> {
         self.calls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -269,10 +278,15 @@ pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
         ));
     }
     // Every stage's own prompt, bug and feature alike, renders from the store's texts. One the
-    // index lists but this app refused or has not downloaded is named above already.
+    // index lists but this app refused or has not downloaded is named above already, and so is
+    // the role's `_system` prompt still downloading, which the stage waits for as well.
     for stage in STAGE_PROMPTS {
         let key = format!("{}/{}", stage.role, stage.action);
-        if p.refused.contains(&key) || p.downloading.contains(&key) {
+        let system = format!("{}/{}", stage.role, prompt_layers::SYSTEM_ACTION);
+        if p.refused.contains(&key)
+            || p.downloading.contains(&key)
+            || p.downloading.contains(&system)
+        {
             continue;
         }
         if let Err(f) = expected_role_prompt(chosen, *stage) {
@@ -343,6 +357,7 @@ pub fn expected_role_prompt(
             listed: chosen.prompts.listed,
             refused: chosen.prompts.refused.clone(),
             downloading: chosen.prompts.downloading.clone(),
+            off: chosen.prompts.store_off,
         },
     );
     // The stage's own text must say something once rendered: `_system` alone is not it.
@@ -748,7 +763,7 @@ fn why_stopped(status: &Value, inbox: &Value) -> String {
 }
 
 /// A new Git repository with one commit, for the run's project.
-fn make_repo(dir: &Path) -> Result<PathBuf, Failure> {
+pub(crate) fn make_repo(dir: &Path) -> Result<PathBuf, Failure> {
     std::fs::create_dir_all(dir).map_err(|e| Failure::new("repo.create", e.kind().to_string()))?;
     std::fs::write(dir.join("README.md"), "# Smoke\n")
         .map_err(|e| Failure::new("repo.create", e.kind().to_string()))?;

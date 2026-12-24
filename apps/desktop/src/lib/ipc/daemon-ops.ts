@@ -250,6 +250,7 @@ export type DaemonOp =
   | { op: "project_repos_add"; project_id: string; path: string }
   | { op: "project_repos_remove"; project_id: string; name: string }
   | { op: "project_repos_discover"; project_id: string; trigger: FlowTrigger }
+  | { op: "held_flow_start_cancel"; workflow_id: string }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
   | { op: "secret_hook_status" }

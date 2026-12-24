@@ -77,6 +77,9 @@ pub struct ServerState {
     pub shutdown: CancellationToken,
     /// The readers of the projects' chat queues, waited for when the daemon stops.
     pub(crate) chat_queues: tokio_util::task::TaskTracker,
+    /// The kept store flow starts made when remote access opens, waited for when the daemon
+    /// stops.
+    pub(crate) kept_starts: tokio_util::task::TaskTracker,
     pub connections: AtomicUsize,
     /// Number of currently connected Desktop capability sessions.
     pub desktop_sessions: AtomicUsize,
@@ -203,6 +206,7 @@ impl ServerState {
             started: Instant::now(),
             shutdown,
             chat_queues: Default::default(),
+            kept_starts: Default::default(),
             connections: AtomicUsize::new(0),
             desktop_sessions: AtomicUsize::new(0),
             hello_timeout,

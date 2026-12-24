@@ -16008,6 +16008,63 @@ fn a_changed_reason_records_and_says_the_flow_that_holds_the_work_now() {
     assert_eq!(flow_off_said(&f.h, &work), (2, 2));
 }
 
+/// #1116 with #1124: work whose coding flow is off while red's prompt is still downloading.
+/// It waits on the switch first, saying that (no prompt wait yet: nothing ran); once coding is
+/// on it goes on by itself and its coding run waits for the prompt, with nothing more said of
+/// the switch; once the prompt comes it goes on by itself again and ends.
+#[test]
+fn work_waiting_on_both_the_switch_and_a_prompt_says_each_and_goes_on_as_each_clears() {
+    for (off, reason, text) in [
+        (turned_off(&[coding::LOCAL_WORKFLOW_ID]), "flow_turned_off", CODING_OFF_TEXT),
+        (
+            {
+                let mut garbled = tamma_workflows::shared_flows::Loaded::default();
+                garbled
+                    .switch_unreadable
+                    .insert(coding::LOCAL_WORKFLOW_ID.to_owned());
+                garbled
+            },
+            "flow_switch_unreadable",
+            CODING_UNREADABLE_TEXT,
+        ),
+    ] {
+        let f = fx();
+        let wf = f.open();
+        let store = DownloadingStore::install(&wf, &["tester/write-tests"]);
+        wf.set_shared_flows(off);
+        script_coding_design_red(&f.agent);
+        script_coding_rest(&f.agent, 1);
+        f.runner.push(0, PASS4);
+        f.runner.push(101, RED2);
+        let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+        assert_eq!(work_status(&wf, &work), "waiting", "{reason}");
+        let said = f.h.events_of("WORKFLOW.RUN.WAITING");
+        let said = said.last().unwrap();
+        assert_eq!(said["reason"], reason);
+        assert_eq!(said["message"], text, "{reason}");
+        assert!(!wf.waits_for_prompts(), "{reason}: nothing ran that needs a prompt");
+        assert!(devruns(&wf).is_empty(), "{reason}");
+
+        // On: it goes on by itself, and its coding run waits for red's prompt.
+        wf.set_shared_flows(Default::default());
+        assert_eq!(work_status(&wf, &work), "running", "{reason}");
+        assert!(status(&wf, &work)["escalation"].is_null(), "{reason}");
+        wf.drive(&work).unwrap();
+        assert!(wf.waits_for_prompts(), "{reason}: red waits for its prompt");
+        let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
+        assert_eq!(stages, [coding::DESIGN], "{reason}");
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{reason}: the switch said once");
+
+        // The prompt comes: it goes on by itself and ends.
+        store.arrive(&wf, &["tester/write-tests"]);
+        wf.drive(&work).unwrap();
+        assert!(!wf.waits_for_prompts(), "{reason}");
+        assert_eq!(run_of(&wf, "coding")["status"], "completed", "{reason}");
+        assert_past_implement(&wf, &work);
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{reason}");
+    }
+}
+
 const CODING_UNREADABLE_TEXT: &str = "Tamma can't read whether coding is switched on in its flow \
      store at the moment. Your request is kept: it goes on by itself once the flow store says \
      coding is on.";
@@ -16644,4 +16701,163 @@ fn an_answered_escalation_is_kept_while_coding_is_off_and_never_asked_again() {
         "{}",
         resumed["status"]
     );
+}
+
+/// A coding child the fake cell spawned, as an issue cycle on Tamma AI would, not yet run.
+fn spawned_child(f: &Fx, brain: &FakeBrain, remote: &str) -> tamma_workflows::devruns::DevChild {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let spec = tamma_workflows::devruns::StartSpec {
+        labels: vec!["tamma:feature".into()],
+        ..Default::default()
+    };
+    let spawned = brain.start("srv", &ctx, &spec, 0).unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    DevChild {
+        start: start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+        remote_run_id: remote.into(),
+        token: spawned.token,
+        stage_id,
+        step_seq,
+        brief,
+        brain_role: None,
+    }
+}
+
+/// Waits until `cond` holds; a test whose wait never ends fails here instead of hanging.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A Tamma AI cycle's coding child whose stage's prompt is still downloading waits in the
+/// cycle's call (its parent waits with it): it never reports itself stopped, and is never
+/// driven in the background. When the prompts come it goes on in that call and ends.
+#[test]
+fn a_coding_child_started_during_the_download_waits_with_its_cycle_then_goes_on() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install_without_index(&wf, &[]);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let child = spawned_child(&f, &brains[1], "run-1-coding-2");
+    std::thread::scope(|s| {
+        let ran = s.spawn(|| wf.devrun_run_child(child, &|| false));
+        wait_until("the child waits for its prompts", || wf.waits_for_prompts());
+        assert!(f.agent.calls().is_empty(), "no turn without its prompt");
+        assert!(!ran.is_finished(), "the cycle waits with its child");
+        store.index_came(&wf);
+        let (status, token) = ran.join().unwrap().unwrap();
+        assert_eq!(status, "completed");
+        assert!(!token.is_empty());
+    });
+    let id = child_run(&wf, "run-1-coding-2")["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !drive_kicked(&wf, &kicks).contains(&id),
+        "the child is driven only by its cycle"
+    );
+    assert!(!wf.waits_for_prompts());
+    assert_eq!(f.agent.calls()[0].stage, "design");
+}
+
+/// The cycle stops while its coding child waits for prompts (its own stop, or Tamma stopping
+/// the child): the child ends cancelled, its wait forgotten, and nothing is left to drive when
+/// the prompts come.
+#[test]
+fn a_cycle_stopped_while_its_coding_child_waits_leaves_nothing_to_drive() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let kicks = record_kicks(&wf);
+    let store = DownloadingStore::install_without_index(&wf, &[]);
+    script_coding_design_red(&f.agent);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let first = spawned_child(&f, &brains[1], "run-1-coding-2");
+    let second = spawned_child(&f, &brains[1], "run-1-coding-3");
+    std::thread::scope(|s| {
+        // The cycle's own stop.
+        let ran = s.spawn(|| {
+            wf.devrun_run_child(first, &|| stop.load(std::sync::atomic::Ordering::SeqCst))
+        });
+        wait_until("the first child waits", || wf.waits_for_prompts());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, _) = ran.join().unwrap().unwrap();
+        assert_eq!(status, "cancelled");
+        assert!(!wf.waits_for_prompts());
+
+        // Tamma stopping the child, as the cycle's watcher does.
+        let ran = s.spawn(|| wf.devrun_run_child(second, &|| false));
+        wait_until("the second child waits", || wf.waits_for_prompts());
+        wf.devrun_stop_child("wf-none", "run-1-coding-3").unwrap();
+        let (status, _) = ran.join().unwrap().unwrap();
+        assert_eq!(status, "cancelled");
+    });
+    assert!(!wf.waits_for_prompts());
+    assert!(wf.wanted_prompts().is_empty());
+    store.index_came(&wf);
+    assert_eq!(drive_kicked(&wf, &kicks), Vec::<String>::new());
+    assert!(f.agent.calls().is_empty(), "no orphan was driven");
+    for remote in ["run-1-coding-2", "run-1-coding-3"] {
+        assert_eq!(child_run(&wf, remote)["status"], "cancelled");
+    }
+}
+
+/// A coding stage whose role prompt is still downloading waits before it does anything: red's
+/// test baseline does not run until its prompt came, and then runs once, before red's turn.
+#[test]
+fn a_stage_waiting_for_its_prompt_runs_no_test_baseline_before_it() {
+    let f = fx();
+    let wf = f.open();
+    let store = DownloadingStore::install(&wf, &["tester/write-tests"]);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert!(wf.waits_for_prompts(), "red waits for its prompt");
+    let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
+    assert_eq!(stages, [coding::DESIGN]);
+    assert!(
+        f.runner.calls.lock().unwrap().is_empty(),
+        "no test baseline before the stage's prompt came"
+    );
+
+    store.arrive(&wf, &["tester/write-tests"]);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "completed");
+    let calls = f.agent.calls();
+    assert_eq!(calls[1].stage, coding::RED);
+    // The baseline (PASS4) then red's own run (RED2): the baseline ran once.
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["summary"]["tests_written"], 2, "{run}");
 }

@@ -766,6 +766,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     }
     if let Some(wf) = &server_state.workflows {
         read_chat_queues(wf, shutdown.clone(), server_state.chat_queues.clone());
+        // Once the daemon stops, a pass over the kept store flow starts (the flows checked, or
+        // remote access opening) makes no more: the rest stay kept for after the restart.
+        let stopping = shutdown.clone();
+        wf.set_kept_starts_stopping(Arc::new(move || stopping.is_cancelled()));
         // Sub-agents' tool approvals are recorded by their project's Tamma (agent channel).
         server_state
             .turns
@@ -1005,6 +1009,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             server_state.brain.clone(),
             tokio::runtime::Handle::current(),
         )));
+        wire_kept_starts(
+            wf,
+            saqr_host,
+            Arc::new(|saqr: &tamma_saqr::Saqr, device: &str| saqr.device_active(device)),
+            shutdown.clone(),
+            server_state.kept_starts.clone(),
+        );
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     // Project folders in the spelling config keys, git and tools use: on Windows a plain drive
@@ -1248,7 +1259,17 @@ fn role_prompts(
                 .stable_code()
                 .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
                 .to_owned();
-            tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::Internal, &code, e.message)
+            // The code stays, and what else the error carries (the keys a download wait is
+            // for). Only a download wait keeps its class (a conflict, which waits); any other
+            // lookup failure is an internal error, as it always was.
+            let class = if code == tamma_threads::error::codes::PROMPT_DOWNLOADING {
+                e.code
+            } else {
+                tamma_core::ErrorCode::Internal
+            };
+            let mut data = e.data.unwrap_or_else(|| serde_json::json!({}));
+            data["code"] = serde_json::json!(code);
+            tamma_workflows::WorkflowError::new(class, e.message).with_data(data)
         })
     })
 }
@@ -1498,6 +1519,47 @@ fn open_net_digests(
         tracing::warn!("secret-scan HMACs: cannot start the loader; kept in memory only");
     }
     digests
+}
+
+/// How the open Saqr runtime says whether paired device `device` is still paired.
+pub(crate) type DeviceActive =
+    Arc<dyn Fn(&tamma_saqr::Saqr, &str) -> tamma_saqr::Result<bool> + Send + Sync>;
+
+/// Ties kept store flow starts to remote access. A start a paired device asked for, kept while
+/// its flow downloads, is made only if that device is still paired (not revoked) when the flow
+/// comes (`device_active`). Until remote access opens, or while the device's record cannot be
+/// read, that cannot be told: the start stays kept, and is made again when remote access opens
+/// and at each check of the flow store. What opening starts runs on a blocking thread in
+/// `kept_starts`, which the drain waits for; once `shutdown` is asked for, or the workflows are
+/// gone, it makes nothing.
+pub(crate) fn wire_kept_starts(
+    wf: &Arc<tamma_workflows::Workflows>,
+    host: &Arc<crate::ipc::SaqrHost>,
+    device_active: DeviceActive,
+    shutdown: CancellationToken,
+    kept_starts: TaskTracker,
+) {
+    let opened = host.clone();
+    wf.set_principal_check(Arc::new(move |principal: &str| {
+        use crate::ipc::{DeviceCheck, RemoteAccess};
+        crate::ipc::kept_start_allowed(principal, |device| match opened.remote_access() {
+            RemoteAccess::Open(saqr) => DeviceCheck::Answer(device_active(saqr.as_ref(), device)),
+            RemoteAccess::Opening => DeviceCheck::Opening,
+            RemoteAccess::Off => DeviceCheck::Off,
+        })
+    }));
+    // Weak: the workflows hold the host (the check above), and the host this hook.
+    let weak = Arc::downgrade(wf);
+    let handle = tokio::runtime::Handle::current();
+    host.on_opened(Arc::new(move || {
+        let (weak, stopping) = (weak.clone(), shutdown.clone());
+        let make = move || {
+            if let Some(wf) = weak.upgrade().filter(|_| !stopping.is_cancelled()) {
+                wf.make_kept_starts();
+            }
+        };
+        drop(kept_starts.spawn_blocking_on(make, &handle));
+    }));
 }
 
 /// Reads each project's chat queue on a blocking thread of its own, so Send returns at once and
@@ -1910,6 +1972,19 @@ pub(crate) async fn start_workflow_background(
         Some((store, saved)) => crate::flow_store::Flows::open(store, saved, wf.clone()).await,
         None => None,
     };
+    // No store, or nothing that checks it: what is saved is all there will be, so no stage
+    // waits for a prompt to download (it gets what answers, or `PROMPT.NOT_FOUND`), and no
+    // start waits for a flow to download (the starts kept from before end, saying why).
+    if flows.is_none() || tick.is_none() {
+        let off = wf.clone();
+        let mark = move || {
+            off.set_shared_flows_off();
+            off.set_prompt_store_off();
+        };
+        if let Err(e) = tokio::task::spawn_blocking(mark).await {
+            tracing::warn!(error = %e, "the prompts were not marked as final");
+        }
+    }
     let recovering = wf.clone();
     let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
         Ok(report) => tracing::info!(%report, "workflow runtime recovered"),
@@ -2253,6 +2328,14 @@ async fn serve(
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
     }
+    // The kept starts remote access opening made settle before the stores close.
+    state.kept_starts.close();
+    if tokio::time::timeout(config.drain_timeout, state.kept_starts.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("kept flow starts were still being made at shutdown");
+    }
     // The chat messages whose replies just ended are recorded as cut off before the stores close.
     state.chat_queues.close();
     if tokio::time::timeout(config.drain_timeout, state.chat_queues.wait())
@@ -2336,6 +2419,7 @@ async fn serve(
 mod tests {
     use super::*;
     mod flow_triggers;
+    mod prompt_wait;
     mod watchdog;
 
     /// `tammad store-smoke` runs the shipped binary with [`DaemonConfig::hermetic`]: none of

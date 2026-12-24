@@ -120,6 +120,10 @@ pub const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
 /// Stable code: a step could not run because every account that may do it is out of usage.
 /// The run waits for a reset instead of failing.
 pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
+
+/// A stage's prompt is still downloading from the prompt store: the run waits for it
+/// ([`crate::prompt_wait`]), with no limit, and never runs on another prompt.
+pub const PROMPTS_DOWNLOADING: &str = "PROMPT.DOWNLOADING";
 /// Stable code: only a much weaker model is left for a step (every comparable account is out
 /// or excluded). The step stops and the person is asked; Tamma never runs it again by itself.
 pub const WEAKER_MODEL_ONLY: &str = tamma_providers::hub::WEAKER_MODEL_ONLY;

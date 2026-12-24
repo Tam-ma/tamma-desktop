@@ -241,6 +241,9 @@ pub struct LoadedPrompts {
     pub listed: usize,
     /// The keys of those this app refused ([`Chosen::refused_prompts`] says why).
     pub refused: BTreeSet<String>,
+    /// No prompt store answers on this computer (none is set up, or nothing checks it): what is
+    /// here is all there will be, so a stage waits for nothing.
+    pub store_off: bool,
 }
 
 impl LoadedPrompts {

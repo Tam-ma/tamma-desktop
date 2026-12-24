@@ -8,6 +8,14 @@
 //! no flow to run at all, the Orchestrator says once whether they are still to be downloaded or
 //! this version of Tamma cannot use them.
 //!
+//! A stage whose prompt is still downloading waits for it ([`tamma_workflows::prompt_wait`]):
+//! the prompts waiting runs need are fetched before the others, a new wait starts a check at
+//! once, and while any run waits a failed check is tried again sooner than the hourly check:
+//! the first [`FAST_RETRIES`] within [`FIRST_RETRY`], then each wait twice the last, up to
+//! [`WAITING_RETRY_CEILING`]. Each check says how the store answered for the prompts the
+//! waiting runs need ([`PromptStoreLink`], the worst of the check), which their chats tell the
+//! person.
+//!
 //! The request says nothing about the person or the computer: no account, no identifier, and a
 //! `User-Agent` of the app's name and version only.
 
@@ -21,11 +29,13 @@ use reqwest::{header, redirect, Client, Error as HttpError, Response, StatusCode
 use tamma_core::act_own::{self, OwnAct, WebOutcome};
 use tamma_workflows::flow_store::{
     built_in_keys, log_refused_prompts, Chosen, FlowStore, Refused, RefusedPrompt, Skipped,
-    TrustedKey, CHANNELS, MAX_PROMPT_BYTES,
+    TrustedKey, WantedPrompt, CHANNELS, MAX_PROMPT_BYTES,
 };
 use tamma_workflows::flow_tooling::{MAX_INDEX_BYTES, MAX_VERSION_BYTES};
+use tamma_workflows::prompt_wait::PromptStoreLink;
 use tamma_workflows::shared_flows::Broken;
 use tamma_workflows::Workflows;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -39,6 +49,12 @@ const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const CHECK_SPREAD: Duration = Duration::from_secs(10 * 60);
 /// After a failed check the next one comes sooner, each wait twice the last, up to the normal one.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
+/// While a run waits for prompts (or a kept start on its asker), how many retries in a row come
+/// within [`FIRST_RETRY`] before the waits grow, and the longest they grow to. A client safety
+/// floor on how often the store is asked, not flow policy: the flows say nothing about it, and
+/// a waiting run's own limits are its flow's.
+const FAST_RETRIES: u32 = 3;
+const WAITING_RETRY_CEILING: Duration = Duration::from_secs(15 * 60);
 /// The longest one request may take, its body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -163,6 +179,32 @@ enum Lost {
     Tls,
     #[error("the request failed on the way")]
     Other,
+}
+
+impl Failed {
+    /// How the store answers, as this failure tells it: not reached at all (this computer may
+    /// be offline); reached with an index this version cannot use (only an update helps);
+    /// reached with a file that could not be saved here; or reached and not giving the file.
+    fn link(&self) -> PromptStoreLink {
+        match self {
+            Failed::Lost(Lost::Dns | Lost::Timeout | Lost::Refused | Lost::Other) => {
+                PromptStoreLink::Offline
+            }
+            Failed::Refused(Refused::UnknownSchema | Refused::Signature | Refused::OtherStore) => {
+                PromptStoreLink::UpdateNeeded
+            }
+            Failed::Refused(Refused::Save(_)) => PromptStoreLink::CannotSave,
+            Failed::Lost(Lost::Http(_) | Lost::TooLarge(_) | Lost::Tls)
+            | Failed::Read(_)
+            | Failed::Refused(
+                Refused::TooLarge(_)
+                | Refused::NotAnIndex
+                | Refused::Older { .. }
+                | Refused::Changed(_)
+                | Refused::WrongBytes,
+            ) => PromptStoreLink::Failing,
+        }
+    }
 }
 
 impl Lost {
@@ -383,6 +425,8 @@ pub struct Flows {
     workflows: Arc<Workflows>,
     /// Everything here that may write: it goes on when the check that started it is dropped.
     work: TaskTracker,
+    /// A run started to wait for prompts: the next check starts now.
+    wake: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Flows {
@@ -442,6 +486,9 @@ impl Flows {
         };
         let (name, keys) = (source.name(), config.keys.clone());
         let store = blocking(move || FlowStore::open(&root, &name, channel, keys)).await;
+        let wake = Arc::new(Notify::new());
+        let waits = wake.clone();
+        workflows.on_prompt_wait(Arc::new(move || waits.notify_one()));
         let flows = Arc::new(Flows {
             source,
             http,
@@ -449,13 +496,18 @@ impl Flows {
             logged: Mutex::default(),
             workflows,
             work: TaskTracker::new(),
+            wake,
         });
         flows.publish().await;
         Some(flows)
     }
 
-    /// Checks now, then about every hour until `shutdown`; sooner after a failure. The task
-    /// ends once nothing here writes any more.
+    /// Checks now, then about every hour until `shutdown`; sooner after a failure, sooner still
+    /// while a run waits for prompts ([`retry_wait`]), and at once when a run starts to. Each
+    /// check gives the workflows the flows again ([`Self::publish`]), which makes each kept
+    /// store flow start that may be made now: one whose asker could not be told at the check
+    /// before (its device's record unreadable) is asked about again, soon at first, then less
+    /// often. The task ends once nothing here writes any more.
     /// A connection coming back (`connected`: a sign-in to Tamma AI, hosted Lawh online again)
     /// checks sooner than the next one due: see [`pause`].
     pub fn start(
@@ -465,6 +517,7 @@ impl Flows {
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut failures = 0;
+            let mut asker_rounds = 0;
             loop {
                 let checked = tokio::select! {
                     biased;
@@ -472,10 +525,23 @@ impl Flows {
                     checked = self.check() => checked,
                 };
                 failures = if checked { 0 } else { failures + 1 };
+                let workflows = self.workflows.clone();
+                let (waiting, asker, link) = self
+                    .run(move || {
+                        (
+                            workflows.waits_for_prompts(),
+                            workflows.kept_start_waits_on_its_asker(),
+                            workflows.prompt_store_link(),
+                        )
+                    })
+                    .await;
+                asker_rounds = if asker { asker_rounds + 1 } else { 0 };
+                let wait = retry_wait(failures, asker_rounds, random(), waiting, link);
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
-                    () = pause(failures, &connected) => {}
+                    () = self.wake.notified() => {}
+                    () = pause(wait, failures, &connected) => {}
                 }
             }
             self.work.close();
@@ -489,6 +555,12 @@ impl Flows {
         let index = self.check_index().await;
         if let Err(reason) = &index {
             tracing::warn!(%reason, "the flow index was not updated; the saved flows stay");
+        }
+        // How the store answered for the prompts waiting runs need, the worst of this check: a
+        // later file that came does not hide a needed one that did not.
+        let mut link = Answered::default();
+        if let Err(failed) = &index {
+            self.answered(&mut link, failed.link()).await;
         }
         let mut good = index.is_ok();
         // The versions and prompts are fetched even so: the saved index may still lack some.
@@ -516,11 +588,9 @@ impl Flows {
                 }
                 continue;
             }
-            if let Some(next) = chosen
-                .wanted_prompts
-                .iter()
-                .position(|w| !tried_prompts.contains(w))
-            {
+            let workflows = self.workflows.clone();
+            let needed = self.run(move || workflows.wanted_prompts()).await;
+            if let Some(next) = next_prompt(&chosen.wanted_prompts, &tried_prompts, &needed) {
                 let wanted = chosen.wanted_prompts.swap_remove(next);
                 tried_prompts.insert(wanted.clone());
                 let path = wanted.path.clone();
@@ -534,11 +604,21 @@ impl Flows {
                     }
                     Err(reason) => Err(reason),
                 };
-                if let Err(reason) = taken {
+                if let Err(reason) = &taken {
                     good = false;
                     tracing::warn!(prompt = %wanted.key, %reason, "a prompt file was not downloaded");
                 }
+                if needed.contains(&wanted.key) {
+                    let got = taken
+                        .as_ref()
+                        .map_or_else(Failed::link, |_| PromptStoreLink::Downloading);
+                    self.answered(&mut link, got).await;
+                }
                 continue;
+            }
+            // Nothing a run needs failed in this check: its prompts are coming.
+            if link.worst.is_none() {
+                self.answered(&mut link, PromptStoreLink::Downloading).await;
             }
             self.tell(&chosen).await;
             if good {
@@ -546,6 +626,17 @@ impl Flows {
             }
             return good;
         }
+    }
+
+    /// Takes `got`, how the store answered a request for what waiting runs need, into this
+    /// check's `link`: the worst so far is said, once it changes.
+    async fn answered(&self, link: &mut Answered, got: PromptStoreLink) {
+        let Some(worst) = link.take(got) else {
+            return;
+        };
+        let workflows = self.workflows.clone();
+        self.run(move || workflows.set_prompt_store_link(worst))
+            .await;
     }
 
     async fn check_index(&self) -> Result<(), Failed> {
@@ -581,8 +672,9 @@ impl Flows {
     async fn publish(&self) -> Chosen {
         let chosen = self.with_store(|s| s.choose()).await;
         self.log(&chosen);
-        // Setting the flows only swaps them today. With #965 it also starts the clean-up runs
-        // that waited for one, so no lock is held here and it is off the async threads.
+        // Setting the flows also starts the clean-up runs that waited for one (#965) and makes
+        // the kept store flow starts that may be made now, so no lock is held here and it is off
+        // the async threads.
         let (workflows, loaded, prompts) = (
             self.workflows.clone(),
             chosen.loaded.clone(),
@@ -701,6 +793,70 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How the store answered, within one check, for the prompts waiting runs need.
+#[derive(Debug, Default)]
+struct Answered {
+    worst: Option<PromptStoreLink>,
+}
+
+impl Answered {
+    /// Takes `got`; the worst answer of the check if it is new (to be said), else `None`.
+    /// Within a check an answer never takes back a worse one.
+    fn take(&mut self, got: PromptStoreLink) -> Option<PromptStoreLink> {
+        let worst = self.worst.map_or(got, |w| w.max(got));
+        (self.worst != Some(worst)).then(|| {
+            self.worst = Some(worst);
+            worst
+        })
+    }
+}
+
+/// Which of `wanted` to fetch next: one not `tried` yet, one a waiting run `needs` first.
+fn next_prompt(
+    wanted: &[WantedPrompt],
+    tried: &BTreeSet<WantedPrompt>,
+    needs: &BTreeSet<String>,
+) -> Option<usize> {
+    let untried = |w: &WantedPrompt| !tried.contains(w);
+    wanted
+        .iter()
+        .position(|w| untried(w) && needs.contains(&w.key))
+        .or_else(|| wanted.iter().position(untried))
+}
+
+/// How long until the next check after `failures` failed ones in a row: [`wait_after`], or
+/// sooner ([`waiting_retry`], still spread by `random`): after a failure while a run is
+/// `waiting` for prompts (not when the store's `link` says only an update gets them, where
+/// asking sooner changes nothing), and while a kept store flow start has waited on its asker
+/// (a paired device whose record could not be read) for `asker_rounds` checks in a row.
+fn retry_wait(
+    failures: u32,
+    asker_rounds: u32,
+    random: f64,
+    waiting: bool,
+    link: Option<PromptStoreLink>,
+) -> Duration {
+    let mut wait = wait_after(failures, random);
+    if failures > 0 && waiting && link != Some(PromptStoreLink::UpdateNeeded) {
+        wait = wait.min(waiting_retry(failures, random));
+    }
+    if asker_rounds > 0 {
+        wait = wait.min(waiting_retry(asker_rounds, random));
+    }
+    wait
+}
+
+/// The wait before retry `n` (from 1) of something that waits: within [`FIRST_RETRY`] for the
+/// first [`FAST_RETRIES`], then each twice the last, up to [`WAITING_RETRY_CEILING`]; spread
+/// by `random` in 0..=1.
+fn waiting_retry(n: u32, random: f64) -> Duration {
+    let doublings = n.saturating_sub(FAST_RETRIES).min(16);
+    FIRST_RETRY
+        .saturating_mul(1 << doublings)
+        .min(WAITING_RETRY_CEILING)
+        .mul_f64(0.75 + random / 4.0)
+}
+
 /// How long to wait after a check, with `failures` failed ones in a row and `random` in 0..=1.
 fn wait_after(failures: u32, random: f64) -> Duration {
     let normal = CHECK_EVERY + CHECK_SPREAD.mul_f64(random);
@@ -713,17 +869,17 @@ fn wait_after(failures: u32, random: f64) -> Duration {
     }
 }
 
-/// The wait after a check, with `failures` failed ones in a row: [`wait_after`], or less once
-/// `connected` is told. After a good check a connection back checks at once; after a failure,
-/// no sooner than [`FIRST_RETRY`] after it, so however often a connection comes back the store
-/// is not asked more often than the failure backoff allows at its shortest.
-async fn pause(failures: u32, connected: &tokio::sync::Notify) {
+/// The wait after a check, with `failures` failed ones in a row: `wait` ([`retry_wait`]), or
+/// less once `connected` is told. After a good check a connection back checks at once; after a
+/// failure, no sooner than [`FIRST_RETRY`] after it (or `wait`, when that is sooner), so however
+/// often a connection comes back the store is not asked more often than the backoff allows.
+async fn pause(wait: Duration, failures: u32, connected: &tokio::sync::Notify) {
     let checked_at = tokio::time::Instant::now();
     tokio::select! {
-        () = tokio::time::sleep(wait_after(failures, random())) => {}
+        () = tokio::time::sleep(wait) => {}
         () = connected.notified() => {
             if failures > 0 {
-                tokio::time::sleep_until(checked_at + FIRST_RETRY).await;
+                tokio::time::sleep_until(checked_at + FIRST_RETRY.min(wait)).await;
             }
         }
     }
