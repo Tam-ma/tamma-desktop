@@ -1789,6 +1789,7 @@ Return a JSON object with:
             Ok((
                 tamma_git::BranchSyncOutcome::Synced {
                     changed,
+                    base_moved,
                     base_unread,
                     ..
                 },
@@ -1797,15 +1798,27 @@ Return a JSON object with:
                 if let Some(change) = updated {
                     delivery.change = Some(change);
                 }
+                // The checks compared the tests with the base from before. The server verifies again
+                // on `changed` only, so it is also set when `HEAD` already held the new base:
+                // else the run would arrive at its delivery with nothing verified.
+                let changed = changed || base_moved;
                 if changed {
                     delivery.invalidate_verification();
                     let _ = w.record_cloud_review(wf, false, &[]);
                 }
                 // The run goes on as it is. Only this computer is told why nothing came in.
-                let local_detail = base_unread.then(|| {
-                    "The base branch could not be fetched from the remote, so nothing new was \
-merged from it."
-                        .to_owned()
+                let local_detail = base_unread.map(|why| {
+                    match why {
+                        tamma_git::BaseUnread::NotFetched => {
+                            "The base branch could not be fetched from the remote, so nothing \
+new was merged from it."
+                        }
+                        tamma_git::BaseUnread::NotOnRemote => {
+                            "There is no such base branch on the remote, so there was nothing to \
+merge from it. Push the base branch to have it synced."
+                        }
+                    }
+                    .to_owned()
                 });
                 if let Some(detail) = &local_detail {
                     let _ = w.keep_live_evidence(

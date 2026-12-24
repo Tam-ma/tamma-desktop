@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tamma_git::{
-    BranchSyncOutcome, CheckoutMode, CreateRequest, LandsOn, RemoveOptions, Workspace,
+    BaseUnread, BranchSyncOutcome, CheckoutMode, CreateRequest, LandsOn, RemoveOptions, Workspace,
     WorkspaceConfig,
 };
 
@@ -359,11 +359,11 @@ fn a_sync_with_nothing_to_merge_records_the_base() {
     };
     assert!(held(&rec).contains(&tip));
 
-    for _ in 0..2 {
+    for moved in [true, false] {
         assert!(matches!(
             ws.sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
                 .unwrap(),
-            BranchSyncOutcome::Synced { changed: false, .. }
+            BranchSyncOutcome::Synced { changed: false, base_moved, .. } if base_moved == moved
         ));
         let now = ws.get(&rec.worktree_id).unwrap();
         assert_eq!(ws.effective_base(&now).unwrap(), tip);
@@ -395,7 +395,7 @@ fn a_run_landing_on_the_remote_merges_only_a_fetched_commit() {
         sync(),
         BranchSyncOutcome::Synced {
             changed: false,
-            base_unread: false,
+            base_unread: None,
             ..
         }
     ));
@@ -409,7 +409,7 @@ fn a_run_landing_on_the_remote_merges_only_a_fetched_commit() {
         sync(),
         BranchSyncOutcome::Synced {
             changed: false,
-            base_unread: true,
+            base_unread: Some(BaseUnread::NotFetched),
             ..
         }
     ));
@@ -421,7 +421,7 @@ fn a_run_landing_on_the_remote_merges_only_a_fetched_commit() {
         sync(),
         BranchSyncOutcome::Synced {
             changed: true,
-            base_unread: false,
+            base_unread: None,
             ..
         }
     ));
@@ -492,6 +492,90 @@ fn a_base_that_parted_keeps_both_sides() {
             BranchSyncOutcome::Synced { changed: false, .. }
         ));
     }
+}
+
+/// The two sides of the base branch conflict: the newest alone is the base, as with a git that
+/// cannot merge them.
+#[test]
+fn a_base_whose_sides_conflict_is_the_newest_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    commit_locally(&repo, "both.txt");
+    let rec = worktree(&ws, repo.clone(), "wf-parted-conflict");
+    push_commit_to_origin(tmp.path(), &bare, "both.txt", "theirs\n", "base update");
+    assert!(matches!(
+        ws.sync_branch(&rec.worktree_id, LandsOn::Remote).unwrap(),
+        BranchSyncOutcome::Conflict { .. }
+    ));
+    // The agent merges it and settles the conflict itself.
+    let wt = &rec.worktree_path;
+    git(wt, &["merge", "-X", "theirs", "--no-edit", "origin/main"]);
+    assert!(matches!(
+        ws.sync_branch(&rec.worktree_id, LandsOn::Remote).unwrap(),
+        BranchSyncOutcome::Synced { changed: false, .. }
+    ));
+    assert_eq!(
+        ws.effective_base(&ws.get(&rec.worktree_id).unwrap())
+            .unwrap(),
+        git(&repo, &["rev-parse", "origin/main"])
+    );
+}
+
+/// The merge of two sides of the base branch has the repository's identity and a pinned date: a
+/// sync that runs again makes the same commit.
+#[test]
+fn the_merge_of_a_parted_base_is_the_same_each_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+    commit_locally(&repo, "local.txt");
+    push_commit_to_origin(tmp.path(), &bare, "base.txt", "new\n", "base update");
+    let base_of = |name: &str| {
+        let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join(name))).unwrap();
+        let rec = worktree(&ws, repo.clone(), name);
+        ws.sync_branch(&rec.worktree_id, LandsOn::Remote).unwrap();
+        ws.effective_base(&ws.get(&rec.worktree_id).unwrap())
+            .unwrap()
+    };
+    let first = base_of("wf-same-one");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(first, base_of("wf-same-two"));
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%an %cn", &first]),
+        "Test User Test User"
+    );
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%at", &first]),
+        git(&repo, &["log", "-1", "--format=%ct", "origin/main"])
+    );
+}
+
+/// A run that lands on the remote and whose base branch only this computer has: nothing to sync.
+#[test]
+fn a_base_branch_the_remote_does_not_have_is_named_as_that() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _bare) = init_repo_with_origin(tmp.path());
+    git(&repo, &["checkout", "-b", "local-base"]);
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-not-on-remote".into(),
+            base_ref: "refs/heads/local-base".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    commit_locally(&repo, "local.txt");
+    assert!(matches!(
+        ws.sync_branch(&rec.worktree_id, LandsOn::Remote).unwrap(),
+        BranchSyncOutcome::Synced {
+            changed: false,
+            base_moved: false,
+            base_unread: Some(BaseUnread::NotOnRemote),
+            ..
+        }
+    ));
 }
 
 /// A recorded commit git pruned does not take the base with it.

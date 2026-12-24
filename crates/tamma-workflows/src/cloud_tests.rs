@@ -20,10 +20,14 @@
 //!   branch the run lands on records it, and the base branch's version is then accepted. That
 //!   is the remote's branch as just fetched, or the local one when the work lands there
 //!   ([`tamma_git::LandsOn`]). What a sync merges it always records, so it never leaves a run
-//!   refused for the base branch's own change, unless two versions of it that parted conflict.
+//!   refused for the base branch's own change. One exception: two versions of the base branch
+//!   that parted and cannot be merged into one commit, because they conflict or because git is
+//!   older than 2.38 (then any two that parted). The sync records the newest alone, and what
+//!   only the other one changed stays refused until the person brings the two together.
 //!
 //! **An older version of a test the base branch changed** is refused too, although it is the
-//! recorded base's: with the newer one in a commit `HEAD` holds, it would undo that change.
+//! recorded base's: with the newer one in a commit `HEAD` holds, it would undo that change. So is
+//! an edit of a test only that newer commit has. Neither is put back.
 //!
 //! **When the worktree's protected git settings changed** since it was made (a first `npm install`
 //! with husky sets `core.hooksPath`), Tamma's guarded git refuses it. The files on disk are still
@@ -92,6 +96,9 @@ pub struct RefusedTests {
     /// The files that hold the base branch's own newer version, from a commit Tamma did not
     /// record. Nobody should undo those.
     pub upstream: Vec<String>,
+    /// Like `upstream`, from commits of the base branch that parted from the recorded base: a
+    /// sync alone does not accept them.
+    pub parted: Vec<String>,
     /// The checkpoint that holds the worktree as it was, when files were put back.
     pub kept: Option<String>,
 }
@@ -118,6 +125,15 @@ newer version, bring that one back): ");
 accepted once Tamma itself has synced this branch with the base branch and found them there: ",
             );
             out.push_str(&self.upstream.join(", "));
+        }
+        if !self.parted.is_empty() {
+            out.push_str(
+                "\nThese hold a version from commits of the base branch that went another way \
+than the ones Tamma compares with. Leave them as they are. The person has to push the local \
+commits of the base branch, or merge the remote's branch into the local one. Tamma's next sync \
+then accepts them: ",
+            );
+            out.push_str(&self.parted.join(", "));
         }
         out.push_str("\nWhat was refused: ");
         out.extend(self.detail.chars().take(MAX_DETAIL));
@@ -260,18 +276,18 @@ impl Workflows {
     }
 }
 
-/// The existing tests and test helpers of the last few base commits. A commit's never change.
+/// The existing tests and test helpers of the last few base-branch commits. A commit's never change.
 static TESTS_OF_BASE: LazyLock<Mutex<Vec<BaseTests>>> = LazyLock::new(Mutex::default);
 
-/// A base commit, and its test files and helpers.
+/// A base-branch commit, and its test files and helpers.
 type BaseTests = (String, Arc<Vec<String>>);
 
 const MAX_BASES: usize = 16;
 
-fn tests_of_base(c: &Compared<'_>) -> std::result::Result<Arc<Vec<String>>, String> {
+fn tests_of(c: &Compared<'_>, commit: &str) -> std::result::Result<Arc<Vec<String>>, String> {
     let known = |all: &[BaseTests]| {
         all.iter()
-            .find(|(base, _)| *base == c.base)
+            .find(|(base, _)| base == commit)
             .map(|(_, paths)| paths.clone())
     };
     let lock = || {
@@ -282,40 +298,42 @@ fn tests_of_base(c: &Compared<'_>) -> std::result::Result<Arc<Vec<String>>, Stri
     if let Some(paths) = known(&lock()) {
         return Ok(paths);
     }
-    let (paths, _) = tracked_guard::base_tracked_test_and_helper_files(
-        Some(&c.git),
-        &c.root,
-        &c.base,
-        &[],
-        &[],
-    )?;
+    let (paths, _) =
+        tracked_guard::base_tracked_test_and_helper_files(Some(&c.git), &c.root, commit, &[], &[])?;
     let paths = Arc::new(paths);
     let mut all = lock();
     if known(&all).is_none() {
         if all.len() >= MAX_BASES {
             all.remove(0);
         }
-        all.push((c.base.clone(), paths.clone()));
+        all.push((commit.to_owned(), paths.clone()));
     }
     Ok(paths)
 }
+
+/// Files and the version each goes back to (`None`: deleted).
+type Versions = Vec<(String, Option<String>)>;
 
 /// What [`find`] refuses.
 struct Found {
     /// Each refused file, and what changed in it.
     edits: BTreeMap<String, String>,
     /// The approved versions files go back to.
-    approved: Vec<(String, Option<String>)>,
+    approved: Versions,
     /// See [`base_branch_changed`]. `None` when the base branch could not be read: then nothing
     /// may be put back.
     newer: Option<BTreeMap<String, Newer>>,
 }
 
-/// A test file the base branch changed after the recorded base, in a commit `HEAD` holds.
+/// A test file the base branch changed or added after the recorded base, in a commit `HEAD`
+/// holds.
 struct Newer {
     /// Whether the worktree has that newer version.
     same: bool,
-    /// What the worktree undoes of it, when the recorded base still has the older version.
+    /// Whether that commit parted from the recorded base.
+    parted: bool,
+    /// What the worktree undoes of it, when the recorded base still has the older version, or
+    /// none.
     undone: Option<String>,
 }
 
@@ -348,36 +366,47 @@ fn edits_since(
     Ok(edits)
 }
 
-fn find(
+/// The edits of `paths` since `commit` that nothing approved, and the approved versions that
+/// count there.
+fn unapproved(
     c: &Compared<'_>,
+    commit: &str,
     approved: &Approved,
     tree: Option<&str>,
-) -> std::result::Result<Found, String> {
-    let tracked = tests_of_base(c)?;
-    let from_base = edits_since(c, &c.base, &[], tree, &tracked)?;
-    // A file that is as in the base needs no approval. Only the others are measured against
+    paths: &[String],
+) -> std::result::Result<(Vec<TrackedFileChange>, Versions), String> {
+    let edits = edits_since(c, commit, &[], tree, paths)?;
+    // A file that is as in `commit` needs no approval. Only the others are measured against
     // what was approved.
-    let approved: Vec<(String, Option<String>)> = from_base
+    let approvals: Versions = edits
         .iter()
         .filter_map(|edit| {
             let (blob, run_base) = approved.get(&edit.path)?;
             // An approved deletion covers a file that is gone, not one written again.
             let applies = (blob.is_some() || edit.now_text.is_none())
-                && approval_holds(c, run_base.as_deref()?, &edit.path);
+                && approval_holds(c, commit, run_base.as_deref()?, &edit.path);
             applies.then(|| (edit.path.clone(), blob.clone()))
         })
         .collect();
-    let edits = if approved.is_empty() {
-        from_base
-    } else {
-        let paths: Vec<String> = from_base.into_iter().map(|e| e.path).collect();
-        edits_since(c, &c.base, &approved, tree, &paths)?
-    };
+    if approvals.is_empty() {
+        return Ok((edits, approvals));
+    }
+    let paths: Vec<String> = edits.into_iter().map(|e| e.path).collect();
+    Ok((edits_since(c, commit, &approvals, tree, &paths)?, approvals))
+}
+
+fn find(
+    c: &Compared<'_>,
+    approved: &Approved,
+    tree: Option<&str>,
+) -> std::result::Result<Found, String> {
+    let tracked = tests_of(c, &c.base)?;
+    let (edits, approvals) = unapproved(c, &c.base, approved, tree, &tracked)?;
     let mut edits: BTreeMap<String, String> = edits
         .into_iter()
         .map(|e| (e.path.clone(), e.summary()))
         .collect();
-    let newer = match base_branch_changed(c, &tracked, tree) {
+    let newer = match base_branch_changed(c, &tracked, approved, tree) {
         Ok(newer) => Some(newer),
         // What is refused already stays refused. Without a refusal, nothing passes unread.
         Err(why) if edits.is_empty() => return Err(why),
@@ -387,7 +416,8 @@ fn find(
         }
     };
     // The older version of a test the base branch changed passes the comparison with the
-    // recorded base, and would undo the base branch's change. An agent can move the refs this is
+    // recorded base, and would undo the base branch's change; a test it added is not in the
+    // recorded base at all. An agent can move the refs this is
     // read from, so it only ever adds refusals.
     for (path, file) in newer.iter().flatten() {
         if let Some(undone) = &file.undone {
@@ -396,14 +426,14 @@ fn find(
     }
     Ok(Found {
         edits,
-        approved,
+        approved: approvals,
         newer,
     })
 }
 
-/// Whether the base still holds `path` as it was where the approving coding run started. When a
-/// sync brought in another version since, the approved one would undo it, so it no longer counts.
-fn approval_holds(c: &Compared<'_>, run_base: &str, path: &str) -> bool {
+/// Whether `base` still holds `path` as it was where the approving coding run started. When the
+/// base branch has another version since, the approved one would undo it, so it no longer counts.
+fn approval_holds(c: &Compared<'_>, base: &str, run_base: &str, path: &str) -> bool {
     if !tamma_git::runner::is_full_oid(run_base) {
         return false;
     }
@@ -416,11 +446,11 @@ fn approval_holds(c: &Compared<'_>, run_base: &str, path: &str) -> bool {
             .filter(|out| out.success())
             .map(|out| out.text())
     };
-    let Some(common) = read(&["merge-base", &c.base, run_base]) else {
+    let Some(common) = read(&["merge-base", base, run_base]) else {
         return false;
     };
     let blob = |oid: &str| read(&["rev-parse", "--verify", "--quiet", &format!("{oid}:{path}")]);
-    blob(&common).is_some_and(|then| blob(&c.base) == Some(then))
+    blob(&common).is_some_and(|then| blob(base) == Some(then))
 }
 
 fn put_back(c: &Compared<'_>, wf: &WorkflowRow, found: &Found) -> RefusedTests {
@@ -436,11 +466,15 @@ fn put_back(c: &Compared<'_>, wf: &WorkflowRow, found: &Found) -> RefusedTests {
         .keys()
         .cloned()
         .partition(|p| has_newer(p).is_some_and(|file| file.same));
+    let (parted, upstream): (Vec<String>, Vec<String>) = upstream
+        .into_iter()
+        .partition(|p| has_newer(p).is_some_and(|file| file.parted));
     let nothing_put_back = |left: Vec<String>| RefusedTests {
         detail: detail.clone(),
         restored: Vec::new(),
         left,
         upstream: upstream.clone(),
+        parted: parted.clone(),
         kept: None,
     };
     // Without the guarded git no copy can be made and nothing may be written.
@@ -486,16 +520,19 @@ fn put_back(c: &Compared<'_>, wf: &WorkflowRow, found: &Found) -> RefusedTests {
         restored,
         left,
         upstream,
+        parted,
         kept,
     }
 }
 
-/// The `paths` the base branch itself changed after the recorded base, in a commit `HEAD` holds
-/// (the agent merged it, or an older version of Tamma synced it). Putting one back would undo
-/// the base branch's own change. `tree` is what a commit of the worktree records.
+/// The recorded base's tests (`paths`) the base branch itself changed after it, in a commit
+/// `HEAD` holds (the agent merged it, or an older version of Tamma synced it), and the tests and
+/// helpers only that commit has. Putting one back would undo the base branch's own change.
+/// `tree` is what a commit of the worktree records.
 fn base_branch_changed(
     c: &Compared<'_>,
     paths: &[String],
+    approved: &Approved,
     tree: Option<&str>,
 ) -> std::result::Result<BTreeMap<String, Newer>, String> {
     let text = |e: tamma_git::GitError| e.to_string();
@@ -512,6 +549,7 @@ fn base_branch_changed(
         return Ok(out);
     }
     let base_tree = entries(&c.base)?;
+    let known: std::collections::BTreeSet<&String> = paths.iter().collect();
     for held in &ahead {
         // Only the newest say what the base branch has now.
         let mut superseded = false;
@@ -528,12 +566,14 @@ fn base_branch_changed(
             .args(["merge-base", &c.base, held])
             .run_allow_fail()
             .map_err(text)?;
-        let parted_tree = match parted.success().then(|| parted.text()) {
-            Some(oid) if oid != c.base => entries(&oid)?,
+        let common = parted.success().then(|| parted.text());
+        let parted = common.as_ref() != Some(&c.base);
+        let parted_tree = match common {
+            Some(oid) if parted => entries(&oid)?,
             _ => base_tree.clone(),
         };
         let held_tree = entries(held)?;
-        let changed: Vec<String> = paths
+        let mut changed: Vec<String> = paths
             .iter()
             .filter(|p| {
                 let now = held_tree.get(*p);
@@ -541,10 +581,18 @@ fn base_branch_changed(
             })
             .cloned()
             .collect();
+        // What only `held` guards: a test it added, or a file that is a test or a helper since.
+        // The latter may be no change of the base branch, and an edit of it counts all the same.
+        changed.extend(
+            tests_of(c, held)?
+                .iter()
+                .filter(|p| !known.contains(p))
+                .cloned(),
+        );
         if changed.is_empty() {
             continue;
         }
-        let edits = edits_since(c, held, &[], tree, &changed)?;
+        let (edits, _) = unapproved(c, held, approved, tree, &changed)?;
         let tree_now = tree.map(entries).transpose()?;
         for path in changed {
             let undone = if held_tree.contains_key(&path) {
@@ -562,9 +610,11 @@ fn base_branch_changed(
             let base_is_older = base_tree.get(&path) == parted_tree.get(&path);
             let file = out.entry(path).or_insert(Newer {
                 same: false,
+                parted: true,
                 undone: None,
             });
             file.same |= undone.is_none();
+            file.parted &= parted;
             if base_is_older {
                 file.undone = file.undone.take().or(undone);
             }

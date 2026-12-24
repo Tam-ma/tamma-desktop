@@ -573,7 +573,8 @@ async fn a_base_the_agent_merges_by_itself_is_refused_and_not_undone() {
     let sync = r.git_action("sync");
     assert_eq!(
         (sync.status, sync.changed),
-        (CallStatus::Succeeded, Some(false))
+        (CallStatus::Succeeded, Some(true)),
+        "nothing to merge, and another base to verify against"
     );
     assert_eq!(status_and_note(&r.edits_app()), DONE);
     assert_eq!(status_and_note(&r.git_action("commit")), DONE);
@@ -661,6 +662,117 @@ async fn the_older_version_of_a_test_the_base_branch_changed_is_refused() {
         assert_eq!(status_and_note(&r.edits_app()), DONE);
         assert_eq!(status_and_note(&r.verify()), DONE);
     }
+}
+
+const NEW_TEST: &str = "test/new_case.test.js";
+
+/// The base branch adds a test and the agent merges that commit by itself: the recorded base
+/// does not have the test, and it is guarded all the same. Weakened or deleted, on disk or
+/// committed, with or without a sync after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_only_a_newer_base_commit_has_is_guarded() {
+    for (deleted, synced) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("deleted: {deleted}, synced: {synced}");
+        let r = run().await;
+        std::fs::write(r.repo.join(NEW_TEST), UPSTREAM_TEST).unwrap();
+        git(&r.repo, &["add", "-A"]);
+        git(&r.repo, &["commit", "-q", "-m", "upstream"]);
+        // The control: merged and left alone, it is no edit.
+        let merged = r.write_step(|wt| {
+            git(wt, &["merge", "-q", "main"]);
+        });
+        assert_eq!(status_and_note(&merged), DONE, "{what}");
+        assert_eq!(status_and_note(&r.verify()), DONE, "{what}");
+
+        let edit = move |wt: &Path| {
+            if deleted {
+                std::fs::remove_file(wt.join(NEW_TEST)).unwrap();
+            } else {
+                std::fs::write(wt.join(NEW_TEST), WEAKENED_TEST).unwrap();
+            }
+            agent_commits(wt);
+        };
+        assert_eq!(status_and_note(&r.write_step(edit)), REFUSED, "{what}");
+        // Not put back: only refs an agent can move name that commit.
+        let on_disk = std::fs::read_to_string(r.wt.join(NEW_TEST)).ok();
+        let edited = (!deleted).then(|| WEAKENED_TEST.to_owned());
+        assert_eq!(on_disk, edited, "{what}");
+        assert_eq!(status_and_note(&r.verify()), REFUSED, "{what}");
+        assert_eq!(status_and_note(&r.git_action("commit")), REFUSED, "{what}");
+        if synced {
+            let sync = r.git_action("sync");
+            assert_eq!(
+                (sync.status, sync.changed),
+                (CallStatus::Succeeded, Some(true)),
+                "{what}"
+            );
+            // Recorded now, so this one goes back.
+            assert_eq!(status_and_note(&r.verify()), REFUSED, "{what}");
+            let on_disk = std::fs::read_to_string(r.wt.join(NEW_TEST)).unwrap();
+            assert_eq!(on_disk, UPSTREAM_TEST, "{what}");
+        } else {
+            r.write_step(|wt| std::fs::write(wt.join(NEW_TEST), UPSTREAM_TEST).unwrap());
+        }
+        assert_eq!(status_and_note(&r.edits_app()), DONE, "{what}");
+        assert_eq!(status_and_note(&r.verify()), DONE, "{what}");
+    }
+}
+
+/// A verify that passed, then a sync that finds the newer base in `HEAD` already: nothing is
+/// merged, and what was verified against the earlier base is verified again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_that_only_moves_the_base_ends_the_earlier_verification() {
+    let r = run().await;
+    std::fs::write(r.repo.join(NEW_TEST), UPSTREAM_TEST).unwrap();
+    git(&r.repo, &["add", "-A"]);
+    git(&r.repo, &["commit", "-q", "-m", "upstream"]);
+    r.write_step(|wt| {
+        git(wt, &["merge", "-q", "main"]);
+    });
+    let verified = || r.exec.delivery.lock().unwrap().verified;
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+    assert!(verified());
+    let head = git(&r.wt, &["rev-parse", "main"]);
+    assert_eq!(r.git_action("sync").changed, Some(true));
+    assert!(!verified());
+    git(&r.wt, &["merge-base", "--is-ancestor", head.trim(), "HEAD"]);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+    assert_eq!(r.git_action("sync").changed, Some(false));
+    assert!(verified());
+}
+
+/// The remote and the person's unpushed commit changed the same test, and the run holds both. A
+/// sync cannot take the person's side: the note names what the person has to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_that_parted_and_conflicts_names_the_way_on() {
+    let (r, remote) = run_landing_on_the_remote().await;
+    r.push_upstream(remote.path(), WEAKENED_TEST);
+    std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+    git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
+    // The remote's version becomes the base, then the agent takes the person's.
+    assert_eq!(r.git_action("sync").changed, Some(true));
+    let out = r.write_step(|wt| {
+        git(wt, &["merge", "-q", "-X", "theirs", "--no-edit", "main"]);
+    });
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+    let told = r.exec.delivery.lock().unwrap().refused_tests.clone();
+    assert!(
+        told.as_deref()
+            .is_some_and(|note| note.contains("merge the remote's branch into the local one")),
+        "{told:?}"
+    );
+
+    git(&r.repo, &["fetch", "-q", "origin"]);
+    git(
+        &r.repo,
+        &["merge", "-q", "-X", "ours", "--no-edit", "origin/main"],
+    );
+    git(&r.repo, &["push", "-q", "origin", "main"]);
+    assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
 }
 
 impl Run {
@@ -842,7 +954,7 @@ async fn a_test_change_from_the_remote_is_accepted_once_tamma_synced() {
         let sync = r.git_action("sync");
         assert_eq!(
             (sync.status, sync.changed),
-            (CallStatus::Succeeded, Some(!agent_merges))
+            (CallStatus::Succeeded, Some(true))
         );
         assert_eq!(status_and_note(&r.edits_app()), DONE);
         r.refused_edit();

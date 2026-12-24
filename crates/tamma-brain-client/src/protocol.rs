@@ -1637,7 +1637,8 @@ pub struct StepReceipt {
     pub lint_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_approved: Option<bool>,
-    /// Sync stage: `true` when syncing moved the branch head, `false` otherwise.
+    /// Sync stage: `true` when syncing moved the branch head or the base the run is checked
+    /// against (the server then verifies again), `false` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<bool>,
     #[serde(default, skip_serializing_if = "omit_notes")]
