@@ -371,6 +371,72 @@ fn red_is_measured_on_the_tests_only_commit_a() {
     );
 }
 
+/// A coding run started while Tamma's prompts download waits for its session prompt: no turn
+/// without it, never stalled or failed, one line in the chat once the store answered. When the prompt comes it goes on by
+/// itself, on that prompt, with nothing more said.
+#[test]
+fn a_coding_run_started_during_the_download_waits_then_goes_on_by_itself() {
+    let (h, repo, agent, runner, wf, base_oid) = setup(false);
+    let kicks = common::record_kicks(&wf);
+    let keys = ["developer/implement-tdd", "developer/_system"];
+    let store = common::DownloadingStore::install(&wf, &keys);
+    agent.push(|turn| {
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet");
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    let id = start_session(&wf, &repo, &base_oid, None);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    common::drive_kicked(&wf, &kicks);
+    assert!(agent.turns().is_empty(), "no turn without its prompt");
+    // The prompt is looked up first: nothing of the stage ran while it waits (no test baseline).
+    assert!(runner.runs().is_empty(), "{:?}", runner.runs());
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(run["status"], "active", "stage: {}", run["stage"]);
+    assert!(
+        run["last_error"].is_null(),
+        "not stalled: {}",
+        run["status"]
+    );
+    assert_eq!(common::prompt_lines(&h), Vec::<(String, String)>::new());
+    let link = tamma_workflows::prompt_wait::PromptStoreLink::Downloading;
+    wf.set_prompt_store_link(link);
+    let downloading = [(link.kind().to_owned(), link.text().to_owned())];
+    assert_eq!(common::prompt_lines(&h), downloading);
+
+    store.arrive(&wf, &keys);
+    // The coding run goes on, then the work run it belongs to is driven on its result.
+    assert_eq!(
+        common::drive_kicked(&wf, &kicks),
+        [id.clone(), "wf-single".to_owned()]
+    );
+    let turns = agent.turns();
+    assert_eq!(turns.len(), 1);
+    assert!(
+        turns[0]
+            .prompt
+            .starts_with("ROLE PROMPT developer/implement-tdd"),
+        "the turn's prompt is another"
+    );
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(run["status"], "completed", "stage: {}", run["stage"]);
+    assert_eq!(common::prompt_lines(&h), downloading);
+}
+
 #[test]
 fn red_falls_back_to_overlay_when_there_is_no_tests_only_commit() {
     let (h, repo, agent, runner, wf, base_oid) = setup(false);
@@ -765,6 +831,55 @@ fn fast_path_param_starts_single_session_with_implement_tdd_prompt() {
             .any(|e| e["definition_id"] == "adl.coding" && e["stage_key"] == "tdd"),
         "expected WORKFLOW.INPUTS.RECORDED for adl.coding tdd: {recorded:?}"
     );
+}
+
+/// A work run whose coding run waits for its prompt shows that it waits, with the code: not
+/// as working. When the prompt comes it works again, on that prompt.
+#[test]
+fn a_work_run_whose_coding_run_waits_for_prompts_shows_waiting_with_the_code() {
+    let (h, repo, agent, _runner, wf, _base_oid) = setup(false);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let kicks = common::record_kicks(&wf);
+    // Only the coding run's session prompt: the work run's own stages find theirs.
+    let keys = ["developer/implement-tdd"];
+    let store = common::DownloadingStore::install(&wf, &keys);
+    agent.push(|turn| {
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet");
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+    let wf_id = start_fast_path_workflow(&h, &wf, &repo, "ISSUE-FP-WAIT");
+    common::drive_kicked(&wf, &kicks);
+    assert!(agent.turns().is_empty(), "no turn without its prompt");
+    let st = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
+    assert_eq!(st["coding"]["waiting_for_prompts"], true, "{st}");
+    assert_eq!(st["coding"]["waiting_code"], "PROMPT.DOWNLOADING", "{st}");
+    assert_eq!(st["coding"]["running"], false, "{st}");
+    assert_eq!(st["status"], "waiting", "{st}");
+    assert_eq!(st["waiting_on"], "prompts", "{st}");
+    // The work run itself does not wait for a prompt: its coding run does.
+    assert_eq!(st["waiting_for_prompts"], false, "{st}");
+
+    store.arrive(&wf, &keys);
+    common::drive_kicked(&wf, &kicks);
+    let stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
+    assert_eq!(stages, vec![coding::SESSION]);
+    let st = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
+    assert_ne!(st["coding"]["waiting_for_prompts"], true, "{st}");
 }
 
 #[derive(Debug)]
