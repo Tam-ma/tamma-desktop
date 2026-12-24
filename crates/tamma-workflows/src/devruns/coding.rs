@@ -1385,8 +1385,9 @@ impl State {
             // person is asked how to go on.
             Outcome::Blocked => {
                 next.measured_failure = None;
-                if let Some(sha) = next.standing_red_edit(&stage, receipt) {
-                    next.unreasoned_red_tests_sha256 = Some(sha);
+                // Set from this attempt alone: an edit restored since is no edit now.
+                next.unreasoned_red_tests_sha256 = next.standing_red_edit(&stage, receipt);
+                if next.unreasoned_red_tests_sha256.is_some() {
                     next.red_edit_missing = Some("The step reported that it is blocked.".into());
                     return next.red_edit_wait("The step reported that it is blocked. ");
                 }
@@ -6740,6 +6741,34 @@ mod tests {
         r.status = status;
         r.tests_measured = true;
         r
+    }
+
+    /// Green refused as `red_tests_edited`, and Tamma restored the tests; the next reply is
+    /// blocked, naming no tool, with the tests as red wrote them; the person answers; blocked
+    /// again. That is the same result after the answer, never the red-edit card for an edit that
+    /// is gone: the blocked attempt sets the hash from itself alone.
+    #[test]
+    fn a_blocked_reply_after_a_restored_edit_asks_the_same_result_not_the_red_edit_card() {
+        let s = at_green().advance(Some(&green(true, SHA2)), 0);
+        assert_eq!(rerun(&s).0, Some(RED_TESTS_EDITED));
+        assert_eq!(s.unreasoned_red_tests_sha256.as_deref(), Some(SHA2));
+        let mut blocked = green(false, SHA);
+        blocked.status = Status::Blocked;
+        let s = s.advance(Some(&blocked), 0);
+        assert_eq!(s.unreasoned_red_tests_sha256, None);
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(super::super::debug::REPEATING)
+        );
+        let retry = s.apply_human(Some(CHOICE_MORE_INFO), Some("Say what blocks you."), 0);
+        assert!(retry.pending.is_none() && !retry.is_terminal());
+        let again = retry.advance(Some(&blocked), 0);
+        assert_eq!(
+            again.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(missing_tool::SAME_AFTER_ANSWER)
+        );
+        assert_eq!(again.unreasoned_red_tests_sha256, None);
+        assert!(again.red_edit_missing.is_none());
     }
 
     fn refused_twice() -> State {
