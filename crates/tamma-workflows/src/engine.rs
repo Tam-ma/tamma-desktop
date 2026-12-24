@@ -1189,6 +1189,12 @@ pub(crate) enum Step {
     CloudEscalated {
         run_id: String,
     },
+    /// A new coding or debug run (`run`) was refused before it started: the work waits on
+    /// [`crate::devruns::FLOW_OFF_GATE`] for what refused it (`off`, as the refusal said).
+    FlowOff {
+        run: crate::devruns::Kind,
+        off: crate::devruns::FlowOff,
+    },
     Rejected {
         reason: String,
     },
@@ -2202,6 +2208,7 @@ fn say_flow_off(
     tx: &Connection,
     wf: &WorkflowRow,
     run: &str,
+    flow_id: Option<&str>,
     reason: &str,
     now: &str,
 ) -> Result<()> {
@@ -2218,20 +2225,12 @@ fn say_flow_off(
         wf,
         "waiting",
         json!({"stage_id": stage, "gate": crate::devruns::FLOW_OFF_GATE, "run": run,
-               "reason": reason, "message": text}),
+               "bookmark_id": flow_id, "reason": reason, "message": text}),
     )?;
     if let Some(stage) = stage {
         crate::orc::thread_note_listing(tx, wf, "run.paused", stage, text, None, now)?;
     }
     Ok(())
-}
-
-/// The kind of run (`coding`, `debug`) a [`crate::devruns::FLOW_TURNED_OFF`] refusal held back.
-fn flow_off_run(e: &WorkflowError) -> Option<&str> {
-    let data = e.data.as_ref()?;
-    (e.stable_code() == Some(crate::devruns::FLOW_TURNED_OFF))
-        .then(|| data["run"].as_str())
-        .flatten()
 }
 
 /// What the person is told while their work waits for a flow the store turned off, or whose
@@ -4857,22 +4856,22 @@ impl Workflows {
     /// there, where this computer's flow store has no say), and either a flow of its tree is
     /// off ([`crate::devruns::flow_off`]) or a store is in use and none of its index could be
     /// read (`no_index`: it fails closed). Only parked work is held so: a new start with no
-    /// index is not refused.
+    /// index is not refused. With why, the flow of its tree that holds it, when one does (none
+    /// when the store's index cannot be read).
     fn flow_off_hold(
         &self,
         flows: &crate::shared_flows::Loaded,
         kind: crate::devruns::Kind,
-    ) -> Option<&'static str> {
+    ) -> Option<(&'static str, Option<String>)> {
         if crate::devruns::DevBackend::engine(&*self.dev_backend_for_new(kind)) != "local" {
             None
         } else if flows.no_index {
-            Some(
-                flows
-                    .never_asked
-                    .unwrap_or(crate::devruns::FLOW_STORE_UNREADABLE),
-            )
+            let why = flows
+                .never_asked
+                .unwrap_or(crate::devruns::FLOW_STORE_UNREADABLE);
+            Some((why, None))
         } else {
-            crate::devruns::flow_off(flows, kind).map(|off| off.reason)
+            crate::devruns::flow_off(flows, kind).map(|off| (off.reason, Some(off.flow_id)))
         }
     }
 
@@ -4882,20 +4881,25 @@ impl Workflows {
     /// with the flow still off) says the new reason once. Returns the runs released.
     pub fn resume_flow_off_waits(&self) -> Result<Vec<String>> {
         let flows = self.shared_flows();
-        let holds: Vec<(crate::devruns::Kind, Option<&'static str>)> =
+        type Hold = Option<(&'static str, Option<String>)>;
+        let holds: Vec<(crate::devruns::Kind, Hold)> =
             [crate::devruns::Kind::Coding, crate::devruns::Kind::Debug]
                 .into_iter()
                 .map(|kind| (kind, self.flow_off_hold(&flows, kind)))
                 .collect();
-        let hold_of = |run: &str| -> Option<&'static str> {
+        let hold_of = |run: &str| -> Hold {
             let kind = crate::devruns::Kind::parse(run)?;
-            holds.iter().find(|(k, _)| *k == kind).and_then(|(_, h)| *h)
+            holds
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .and_then(|(_, h)| h.clone())
         };
         let now = self.now();
         let released = self.tx(|tx| {
             let mut stmt = tx.prepare(
                 "SELECT workflow_id, json_extract(escalation, '$.flow_off.run'),
-                        json_extract(escalation, '$.flow_off.store')
+                        json_extract(escalation, '$.flow_off.store'),
+                        json_extract(escalation, '$.flow_off.flow_id')
                  FROM workflows
                  WHERE status = 'waiting' AND json_extract(escalation, '$.flow_off') IS NOT NULL
                  ORDER BY workflow_id",
@@ -4906,12 +4910,13 @@ impl Workflows {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
             let mut released = Vec::new();
-            for (id, run, store) in rows {
+            for (id, run, store, flow_id) in rows {
                 match hold_of(&run) {
                     None => {
                         tx.execute(
@@ -4923,20 +4928,25 @@ impl Workflows {
                         emit_resumed_event(tx, &load_workflow(tx, &id)?, "flow_on")?;
                         released.push(id);
                     }
-                    Some(reason) => {
+                    Some((reason, held_by)) => {
                         // Why it waits, when that is about the store, not the flow.
                         let now_store =
                             (reason != crate::shared_flows::TURNED_OFF).then_some(reason);
                         if now_store != store.as_deref() {
+                            // The flow that holds it now, when one does; an index that cannot
+                            // be read names none, and the one recorded stays.
+                            let flow_id = held_by.or(flow_id);
                             tx.execute(
-                                "UPDATE workflows SET updated_at = ?3, escalation = CASE
-                                     WHEN ?2 IS NULL THEN json_remove(escalation, '$.flow_off.store')
-                                     ELSE json_set(escalation, '$.flow_off.store', ?2) END
+                                "UPDATE workflows SET updated_at = ?3, escalation = json_set(
+                                     CASE WHEN ?2 IS NULL
+                                          THEN json_remove(escalation, '$.flow_off.store')
+                                          ELSE json_set(escalation, '$.flow_off.store', ?2) END,
+                                     '$.flow_off.flow_id', ?4)
                                  WHERE workflow_id = ?1",
-                                params![id, now_store, now],
+                                params![id, now_store, now, flow_id],
                             )?;
                             let wf = load_workflow(tx, &id)?;
-                            say_flow_off(tx, &wf, &run, reason, &now)?;
+                            say_flow_off(tx, &wf, &run, flow_id.as_deref(), reason, &now)?;
                         }
                     }
                 }
@@ -6284,6 +6294,18 @@ impl Workflows {
             }
         };
         let now = self.now();
+        // A refused coding or debug start waits as any wait does, on the flow-off gate, for what
+        // the refusal named.
+        let (step, flow_off) = match step {
+            Step::FlowOff { run, off } => (
+                Step::Waiting {
+                    bookmark_id: run.as_str().to_owned(),
+                    kind: crate::devruns::FLOW_OFF_GATE.into(),
+                },
+                Some(off),
+            ),
+            other => (other, None),
+        };
         match step {
             Step::RevisitImplementation => Ok(None),
             Step::RevisitStage {
@@ -6416,12 +6438,6 @@ impl Workflows {
                 Ok(None)
             }
             Step::Waiting { bookmark_id, kind } => {
-                let flow_off = if kind == crate::devruns::FLOW_OFF_GATE {
-                    crate::devruns::Kind::parse(&bookmark_id)
-                        .and_then(|run| crate::devruns::flow_off(&self.shared_flows(), run))
-                } else {
-                    None
-                };
                 let cloud_retry_after: Option<i64> = self.tx(|tx| {
                     let retry_after_ms = if kind == "cloud_backoff" {
                         let current = load_workflow(tx, &wf.workflow_id)?;
@@ -6457,17 +6473,13 @@ impl Workflows {
                             params![wf.workflow_id, esc, now],
                         )?;
                         usize::from(was_running)
-                    } else if kind == crate::devruns::FLOW_OFF_GATE {
+                    } else if let Some(off) = &flow_off {
                         // The run it waits to start (`bookmark_id`, its kind) and the flow of its
-                        // tree that is off, so turning the tree on again finds it; and why, when
-                        // that is about the store (a switch it cannot read), as a later check
+                        // tree the refusal named, so turning the tree on again finds it; and why,
+                        // when that is about the store (a switch it cannot read), as a later check
                         // records it ([`Self::resume_flow_off_waits`]).
-                        let mut held = json!({"run": bookmark_id,
-                                              "flow_id": flow_off.as_ref().map(|o| &o.flow_id)});
-                        if let Some(off) = flow_off
-                            .as_ref()
-                            .filter(|o| o.reason != crate::shared_flows::TURNED_OFF)
-                        {
+                        let mut held = json!({"run": bookmark_id, "flow_id": off.flow_id});
+                        if off.reason != crate::shared_flows::TURNED_OFF {
                             held["store"] = json!(off.reason);
                         }
                         let esc = serde_json::to_string(&json!({"flow_off": held}))?;
@@ -6487,16 +6499,13 @@ impl Workflows {
                         if let Some(until) = retry_after_ms {
                             payload["retry_after_ms"] = json!(until);
                         }
-                        if kind == crate::devruns::FLOW_OFF_GATE {
+                        if let Some(off) = &flow_off {
                             // Said plainly: the work is not done and has not failed, it waits.
-                            let reason = flow_off
-                                .as_ref()
-                                .map_or(crate::shared_flows::TURNED_OFF, |o| o.reason);
-                            let text = flow_off_text(&bookmark_id, reason);
+                            let text = flow_off_text(&bookmark_id, off.reason);
                             // What it waits on is the flow that is off (the step's own
                             // `bookmark_id` is the kind of run it waits to start).
-                            payload["bookmark_id"] = json!(flow_off.as_ref().map(|o| &o.flow_id));
-                            payload["reason"] = json!(reason);
+                            payload["bookmark_id"] = json!(off.flow_id);
+                            payload["reason"] = json!(off.reason);
                             payload["run"] = json!(bookmark_id);
                             payload["message"] = json!(text);
                             crate::orc::thread_note_listing(tx, wf, "run.paused", stage.id(), text, None, &now)?;
@@ -8288,13 +8297,10 @@ impl Workflows {
                     // when not signed in, and the store turned a flow of its tree off: the work
                     // waits for it as local work does, and starts it again once it may.
                     Err(e) => {
-                        let Some(run) = flow_off_run(&e).map(str::to_owned) else {
+                        let Some((run, off)) = crate::devruns::refusal_of(&e) else {
                             return Err(e);
                         };
-                        return Ok(Step::Waiting {
-                            bookmark_id: run,
-                            kind: crate::devruns::FLOW_OFF_GATE.into(),
-                        });
+                        return Ok(Step::FlowOff { run, off });
                     }
                 };
                 // Pinned start response wins over cached catalog; absent fails safe to true.
@@ -12132,10 +12138,7 @@ impl Workflows {
         // The flow store turned the run's flow off: the work waits, its request kept, until the
         // flow is on again ([`Self::resume_flow_off_waits`]). Nothing runs in its place.
         let flow_off = |e: &WorkflowError| {
-            (e.stable_code() == Some(crate::devruns::FLOW_TURNED_OFF)).then(|| Step::Waiting {
-                bookmark_id: run_kind.as_str().to_owned(),
-                kind: crate::devruns::FLOW_OFF_GATE.into(),
-            })
+            crate::devruns::refusal_of(e).map(|(run, off)| Step::FlowOff { run, off })
         };
         // `guidance`: what the person said when they let an escalated run go on.
         let start_devrun = |attempt: u64,

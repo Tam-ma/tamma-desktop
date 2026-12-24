@@ -136,9 +136,26 @@ fn a_store_whose_every_flow_is_switched_off_fails() {
     assert_eq!(codes(&failures), ["flows.none_startable"]);
     assert_eq!(
         failures[0].detail,
-        "no loaded flow can start; turned off [sample.smoke]"
+        "no loaded flow can start: sample.smoke flow_turned_off"
     );
     assert!(counts(&chosen).flows.is_empty());
+    // Nested too deep (here two flows that start each other, which a load would refuse),
+    // nothing off: each named by its code, never as "turned off []".
+    let mut deep = full_store(&[]);
+    deep.loaded.flows.clear();
+    let range = tamma_workflows::shared_flows::FlowRange::try_from("^1.0".to_owned()).unwrap();
+    for (id, child) in [("s.a", "s.b"), ("s.b", "s.a")] {
+        let mut flow = a_flow();
+        flow.id = id.into();
+        flow.requires.flows.insert(child.into(), range);
+        deep.loaded.flows.push(flow);
+    }
+    let failures = judge_store(&deep);
+    assert_eq!(codes(&failures), ["flows.none_startable"]);
+    assert_eq!(
+        failures[0].detail,
+        "no loaded flow can start: s.a flow_too_deep, s.b flow_too_deep"
+    );
 }
 
 /// v0.1.70: the index came, and every prompt entry in it was refused. Each is named with its

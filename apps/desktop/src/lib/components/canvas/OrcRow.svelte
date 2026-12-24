@@ -11,6 +11,7 @@
   import MarkdownText from "../primitives/MarkdownText.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { flowWaitKey } from "../../workflows/flow-wait";
   import { usage } from "../../stores/usage.svelte";
   import type { WorkflowRunState } from "../../ipc/types";
   import TryAgainButton from "../usage/TryAgainButton.svelte";
@@ -133,7 +134,7 @@
       {/if}
       {#if liveRun.status === "waiting" && liveRun.waitingForFlow}
         <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="run-waiting-flow">
-          {i18n.t(liveRun.waitingForFlow.store === "unreadable" ? "run.flowOff.unreadable" : liveRun.waitingForFlow.store === "address" ? "run.flowOff.address" : liveRun.waitingForFlow.store === "client" ? "run.flowOff.client" : liveRun.waitingForFlow.run === "debug" ? "run.flowOff.debug" : "run.flowOff.coding")}
+          {i18n.t(flowWaitKey(liveRun.waitingForFlow))}
           <button class="btn btn-sm ms-1" disabled={cancelling} onclick={cancelRun} data-testid="run-waiting-flow-cancel">{i18n.t("run.flowOff.cancel")}</button>
         </p>
         {#if cancelError}<p class="mt-1 text-xs text-danger" role="alert">{cancelError}</p>{/if}

@@ -207,12 +207,23 @@ export const PROJECTED_TYPES = [
 export const MAX_DCB_LOG = 500;
 
 /** Compare decimal seq strings without losing precision. */
-/** Why work waiting on a flow (`gate: "flow_off"`) waits on the store itself, by the event's `reason`. */
-const FLOW_STORE_WAITS: Record<string, "unreadable" | "address" | "client"> = {
+/** Why work waiting on a flow (`gate: "flow_off"`) waits on the store itself, by the event's `reason`:
+ * the store can't be read, its address or client can't be used, or its switch for the flow is
+ * not a boolean (`flow_switch_unreadable`, never said to be turned off). */
+const FLOW_STORE_WAITS: Record<string, "unreadable" | "address" | "client" | "switch"> = {
   flow_store_unreadable: "unreadable",
   flow_store_address_unusable: "address",
   flow_store_client_unusable: "client",
+  flow_switch_unreadable: "switch",
 };
+
+/** What `waitingForFlow.store` is for a flow wait's `reason`: none for a flow turned off (or an
+ * event from before reasons were sent), and `other` for a reason this app does not know, which is
+ * never read as turned off. */
+function flowWaitStore(reason: string | null): "unreadable" | "address" | "client" | "switch" | "other" | undefined {
+  if (reason === null || reason === "flow_turned_off") return undefined;
+  return FLOW_STORE_WAITS[reason] ?? "other";
+}
 
 export function seqGreater(a: string, b: string): boolean {
   const x = a.replace(/^0+(?=\d)/, "");
@@ -2578,7 +2589,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         delete run.waitingForLimits;
       }
       if (p["gate"] === "flow_off") {
-        const store = FLOW_STORE_WAITS[str(p, "reason") ?? ""];
+        const store = flowWaitStore(str(p, "reason"));
         run.waitingForFlow = { run: p["run"] === "debug" ? "debug" : "coding", ...(store ? { store } : {}) };
       } else {
         delete run.waitingForFlow;

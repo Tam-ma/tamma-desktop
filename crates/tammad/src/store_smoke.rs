@@ -287,13 +287,25 @@ pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
             format!("the index lists no flow this version runs ({newer} versions for a newer app)"),
         ));
     } else if !loaded.flows.is_empty() && loaded.all_startable().is_empty() {
-        // Every flow that loaded is switched off in the store, or starts one that is: the
-        // person could start none. One flow off among others that start is the store's choice,
-        // not this release's defect: it is listed in the counts as off.
-        let off: Vec<&str> = loaded.turned_off.iter().map(String::as_str).collect();
+        // No flow that loaded can start (switched off in the store, starting one that is, nested
+        // too deep, or a version of it broken): the person could start none. One flow off among
+        // others that start is the store's choice, not this release's defect: it is listed in
+        // the counts as off. Each is named with why, by its code.
+        let ids: std::collections::BTreeSet<&str> =
+            loaded.flows.iter().map(|f| f.id.as_str()).collect();
+        let why: Vec<String> = ids
+            .into_iter()
+            .map(|id| {
+                let code = match loaded.start_refused(id) {
+                    Some(refused) => refused.reason(),
+                    None => tamma_workflows::shared_flows::DISABLED,
+                };
+                format!("{id} {code}")
+            })
+            .collect();
         out.push(Failure::new(
             "flows.none_startable",
-            format!("no loaded flow can start; turned off [{}]", off.join(", ")),
+            format!("no loaded flow can start: {}", why.join(", ")),
         ));
     }
     for b in &chosen.loaded.broken {

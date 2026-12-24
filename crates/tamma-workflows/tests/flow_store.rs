@@ -601,6 +601,7 @@ fn an_unusable_entry_that_says_false_is_off_and_one_that_says_the_string_is_brok
 /// switch published later clears it.
 #[test]
 fn garbled_switch() {
+    const UNUSABLE_ENTRY: &str = "its entry in the flow index is not usable";
     const CODING: &str = tamma_workflows::devruns::coding::LOCAL_WORKFLOW_ID;
     const DEBUG: &str = tamma_workflows::devruns::debug::LOCAL_WORKFLOW_ID;
     for garbled in [
@@ -624,7 +625,11 @@ fn garbled_switch() {
             "{garbled}"
         );
         assert!(chosen.loaded.turned_off.is_empty(), "{garbled}");
-        assert!(chosen.loaded.broken(CODING).is_some(), "{garbled}");
+        assert_eq!(
+            chosen.loaded.broken(CODING).map(|b| b.reason.as_str()),
+            Some(UNUSABLE_ENTRY),
+            "{garbled}"
+        );
         assert!(chosen.loaded.broken(DEBUG).is_some(), "{garbled}");
 
         p.payload["seq"] = json!(p.payload["seq"].as_u64().unwrap() + 1);
@@ -635,7 +640,7 @@ fn garbled_switch() {
         // The entry is usable again (what its version loads as is another matter).
         assert_ne!(
             chosen.loaded.broken(CODING).map(|b| b.reason.as_str()),
-            Some("its entry in the flow index is not usable"),
+            Some(UNUSABLE_ENTRY),
             "{garbled}"
         );
     }

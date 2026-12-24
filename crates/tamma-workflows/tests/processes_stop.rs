@@ -1310,16 +1310,30 @@ fn with_the_stop_flow_turned_off_nothing_is_stopped_and_that_is_said() {
 }
 
 /// #1116 review: what a run left while the stop flow was off is stopped once the store turns
-/// it on again: one sweep, and no other for flows published after it.
+/// it on again: one sweep, and no other for flows published after it, even with a record left
+/// open that a second sweep would stop. A live run's process is never stopped by that sweep.
 #[test]
 fn what_a_run_left_while_the_stop_flow_was_off_is_stopped_once_it_is_on() {
-    let h = Harness::new();
+    let (h, _repo) = Harness::new().with_git();
     let wf = open(&h);
+    let os = Os::with(&[
+        (4242, Seen::Alive(111)),
+        (4343, Seen::Alive(111)),
+        (5353, Seen::Alive(111)),
+    ]);
+    wf.set_process_control(os.clone());
+    // A live run of the same project, with a process of its own.
+    let live = live_run(&wf);
+    let held = recording(wf.run_recorder(&live), || {
+        started(ProcessKind::TestRunner, 5353, true)
+    });
+    assert!(held.is_recorded());
+    std::mem::forget(held);
+    let live_id = last_record_id(&h);
+
     let mut off = common::sample_flows(&[(STOP_FLOW, &sample())]);
     off.turned_off.insert(STOP_FLOW.to_owned());
     wf.set_shared_flows(off);
-    let os = Os::with(&[(4242, Seen::Alive(111))]);
-    wf.set_process_control(os.clone());
     let id = left_behind(&h, &wf, "proj", 4242);
     wf.drive("run-gone").unwrap_err();
     assert_eq!(row_end(&h, id), None);
@@ -1338,11 +1352,18 @@ fn what_a_run_left_while_the_stop_flow_was_off_is_stopped_once_it_is_on() {
     settle_stops(&h, &wf);
     assert_eq!(row_end(&h, id).as_deref(), Some("stopped"));
     assert_eq!(stop_runs(), 1, "one sweep");
-    assert_eq!(os.sent().len(), 1, "{:?}", os.sent());
+    let signalled: Vec<u32> = os.sent().iter().map(|(t, _)| t.pid).collect();
+    assert!(signalled.contains(&4242), "{signalled:?}");
+    assert!(!signalled.contains(&5353), "a live run's process: {signalled:?}");
+    assert_eq!(row_end(&h, live_id), None, "kept for its live run");
 
+    // Left open with no run ending to stop it: only a sweep would. None comes again.
+    let later = left_behind(&h, &wf, "proj", 4343);
     wf.set_shared_flows(common::sample_flows(&[(STOP_FLOW, &sample())]));
     settle_stops(&h, &wf);
     assert_eq!(stop_runs(), 1, "no second sweep");
+    assert_eq!(row_end(&h, later), None);
+    assert_eq!(row_end(&h, live_id), None);
 }
 
 /// First start with no fetched flow index (`flows_not_fetched`) and while the stop flow is still

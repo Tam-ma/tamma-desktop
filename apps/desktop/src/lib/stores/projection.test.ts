@@ -260,6 +260,14 @@ describe("live projection", () => {
     expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "address" });
     wait({ run: "coding", reason: "flow_store_client_unusable" });
     expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "client" });
+    // A switch the store wrote that is not a boolean: it can't be read, never "switched off".
+    wait({ run: "coding", reason: "flow_switch_unreadable", bookmark_id: "adl.coding" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "switch" });
+    wait({ run: "debug", reason: "flow_switch_unreadable", bookmark_id: "adl.debug" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "debug", store: "switch" });
+    // A reason this app does not know is not read as "switched off" either.
+    wait({ run: "coding", reason: "flow_something_new" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "other" });
     // An event from before the run was named: coding, the run work waits on most.
     wait({ reason: "flow_turned_off", bookmark_id: "adl.coding" });
     expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding" });

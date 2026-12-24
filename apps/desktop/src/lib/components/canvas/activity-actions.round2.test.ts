@@ -240,6 +240,21 @@ it("says why work waits for a flow store flow, and only lets the person cancel i
     shown.unmount();
   }
 
+  // A switch the store wrote that can't be read: said so, after the run it waits to start, and
+  // never "switched off" (#1116, main's ruling). A reason this app does not know is neutral.
+  for (const [run, store, says] of [
+    ["coding", "switch", "Tamma can't read whether coding is switched on in its flow store at the moment. Your request is kept: it goes on by itself once the flow store says coding is on."],
+    ["debug", "switch", "Tamma can't read whether debugging is switched on in its flow store at the moment. Your request is kept: it goes on by itself once the flow store says debugging is on."],
+    ["coding", "other", "This work is waiting for Tamma's flow store. Your request is kept: it goes on by itself once the store allows it."],
+  ] as const) {
+    daemon.state.workflowRuns["wf"] = { ...daemon.state.workflowRuns["wf"]!, waitingForFlow: { run, store } };
+    const shown = render(OrcRow, { item });
+    expect(screen.getByTestId("run-waiting-flow")).toHaveTextContent(says);
+    expect(screen.getByTestId("run-waiting-flow")).not.toHaveTextContent("switched off");
+    expect(screen.getByTestId("run-waiting-flow-cancel")).toBeInTheDocument();
+    shown.unmount();
+  }
+
   daemon.state.workflowRuns["wf"] = { ...daemon.state.workflowRuns["wf"]!, waitingForFlow: { run: "debug" } };
   render(OrcRow, { item });
   expect(screen.getByTestId("run-waiting-flow")).toHaveTextContent("Debugging is switched off in Tamma's flow store at the moment.");

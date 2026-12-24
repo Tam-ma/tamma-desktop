@@ -133,6 +133,22 @@ pub(crate) fn flow_turned_off(kind: Kind, off: &FlowOff) -> crate::WorkflowError
     )
 }
 
+/// The refusal a [`flow_turned_off`] error carries: the kind of run it held back, and what held
+/// it, as it was when the start was refused (never looked up again).
+pub(crate) fn refusal_of(e: &crate::WorkflowError) -> Option<(Kind, FlowOff)> {
+    if e.stable_code() != Some(FLOW_TURNED_OFF) {
+        return None;
+    }
+    let data = e.data.as_ref()?;
+    let kind = Kind::parse(data["run"].as_str()?)?;
+    let flow_id = data["flow_id"].as_str()?.to_owned();
+    let reason = match data["reason"].as_str() {
+        Some(crate::shared_flows::SWITCH_UNREADABLE) => crate::shared_flows::SWITCH_UNREADABLE,
+        _ => crate::shared_flows::TURNED_OFF,
+    };
+    Some((kind, FlowOff { flow_id, reason }))
+}
+
 /// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks
 /// the same list, and `tests/shell_contract.rs` keeps both equal to the waits' own choices.
 pub const RESPOND_CHOICES: &[&str] = &[

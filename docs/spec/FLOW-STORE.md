@@ -145,7 +145,9 @@ refuses: it fails closed. The built-in path does not run in its place.
   every hour, sooner after a failure, and sooner when a connection comes back: at once after a good check, and after a failed
   one no sooner than the first retry, 60 s after it), and the first check that reads an index publishes it
   and releases the work if its tree is on, with no restart or click; an index with the flow
-  still off says that again. A sign-in to Tamma AI that happened, or hosted Lawh online
+  still off says that again. Each time why it waits changes, the wait records the flow of its
+  tree that holds it now (`flow_off.flow_id`; one the store's index can't be read for keeps the
+  last) and its `WORKFLOW.RUN.WAITING` names it as `bookmark_id`. A sign-in to Tamma AI that happened, or hosted Lawh online
   again, is such a connection back. An address or client the app cannot use is never fetched: there Cancel, or a
   restart that can read the store, ends the wait. With no flow store in use at all, nothing can be
   off, and the work goes on.

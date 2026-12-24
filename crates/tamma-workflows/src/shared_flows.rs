@@ -2758,6 +2758,31 @@ mod tests {
         );
     }
 
+    /// #1116 re-review: a refused start's wait takes what refused it from the refusal itself,
+    /// never from a second look at flows that may have changed since.
+    #[test]
+    fn a_refusal_carries_its_flow_and_reason_to_the_wait() {
+        use crate::devruns::{flow_turned_off, refusal_of, FlowOff, Kind};
+        for (kind, flow_id, reason) in [
+            (Kind::Coding, "adl.debug", SWITCH_UNREADABLE),
+            (Kind::Debug, "adl.debug", TURNED_OFF),
+        ] {
+            let off = FlowOff {
+                flow_id: flow_id.to_owned(),
+                reason,
+            };
+            assert_eq!(
+                refusal_of(&flow_turned_off(kind, &off)),
+                Some((kind, off)),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            refusal_of(&crate::WorkflowError::invalid("another error")),
+            None
+        );
+    }
+
     #[test]
     fn flows_nested_deeper_than_a_run_may_start_children_refuse_the_start() {
         let too_deep: &[(&str, &[&str])] = &[
