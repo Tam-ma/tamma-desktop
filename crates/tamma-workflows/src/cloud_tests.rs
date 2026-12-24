@@ -678,6 +678,10 @@ fn base_branch_changed(
                 (!gone).then(|| format!("`{path}`, which the base branch deleted: delete it"))
             };
             let base_is_older = base_tree.get(&path) == parted_tree.get(&path);
+            // A source file only `held` has inline tests in: the recorded base has none, whatever
+            // else it changed there, and only the tests are compared. A helper that both changed
+            // is compared whole, and a merge of the two would differ from either.
+            let only_held_tests_it = !known.contains(&path) && path.ends_with(".rs");
             let file = out.entry(path).or_insert(Newer {
                 same: false,
                 parted: true,
@@ -685,7 +689,7 @@ fn base_branch_changed(
             });
             file.same |= undone.is_none();
             file.parted &= parted;
-            if base_is_older {
+            if base_is_older || only_held_tests_it {
                 file.undone = file.undone.take().or(undone);
             }
         }

@@ -1456,6 +1456,37 @@ async fn an_approval_from_an_unknown_start_does_not_count() {
     }
 }
 
+/// A source file whose inline tests only the held commit has, and that the recorded base
+/// changed as well since the two parted: the tests are guarded all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_tests_only_a_parted_commit_has_are_guarded() {
+    const CODE: &str = "pub fn one() -> u8 {\n    1\n}\n\n\n\npub fn two() -> u8 {\n    2\n}\n";
+    const TESTS: &str = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn is_two() {\n        assert_eq!(super::two(), 2);\n    }\n}\n";
+    let (r, remote) = run_landing_on_the_remote_with(&[("lib.rs", CODE)]).await;
+    let base_side = CODE.replace("    1\n", "    2 - 1\n");
+    r.push_file(remote.path(), "lib.rs", &base_side);
+    std::fs::write(r.repo.join("lib.rs"), format!("{CODE}{TESTS}")).unwrap();
+    git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
+    assert_eq!(r.git_action("sync").changed, Some(true));
+    let merged = r.write_step(|wt| {
+        git(wt, &["merge", "-q", "--no-edit", "main"]);
+    });
+    assert_eq!(status_and_note(&merged), DONE, "merged and left alone");
+    let on_disk = || std::fs::read_to_string(r.wt.join("lib.rs")).unwrap();
+    assert_eq!(
+        on_disk(),
+        format!("{base_side}{TESTS}"),
+        "setup: both sides"
+    );
+
+    let weakened = on_disk().replace("assert_eq!(super::two(), 2)", "assert!(true)");
+    let text = weakened.clone();
+    let out = r.write_step(move |wt| std::fs::write(wt.join("lib.rs"), text).unwrap());
+    assert_eq!(status_and_note(&out), REFUSED);
+    assert_eq!(on_disk(), weakened, "not put back");
+    assert_eq!(status_and_note(&r.verify()), REFUSED);
+}
+
 /// A verify that passed is reused while `git status` lists the same, and a file can be kept out
 /// of that list. The tests are compared all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
