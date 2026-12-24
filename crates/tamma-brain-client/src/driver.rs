@@ -2036,6 +2036,7 @@ impl RemoteRunDriver {
                 // denial on a stage named `push`/`merge`/`open_pull_request` is never attributed
                 // to a delivery `action_key`, and takes precedence over an earlier delivery call
                 // in a mixed-call step.
+                let mut said = false;
                 let key = match call {
                     // `tracker_action` never returns `needs_approval` (the cell ends the run on
                     // that); carry `denied` / `done` when reported while keeping `action_key`
@@ -2047,6 +2048,7 @@ impl RemoteRunDriver {
                         ) {
                             keyless_outcome = o.action_outcome;
                             action = None;
+                            said = true;
                         }
                         None
                     }
@@ -2061,6 +2063,7 @@ impl RemoteRunDriver {
                         if o.action_outcome.is_some() {
                             keyless_outcome = o.action_outcome;
                             action = None;
+                            said = true;
                         }
                         None
                     }
@@ -2080,11 +2083,18 @@ impl RemoteRunDriver {
                     keyless_outcome = None;
                     if let Some(out) = derive_action_outcome(&o) {
                         action = Some((key.to_owned(), out));
+                        said = true;
                     }
                 }
                 let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
                 outcomes.push(o);
                 if stop {
+                    // The call that ended the step says how it ended. An earlier one's `done` would
+                    // read as the outcome of a step that did not get there.
+                    if !said {
+                        keyless_outcome = None;
+                        action = None;
+                    }
                     main_failed = true;
                     break;
                 }

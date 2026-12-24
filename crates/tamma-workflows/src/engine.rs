@@ -9624,7 +9624,7 @@ impl Workflows {
 
     /// Seal a local snapshot, using the same reviewed-object pin as the ADL implementation.
     pub fn cloud_commit(&self, wf: &WorkflowRow, turn: &str) -> Result<Value> {
-        self.cloud_commit_checked(wf, turn, None, false)?
+        self.cloud_commit_checked(wf, turn, None, None)?
             .ok_or_else(|| WorkflowError::conflict("Nothing was committed"))
     }
 
@@ -9635,8 +9635,9 @@ impl Workflows {
     /// Work an agent committed on the run's branch itself is committed: with nothing left in the
     /// worktree the step's commit is the branch as it is, after the same guard over every commit
     /// on it. `None` when the branch has nothing new since the last commit Tamma knows
-    /// ([`Self::last_known_commit`]). `asked_at`, when given, is where the branch was when the
-    /// commit was approved: one that moved since is refused.
+    /// ([`Self::known_commit`]). `asked_at` is where the branch was before the commit's approval
+    /// was asked ([`Self::cloud_head`]): one that moved since is refused, so nothing no approval
+    /// showed is reported. Only the same `turn` again has none.
     ///
     /// The same `turn` again (a restart before the step was reported) finds the commit it made
     /// and makes no other.
@@ -9646,14 +9647,8 @@ impl Workflows {
         turn: &str,
         asked_at: Option<&str>,
     ) -> Result<Option<Value>> {
-        if let Some(asked_at) = asked_at {
-            if self.cloud_head(wf)?.as_deref() != Some(asked_at) {
-                return Err(WorkflowError::conflict(
-                    "The run's branch moved after its commit was approved.",
-                ));
-            }
-        }
-        let Some(change) = self.cloud_commit_checked(wf, turn, None, true)? else {
+        let only = OnlyChanges { asked_at };
+        let Some(change) = self.cloud_commit_checked(wf, turn, None, Some(only))? else {
             return Ok(None);
         };
         let ws = self
@@ -9682,11 +9677,12 @@ impl Workflows {
                 "The run's branch does not have the commit.",
             ));
         }
+        self.note_on_branch(wf, head)?;
         Ok(Some(change))
     }
 
     /// Where the run's own checkout is; `None` without one.
-    fn cloud_head(&self, wf: &WorkflowRow) -> Result<Option<String>> {
+    pub fn cloud_head(&self, wf: &WorkflowRow) -> Result<Option<String>> {
         let Some(ws) = self.cfg.ports.workspace.as_ref() else {
             return Ok(None);
         };
@@ -9700,28 +9696,82 @@ impl Workflows {
         git.head(&root).map_err(WorkflowError::from_git)
     }
 
+    /// Records that the branch has the run's last commit: from then on a branch without it lost
+    /// work ([`Self::known_commit`]). A commit that was only sealed never gets this.
+    fn note_on_branch(&self, wf: &WorkflowRow, head: &str) -> Result<()> {
+        let saved = self.read(|c| {
+            Ok(load_workflow(c, &wf.workflow_id)?
+                .outputs
+                .get("implement")
+                .cloned())
+        })?;
+        match saved {
+            Some(mut saved) if saved["head"] == head && saved["on_branch"] != true => {
+                saved["on_branch"] = json!(true);
+                self.save_stage_state(&wf.workflow_id, "implement", &saved)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The last commit under `head` that Tamma knows for this run: its own last commit or sync,
-    /// or the run's base when there is none or `head` is not built on it.
-    fn last_known_commit(
+    /// or the run's base when there is none. A commit Tamma sealed but never put on the branch
+    /// ([`Self::cloud_commit`]) leaves its work in the worktree, so there it is that commit's
+    /// parent.
+    ///
+    /// A conflict when `head` is not built on it: the branch lost work Tamma committed (a reset,
+    /// a rebase), and that is never "nothing to commit".
+    fn known_commit(
         &self,
         wf: &WorkflowRow,
         rec: &tamma_git::WorktreeRecord,
         git: &tamma_git::Git,
         root: &std::path::Path,
         head: &str,
-    ) -> Result<String> {
-        let kept = self.read(|c| {
+    ) -> Result<KnownCommit> {
+        let saved = self.read(|c| {
             Ok(load_workflow(c, &wf.workflow_id)?
                 .outputs
                 .get("implement")
-                .and_then(|v| v["head"].as_str())
-                .map(str::to_owned))
+                .cloned())
         })?;
-        Ok(kept
-            .filter(|k| {
-                tamma_git::runner::is_full_oid(k) && git.is_ancestor(root, k, head).unwrap_or(false)
-            })
-            .unwrap_or_else(|| rec.resolved_base_oid.clone()))
+        let was_on_branch = saved.as_ref().is_some_and(|s| s["on_branch"] == true);
+        let kept = saved
+            .as_ref()
+            .and_then(|s| s["head"].as_str())
+            .filter(|k| tamma_git::runner::is_full_oid(k))
+            .map(str::to_owned);
+        let Some(kept) = kept else {
+            return Ok(KnownCommit {
+                commit: rec.resolved_base_oid.clone(),
+                sealed: None,
+            });
+        };
+        let under = |ancestor: &str, commit: &str| {
+            git.is_ancestor(root, ancestor, commit)
+                .map_err(WorkflowError::from_git)
+        };
+        if under(&kept, head)? {
+            return Ok(KnownCommit {
+                commit: kept,
+                sealed: None,
+            });
+        }
+        if !was_on_branch {
+            let parent = tamma_git::hygiene::first_parent(git, root, &kept)
+                .map_err(WorkflowError::from_git)?;
+            if let Some(parent) = parent {
+                if under(&parent, head)? {
+                    return Ok(KnownCommit {
+                        commit: parent,
+                        sealed: Some(kept),
+                    });
+                }
+            }
+        }
+        Err(WorkflowError::conflict(
+            "The run's branch no longer has the last commit Tamma made on it.",
+        ))
     }
 
     /// What an agent committed on the run's branch itself since the last commit Tamma knows,
@@ -9740,7 +9790,7 @@ impl Workflows {
         let Some(head) = git.head(&root).map_err(WorkflowError::from_git)? else {
             return Ok(None);
         };
-        let since = self.last_known_commit(wf, &rec, &git, &root, &head)?;
+        let since = self.known_commit(wf, &rec, &git, &root, &head)?.commit;
         if since == head {
             return Ok(None);
         }
@@ -9752,8 +9802,10 @@ impl Workflows {
                 .map_err(WorkflowError::from_git)?
                 .text())
         };
+        // Along the branch only: a merge of the base is one commit, not the base's own ones too.
         let commits = read(&[
             "log",
+            "--first-parent",
             "--no-show-signature",
             "--format=%h %s",
             "--end-of-options",
@@ -9772,7 +9824,6 @@ impl Workflows {
         ])?;
         let commits: Vec<String> = commits.lines().map(str::to_owned).collect();
         Ok((!commits.is_empty()).then(|| AgentCommits {
-            head,
             commits,
             files: files
                 .split('\0')
@@ -9801,7 +9852,7 @@ impl Workflows {
         turn: &str,
         expected_tree: &str,
     ) -> Result<Value> {
-        self.cloud_commit_checked(wf, turn, Some(expected_tree), false)?
+        self.cloud_commit_checked(wf, turn, Some(expected_tree), None)?
             .ok_or_else(|| WorkflowError::conflict("Nothing was committed"))
     }
 
@@ -9813,7 +9864,7 @@ impl Workflows {
         wf: &WorkflowRow,
         turn: &str,
         expected_tree: Option<&str>,
-        only_changes: bool,
+        only_changes: Option<OnlyChanges<'_>>,
     ) -> Result<Option<Value>> {
         let ws = self
             .cfg
@@ -9870,10 +9921,33 @@ impl Workflows {
                 "The worktree changed after its checks; nothing was committed.",
             ));
         }
+        // Of the snapshot, not of `HEAD` read again: this is what the commit builds on.
+        if only_changes
+            .and_then(|only| only.asked_at)
+            .is_some_and(|asked_at| snap.head.as_deref() != Some(asked_at))
+        {
+            return Err(WorkflowError::conflict(
+                "The run's branch moved after its commit was asked for.",
+            ));
+        }
         let parent = snap.head.as_deref().unwrap_or(&rec.resolved_base_oid);
+        if cp.reviewed_commit.is_none() {
+            // Through the staged-secret guard first, also when nothing is left to commit: every
+            // commit already on the worktree since its base (an agent may commit there itself),
+            // commit by commit, so one that a later commit took back still counts.
+            let on_branch = tamma_git::hygiene::range_changes(
+                &git,
+                &root,
+                Some(&rec.resolved_base_oid),
+                parent,
+            )
+            .map_err(WorkflowError::from_git)?;
+            tamma_git::hygiene::guard(&on_branch, tamma_git::hygiene::Guarded::Commit)
+                .map_err(WorkflowError::from_git)?;
+        }
         // The agent committed all of it already.
         let mut committed_already = false;
-        if only_changes && cp.reviewed_commit.is_none() {
+        if only_changes.is_some() && cp.reviewed_commit.is_none() {
             let merging = git
                 .cmd(&root)
                 .args(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
@@ -9888,8 +9962,17 @@ impl Workflows {
             let holds = |commit: &str| -> Result<bool> {
                 Ok(commit_tree_oid(&git, &root, commit)?.as_deref() == Some(snap.tree.as_str()))
             };
+            let known = self.known_commit(wf, &rec, &git, &root, parent)?;
             if holds(parent)? {
-                if holds(&self.last_known_commit(wf, &rec, &git, &root, parent)?)? {
+                if holds(&known.commit)? {
+                    // What Tamma sealed there is in neither the branch nor the worktree.
+                    if let Some(sealed) = &known.sealed {
+                        if !holds(sealed)? {
+                            return Err(WorkflowError::conflict(
+                                "The run's worktree no longer has the work Tamma committed.",
+                            ));
+                        }
+                    }
                     return Ok(None);
                 }
                 committed_already = true;
@@ -9898,25 +9981,13 @@ impl Workflows {
         let head = if let Some(head) = &cp.reviewed_commit {
             head.clone()
         } else {
-            // Through the staged-secret guard first: every commit already on the worktree
-            // since its base (an agent may commit there itself), commit by commit, and what
-            // this commit records. Then `commit-tree` runs with the worktree's settings as
-            // recorded (no signing program it planted, no hook, no filter).
-            for set in [
-                tamma_git::hygiene::range_changes(
-                    &git,
-                    &root,
-                    Some(&rec.resolved_base_oid),
-                    parent,
-                ),
-                tamma_git::hygiene::committed(&git, &root, Some(parent), &snap.tree),
-            ] {
-                tamma_git::hygiene::guard(
-                    &set.map_err(WorkflowError::from_git)?,
-                    tamma_git::hygiene::Guarded::Commit,
-                )
+            // The guard over what this commit records. Then `commit-tree` runs with the
+            // worktree's settings as recorded (no signing program it planted, no hook, no
+            // filter).
+            let recorded = tamma_git::hygiene::committed(&git, &root, Some(parent), &snap.tree)
                 .map_err(WorkflowError::from_git)?;
-            }
+            tamma_git::hygiene::guard(&recorded, tamma_git::hygiene::Guarded::Commit)
+                .map_err(WorkflowError::from_git)?;
             let head = if committed_already {
                 parent.to_owned()
             } else {
@@ -9994,6 +10065,7 @@ impl Workflows {
             if let (Some(head), Some(tree)) = (ch["head"].as_str(), ch["tree"].as_str()) {
                 ws.materialize_commit(&rec.worktree_id, head, tree)
                     .map_err(git_err)?;
+                self.note_on_branch(wf, head)?;
             }
         }
         let outcome = ws
@@ -10016,6 +10088,7 @@ impl Workflows {
                     "branch": rec.branch,
                 });
                 self.save_stage_state(&wf.workflow_id, "implement", &next)?;
+                self.note_on_branch(wf, head_after)?;
                 Some(next)
             }
             _ => None,
@@ -15614,14 +15687,26 @@ impl CloudAnswer {
     }
 }
 
+/// How [`Workflows::cloud_commit_step`] asks for a commit.
+#[derive(Debug, Clone, Copy)]
+struct OnlyChanges<'a> {
+    /// Where the branch must still be.
+    asked_at: Option<&'a str>,
+}
+
+/// See [`Workflows::known_commit`].
+struct KnownCommit {
+    commit: String,
+    /// The commit Tamma sealed on top of `commit`, when the branch never had it.
+    sealed: Option<String>,
+}
+
 /// Commits on the run's branch that Tamma did not make ([`Workflows::cloud_agent_commits`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCommits {
-    /// Where the branch is.
-    pub head: String,
-    /// `<short id> <subject>`, newest first.
+    /// `<short id> <subject>`, newest first. A merge counts once, without what it brought in.
     pub commits: Vec<String>,
-    /// The files they change, all together.
+    /// The files they change, all together, with those a merge brought in.
     pub files: Vec<String>,
 }
 

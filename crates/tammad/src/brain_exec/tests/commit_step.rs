@@ -135,6 +135,16 @@ impl Run {
     /// Runs the commit step while a person answers its card, and gives that card as this
     /// computer shows it.
     fn commit_answered(&self, step_seq: u32, response: &str) -> (CallOutcome, serde_json::Value) {
+        self.commit_answered_after(step_seq, response, || {})
+    }
+
+    /// [`Self::commit_answered`], with `meanwhile` done while the card waits.
+    fn commit_answered_after(
+        &self,
+        step_seq: u32,
+        response: &str,
+        meanwhile: impl FnOnce(),
+    ) -> (CallOutcome, serde_json::Value) {
         std::thread::scope(|s| {
             let step = s.spawn(|| self.step_blocking(step_seq, vec![commit_call()]));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -159,6 +169,7 @@ impl Run {
                 assert!(std::time::Instant::now() < deadline, "no card opened");
                 std::thread::sleep(std::time::Duration::from_millis(20));
             };
+            meanwhile();
             self.w
                 .wf
                 .task_respond(
@@ -483,4 +494,177 @@ async fn a_question_that_could_not_be_asked_is_not_a_no() {
     assert_eq!(out.note.as_deref(), Some("git_action.failed"));
     assert_eq!(out.action_outcome, None);
     run.assert_no_commit();
+}
+
+/// A shell the agent left running commits while the card waits. No card showed that commit, so
+/// the step stops, also when the agent had committed nothing before it was asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_made_while_the_approval_waits_is_never_done() {
+    let run = Run::new().await;
+    run.asks();
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+
+    let (out, _) = tokio::task::block_in_place(|| {
+        run.commit_answered_after(4, "accept", || {
+            run.agent_commits("late");
+        })
+    });
+
+    assert_eq!(out.status, CallStatus::Failed);
+    assert_eq!(out.note.as_deref(), Some("git_action.failed"));
+    assert_eq!(out.action_outcome, None);
+    assert_eq!(run.commits(), "1", "the late commit, and none on top of it");
+}
+
+/// A secret the agent committed and took back again leaves nothing to commit, and still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_that_was_taken_back_is_blocked_with_nothing_left_to_commit() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("canary-secret.env"), "TOKEN=canary-value\n").unwrap();
+    run.agent_commits("with a secret");
+    std::fs::remove_file(run.wt.join("canary-secret.env")).unwrap();
+    run.agent_commits("without it");
+
+    let out = run.commit(4);
+
+    assert_eq!(out.status, CallStatus::Blocked);
+    assert_eq!(out.note.as_deref(), Some(BLOCKED_SECRET));
+    assert_eq!(out.action_outcome, None);
+}
+
+impl Run {
+    /// The person's branch goes on with `n` commits, each with a file of its own.
+    fn advance_base(&self, n: usize) {
+        for i in 0..n {
+            let file = format!("base-{i}.md");
+            std::fs::write(self.repo.join(&file), "landed\n").unwrap();
+            git(&self.repo, &["add", &file]);
+            git(&self.repo, &["commit", "-q", "-m", &format!("landed {i}")]);
+        }
+    }
+}
+
+/// What a merge of the base brought in is not the agent's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_commits_of_a_merged_base_are_not_the_agents() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    run.agent_commits("own work");
+    run.advance_base(3);
+    git(
+        &run.wt,
+        &["merge", "-q", "--no-ff", "-m", "take the base", "main"],
+    );
+
+    let own = run.w.wf.cloud_agent_commits(&run.row).unwrap().unwrap();
+
+    let subjects: Vec<_> = own
+        .commits
+        .iter()
+        .map(|c| c.split_once(' ').unwrap().1)
+        .collect();
+    assert_eq!(subjects, ["take the base", "own work"]);
+}
+
+/// Tamma's commit was on the branch and is not any more: that work is lost, and the step never
+/// says there was nothing to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_that_lost_tammas_commit_fails() {
+    for new_work in [false, true] {
+        let run = Run::new().await;
+        std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+        assert_eq!(run.commit(4).action_outcome, Some(ActionOutcome::Done));
+        git(&run.wt, &["reset", "-q", "--hard", &run.base]);
+        if new_work {
+            std::fs::write(run.wt.join("new.md"), "new\n").unwrap();
+        }
+
+        let out = run.commit(5);
+
+        assert_eq!(out.status, CallStatus::Failed, "{new_work}");
+        assert_eq!(out.note.as_deref(), Some("git_action.failed"), "{new_work}");
+        assert_eq!(out.action_outcome, None, "{new_work}");
+        run.assert_no_commit();
+    }
+}
+
+/// Tamma's own sync moves the branch to a merge. The next step builds on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tammas_own_sync_loses_nothing() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    assert_eq!(run.commit(4).action_outcome, Some(ActionOutcome::Done));
+    run.advance_base(1);
+    let (outcome, updated) = run.w.wf.cloud_sync(&run.row, None).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            tamma_git::BranchSyncOutcome::Synced { changed: true, .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(updated.unwrap()["head"], json!(run.head()));
+
+    assert_eq!(
+        run.commit(5).note.as_deref(),
+        Some("git_action.nothing_to_commit")
+    );
+    assert_eq!(run.w.wf.cloud_agent_commits(&run.row).unwrap(), None);
+    std::fs::write(run.wt.join("new.md"), "new\n").unwrap();
+    let out = run.commit(6);
+    assert_eq!(
+        out.action_outcome,
+        Some(ActionOutcome::Done),
+        "{:?}",
+        out.note
+    );
+}
+
+/// A commit after a turn is sealed and stays off the branch, its work in the worktree. That is
+/// no lost work, until the worktree does not have it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_that_was_only_sealed_is_not_lost_while_the_worktree_has_it() {
+    let sealed = || async {
+        let run = Run::new().await;
+        std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+        run.w.wf.cloud_commit(&run.row, "an-earlier-turn").unwrap();
+        run.assert_no_commit();
+        run
+    };
+    let run = sealed().await;
+    let out = run.commit(5);
+    assert_eq!(
+        out.action_outcome,
+        Some(ActionOutcome::Done),
+        "{:?}",
+        out.note
+    );
+    assert_eq!(git(&run.wt, &["show", "HEAD:notes.md"]), "after");
+
+    // The agent committed it itself.
+    let run = sealed().await;
+    let head = run.agent_commits("own");
+    let out = run.commit(5);
+    assert_eq!(
+        out.action_outcome,
+        Some(ActionOutcome::Done),
+        "{:?}",
+        out.note
+    );
+    assert_eq!(run.head(), head);
+
+    // Taken back out of the worktree.
+    let run = sealed().await;
+    git(&run.wt, &["checkout", "-q", "--", "notes.md"]);
+    let out = run.commit(5);
+    assert_eq!(out.note.as_deref(), Some("git_action.failed"));
+    assert_eq!(out.action_outcome, None);
+
+    // Sealed with nothing in it: still nothing to commit.
+    let run = Run::new().await;
+    run.w.wf.cloud_commit(&run.row, "an-earlier-turn").unwrap();
+    assert_eq!(
+        run.commit(5).note.as_deref(),
+        Some("git_action.nothing_to_commit")
+    );
 }

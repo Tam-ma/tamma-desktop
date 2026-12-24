@@ -11,12 +11,16 @@ agent: claude-code
 ## What happened
 A flow stage whose own call is `commit` (issue 1173) used to say nothing about its result, so the flow could not route on it. It now reports what git holds.
 - **`done`:** the run's branch is at a commit of what the worktree holds. A restart between the commit and its report finds that commit: no second one, and nobody is asked again.
-- **An agent's own commits:** an agent may run `git commit` itself and leave the worktree clean. That work is committed, so the step reports `done` for that HEAD, after the same guards (secrets, range changes) over everything since the last commit Tamma knows, and the same approval. The card then says how many commits and files there are; only this computer's card names them. If the branch moves after the approval, the step stops.
+- **An agent's own commits:** an agent may run `git commit` itself and leave the worktree clean. That work is committed, so the step reports `done` for that HEAD, after the same guards (secrets, range changes) over everything since the last commit Tamma knows, and the same approval. The card then says how many commits and files there are; only this computer's card names them. A merge of the base counts as one commit. HEAD is read before anything is asked, also when the agent committed nothing, and compared with the snapshot the commit is made from: a branch that moved while the card waited stops the step.
 - **`denied`:** only when a person or a rule refused. A run that is not running, a stale generation, a missing bookmark or a cancelled wait is `git_action.failed`: nobody was asked (`Workflows::ask_cloud_action`, `CloudAnswer`).
-- **`git_action.nothing_to_commit`, with no outcome:** nothing is new since Tamma's own commit.
-- **Later calls:** the receipt's `action_outcome` belongs to the last delivery call. In `[commit, push]` with a failing push it is cleared, so the commit's `done` is never read as the push's.
+- **`git_action.nothing_to_commit`, with no outcome:** nothing is new since Tamma's own commit. The secret check runs first, so a secret the agent committed and took back is still blocked.
+- **Lost work:** when Tamma's last commit was on the branch and HEAD no longer has it (a reset, a rebase), the step is `git_action.failed`, never "nothing to commit".
+- **Later calls:** the receipt's `action_outcome` belongs to the last delivery call. A call that ends the step without an outcome of its own clears it, whatever the calls are (`[commit, push]`, `[commit, verify_gate]`, `[push, commit]`), so an earlier `done` never speaks for a step that did not get there.
 
 ## What we learned
+- The cell never needs an earlier push's outcome here: a stage has either one `call` or a list in `after`, and `after` is read from the receipt's `calls` only. A changing `call` is never retried whatever the receipt says (`RepeatsACall`).
+- A commit after a turn (`cloud_commit`) is sealed and stays off the branch, so "the saved commit is not under HEAD" alone does not mean lost work. The saved state now says `on_branch` once the branch had it. A commit that was only sealed is compared by its content instead.
+- The worktree record's `head` cannot tell this: every checkpoint overwrites it.
 - The cell reads `after_calls` from the receipt's `calls` only. `action_outcome` counts for a stage's own `call`, for `action_done` proofs and for refusals, so an `after_calls` commit does not set it.
 - We know of no path where the server sends an old `step_seq` again. If one did, the step would find the commit it made, or refuse when HEAD has moved since. That case is not handled further.
 - The delivery actions (push, pull request, merge) get only a yes or no from their approval, so they still report `denied` when nobody could be asked. That is issue 1200.
