@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 544 | 463 |
 | network | 125 | 125 |
-| durable_state | 757 | 306 |
-| **all** | **1429** | **894** |
+| durable_state | 760 | 306 |
+| **all** | **1432** | **894** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -241,6 +241,7 @@ acts **Tamma itself** performs outside a turn.
 | `policy.rs` | `close_stranded_level_requests`: 1 durable_state; `drop_custom_levels`: 2 durable_state; `governance_action_override_set`: 1 durable_state; `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.ACTION_OVERRIDE.CHANGED, POLICY.CUSTOM_LEVELS.DROPPED, POLICY.DIAL.OUT_OF_RANGE, POLICY.OVERRIDE.ACK_REQUIRED, POLICY.OVERRIDE.BELOW_MIN_LEVEL, POLICY.OVERRIDE.LOCKED, POLICY.OVERRIDE.NOT_ALLOWED, POLICY.OVERRIDE.OUT_OF_RANGE, POLICY.OVERRIDE.UNKNOWN_ACTION, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
 | `ports.rs` | `implement`: 2 fs_write | none |
 | `processes.rs` | `drop`: 1 durable_state; `record_process`: 1 durable_state; `stop_records`: 4 durable_state | (event via helper) [PROJECT.PROCESS.AGED_OUT, PROJECT.PROCESS.CLOSED, PROJECT.PROCESS.NOT_RECORDED, PROJECT.PROCESS.RECORDED, PROJECT.PROCESS.STOPPED, PROJECT.PROCESS.STOPPING, …] |
+| `prompt_wait.rs` | `cancel_held_start`: 1 durable_state; `end_held`: 1 durable_state; `hold_shared_flow_start`: 1 durable_state | (event via helper) [ORC.MESSAGE.APPENDED, WORKFLOW.HELD_START.CANCELLED, WORKFLOW.HELD_START.GONE, WORKFLOW.HELD_START.KEPT, WORKFLOW.HELD_START.STARTED, WORKFLOW.HELD_START.TOO_LARGE, …] |
 | `repo_files.rs` | `land`: 2 fs_write; `put_new`: 1 fs_write; `put_over`: 1 fs_write; `set_hashes`: 1 durable_state; `sweep`: 1 fs_write; `undo`: 2 fs_write; `write_in_place`: 2 fs_write; `write_planned`: 1 fs_write | (event via helper) [WORKFLOW.DOCS.PATH_WRITTEN, WORKFLOW.DOCS.ROLLED_BACK] |
 | `repo_hygiene.rs` | `hygiene_apply`: 1 durable_state; `hygiene_approve`: 2 durable_state; `hygiene_check`: 2 durable_state; `hygiene_store_proposal`: 1 durable_state; `repo_hygiene_keep`: 3 durable_state; `repo_hygiene_replaced`: 1 durable_state | (event via helper) [REPO.HYGIENE.RECORDED] |
 | `requirements/driver.rs` | `release_work`: 1 durable_state; `requirements_chat`: 1 durable_state; `requirements_error`: 1 durable_state; `requirements_respond`: 1 durable_state; `salt`: 1 durable_state | (event via helper), ORC.MESSAGE.APPENDED, REQUIREMENTS.ROUTE.ASKED [REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH, REQUIREMENTS.ROUTE.RESOLVED, REQUIREMENTS.RUN.ANSWERED, REQUIREMENTS.RUN.CANCELLED, REQUIREMENTS.RUN.COMPLETED, REQUIREMENTS.RUN.ESCALATED, …] |
@@ -311,7 +312,7 @@ acts **Tamma itself** performs outside a turn.
 | `client.rs` | `<module>`: 2 network; `build_http`: 2 network; `build_http_with`: 3 network; `get_catalog_once`: 2 network; `new`: 1 network; `read_bounded`: 1 network; `seat_once`: 1 network; `transport_reason`: 1 network; `validate_brain_url`: 1 network; `with_seat_auth`: 1 network | none |
 | `device.rs` | `archive_existing`: 1 fs_write; `load_or_create`: 1 fs_write; `open_private`: 2 fs_write; `open_regular`: 1 fs_write; `restrict`: 1 fs_write; `rotate`: 2 fs_write; `wipe_file`: 1 fs_write; `write_private`: 2 fs_write | none |
 | `driver.rs` | `execute_for_target`: 1 durable_state; `execute_seat_review`: 1 durable_state; `execute_step`: 2 durable_state | none |
-| `driver/engine8.rs` | `report_from_reply`: 1 durable_state | none |
+| `driver/engine8.rs` | `read_reply`: 1 durable_state | none |
 | `github.rs` | `valid_install_url`: 1 network | none |
 | `github_app.rs` | `connect_start`: 1 network; `delete_binding`: 1 durable_state; `exec`: 1 durable_state; `gh_reset`: 2 durable_state; `put_binding`: 1 durable_state; `set_cursor`: 1 durable_state; `set_installation`: 1 durable_state; `set_last_event`: 1 durable_state; `set_last_sync`: 1 durable_state; `set_problem`: 1 durable_state | none |
 | `mock.rs` | `start_with_ledger`: 1 network | none |

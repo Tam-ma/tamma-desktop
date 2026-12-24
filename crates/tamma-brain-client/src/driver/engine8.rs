@@ -43,6 +43,8 @@ pub(super) struct Engine8 {
     /// The app's hash of what the step's last turn saved, when a field or the lock needs it and
     /// it is there whole. Read once, at the turn, so the calls after it act on what is reported.
     saved_sha: Option<String>,
+    /// The lock is kept, and [`Self::after`] settles it.
+    locked: bool,
     /// The role the step's last provider turn ran as: its output is saved under it.
     turn_role: Option<String>,
 }
@@ -138,6 +140,7 @@ impl Engine8 {
             report_ok: None,
             stop: None,
             saved_sha: None,
+            locked: false,
             turn_role: None,
         };
         match HashRule::of(directive).map_err(|_| refused("hash_missing"))? {
@@ -217,8 +220,9 @@ impl Engine8 {
     }
 
     /// Takes a provider turn's outcome: reads its declared report ([`Self::read_reply`]), then,
-    /// when a field or the lock needs it, hashes what the turn saved. Output that is not there
-    /// whole stops the step here, before a later call acts on a step that cannot count.
+    /// when a field or the lock needs it, hashes what the turn saved and keeps the lock. Output
+    /// that is not there whole, or a lock that cannot be kept, stops the step here, before a
+    /// later call acts on a step that cannot count.
     pub(super) fn report_from_reply(
         &mut self,
         exec: &dyn ExactCallExecutor,
@@ -235,13 +239,20 @@ impl Engine8 {
         {
             return o;
         }
-        self.saved_sha = self
-            .row(&ctx.directive.stage_id)
-            .and_then(|row| saved_output(exec, ctx.run_id, &row))
+        let row = self.row(&ctx.directive.stage_id);
+        self.saved_sha = row
+            .as_ref()
+            .and_then(|row| saved_output(exec, ctx.run_id, row))
             .map(|(sha, _)| sha);
-        if self.saved_sha.is_none() {
-            if report_needs {
-                self.invalidate(&mut o, "output_invalid");
+        if self.saved_sha.is_none() && report_needs {
+            self.invalidate(&mut o, "output_invalid");
+            return o;
+        }
+        if let Some(name) = &self.lock {
+            let kept = self.saved_sha.is_some()
+                && row.is_some_and(|row| exec.keep_hash_lock(ctx.run_id, name, &row).is_ok());
+            if kept {
+                self.locked = true;
             } else {
                 self.stop = Some("hash_missing");
                 o.note.get_or_insert_with(|| "hash_missing".to_owned());
@@ -331,7 +342,7 @@ impl Engine8 {
     }
 
     /// Fills the receipt's `sha256` report fields and its `hashes` with the app's own hashes
-    /// of the step turn's saved output, and keeps a lock of exactly that output. On a
+    /// of the step turn's saved output, and settles the lock of exactly that output. On a
     /// succeeded receipt, a report that does not fit (any reply's, or, when no turn replied,
     /// what the app computed) leaves it without a report or a result, so the cell judges it
     /// `output_invalid`. A receipt that did not succeed keeps only the values the app computed
@@ -386,12 +397,21 @@ impl Engine8 {
         if let Some(code) = self.stop {
             add_note(receipt, code);
         }
-        if let Some(name) = self.lock.as_ref().filter(|_| succeeded && fits) {
-            match (&self.saved_sha, self.row(stage_id)) {
-                (Some(sha), Some(row)) if exec.keep_hash_lock(run_id, name, &row).is_ok() => {
+        if let Some(name) = &self.lock {
+            let counts = succeeded && fits && !self.stops_calls();
+            if self.locked {
+                // A lock that is not settled still is of this output, and the next lock of the
+                // name still finds what was there before, so the step's result stands.
+                if let Err(e) = exec.settle_hash_lock(run_id, name, counts) {
+                    tracing::warn!(stage = %stage_id, error = %e, "could not settle a hash lock");
+                }
+            }
+            match &self.saved_sha {
+                Some(sha) if self.locked && counts => {
                     receipt.hashes.insert(name.clone(), sha.clone());
                 }
-                _ => add_note(receipt, "hash_missing"),
+                _ if succeeded && fits => add_note(receipt, "hash_missing"),
+                _ => {}
             }
         }
         if let Some(m) = &self.matched {
@@ -418,6 +438,8 @@ mod tests {
         locks: Mutex<HashMap<(String, String), SavedRow>>,
         /// The store refuses to keep a lock.
         no_store: bool,
+        /// How the steps that locked ended.
+        settled: Mutex<Vec<(String, bool)>>,
         replies: Mutex<Vec<CallOutcome>>,
         briefs: Mutex<Vec<String>>,
     }
@@ -478,6 +500,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert((run_id.into(), name.into()), row.clone());
+            Ok(())
+        }
+
+        fn settle_hash_lock(&self, _: &str, name: &str, succeeded: bool) -> BrainResult<()> {
+            self.settled.lock().unwrap().push((name.into(), succeeded));
             Ok(())
         }
 
@@ -648,10 +675,12 @@ mod tests {
         );
         run_turn(&mut e, &fake, &d);
         assert!(e.saved_sha.is_some(), "there is an output to lock");
+        assert!(e.stops_calls(), "no later call runs");
         let mut r = succeeded();
         e.after(&mut r, &fake, "run", "draft");
         assert!(r.hashes.is_empty());
         assert_eq!(r.notes.as_deref(), Some("hash_missing"));
+        assert!(fake.settled.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -682,6 +711,7 @@ mod tests {
         assert_eq!(r.hashes.get("proposal"), Some(&sha));
         assert!(r.notes.is_none());
         assert_eq!(fake.locked("run", "proposal"), Some(turned));
+        assert_eq!(*fake.settled.lock().unwrap(), [("proposal".into(), true)]);
         // Without a saved output to hash, a sha256 field does not fit.
         let nothing_saved = Fake {
             replies: Mutex::new(vec![reply("the plan")]),

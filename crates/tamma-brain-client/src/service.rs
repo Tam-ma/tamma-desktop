@@ -714,6 +714,7 @@ impl BrainService {
         Ok(
             RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel)
                 .with_retry(self.cfg.retry)
+                .with_shutdown(self.shutdown.clone())
                 .with_human_waits(self.waits.clone())
                 .with_event_poll(self.cfg.event_poll),
         )
