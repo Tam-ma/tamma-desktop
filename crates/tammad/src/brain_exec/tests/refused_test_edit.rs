@@ -1456,6 +1456,51 @@ async fn an_approval_from_an_unknown_start_does_not_count() {
     }
 }
 
+/// The agent merged the base branch, and Tamma's sync only records that. What the review reads
+/// is the run's own work, with nothing of the base branch's, whether the run's commit was made
+/// before the sync or after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_after_a_sync_that_only_moves_the_base_shows_the_runs_own_work() {
+    for committed_first in [true, false] {
+        let r = run().await;
+        std::fs::write(r.repo.join("notes.txt"), "from the base branch\n").unwrap();
+        git(&r.repo, &["add", "-A"]);
+        git(&r.repo, &["commit", "-q", "-m", "upstream"]);
+        git(&r.wt, &["merge", "-q", "main"]);
+        assert_eq!(status_and_note(&r.edits_app()), DONE);
+        let head = |r: &Run| r.exec.delivery.lock().unwrap().change.clone();
+        if committed_first {
+            assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+        }
+        let before = head(&r);
+        assert_eq!(r.git_action("sync").changed, Some(true));
+        if committed_first {
+            let (before, after) = (before.unwrap(), head(&r).unwrap());
+            assert_eq!(before["head"], after["head"]);
+            assert_eq!(before["tree"], after["tree"]);
+        } else {
+            assert_eq!(head(&r), None, "a sync that merges nothing makes no change");
+            assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+        }
+        let directive = lone_step("review");
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-1176",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let diff = {
+            let delivery = r.exec.delivery.lock().unwrap();
+            r.exec.review_diff(&ctx, &delivery).unwrap()
+        };
+        let diff = String::from_utf8_lossy(&diff);
+        assert!(diff.contains("app.js"), "{committed_first}: {diff}");
+        assert!(!diff.contains("notes.txt"), "{committed_first}: {diff}");
+        assert_eq!(status_and_note(&r.verify()), DONE, "{committed_first}");
+    }
+}
+
 /// A source file whose inline tests only the held commit has, and that the recorded base
 /// changed as well since the two parted: the tests are guarded all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
