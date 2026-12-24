@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 544 | 463 |
 | network | 125 | 125 |
-| durable_state | 756 | 305 |
-| **all** | **1428** | **893** |
+| durable_state | 757 | 306 |
+| **all** | **1429** | **894** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -222,7 +222,7 @@ acts **Tamma itself** performs outside a turn.
 | `flow_store.rs` | `flows_usable`: 1 durable_state; `remove`: 1 fs_write; `say_flows`: 1 durable_state; `write`: 1 fs_write | (event via helper), ORC.FLOWS.RECOVERED, ORC.MESSAGE.APPENDED |
 | `git_commit_push.rs` | `cp_report`: 1 durable_state; `cp_update`: 1 durable_state; `git_commit_push_start`: 3 durable_state | (event via helper) [REPO.COMMIT_PUSH.HOOKS_CHECKED, REPO.COMMIT_PUSH.RECORDED] |
 | `handoff.rs` | `project_clone_tool`: 1 fs_write; `project_create_tool`: 1 fs_write; `thread_launch_tool`: 1 durable_state; `thread_send_tool`: 1 durable_state | ORC.HANDOFF.OPENED, ORC.HANDOFF.REPORTED, ORC.PROJECT.CLONED, ORC.PROJECT.CREATED |
-| `inputs.rs` | `forget`: 1 durable_state; `keep`: 1 durable_state | none [WORKFLOW.INPUT.INVALID_READS_STAGES, WORKFLOW.INPUT.MISSING, WORKFLOW.INPUTS.RECORDED, WORKFLOW.STAGE_OUTPUT.MISSING, WORKFLOW.STAGE_OUTPUT.TRUNCATED] |
+| `inputs.rs` | `forget`: 1 durable_state; `keep`: 1 durable_state | none [WORKFLOW.INPUT.INVALID_READS_STAGES, WORKFLOW.INPUT.MISSING, WORKFLOW.INPUTS.RECORDED, WORKFLOW.LOCKED_OUTPUT.CHANGED, WORKFLOW.LOCKED_OUTPUT.MISSING, WORKFLOW.STAGE_OUTPUT.MISSING, …] |
 | `intake.rs` | `enqueue_in`: 1 durable_state; `follow_resumed_run`: 1 durable_state; `intake_apply_completion_checks`: 1 durable_state; `intake_claim_close`: 1 durable_state; `intake_claim_queued`: 1 durable_state; `intake_close_settled`: 1 durable_state; `intake_completion_checked`: 1 durable_state; `intake_mark_closed`: 1 durable_state; `intake_recover_stale_starts`: 1 durable_state; `intake_run`: 7 durable_state; `intake_settle_stale_closes`: 1 durable_state; `intake_start_queued`: 2 durable_state; `intake_tick`: 1 durable_state; `intake_trigger`: 2 durable_state | (event via helper), ORC.INTAKE.UPDATED, ORC.INTAKE.VERDICT [ORC.MESSAGE.APPENDED] |
 | `issue_sources.rs` | `alert_triage_mark`: 1 durable_state | none |
 | `lifecycle.rs` | `call_agent`: 1 durable_state; `op_annotate`: 1 durable_state; `op_complete`: 1 durable_state; `op_dispatch`: 1 durable_state; `run_stage`: 1 durable_state; `save_run`: 1 durable_state; `settle_chat`: 1 durable_state | (event via helper), LIFECYCLE.PROVIDER.FAILED, SUBTHREAD.STATUS.CHANGED, WORKFLOW.LIFECYCLE.STEP_RERUN, WORKFLOW.STAGE.FAILED [DOCUMENT.ACCEPT.RECORDED, DOCUMENT.ACCEPT.REJECTED, DOCUMENT.LIFECYCLE.ESCALATED, DOCUMENT.PRODUCE.RECORDED, DOCUMENT.REVIEW.APPROVED, DOCUMENT.REVIEW.RECORDED, …] |
@@ -311,6 +311,7 @@ acts **Tamma itself** performs outside a turn.
 | `client.rs` | `<module>`: 2 network; `build_http`: 2 network; `build_http_with`: 3 network; `get_catalog_once`: 2 network; `new`: 1 network; `read_bounded`: 1 network; `seat_once`: 1 network; `transport_reason`: 1 network; `validate_brain_url`: 1 network; `with_seat_auth`: 1 network | none |
 | `device.rs` | `archive_existing`: 1 fs_write; `load_or_create`: 1 fs_write; `open_private`: 2 fs_write; `open_regular`: 1 fs_write; `restrict`: 1 fs_write; `rotate`: 2 fs_write; `wipe_file`: 1 fs_write; `write_private`: 2 fs_write | none |
 | `driver.rs` | `execute_for_target`: 1 durable_state; `execute_seat_review`: 1 durable_state; `execute_step`: 2 durable_state | none |
+| `driver/engine8.rs` | `report_from_reply`: 1 durable_state | none |
 | `github.rs` | `valid_install_url`: 1 network | none |
 | `github_app.rs` | `connect_start`: 1 network; `delete_binding`: 1 durable_state; `exec`: 1 durable_state; `gh_reset`: 2 durable_state; `put_binding`: 1 durable_state; `set_cursor`: 1 durable_state; `set_installation`: 1 durable_state; `set_last_event`: 1 durable_state; `set_last_sync`: 1 durable_state; `set_problem`: 1 durable_state | none |
 | `mock.rs` | `start_with_ledger`: 1 network | none |

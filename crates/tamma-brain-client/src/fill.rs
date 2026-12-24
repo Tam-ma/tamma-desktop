@@ -275,7 +275,7 @@ fn format_json_field(v: &Value) -> Option<String> {
     }
 }
 
-fn parse_stage_json(raw: &str) -> Option<Value> {
+pub(crate) fn parse_stage_json(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         if v.is_object() {

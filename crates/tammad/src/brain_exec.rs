@@ -577,6 +577,9 @@ impl DaemonExecutor {
         // with the change and Tamma's own check output its role needs.
         let directive_mutating = directive_is_mutating(d);
         let live_turn_id = uuid::Uuid::now_v7().to_string();
+        let Ok(pinned) = self.pinned_output(ctx.run_id, d) else {
+            return CallOutcome::failed("hash_missing");
+        };
         let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
                 let run_id = ctx.run_id.to_string();
@@ -594,10 +597,13 @@ impl DaemonExecutor {
                     live_turn_id: Some(live_turn_id.as_str()),
                     reads_stages: &d.reads_stages,
                     mutating: directive_mutating || permissions.is_mutating(),
+                    pinned: pinned.as_ref().map(|(row, sha256)| {
+                        tamma_workflows::cloud_inputs::PinnedOutput { row, sha256 }
+                    }),
                 };
                 match w.cloud_turn_inputs(wf, &step) {
                     Ok(text) => Some(Zeroizing::new(text)),
-                    Err(e) => return CallOutcome::blocked(reads_stages_error_reason(&e)),
+                    Err(e) => return turn_inputs_refused(&e),
                 }
             }
             _ if !d.reads_stages.is_empty() => {
@@ -2219,6 +2225,23 @@ impl DaemonExecutor {
         })
     }
 
+    /// An engine 8 `match` step's locked output and the hash the step was given, which its
+    /// turn's inputs pin ([`tamma_workflows::cloud_inputs::CloudStep::pinned`]). `Ok(None)` for
+    /// any other step; `Err` when the lock is gone (the turn does not run: `hash_missing`).
+    fn pinned_output(
+        &self,
+        run_id: &str,
+        d: &tamma_brain_client::protocol::StepDirective,
+    ) -> Result<Option<(tamma_workflows::cloud_inputs::StepRow, String)>, ()> {
+        let Ok(Some(tamma_brain_client::step_output::HashRule::Match { name, sha256 })) =
+            tamma_brain_client::step_output::HashRule::of(d)
+        else {
+            return Ok(None);
+        };
+        let row = tamma_brain_client::ExactCallExecutor::hash_lock(self, run_id, &name).ok_or(())?;
+        Ok(Some((step_row(&row), sha256)))
+    }
+
     /// Validates `StepDirective.reads_stages` and enforces the mutating-step stop BEFORE any
     /// approval prompt, worktree creation, `expect_cloud_plan`, or non-provider exact call
     /// (`GitAction`, `FileIssue`, `sync`, triage writes). Returns `Some(CallOutcome::blocked)`
@@ -2241,6 +2264,7 @@ impl DaemonExecutor {
                     live_turn_id: None,
                     reads_stages: &d.reads_stages,
                     mutating,
+                    pinned: None,
                 };
                 match w.check_cloud_reads_stages(wf, &step) {
                     Ok(()) => None,
@@ -2287,6 +2311,26 @@ fn app_step_result(call: &ExactCall, outcome: &CallOutcome, check_output: &str) 
         _ => return None,
     };
     serde_json::to_string_pretty(&value).ok()
+}
+
+/// A turn whose inputs could not be built. An engine 8 `match` step whose locked output changed,
+/// or is no longer kept whole, at the time the turn reads it fails like the driver's own check
+/// (`hash_changed`, `hash_missing`); anything else blocks with its reads reason.
+fn turn_inputs_refused(e: &tamma_workflows::WorkflowError) -> CallOutcome {
+    match e.stable_code() {
+        Some(tamma_workflows::inputs::LOCKED_OUTPUT_CHANGED) => CallOutcome::failed("hash_changed"),
+        Some(tamma_workflows::inputs::LOCKED_OUTPUT_MISSING) => CallOutcome::failed("hash_missing"),
+        _ => CallOutcome::blocked(reads_stages_error_reason(e)),
+    }
+}
+
+/// The workflow store's name for a saved step output the driver names.
+fn step_row(row: &tamma_brain_client::SavedRow) -> tamma_workflows::cloud_inputs::StepRow {
+    tamma_workflows::cloud_inputs::StepRow {
+        stage_id: row.stage_id.clone(),
+        step_seq: row.step_seq,
+        role: row.role.clone(),
+    }
 }
 
 fn reads_stages_error_reason(e: &tamma_workflows::WorkflowError) -> &'static str {
@@ -2381,6 +2425,14 @@ impl ExactCallExecutor for DaemonExecutor {
             .as_ref()
             .and_then(tamma_brain_client::protocol::WaitBinds::expected_sha256);
         let has_explicit = bind_name.is_some_and(|s| !s.is_empty());
+        // Engine 8: a gate that binds a hash shows exactly the saved output that locked it,
+        // which is what was hashed (checked against `binds.sha256` below).
+        let locked = match wait.binds.as_ref() {
+            Some(tamma_brain_client::protocol::WaitBinds::Structured { name, .. }) => {
+                tamma_brain_client::ExactCallExecutor::hash_lock(self, run_id, name)
+            }
+            _ => None,
+        };
         let allow_latest_fallback = matches!(
             wait.kind,
             tamma_brain_client::protocol::HumanWaitKind::PlanDecision
@@ -2392,15 +2444,20 @@ impl ExactCallExecutor for DaemonExecutor {
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return None;
         };
-        let step = w
-            .latest_cloud_step_for_wait(
-                &wf.workflow_id,
-                run_id,
-                bind_name,
-                &wait.stage_id,
-                allow_latest_fallback,
-            )
-            .ok()??;
+        let step = match &locked {
+            Some(row) => w
+                .cloud_step_output_by_row(&wf.workflow_id, run_id, &step_row(row))
+                .ok()??,
+            None => w
+                .latest_cloud_step_for_wait(
+                    &wf.workflow_id,
+                    run_id,
+                    bind_name,
+                    &wait.stage_id,
+                    allow_latest_fallback,
+                )
+                .ok()??,
+        };
         let truncated = step.is_truncated();
         if truncated {
             let eff_sha = step.effective_sha256();
@@ -2565,6 +2622,24 @@ impl ExactCallExecutor for DaemonExecutor {
         }
     }
 
+    fn saved_step_output(
+        &self,
+        run_id: &str,
+        row: &tamma_brain_client::SavedRow,
+    ) -> tamma_brain_client::LocalStageOutput {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return tamma_brain_client::LocalStageOutput::Missing;
+        };
+        let Ok(Some(step)) = w.cloud_step_output_by_row(&wf.workflow_id, run_id, &step_row(row))
+        else {
+            return tamma_brain_client::LocalStageOutput::Missing;
+        };
+        if step.verified_untruncated_sha256().is_none() {
+            return tamma_brain_client::LocalStageOutput::Truncated;
+        }
+        tamma_brain_client::LocalStageOutput::Present(step.text)
+    }
+
     fn local_stage_output(
         &self,
         run_id: &str,
@@ -2580,6 +2655,33 @@ impl ExactCallExecutor for DaemonExecutor {
             return tamma_brain_client::LocalStageOutput::Truncated;
         }
         tamma_brain_client::LocalStageOutput::Present(step.text)
+    }
+
+    fn keep_hash_lock(
+        &self,
+        run_id: &str,
+        name: &str,
+        row: &tamma_brain_client::SavedRow,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Err(tamma_brain_client::BrainClientError::Local(
+                "cannot keep a hash lock without an attached workflow store".into(),
+            ));
+        };
+        w.keep_hash_lock(wf, run_id, name, &step_row(row))
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn hash_lock(&self, run_id: &str, name: &str) -> Option<tamma_brain_client::SavedRow> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return None;
+        };
+        let row = w.hash_lock(&wf.workflow_id, run_id, name).ok().flatten()?;
+        Some(tamma_brain_client::SavedRow {
+            stage_id: row.stage_id,
+            step_seq: row.step_seq,
+            role: row.role,
+        })
     }
 
     fn on_local_wait_answer(
@@ -3061,6 +3163,8 @@ impl DaemonExecutor {
                     live_turn_id: Some(live_turn_id.as_str()),
                     reads_stages: &d.reads_stages,
                     mutating: false,
+                    // The driver refuses a seats step that declares a hash before it runs.
+                    pinned: None,
                 };
                 match w.cloud_turn_inputs(wf, &step) {
                     Ok(text) => Some(Zeroizing::new(text)),
@@ -8969,6 +9073,7 @@ mod tests {
     mod seats;
     mod sec816_gap;
     mod shell_approvals;
+    mod step_report_hash;
     mod tracker_file_issue;
     mod triage_run;
     mod verify_optional_checks;

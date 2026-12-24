@@ -643,6 +643,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-brain-client/src/driver/engine8.rs",
+      "function": "report_from_reply",
+      "kind": "durable_state",
+      "site": "o = exec.execute(&repair, call);"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-brain-client/src/github.rs",
       "function": "valid_install_url",
       "kind": "network",
