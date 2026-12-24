@@ -450,7 +450,9 @@ async fn a_step_gets_one_repair_turn_in_all_and_any_invalid_report_spoils_it() {
     let (result, receipts) = run(two_turns(), exec.clone()).await;
     assert_eq!(exec.turns().len(), 2, "{:?}", exec.stages());
     assert_eq!(result["status"], "escalated", "{result}");
-    assert!(result.to_string().contains("output_invalid"), "{result}");
+    // A step whose later call did not run failed, and its receipt says why.
+    assert_eq!(receipts[0]["status"], "failed", "{receipts:?}");
+    assert_eq!(receipts[0]["notes"], "output_invalid", "{receipts:?}");
     assert!(receipts[0].get("report").is_none(), "{receipts:?}");
 }
 

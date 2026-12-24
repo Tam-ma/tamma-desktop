@@ -1271,6 +1271,7 @@ mod plan_binding_tests {
         keep(APP_ROLE, "draft", 1);
         keep("planner", "unlocked", 2);
         w.keep_hash_lock(&wf, "run", "proposal", &draft).unwrap();
+        w.settle_hash_lock(&wf, "run", "proposal", true).unwrap();
         let checks = row("draft", 1, APP_ROLE);
         for n in 0..2 * MAX_STEPS as u32 {
             keep("implementer", &format!("s{n}"), 10 + n);
