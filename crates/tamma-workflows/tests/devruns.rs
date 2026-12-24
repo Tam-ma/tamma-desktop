@@ -16268,7 +16268,8 @@ fn a_child_stopped_while_it_waits_for_prompts_ends_cancelled_whatever_the_order(
             .unwrap()
             .to_owned();
         *id.lock().unwrap() = run_id.clone();
-        let stop = s.spawn(|| wf.devrun_stop(&run_id));
+        let wf = &wf;
+        let stop = s.spawn(move || wf.devrun_stop(&run_id));
         let ran = ran.join().unwrap();
         answered.send(()).unwrap();
         stop.join().unwrap().unwrap();
