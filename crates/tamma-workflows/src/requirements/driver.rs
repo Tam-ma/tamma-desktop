@@ -1448,6 +1448,12 @@ impl Workflows {
                             Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
                                 return Ok(row.status);
                             }
+                            // Its prompt is still downloading: the run waits as it is and goes
+                            // on when the prompt comes.
+                            Err(e) if crate::prompt_wait::is_downloading(&e) => {
+                                self.wait_for_prompts(&row.run_id, &row.project_id, &e);
+                                return Ok(row.status);
+                            }
                             Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
                                 self.requirements_error(&row, &e)?;
                                 if let Some(work_id) = &row.work_workflow_id {
@@ -1789,15 +1795,18 @@ impl Workflows {
                     None => self.known_project_folder(&row.project_id)?,
                 };
                 let source = lock(&self.role_prompts).clone();
-                let role_prompt = source.and_then(|src| {
-                    match src(repo.as_deref(), stages::PROMPT_ROLE, action) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            tracing::warn!(action, error = %e, "requirements prompt cell unavailable");
-                            None
-                        }
+                let role_prompt = match source
+                    .map(|src| src(repo.as_deref(), stages::PROMPT_ROLE, action))
+                {
+                    Some(Ok(p)) => Some(p),
+                    // Still downloading: the stage waits for it, never runs without it.
+                    Some(Err(e)) if crate::prompt_wait::is_downloading(&e) => return Err(e),
+                    Some(Err(e)) => {
+                        tracing::warn!(action, error = %e, "requirements prompt cell unavailable");
+                        None
                     }
-                });
+                    None => None,
+                };
                 let op_id = format!("{}-{}-{}", row.run_id, row.stage, row.step_seq);
                 let live_turn_id = uuid::Uuid::now_v7().to_string();
                 let workflow_id = row
@@ -3305,6 +3314,7 @@ impl Workflows {
     }
 
     fn requirements_cancel_run(&self, run_id: &str, by: &str, with_reason: bool) -> Result<()> {
+        self.forget_prompt_wait(run_id);
         let now_ms = self.now_ms();
         let mut remote = None;
         let after = self.tx(|tx| {

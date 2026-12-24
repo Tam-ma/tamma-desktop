@@ -990,6 +990,12 @@ impl Saqr {
         (self.cfg.clock)()
     }
 
+    /// Whether paired device `device_id` is still allowed: paired, and not revoked.
+    pub fn device_active(&self, device_id: &str) -> Result<bool> {
+        let conn = self.db()?;
+        Ok(load_device(&conn, device_id)?.is_some_and(|d| d.status == "active"))
+    }
+
     fn db(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| poisoned())
     }
