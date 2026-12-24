@@ -91,7 +91,7 @@ pub struct Report {
 }
 
 fn ratio(n: usize, d: usize) -> Option<f64> {
-    (d > 0).then(|| n as f64 / d as f64)
+    (d > 0).then_some(n as f64 / d as f64)
 }
 
 /// Expected calibration error over `(probability, correct, weight)` answers, in [`ECE_BINS`]
@@ -117,7 +117,7 @@ pub fn ece(pairs: &[(f64, bool, f64)]) -> Option<f64> {
 }
 
 fn weighted_ratio(n: f64, d: f64) -> Option<f64> {
-    (d > 0.0).then(|| n / d)
+    (d > 0.0).then_some(n / d)
 }
 
 /// Coverage and precision at each threshold, by weight. `labelled` is the weight of every
