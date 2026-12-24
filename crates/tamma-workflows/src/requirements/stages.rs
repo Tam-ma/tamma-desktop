@@ -1490,6 +1490,24 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // choice to Tamma ("No preference, use your judgment"), which decides nothing. The writer
     // states the concrete decision under `assumptions` (`ask_id` naming the question), once
     // sent back; a point it still lists after that stays open, for the person's card.
+    // A decision already stated under assumptions for that question (`ask_id`) is the one the
+    // send-back asks for: its point leaves openPoints, and nothing goes back. The decision is
+    // read below the same way as one written after a send-back.
+    let decided: std::collections::BTreeSet<String> = kept
+        .iter()
+        .filter_map(|e| match e {
+            super::assumed::Entry::Named(a) => a.ask_id.clone(),
+            super::assumed::Entry::Unknown(_) => None,
+        })
+        .filter(|id| persons_answer_to(&inp.answers, &inp.asked, id).is_some())
+        .collect();
+    for (point, _) in open_point_links
+        .iter()
+        .filter(|(_, id)| decided.contains(id))
+    {
+        let key = policy::question_key(point);
+        open.retain(|p| policy::question_key(p) != key);
+    }
     let linked_answered: std::collections::BTreeSet<&str> = open_point_links
         .iter()
         .filter(|(point, id)| {
@@ -2387,6 +2405,23 @@ mod open_point_regression {
             );
             assert!(output.document.is_none(), "case {case}");
         }
+        // Already stated with the question's `ask_id`, even with the point still listed: no
+        // send-back, and the decision is read as after one.
+        let stated = serde_json::json!({"about": PURGE, "chose": "Bookings are kept",
+            "keeps_existing": true, "why": "Nothing asks to purge them", "ask_id": "r1q1"});
+        let mut reply = linked_reply(None);
+        reply["assumptions"] = serde_json::json!([stated]);
+        let output = read_write(&linked_inputs("Allow them"), &reply);
+        assert_eq!(output.retry_code, None, "case=stated_first");
+        let doc = output.document.expect("a document");
+        assert!(
+            !open_points(&doc).iter().any(|p| p == PURGE),
+            "case=stated_first"
+        );
+        assert!(
+            doc.contains("resting on the person's answer"),
+            "case=stated_first"
+        );
         // Sent back: the writer states the decision, with the question it rests on.
         let mut repairing = linked_inputs("Allow them");
         repairing.retry_note = Some(format!("{LINKED_NOTE} r1q1."));
