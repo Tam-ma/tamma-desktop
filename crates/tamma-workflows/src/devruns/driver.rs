@@ -5765,8 +5765,10 @@ impl Workflows {
         facts: &Facts,
         files: &[String],
     ) -> Result<Option<PutBack>> {
-        let (left, whole): (Vec<String>, Vec<String>) =
-            files.iter().cloned().partition(|p| holds_product_code(root, p));
+        let (left, whole): (Vec<String>, Vec<String>) = files
+            .iter()
+            .cloned()
+            .partition(|p| holds_product_code(root, p));
         if let Some(g) = git {
             let (copies, incomplete) = tracked_guard::snapshot_baseline_files(g, root, &whole);
             if incomplete {
