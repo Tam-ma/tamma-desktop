@@ -3270,7 +3270,7 @@ async fn a_cancelled_child_is_unlinked() {
     }))
     .await;
     assert_eq!(parent["status"], "cancelled", "{parent}");
-    assert_ne!(child["status"], "completed", "{child}");
+    assert_eq!(child["status"], "cancelled", "{child}");
 }
 
 /// A run stopped in its children goes on in a fresh run, never this one: its child's link
@@ -3283,7 +3283,7 @@ async fn a_child_stopped_by_tamma_stopping_is_unlinked() {
     }))
     .await;
     assert_eq!(parent["status"], "interrupted", "{parent}");
-    assert_ne!(child["status"], "completed", "{child}");
+    assert_eq!(child["status"], "interrupted", "{child}");
 }
 
 #[tokio::test]
