@@ -173,7 +173,8 @@ pub struct WorktreeRecord {
     pub resolved_base_oid: String,
     /// The base-branch commits [`Workspace::sync_branch`](crate::Workspace::sync_branch) set out
     /// to merge into this worktree, or found there, oldest first, each recorded before its
-    /// merge. With a remote, only commits just fetched from it. Never a commit of the run: see [`Workspace::effective_base`](crate::Workspace::effective_base).
+    /// merge. For a run that lands on the remote, only
+    /// commits just fetched from it ([`LandsOn`](crate::LandsOn)). Never a commit of the run: see [`Workspace::effective_base`](crate::Workspace::effective_base).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub synced_base_oids: Vec<String>,
     /// The checkout started from the freshly fetched remote default branch.

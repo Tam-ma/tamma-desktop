@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tamma_git::{
-    BranchSyncOutcome, CheckoutMode, CreateRequest, RemoveOptions, Workspace, WorkspaceConfig,
+    BranchSyncOutcome, CheckoutMode, CreateRequest, LandsOn, RemoveOptions, Workspace,
+    WorkspaceConfig,
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -91,7 +92,9 @@ fn sync_branch_fetches_remote_and_reports_changed_true_then_false() {
     // Advance origin/main without touching the user's root checkout.
     push_commit_to_origin(tmp.path(), &bare, "base.txt", "from base\n", "base update");
 
-    let first = ws.sync_branch(&rec.worktree_id).unwrap();
+    let first = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     match first {
         BranchSyncOutcome::Synced {
             changed,
@@ -119,7 +122,9 @@ fn sync_branch_fetches_remote_and_reports_changed_true_then_false() {
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 
     // Syncing again with no further base changes reports changed: false.
-    let second = ws.sync_branch(&rec.worktree_id).unwrap();
+    let second = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     match second {
         BranchSyncOutcome::Synced {
             changed,
@@ -155,7 +160,9 @@ fn sync_branch_already_up_to_date_reports_changed_false() {
     git(&rec.worktree_path, &["commit", "-m", "feature commit"]);
     let head = git(&rec.worktree_path, &["rev-parse", "HEAD"]);
 
-    let outcome = ws.sync_branch(&rec.worktree_id).unwrap();
+    let outcome = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     match outcome {
         BranchSyncOutcome::Synced {
             changed,
@@ -202,7 +209,9 @@ fn sync_branch_conflict_aborts_merge_and_leaves_worktree_clean() {
         "conflicting base edit",
     );
 
-    let outcome = ws.sync_branch(&rec.worktree_id).unwrap();
+    let outcome = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert_eq!(
         outcome,
         BranchSyncOutcome::Conflict {
@@ -260,7 +269,9 @@ fn the_effective_base_is_the_recorded_sync_never_head() {
     assert_eq!(base(&ws), started, "the run's own commit is no base");
 
     push_commit_to_origin(tmp.path(), &bare, "base.txt", "from base\n", "base update");
-    let BranchSyncOutcome::Synced { base_oid, .. } = ws.sync_branch(&rec.worktree_id).unwrap()
+    let BranchSyncOutcome::Synced { base_oid, .. } = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap()
     else {
         panic!("expected Synced");
     };
@@ -350,7 +361,8 @@ fn a_sync_with_nothing_to_merge_records_the_base() {
 
     for _ in 0..2 {
         assert!(matches!(
-            ws.sync_branch(&rec.worktree_id).unwrap(),
+            ws.sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+                .unwrap(),
             BranchSyncOutcome::Synced { changed: false, .. }
         ));
         let now = ws.get(&rec.worktree_id).unwrap();
@@ -359,39 +371,127 @@ fn a_sync_with_nothing_to_merge_records_the_base() {
     }
 }
 
-/// With a remote, only what was just fetched from it is recorded: a local base branch that is
-/// ahead is merged, and a remote that cannot be reached leaves the base where it was.
+fn commit_locally(repo: &Path, file: &str) {
+    std::fs::write(repo.join(file), "local only\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "local only"]);
+}
+
+/// A run that lands on the remote gets only what was just fetched: neither a commit only the
+/// local base branch has, nor a tracking ref that moved while the remote cannot be reached.
 #[test]
-fn with_a_remote_only_a_fetched_commit_becomes_the_base() {
+fn a_run_landing_on_the_remote_merges_only_a_fetched_commit() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, bare) = init_repo_with_origin(tmp.path());
     let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
-    let rec = worktree(&ws, repo.clone(), "wf-local-ahead");
+    let rec = worktree(&ws, repo.clone(), "wf-lands-remotely");
+    let sync = || ws.sync_branch(&rec.worktree_id, LandsOn::Remote).unwrap();
     let base = || {
         ws.effective_base(&ws.get(&rec.worktree_id).unwrap())
             .unwrap()
     };
-    std::fs::write(repo.join("local.txt"), "local only\n").unwrap();
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "local only"]);
+    commit_locally(&repo, "local.txt");
     assert!(matches!(
-        ws.sync_branch(&rec.worktree_id).unwrap(),
-        BranchSyncOutcome::Synced { changed: true, .. }
+        sync(),
+        BranchSyncOutcome::Synced {
+            changed: false,
+            base_unread: false,
+            ..
+        }
     ));
-    assert!(rec.worktree_path.join("local.txt").is_file());
-    assert_eq!(base(), rec.resolved_base_oid);
+    assert!(!rec.worktree_path.join("local.txt").exists());
 
     push_commit_to_origin(tmp.path(), &bare, "base.txt", "new\n", "base update");
     git(&repo, &["fetch", "origin"]);
-    std::fs::rename(&bare, tmp.path().join("gone.git")).unwrap();
+    let gone = tmp.path().join("gone.git");
+    std::fs::rename(&bare, &gone).unwrap();
     assert!(matches!(
-        ws.sync_branch(&rec.worktree_id).unwrap(),
-        BranchSyncOutcome::Synced { changed: true, .. }
+        sync(),
+        BranchSyncOutcome::Synced {
+            changed: false,
+            base_unread: true,
+            ..
+        }
     ));
-    assert_eq!(base(), rec.resolved_base_oid, "nothing was fetched");
-    std::fs::rename(tmp.path().join("gone.git"), &bare).unwrap();
-    ws.sync_branch(&rec.worktree_id).unwrap();
+    assert!(!rec.worktree_path.join("base.txt").exists());
+    assert_eq!(base(), rec.resolved_base_oid);
+
+    std::fs::rename(&gone, &bare).unwrap();
+    assert!(matches!(
+        sync(),
+        BranchSyncOutcome::Synced {
+            changed: true,
+            base_unread: false,
+            ..
+        }
+    ));
     assert_eq!(base(), git(&repo, &["rev-parse", "origin/main"]));
+}
+
+/// A run that lands on the local base branch gets its commits, and they are the base.
+#[test]
+fn a_run_landing_locally_records_the_local_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _bare) = init_repo_with_origin(tmp.path());
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = worktree(&ws, repo.clone(), "wf-lands-locally");
+    commit_locally(&repo, "local.txt");
+    ws.sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
+    assert!(rec.worktree_path.join("local.txt").is_file());
+    let now = ws.get(&rec.worktree_id).unwrap();
+    assert_eq!(
+        ws.effective_base(&now).unwrap(),
+        git(&repo, &["rev-parse", "main"])
+    );
+}
+
+/// The base branch's local and remote commits parted. Whichever came first, the base holds both
+/// after the sync, and the run's own commit is not in it.
+#[test]
+fn a_base_that_parted_keeps_both_sides() {
+    for lands in [LandsOn::Remote, LandsOn::LocalBranch] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, bare) = init_repo_with_origin(tmp.path());
+        let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+        let sync = |rec: &tamma_git::WorktreeRecord| ws.sync_branch(&rec.worktree_id, lands);
+        let rec = if lands == LandsOn::Remote {
+            // The run starts from a commit nobody pushed.
+            commit_locally(&repo, "local.txt");
+            let rec = worktree(&ws, repo.clone(), "wf-parted");
+            push_commit_to_origin(tmp.path(), &bare, "base.txt", "new\n", "base update");
+            rec
+        } else {
+            // The remote's commit comes in first, then the person commits without pulling.
+            let rec = worktree(&ws, repo.clone(), "wf-parted");
+            push_commit_to_origin(tmp.path(), &bare, "base.txt", "new\n", "base update");
+            sync(&rec).unwrap();
+            commit_locally(&repo, "local.txt");
+            rec
+        };
+        let wt = &rec.worktree_path;
+        std::fs::write(wt.join("feature.txt"), "feat\n").unwrap();
+        git(wt, &["add", "."]);
+        git(wt, &["commit", "-m", "feat"]);
+
+        assert!(matches!(
+            sync(&rec).unwrap(),
+            BranchSyncOutcome::Synced { changed: true, .. }
+        ));
+        let base = ws
+            .effective_base(&ws.get(&rec.worktree_id).unwrap())
+            .unwrap();
+        assert_eq!(
+            git(&repo, &["ls-tree", "--name-only", &base]),
+            "base.txt\nlocal.txt\nshared.txt"
+        );
+        // The local branch can still fast-forward to the work.
+        git(wt, &["merge-base", "--is-ancestor", "main", "HEAD"]);
+        assert!(matches!(
+            sync(&rec).unwrap(),
+            BranchSyncOutcome::Synced { changed: false, .. }
+        ));
+    }
 }
 
 /// A recorded commit git pruned does not take the base with it.
@@ -424,7 +524,8 @@ fn a_sync_that_conflicts_does_not_move_the_effective_base() {
     git(&rec.worktree_path, &["commit", "-a", "-m", "branch edit"]);
     push_commit_to_origin(tmp.path(), &bare, "shared.txt", "base line\n", "base edit");
     assert!(matches!(
-        ws.sync_branch(&rec.worktree_id).unwrap(),
+        ws.sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+            .unwrap(),
         BranchSyncOutcome::Conflict { .. }
     ));
     let now = ws.get(&rec.worktree_id).unwrap();
@@ -465,13 +566,17 @@ fn sync_branch_works_in_local_only_repo_without_remote() {
     git(&repo, &["add", "other.txt"]);
     git(&repo, &["commit", "-m", "main update"]);
 
-    let synced = ws.sync_branch(&rec.worktree_id).unwrap();
+    let synced = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert!(matches!(
         synced,
         BranchSyncOutcome::Synced { changed: true, .. }
     ));
 
-    let again = ws.sync_branch(&rec.worktree_id).unwrap();
+    let again = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert!(matches!(
         again,
         BranchSyncOutcome::Synced { changed: false, .. }
@@ -509,7 +614,9 @@ fn sync_branch_falls_back_when_base_exists_only_locally() {
     git(&repo, &["add", "local-base.txt"]);
     git(&repo, &["commit", "-m", "local base v2"]);
 
-    let synced = ws.sync_branch(&rec.worktree_id).unwrap();
+    let synced = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert!(matches!(
         synced,
         BranchSyncOutcome::Synced { changed: true, .. }
@@ -519,7 +626,9 @@ fn sync_branch_falls_back_when_base_exists_only_locally() {
         "v2\n"
     );
 
-    let again = ws.sync_branch(&rec.worktree_id).unwrap();
+    let again = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert!(matches!(
         again,
         BranchSyncOutcome::Synced { changed: false, .. }
@@ -549,7 +658,9 @@ fn sync_branch_falls_back_when_remote_is_unreachable() {
     git(&rec.worktree_path, &["add", "feature.txt"]);
     git(&rec.worktree_path, &["commit", "-m", "feat"]);
 
-    let uptodate = ws.sync_branch(&rec.worktree_id).unwrap();
+    let uptodate = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert!(matches!(
         uptodate,
         BranchSyncOutcome::Synced { changed: false, .. }
@@ -560,7 +671,9 @@ fn sync_branch_falls_back_when_remote_is_unreachable() {
     git(&repo, &["add", "offline-base.txt"]);
     git(&repo, &["commit", "-m", "local main commit"]);
 
-    let moved = ws.sync_branch(&rec.worktree_id).unwrap();
+    let moved = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert!(matches!(
         moved,
         BranchSyncOutcome::Synced { changed: true, .. }
@@ -580,7 +693,9 @@ fn sync_branch_falls_back_when_remote_is_unreachable() {
             start_from_origin: false,
         })
         .unwrap();
-    let remote_fallback = ws.sync_branch(&remote_rec.worktree_id).unwrap();
+    let remote_fallback = ws
+        .sync_branch(&remote_rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert!(matches!(
         remote_fallback,
         BranchSyncOutcome::Synced { changed: false, .. }
@@ -605,7 +720,9 @@ fn remove_deletes_managed_branch_after_sync_moves_head() {
     let branch = rec.branch.clone().unwrap();
 
     push_commit_to_origin(tmp.path(), &bare, "base.txt", "from base\n", "base update");
-    let synced = ws.sync_branch(&rec.worktree_id).unwrap();
+    let synced = ws
+        .sync_branch(&rec.worktree_id, LandsOn::LocalBranch)
+        .unwrap();
     assert!(matches!(
         synced,
         BranchSyncOutcome::Synced { changed: true, .. }

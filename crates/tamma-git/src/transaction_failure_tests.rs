@@ -90,7 +90,7 @@ fn failed_sync_publication_keeps_the_persisted_head_and_generation() {
         }
     });
     assert!(
-        matches!(ws.sync_branch(&rec.worktree_id), Err(GitError::NotFound(id)) if id.contains(&rec.worktree_id))
+        matches!(ws.sync_branch(&rec.worktree_id, crate::LandsOn::LocalBranch), Err(GitError::NotFound(id)) if id.contains(&rec.worktree_id))
     );
     let reopened = Workspace::open(ws.config().clone()).unwrap();
     assert_eq!(
@@ -123,7 +123,7 @@ fn a_sync_whose_base_cannot_be_recorded_merges_nothing() {
         .unwrap();
     ws.before_transaction = Some(|m| m.worktrees.clear());
     assert!(matches!(
-        ws.sync_branch(&rec.worktree_id),
+        ws.sync_branch(&rec.worktree_id, crate::LandsOn::LocalBranch),
         Err(GitError::NotFound(_))
     ));
     assert_eq!(ws.git().head(&rec.worktree_path).unwrap(), rec.head);

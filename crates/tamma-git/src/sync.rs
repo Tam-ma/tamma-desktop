@@ -22,20 +22,25 @@ pub enum BranchSyncOutcome {
         head_after: String,
         base_oid: String,
         tree: String,
+        /// The run lands on the remote and its base branch could not be fetched, so nothing new
+        /// was merged. `base_oid` is then the base the run already had.
+        base_unread: bool,
     },
     /// Merging the base branch hit a conflict; the merge was aborted and the worktree was left
     /// clean at `head`.
     Conflict { head: String },
 }
 
-/// What a sync merges, and what it may record as the run's base.
-struct BaseTip {
-    /// The commit to merge.
-    target: String,
-    /// The base-branch commit in `target` that did not come from this computer's own refs: the
-    /// remote's tip as just fetched, or, in a repository with no remote for the branch,
-    /// `target`. `None` when the fetch failed: a stale or local ref can be moved by an agent.
-    record: Option<String>,
+/// Where the run's work lands, which decides what a sync may bring in. What a sync merges it also
+/// records as the run's base ([`Workspace::effective_base`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandsOn {
+    /// On the remote's branch. A sync merges only the tip it just fetched. A commit only this
+    /// computer's own refs hold is not on that branch, and an agent can move those refs.
+    Remote,
+    /// On the local base branch, by a fast-forward, so its own commits have to come in. A sync
+    /// merges it, or the remote's branch when that is ahead of it.
+    LocalBranch,
 }
 
 impl Workspace {
@@ -82,14 +87,14 @@ impl Workspace {
     }
 
     /// Brings a managed worktree's branch up to date with its base branch by fetching the base
-    /// (when a remote is configured) and merging it in.
+    /// (when a remote is configured) and merging it in. `lands` says which commits count.
     ///
     /// Runs strictly inside the managed worktree (never the user's root checkout). On a merge
     /// conflict, runs `git merge --abort` so the worktree is left clean and returns
     /// [`BranchSyncOutcome::Conflict`]. A secret file in any commit the merge would bring in stops
     /// it before it starts ([`GitError::SecretBlocked`]). Every command runs with
     /// [`Workspace::guarded_git`]: no hook, no filter, the worktree's settings as recorded.
-    pub fn sync_branch(&self, worktree_id: &str) -> Result<BranchSyncOutcome> {
+    pub fn sync_branch(&self, worktree_id: &str, lands: LandsOn) -> Result<BranchSyncOutcome> {
         let rec = self.active(worktree_id)?;
         let _guard = self.lock_record(&rec);
         let rec = self.active(worktree_id)?;
@@ -109,15 +114,22 @@ impl Workspace {
             .resolved_base_ref
             .as_deref()
             .unwrap_or(&rec.requested_base_ref);
-        let BaseTip {
-            target: target_oid,
-            record,
-        } = self.fetch_and_resolve_base(&git, wt, base_ref)?;
+        let Some(tip) = self.fetch_and_resolve_base(&git, wt, base_ref, lands)? else {
+            return Ok(BranchSyncOutcome::Synced {
+                changed: false,
+                head_before: head_before.clone(),
+                base_oid: self.effective_base_with(&git, &rec)?,
+                tree: self.resolve_tree(wt, &head_before)?,
+                head_after: head_before,
+                base_unread: true,
+            });
+        };
+        let target_oid = self.with_earlier_base(&git, &rec, &head_before, tip)?;
 
         if self.git.is_ancestor(wt, &target_oid, &head_before)? {
             // `HEAD` got it another way: the agent merged it, or an older version of Tamma,
             // which recorded no base, synced it.
-            self.record_synced_base(&git, &rec, record.as_deref())?;
+            self.record_synced_base(&git, &rec, &target_oid)?;
             let tree = self.resolve_tree(wt, &head_before)?;
             return Ok(BranchSyncOutcome::Synced {
                 changed: false,
@@ -125,6 +137,7 @@ impl Workspace {
                 head_after: head_before,
                 base_oid: target_oid,
                 tree,
+                base_unread: false,
             });
         }
 
@@ -137,7 +150,7 @@ impl Workspace {
         crate::nested::check_merge(&git, wt, &head_before, &target_oid)?;
         // Before the merge: a stop between the two leaves a commit `HEAD` does not hold, which
         // `effective_base` skips, never a merged base nobody recorded.
-        self.record_synced_base(&git, &rec, record.as_deref())?;
+        self.record_synced_base(&git, &rec, &target_oid)?;
         let mut cmd = git.cmd(wt);
         if git.configured_identity(wt)?.is_some() {
             cmd = cmd.repository_identity()?;
@@ -173,6 +186,7 @@ impl Workspace {
                 head_after,
                 base_oid: target_oid,
                 tree,
+                base_unread: false,
             });
         }
 
@@ -204,6 +218,11 @@ impl Workspace {
     /// setting does not hide it.
     pub fn effective_base(&self, rec: &WorktreeRecord) -> Result<String> {
         let (git, _) = self.comparison_git(rec)?;
+        self.effective_base_with(&git, rec)
+    }
+
+    /// [`Self::effective_base`], read with `git`: the worktree's [`Self::comparison_git`].
+    pub fn effective_base_with(&self, git: &Git, rec: &WorktreeRecord) -> Result<String> {
         let wt = &rec.worktree_path;
         if let Some(head) = git.head(wt)? {
             for synced in rec.synced_base_oids.iter().rev() {
@@ -212,7 +231,7 @@ impl Workspace {
                     Ok(false) => {}
                     // Pruned since (its merge failed, or the branch was reset): `HEAD` cannot
                     // hold a commit that is gone.
-                    Err(_) if !Self::commit_exists(&git, wt, synced)? => {}
+                    Err(_) if !Self::commit_exists(git, wt, synced)? => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -281,18 +300,57 @@ impl Workspace {
             .success())
     }
 
-    /// Records `base` as synced, unless the effective base already holds it: the base never
-    /// moves back.
-    fn record_synced_base(
+    /// The commit to merge for the base branch's `tip`: `tip`, or, when it parted from the base
+    /// the run already has, a merge of the two. That happens when the run started from commits
+    /// the person had not pushed, or when the local and the remote branch both moved. One commit
+    /// then holds every change of the base branch: with `tip` as the base, a test the earlier
+    /// base changed would look like the run's own edit. `tip` as well when the two conflict, or
+    /// when git is older than 2.38 and cannot merge without a checkout.
+    fn with_earlier_base(
         &self,
         git: &Git,
         rec: &WorktreeRecord,
-        base: Option<&str>,
-    ) -> Result<()> {
-        let Some(base) = base else {
-            return Ok(());
-        };
-        if git.is_ancestor(&rec.worktree_path, base, &self.effective_base(rec)?)? {
+        head: &str,
+        tip: String,
+    ) -> Result<String> {
+        let wt = &rec.worktree_path;
+        let earlier = self.effective_base_with(git, rec)?;
+        if git.is_ancestor(wt, &tip, &earlier)?
+            || git.is_ancestor(wt, &earlier, &tip)?
+            || !git.is_ancestor(wt, &earlier, head)?
+        {
+            return Ok(tip);
+        }
+        let merged = git
+            .cmd(wt)
+            .args(["merge-tree", "--write-tree", "--no-messages"])
+            .args([&earlier, &tip])
+            .run_allow_fail()?;
+        let tree = merged.text();
+        if !merged.success() || !is_full_oid(&tree) {
+            return Ok(tip);
+        }
+        let oid = git
+            .cmd(wt)
+            .checkpoint_identity()
+            .args(["commit-tree", "-p", &earlier, "-p", &tip])
+            .args(["-m", "Merge the base branch", &tree])
+            .run()?
+            .text();
+        if !is_full_oid(&oid) {
+            return Ok(tip);
+        }
+        Ok(oid)
+    }
+
+    /// Records `base` as synced, unless the effective base already holds it: the base never
+    /// moves back.
+    fn record_synced_base(&self, git: &Git, rec: &WorktreeRecord, base: &str) -> Result<()> {
+        if git.is_ancestor(
+            &rec.worktree_path,
+            base,
+            &self.effective_base_with(git, rec)?,
+        )? {
             return Ok(());
         }
         let worktree_id = &rec.worktree_id;
@@ -333,13 +391,16 @@ impl Workspace {
         })
     }
 
-    /// `git` runs the fetch (a sync's is [`Workspace::guarded_git`]).
-    fn fetch_and_resolve_base(&self, git: &Git, wt: &Path, base_ref: &str) -> Result<BaseTip> {
-        // Known only from this computer's own refs.
-        let unrecorded = |target: String| BaseTip {
-            target,
-            record: None,
-        };
+    /// The base branch's commit a sync merges (see [`LandsOn`]). `None` when the run lands on
+    /// the remote and the remote could not be read. `git` runs the fetch (a sync's is
+    /// [`Workspace::guarded_git`]).
+    fn fetch_and_resolve_base(
+        &self,
+        git: &Git,
+        wt: &Path,
+        base_ref: &str,
+        lands: LandsOn,
+    ) -> Result<Option<String>> {
         let normalized = if base_ref.starts_with("refs/") {
             base_ref.to_owned()
         } else {
@@ -347,63 +408,56 @@ impl Workspace {
             match resolved.full_ref {
                 Some(full) => full,
                 // A commit id: nothing can move it.
-                None => {
-                    return Ok(BaseTip {
-                        record: Some(resolved.oid.clone()),
-                        target: resolved.oid,
-                    })
-                }
+                None => return Ok(Some(resolved.oid)),
             }
         };
-
-        if let Some(rest) = normalized.strip_prefix("refs/remotes/") {
+        let local_branch = normalized.strip_prefix("refs/heads/");
+        let upstream = if let Some(rest) = normalized.strip_prefix("refs/remotes/") {
             let Some((remote, remote_branch)) = rest.split_once('/') else {
                 return Err(GitError::InvalidRef {
                     reference: normalized,
                     reason: "remote ref is missing branch name".into(),
                 });
             };
-            // Best-effort fetch: if offline, missing credentials, or the remote is unreachable,
-            // fall back to the existing remote-tracking ref and only fail if nothing resolves.
-            let fetched = self.fetch_remote_branch(git, wt, remote, remote_branch);
-            let target = self.resolve_oid(wt, &normalized)?;
-            return Ok(BaseTip {
-                record: fetched.is_ok().then(|| target.clone()),
-                target,
-            });
+            Some((remote.to_owned(), remote_branch.to_owned()))
+        } else if let Some(branch) = local_branch {
+            self.remote_for_branch(wt, branch)?
+        } else {
+            None
+        };
+        let Some((remote, remote_branch)) = upstream else {
+            return match lands {
+                LandsOn::Remote => Ok(None),
+                LandsOn::LocalBranch => self.resolve_oid(wt, &normalized).map(Some),
+            };
+        };
+        let fetched = self.fetch_remote_branch(git, wt, &remote, &remote_branch);
+        let remote_ref = format!("refs/remotes/{remote}/{remote_branch}");
+        if lands == LandsOn::Remote {
+            return match fetched {
+                Ok(()) => self.resolve_oid(wt, &remote_ref).map(Some),
+                Err(e) => {
+                    tracing::warn!(code = ?e.code(), "the base branch could not be fetched");
+                    Ok(None)
+                }
+            };
         }
-
-        if let Some(local_branch) = normalized.strip_prefix("refs/heads/") {
-            if let Some((remote, remote_branch)) = self.remote_for_branch(wt, local_branch)? {
-                let remote_ref = format!("refs/remotes/{remote}/{remote_branch}");
-                let fetched = self.fetch_remote_branch(git, wt, &remote, &remote_branch);
-                let remote_oid = self.resolve_oid(wt, &remote_ref).ok();
-                let local_oid = self.resolve_oid(wt, &normalized).ok();
-                // A local branch ahead of the remote is merged whole; only the remote's part
-                // of it is recorded.
-                let record = fetched.is_ok().then(|| remote_oid.clone()).flatten();
-                let target = match (remote_oid, local_oid) {
-                    (Some(r), Some(l)) => {
-                        if l != r && self.git.is_ancestor(wt, &r, &l)? {
-                            l
-                        } else {
-                            r
-                        }
-                    }
-                    (Some(r), None) => r,
-                    (None, Some(l)) => l,
-                    (None, None) => self.resolve_oid(wt, &normalized)?,
-                };
-                return Ok(BaseTip { target, record });
-            }
-            let target = self.resolve_oid(wt, &normalized)?;
-            return Ok(BaseTip {
-                record: Some(target.clone()),
-                target,
-            });
+        // Best-effort fetch: if offline, missing credentials, or the remote is unreachable, use
+        // the refs this computer has and only fail if nothing resolves.
+        if local_branch.is_none() {
+            return self.resolve_oid(wt, &remote_ref).map(Some);
         }
-
-        self.resolve_oid(wt, &normalized).map(unrecorded)
+        let target = match (
+            self.resolve_oid(wt, &remote_ref).ok(),
+            self.resolve_oid(wt, &normalized).ok(),
+        ) {
+            // The work fast-forwards the local branch, so that one has to be in it.
+            (Some(r), Some(l)) if !self.git.is_ancestor(wt, &l, &r)? => l,
+            (Some(r), _) => r,
+            (None, Some(l)) => l,
+            (None, None) => self.resolve_oid(wt, &normalized)?,
+        };
+        Ok(Some(target))
     }
 
     fn remote_for_branch(&self, wt: &Path, branch: &str) -> Result<Option<(String, String)>> {

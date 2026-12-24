@@ -1663,7 +1663,7 @@ impl Workspace {
             &self.empty_hooks_dir()?.join("no-grafts"),
         )?
         .with_defaults(self.no_hooks_option()?);
-        tracing::warn!(error = %refused, "comparing a worktree with its base by object reads only");
+        tracing::warn!(code = ?refused.code(), "comparing a worktree with its base by object reads only");
         Ok((git, false))
     }
 

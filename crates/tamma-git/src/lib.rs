@@ -66,7 +66,7 @@ pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
 pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
-pub use sync::BranchSyncOutcome;
+pub use sync::{BranchSyncOutcome, LandsOn};
 pub use worktrees::{
     dir_size_excluding_git, ready_to_merge_message, CreateOptions, CreateRequest, Dirt, Landing,
     MergeBack, RemoveOptions, RemoveOutcome, RootBlock, RootUpdate, WorktreeSize, WorktreeStatus,

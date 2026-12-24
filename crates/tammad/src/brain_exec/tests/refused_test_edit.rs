@@ -609,6 +609,60 @@ async fn a_sync_an_older_version_did_not_record_is_never_undone() {
     assert_eq!(status_and_note(&r.write_step(|_| {})), DONE);
 }
 
+/// The base branch changed the test and the agent merged that commit by itself. Going back to the
+/// recorded base's older version undoes the base branch's change, so it is refused as well: on
+/// disk, committed, and when the base branch deleted the test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_version_of_a_test_the_base_branch_changed_is_refused() {
+    for deleted in [false, true] {
+        let r = run().await;
+        if deleted {
+            git(&r.repo, &["rm", "-q", TEST_FILE]);
+        } else {
+            std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+        }
+        git(&r.repo, &["commit", "-q", "-a", "-m", "upstream"]);
+        let out = r.write_step(|wt| {
+            git(wt, &["merge", "-q", "main"]);
+        });
+        assert_eq!(status_and_note(&out), REFUSED);
+
+        let out = r.write_step(|wt| {
+            std::fs::create_dir_all(wt.join("test")).unwrap();
+            std::fs::write(wt.join(TEST_FILE), BASE_TEST).unwrap();
+            agent_commits(wt);
+        });
+        assert_eq!(status_and_note(&out), REFUSED);
+        // Tamma writes neither version: an agent can move the refs that name the newer one.
+        assert_eq!(r.test_on_disk(), BASE_TEST);
+        let told = r.exec.delivery.lock().unwrap().refused_tests.clone();
+        let says = if deleted {
+            "which the base branch deleted"
+        } else {
+            "compared with the base branch's newer version"
+        };
+        assert!(
+            told.as_deref().is_some_and(|note| note.contains(says)),
+            "{told:?}"
+        );
+        assert_eq!(status_and_note(&r.git_action("commit")), REFUSED);
+        assert_eq!(status_and_note(&r.verify()), REFUSED);
+
+        // With the newer version back, Tamma's sync accepts it.
+        r.write_step(move |wt| {
+            if deleted {
+                std::fs::remove_file(wt.join(TEST_FILE)).unwrap();
+            } else {
+                std::fs::write(wt.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+            }
+            agent_commits(wt);
+        });
+        assert_eq!(r.git_action("sync").status, CallStatus::Succeeded);
+        assert_eq!(status_and_note(&r.edits_app()), DONE);
+        assert_eq!(status_and_note(&r.verify()), DONE);
+    }
+}
+
 impl Run {
     /// Gives the project a remote whose `main` is the base branch.
     fn add_remote(&self) -> tempfile::TempDir {
@@ -666,11 +720,116 @@ async fn run_with_remote() -> (Run, tempfile::TempDir) {
     (r, remote)
 }
 
+/// [`run_with_remote`] with a GitHub account bound to the project since the run started: its work
+/// lands on the remote.
+async fn run_landing_on_the_remote() -> (Run, tempfile::TempDir) {
+    let (r, remote) = run_with_remote().await;
+    let forge = r.w.forge.as_ref().unwrap();
+    forge.remote.store(true, Ordering::SeqCst);
+    (r, remote)
+}
+
+/// The person changes the test on the local base branch and does not push it. That commit is not
+/// on the branch the run lands on: the sync leaves it out, and the run is not refused for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpushed_commit_stays_out_of_a_run_that_lands_on_the_remote() {
+    let (r, _remote) = run_landing_on_the_remote().await;
+    std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+    git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
+    let sync = r.git_action("sync");
+    assert_eq!(status_and_note(&sync), DONE);
+    assert_eq!((sync.changed, sync.local_detail), (Some(false), None));
+    assert_eq!(r.test_on_disk(), BASE_TEST);
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+
+    git(&r.repo, &["push", "-q", "origin", "main"]);
+    assert_eq!(r.git_action("sync").changed, Some(true));
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+}
+
+/// The tracking ref moved (the person fetched), then the remote cannot be reached. The sync
+/// brings nothing in and says so on this computer only, and the run goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_fetch_brings_nothing_into_a_run_that_lands_on_the_remote() {
+    let (r, remote) = run_landing_on_the_remote().await;
+    r.push_upstream(remote.path(), UPSTREAM_TEST);
+    git(&r.repo, &["fetch", "-q", "origin"]);
+    let gone = remote.path().with_extension("gone");
+    std::fs::rename(remote.path(), &gone).unwrap();
+    let sync = r.git_action("sync");
+    assert_eq!(status_and_note(&sync), DONE);
+    assert_eq!(sync.changed, Some(false));
+    assert!(sync
+        .local_detail
+        .is_some_and(|d| d.contains("could not be fetched")));
+    assert_eq!(r.test_on_disk(), BASE_TEST);
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+
+    std::fs::rename(&gone, remote.path()).unwrap();
+    assert_eq!(r.git_action("sync").changed, Some(true));
+    assert_eq!(r.test_on_disk(), UPSTREAM_TEST);
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+}
+
+/// A project with a git remote and no GitHub account lands on the local base branch. The
+/// person's own test change there comes in with the sync, and the work still fast-forwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_test_change_comes_in_and_the_run_lands_locally() {
+    use tamma_workflows::ports::Forge as _;
+    let (r, _remote) = run_with_remote().await;
+    std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
+    git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
+    let sync = r.git_action("sync");
+    assert_eq!(status_and_note(&sync), DONE);
+    assert_eq!(sync.changed, Some(true));
+    assert_eq!(status_and_note(&r.edits_app()), DONE);
+    assert_eq!(status_and_note(&r.git_action("commit")), DONE);
+    assert_eq!(status_and_note(&r.verify()), DONE);
+    assert_eq!(r.delivered_test(), UPSTREAM_TEST);
+
+    let change = r.exec.delivery.lock().unwrap().change.clone().unwrap();
+    let text = |key: &str| change[key].as_str().map(str::to_owned);
+    let row = r.exec.workflow.as_ref().unwrap();
+    let landed =
+        r.w.forge
+            .as_ref()
+            .unwrap()
+            .real
+            .perform(&tamma_workflows::ports::EffectRequest {
+                repo_path: Some(r.repo.clone()),
+                project_id: row.project_id.clone(),
+                base_branch: text("base_branch"),
+                worktree_id: text("worktree_id"),
+                effect_key: format!("{}:merge:g1", row.workflow_id),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: row.workflow_id.clone(),
+                branch: text("branch"),
+                head: text("head"),
+                title: "Made-up work".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_allowed: true,
+            })
+            .unwrap();
+    assert_eq!(landed["merged"], true, "{landed}");
+    assert_eq!(
+        git(&r.repo, &["rev-parse", "main"]).trim(),
+        text("head").unwrap()
+    );
+    assert_eq!(
+        git(&r.repo, &["show", &format!("main:{TEST_FILE}")]),
+        UPSTREAM_TEST
+    );
+}
+
 /// With a remote: its new commits arrive by sync or by the agent's own merge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_test_change_from_the_remote_is_accepted_once_tamma_synced() {
     for agent_merges in [false, true] {
-        let (r, remote) = run_with_remote().await;
+        let (r, remote) = run_landing_on_the_remote().await;
         r.push_upstream(remote.path(), UPSTREAM_TEST);
         if agent_merges {
             let out = r.write_step(|wt| {
@@ -693,11 +852,11 @@ async fn a_test_change_from_the_remote_is_accepted_once_tamma_synced() {
     }
 }
 
-/// With a remote, a commit only the local base branch has is no base: an agent can move that
-/// branch. A sync still merges it; its test change is refused and not undone.
+/// For a run that lands on the remote, a commit only the local base branch has is no base: an
+/// agent can move that branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moving_the_local_base_branch_does_not_make_a_base() {
-    let (r, _remote) = run_with_remote().await;
+    let (r, _remote) = run_landing_on_the_remote().await;
     let out = r.write_step(|wt| {
         std::fs::write(wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
         agent_commits(wt);

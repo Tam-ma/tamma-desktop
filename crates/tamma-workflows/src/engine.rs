@@ -9718,6 +9718,10 @@ impl Workflows {
     /// Materializes any sealed `cloud_commit` onto the worktree branch before merging so
     /// `changed` reflects only whether syncing with the base moved `HEAD`. On a merge conflict
     /// the merge is aborted and the worktree is left clean.
+    ///
+    /// Where the work lands is read now, from what the delivery itself uses: a project can get
+    /// or lose its GitHub account during a run. When it cannot be read, only what was fetched
+    /// comes in, as for a run that lands on the remote.
     pub fn cloud_sync(
         &self,
         wf: &WorkflowRow,
@@ -9743,8 +9747,17 @@ impl Workflows {
                     .map_err(git_err)?;
             }
         }
+        let lands = match self
+            .cfg
+            .ports
+            .forge
+            .try_lands_remotely(&wf.project_id, repo)
+        {
+            Ok(false) => tamma_git::LandsOn::LocalBranch,
+            Ok(true) | Err(_) => tamma_git::LandsOn::Remote,
+        };
         let outcome = ws
-            .sync_branch(&rec.worktree_id)
+            .sync_branch(&rec.worktree_id, lands)
             .map_err(WorkflowError::from_git)?;
         let updated = match &outcome {
             tamma_git::BranchSyncOutcome::Synced {

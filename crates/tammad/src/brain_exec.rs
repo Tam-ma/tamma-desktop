@@ -1786,7 +1786,14 @@ Return a JSON object with:
             };
         };
         match w.cloud_sync(wf, delivery.change.as_ref()) {
-            Ok((tamma_git::BranchSyncOutcome::Synced { changed, .. }, updated)) => {
+            Ok((
+                tamma_git::BranchSyncOutcome::Synced {
+                    changed,
+                    base_unread,
+                    ..
+                },
+                updated,
+            )) => {
                 if let Some(change) = updated {
                     delivery.change = Some(change);
                 }
@@ -1794,9 +1801,23 @@ Return a JSON object with:
                     delivery.invalidate_verification();
                     let _ = w.record_cloud_review(wf, false, &[]);
                 }
+                // The run goes on as it is. Only this computer is told why nothing came in.
+                let local_detail = base_unread.then(|| {
+                    "The base branch could not be fetched from the remote, so nothing new was \
+merged from it."
+                        .to_owned()
+                });
+                if let Some(detail) = &local_detail {
+                    let _ = w.keep_live_evidence(
+                        &wf.workflow_id,
+                        &format!("step:{}:base_not_fetched", ctx.directive.stage_id),
+                        detail,
+                    );
+                }
                 CallOutcome {
                     status: CallStatus::Succeeded,
                     changed: Some(changed),
+                    local_detail,
                     ..Default::default()
                 }
             }

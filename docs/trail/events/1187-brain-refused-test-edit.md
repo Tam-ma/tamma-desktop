@@ -26,7 +26,9 @@ Fixes #1176 for 0.1.72, stacked on #1158.
 - Failure injection that fires on every registry write tests a different moment once a write is added in front. Aim it at the write it means.
 - `cargo nextest run --lib` applies to every `-p` package: integration tests in `tests/` are silently left out.
 - A put-back must know who changed the file. A test the base branch itself changed, which `HEAD` holds by an agent's merge or a sync an older version did not record, went back to the old text. Files the base branch changed since the recorded base are now left, still refused, and a sync with nothing to merge records the base too.
-- With a remote, only a commit just fetched from it is recorded as a base. The local base branch and a stale tracking ref can be moved by an agent.
+- The recorded base's own version is not always right: when `HEAD` holds a newer base-branch commit that changed a test, the older version passes the comparison and undoes that change. It is refused too. The refs this is read from can be moved by an agent, so they only ever add refusals.
+- What a sync merges it must also record as the base. Merging a commit it does not record leaves an honest run refused for good. Which commits those are follows from where the run lands: on the remote, only the tip just fetched; on the local base branch, that branch, because the work has to fast-forward it. A git remote alone does not mean the run lands there: that takes a GitHub account bound to the project.
+- When the new base and the one the run has parted (it started from unpushed commits, or the local and the remote branch both moved), the sync merges the two first and records that commit. Either one alone makes the other's test changes look like the run's.
 - A cached pass needs the same guard as a fresh one: the verify cache is keyed by `git status`, and `assume-unchanged` or `skip-worktree` keeps an edited test out of that.
 - The servers act on a receipt's status, not its note. A `blocked` step asks the person only on current-protocol runs; v1 runs, child runs and older catalog flows end or undo instead.
 
@@ -35,7 +37,7 @@ Fixes #1176 for 0.1.72, stacked on #1158.
 - `Workspace::guarded_git` is refused when a guarded git setting changed since the worktree was made (husky's first install sets `core.hooksPath`), or `info/grafts` is not empty. The guard then compares by object reads only (`Workspace::comparison_git`): clean turns and verify go on, a refused edit is left for the agent to undo, and commit still fails until the setting is put back. A worktree that cannot be read at all is blocked with `git_action.failed`; `no_base_commit` means the base is missing.
 - A kept `verified` state from a version without this guard would be delivered unguarded, so this goes to main before #1094.
 - A test change the agent merged from the base branch by itself stays refused until Tamma's own sync runs.
-- Without a remote, an agent that moves the local base branch before a sync can still get an edit accepted. With one, `branch.<name>.merge` is not a guarded setting and decides which remote branch is fetched.
+- #1194: for a run that lands locally, an agent that moves the local base branch before a sync can still get an edit accepted. For one that lands on the remote, `branch.<name>.merge` is not a guarded setting and decides which remote branch is fetched.
 - #1190: a protected git setting changed in the middle of a run makes its commit fail.
 - An agent's own commit of a weakened test stays in the branch history under the delivered commit.
 - A refused file outside the test folders (a source file with inline tests, a helper, a barrel tests import) is left as it is.
