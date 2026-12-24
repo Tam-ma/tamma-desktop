@@ -16009,13 +16009,17 @@ fn a_changed_reason_records_and_says_the_flow_that_holds_the_work_now() {
 }
 
 /// #1116 with #1124: work whose coding flow is off while red's prompt is still downloading.
-/// It waits on the switch first, saying that (no prompt wait yet: nothing ran); once coding is
-/// on it goes on by itself and its coding run waits for the prompt, with nothing more said of
-/// the switch; once the prompt comes it goes on by itself again and ends.
+/// Its stage waits for the prompt first (nothing is said of the switch: no run was asked for
+/// yet); once the prompt comes it meets the switch, waits on it and says that, never the prompt
+/// again; once coding is on it goes on by itself and ends.
 #[test]
 fn work_waiting_on_both_the_switch_and_a_prompt_says_each_and_goes_on_as_each_clears() {
     for (off, reason, text) in [
-        (turned_off(&[coding::LOCAL_WORKFLOW_ID]), "flow_turned_off", CODING_OFF_TEXT),
+        (
+            turned_off(&[coding::LOCAL_WORKFLOW_ID]),
+            "flow_turned_off",
+            CODING_OFF_TEXT,
+        ),
         (
             {
                 let mut garbled = tamma_workflows::shared_flows::Loaded::default();
@@ -16037,31 +16041,33 @@ fn work_waiting_on_both_the_switch_and_a_prompt_says_each_and_goes_on_as_each_cl
         f.runner.push(0, PASS4);
         f.runner.push(101, RED2);
         let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
-        assert_eq!(work_status(&wf, &work), "waiting", "{reason}");
-        let said = f.h.events_of("WORKFLOW.RUN.WAITING");
-        let said = said.last().unwrap();
-        assert_eq!(said["reason"], reason);
-        assert_eq!(said["message"], text, "{reason}");
-        assert!(!wf.waits_for_prompts(), "{reason}: nothing ran that needs a prompt");
+        // The prompt first: the stage waits for it, running, and nothing is said of the switch.
+        assert!(wf.waits_for_prompts(), "{reason}");
+        assert_eq!(work_status(&wf, &work), "running", "{reason}");
+        assert_eq!(flow_off_said(&f.h, &work), (0, 0), "{reason}");
         assert!(devruns(&wf).is_empty(), "{reason}");
 
-        // On: it goes on by itself, and its coding run waits for red's prompt.
-        wf.set_shared_flows(Default::default());
-        assert_eq!(work_status(&wf, &work), "running", "{reason}");
-        assert!(status(&wf, &work)["escalation"].is_null(), "{reason}");
-        wf.drive(&work).unwrap();
-        assert!(wf.waits_for_prompts(), "{reason}: red waits for its prompt");
-        let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
-        assert_eq!(stages, [coding::DESIGN], "{reason}");
-        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{reason}: the switch said once");
-
-        // The prompt comes: it goes on by itself and ends.
+        // The prompt comes: the start meets the switch, and the work waits on it, saying why.
         store.arrive(&wf, &["tester/write-tests"]);
         wf.drive(&work).unwrap();
         assert!(!wf.waits_for_prompts(), "{reason}");
+        assert_eq!(work_status(&wf, &work), "waiting", "{reason}");
+        let said = f.h.events_of("WORKFLOW.RUN.WAITING");
+        let said = said.last().unwrap();
+        assert_eq!(said["gate"], "flow_off", "{reason}");
+        assert_eq!(said["reason"], reason);
+        assert_eq!(said["message"], text, "{reason}");
+        assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{reason}");
+        assert!(devruns(&wf).is_empty(), "{reason}");
+
+        // On: it goes on by itself and ends, with nothing more said of either.
+        wf.set_shared_flows(Default::default());
+        assert_eq!(work_status(&wf, &work), "running", "{reason}");
+        wf.drive(&work).unwrap();
         assert_eq!(run_of(&wf, "coding")["status"], "completed", "{reason}");
         assert_past_implement(&wf, &work);
         assert_eq!(flow_off_said(&f.h, &work), (1, 1), "{reason}");
+        assert!(!wf.waits_for_prompts(), "{reason}");
     }
 }
 

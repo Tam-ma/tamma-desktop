@@ -166,6 +166,9 @@ refuses: it fails closed. The built-in path does not run in its place.
   second wait event or note.
 - A run already going finishes, and a debug hand-off inside a coding run already going is
   part of that run.
+- A stage whose prompt is still downloading waits for it first (`PROMPT.DOWNLOADING`): no
+  run is asked for yet, so nothing is said of the switch. Once the prompt is here, the start
+  meets the switch and the work waits on `flow_off` as above, until the flow is on.
 - With no entry for these ids, no `enabled` in it, or one broken in another way, the built-in
   path runs as before. An explicit JSON `false` refuses. `enabled` is read before anything else
   in an entry: an entry that says `false` stays off however broken the rest of it is (its

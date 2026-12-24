@@ -1354,7 +1354,10 @@ fn what_a_run_left_while_the_stop_flow_was_off_is_stopped_once_it_is_on() {
     assert_eq!(stop_runs(), 1, "one sweep");
     let signalled: Vec<u32> = os.sent().iter().map(|(t, _)| t.pid).collect();
     assert!(signalled.contains(&4242), "{signalled:?}");
-    assert!(!signalled.contains(&5353), "a live run's process: {signalled:?}");
+    assert!(
+        !signalled.contains(&5353),
+        "a live run's process: {signalled:?}"
+    );
     assert_eq!(row_end(&h, live_id), None, "kept for its live run");
 
     // Left open with no run ending to stop it: only a sweep would. None comes again.
