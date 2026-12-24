@@ -278,7 +278,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_BIG",
                     at(),
-                    format!("expected at most {max} characters"),
+                    format!("{len} characters, at most {max}"),
                     true,
                 ));
             }
@@ -404,7 +404,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.TOO_BIG",
                     at(),
-                    format!("expected at most {max} items"),
+                    format!("{} items, at most {max}", items.len()),
                     true,
                 ));
             }
@@ -580,6 +580,32 @@ mod tests {
                 ("SHAPE.INVALID_TYPE".to_owned(), "/a".to_owned()),
                 ("SHAPE.TOO_BIG".to_owned(), "/l".to_owned()),
                 ("SHAPE.TOO_BIG".to_owned(), "/n".to_owned()),
+            ]
+        );
+    }
+
+    /// A repair can only cut a field to size when it is told how long the field is, not only
+    /// the bound (roombook v0.1.48: one `SHAPE.TOO_BIG` survived its first repair).
+    #[test]
+    fn a_too_big_text_or_list_says_its_length_and_the_bound() {
+        let s = obj(vec![req("t", text(5)), req("l", arr(text(10), 0, 2))]);
+        let mut out = Vec::new();
+        check(
+            &s,
+            Some(&json!({"t": "abcdefg", "l": ["a", "b", "c"]})),
+            &Pointer::root(),
+            &mut out,
+        );
+        sort_violations(&mut out);
+        let got: Vec<(&str, &str, &str)> = out
+            .iter()
+            .map(|v| (v.code.as_str(), v.pointer.as_str(), v.message.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("SHAPE.TOO_BIG", "/l", "3 items, at most 2"),
+                ("SHAPE.TOO_BIG", "/t", "7 characters, at most 5"),
             ]
         );
     }
