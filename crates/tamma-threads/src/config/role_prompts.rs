@@ -10,9 +10,13 @@
 //! 2. the user layer (`~/.tamma/templates/prompts/roles/<role>/<action>.md`);
 //! 3. the cached R2 store prompt (the file the signed index names, verified by sha256);
 //! 4. the role's `_system` prompt (through the same three layers);
-//! 5. otherwise a loud error (no built-in vendored fallback). It says why: the store was never
-//!    downloaded (go online once), this app refused some of its prompt entries (an update may
-//!    be needed), some of its files are still downloading, or the store has no such prompt.
+//! 5. otherwise a loud error (no built-in vendored fallback). It says why: no prompt store has
+//!    been downloaded here, this app refused some of its prompt entries (an update may be
+//!    needed), or the store has no such prompt.
+//!
+//! A stage's text ([`render`]) waits instead while the store may still bring a prompt it
+//! needs ([`PromptError::Downloading`]); Settings ([`resolve`], [`entry`]) shows what answers
+//! now.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -150,15 +154,17 @@ pub struct StoreStatus {
     pub refused: BTreeSet<String>,
     /// The entries whose files are not downloaded yet.
     pub downloading: BTreeSet<String>,
+    /// No prompt store answers on this computer: nothing more will come.
+    pub off: bool,
 }
 
-/// Why a stage uses its role's `_system` prompt for an action the store does list: its entry was
-/// refused, or its file has not downloaded yet. The work goes on; the person is told.
+/// Why a stage uses its role's `_system` prompt for an action the store does list: this app
+/// refused its entry. The work goes on; the person is told. (A prompt still downloading is
+/// waited for, never replaced: [`PromptError::Downloading`].)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FallbackReason {
     Refused,
-    Downloading,
 }
 
 impl FallbackReason {
@@ -166,7 +172,6 @@ impl FallbackReason {
     pub fn code(self) -> &'static str {
         match self {
             FallbackReason::Refused => "refused",
-            FallbackReason::Downloading => "downloading",
         }
     }
 }
@@ -178,8 +183,6 @@ pub enum StoreState {
     NotDownloaded,
     /// The index is here, and this app refused `refused` of its `listed` prompt entries.
     Refused { refused: usize, listed: usize },
-    /// The index is here, and `missing` of its prompt files are not downloaded yet.
-    Downloading { missing: usize },
     /// The store's prompts are here; none answers this.
     Loaded,
 }
@@ -247,8 +250,8 @@ impl Layers {
     }
 
     /// Why the store layer lacks the prompt of `wire` role (`None`: no such role) and `action`.
-    /// Only an entry this lookup needs, the action's or the role's `_system`, being refused or
-    /// still downloading is reported: an unrelated one would send the person the wrong way.
+    /// Only an entry this lookup needs, the action's or the role's `_system`, being refused is
+    /// reported: an unrelated one would send the person the wrong way.
     pub fn store_state(&self, wire: Option<&str>, action: &str) -> StoreState {
         let s = &self.store;
         if !s.downloaded {
@@ -263,10 +266,6 @@ impl Layers {
                 refused: s.refused.len(),
                 listed: s.listed,
             }
-        } else if needed.iter().any(|k| s.downloading.contains(k)) {
-            StoreState::Downloading {
-                missing: s.downloading.len(),
-            }
         } else {
             StoreState::Loaded
         }
@@ -274,14 +273,38 @@ impl Layers {
 
     /// Why the store lacks `wire`/`action` although its index lists it, if it does.
     pub fn store_gap(&self, wire: &str, action: &str) -> Option<FallbackReason> {
-        let k = key_of(wire, action);
-        if self.store.refused.contains(&k) {
-            Some(FallbackReason::Refused)
-        } else if self.store.downloading.contains(&k) {
-            Some(FallbackReason::Downloading)
-        } else {
-            None
+        self.store
+            .refused
+            .contains(&key_of(wire, action))
+            .then_some(FallbackReason::Refused)
+    }
+
+    /// Whether the store may still bring `wire`/`action`'s prompt, which no layer has now: a
+    /// store answers here, and its index has not come yet or lists it and its file is still
+    /// downloading.
+    fn may_still_come(&self, wire: &str, action: &str) -> bool {
+        let index_key = key_of(wire, action);
+        !self.store.off
+            && (!self.store.downloaded || self.store.downloading.contains(&index_key))
+            && self.winning(&key(wire, action)).is_none()
+    }
+
+    /// The store's keys (`<wire role>/<action>`) a lookup of `wire`/`action` waits for: the
+    /// action's own prompt when it may still come, else the role's `_system` prompt when the
+    /// lookup needs it (before the action's prompt, or in its place) and it may still come.
+    /// Empty: what answers now is what will answer.
+    pub fn waits_for(&self, wire: &str, action: &str) -> Vec<String> {
+        if self.may_still_come(wire, action) {
+            let mut keys = vec![key_of(wire, action)];
+            if action != SYSTEM_ACTION && self.may_still_come(wire, SYSTEM_ACTION) {
+                keys.push(key_of(wire, SYSTEM_ACTION));
+            }
+            return keys;
         }
+        if action != SYSTEM_ACTION && self.may_still_come(wire, SYSTEM_ACTION) {
+            return vec![key_of(wire, SYSTEM_ACTION)];
+        }
+        Vec::new()
     }
 
     /// The highest layer holding `key`, and its text.
@@ -388,6 +411,14 @@ pub enum PromptError {
         action: String,
         store: StoreState,
     },
+    /// The prompt store may still bring a prompt a stage needs (`keys`, the store's
+    /// `<wire role>/<action>`): the stage waits for it, never runs on another one. Only
+    /// [`render`], the stage's text, says this; [`resolve`] answers with what is here now.
+    Downloading {
+        role: String,
+        action: String,
+        keys: Vec<String>,
+    },
     /// The prompt that answered does not render (malformed `{{…}}`).
     Template { key: String, message: String },
 }
@@ -401,7 +432,7 @@ impl std::fmt::Display for PromptError {
                 store: StoreState::NotDownloaded,
             } => write!(
                 f,
-                "no prompt for role `{role}` action `{action}`: Tamma's prompt store has not been downloaded yet; go online once so Tamma can download its prompts"
+                "no prompt for role `{role}` action `{action}`: Tamma's prompts have not been downloaded on this computer"
             ),
             PromptError::NotFound {
                 role,
@@ -411,13 +442,9 @@ impl std::fmt::Display for PromptError {
                 f,
                 "no prompt for role `{role}` action `{action}`: Tamma downloaded its prompt store, but this version of Tamma could not use {refused} of its {listed} prompts (Tamma's log names them). If there's an update for Tamma, please install it"
             ),
-            PromptError::NotFound {
-                role,
-                action,
-                store: StoreState::Downloading { missing },
-            } => write!(
+            PromptError::Downloading { role, action, .. } => write!(
                 f,
-                "no prompt for role `{role}` action `{action}`: {missing} of the prompt store's prompts have not been downloaded yet; Tamma keeps trying, and needs this computer online once to finish"
+                "the prompt for role `{role}` action `{action}` is still downloading from Tamma's prompt store; the stage starts once it is here"
             ),
             PromptError::NotFound {
                 role,
@@ -436,7 +463,8 @@ impl std::fmt::Display for PromptError {
 
 impl std::error::Error for PromptError {}
 
-/// Resolves a role+action prompt through the Tamma-owned layers. `role` may be a Desktop role.
+/// Resolves a role+action prompt through the Tamma-owned layers, as they are now (what Settings
+/// shows and edits). `role` may be a Desktop role.
 pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, PromptError> {
     let not_found = || PromptError::NotFound {
         role: role.to_owned(),
@@ -505,7 +533,20 @@ pub fn neutralise_block_closers(value: &str) -> String {
 
 /// The text a Desktop turn receives: the role's `_system` prompt, then the action template,
 /// both rendered the same way (with any `## Standalone input and reply` section cut).
+///
+/// A prompt the store may still bring is waited for ([`PromptError::Downloading`]): the stage
+/// never runs on what answers in its place meanwhile.
 pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptError> {
+    if let Some(wire) = wire_role(role).filter(|_| valid_name(action)) {
+        let keys = l.waits_for(wire, action);
+        if !keys.is_empty() {
+            return Err(PromptError::Downloading {
+                role: wire.to_owned(),
+                action: action.to_owned(),
+                keys,
+            });
+        }
+    }
     let p = resolve(l, role, action)?;
     let rendered = |key: &str, raw: &str| {
         let cut = tamma_workflows::stage_prompts::cut_standalone_section(raw);
@@ -585,12 +626,12 @@ pub fn detail(l: &Layers, role: &str, action: &str) -> Option<Value> {
 /// order, while their JSON fits in `budget` bytes, and the key to pass as `after` for the next
 /// page (`None` on the last). A page always holds at least one entry, so paging always ends.
 pub fn list_page(l: &Layers, after: Option<&str>, budget: usize) -> (Vec<Value>, Option<String>) {
-    // The store's index lists these too, though this app has no usable text for them.
+    // The store's index lists these too, though this app could not use their text. One still
+    // downloading is not listed until it is here: only a stage waits for it.
     let gaps: BTreeSet<String> = l
         .store
         .refused
         .iter()
-        .chain(&l.store.downloading)
         .filter_map(|k| k.split_once('/'))
         .map(|(role, action)| key(role, action))
         .collect();

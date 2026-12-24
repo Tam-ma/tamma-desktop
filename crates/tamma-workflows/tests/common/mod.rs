@@ -892,3 +892,185 @@ impl tamma_workflows::machine::LoadSource for ClosingMachine {
         tamma_workflows::machine::LoadSource::read(&CalmMachine, volumes, processes)
     }
 }
+
+/// The prompt store while it downloads, answering as the daemon's resolver does for a stage: a
+/// lookup of a role+action waits (`PROMPT.DOWNLOADING`, with the store keys it waits for) while
+/// the action's prompt or its role's `_system` prompt may still come (no index yet, or listed
+/// and not downloaded); then it answers `ROLE PROMPT <role>/<action>`. One the index stopped
+/// listing, or any still missing once no store answers, is `PROMPT.NOT_FOUND`. The index, once
+/// here, is as the live one gives it (`seq` 96, 403 entries listed, keys `<wire role>/<action>`).
+#[derive(Clone, Default)]
+pub struct DownloadingStore {
+    state: Arc<Mutex<StoreState>>,
+}
+
+#[derive(Default)]
+struct StoreState {
+    no_index: bool,
+    off: bool,
+    downloading: std::collections::BTreeSet<String>,
+    unlisted: std::collections::BTreeSet<String>,
+}
+
+impl DownloadingStore {
+    /// Installs the store on `wf`, its index here, with `keys` still downloading.
+    pub fn install(wf: &Workflows, keys: &[&str]) -> DownloadingStore {
+        Self::installed(wf, keys, false)
+    }
+
+    /// Installs the store on `wf` before its index came; `keys` are what the index will list
+    /// as still downloading when it comes.
+    pub fn install_without_index(wf: &Workflows, keys: &[&str]) -> DownloadingStore {
+        Self::installed(wf, keys, true)
+    }
+
+    fn installed(wf: &Workflows, keys: &[&str], no_index: bool) -> DownloadingStore {
+        let store = DownloadingStore::default();
+        {
+            let mut state = store.state.lock().unwrap();
+            state.no_index = no_index;
+            state
+                .downloading
+                .extend(keys.iter().map(|k| (*k).to_owned()));
+        }
+        let source = store.clone();
+        wf.set_role_prompts(Arc::new(move |_, role, action| {
+            source.resolve(role, action)
+        }));
+        wf.set_store_prompts(store.loaded());
+        store
+    }
+
+    /// As the threads resolver answers a stage: it waits while the action's prompt or the
+    /// role's general one (`_system`) may still come; then the action's answers, else the
+    /// role's general one, else `PROMPT.NOT_FOUND`.
+    pub fn resolve(&self, role: &str, action: &str) -> tamma_workflows::Result<String> {
+        let state = self.state.lock().unwrap();
+        let needed = [format!("{role}/{action}"), format!("{role}/_system")];
+        let coming = |k: &String| !state.off && (state.no_index || state.downloading.contains(k));
+        let here = |k: &String| {
+            !state.no_index && !state.downloading.contains(k) && !state.unlisted.contains(k)
+        };
+        let keys: Vec<String> = needed.iter().filter(|k| coming(k)).cloned().collect();
+        if !keys.is_empty() {
+            return Err(tamma_workflows::WorkflowError::new(
+                tamma_core::ErrorCode::Conflict,
+                format!("the prompt for role `{role}` action `{action}` is still downloading"),
+            )
+            .with_data(json!({"code": "PROMPT.DOWNLOADING", "keys": keys})));
+        }
+        match needed.iter().find(|k| here(k)) {
+            Some(k) => Ok(format!("ROLE PROMPT {k}")),
+            None => Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::Internal,
+                "PROMPT.NOT_FOUND",
+                format!("no prompt for role `{role}` action `{action}`"),
+            )),
+        }
+    }
+
+    /// What the daemon publishes: the index's prompts, `downloading` still to come.
+    pub fn loaded(&self) -> tamma_workflows::flow_store::LoadedPrompts {
+        let state = self.state.lock().unwrap();
+        tamma_workflows::flow_store::LoadedPrompts {
+            downloading: if state.no_index {
+                Default::default()
+            } else {
+                state.downloading.clone()
+            },
+            no_index: state.no_index,
+            seq: (!state.no_index).then_some(96),
+            listed: if state.no_index { 0 } else { 403 },
+            store_off: state.off,
+            ..Default::default()
+        }
+    }
+
+    /// The index came, listing what is still downloading.
+    pub fn index_came(&self, wf: &Workflows) {
+        self.state.lock().unwrap().no_index = false;
+        wf.set_store_prompts(self.loaded());
+    }
+
+    /// `keys` came: the daemon publishes the store's prompts again, as after each file.
+    pub fn arrive(&self, wf: &Workflows, keys: &[&str]) {
+        {
+            let mut state = self.state.lock().unwrap();
+            for k in keys {
+                state.downloading.remove(*k);
+            }
+        }
+        wf.set_store_prompts(self.loaded());
+    }
+
+    /// A new index lists `keys` again, with new files still to come.
+    pub fn relist(&self, wf: &Workflows, keys: &[&str]) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state
+                .downloading
+                .extend(keys.iter().map(|k| (*k).to_owned()));
+        }
+        wf.set_store_prompts(self.loaded());
+    }
+
+    /// A new index no longer lists `keys`: they will not come.
+    pub fn unlist(&self, wf: &Workflows, keys: &[&str]) {
+        {
+            let mut state = self.state.lock().unwrap();
+            for k in keys {
+                state.downloading.remove(*k);
+                state.unlisted.insert((*k).to_owned());
+            }
+        }
+        wf.set_store_prompts(self.loaded());
+    }
+
+    /// No store answers on this computer any more, as the daemon says when it has none.
+    pub fn turn_off(&self, wf: &Workflows) {
+        self.state.lock().unwrap().off = true;
+        wf.set_prompt_store_off();
+    }
+}
+
+/// Records each background drive asked for, as the daemon's kicker would start it.
+pub fn record_kicks(wf: &Workflows) -> Arc<Mutex<Vec<String>>> {
+    let kicks: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = kicks.clone();
+    wf.set_kicker(Arc::new(move |id: String| log.lock().unwrap().push(id)));
+    kicks
+}
+
+/// Drives each run a background drive was asked for, as the daemon's kicker does, until none is
+/// asked for any more. The ids driven, in order.
+pub fn drive_kicked(wf: &Workflows, kicks: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    let mut driven = Vec::new();
+    loop {
+        let next: Vec<String> = std::mem::take(&mut *kicks.lock().unwrap());
+        if next.is_empty() {
+            return driven;
+        }
+        for id in next {
+            let _ = wf.drive(&id);
+            driven.push(id);
+        }
+    }
+}
+
+/// The chat lines said while runs waited for prompts, as `(kind, text)`.
+pub fn prompt_lines(h: &Harness) -> Vec<(String, String)> {
+    h.events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|p| {
+            p["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("prompts."))
+        })
+        .map(|p| {
+            (
+                p["kind"].as_str().unwrap().to_owned(),
+                p["text"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
