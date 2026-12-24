@@ -260,6 +260,10 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const encode = encoder ? TextEncoder.prototype.encode : null;
 
         const seen = new SetCtor();
+        // The part of `seen` declared when `load` fired or later. Chrome requests icons only from
+        // then on, so an icon replaced before that is one it never asks for.
+        const sinceLoad = new SetCtor();
+        let loadFired = false;
         let seenBytes = 0;
         let failed = false;
         let overflowed = false;
@@ -342,7 +346,10 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 return;
             }
             const resolved = parsed.href;
-            if (setHas.call(seen, resolved)) return;
+            if (setHas.call(seen, resolved)) {
+                if (loadFired) setAdd.call(sinceLoad, resolved);
+                return;
+            }
             const bytes = utf8Len(resolved);
             if (seen.size >= MAX_URLS || seenBytes + bytes > MAX_BYTES) {
                 overflowed = true;
@@ -350,6 +357,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 return;
             }
             setAdd.call(seen, resolved);
+            if (loadFired) setAdd.call(sinceLoad, resolved);
             seenBytes += bytes;
         };
 
@@ -384,6 +392,25 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             } catch (_) {
                 failed = true;
             }
+        };
+
+        // The http(s) icons the document declares right now.
+        const liveIcons = () => {
+            const out = new SetCtor();
+            const base = getBase();
+            const links = qsa.call(document, 'link[rel~="icon" i]');
+            for (let i = 0; i < links.length; i++) {
+                if (!isHtmlLink(links[i])) continue;
+                const raw = getAttr.call(links[i], 'href');
+                if (!raw || !trim.call(raw)) continue;
+                try {
+                    const u = new URLCtor(trim.call(raw), base);
+                    if (u.protocol === 'http:' || u.protocol === 'https:') {
+                        setAdd.call(out, u.href);
+                    }
+                } catch (_) {}
+            }
+            return arrayFrom(out);
         };
 
         const processRecords = (records, forcedDocUrl) => {
@@ -747,7 +774,11 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
 
         moObserve.call(observer, document, obsOpts);
         addEv.call(document, 'DOMContentLoaded', flushAndScan, true);
-        addEv.call(window, 'load', flushAndScan, true);
+        addEv.call(window, 'load', () => {
+            flushPending();
+            loadFired = true;
+            scan();
+        }, true);
         addEv.call(window, 'popstate', flushAndScan, true);
         if (navObj) {
             // `window.navigation` fires `navigate` synchronously BEFORE `history.replaceState`
@@ -766,7 +797,13 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             if (failed) {
                 return { ok: false, overflowed, urls: [] };
             }
-            return { ok: true, urls: arrayFrom(seen), non_http: sawNonHttpIcon };
+            return {
+                ok: true,
+                urls: arrayFrom(seen),
+                since_load: arrayFrom(sinceLoad),
+                live: liveIcons(),
+                non_http: sawNonHttpIcon,
+            };
         };
     } catch (_) {
         globalThis.__tammaReadDeclaredIcons = () => ({ ok: false, urls: [] });

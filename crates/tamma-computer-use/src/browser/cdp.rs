@@ -132,6 +132,13 @@ impl CdpClient {
         .map(|_| ())
     }
 
+    /// Whether `session_id`'s requests to `url` get a header ([`Self::add_origin_header`]).
+    pub fn adds_header(&self, session_id: &str, url: &str) -> bool {
+        self.origin_headers
+            .iter()
+            .any(|h| h.session_id == session_id && url.starts_with(&h.prefix))
+    }
+
     /// Lets a request `Fetch` paused go on, with its origin's header if it has one. Answered
     /// wherever the client reads, so a command waiting on the page never waits on this.
     fn continue_paused(&mut self, msg: &Value) -> Result<()> {
