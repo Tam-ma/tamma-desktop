@@ -2073,6 +2073,40 @@ fn a_resume_reconciles_a_waiting_run_with_the_one_tamma_ai_still_holds() {
     assert!(brains[0].cancels.lock().unwrap().is_empty());
 }
 
+/// #1158: the card a run this computer stops on its own when its tests cannot be held to what
+/// they were before it (`no_base_commit`, which only stops the run) is a stop made here, as a
+/// broken shell's is: Tamma AI still holds the step it stopped at, so a resume does not call
+/// the run out of step with Tamma AI.
+#[test]
+fn a_resume_does_not_call_a_run_stopped_here_without_its_tests_record_out_of_step() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let before = get(&wf, &id);
+    // The run stopped here at the no-base card while Tamma AI holds its step.
+    let mut wait = before["wait"].clone();
+    wait["wait_id"] = json!("wait-no-base-2");
+    wait["reason_code"] = json!("no_base_commit");
+    wait["options"] = json!([{"id": "abort", "label": "Stop the run"}]);
+    state_db(&f)
+        .execute(
+            "UPDATE dev_runs SET wait = ?1 WHERE run_id = ?2",
+            rusqlite::params![wait.to_string(), id],
+        )
+        .unwrap();
+    let mut held = server_entry(&before, 2);
+    held.waiting_for = "step".into();
+    held.wait = None;
+    *brains[0].active.lock().unwrap() = Active::List(vec![held]);
+
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], "no_base_commit", "{r}");
+    assert!(r["last_error"].is_null(), "{r}");
+    assert_eq!(r["round"], 2, "{r}");
+}
+
 #[test]
 fn a_run_tamma_ai_already_ended_is_settled_on_resume_once() {
     let f = fx();
@@ -16250,65 +16284,6 @@ fn an_editing_step_naming_a_stage_with_no_result_does_not_run() {
     );
 }
 
-/// #1158 H1: the card a flow run in flight at an upgrade stops at is the person's alone. The
-/// Orchestrator's `workflow.answer` finds nothing it may answer, and the card stays open.
-#[test]
-fn the_orchestrator_cannot_answer_the_upgrade_card_from_chat() {
-    let f = fx();
-    let wf = f.open();
-    let work = orchestrators_run(&f, &wf);
-    f.agent.on(
-        Kind::Debug,
-        debug::INTAKE,
-        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
-            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
-    );
-    let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
-    spec.work_workflow_id = work.clone();
-    let id = wf.devrun_start(&spec).unwrap();
-    wf.devrun_drive(&id).unwrap();
-    let options = json!([
-        {"id": "keep_as_mine", "label": "Keep them as mine"},
-        {"id": "restore_tests", "label": "Restore them"},
-        {"id": "abort", "label": "Stop the run"},
-    ]);
-    state_db(&f)
-        .execute(
-            "UPDATE dev_runs SET waiting_for = 'human', wait = json_set(wait,
-                '$.reason_code', 'unrecorded_test_changes', '$.kind', 'escalation',
-                '$.options', json(?2), '$.questions', json('[]')) WHERE run_id = ?1",
-            rusqlite::params![&id, options.to_string()],
-        )
-        .unwrap();
-    let before = get(&wf, &id);
-    assert_eq!(
-        before["wait"]["reason_code"], "unrecorded_test_changes",
-        "{before}"
-    );
-    orc_says(
-        &f,
-        "Keeping them.",
-        vec![call(
-            "workflow.answer",
-            json!({"workflow_id": work, "choice": "keep_as_mine"}),
-        )],
-    );
-    orc_says(&f, "Done.", vec![]);
-    let out = wf
-        .orc_project_chat_from(
-            json!({"text": "Keep the tests as they are", "project_id": "proj"}),
-            "local:test",
-            None,
-            true,
-        )
-        .unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
-    let r = get(&wf, &id);
-    assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"], "{r}");
-    assert_eq!(r["phase"], "human", "{r}");
-    assert!(r["answered_by"].is_null(), "{r}");
-}
-
 /// A `verify_gate` step on Tamma AI, at `step_seq`.
 fn verify_gate_step(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
     tamma_workflows::devruns::DevDecision::Execute {
@@ -16412,18 +16387,133 @@ fn native_red_then_verify(f: &Fx, base_fails: bool) -> (String, Vec<Value>) {
 }
 
 /// #1158 M6: a native red records the run's pre-run baseline, so a `verify_gate` step after it
-/// never records it again or puts the upgrade card over it.
+/// never stops at the card of a run an earlier version started.
 #[test]
-fn on_tamma_ai_a_verify_gate_after_a_native_red_raises_no_upgrade_card() {
+fn on_tamma_ai_a_verify_gate_after_a_native_red_raises_no_stop_card() {
     let f = fx();
     let (status, _) = native_red_then_verify(&f, true);
     let cards: Vec<Value> =
         f.h.events_of("DEVRUN.RUN.WAITING")
             .into_iter()
-            .filter(|e| e["reasonCode"] == "unrecorded_test_changes")
+            .filter(|e| e["reasonCode"] == "no_base_commit")
             .collect();
     assert!(cards.is_empty(), "{cards:?}");
     assert_eq!(status, "halted");
+}
+
+/// A coding child on Tamma AI from the run's base commit: Tamma AI's own policy runs design,
+/// red, green and red_review here (the native path) on the ICS contract change, whose green
+/// updates the existing tracked `tests/ics.test.js` and whose red_review approves it; then
+/// Tamma AI sends a `verify_gate` step, then halts. Returns the child's status and receipts.
+fn approved_ics_change_then_verify(f: &Fx) -> (String, Vec<Value>) {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let mut start = script_ics_contract_change(f);
+    {
+        // Verify replaces refactor and the native verify: red's new test fails on the base,
+        // then the tests pass.
+        let mut queue = f.runner.queue.lock().unwrap();
+        queue.pop_back();
+        queue.pop_back();
+    }
+    f.runner.push(
+        101,
+        "running 1 test\ntest ac5_escape_semicolons ... FAILED\nfailures:\nac5_escape_semicolons\ntest result: FAILED. 0 passed; 1 failed;\n",
+    );
+    f.runner.push(
+        0,
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_escape_semicolons ... ok\ntest result: ok. 2 passed; 0 failed;\n",
+    );
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&f.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let brain = &brains[1];
+    let spawned = brain
+        .start(
+            "srv",
+            &ctx,
+            &tamma_workflows::devruns::StartSpec::default(),
+            0,
+        )
+        .unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    let policy = |next: Inject| Inject::Then(Box::new(Inject::Policy), Box::new(next));
+    *brain.inject.lock().unwrap() = Some(policy(policy(policy(Inject::Then(
+        Box::new(Inject::decide(verify_gate_step(5))),
+        Box::new(Inject::decide(halt())),
+    )))));
+    start.base_oid = Some(base);
+    let (status, _) = wf
+        .devrun_run_child(
+            DevChild {
+                start,
+                remote_run_id: "run-1-coding-ics".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+                brain_role: None,
+            },
+            &|| false,
+        )
+        .unwrap();
+    let receipts = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.get("status").is_some())
+        .collect();
+    (status, receipts)
+}
+
+/// #1158 review 2: a `verify_gate` after a native red_review that approved a change to an
+/// existing tracked test lets the approved change stand: a file in the state the native path
+/// accepted is no edit to refuse, so verify neither refuses it nor puts the old test back.
+#[test]
+fn on_tamma_ai_verify_keeps_a_test_change_red_review_approved() {
+    let f = fx();
+    let (status, receipts) = approved_ics_change_then_verify(&f);
+    assert_eq!(status, "halted");
+    let reviewed = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::RED_REVIEW)
+        .count();
+    assert_eq!(reviewed, 1, "red_review ran and approved the change");
+    let verify = receipts.last().expect("the verify receipt");
+    assert_ne!(verify["notes"], "red_tests_edited", "{verify}");
+    assert_eq!(verify["status"], "succeeded", "{verify}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        ICS_UPDATED,
+        "the approved change is kept"
+    );
 }
 
 /// #1158 M5: a verify refusal is no measured failure. New tests that pass on the base go to

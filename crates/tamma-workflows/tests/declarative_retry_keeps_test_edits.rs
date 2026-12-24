@@ -119,10 +119,8 @@ struct Ran {
     test_now: String,
     /// The run as the Desktop shows it (`devruns_get`).
     view: Value,
-    /// The run at the upgrade card, before it was answered.
-    card: Option<Value>,
-    /// Why the Orchestrator's answer at the upgrade card was refused (`None`: it went through).
-    orc_refused: Option<String>,
+    /// The run's stored facts right after it started, before any step.
+    facts_at_start: Value,
     repo: PathBuf,
     h: Harness,
     _dir: tempfile::TempDir,
@@ -153,10 +151,7 @@ fn run(stages: Value, before_run: Option<&str>, turns: Turns) -> Ran {
 
 /// An upgrade in the middle of a run. After the first drive stops at a wait, the run's facts are
 /// put back as a version before the pre-run baseline left them, `edit` (when given) is written
-/// over the test as such a version's refused edit stayed (and committed with `commit_edit`),
-/// `adds` is a file of the person's the base does not have, and the wait is answered `retry`.
-/// At the card the run then stops at, the Orchestrator tries `orc` (when given), the test is
-/// made read-only with `read_only`, and the person answers `answer` (when given).
+/// over the test as such a version's refused edit stayed, and the wait is answered `retry`.
 ///
 /// `base`: `None` keeps the run's base commit; `Some(None)` drops it, as a run that never
 /// pinned one; `Some(Some(oid))` replaces it. With `at_start` the facts are rewritten before
@@ -164,13 +159,8 @@ fn run(stages: Value, before_run: Option<&str>, turns: Turns) -> Ran {
 #[derive(Clone, Copy, Default)]
 struct Upgrade {
     edit: Option<&'static str>,
-    commit_edit: bool,
-    adds: Option<(&'static str, &'static str)>,
     base: Option<Option<&'static str>>,
     at_start: bool,
-    orc: Option<&'static str>,
-    read_only: bool,
-    answer: Option<&'static str>,
 }
 
 /// Rewrites the run's stored facts as a version before the pre-run baseline left them.
@@ -212,14 +202,6 @@ fn rewind_facts(db_path: &Path, run_id: &str, up: &Upgrade) {
         rusqlite::params![facts.to_string(), run_id],
     )
     .unwrap();
-}
-
-/// Sets or clears the read-only flag of `path`.
-fn set_read_only(path: &Path, read_only: bool) {
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    perms.set_readonly(read_only);
-    std::fs::set_permissions(path, perms).unwrap();
 }
 
 /// Answers the run's open wait with `choice` and drives it on.
@@ -334,6 +316,7 @@ fn run_with(
         })
         .unwrap();
     let db_path = h.config().dir.join("workflows.sqlite");
+    let facts_at_start = stored_facts(&db_path, &run_id);
     let early = upgrade.filter(|up| up.at_start);
     if let Some(up) = early {
         rewind_facts(&db_path, &run_id, &up);
@@ -342,39 +325,13 @@ fn run_with(
         }
     }
     let mut status = wf.devrun_drive(&run_id).unwrap();
-    let (mut card, mut orc_refused) = (None, None);
     if let Some(up) = upgrade {
         if !up.at_start {
             rewind_facts(&db_path, &run_id, &up);
             if let Some(text) = up.edit {
                 std::fs::write(repo.join(TEST_FILE), text).unwrap();
-                if up.commit_edit {
-                    commit_all(&repo, "an earlier version's edit");
-                }
-            }
-            if let Some((rel, text)) = up.adds {
-                std::fs::write(repo.join(rel), text).unwrap();
             }
             answer(&wf, &run_id, "retry");
-        }
-        let at = wf.devruns_get(json!({"run_id": run_id})).unwrap();
-        if let Some(choice) = up.orc {
-            orc_refused = wf
-                .devruns_answer_as_orchestrator_for_tests(json!({
-                    "run_id": run_id, "wait_id": at["wait"]["wait_id"], "choice": choice,
-                }))
-                .err()
-                .map(|e| e.to_string());
-        }
-        card = Some(at);
-        if up.read_only {
-            set_read_only(&repo.join(TEST_FILE), true);
-        }
-        if let Some(choice) = up.answer {
-            answer(&wf, &run_id, choice);
-        }
-        if up.read_only {
-            set_read_only(&repo.join(TEST_FILE), false);
         }
         status = wf.devrun_status(&run_id).unwrap().unwrap().0;
     }
@@ -383,12 +340,45 @@ fn run_with(
         turns: agent.turns.load(Ordering::SeqCst),
         test_now: std::fs::read_to_string(repo.join(TEST_FILE)).unwrap(),
         view: wf.devruns_get(json!({"run_id": run_id})).unwrap(),
-        card,
-        orc_refused,
+        facts_at_start,
         repo,
         h,
         _dir: dir,
     }
+}
+
+/// The run's stored facts.
+fn stored_facts(db_path: &Path, run_id: &str) -> Value {
+    let db = rusqlite::Connection::open(db_path).unwrap();
+    let stored: String = db
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&stored).unwrap()
+}
+
+/// Whether git holds an object with exactly `text`: a copy Tamma kept (`git hash-object -w`).
+fn kept_in_git(repo: &Path, text: &str) -> bool {
+    let git = tamma_git::Git::system().unwrap();
+    let path = repo.join(".git").join("tamma-copy-probe");
+    std::fs::write(&path, text).unwrap();
+    let id = git
+        .cmd(repo)
+        .args(["hash-object", "--no-filters", "--"])
+        .arg(&path)
+        .run()
+        .unwrap()
+        .text();
+    std::fs::remove_file(&path).unwrap();
+    git.cmd(repo)
+        .args(["cat-file", "-e", id.trim()])
+        .run()
+        .unwrap()
+        .code
+        == Some(0)
 }
 
 /// (a) The recorded layout: turn 1 weakens the existing test and is refused; turn 2 changes
@@ -411,7 +401,18 @@ fn a_retry_that_changes_nothing_does_not_keep_an_edited_existing_test() {
 /// (here a read-only review that wrote the test anyway) never passes verify.
 #[test]
 fn verify_never_passes_with_an_existing_test_edited() {
-    let stages = json!([
+    let ran = run(review_then_verify(), None, first(WEAKENED_TEST));
+    assert!(
+        !(ran.status == "completed" && ran.test_now != ORIGINAL_TEST),
+        "verify passed with the existing test still edited"
+    );
+    assert_asks_the_person(&ran, "flow_escalated");
+    assert_eq!(ran.turns, 1);
+}
+
+/// A read-only review, then verify: an edit the review made anyway reaches verify.
+fn review_then_verify() -> Value {
+    json!([
         {
             "kind": "model",
             "stage_id": "review",
@@ -427,14 +428,36 @@ fn verify_never_passes_with_an_existing_test_edited() {
             "params": { "checks": ["test"] },
             "on": { "passed": "complete", "failed": "escalate" }
         }
-    ]);
-    let ran = run(stages, None, first(WEAKENED_TEST));
-    assert!(
-        !(ran.status == "completed" && ran.test_now != ORIGINAL_TEST),
-        "verify passed with the existing test still edited"
-    );
-    assert_asks_the_person(&ran, "flow_escalated");
-    assert_eq!(ran.turns, 1);
+    ])
+}
+
+/// #1158 review 4: the post-turn floor keeps a copy of the refused edit in git before it puts
+/// the test back, so the edit (it may be the person's, made in the same checkout mid-run) is
+/// never lost.
+#[test]
+fn a_refused_edit_is_kept_as_a_copy_before_it_is_put_back() {
+    let ran = run(build_then_verify(), None, first(WEAKENED_TEST));
+    assert_eq!(ran.test_now, ORIGINAL_TEST, "the refused edit is put back");
+    assert!(kept_in_git(&ran.repo, WEAKENED_TEST), "no copy was kept");
+}
+
+/// #1158 review 4: verify keeps a copy the same way before it puts an edit back.
+#[test]
+fn verify_keeps_a_copy_before_it_puts_an_edit_back() {
+    let ran = run(review_then_verify(), None, first(WEAKENED_TEST));
+    assert_eq!(ran.test_now, ORIGINAL_TEST, "verify put the edit back");
+    assert!(kept_in_git(&ran.repo, WEAKENED_TEST), "no copy was kept");
+}
+
+/// #1158 review 5: a run records the tests as they were when it starts, before any step: the
+/// person's own uncommitted change is in that record, whatever step comes first.
+#[test]
+fn a_run_records_the_tests_as_they_were_when_it_starts() {
+    let ran = run(build_then_verify(), Some(WEAKENED_TEST), Turns::default());
+    let facts = &ran.facts_at_start;
+    assert_eq!(facts["pre_run_recorded"], true, "{facts}");
+    let dirty = facts["dirty_before"].to_string();
+    assert!(dirty.contains(TEST_FILE), "{facts}");
 }
 
 /// (b) What the person had before the run is the base it is held to: their own uncommitted
@@ -488,8 +511,7 @@ fn an_edit_repeated_every_turn_ends_at_a_question_to_the_person() {
         Turns {
             first: Some(WEAKENED_TEST),
             every_turn: true,
-            adds: None,
-            commit: false,
+            ..Turns::default()
         },
     );
     assert_asks_the_person(&ran, "max_rounds");
@@ -508,8 +530,7 @@ fn an_edit_repeated_every_turn_spends_the_stages_attempts_then_asks() {
         Turns {
             first: Some(WEAKENED_TEST),
             every_turn: true,
-            adds: None,
-            commit: false,
+            ..Turns::default()
         },
     );
     assert_asks_the_person(&ran, "flow_escalated");
@@ -592,10 +613,9 @@ fn build_then_ask() -> Value {
     }])
 }
 
-fn upgraded(edit: Option<&'static str>, answer: Option<&'static str>) -> Ran {
+fn upgraded(edit: Option<&'static str>) -> Ran {
     upgraded_with(Upgrade {
         edit,
-        answer,
         ..Upgrade::default()
     })
 }
@@ -614,87 +634,41 @@ fn choices(view: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Asserts that `ran` stopped at the upgrade card before any further turn, offering `offered`.
-fn assert_at_the_upgrade_card(ran: &Ran, offered: &[&str], turns: usize) {
+/// Asserts that `ran` stopped before any further turn at the card a run an earlier version
+/// started gets when its tests cannot be held to what they were before it: #1135's no-base
+/// card, which only stops the run. Nothing is adopted or put back.
+fn assert_at_the_stop_card(ran: &Ran, turns: usize) {
     assert_eq!(ran.status, "active", "{}", ran.view);
     assert_eq!(ran.view["phase"], "human", "{}", ran.view);
     assert_eq!(
-        ran.view["wait"]["reason_code"], "unrecorded_test_changes",
+        ran.view["wait"]["reason_code"], "no_base_commit",
         "{}",
         ran.view
     );
     assert_eq!(ran.view["waiting_for_you"], true, "{}", ran.view);
-    assert_eq!(choices(&ran.view), offered, "{}", ran.view);
-    assert_eq!(ran.turns, turns, "no turn before the person answers");
+    assert_eq!(choices(&ran.view), ["abort"], "{}", ran.view);
+    assert_eq!(ran.turns, turns, "no turn after the card");
 }
 
-/// A run in flight when Tamma was upgraded has no pre-run baseline. An existing test that
-/// differs from the base may be an edit an earlier version left, so it is never adopted as the
-/// person's: the run asks the person, with the file named, before another turn.
+/// A run an earlier version started recorded nothing of the tests as they were. An existing
+/// test that differs from the base may be an edit that version left, so it is never adopted
+/// as the person's: the run stops at a card that names the file and can only be stopped.
 #[test]
-fn an_in_flight_run_with_an_edited_test_asks_the_person_before_going_on() {
-    let ran = upgraded(Some(WEAKENED_TEST), None);
-    assert_eq!(ran.status, "active", "{}", ran.view);
-    assert_eq!(ran.view["phase"], "human", "{}", ran.view);
-    assert_eq!(
-        ran.view["wait"]["reason_code"], "unrecorded_test_changes",
-        "{}",
-        ran.view
-    );
-    assert_eq!(ran.view["waiting_for_you"], true, "{}", ran.view);
-    assert_eq!(
-        choices(&ran.view),
-        ["keep_as_mine", "restore_tests", "abort"],
-        "{}",
-        ran.view
-    );
+fn a_run_an_earlier_version_started_with_an_edited_test_can_only_be_stopped() {
+    let ran = upgraded(Some(WEAKENED_TEST));
+    assert_at_the_stop_card(&ran, 1);
     let question = ran.view["wait"]["question"].as_str().unwrap();
     assert!(
         question.contains(TEST_FILE),
         "the card names the file: {question}"
     );
-    assert!(
-        question.contains("keeps a copy"),
-        "the card says a restore loses nothing: {question}"
-    );
-    assert_eq!(ran.turns, 1, "no turn before the person answers");
-    assert_eq!(
-        ran.test_now, WEAKENED_TEST,
-        "nothing is changed before the answer"
-    );
-}
-
-/// "Restore them": the files go back to the base and the run goes on.
-#[test]
-fn restoring_at_the_upgrade_card_puts_the_tests_back_and_goes_on() {
-    let ran = upgraded(Some(WEAKENED_TEST), Some("restore_tests"));
-    assert_eq!(ran.test_now, ORIGINAL_TEST);
-    assert_eq!(ran.turns, 2, "the run went on");
-    assert_eq!(
-        ran.view["wait"]["reason_code"], "flow_escalated",
-        "{}",
-        ran.view
-    );
-}
-
-/// "Keep them as mine": the change becomes the person's baseline; it is never refused or put
-/// back after that.
-#[test]
-fn keeping_at_the_upgrade_card_makes_the_change_the_persons() {
-    let ran = upgraded(Some(WEAKENED_TEST), Some("keep_as_mine"));
-    assert_eq!(ran.test_now, WEAKENED_TEST);
-    assert_eq!(ran.turns, 2, "the run went on");
-    assert_eq!(
-        ran.view["wait"]["reason_code"], "flow_escalated",
-        "{}",
-        ran.view
-    );
+    assert_eq!(ran.test_now, WEAKENED_TEST, "nothing is changed");
 }
 
 /// Nothing differs from the base: the baseline is recorded without a question.
 #[test]
 fn an_in_flight_run_with_no_test_changed_goes_on_without_asking() {
-    let ran = upgraded(None, None);
+    let ran = upgraded(None);
     assert_eq!(ran.turns, 2, "the run went on");
     assert_eq!(
         ran.view["wait"]["reason_code"], "flow_escalated",
@@ -702,32 +676,6 @@ fn an_in_flight_run_with_no_test_changed_goes_on_without_asking() {
         ran.view
     );
     assert_eq!(ran.test_now, ORIGINAL_TEST);
-}
-
-/// H1: the upgrade card is the person's alone. The Orchestrator's answer is refused and the card
-/// stays open, unanswered.
-#[test]
-fn the_orchestrator_cannot_answer_the_upgrade_card() {
-    let ran = upgraded_with(Upgrade {
-        edit: Some(WEAKENED_TEST),
-        orc: Some("keep_as_mine"),
-        ..Upgrade::default()
-    });
-    assert!(
-        ran.orc_refused.is_some(),
-        "the Orchestrator answered: {}",
-        ran.view
-    );
-    let card = ran.card.as_ref().unwrap();
-    assert_eq!(
-        ran.view["wait"]["wait_id"], card["wait"]["wait_id"],
-        "{}",
-        ran.view
-    );
-    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 1);
-    // `answered_by` is the run's last answer: the person's `retry` before the card.
-    assert_eq!(ran.view["answered_by"], "person", "{}", ran.view);
-    assert_eq!(ran.test_now, WEAKENED_TEST);
 }
 
 /// H2: an edit committed in the same turn is no way past the floor: the existing test is
@@ -774,118 +722,48 @@ fn new_tests_that_pass_on_base_are_caught_after_a_commit_step() {
     assert_eq!(ran.turns, 4);
 }
 
-const MY_TEST_FILE: &str = "test/mine.test.js";
-
-/// M3: "Restore them" never deletes. The weakened tracked test goes back to the base; a test
-/// file of the person's that the base does not have stays as it is (and is not adopted as
-/// theirs: verify still runs it on the base).
+/// A run an earlier version started never takes its base from HEAD (the run may have
+/// committed there): with no base commit recorded it can only be stopped.
 #[test]
-fn restore_keeps_the_persons_new_test_file_and_puts_back_a_weakened_tracked_test() {
-    let ran = upgraded_with(Upgrade {
-        edit: Some(WEAKENED_TEST),
-        adds: Some((MY_TEST_FILE, NEW_TEST)),
-        answer: Some("restore_tests"),
-        ..Upgrade::default()
-    });
-    let card = ran.card.as_ref().unwrap();
-    let question = card["wait"]["question"].as_str().unwrap();
-    assert!(question.contains(MY_TEST_FILE), "{question}");
-    assert_eq!(ran.test_now, ORIGINAL_TEST, "the tracked test is put back");
-    assert_eq!(
-        std::fs::read_to_string(ran.repo.join(MY_TEST_FILE)).unwrap(),
-        NEW_TEST,
-        "the file the base does not have is kept"
-    );
-    assert_eq!(ran.turns, 2, "the run went on");
-    assert_eq!(
-        ran.view["wait"]["reason_code"], "flow_escalated",
-        "{}",
-        ran.view
-    );
-}
-
-/// M4: a run in flight never takes its base from HEAD (the run may have committed there): with
-/// no base commit recorded it asks, and only keeping or stopping is offered.
-#[test]
-fn an_in_flight_run_with_no_base_commit_asks_instead_of_using_head() {
+fn an_in_flight_run_with_no_base_commit_can_only_be_stopped() {
     let ran = upgraded_with(Upgrade {
         base: Some(None),
         ..Upgrade::default()
     });
-    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "abort"], 1);
-    let question = ran.view["wait"]["question"].as_str().unwrap();
-    assert!(question.contains("no base commit"), "{question}");
+    assert_at_the_stop_card(&ran, 1);
 }
 
-/// A step 1 an earlier version stopped in the middle of its turn counts as in flight: the edit
-/// its turn left is asked about, never adopted silently.
+/// A step 1 an earlier version stopped in the middle of its turn: the edit its turn left is
+/// never adopted silently.
 #[test]
-fn an_interrupted_first_step_asks_before_adopting_its_edit() {
+fn an_interrupted_first_step_of_an_earlier_version_can_only_be_stopped() {
     let ran = upgraded_with(Upgrade {
         edit: Some(WEAKENED_TEST),
         at_start: true,
         ..Upgrade::default()
     });
-    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 0);
+    assert_at_the_stop_card(&ran, 0);
     assert_eq!(ran.test_now, WEAKENED_TEST);
 }
 
-/// "Keep them as mine" keeps everything that differs from the base, an edit committed by an
-/// earlier version included: it is not refused or put back on the next turn.
+/// When the tests cannot be compared with the base, the card says so and only stops.
 #[test]
-fn keeping_at_the_upgrade_card_keeps_committed_edits_too() {
-    let ran = upgraded_with(Upgrade {
-        edit: Some(WEAKENED_TEST),
-        commit_edit: true,
-        answer: Some("keep_as_mine"),
-        ..Upgrade::default()
-    });
-    assert_eq!(ran.test_now, WEAKENED_TEST);
-    assert_eq!(ran.turns, 2, "the run went on without a refusal");
-    assert_eq!(
-        ran.view["wait"]["reason_code"], "flow_escalated",
-        "{}",
-        ran.view
-    );
-}
-
-/// When the tests cannot be compared with the base, the card says so and offers keeping or
-/// stopping: a restore that cannot work is not offered, so the card cannot loop.
-#[test]
-fn a_comparison_that_fails_asks_with_keep_or_stop() {
+fn a_comparison_that_fails_can_only_be_stopped() {
     let ran = upgraded_with(Upgrade {
         edit: Some(WEAKENED_TEST),
         base: Some(Some("0123456789abcdef0123456789abcdef01234567")),
         ..Upgrade::default()
     });
-    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "abort"], 1);
+    assert_at_the_stop_card(&ran, 1);
     let question = ran.view["wait"]["question"].as_str().unwrap();
     assert!(question.contains("could not compare"), "{question}");
 }
 
-/// A test that could not be put back is asked about again; nothing is adopted.
+/// verify_gate asks the same way, before it runs anything. The flow's one turn is build's,
+/// before the upgrade (a flow taking `adl.coding` must have a model stage); the retry goes
+/// back to verify, which stops before it runs.
 #[test]
-fn a_test_that_could_not_be_restored_is_asked_about_again() {
-    let ran = upgraded_with(Upgrade {
-        edit: Some(WEAKENED_TEST),
-        read_only: true,
-        answer: Some("restore_tests"),
-        ..Upgrade::default()
-    });
-    let card = ran.card.as_ref().unwrap();
-    assert_ne!(
-        ran.view["wait"]["wait_id"], card["wait"]["wait_id"],
-        "asked again"
-    );
-    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 1);
-    assert_eq!(ran.test_now, WEAKENED_TEST);
-}
-
-/// verify_gate at the upgrade asks the same way, before it runs anything. The flow's one turn
-/// is build's, before the upgrade (a flow taking `adl.coding` must have a model stage); the
-/// retry goes back to verify, which asks before it runs.
-#[test]
-fn the_upgrade_card_is_raised_from_verify_too() {
+fn the_stop_card_is_raised_from_verify_too() {
     let mut stages = build_then_verify();
     stages[1]["on"] = json!({ "passed": "escalate", "failed": "escalate" });
     let ran = run_with(
@@ -898,19 +776,19 @@ fn the_upgrade_card_is_raised_from_verify_too() {
             ..Upgrade::default()
         }),
     );
-    assert_at_the_upgrade_card(&ran, &["keep_as_mine", "restore_tests", "abort"], 1);
+    assert_at_the_stop_card(&ran, 1);
     assert_eq!(ran.view["stage"], "verify", "{}", ran.view);
 }
 
 /// The card's event carries ids and codes only: no file name, no file content.
 #[test]
-fn the_upgrade_cards_event_carries_codes_only() {
-    let ran = upgraded(Some(WEAKENED_TEST), None);
+fn the_stop_cards_event_carries_codes_only() {
+    let ran = upgraded(Some(WEAKENED_TEST));
     let waits: Vec<Value> = ran
         .h
         .events_of("DEVRUN.RUN.WAITING")
         .into_iter()
-        .filter(|e| e["reasonCode"] == "unrecorded_test_changes")
+        .filter(|e| e["reasonCode"] == "no_base_commit")
         .collect();
     assert_eq!(waits.len(), 1, "{waits:?}");
     let text = waits[0].to_string();

@@ -65,8 +65,6 @@ pub const RESPOND_CHOICES: &[&str] = &[
     coding::CHOICE_TECH_DEBT_FIX_NEXT,
     coding::CHOICE_RESTORE_RED_TESTS,
     coding::CHOICE_APPROVE_RED_EDIT,
-    driver::CHOICE_KEEP_AS_MINE,
-    driver::CHOICE_RESTORE_TESTS,
     debug::CHOICE_BACK_TO_CODING,
     file_issue::CHOICE_APPROVE,
     file_issue::CHOICE_SKIP,

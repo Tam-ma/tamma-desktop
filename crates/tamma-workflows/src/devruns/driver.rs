@@ -1015,7 +1015,7 @@ fn stop_not_cancelled(
                 debug::REPEATING
                     | shell::CANNOT_RUN_COMMANDS
                     | missing_tool::MISSING_TOOL
-                    | UNRECORDED_TEST_CHANGES
+                    | NO_BASE_COMMIT
             )
         )
     });
@@ -1669,7 +1669,7 @@ impl Workflows {
                 .map(|o| o.text())
                 .filter(|s| !s.is_empty())
         });
-        let facts = Facts {
+        let mut facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
             single_session,
@@ -1680,6 +1680,10 @@ impl Workflows {
             declarative_flow_sha256,
             ..Facts::default()
         };
+        // What the worktree holds before any step, next to the base commit: the person's own
+        // uncommitted changes are the baseline the run is held to, never an edit of its own.
+        let start_git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        record_pre_run_baseline(start_git.as_ref(), &start.worktree, &mut facts);
         let worktree = start.worktree.to_string_lossy().into_owned();
         let init = spawned.map(|(init, brief, brain_role)| {
             lock(&self.dev_briefs).insert(run_id.clone(), brief);
@@ -2967,15 +2971,15 @@ impl Workflows {
         git: Option<&tamma_git::Git>,
         base_ref: &str,
         facts: &mut Facts,
-    ) -> Option<(&'static str, String)> {
+    ) -> Result<Option<(&'static str, String)>> {
         let guarded = git
             .map(|g| trusted::tracked_test_files(g, root))
             .unwrap_or_default();
         if let Err(reason) = flow_discovery(git, root, base_ref, &guarded, facts) {
-            return Some((
+            return Ok(Some((
                 FLOOR_UNAVAILABLE,
                 format!("Verify could not find the tests the base commit tracks: {reason}"),
-            ));
+            )));
         }
         let refused =
             super::worktree_floors::existing_tests_floor(&super::worktree_floors::FloorCheck {
@@ -2994,21 +2998,28 @@ impl Workflows {
         let found = match refused {
             Ok(None) => None,
             Ok(Some(edits)) => {
-                tracked_guard::restore_paths_from_baseline(
-                    git,
-                    root,
-                    base_ref,
-                    &facts.base_tracked_snapshot,
-                    facts.base_tracked_snapshot_incomplete,
-                    &edits.files,
-                );
-                Some((
-                    coding::RED_TESTS_EDITED,
-                    format!(
-                        "Verify refused: pre-existing tests were edited ({}). Tamma put them back as they were before the run.",
-                        edits.detail
-                    ),
-                ))
+                let all = edits.files.len();
+                let files = drop_accepted_red_files(root, facts, edits.files);
+                let detail = if files.len() == all {
+                    edits.detail
+                } else {
+                    files.join(", ")
+                };
+                if files.is_empty() {
+                    None
+                } else {
+                    let put_back =
+                        match self.restore_with_copies(row, git, root, base_ref, facts, &files)? {
+                            Some(_) => "Tamma put them back as they were before the run.",
+                            None => COPY_FAILED,
+                        };
+                    Some((
+                        coding::RED_TESTS_EDITED,
+                        format!(
+                            "Verify refused: pre-existing tests were edited ({detail}). {put_back}"
+                        ),
+                    ))
+                }
             }
             Err(reason) => Some((
                 FLOOR_UNAVAILABLE,
@@ -3017,7 +3028,7 @@ impl Workflows {
         };
         // New tests that pass on the base prove nothing: a retry that changed nothing after
         // the floor refused them must not pass verify on them either (#1153).
-        found.or_else(|| self.new_tests_pass_on_base(row, root, git, base_ref, facts))
+        Ok(found.or_else(|| self.new_tests_pass_on_base(row, root, git, base_ref, facts)))
     }
 
     /// Verify's proof that the tests the run added since it started fail on `base_ref`, as
@@ -3841,7 +3852,7 @@ impl Workflows {
                 format!("Verify could not check the tests: {NO_BASE_COMMIT_REASON}."),
             )),
             Some(base_ref) => {
-                self.verify_tests_against_base(row, &root, git.as_ref(), &base_ref, &mut facts)
+                self.verify_tests_against_base(row, &root, git.as_ref(), &base_ref, &mut facts)?
             }
         };
         if let Some((code, note)) = found {
@@ -4550,26 +4561,19 @@ impl Workflows {
                 // does, so the next attempt starts from the tests as they were and a retry
                 // that changes nothing is never judged on the edit (#1153).
                 // The floors ran, so the run has its base.
-                let restored = base_ref
-                    .as_deref()
-                    .map(|base| {
-                        tracked_guard::restore_paths_from_baseline(
-                            git.as_ref(),
-                            &root,
-                            base,
-                            &facts.base_tracked_snapshot,
-                            facts.base_tracked_snapshot_incomplete,
-                            &files,
-                        )
-                    })
-                    .unwrap_or_default();
-                let note = if restored.is_empty() {
-                    detail
-                } else {
-                    format!(
+                let restored = match base_ref.as_deref() {
+                    Some(base) => {
+                        self.restore_with_copies(row, git.as_ref(), &root, base, &facts, &files)?
+                    }
+                    None => Some(Vec::new()),
+                };
+                let note = match restored {
+                    None => format!("{detail}. {COPY_FAILED}."),
+                    Some(r) if r.is_empty() => detail,
+                    Some(r) => format!(
                         "{detail}. Tamma put {} back as it was before the run.",
-                        restored.join(", ")
-                    )
+                        r.join(", ")
+                    ),
                 };
                 facts.notes = Some(clip(&note, coding::MAX_NOTES_CHARS));
                 // A refusal, not a measured failure: tamma#873's code for edited tests, and
@@ -5696,16 +5700,12 @@ impl Workflows {
         })
     }
 
-    /// Records a flow run's pre-run baseline before its step runs (`record_pre_run_baseline`).
-    /// A run that took a turn before Tamma was upgraded to record it has none yet: a test that
-    /// differs from the base then may be an edit an earlier version left, and is never adopted
-    /// as the person's without asking. `Some` names those files (or why they could not be
-    /// compared) for the person to decide on; nothing differing records the baseline silently.
-    /// Such a run never takes HEAD as its base (a turn may have committed there). The person's
-    /// answer is acted on here, at the step that asked: "keep" makes everything that differs
-    /// theirs, committed edits included; "restore" keeps a copy of every file in git first,
-    /// puts back only the files the base has and leaves the rest as they are (still the run's
-    /// to prove, never adopted).
+    /// A flow run's record of what was there before it, from the run's start. A run an earlier
+    /// version started has none: a test that differs from the base then may be an edit that
+    /// version left, and is never adopted as the person's. `Some` names those files (or why
+    /// they could not be compared) for the card, which can only stop the run; nothing differing
+    /// records the baseline silently. Such a run never takes HEAD as its base (a turn may have
+    /// committed there).
     fn flow_pre_run(
         &self,
         row: &DevRunRow,
@@ -5716,103 +5716,57 @@ impl Workflows {
         if facts.pre_run_recorded {
             return Ok(None);
         }
-        let choice = facts.pre_run_choice.take();
-        let turn_taken = row.step_seq > 1
-            || facts.interrupted_turns > 0
-            || facts.pending_worktree_changed
-            || !facts.measured.is_empty();
-        if !turn_taken {
-            record_pre_run_baseline(git, root, facts, true, &[], &[]);
-            return self.save_pre_run(row, facts);
-        }
-        let ask_why = |why: String| -> Result<Option<UnrecordedTests>> {
+        let why = |why: &str| {
             Ok(Some(UnrecordedTests {
                 files: Vec::new(),
-                why: Some(why),
+                why: Some(why.to_owned()),
             }))
         };
         let (g, base) = match (git, facts.base_oid.clone()) {
             (Some(g), Some(base)) => (g, base),
-            (None, _) => return self.keep_or_ask(row, git, root, facts, choice, GIT_UNAVAILABLE),
-            (Some(_), None) => {
-                return self.keep_or_ask(row, git, root, facts, choice, NO_BASE_COMMIT_REASON)
-            }
+            (None, _) => return why(GIT_UNAVAILABLE),
+            (Some(_), None) => return why(NO_BASE_COMMIT_REASON),
         };
-        let differing = match tests_differing_from_base(g, root, &base) {
-            Ok(files) => files,
-            Err(why) => return self.keep_or_ask(row, git, root, facts, choice, &why),
-        };
-        match choice.as_deref() {
-            _ if differing.is_empty() => {
-                record_pre_run_baseline(git, root, facts, false, &[], &[]);
-                self.save_pre_run(row, facts)
+        match tests_differing_from_base(g, root, &base) {
+            Ok(files) if files.is_empty() => {
+                record_pre_run_baseline(git, root, facts);
+                let saved = facts.clone();
+                self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+                Ok(None)
             }
-            Some(CHOICE_KEEP_AS_MINE) => {
-                record_pre_run_baseline(git, root, facts, false, &differing, &[]);
-                self.save_pre_run(row, facts)
-            }
-            Some(CHOICE_RESTORE_TESTS) => {
-                let base_tree = match tracked_guard::ls_tree_base_entries(g, root, &base) {
-                    Ok(tree) => tree,
-                    Err(why) => return ask_why(why),
-                };
-                let (copies, incomplete) =
-                    tracked_guard::snapshot_baseline_files(g, root, &differing);
-                if incomplete {
-                    return ask_why(COPY_FAILED.to_owned());
-                }
-                self.note_copies(row, &copies)?;
-                let (tracked, kept): (Vec<String>, Vec<String>) = differing
-                    .into_iter()
-                    .partition(|p| base_tree.contains_key(p));
-                tracked_guard::restore_paths_from_baseline(git, root, &base, &[], false, &tracked);
-                // Measured again: a tracked test that could not be put back is asked again.
-                match tests_differing_from_base(g, root, &base) {
-                    Ok(now) if now.iter().any(|p| base_tree.contains_key(p)) => {
-                        Ok(Some(UnrecordedTests {
-                            files: now,
-                            why: None,
-                        }))
-                    }
-                    Ok(_) => {
-                        record_pre_run_baseline(git, root, facts, false, &[], &kept);
-                        self.save_pre_run(row, facts)
-                    }
-                    Err(why) => ask_why(why),
-                }
-            }
-            _ => Ok(Some(UnrecordedTests {
-                files: differing,
-                why: None,
-            })),
+            Ok(files) => Ok(Some(UnrecordedTests { files, why: None })),
+            Err(reason) => why(&reason),
         }
     }
 
-    /// At the upgrade card when the tests could not be compared (`why`): "keep" records the
-    /// worktree as the person's (never pinning HEAD), anything else asks.
-    fn keep_or_ask(
+    /// Puts `files` back as they were before the run, keeping a copy of each in git first and
+    /// saying where in this computer's thread ([`Self::note_copies`]): an edit put back may be
+    /// the person's, made in the same checkout while the run waited. `None` when a copy could
+    /// not be kept: then nothing is put back.
+    fn restore_with_copies(
         &self,
         row: &DevRunRow,
         git: Option<&tamma_git::Git>,
         root: &Path,
-        facts: &mut Facts,
-        choice: Option<String>,
-        why: &str,
-    ) -> Result<Option<UnrecordedTests>> {
-        if choice.as_deref() == Some(CHOICE_KEEP_AS_MINE) {
-            record_pre_run_baseline(git, root, facts, false, &[], &[]);
-            return self.save_pre_run(row, facts);
+        base_ref: &str,
+        facts: &Facts,
+        files: &[String],
+    ) -> Result<Option<Vec<String>>> {
+        if let Some(g) = git {
+            let (copies, incomplete) = tracked_guard::snapshot_baseline_files(g, root, files);
+            if incomplete {
+                return Ok(None);
+            }
+            self.note_copies(row, &copies)?;
         }
-        Ok(Some(UnrecordedTests {
-            files: Vec::new(),
-            why: Some(why.to_owned()),
-        }))
-    }
-
-    fn save_pre_run(&self, row: &DevRunRow, facts: &Facts) -> Result<Option<UnrecordedTests>> {
-        let saved = facts.clone();
-        self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
-        Ok(None)
+        Ok(Some(tracked_guard::restore_paths_from_baseline(
+            git,
+            root,
+            base_ref,
+            &facts.base_tracked_snapshot,
+            facts.base_tracked_snapshot_incomplete,
+            files,
+        )))
     }
 
     /// Tells the person, in this computer's thread only, where the copies of the files a
@@ -5836,9 +5790,10 @@ impl Workflows {
         self.tx(|tx| thread_note(tx, row, &text, &now).map(|_| ()))
     }
 
-    /// Stops a flow run in flight at an upgrade at a card for the person: the tests that differ
-    /// from the base are theirs to keep, or Tamma restores them. The question names the files;
-    /// events and the thread note carry fixed text only.
+    /// Stops a flow run an earlier version started at #1135's no-base card, which can only stop
+    /// the run: its tests differ from the base (or could not be compared) and nothing tells
+    /// whose they are. The question names the files; events and the thread note carry fixed
+    /// text only.
     fn devrun_pre_run_stop(
         &self,
         row: &DevRunRow,
@@ -5849,27 +5804,13 @@ impl Workflows {
         let now = self.now();
         let question = match &asked.why {
             None => format!(
-                "This run started before Tamma recorded what the tests were before a run. These test files differ from the commit the run started from: {}. They may be your own changes, or an edit an earlier step left. Keep them as yours, have Tamma restore them, or stop the run. A restore loses nothing: Tamma keeps a copy of each file first, puts back only the files the commit has, and leaves files the commit does not have as they are.",
+                "This run was started by an earlier version of Tamma, which did not record the tests as they were before the run. These test files differ from the commit the run started from: {}. They may be your own changes or an edit an earlier step left, and Tamma cannot tell which, so it changed nothing and the run can only be stopped.",
                 asked.files.join(", ")
             ),
             Some(why) => format!(
-                "This run started before Tamma recorded what the tests were before a run, and Tamma could not compare the tests with the commit the run started from: {why}. Keep the tests as they are now as yours, or stop the run."
+                "This run was started by an earlier version of Tamma, which did not record the tests as they were before the run, and Tamma could not compare the tests with the commit the run started from: {why}. The run can only be stopped."
             ),
         };
-        let mut options = vec![crate::requirements::WaitChoice::new(
-            CHOICE_KEEP_AS_MINE,
-            "Keep them as mine",
-        )];
-        if asked.why.is_none() {
-            options.push(crate::requirements::WaitChoice::new(
-                CHOICE_RESTORE_TESTS,
-                "Restore them",
-            ));
-        }
-        options.push(crate::requirements::WaitChoice::new(
-            coding::CHOICE_ABORT,
-            "Stop the run",
-        ));
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             if r.status != status::ACTIVE
@@ -5879,16 +5820,19 @@ impl Workflows {
             {
                 return Ok(None);
             }
-            let wait_id = format!("wait-unrecorded-tests-{}", crate::service::new_id());
+            let wait_id = format!("wait-no-base-{}", r.step_seq);
             r.phase = phase::HUMAN.into();
             r.waiting_for = "human".into();
             r.wait = Some(crate::requirements::ReqWait {
                 wait_id: wait_id.clone(),
                 stage_id: r.stage.clone(),
                 kind: "escalation".into(),
-                reason_code: Some(UNRECORDED_TEST_CHANGES.into()),
+                reason_code: Some(NO_BASE_COMMIT.into()),
                 question: question.clone(),
-                options,
+                options: vec![crate::requirements::WaitChoice::new(
+                    coding::CHOICE_ABORT,
+                    "Stop the run",
+                )],
                 questions: Vec::new(),
                 action_key: None,
                 assumed: false,
@@ -5902,9 +5846,9 @@ impl Workflows {
                 tx,
                 "DEVRUN.RUN.WAITING",
                 &r,
-                json!({"waitId": wait_id, "reasonCode": UNRECORDED_TEST_CHANGES, "questions": 0}),
+                json!({"waitId": wait_id, "reasonCode": NO_BASE_COMMIT, "questions": 0}),
             )?;
-            let headline = "This run started before an update of Tamma, and some tests differ from the commit it started from. Tamma will not take them as yours without asking; the card lists them.";
+            let headline = "This run was started by an earlier version of Tamma, and its tests cannot be held to what they were before it. Tamma changed nothing; the card says why. The run can only be stopped.";
             let chat_note = match r.wait.as_ref() {
                 Some(wait_ref) => crate::orc::asks::format_wait_chat_note(headline, wait_ref, false),
                 None => headline.to_owned(),
@@ -9235,16 +9179,6 @@ impl Workflows {
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if wait.reason_code.as_deref() == Some(UNRECORDED_TEST_CHANGES)
-                && (by != crate::orc::asks::PERSON
-                    || (person_message_id.is_some() && choice != coding::CHOICE_ABORT))
-            {
-                // Whose tests these are is the person's to say, on the card: no one answers it
-                // for them, and only a stop may come from chat.
-                return Err(WorkflowError::invalid(
-                    "Only the person can answer this, on the card; only a stop can be forwarded from chat.",
-                ));
-            }
             if by != crate::orc::asks::PERSON
                 && !crate::requirements::auto_answer_allowed(&wait, &choice)
             {
@@ -9405,7 +9339,6 @@ impl Workflows {
                         | coding::REVIEW_STUCK
                         | coding::ROUND_CAP_REACHED
                         | coding::RED_TESTS_EDITED
-                        | UNRECORDED_TEST_CHANGES
                         | NO_BASE_COMMIT
                 )
             );
@@ -9470,15 +9403,6 @@ impl Workflows {
             } else if reason == Some(shell::CANNOT_RUN_COMMANDS) {
                 let mut d = store::data(tx, &p.run_id)?;
                 d.facts.shell_failures.clear();
-                store::save_facts(tx, &p.run_id, &d.facts)?;
-                row.phase = phase::STEP.into();
-                row.waiting_for = "step".into();
-                row.wait = None;
-                row.pending_receipt = None;
-            } else if reason == Some(UNRECORDED_TEST_CHANGES) {
-                // The step that asked runs again and acts on the answer before anything else.
-                let mut d = store::data(tx, &p.run_id)?;
-                d.facts.pre_run_choice = Some(choice.clone());
                 store::save_facts(tx, &p.run_id, &d.facts)?;
                 row.phase = phase::STEP.into();
                 row.waiting_for = "step".into();
@@ -10050,11 +9974,14 @@ impl Workflows {
                 return Ok(());
             }
             let held = r.wait.as_ref().map(|w| w.wait_id.as_str());
-            // A stop this computer made on its own (the agent's shell refuses every command):
-            // the server still holds the step it stopped at.
+            // A stop this computer made on its own (the agent's shell refuses every command, or
+            // the run's tests cannot be held to what they were before it): the server still
+            // holds the step it stopped at.
             let local_stop = r.phase == phase::HUMAN
-                && r.wait.as_ref().and_then(|w| w.reason_code.as_deref())
-                    == Some(shell::CANNOT_RUN_COMMANDS);
+                && matches!(
+                    r.wait.as_ref().and_then(|w| w.reason_code.as_deref()),
+                    Some(shell::CANNOT_RUN_COMMANDS | NO_BASE_COMMIT)
+                );
             match (a.waiting_for.as_str(), &a.wait) {
                 ("human", Some(w)) if r.phase == phase::HUMAN && held == Some(w.wait_id.as_str()) => {
                     if r.round == a.round {
@@ -11560,15 +11487,7 @@ fn guarded_with_changes(facts: &Facts, changed: &[String]) -> Vec<String> {
     out
 }
 
-/// The card a flow run in flight at an upgrade stops at when its tests differ from the base
-/// before its pre-run baseline is recorded (`Workflows::flow_pre_run`).
-pub(crate) const UNRECORDED_TEST_CHANGES: &str = "unrecorded_test_changes";
-/// At that card: the tests as they are are the person's.
-pub(crate) const CHOICE_KEEP_AS_MINE: &str = "keep_as_mine";
-/// At that card: Tamma restores them to the base.
-pub(crate) const CHOICE_RESTORE_TESTS: &str = "restore_tests";
-
-/// What a flow run in flight at an upgrade asks the person about: the test files that differ
+/// What a flow run an earlier version started stops on: the test files that differ
 /// from the base, or why they could not be compared.
 struct UnrecordedTests {
     files: Vec<String>,
@@ -11600,8 +11519,8 @@ fn tests_differing_from_base(
 /// Why a flow run's tests cannot be compared when git cannot be run.
 const GIT_UNAVAILABLE: &str = "git is not available";
 
-/// Why a restore at the upgrade card did not go ahead: a copy of every file comes first.
-const COPY_FAILED: &str = "Tamma could not keep a copy of every file, so it restored none";
+/// Why a refused edit was not put back: a copy of every file comes first.
+const COPY_FAILED: &str = "Tamma could not keep a copy of every file, so it put none back";
 
 /// Why a flow run's tests cannot be checked when git cannot list what changed since the base.
 const RUN_CHANGES_UNKNOWN: &str = "Tamma could not list the files changed since the base commit";
@@ -11656,46 +11575,16 @@ fn flow_discovery(
     Ok(())
 }
 
-/// Records what the worktree held before a flow run's first model turn or verify, as the
-/// native path does before red: the files already changed, and a snapshot of them. The
-/// person's own uncommitted changes are then the baseline the run is held to, never an edit of
-/// the run's, and are never put back (#1153). Once per run (see `Workflows::flow_pre_run`).
-///
-/// With `pin_head` (a run that has taken no turn) a run given no base commit takes HEAD, its
-/// real starting point. `owned` are files the person said are theirs though they may match HEAD
-/// (an edit committed by an earlier version); `not_owned` are files left as they are that stay
-/// the run's to prove, never part of the baseline.
-fn record_pre_run_baseline(
-    git: Option<&tamma_git::Git>,
-    root: &Path,
-    facts: &mut Facts,
-    pin_head: bool,
-    owned: &[String],
-    not_owned: &[String],
-) {
-    if pin_head && facts.base_oid.is_none() {
-        facts.base_oid = git.and_then(|g| {
-            g.cmd(root)
-                .args(["rev-parse", "HEAD"])
-                .run()
-                .ok()
-                .filter(|o| o.code == Some(0))
-                .map(|o| o.text())
-                .filter(|s| !s.is_empty())
-        });
-    }
-    let mut dirty: Vec<(String, String)> = git
+/// Records what the worktree holds before the run's first step, as the native path does
+/// again before red: the files already changed, and a snapshot of them. The person's own
+/// uncommitted changes are then the baseline the run is held to, never an edit of the run's,
+/// and are never put back (#1153). Taken when the run starts; a flow run an earlier version
+/// started takes it at its first step when no test differs from the base
+/// (`Workflows::flow_pre_run`).
+fn record_pre_run_baseline(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Facts) {
+    facts.dirty_before = git
         .map(|g| trusted::dirty_files(g, root))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(p, _)| !not_owned.contains(p))
-        .collect();
-    for p in owned {
-        if !dirty.iter().any(|(d, _)| d == p) {
-            dirty.push((p.clone(), current_hash(root, p)));
-        }
-    }
-    facts.dirty_before = dirty;
+        .unwrap_or_default();
     let paths: Vec<String> = facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
     if let Some(g) = git {
         if !paths.is_empty() {
@@ -11705,6 +11594,24 @@ fn record_pre_run_baseline(
         }
     }
     facts.pre_run_recorded = true;
+}
+
+/// `files` less red's guarded tests when they are as the native path accepted them: red's own
+/// record, or a change red_review or the person approved (`approved_red_changes`). Such a file
+/// is no edit for a later check of the tests against the base to refuse.
+fn drop_accepted_red_files(root: &Path, facts: &Facts, files: Vec<String>) -> Vec<String> {
+    let accepted = red_hash(root, facts).is_some_and(|now| {
+        facts.red_tests_sha256.as_deref() == Some(now.as_str())
+            || facts.held_red_sha256.as_deref() == Some(now.as_str())
+            || facts.approved_red_changes.iter().any(|a| a.sha256 == now)
+    });
+    if !accepted {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|p| !facts.guarded_test_files.contains(p))
+        .collect()
 }
 
 /// A file's hash as [`trusted::dirty_files`] records it: the sha256 of its bytes, or `deleted`.

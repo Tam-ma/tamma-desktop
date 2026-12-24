@@ -2209,8 +2209,6 @@ const DEVRUNS_CHOICES: &[&str] = &[
     "tech_debt_fix_next",
     "restore_red_tests",
     "approve_red_edit",
-    "keep_as_mine",
-    "restore_tests",
     "back_to_coding",
     "approve",
     "skip",

@@ -1109,20 +1109,13 @@ fn target(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for id in runs.iter().filter(|id| picks(id)) {
         let row = crate::devruns::store::load(conn, id)?;
-        // A broken agent shell is the person's to check before trying again, and whose tests
-        // a run in flight at an upgrade holds is the person's to say (each only answerable via
-        // a verified person chat reply or the card).
+        // A broken agent shell is the person's to check before trying again (only answerable
+        // via a verified person chat reply or the card).
         if let Some(wait) = row.wait.as_ref().filter(|w| {
             row.phase == crate::requirements::store::phase::HUMAN
                 && row.waiting_for == "human"
                 && (allow_shell_stop
-                    || !matches!(
-                        w.reason_code.as_deref(),
-                        Some(
-                            crate::devruns::shell::CANNOT_RUN_COMMANDS
-                                | crate::devruns::driver::UNRECORDED_TEST_CHANGES
-                        )
-                    ))
+                    || w.reason_code.as_deref() != Some(crate::devruns::shell::CANNOT_RUN_COMMANDS))
         }) {
             return Ok(Some(Target::Devrun(id.clone(), wait.wait_id.clone())));
         }

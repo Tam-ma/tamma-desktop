@@ -134,7 +134,7 @@
     if (wait) {
       const reason = wait.reasonCode;
       if (reason === "not_reproduced" || reason === "no_root_cause") return i18n.t(`devruns.status.${reason}` as MessageKey);
-      if (reason === "repeating" || reason === "cannot_run_commands" || reason === "missing_tool" || reason === "unrecorded_test_changes") return i18n.t(`devruns.status.${reason}` as MessageKey, { name });
+      if (reason === "repeating" || reason === "cannot_run_commands" || reason === "missing_tool") return i18n.t(`devruns.status.${reason}` as MessageKey, { name });
       return i18n.t("devruns.status.questions", { name });
     }
     return i18n.t("devruns.status.working", { name, stage: stageName(run.stage) });
@@ -194,8 +194,6 @@
     tech_debt_fix_next: "devruns.choice.tech_debt_fix_next",
     restore_red_tests: "devruns.choice.restore_red_tests",
     approve_red_edit: "devruns.choice.approve_red_edit",
-    keep_as_mine: "devruns.choice.keep_as_mine",
-    restore_tests: "devruns.choice.restore_tests",
     back_to_coding: "devruns.choice.back_to_coding",
     approve: "devruns.choice.approve",
     skip: "devruns.choice.skip",

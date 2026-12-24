@@ -203,6 +203,12 @@ pub(crate) fn existing_tests_floor(
     if check.tracked_test_files.is_empty() {
         return Ok(None);
     }
+    // A file could not be recorded when the run started, and it may be any of the tests: they
+    // cannot be told from what they were, so the check cannot run (#1158 review 3). It never
+    // falls back to skipping them.
+    if check.base_tracked_snapshot_incomplete {
+        return Err(SNAPSHOT_INCOMPLETE.into());
+    }
     let edits = tracked_guard::find_base_tracked_edits(
         check.git,
         check.root,
@@ -236,6 +242,11 @@ fn existing_tests_outcome(check: &FloorCheck<'_>) -> Option<FloorOutcome> {
         Err(reason) => Some(FloorOutcome::Unavailable { reason }),
     }
 }
+
+/// Why the existing tests cannot be checked: a file could not be recorded when the run
+/// started.
+const SNAPSHOT_INCOMPLETE: &str =
+    "the record of the files before the run is incomplete, so the tests cannot be compared";
 
 /// Parameters for [`enforce_post_turn_floors`].
 #[derive(Debug)]
@@ -455,6 +466,52 @@ mod tests {
         assert!(cache.covers("fp-1", &["test".into(), "lint".into()]));
         assert!(!cache.covers("fp-1", &["test".into(), "build".into()]));
         assert!(!cache.covers("fp-2", &["test".into()]));
+    }
+
+    /// #1158 review 3: a record of the files before the run that could not be completed (a
+    /// file of the person's could not be read) never turns the check of the existing tests
+    /// off: a weakened test it does not hold cannot be told from the base, so the check cannot
+    /// run, and the step fails as `floor_unavailable`.
+    #[test]
+    fn an_incomplete_record_never_turns_the_existing_test_check_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = tamma_git::Git::system().unwrap();
+        let run = |args: &[&str]| {
+            let out = git.cmd(root).args(args).run().unwrap();
+            assert_eq!(out.code, Some(0), "git {args:?}");
+            out.text()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::create_dir_all(root.join("test")).unwrap();
+        let test = vec!["test/app.test.js".to_owned()];
+        std::fs::write(
+            root.join(&test[0]),
+            "test('add', () => {\n  expect(add(1, 2)).toBe(3);\n});\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        let base = run(&["rev-parse", "HEAD"]);
+        std::fs::write(root.join(&test[0]), "test('add', () => {});\n").unwrap();
+        let check = |incomplete: bool| FloorCheck {
+            git: Some(&git),
+            root,
+            base_ref: base.trim(),
+            dirty_before: &[],
+            before_fp: None,
+            after_fp: None,
+            read_only: false,
+            tracked_test_files: &test,
+            base_tracked_snapshot: &[],
+            base_tracked_snapshot_incomplete: incomplete,
+            run_changes: &[],
+        };
+        assert!(existing_tests_floor(&check(true)).is_err());
+        let complete = existing_tests_floor(&check(false)).unwrap();
+        assert_eq!(complete.map(|e| e.files), Some(test.clone()));
     }
 
     #[test]
