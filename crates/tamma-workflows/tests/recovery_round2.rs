@@ -83,8 +83,16 @@ impl RequirementsBackend for Directory {
     fn start(&self, id: &str, ctx: &RunContext, now: i64) -> Result<Advance> {
         self.0.start(id, ctx, now)
     }
-    fn next_step(&self, t: &str, seq: u32, s: &str, r: &ReqReceipt, n: i64) -> Result<Advance> {
-        self.0.next_step(t, seq, s, r, n)
+    fn next_step(
+        &self,
+        run: &str,
+        t: &str,
+        seq: u32,
+        s: &str,
+        r: &ReqReceipt,
+        n: i64,
+    ) -> Result<Advance> {
+        self.0.next_step(run, t, seq, s, r, n)
     }
     fn cancel(&self, t: &str) -> Result<Advance> {
         self.0.cancel(t)
@@ -417,7 +425,7 @@ fn unreadable_local_checkpoints_report_a_store_error_for_every_incoming_operatio
     let expected = tamma_core::ErrorCode::Internal;
     for error in [
         requirements
-            .next_step(token, 1, "assess", &ReqReceipt::succeeded(), 0)
+            .next_step("run", token, 1, "assess", &ReqReceipt::succeeded(), 0)
             .unwrap_err(),
         requirements
             .respond("req-1", token, "wait", "answer", None, 0)

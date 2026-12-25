@@ -160,6 +160,9 @@ pub struct StageInputs {
     pub seeds: Vec<String>,
     /// The points an earlier question round of this run was given to ask.
     pub asked_points: Vec<String>,
+    /// The backend takes what settled the open points when nothing is asked
+    /// ([`super::RequirementsBackend::settles_ask`]; `ask` only).
+    pub settles_ask: bool,
     /// The points and questions known when the person skipped the questions: those, and only
     /// those, are Tamma's to decide for it.
     pub skipped_points: Vec<String>,
@@ -212,8 +215,9 @@ pub const SETTLED_IN_CHAT: &str = "settled_in_chat";
 
 /// Why a document rests on assumptions when Tamma answered a round of this run's questions
 /// itself and the person's settings still let it: the points found after that are Tamma's to
-/// decide and to list, with no further round. The approval stays the person's.
-pub const LEFT_TO_TAMMA: &str = "left_to_tamma";
+/// decide and to list, with no further round. The approval stays the person's. Not the server's
+/// `left_to_tamma` ([`SETTLED_LEFT_TO_TAMMA`]), which is about the points the person left alone.
+pub const LEFT_TO_TAMMA: &str = "answered_by_tamma";
 
 /// Whether the person themselves gave the open points to Tamma: they skipped the questions, or
 /// settled them in chat.
@@ -1086,6 +1090,10 @@ fn read_ask(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOutpu
             .map(|text| (text, Vec::new()))
             .collect();
     }
+    let mut settled_by = None;
+    if inp.settles_ask {
+        (raw, settled_by) = ask_outcome(inp, raw);
+    }
     let mut sent = Vec::new();
     for (text, options) in raw {
         // Kept whole: an answer settles the point only when the two texts are the same.
@@ -1125,12 +1133,82 @@ fn read_ask(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOutpu
     }
     let mut out = StageOutput::of(ReqReceipt {
         questions: sent,
+        settled_by: settled_by.map(str::to_owned),
         ..ReqReceipt::succeeded()
     });
     out.local_questions = local;
     // More points than one round holds: the ones past it were not asked.
     out.asked_points = points.into_iter().take(MAX_QUESTIONS).collect();
     out
+}
+
+/// `settled_by`: the person's own answers cover every open point.
+pub const SETTLED_BY_ANSWERS: &str = "answers";
+/// `settled_by`: the person left at least one of the open points to Tamma, by saying so or by
+/// answering the round without it, and their own answers cover the rest.
+pub const SETTLED_LEFT_TO_TAMMA: &str = "left_to_tamma";
+
+/// What an `ask` step reports to a server that wants to know why nothing is asked: the
+/// questions (text, options), and with none, what settled the open points.
+///
+/// A question the person already answered or skipped, in the same words, is left out. When
+/// nothing is left to ask, a point counts as settled only as a question's own text that the
+/// person answered or skipped. Any other point is asked in its own words. With no point known,
+/// nothing is claimed.
+#[allow(clippy::type_complexity)]
+fn ask_outcome(
+    inp: &StageInputs,
+    raw: Vec<(String, Vec<String>)>,
+) -> (Vec<(String, Vec<String>)>, Option<&'static str>) {
+    let same = |text: &str| {
+        let key = policy::question_key(text);
+        inp.asked
+            .iter()
+            .filter(move |q| policy::question_key(&q.text) == key)
+    };
+    let answer = |text: &str| same(text).find_map(|q| rests_on(inp, &q.id).map(|(_, a)| a));
+    let skipped = |text: &str| {
+        is_same_as_any(text, &inp.skipped_points) || same(text).any(|q| skipped_question(inp, q))
+    };
+    let questions: Vec<(String, Vec<String>)> = raw
+        .into_iter()
+        .filter(|(text, _)| !text.trim().is_empty() && answer(text).is_none() && !skipped(text))
+        .collect();
+    if !questions.is_empty() || inp.seeds.is_empty() {
+        return (questions, None);
+    }
+    let mut left = false;
+    let mut open = Vec::new();
+    for point in &inp.seeds {
+        if let Some(a) = answer(point) {
+            left |= crate::asked::defers(&a);
+        } else if skipped(point) {
+            left = true;
+        } else {
+            open.push((point.clone(), Vec::new()));
+        }
+    }
+    if !open.is_empty() {
+        return (open, None);
+    }
+    let by = if left {
+        SETTLED_LEFT_TO_TAMMA
+    } else {
+        SETTLED_BY_ANSWERS
+    };
+    (Vec::new(), Some(by))
+}
+
+/// Whether the person answered the round of `q` on the card and left `q` itself blank, and
+/// nobody else answered it.
+fn skipped_question(inp: &StageInputs, q: &ReqQuestion) -> bool {
+    !answered_question(inp, q)
+        && inp.answers.iter().any(|r| {
+            r.by_person()
+                && !r.passed_on
+                && !r.answers.is_empty()
+                && q.id.starts_with(&format!("r{}q", r.round))
+        })
 }
 
 /// Whether the point is a question already asked, in its own words ([`policy::question_key`]:
@@ -1417,7 +1495,7 @@ pub fn open_points(document: &str) -> Vec<String> {
     for a in section("## Assumptions") {
         // Only the decision says whether it is still open; the question and answer it quotes
         // ([`linked_assumption`]) are the person's words and never make it open.
-        let decision = a.split_once(RESTS_ON).map_or(a.as_str(), |(d, _)| d);
+        let decision = before_quote(&a).unwrap_or(a.as_str());
         let lower = decision.to_lowercase();
         if (STILL_OPEN.iter().any(|m| lower.contains(m)) || defers(decision)) && !out.contains(&a) {
             out.push(a);
@@ -1836,8 +1914,8 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // says it leaves out: the scan reads each line the engine quoted in only up to the quote.
     let scanned: String = document
         .lines()
-        .map(|l| match l.split_once(RESTS_ON) {
-            Some((d, _))
+        .map(|l| match before_quote(l) {
+            Some(d)
                 if quoted
                     .iter()
                     .any(|q| l.strip_prefix("- ") == Some(q.as_str())) =>
@@ -1991,26 +2069,49 @@ const QUOTE_MAX: usize = 300;
 /// What [`linked_assumption`] puts between Tamma's decision and the question it rests on.
 const RESTS_ON: &str = " (Tamma's decision, resting on the person's answer to \"";
 
+/// The same for an answer that left the choice to Tamma ("no preference", "I don't know"): the
+/// decision is Tamma's own, and is never said to rest on that answer.
+const OWN_CHOICE: &str = " (Tamma's own choice, not the person's: asked \"";
+
+/// The decision of a line [`linked_assumption`] wrote, up to the question it quotes; `None` for
+/// a line with no quote.
+fn before_quote(line: &str) -> Option<&str> {
+    [RESTS_ON, OWN_CHOICE]
+        .iter()
+        .filter_map(|mark| line.find(mark))
+        .min()
+        .map(|at| &line[..at])
+}
+
 /// The assumption Tamma's decision `decision` (its document line) becomes when it rests on the
 /// person's answer to a question: with the question and answer it rests on, all on one line and
 /// the quotes clipped, so none can start a section of the document nor make it too long.
 fn linked_assumption(decision: &str, question: &str, answer: &str) -> String {
     let one_line = |t: &str| unmarked(&t.split_whitespace().collect::<Vec<_>>().join(" "));
+    let (mark, then) = if crate::asked::defers(answer) {
+        (OWN_CHOICE, "\", they answered \"")
+    } else {
+        (RESTS_ON, "\": \"")
+    };
     format!(
-        "{}{RESTS_ON}{}\": \"{}\")",
+        "{}{mark}{}{then}{}\")",
         one_line(decision),
         one_line(&clip(question, QUOTE_MAX)),
         one_line(&clip(answer, QUOTE_MAX))
     )
 }
 
-/// `text` with no [`RESTS_ON`] of its own (the writer's, the person's or a question's words):
+/// `text` with no [`RESTS_ON`] or [`OWN_CHOICE`] of its own (the writer's, the person's or a question's words):
 /// only [`linked_assumption`] writes it, so what follows it is always the quote it starts
 /// (#1109 re-review 4).
 fn unmarked(text: &str) -> String {
     text.replace(
         RESTS_ON,
         " (Tamma's decision resting on the person's answer to \"",
+    )
+    .replace(
+        OWN_CHOICE,
+        " (Tamma's own choice not the person's: asked \"",
     )
 }
 
@@ -2794,7 +2895,7 @@ mod open_point_regression {
         let doc = out.document.expect("case=moved");
         assert!(open_points(&doc).is_empty(), "case=moved");
         assert!(
-            doc.contains(&format!("{PURGE}: Bookings are kept{RESTS_ON}")),
+            doc.contains(&format!("{PURGE}: Bookings are kept{OWN_CHOICE}")),
             "case=moved"
         );
         // Listed with no decision: sent back once, told to keep it listed.
@@ -2897,22 +2998,71 @@ mod open_point_regression {
     /// it cannot hide that a point is still open behind one.
     #[test]
     fn a_writers_marker_never_hides_that_an_assumption_is_still_open() {
-        let line = format!("Rooms: every room{RESTS_ON}x\": \"y\") needs the person");
-        let reply = serde_json::json!({
-            "criteria": [{"id": "AC-1", "statement": "Bookings can cross midnight."}],
-            "assumptions": [line],
-            "openPoints": [],
-        });
-        let out = read_write(&linked_inputs("Allow them"), &reply);
-        assert_eq!(out.retry_code, None);
-        let doc = out.document.expect("a document");
-        assert!(!doc.contains(RESTS_ON), "case=unmarked");
-        assert!(
-            open_points(&doc)
-                .iter()
-                .any(|p| p.contains("needs the person")),
-            "case=still_open"
-        );
+        for mark in [RESTS_ON, OWN_CHOICE] {
+            let line = format!("Rooms: every room{mark}x\": \"y\") needs the person");
+            let reply = serde_json::json!({
+                "criteria": [{"id": "AC-1", "statement": "Bookings can cross midnight."}],
+                "assumptions": [line],
+                "openPoints": [],
+            });
+            let out = read_write(&linked_inputs("Allow them"), &reply);
+            assert_eq!(out.retry_code, None);
+            let doc = out.document.expect("a document");
+            assert!(!doc.contains(mark), "case=unmarked {mark}");
+            assert!(
+                open_points(&doc)
+                    .iter()
+                    .any(|p| p.contains("needs the person")),
+                "case=still_open {mark}"
+            );
+        }
+    }
+
+    /// An answer that leaves the choice to Tamma ("I don't know" too) decides nothing: the
+    /// document states the point as Tamma's own choice, never as resting on that answer, and
+    /// the approval stays with the person. The words quoted after it never make it open.
+    #[test]
+    fn a_choice_left_to_tamma_is_shown_as_tammas_own() {
+        let decided = serde_json::json!({"about": PURGE, "chose": "Bookings are kept",
+            "keeps_existing": true, "why": "Nothing asks to purge them", "ask_id": "r1q1"});
+        for (answer, own) in [
+            ("I don't know", true),
+            ("I don’t know, ask the person who runs it", true),
+            ("No preference", true),
+            ("You decide", true),
+            ("Keep them", false),
+        ] {
+            let reply = linked_reply(Some(decided.clone()));
+            let out = read_write(&linked_inputs(answer), &reply);
+            let doc = out.document.expect(answer);
+            let line = doc
+                .lines()
+                .find(|l| l.contains(&format!("{PURGE}: Bookings are kept")))
+                .expect(answer);
+            assert_eq!(line.contains(OWN_CHOICE), own, "{answer}: {line}");
+            assert_eq!(line.contains(RESTS_ON), !own, "{answer}: {line}");
+            assert!(line.contains(answer), "{answer}: {line}");
+            assert!(
+                !open_points(&doc).iter().any(|p| p.contains(PURGE)),
+                "{answer}: {doc}"
+            );
+            let held: Vec<_> = out
+                .assumptions
+                .expect(answer)
+                .into_iter()
+                .map(|e| {
+                    super::super::assumed::Assumed::of_entry(
+                        e,
+                        "tamma",
+                        super::super::assumed::DOCUMENT,
+                    )
+                })
+                .collect();
+            assert!(
+                super::super::assumed::hold_for_person(&held, true),
+                "{answer}"
+            );
+        }
     }
 
     /// #1109 re-review D: the question and answer an assumption quotes are one line each and

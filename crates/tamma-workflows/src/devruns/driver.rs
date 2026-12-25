@@ -5832,6 +5832,7 @@ impl Workflows {
                 action_key: None,
                 assumed: false,
                 assumption_reason: None,
+                person_only: false,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -5903,6 +5904,7 @@ impl Workflows {
                 action_key: None,
                 assumed: false,
                 assumption_reason: None,
+                person_only: false,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -6033,6 +6035,7 @@ impl Workflows {
                 action_key: None,
                 assumed: false,
                 assumption_reason: None,
+                person_only: false,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -6131,6 +6134,7 @@ impl Workflows {
                 action_key: None,
                 assumed: false,
                 assumption_reason: None,
+                person_only: false,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -13140,6 +13144,7 @@ mod tests {
             action_key: None,
             assumed: false,
             assumption_reason: None,
+            person_only: false,
             expires_at_ms: None,
         }
     }

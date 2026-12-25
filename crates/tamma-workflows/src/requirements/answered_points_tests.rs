@@ -510,3 +510,123 @@ fn a_blank_question_stays_open() {
     assert!(asked.contains(PAST), "{asked}");
     assert!(!asked.contains(&format!("Open point: {own}")), "{asked}");
 }
+
+/// The point's own text is the question the person answered with `answer` (`None`: left blank).
+fn asked_and(answers: &[Option<&str>], by: &str) -> StageInputs {
+    let asked: Vec<ReqQuestion> = (1..=answers.len())
+        .map(|n| ReqQuestion {
+            id: format!("r1q{n}"),
+            text: format!("Point {n}?"),
+            options: vec![],
+        })
+        .collect();
+    let given = |by: &str, keep: &dyn Fn(usize) -> bool| AnswerRound {
+        round: 1,
+        answers: answers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep(*i))
+            .filter_map(|(i, a)| {
+                Some(Answer {
+                    question_id: format!("r1q{}", i + 1),
+                    answer: (*a)?.to_owned(),
+                })
+            })
+            .collect(),
+        by: Some(by.to_owned()),
+        ..AnswerRound::default()
+    };
+    // The first answer is always the person's; the others are `by`'s.
+    let mut rounds = vec![given(crate::orc::asks::PERSON, &|i| i == 0)];
+    rounds.push(given(by, &|i| i > 0));
+    StageInputs {
+        seeds: asked.iter().map(|q| q.text.clone()).collect(),
+        asked,
+        answers: rounds,
+        round: 1,
+        settles_ask: true,
+        ..StageInputs::default()
+    }
+}
+
+fn ask(inp: &StageInputs, questions: Value) -> (Vec<String>, Option<String>) {
+    let reply = json!({"phase": "questions", "questions": questions});
+    let out = read_reply(policy::ASK, inp, Ok(reply.to_string()));
+    (
+        out.local_questions.into_iter().map(|q| q.text).collect(),
+        out.receipt.settled_by,
+    )
+}
+
+/// What an `ask` step with nothing to ask says settled the points: only the person's own word.
+#[test]
+fn an_ask_step_says_what_settled_the_points_only_from_the_persons_answers() {
+    const PERSON: &str = crate::orc::asks::PERSON;
+    let left = "No preference. Use your judgment.";
+    for (case, answers, by, asked, settled) in [
+        (
+            "answers",
+            vec![Some("CSV"), Some("Admins")],
+            PERSON,
+            vec![],
+            Some("answers"),
+        ),
+        (
+            "left",
+            vec![Some(left), Some(left)],
+            PERSON,
+            vec![],
+            Some("left_to_tamma"),
+        ),
+        (
+            "mixed",
+            vec![Some("CSV"), Some(left)],
+            PERSON,
+            vec![],
+            Some("left_to_tamma"),
+        ),
+        (
+            "skipped",
+            vec![Some("CSV"), None],
+            PERSON,
+            vec![],
+            Some("left_to_tamma"),
+        ),
+        (
+            "orchestrator",
+            vec![Some("CSV"), Some("Admins")],
+            crate::orc::asks::BY,
+            vec!["Point 2?"],
+            None,
+        ),
+    ] {
+        let inp = asked_and(&answers, by);
+        let (questions, by) = ask(&inp, json!([]));
+        assert_eq!(questions, asked, "{case}");
+        assert_eq!(by.as_deref(), settled, "{case}");
+        // A question already answered, repeated by the model, changes nothing.
+        let (questions, by) = ask(&inp, json!(["point 1"]));
+        assert_eq!(questions, asked, "{case}");
+        assert_eq!(by.as_deref(), settled, "{case}");
+        // A server that does not take it is told nothing.
+        let mut old = inp.clone();
+        old.settles_ask = false;
+        assert_eq!(ask(&old, json!([])), (vec![], None), "{case}");
+    }
+}
+
+/// One doubtful point: it is asked in its own words, and nothing is claimed.
+#[test]
+fn a_doubtful_point_is_asked_in_its_own_words() {
+    let mut inp = asked_and(&[Some("CSV"), Some("Admins")], crate::orc::asks::PERSON);
+    inp.seeds.push(PAST.into());
+    assert_eq!(ask(&inp, json!([])), (vec![PAST.to_owned()], None));
+    // The model's own new question goes as it is.
+    assert_eq!(
+        ask(&inp, json!(["Which locale?", "Point 2?"])),
+        (vec!["Which locale?".to_owned()], None)
+    );
+    // No point is known (a restart before the assessment's were kept): nothing is claimed.
+    inp.seeds.clear();
+    assert_eq!(ask(&inp, json!([])), (vec![], None));
+}

@@ -735,7 +735,7 @@ fn undeferred(sentence: &str) -> Option<String> {
 }
 
 /// A clause that leaves the decision open instead of asking for something.
-fn defers(sentence: &str) -> bool {
+pub(crate) fn defers(sentence: &str) -> bool {
     let s = sentence.to_lowercase().replace('’', "'");
     const DEFERS: &[&str] = &[
         "i don't know",

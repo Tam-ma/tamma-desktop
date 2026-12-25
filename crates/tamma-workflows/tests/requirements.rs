@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,8 @@ use tamma_workflows::ports::{
 };
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::requirements::{
-    policy, ActiveRun, Advance, ReqDecision, ReqReceipt, RequirementsBackend, RunContext,
+    policy, ActiveRun, Advance, ReqDecision, ReqQuestion, ReqReceipt, RequirementsBackend,
+    RunContext,
 };
 use tamma_workflows::{Result, WorkflowError, WorkflowEvent, Workflows};
 
@@ -181,7 +182,40 @@ struct FakeBrain {
     reads: Mutex<HashMap<String, Vec<String>>>,
     /// The server flow's own round limit (0: none); the app has none (#1232).
     round_limit: AtomicU32,
+    /// The server takes `settled_by` on an `ask` receipt, and asks again when one brings
+    /// neither a question nor that word (`requirements_settled_by`).
+    settles_ask: AtomicBool,
+    /// The run is on a flow version from before `settled_by`: whatever the gateway lists, the
+    /// field changes nothing.
+    ignores_settled: AtomicBool,
+    /// The server gives the same wait back for an answer that is not the person's.
+    keeps_for_person: AtomicBool,
+    /// Question waits come with an empty question list.
+    drop_questions: AtomicBool,
+    /// The gateway's header no longer lists `requirements_settled_by`.
+    header_off: AtomicBool,
+    /// The gateway was rolled back: it refuses a receipt with `settled_by`, and that answer has
+    /// no header. The run's own flow stays as it is.
+    rolled_back: AtomicBool,
+    /// The next receipt with `settled_by` is taken, and its answer never arrives.
+    lose_settled: AtomicBool,
+    /// The answers kept for a repeated receipt, by run and step, are gone.
+    answers_gone: AtomicBool,
+    /// The receipt taken for each run and step, with its answer.
+    taken: Mutex<HashMap<(String, u32), (ReqReceipt, Advance)>>,
+    /// Runs whose last `ask` brought neither a question nor `settled_by`.
+    asked_again: Mutex<HashSet<String>>,
+    /// How many tokens each run got beyond its first: a wait given back brings a new one.
+    turned: Mutex<HashMap<String, u32>>,
 }
+
+/// The run a token of [`FakeBrain`] belongs to (`srv-1#2` is the second token of `srv-1`).
+fn run_of_token(token: &str) -> &str {
+    token.split('#').next().unwrap()
+}
+
+/// The server's own question when a run is still open and nothing names what about (engine 25).
+const GENERAL_QUESTION: &str = "Something about this request is still open. What should Tamma know before it writes the requirements?";
 
 impl FakeBrain {
     fn new() -> Arc<FakeBrain> {
@@ -202,9 +236,17 @@ impl FakeBrain {
             if self.no_deadline.load(Ordering::SeqCst) {
                 w.expires_at_ms = None;
             }
+            if w.stage_id == policy::ASK && self.drop_questions.load(Ordering::SeqCst) {
+                w.questions.clear();
+            }
             let marks = self.marks.lock().unwrap();
+            let unsettled = w.reason_code.as_deref() == Some("questions_unsettled");
             for o in &mut w.options {
-                o.orchestrator = marks.contains(&o.id.as_str());
+                o.orchestrator = if unsettled {
+                    o.id == "escalate"
+                } else {
+                    marks.contains(&o.id.as_str())
+                };
             }
         }
         if let ReqDecision::Execute {
@@ -232,15 +274,33 @@ impl FakeBrain {
         let ctx = runs.get(id).map(|(_, c)| c.clone()).unwrap();
         runs.insert(id.into(), (state, ctx));
         Advance {
-            token: id.into(),
+            token: self.current(id),
             decision,
             remote_run_id: Some(id.into()),
         }
     }
 
-    fn state(&self, id: &str) -> policy::State {
-        self.runs.lock().unwrap()[id].0.clone()
+    fn state(&self, token: &str) -> policy::State {
+        self.runs.lock().unwrap()[run_of_token(token)].0.clone()
     }
+
+    /// The latest token of run `id`.
+    fn current(&self, id: &str) -> String {
+        match self.turned.lock().unwrap().get(id) {
+            Some(n) => format!("{id}#{}", n + 1),
+            None => id.to_owned(),
+        }
+    }
+
+    /// Every answer or receipt must bring the latest token the run got.
+    fn check_token(&self, token: &str) {
+        assert_eq!(token, self.current(run_of_token(token)), "an old token");
+    }
+}
+
+/// A refusal of the server with a stable code.
+fn refused(code: &str) -> WorkflowError {
+    WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, code, "Refused.")
 }
 
 impl RequirementsBackend for FakeBrain {
@@ -275,8 +335,22 @@ impl RequirementsBackend for FakeBrain {
         Ok(self.advance(&id, state))
     }
 
+    fn settles_ask(&self) -> bool {
+        self.settles_ask.load(Ordering::SeqCst) && !self.header_off.load(Ordering::SeqCst)
+    }
+
+    fn resume(&self, _run_id: &str, token: &str) -> Result<Advance> {
+        self.record(json!({"resume": token}))?;
+        let state = self.state(token);
+        if state.is_terminal() {
+            return Ok(self.advance(run_of_token(token), state));
+        }
+        Err(refused("TAMMA_AI.STALE_STEP"))
+    }
+
     fn next_step(
         &self,
+        _run_id: &str,
         token: &str,
         step_seq: u32,
         stage_id: &str,
@@ -284,6 +358,23 @@ impl RequirementsBackend for FakeBrain {
         now_ms: i64,
     ) -> Result<Advance> {
         self.record(json!({"next_step": token, "step_seq": step_seq, "stage_id": stage_id, "receipt": receipt}))?;
+        if receipt.settled_by.is_some() && self.rolled_back.load(Ordering::SeqCst) {
+            self.header_off.store(true, Ordering::SeqCst);
+            return Err(refused(tamma_workflows::requirements::SETTLED_BY_REFUSED));
+        }
+        let step = (run_of_token(token).to_owned(), step_seq);
+        if let Some((first, answer)) = self.taken.lock().unwrap().get(&step) {
+            if self.answers_gone.load(Ordering::SeqCst) {
+                return Err(refused("TAMMA_AI.STALE_STEP"));
+            }
+            if first != receipt {
+                return Err(refused(tamma_workflows::requirements::OTHER_RECEIPT_TAKEN));
+            }
+            return Ok(answer.clone());
+        }
+        self.check_token(token);
+        let sent = receipt.clone();
+        let token = run_of_token(token);
         let state = self.state(token);
         if state.stage != stage_id || state.steps + 1 != step_seq || state.pending.is_some() {
             return Ok(self.advance(token, state));
@@ -295,7 +386,68 @@ impl RequirementsBackend for FakeBrain {
         if stage_id == policy::ASSESS {
             receipt.new_questions = (limit > 0 && state.rounds >= limit).then_some(false);
         }
-        Ok(self.advance(token, state.advance(&receipt, now_ms)))
+        let settles = self.settles_ask.load(Ordering::SeqCst);
+        assert!(
+            receipt.settled_by.is_none() || settles,
+            "a server that does not take settled_by refuses the receipt"
+        );
+        let settles = settles && !self.ignores_settled.load(Ordering::SeqCst);
+        // Without a round limit the server asks whenever the assessment is unclear.
+        if settles
+            && matches!(
+                receipt.verdict,
+                Some(
+                    tamma_workflows::requirements::Verdict::Clarify
+                        | tamma_workflows::requirements::Verdict::Escalate
+                )
+            )
+        {
+            receipt.new_questions = Some(true);
+        }
+        let mut next = state.advance(&receipt, now_ms);
+        if settles && receipt.settled_by.as_deref() == Some("answers") && !state.assumed {
+            next.assumed = false;
+            next.assumption_reason = None;
+        }
+        if settles
+            && receipt.settled_by.as_deref() == Some("left_to_tamma")
+            && next.stage == policy::WRITE
+            && !state.assumed
+        {
+            next.assumption_reason = Some("left_to_tamma".into());
+        }
+        let silent = settles
+            && stage_id == policy::ASK
+            && next.stage == policy::WRITE
+            && receipt.settled_by.is_none();
+        if !silent {
+            self.asked_again.lock().unwrap().remove(token);
+        } else if self.asked_again.lock().unwrap().insert(token.into()) {
+            next = policy::State {
+                steps: state.steps + 1,
+                ..state
+            };
+        } else {
+            // The second one in a row: the person gets the server's own question.
+            self.asked_again.lock().unwrap().remove(token);
+            receipt.questions = vec![ReqQuestion {
+                id: format!("r{}q1", state.rounds + 1),
+                text: GENERAL_QUESTION.into(),
+                options: Vec::new(),
+            }];
+            next = state.advance(&receipt, now_ms);
+            next.pending.as_mut().unwrap().reason_code = "questions_unsettled".into();
+        }
+        let answer = self.advance(token, next);
+        let settled = sent.settled_by.is_some();
+        self.taken
+            .lock()
+            .unwrap()
+            .insert(step, (sent, answer.clone()));
+        if settled && self.lose_settled.swap(false, Ordering::SeqCst) {
+            return Err(refused("TAMMA_AI.UNREACHABLE"));
+        }
+        Ok(answer)
     }
 
     fn respond(
@@ -308,8 +460,22 @@ impl RequirementsBackend for FakeBrain {
         _: i64,
     ) -> Result<Advance> {
         self.record(json!({"respond": token, "run_id": run_id, "wait_id": wait_id, "choice": choice, "answered_by": answered_by}))?;
+        self.check_token(token);
+        let token = run_of_token(token);
         let state = self.state(token);
         match &state.pending {
+            Some(w)
+                if w.wait_id == wait_id
+                    && answered_by != Some("person")
+                    && (w.reason_code == "questions_unsettled"
+                        || self.keeps_for_person.load(Ordering::SeqCst)) =>
+            {
+                if w.reason_code == "questions_unsettled" && choice != "escalate" {
+                    return Err(refused("approval_requires_user"));
+                }
+                *self.turned.lock().unwrap().entry(token.into()).or_default() += 1;
+                Ok(self.advance(token, state))
+            }
             Some(w) if w.wait_id == wait_id => {
                 let next = state.apply_human_by(Some(choice), answered_by);
                 Ok(self.advance(token, next))
@@ -326,7 +492,7 @@ impl RequirementsBackend for FakeBrain {
             go.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         }
         let state = self.state(token).cancel();
-        Ok(self.advance(token, state))
+        Ok(self.advance(run_of_token(token), state))
     }
 
     fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
@@ -1441,8 +1607,8 @@ fn a_point_worded_as_before_is_not_asked_twice_and_stays_open_in_the_document() 
 
 /// #1109 re-review (Fable, blocker 1): the last assessment is still vague, and
 /// its point is the question the person already answered ("use your judgment"). The
-/// person is not asked it again: Tamma's decision, resting on their answer, stands in the
-/// document, whether the writer moved the point to assumptions or kept it listed with
+/// person is not asked it again: Tamma's own choice, with the answer that left it open,
+/// stands in the document, whether the writer moved the point to assumptions or kept it listed with
 /// its decision, as the send-back asks.
 #[test]
 fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
@@ -1488,7 +1654,9 @@ fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
             "case={case}: not asked again"
         );
         assert!(
-            doc.contains("Admins and accountants may export (Tamma's decision, resting on the person's answer to"),
+            doc.contains(
+                "Admins and accountants may export (Tamma's own choice, not the person's: asked"
+            ),
             "case={case}"
         );
         let writes = model.stages().iter().filter(|s| *s == "write").count();
@@ -1911,6 +2079,516 @@ fn a_point_the_model_keeps_raising_is_asked_at_most_twice() {
     respond(&wf, &run, "approve");
     wf.drive(&work).unwrap();
     assert_eq!(open_points_task(&wf, &work), Value::Null);
+}
+
+/// The `ask` receipts the server received.
+fn ask_receipts(brain: &FakeBrain) -> Vec<Value> {
+    brain
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| serde_json::from_str::<Value>(m).unwrap())
+        .filter(|m| m["next_step"].is_string() && m["stage_id"] == "ask")
+        .map(|m| m["receipt"].clone())
+        .collect()
+}
+
+/// A Tamma AI run whose second round has nothing new to ask: a server that takes `settled_by`
+/// is told what settled the point, one that does not (or stopped taking it) is sent no such
+/// field. No receipt carries the request, the point or the answer.
+#[test]
+fn an_ask_receipt_says_what_settled_the_points_only_to_a_server_that_takes_it() {
+    for (takes, answer, expected) in [
+        (true, "Admins only", json!("answers")),
+        (true, "No preference", json!("left_to_tamma")),
+        (false, "Admins only", Value::Null),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        brain.settles_ask.store(takes, Ordering::SeqCst);
+        let wf = open(&h, &model, Some(&brain), 3);
+        set_dial(&wf, 0);
+        let point = "Who may export?";
+        model.push("assess", assessed(&[(point, "medium")]));
+        model.push("ask", json!({"phase": "questions", "questions": [point]}));
+        model.push(
+            "incorporate",
+            json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+                "remainingAmbiguities": ["Something new"], "resolved": false}),
+        );
+        model.push("assess", assessed(&[(point, "medium")]));
+        model.push("ask", json!({"phase": "questions", "questions": []}));
+        let (_, run) = start(&wf, "Let people export invoices");
+        answer_all(&wf, &run, answer);
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "takes={takes}: {r}");
+        let receipts = ask_receipts(&brain);
+        assert_eq!(receipts.len(), 2, "takes={takes}");
+        assert_eq!(receipts[1]["settled_by"], expected, "takes={takes}");
+        // A receipt carries none of the text, its questions included.
+        assert_eq!(receipts[0]["questions"].as_array().map(Vec::len), Some(1));
+        for r in receipts {
+            let sent = r.to_string();
+            for private in ["Who may export", "Let people export", answer] {
+                assert!(!sent.contains(private), "{private}: {sent}");
+            }
+        }
+    }
+}
+
+/// A Tamma AI run whose next answer from the person settles its one point: the `ask` receipt
+/// after it says `settled_by: answers`.
+fn about_to_settle(h: &Harness) -> (Arc<Model>, Arc<FakeBrain>, Workflows, String) {
+    let (model, brain) = (Model::new(), FakeBrain::new());
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    let wf = open(h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    let point = "Who may export?";
+    model.push("assess", assessed(&[(point, "medium")]));
+    model.push("ask", json!({"phase": "questions", "questions": [point]}));
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+            "remainingAmbiguities": ["Something new"], "resolved": false}),
+    );
+    model.push("assess", assessed(&[(point, "medium")]));
+    model.push("ask", json!({"phase": "questions", "questions": []}));
+    let (_, run) = start(&wf, "Let people export invoices");
+    (model, brain, wf, run)
+}
+
+/// The backoff sweep, with the drive the kicker would do.
+fn tick(wf: &Workflows) {
+    for id in wf.backoff_tick().unwrap() {
+        wf.drive(&id).unwrap();
+    }
+}
+
+/// `settled_by` of every `ask` receipt sent after the first, in order.
+fn settled_sent(brain: &FakeBrain) -> Vec<Value> {
+    ask_receipts(brain)[1..]
+        .iter()
+        .map(|r| r["settled_by"].clone())
+        .collect()
+}
+
+/// What settled the points is decided once, when the receipt is built. Its answer is lost, the
+/// app restarts, and the gateway's header no longer lists the field: the same receipt goes
+/// again, word for word, and gets the first one's answer.
+#[test]
+fn a_kept_receipt_is_sent_again_as_it_was_built() {
+    let h = Harness::new();
+    let (model, brain, wf, run) = about_to_settle(&h);
+    brain.lose_settled.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Admins only");
+    assert_eq!(settled_sent(&brain), [json!("answers")]);
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    brain.header_off.store(true, Ordering::SeqCst);
+    drop(wf);
+    let wf = open(&h, &model, Some(&brain), 3);
+    wf.requirements_resume(json!({})).unwrap();
+    let receipts = ask_receipts(&brain);
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[1], receipts[2], "word for word");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["engine"], "brain", "{r}");
+    assert_eq!(r["assumed"], false, "{r}");
+}
+
+/// The gateway was rolled back before it saw the receipt: it goes once more without the field,
+/// and the run goes on there. Nothing is settled then, so the server asks its own question.
+#[test]
+fn a_receipt_refused_for_settled_by_goes_once_more_without_it() {
+    let h = Harness::new();
+    let (model, brain, wf, run) = about_to_settle(&h);
+    model.push("ask", json!({"phase": "questions", "questions": []}));
+    brain.rolled_back.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Admins only");
+    let sent = settled_sent(&brain);
+    assert_eq!(sent[..2], [json!("answers"), Value::Null]);
+    assert!(sent[2..].iter().all(Value::is_null), "{sent:?}");
+    let r = get(&wf, &run);
+    assert_eq!(r["engine"], "brain", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["questions"][0]["text"], GENERAL_QUESTION, "{r}");
+}
+
+/// The receipt was taken, its answer lost, and the gateway rolled back since. Only the first
+/// receipt gets that answer, so it is tried again now and then, across a restart too: a gateway
+/// that knows the field again gives it, and until then nothing else is sent or changed.
+#[test]
+fn a_lost_answer_is_fetched_with_the_first_receipt_once_the_gateway_is_back() {
+    for restart in [false, true] {
+        let h = Harness::new();
+        let (model, brain, mut wf, run) = about_to_settle(&h);
+        brain.lose_settled.store(true, Ordering::SeqCst);
+        answer_all(&wf, &run, "Admins only");
+        brain.rolled_back.store(true, Ordering::SeqCst);
+        wf.requirements_drive(&run).unwrap();
+        assert_eq!(
+            settled_sent(&brain),
+            [json!("answers"), json!("answers"), Value::Null]
+        );
+        let resumes = |b: &FakeBrain| {
+            let sent = b.received.lock().unwrap();
+            sent.iter().filter(|m| m.contains("\"resume\"")).count()
+        };
+        assert_eq!(resumes(&brain), 1);
+        if restart {
+            drop(wf);
+            wf = open(&h, &model, Some(&brain), 3);
+        }
+        // Five minutes on, still the old gateway: only the first receipt again.
+        h.clock.set(h.clock_now() + 5 * 60_000);
+        tick(&wf);
+        assert_eq!(settled_sent(&brain).last().unwrap(), "answers");
+        assert_eq!(get(&wf, &run)["engine"], "brain", "restart={restart}");
+        brain.rolled_back.store(false, Ordering::SeqCst);
+        h.clock.set(h.clock_now() + 5 * 60_000);
+        tick(&wf);
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "restart={restart}: {r}");
+        assert_eq!(r["engine"], "brain", "restart={restart}: {r}");
+        assert_eq!(r["assumed"], false, "restart={restart}: {r}");
+        let sent = settled_sent(&brain);
+        assert_eq!(
+            sent.iter().filter(|w| w.is_null()).count(),
+            1,
+            "one changed receipt, ever: {sent:?}"
+        );
+        assert_eq!(resumes(&brain), 1, "restart={restart}");
+    }
+}
+
+/// The lost answer never comes back. While the server may still have it, the first receipt is
+/// tried every five minutes; after its fifteen minutes, or at once when it says the run has moved
+/// on, the work waits for the person: told once, their answers kept, and the run still Tamma
+/// AI's. Nothing tries again by itself, not even after a restart. A resume tries once more, and a
+/// cancel ends it.
+#[test]
+fn an_answer_that_is_gone_leaves_the_work_waiting_for_the_person() {
+    let told = |h: &Harness| {
+        h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .filter(|e| {
+                e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("tell Tamma here to try again, or to cancel it"))
+            })
+            .count()
+    };
+    for moved_on in [false, true] {
+        let h = Harness::new();
+        let (model, brain, wf, run) = about_to_settle(&h);
+        brain.lose_settled.store(true, Ordering::SeqCst);
+        answer_all(&wf, &run, "Admins only");
+        brain.rolled_back.store(true, Ordering::SeqCst);
+        brain.answers_gone.store(moved_on, Ordering::SeqCst);
+        wf.requirements_drive(&run).unwrap();
+        let work = get(&wf, &run)["work_workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for _ in 0..if moved_on { 0 } else { 3 } {
+            assert_eq!(told(&h), 0, "still trying");
+            h.clock.set(h.clock_now() + 5 * 60_000);
+            tick(&wf);
+        }
+        let held = |wf: &Workflows| {
+            let r = get(wf, &run);
+            assert_eq!(r["engine"], "brain", "{r}");
+            assert_eq!(r["status"], "active", "{r}");
+            assert_eq!(r["stage"], "ask", "{r}");
+            assert!(r["answers"].to_string().contains("Admins only"), "{r}");
+            assert_eq!(work_status(wf, &work), "waiting");
+        };
+        held(&wf);
+        assert_eq!(told(&h), 1);
+        let waiting = h.events_of("WORKFLOW.RUN.WAITING");
+        assert_eq!(waiting.last().unwrap()["waiting_on"], "person");
+        assert_ne!(brain.state("srv-1").stage, "halt", "not ended by itself");
+        // Nothing tries again by itself.
+        let sent = settled_sent(&brain).len();
+        drop(wf);
+        let wf = open(&h, &model, Some(&brain), 3);
+        wf.requirements_resume(json!({})).unwrap();
+        h.clock.set(h.clock_now() + 24 * 60 * 60_000);
+        tick(&wf);
+        wf.drive(&work).unwrap();
+        held(&wf);
+        assert_eq!(settled_sent(&brain).len(), sent);
+        // Resumed: the first receipt once more, and the work waits again.
+        let go_on = |wf: &Workflows| {
+            wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+                .unwrap()
+        };
+        go_on(&wf);
+        held(&wf);
+        assert_eq!(settled_sent(&brain).len(), sent + 1);
+        assert_eq!(settled_sent(&brain).last().unwrap(), "answers");
+        assert_eq!(told(&h), 2);
+        if moved_on {
+            wf.workflow_cancel(json!({"workflow_id": work}), "local:test")
+                .unwrap();
+            assert_eq!(work_status(&wf, &work), "cancelled");
+            assert_eq!(get(&wf, &run)["status"], "cancelled");
+            assert_eq!(brain.state("srv-1").stage, "halt", "ended there too");
+        } else {
+            // The gateway is back, and still has the answer.
+            brain.rolled_back.store(false, Ordering::SeqCst);
+            go_on(&wf);
+            let r = get(&wf, &run);
+            assert_eq!(r["stage"], "approve", "{r}");
+            assert_eq!(r["engine"], "brain", "{r}");
+        }
+    }
+}
+
+/// The run ended on the server while its answer was lost: the one resume brings that ending.
+#[test]
+fn a_run_that_ended_meanwhile_takes_its_ending() {
+    let h = Harness::new();
+    let (_, brain, wf, run) = about_to_settle(&h);
+    brain.lose_settled.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Admins only");
+    brain.rolled_back.store(true, Ordering::SeqCst);
+    let ended = brain.state("srv-1").cancel();
+    brain.runs.lock().unwrap().get_mut("srv-1").unwrap().0 = ended;
+    wf.requirements_drive(&run).unwrap();
+    assert_eq!(get(&wf, &run)["status"], "cancelled");
+}
+
+/// The engine's own run (`A_run_asks_until_it_is_answered`): an `ask` with nothing in it, the
+/// second one, the server's general question, the same wait after an automatic answer, and the
+/// person's answer. At level and dial 100 only the person answers that question.
+#[test]
+fn a_run_asks_until_it_is_answered() {
+    let h = Harness::new();
+    let (model, brain) = (Model::new(), FakeBrain::new());
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    brain.no_deadline.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
+    // Unclear, and nothing says what about.
+    let mut unclear = assessed(&[]);
+    unclear["score"] = json!(0.9);
+    unclear["escalate"] = json!(true);
+    unclear["rationale"] = json!("");
+    model.push("assess", unclear);
+    for _ in 0..2 {
+        model.push("ask", json!({"phase": "questions", "questions": []}));
+    }
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["wait"]["reason_code"], "questions_unsettled", "{r}");
+    assert_eq!(r["wait"]["questions"][0]["text"], GENERAL_QUESTION, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+    assert_eq!(ask_receipts(&brain).len(), 2);
+    assert!(ask_wakes(&h).is_empty());
+
+    // The same question named as a point later: the person's answer settles it.
+    set_dial(&wf, 0);
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+            "remainingAmbiguities": ["Something new"], "resolved": false}),
+    );
+    model.push("assess", assessed(&[(GENERAL_QUESTION, "medium")]));
+    model.push("ask", json!({"phase": "questions", "questions": []}));
+    answer_all(&wf, &run, "Admins only, as CSV");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["assumed"], false, "{r}");
+    assert_eq!(settled_sent(&brain), [Value::Null, json!("answers")]);
+}
+
+/// Nothing asked and nothing settled: the first `ask` already sends the assessment's own point,
+/// so the server never has to ask for it a second time.
+#[test]
+fn an_open_point_nothing_asks_is_sent_as_the_question() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    let point = "Who may export?";
+    model.push("assess", assessed(&[(point, "medium")]));
+    model.push("ask", json!({"phase": "questions", "questions": []}));
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["wait"]["questions"][0]["text"], point, "{r}");
+    assert_eq!(ask_receipts(&brain).len(), 1);
+}
+
+/// A second `ask` right after one that brought no question and no word (here: no point was
+/// kept) runs the step again, and its question reaches the person.
+#[test]
+fn a_second_ask_step_with_no_wait_between_is_run_again() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    let mut unclear = assessed(&[]);
+    unclear["score"] = json!(0.9);
+    unclear["escalate"] = json!(true);
+    unclear["rationale"] = json!("");
+    model.push("assess", unclear);
+    model.push("ask", json!({"phase": "questions", "questions": []}));
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": ["Which format?"]}),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["wait"]["questions"][0]["text"], "Which format?", "{r}");
+    let receipts = ask_receipts(&brain);
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts[0]["settled_by"].is_null());
+}
+
+/// A question wait marked for the Orchestrator passes the dial check also when it brings no
+/// question: only the top dial, with the question itself allowed, lets the Orchestrator answer.
+#[test]
+fn a_question_wait_without_questions_still_passes_the_dial_check() {
+    for (dial, allowed, held) in [
+        (75, false, false),
+        (100, false, false),
+        (99, true, false),
+        (100, true, true),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        brain.drop_questions.store(true, Ordering::SeqCst);
+        brain.no_deadline.store(true, Ordering::SeqCst);
+        brain.marks.lock().unwrap().push("answer");
+        let wf = open(&h, &model, Some(&brain), 3);
+        wf.set_waker(Arc::new(|_, _| {}));
+        set_dial(&wf, dial);
+        if allowed {
+            allow_resolve_ambiguity(&wf);
+        }
+        model.push("assess", vague());
+        let (_, run) = start(&wf, "Let people export invoices");
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "{dial} {allowed}: {r}");
+        assert_eq!(
+            r["held_for"] == "orchestrator",
+            held,
+            "{dial} {allowed}: {r}"
+        );
+        assert_eq!(ask_wakes(&h).len(), usize::from(held), "{dial} {allowed}");
+    }
+}
+
+/// Level and dial at 100: the Orchestrator answers, and Tamma AI gives the same wait back. It
+/// is the person's now: never held for the Orchestrator again, in the chat once, and the work
+/// waits on them, across a restart too. Their answer goes on, and nothing of the
+/// Orchestrator's stays beside it.
+#[test]
+fn a_wait_given_back_after_an_automatic_answer_goes_to_the_person() {
+    for restart in [false, true] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        brain.keeps_for_person.store(true, Ordering::SeqCst);
+        brain.no_deadline.store(true, Ordering::SeqCst);
+        brain.marks.lock().unwrap().push("answer");
+        let mut wf = open(&h, &model, Some(&brain), 3);
+        wf.set_waker(Arc::new(|_, _| {}));
+        set_dial(&wf, 100);
+        allow_resolve_ambiguity(&wf);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": ["Who can export invoices?"]}),
+        );
+        let (work, run) = start(&wf, "Let people export invoices");
+        assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+        let (wake, _) = ask_wakes(&h).remove(0);
+        tamma_says(
+            &h,
+            "",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "answer", "assumptions": [
+                    {"about": "Who can export invoices?", "chose": "Everyone at the desk",
+                        "keeps_existing": true, "why": "A guess", "ask_id": "r1q1"}]}),
+            }],
+        );
+        tamma_says(&h, "Answered.", vec![]);
+        wf.orc_wake("proj", &wake).unwrap();
+        let notes = |h: &Harness| {
+            h.events_of("ORC.MESSAGE.APPENDED")
+                .iter()
+                .filter(|e| {
+                    e["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("a question before planning")
+                })
+                .count()
+        };
+        let theirs = |wf: &Workflows| {
+            let r = get(wf, &run);
+            assert_eq!(r["stage"], "ask", "restart={restart}: {r}");
+            assert_eq!(r["waiting_for_you"], true, "restart={restart}: {r}");
+            assert!(r["held_for"].is_null(), "restart={restart}: {r}");
+        };
+        theirs(&wf);
+        assert_eq!(notes(&h), 1, "restart={restart}");
+        let changed = h.events_of("SUBTHREAD.STATUS.CHANGED");
+        let last = changed.iter().rfind(|e| e["workflowId"] == work).unwrap();
+        assert_eq!(last["waitingOn"], "person", "restart={restart}: {last}");
+        if restart {
+            drop(wf);
+            wf = open(&h, &model, Some(&brain), 3);
+            wf.set_waker(Arc::new(|_, _| {}));
+        }
+        wf.requirements_resume(json!({})).unwrap();
+        wf.requirements_drive(&run).unwrap();
+        theirs(&wf);
+        assert_eq!(notes(&h), 1, "reading it again posts nothing");
+        assert_eq!(
+            ask_wakes(&h).len(),
+            1,
+            "the Orchestrator is not asked again"
+        );
+        answer_all(&wf, &run, "Admins only");
+        let prompt = model.last_prompt("incorporate");
+        assert!(prompt.contains("Admins only"), "{prompt}");
+        assert!(!prompt.contains("Everyone at the desk"), "{prompt}");
+        // The wait came back with a new token: only that one carries the person's answer.
+        let answers: Vec<Value> = brain
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| serde_json::from_str::<Value>(m).unwrap())
+            .filter(|m| m["respond"].is_string() && m["choice"] == "answer")
+            .map(|m| json!([m["respond"], m["answered_by"]]))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                json!(["srv-1", "orchestrator"]),
+                json!(["srv-1#2", "person"])
+            ],
+            "restart={restart}"
+        );
+    }
 }
 
 /// A document written on assumptions in place of unanswered questions waits for the person
@@ -4867,13 +5545,14 @@ fn expired_remote_requirements_persists_local_engine_on_reopen() {
         }
         fn next_step(
             &self,
+            run_id: &str,
             t: &str,
             seq: u32,
             s: &str,
             r: &tamma_workflows::requirements::ReqReceipt,
             n: i64,
         ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.next_step(t, seq, s, r, n)
+            self.0.next_step(run_id, t, seq, s, r, n)
         }
         fn cancel(
             &self,
@@ -7600,13 +8279,15 @@ fn workflow_not_available_halts_requirements_without_local_fallback_or_retry() {
         }
         fn next_step(
             &self,
+            run_id: &str,
             token: &str,
             step_seq: u32,
             stage_id: &str,
             receipt: &ReqReceipt,
             now: i64,
         ) -> Result<Advance> {
-            self.fake.next_step(token, step_seq, stage_id, receipt, now)
+            self.fake
+                .next_step(run_id, token, step_seq, stage_id, receipt, now)
         }
         fn respond(
             &self,
@@ -11722,7 +12403,7 @@ fn after_a_round_tamma_answered_itself_the_later_points_are_its_decisions() {
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve", "{r}");
     assert_eq!(r["round"], 1, "{r}");
-    assert_eq!(r["assumption_reason"], "left_to_tamma", "{r}");
+    assert_eq!(r["assumption_reason"], "answered_by_tamma", "{r}");
     assert_eq!(model.stages().iter().filter(|s| *s == "ask").count(), 1);
     let prompt = model.last_prompt("write");
     assert!(
@@ -11915,4 +12596,258 @@ fn a_skip_covers_only_the_points_known_then() {
     assert!(!doc.contains("Past ones are left out"), "{doc}");
     let (_, open) = doc.split_once("## Open points").unwrap();
     assert!(open.contains(past) && !open.contains(old), "{doc}");
+}
+
+/// A run on the Tamma AI flow without a round limit (`desktop-requirements` 1.1.0).
+fn on_the_unlimited_flow(h: &Harness) -> (Arc<Model>, Arc<FakeBrain>, Arc<Workflows>) {
+    let (model, brain) = (Model::new(), FakeBrain::new());
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    let wf = Arc::new(open(h, &model, Some(&brain), 0));
+    set_dial(&wf, 0);
+    (model, brain, wf)
+}
+
+fn asks(texts: &[&str]) -> Value {
+    json!({"phase": "questions", "questions": texts})
+}
+
+fn shown(r: &Value) -> Vec<&str> {
+    r["wait"]["questions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .iter()
+        .map(|q| q["text"].as_str().unwrap())
+        .collect()
+}
+
+/// The person answers only the first question shown and leaves the others blank.
+fn answer_first(wf: &Workflows, run: &str, text: &str) {
+    let r = get(wf, run);
+    let w = &r["wait"];
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": w["wait_id"], "choice": "answer",
+            "answers": [{"question_id": w["questions"][0]["id"], "answer": text}]}),
+        "local:test",
+    )
+    .unwrap();
+}
+
+/// Six rounds on Tamma AI, each with a new point: every one is asked, also when the step tries
+/// to ask nothing, and no question answered before is sent or shown again, though each assessment
+/// lists them all.
+#[test]
+fn tamma_ai_asks_a_point_still_open_after_round_three_and_no_answered_one_again() {
+    let h = Harness::new();
+    let (model, brain, wf) = on_the_unlimited_flow(&h);
+    let points: Vec<String> = (1..=6).map(|n| format!("Point {n}?")).collect();
+    for n in 1..=6 {
+        let listed: Vec<(&str, &str)> =
+            points[..n].iter().map(|p| (p.as_str(), "medium")).collect();
+        model.push("assess", assessed(&listed));
+        // From round 4 the step asks nothing by itself; before, it repeats the first question.
+        model.push(
+            "ask",
+            if n > 3 {
+                asks(&[])
+            } else {
+                asks(&[points[0].as_str(), points[n - 1].as_str()])
+            },
+        );
+    }
+    let all: Vec<(&str, &str)> = points.iter().map(|p| (p.as_str(), "medium")).collect();
+    model.push("assess", assessed(&all));
+    model.push("ask", asks(&[]));
+    let (_, run) = start(&wf, "Let people export invoices");
+    for (i, point) in points.iter().enumerate() {
+        let r = get(&wf, &run);
+        assert_eq!(r["engine"], "brain", "{r}");
+        assert_eq!(r["stage"], "ask", "{r}");
+        assert_eq!(r["round"], i + 1, "{r}");
+        assert_eq!(shown(&r), [point.as_str()], "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        answer_all(&wf, &run, "As on the invoices page");
+    }
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["assumed"], false, "{r}");
+    let mut settled = vec![Value::Null; 5];
+    settled.push(json!("answers"));
+    assert_eq!(settled_sent(&brain), settled);
+}
+
+/// A question left blank in round 1: it is not asked again as a question, a new point still is,
+/// and `settled_by` says `left_to_tamma` once nothing is left to ask. The document lists the
+/// blank one for the person, whatever the writer decides, and they approve.
+#[test]
+fn a_question_left_blank_on_tamma_ai_stays_the_persons_and_covers_no_later_point() {
+    let h = Harness::new();
+    let (model, brain, wf) = on_the_unlimited_flow(&h);
+    let (who, format, past) = (
+        "Who may export?",
+        "Which format?",
+        "Are past ones included?",
+    );
+    model.push("assess", assessed(&[(who, "medium"), (format, "medium")]));
+    model.push("ask", asks(&[who, format]));
+    for _ in 0..2 {
+        model.push("assess", assessed(&[(format, "medium"), (past, "medium")]));
+        model.push("ask", asks(&[]));
+    }
+    model.push(
+        "write",
+        asks_every_item(
+            json!([{"about": format, "chose": "Only spreadsheets", "keeps_existing": true, "why": "As today"},{"about": past, "chose": "Past ones are left out", "keeps_existing": true, "why": "The answer says so", "ask_id": "r2q1"}]),
+            json!([]),
+        ),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    answer_first(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["round"], 2, "{r}");
+    assert_eq!(shown(&r), [past], "{r}");
+    answer_all(&wf, &run, "No");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(settled_sent(&brain), [Value::Null, json!("left_to_tamma")]);
+    assert_eq!(r["assumption_reason"], "no_new_questions", "{r}");
+    let doc = r["document"].as_str().unwrap();
+    assert!(!doc.contains("Only spreadsheets"), "{doc}");
+    let (_, open) = doc.split_once("## Open points").unwrap();
+    assert!(open.contains(format) && !open.contains(past), "{doc}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+}
+
+/// Round 1 skipped whole, then a change: the point found then is asked. The skipped one is not,
+/// and stays Tamma's decision, listed in the document.
+#[test]
+fn a_whole_round_skipped_on_tamma_ai_covers_no_later_point() {
+    let h = Harness::new();
+    let (model, brain, wf) = on_the_unlimited_flow(&h);
+    let (who, past) = ("Who may export?", "Are past ones included?");
+    let decided = |more: &[Value]| {
+        let mut all = vec![
+            json!({"about": who, "chose": "Admins may export", "keeps_existing": true, "why": "As today"}),
+        ];
+        all.extend_from_slice(more);
+        asks_every_item(json!(all), json!([]))
+    };
+    model.push("assess", assessed(&[(who, "medium")]));
+    model.push("ask", asks(&[who]));
+    model.push("write", decided(&[]));
+    for _ in 0..2 {
+        model.push("assess", assessed(&[(who, "medium"), (past, "medium")]));
+        model.push("ask", asks(&[]));
+    }
+    model.push("write", decided(&[json!({"about": past, "chose": "Past ones are left out", "keeps_existing": true, "why": "The answer says so", "ask_id": "r2q1"})]));
+    let (_, run) = start(&wf, "Let people export invoices");
+    respond(&wf, &run, "proceed");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert!(
+        r["document"]
+            .as_str()
+            .unwrap()
+            .contains("Admins may export"),
+        "{r}"
+    );
+    // Nothing was asked and nothing said: the skip was the answer to the wait.
+    assert_eq!(settled_sent(&brain), Vec::<Value>::new());
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
+            "change": "Add a date column"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(shown(&r), [past], "{r}");
+    answer_all(&wf, &run, "No");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(settled_sent(&brain), [Value::Null, json!("left_to_tamma")]);
+    let doc = r["document"].as_str().unwrap();
+    assert!(doc.contains("Admins may export"), "{doc}");
+    assert!(!doc.contains("## Open points"), "{doc}");
+}
+
+/// The benchmark case (#1232): the ticket says "every later meeting", and whether past ones are
+/// excluded is open. The assessment rates it low or medium, the asking step asks nothing, and the
+/// writer links it to another question's answer and decides it. The person is asked all the same:
+/// as a question when it is medium, on the open points otherwise, and never told a decision.
+#[test]
+fn whether_past_meetings_are_excluded_is_the_persons_to_say() {
+    let taken = "What happens when the new slot is taken?";
+    let past = "Are past ones excluded?";
+    for (severity, asked) in [("medium", true), ("low", false)] {
+        let h = Harness::new();
+        let (model, brain, wf) = on_the_unlimited_flow(&h);
+        model.push("assess", assessed(&[(taken, "medium")]));
+        model.push("ask", asks(&[taken]));
+        for _ in 0..2 {
+            model.push("assess", assessed(&[(past, severity)]));
+            model.push("ask", asks(&[]));
+        }
+        model.push(
+            "write",
+            asks_every_item(
+                json!([{"about": past, "chose": "Past meetings move as well", "keeps_existing": true,
+                    "why": "Follows the answer", "ask_id": "r1q1"}]),
+                json!([]),
+            ),
+        );
+        let (_, run) = start(&wf, "Move this and every later meeting to another time");
+        answer_all(&wf, &run, "No preference, use your judgment");
+        let r = get(&wf, &run);
+        if asked {
+            assert_eq!(r["stage"], "ask", "{severity}: {r}");
+            assert_eq!(shown(&r), [past], "{severity}: {r}");
+            assert_eq!(settled_sent(&brain), [Value::Null]);
+            continue;
+        }
+        assert_eq!(r["stage"], "approve", "{severity}: {r}");
+        let doc = r["document"].as_str().unwrap();
+        assert!(!doc.contains("Past meetings move as well"), "{doc}");
+        let (_, open) = doc.split_once("## Open points").unwrap();
+        assert!(open.contains(past), "{doc}");
+    }
+}
+
+/// A run on the flow from before `settled_by` (`desktop-requirements` 1.0.0), behind a gateway
+/// that lists the field: it goes the way it goes behind one that does not.
+#[test]
+fn a_run_on_the_older_flow_goes_as_before() {
+    let gone = |lists: bool, answer: &str| {
+        let h = Harness::new();
+        let (model, brain) = (Model::new(), FakeBrain::new());
+        brain.settles_ask.store(lists, Ordering::SeqCst);
+        brain.ignores_settled.store(true, Ordering::SeqCst);
+        let wf = open(&h, &model, Some(&brain), 1);
+        set_dial(&wf, 0);
+        let (who, past) = ("Who may export?", "Are past ones included?");
+        model.push("assess", assessed(&[(who, "medium")]));
+        model.push("ask", asks(&[who]));
+        model.push("assess", assessed(&[(who, "medium"), (past, "medium")]));
+        let (_, run) = start(&wf, "Let people export invoices");
+        answer_all(&wf, &run, answer);
+        let r = get(&wf, &run);
+        assert_eq!(r["engine"], "brain", "{r}");
+        let kept: Vec<Value> = [
+            "stage",
+            "round",
+            "assumed",
+            "assumption_reason",
+            "document",
+            "waiting_for_you",
+        ]
+        .iter()
+        .map(|k| r[k].clone())
+        .collect();
+        (kept, model.stages(), settled_sent(&brain))
+    };
+    for answer in ["Admins only", "No preference"] {
+        let before = gone(false, answer);
+        assert_eq!(before.0[0], "approve");
+        assert_eq!(before.0[1], 1, "its own limit holds");
+        assert_eq!(gone(true, answer), before, "{answer}");
+    }
 }

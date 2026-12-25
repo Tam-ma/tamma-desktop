@@ -90,7 +90,13 @@ impl WaitChoice {
 /// rule on the run path instead (`HumanWaits::answer`). What still holds here: a wait with no
 /// deadline whose options Tamma AI marked for the Orchestrator takes an automatic answer only
 /// for a marked option (this computer's own waits mark nothing).
+///
+/// A wait Tamma AI kept for the person after refusing an automatic answer
+/// ([`ReqWait::person_only`]) takes no answer but the person's.
 pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
+    if wait.person_only {
+        return false;
+    }
     !wait.options.iter().any(|o| o.orchestrator)
         || wait.expires_at_ms.is_some()
         || wait
@@ -121,6 +127,11 @@ pub struct ReqWait {
     pub assumption_reason: Option<String>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
+    /// Tamma AI refused an answer given on the person's behalf (`400 approval_requires_user`):
+    /// the wait is the person's for good. Kept with the run's wait in the local store, so a
+    /// restart never tries the automatic answer again. Never from the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_only: bool,
 }
 
 /// The document's digest: the only part of it that leaves this computer.
@@ -200,6 +211,11 @@ pub struct ReqReceipt {
     /// `assess`: a bug whose cause is not known (the debug workflow will route on it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause_unknown: Option<bool>,
+    /// `ask` with no question: what settled the open points ([`stages::SETTLED_BY_ANSWERS`] or
+    /// [`stages::SETTLED_LEFT_TO_TAMMA`]), only for a backend that takes it
+    /// ([`RequirementsBackend::settles_ask`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<DocRef>,
 }
@@ -212,6 +228,7 @@ impl ReqReceipt {
             questions: Vec::new(),
             new_questions: None,
             cause_unknown: None,
+            settled_by: None,
             document: None,
         }
     }
@@ -263,6 +280,12 @@ pub struct ActiveRun {
     pub updated_at_ms: i64,
 }
 
+/// The server refused a receipt because it does not know [`ReqReceipt::settled_by`]; it recorded
+/// nothing.
+pub const SETTLED_BY_REFUSED: &str = "TAMMA_AI.SETTLED_BY_REFUSED";
+/// The server already took another receipt for this step.
+pub const OTHER_RECEIPT_TAKEN: &str = "TAMMA_AI.OTHER_RECEIPT_TAKEN";
+
 /// Where the policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain backend).
 /// Every call is idempotent for the same arguments (retries replay).
 pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
@@ -271,8 +294,10 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     /// `local` or `brain`.
     fn engine(&self) -> &'static str;
     fn start(&self, run_id: &str, ctx: &RunContext, now_ms: i64) -> Result<Advance>;
+    /// `run_id` names the run in the log only.
     fn next_step(
         &self,
+        run_id: &str,
         token: &str,
         step_seq: u32,
         stage_id: &str,
@@ -292,6 +317,19 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     /// Whether new runs can start here now (the Brain backend: signed in with a seat).
     fn available(&self) -> bool {
         true
+    }
+    /// Where the run of a step whose answer was lost is now, by the step's own token (the Brain
+    /// backend only). A run that has ended answers with its ending.
+    fn resume(&self, _run_id: &str, _token: &str) -> Result<Advance> {
+        Err(crate::WorkflowError::internal(
+            "this engine keeps no answers to ask for again",
+        ))
+    }
+    /// Whether the server takes [`ReqReceipt::settled_by`] now, and asks again when an `ask`
+    /// step brings neither a question nor that word. Read once, when the step's receipt is
+    /// built: the kept receipt is sent as it is, whatever this says by then.
+    fn settles_ask(&self) -> bool {
+        false
     }
     /// Unfinished runs the server holds for this device and thread (`None`: not supported).
     fn active(&self, _thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
@@ -336,6 +374,7 @@ impl RequirementsBackend for LocalBackend {
 
     fn next_step(
         &self,
+        _run_id: &str,
         token: &str,
         step_seq: u32,
         stage_id: &str,

@@ -27,6 +27,8 @@ pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
 /// (like [`PROTOCOL_VERSION_HEADER`]) so plain v1 start bodies stay compatible with strict v1-only
 /// servers that reject unknown body fields.
 pub const CLIENT_CAPABILITIES_HEADER: &str = "x-tamma-client-capabilities";
+/// Reply header listing what the gateway supports (read only by [`crate::gateway`]).
+pub const GATEWAY_CAPABILITIES_HEADER: &str = "x-tamma-gateway-capabilities";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -551,6 +553,11 @@ pub const CAPABILITY_SEATS: &str = "seats";
 /// `render_template` to `role`/`action` parts, applies `brief_fill` only to `step` parts, and
 /// reports `prompt.template_invalid` on template failure. Declared to both Full and Lite.
 pub const CAPABILITY_STAGE_PROMPTS: &str = "stage_prompts";
+/// The `ask` step of `desktop-requirements` says what settled the open points when it asks
+/// nothing ([`RequirementsReceipt::settled_by`]), and sends a point that is still open as an
+/// ordinary question. Declared at a requirements start; the field itself is sent only while
+/// the gateway lists the same name in [`GATEWAY_CAPABILITIES_HEADER`].
+pub const CAPABILITY_REQUIREMENTS_SETTLED_BY: &str = "requirements_settled_by";
 /// Failure reason code reported when a stage prompt template is invalid or cannot be rendered.
 pub const PROMPT_TEMPLATE_INVALID: &str = "prompt.template_invalid";
 /// Maximum parts allowed in `StagePrompt.parts` (Engine 13 contract).
@@ -2145,6 +2152,20 @@ pub struct RequirementsReceipt {
     /// `assess`: a bug whose cause is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause_unknown: Option<bool>,
+    /// `ask` with no question: what settled the open points. Only for a gateway that lists
+    /// [`CAPABILITY_REQUIREMENTS_SETTLED_BY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_by: Option<SettledBy>,
+}
+
+/// What settled the open points of a requirements run, only ever from the person's own word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettledBy {
+    /// The person's answers cover every one.
+    Answers,
+    /// The person left at least one to Tamma, and their answers cover the rest.
+    LeftToTamma,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

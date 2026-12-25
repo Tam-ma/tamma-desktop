@@ -170,6 +170,8 @@ struct State {
     runs: HashMap<String, RunState>,
     next_run: u32,
     injected: VecDeque<(String, u16, ErrorCode)>,
+    /// The gateway capabilities header of every reply (`None`: no header).
+    gateway_capabilities: Option<String>,
     fan_in_verified: bool,
     receipts: Vec<Value>,
     request_bodies: Vec<Value>,
@@ -344,6 +346,11 @@ impl MockBrain {
     /// Configures the entries returned only by `GET /v1/workflows/catalog` (Full).
     pub fn set_full_catalog(&self, entries: Vec<WorkflowCatalogEntry>) {
         self.state.lock().expect("mock state").full_catalog_entries = Some(entries);
+    }
+
+    /// Sets the gateway capabilities header of every reply from now on (`None`: no header).
+    pub fn set_gateway_capabilities(&self, value: Option<&str>) {
+        self.state.lock().expect("mock state").gateway_capabilities = value.map(str::to_owned);
     }
 
     /// Makes both catalog endpoints return `404 Not Found`.
@@ -772,24 +779,30 @@ async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
             }
         }
     }
+    let mut extra_hdrs = resp_etag
+        .map(|t| format!("etag: {t}\r\n"))
+        .unwrap_or_default();
     if let Ok(mut s) = ctx.state.lock() {
         s.seen.push(Seen {
             method: req.method.clone(),
             path: req.path.clone(),
             status,
         });
+        if let Some(c) = &s.gateway_capabilities {
+            extra_hdrs.push_str(&format!(
+                "{}: {c}\r\n",
+                crate::protocol::GATEWAY_CAPABILITIES_HEADER
+            ));
+        }
     }
-    let etag_hdr = resp_etag
-        .map(|t| format!("etag: {t}\r\n"))
-        .unwrap_or_default();
     let reply = if status == 304 {
         format!(
-            "HTTP/1.1 304 Not Modified\r\n{etag_hdr}content-length: 0\r\nconnection: close\r\n\r\n"
+            "HTTP/1.1 304 Not Modified\r\n{extra_hdrs}content-length: 0\r\nconnection: close\r\n\r\n"
         )
     } else {
         let text = body.to_string();
         format!(
-            "HTTP/1.1 {status} MOCK\r\ncontent-type: application/json\r\n{etag_hdr}content-length: {}\r\nconnection: close\r\n\r\n{text}",
+            "HTTP/1.1 {status} MOCK\r\ncontent-type: application/json\r\n{extra_hdrs}content-length: {}\r\nconnection: close\r\n\r\n{text}",
             text.len()
         )
     };

@@ -34,6 +34,7 @@ use crate::driver::{
 };
 use crate::engine::{token_engine, Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
+use crate::gateway::GatewayCapabilities;
 use crate::oidc::{IssuerClient, IssuerVault};
 use crate::protocol::{
     limits, AnsweredBy, AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext,
@@ -356,6 +357,8 @@ pub struct BrainService {
     device: DeviceSlot,
     session: SessionStore,
     http: reqwest::Client,
+    /// What the gateway's latest answer said it takes.
+    gateway: GatewayCapabilities,
     exec: RwLock<Arc<dyn ExactCallExecutor>>,
     /// Holds the OpenID Connect sign-in service's refresh token (the OS keychain in tammad).
     issuer_vault: RwLock<Arc<dyn IssuerVault>>,
@@ -433,6 +436,7 @@ impl BrainService {
             device,
             session,
             http,
+            gateway: GatewayCapabilities::default(),
             exec: RwLock::new(exec),
             issuer_vault: RwLock::new(Arc::new(crate::oidc::NoVault)),
             active: Arc::new(Mutex::new(HashMap::new())),
@@ -905,7 +909,21 @@ impl BrainService {
             self.device.current()?,
             seat,
             self.store.clone(),
-        ))
+        )
+        .noting(self.gateway.clone()))
+    }
+
+    /// Whether the full Brain's gateway takes `capability` from the signed-in seat, by its
+    /// latest answer to a workflow request. Ask once, when a request is first built: a retry
+    /// sends the same request, whatever this says by then.
+    pub fn gateway_supports(&self, capability: &str) -> bool {
+        let Ok((url, _)) = self.brain_url() else {
+            return false;
+        };
+        self.current_session()
+            .ok()
+            .flatten()
+            .is_some_and(|s| self.gateway.supports(&url, &s.seat_jwt, capability))
     }
 
     /// The stored session as a managed bearer for the effective Brain origin: the one refresh

@@ -24,6 +24,7 @@ use crate::auth_flow::SeatAuth;
 use crate::device::{now_ms, unverified_seat_tier, AuthorizeClaim, DeviceIdentity};
 use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
+use crate::gateway::GatewayCapabilities;
 use crate::protocol::{
     limits, paths, ActiveRunsRequest, ActiveRunsResponse, ApiErrorBody, CancelRunRequest,
     EvaluateRequest, EvaluateResponse, NextStepRequest, NextStepResponse, RegisterDeviceRequest,
@@ -165,6 +166,8 @@ pub struct RemoteWorkflowBrain {
     store: Arc<crate::store::BrainStore>,
     /// Seat requests made with this view go out only as this seat (a GitHub App seat key).
     pinned_seat: Option<String>,
+    /// What the gateway's latest answer said it takes.
+    gateway: GatewayCapabilities,
 }
 
 impl std::fmt::Debug for RemoteWorkflowBrain {
@@ -193,6 +196,7 @@ impl RemoteWorkflowBrain {
             store,
             bearer: bearer.map(|b| Bearer::Static(Arc::new(b))),
             pinned_seat: None,
+            gateway: GatewayCapabilities::default(),
         }
     }
 
@@ -212,7 +216,14 @@ impl RemoteWorkflowBrain {
             store,
             bearer: Some(Bearer::Managed(auth)),
             pinned_seat: None,
+            gateway: GatewayCapabilities::default(),
         }
+    }
+
+    /// This view, noting what the gateway takes in `gateway`.
+    pub(crate) fn noting(mut self, gateway: GatewayCapabilities) -> Self {
+        self.gateway = gateway;
+        self
     }
 
     /// This view, sending seat requests only as the seat with key `seat` (see
@@ -546,6 +557,7 @@ impl RemoteWorkflowBrain {
             .send()
             .await
             .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        self.note_gateway(path, None, bearer, &resp);
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(CatalogFetch::NotModified);
@@ -654,6 +666,21 @@ impl RemoteWorkflowBrain {
         }
     }
 
+    /// Notes what the full Brain's gateway takes, as its answer to a workflow request says: a
+    /// refusal and a replay too, since only the latest answer says what holds now.
+    fn note_gateway(
+        &self,
+        path: &str,
+        payload: Option<&[u8]>,
+        bearer: &str,
+        resp: &reqwest::Response,
+    ) {
+        let free = free_seat(bearer) == Some(true);
+        if crate::gateway::answers_for_full(path, payload, free) {
+            self.gateway.record(&self.base_url, bearer, resp.headers());
+        }
+    }
+
     async fn post_once<Resp: DeserializeOwned>(
         &self,
         path: &'static str,
@@ -700,6 +727,7 @@ impl RemoteWorkflowBrain {
             .send()
             .await
             .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        self.note_gateway(path, Some(payload), bearer, &resp);
         let status = resp.status();
         let bytes = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
         if status.is_success() {
