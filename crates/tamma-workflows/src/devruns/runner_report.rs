@@ -384,9 +384,9 @@ fn package_script(argv: &[String]) -> Option<(String, String)> {
     Some((manager, name.to_owned()))
 }
 
-/// The runner a package script runs, read from `package.json`: only a script that is one
-/// command on one line (no `&&`, pipe or redirect) whose first word is vitest or jest.
-fn script_runner(root: &Path, script: &str) -> Option<(Runner, Vec<String>)> {
+/// A `package.json` script's words: only a script that is one command on one line (no `&&`,
+/// pipe or redirect).
+fn script_tokens(root: &Path, script: &str) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(root.join("package.json")).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
     let line = json["scripts"][script].as_str()?;
@@ -394,9 +394,13 @@ fn script_runner(root: &Path, script: &str) -> Option<(Runner, Vec<String>)> {
         return None;
     }
     let tokens = shlex::split(line)?;
-    if tokens.iter().any(|t| is_shell_operator(t)) {
-        return None;
-    }
+    (!tokens.iter().any(|t| is_shell_operator(t))).then_some(tokens)
+}
+
+/// The runner a package script runs, read from `package.json`: only one [`script_tokens`] reads
+/// whose first word is vitest or jest.
+fn script_runner(root: &Path, script: &str) -> Option<(Runner, Vec<String>)> {
+    let tokens = script_tokens(root, script)?;
     let runner = match program(tokens.first()?).as_str() {
         "vitest" => Runner::Vitest,
         "jest" => Runner::Jest,
@@ -603,6 +607,110 @@ fn plan_direct(
     })
 }
 
+/// `argv` made to run only the test files `files` (relative to `root`), for a runner that takes
+/// files as arguments: `node --test`, vitest, jest and pytest, alone or as a one-command
+/// `package.json` script. `None` when the command already names anything that is not a flag (a
+/// file, a folder, or a flag's value: files are never added to a list Tamma cannot tell), or
+/// the runner takes no files; the command then runs whole.
+pub fn only_files(root: &Path, argv: &[String], files: &[String]) -> Option<Vec<String>> {
+    narrowed(root, argv, files, None)
+}
+
+/// [`only_files`] for `file`, and in it only the test a run named `name`, declared as `title`.
+/// The runners take a pattern: every character that is not plain stands for any one, so nothing
+/// of the title is read as a pattern or by a shell. It may then fit more than that test: the
+/// caller checks what ran. `None` for a title whose text is only known at run time.
+pub fn only_test(
+    root: &Path,
+    argv: &[String],
+    file: &str,
+    name: &str,
+    title: &str,
+) -> Option<Vec<String>> {
+    if title.contains("${") || !title.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    narrowed(root, argv, &[file.to_owned()], Some((name, title)))
+}
+
+fn narrowed(
+    root: &Path,
+    argv: &[String],
+    files: &[String],
+    one: Option<(&str, &str)>,
+) -> Option<Vec<String>> {
+    // A name that reads as a flag is never passed on.
+    if files.is_empty() || files.iter().any(|f| f.starts_with('-')) {
+        return None;
+    }
+    let (runner, tokens, script) = match package_script(argv) {
+        Some((_, script)) => {
+            // `npm test`, `npm run test`: nothing of its own after the script's name.
+            let named = argv
+                .iter()
+                .position(|t| *t == script || t == "t" || t == "tst")?;
+            if named + 1 != argv.len() {
+                return None;
+            }
+            let tokens = script_tokens(root, &script)?;
+            let (at, runner) = find_runner(&tokens)?;
+            (runner, tokens[at..].to_vec(), true)
+        }
+        None => {
+            let (at, runner) = find_runner(argv)?;
+            (runner, argv[at..].to_vec(), false)
+        }
+    };
+    let own = match runner {
+        Runner::Node | Runner::Jest => 1,
+        Runner::Vitest => 1 + usize::from(tokens.get(1).is_some_and(|t| t == "run")),
+        Runner::Pytest if tokens.get(1).is_some_and(|t| t == "-m") => 3,
+        Runner::Pytest => 1,
+        _ => return None,
+    };
+    if tokens[own..]
+        .iter()
+        .any(|t| !t.starts_with('-') || t == "--")
+    {
+        return None;
+    }
+    let mut out = argv.to_vec();
+    if script {
+        out.push("--".into());
+    }
+    if let Some((name, title)) = one {
+        if runner == Runner::Pytest {
+            // Its node id, without the parameters.
+            let id = name.split('[').next().unwrap_or(name);
+            if !files.iter().any(|f| id.starts_with(&format!("{f}::"))) {
+                return None;
+            }
+            out.push(id.to_owned());
+            return Some(out);
+        }
+        let mut pattern = String::new();
+        for c in title.chars() {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '_') {
+                pattern.push(c);
+            } else {
+                // One for each UTF-16 unit, as JavaScript counts them.
+                pattern.push_str(&".".repeat(c.len_utf16()));
+            }
+        }
+        let flag = if runner == Runner::Node {
+            "--test-name-pattern"
+        } else {
+            "--testNamePattern"
+        };
+        out.push(format!("{flag}={pattern}"));
+    }
+    if runner == Runner::Jest {
+        out.push("--runTestsByPath".into());
+    }
+    out.extend(files.iter().cloned());
+    Some(out)
+}
+
 /// Words in a runner's output that say it rejected a flag it was given.
 const REJECTED_FLAG: &[&str] = &[
     "unknown option",
@@ -657,6 +765,29 @@ pub fn run_with_report_cancellable(
     timeout: Duration,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> CommandOutcome {
+    run_planned(runner, root, argv, timeout, cancelled, false)
+}
+
+/// Like [`run_with_report_cancellable`], with one `limit` for all of it: a second run without the
+/// reporter gets only what the first left.
+pub fn run_with_report_within(
+    runner: &dyn CommandRunner,
+    root: &Path,
+    argv: &[String],
+    limit: Duration,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> CommandOutcome {
+    run_planned(runner, root, argv, limit, cancelled, true)
+}
+
+fn run_planned(
+    runner: &dyn CommandRunner,
+    root: &Path,
+    argv: &[String],
+    timeout: Duration,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+    one_limit: bool,
+) -> CommandOutcome {
     // Check whether this command even uses a temp report folder before touching `TMPDIR`.
     // Commands that fall back to heuristics (e.g. `npm run test` wrapping `node --test`) or read
     // stdout/existing report directories (`cargo test`, `go test`, `mvn`, `gradle`) need no temp
@@ -681,6 +812,7 @@ pub fn run_with_report_cancellable(
         Source::JunitDirs(dirs) => snapshot(dirs),
         _ => Default::default(),
     };
+    let started = std::time::Instant::now();
     let mut outcome = runner.run_cancellable_with(root, &plan.argv, timeout, cancelled);
     if cancelled() {
         return outcome;
@@ -691,7 +823,12 @@ pub fn run_with_report_cancellable(
             runner = plan.runner.as_str(),
             "the test runner rejected its reporter's flags; running the command as given"
         );
-        return runner.run_cancellable_with(root, argv, timeout, cancelled);
+        let left = if one_limit {
+            timeout.saturating_sub(started.elapsed())
+        } else {
+            timeout
+        };
+        return runner.run_cancellable_with(root, argv, left, cancelled);
     }
     outcome.report = report.map(|r| Arc::new(r.finish()));
     outcome

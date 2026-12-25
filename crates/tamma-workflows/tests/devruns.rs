@@ -115,6 +115,12 @@ const PASS4: &str = "test result: ok. 4 passed; 0 failed; 0 ignored";
 const RED2: &str = "failures:\n    greet_test::greets\n    greet_test::greets_twice\n\ntest result: FAILED. 4 passed; 2 failed; 0 ignored";
 const GREEN_FAIL: &str = "test result: FAILED. 5 passed; 1 failed; 0 ignored";
 
+/// Tamma's own proof of the regression test: it passes with the fix, fails on the reviewed code.
+fn push_regression_proof(runner: &TextRunner) {
+    runner.push(0, "test greets ... ok\ntest greets_empty ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored");
+    runner.push(101, "test greets ... ok\ntest greets_empty ... FAILED\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored");
+}
+
 const RED_TEST: &str = "#[test]\nfn greets() { assert_eq!(greet(), \"hi\"); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
 /// What only the task's own text holds (never in an event).
 const SECRET_TASK: &str = "Greet the admin reported by dev@example.invalid";
@@ -8592,8 +8598,10 @@ fn diff_review_sendback_skips_design_and_red_and_preserves_findings_and_design_n
         }),
     );
     f.runner.push(0, PASS4); // round 1 green #1 (refactor reuses)
+    push_regression_proof(&f.runner);
     f.runner.push(101, GREEN_FAIL); // round 1 verify #1 fails -> sends back to green!
     f.runner.push(0, PASS4); // round 1 green #2 (verify #2 & self_review reuse)
+    push_regression_proof(&f.runner); // the fix changed, so it is proven again
 
     let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
     let st = status(&wf, &work);
@@ -8656,6 +8664,15 @@ fn diff_review_sendback_skips_design_and_red_and_preserves_findings_and_design_n
             "self_review"
         ]
     );
+    // Tamma ran the new test against the reviewed code itself, for each version of the fix (the
+    // last verify repeats the second's, without another run).
+    let proofs: Vec<Value> =
+        f.h.events_of("DEVRUN.TESTS.MEASURED")
+            .into_iter()
+            .filter(|e| e["runId"] == run1_id && e["regressionProof"].is_object())
+            .map(|e| e["regressionProof"]["code"].clone())
+            .collect();
+    assert_eq!(proofs, vec![json!("proven"); 3]);
     assert_eq!(run1_stepped[0]["skippedStages"], json!(["design", "red"]));
     assert_eq!(run1_stepped[0]["sendbackReason"], json!("diff_review"));
     assert!(

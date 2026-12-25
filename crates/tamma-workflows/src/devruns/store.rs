@@ -543,6 +543,24 @@ pub struct Facts {
     /// The commit the run's change is measured against.
     #[serde(default)]
     pub base_oid: Option<String>,
+    /// The work as the review that sent it back saw it, recorded once, before a direct fix's
+    /// first turn: what its new tests must fail on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_revision: Option<super::regression_proof::ReviewedRevision>,
+    /// What Tamma saw of a direct fix's new tests on that revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_proof: Option<super::regression_proof::RegressionProof>,
+    /// What the run's earlier rounds showed: a self-review that sends the fix back starts a new
+    /// round, with a `reviewed_revision` and a `regression_proof` of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_earlier: Option<super::regression_proof::RegressionProof>,
+    /// The fix was self-reviewed since its last turn: a turn that follows is a new round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_self_reviewed: bool,
+    /// The test command whose run with the fix reached the proof's time limit: a project that
+    /// is that slow (one that compiles) is not timed again for each later version of the fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_fix_timed_out: Option<Vec<String>>,
     /// The current step's brief (from the policy that runs the run).
     #[serde(default)]
     pub brief: String,

@@ -68,6 +68,9 @@ pub struct Limits {
     pub max_fix_attempts: u32,
     /// Hard timeout of one local test command.
     pub test_timeout: Duration,
+    /// Hard timeout of each of the two runs that prove a direct fix's new tests
+    /// ([`crate::devruns::regression_proof`]).
+    pub regression_proof_timeout: Duration,
     /// Queued occurrences per schedule under `queue_one`.
     pub max_queued_occurrences: u32,
     /// Grace window: a cron occurrence older than this when evaluated is "missed".
@@ -88,6 +91,7 @@ impl Default for Limits {
             max_rounds: 2,
             max_fix_attempts: 2,
             test_timeout: Duration::from_secs(600),
+            regression_proof_timeout: Duration::from_secs(30),
             max_queued_occurrences: 1,
             misfire_grace_ms: 60_000,
             early_read_wait: Duration::from_secs(120),

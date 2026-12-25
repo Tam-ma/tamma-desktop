@@ -322,17 +322,17 @@ fn test_results_sentence(facts: &Facts) -> &'static str {
 /// Whether a command Tamma ran got to run: it ended with an exit code or hit its time limit
 /// (no exit code without a timeout means it could not start, so it says nothing about the
 /// tests).
-fn ran(o: &crate::ports::CommandOutcome) -> bool {
+pub(super) fn ran(o: &crate::ports::CommandOutcome) -> bool {
     o.exit_code.is_some() || o.timed_out
 }
 
 /// The dependency folders a test run needs that git does not hold.
-const DEPENDENCY_FOLDERS: &[&str] = &["node_modules", ".venv", "venv"];
+pub(super) const DEPENDENCY_FOLDERS: &[&str] = &["node_modules", ".venv", "venv"];
 
 /// Discovers root and nested dependency folders (e.g. `node_modules`, `packages/sub/node_modules`,
 /// `.venv`, `venv`) inside `root` without following symlinks and without descending into `.git`,
 /// build outputs, or already-matched dependency folders.
-fn discover_dependency_folders(root: &Path) -> Vec<std::path::PathBuf> {
+pub(super) fn discover_dependency_folders(root: &Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &Path, rel: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
         if depth > 8 {
             return;
@@ -382,7 +382,10 @@ fn discover_dependency_folders(root: &Path) -> Vec<std::path::PathBuf> {
 /// `.venv`, `venv`): copy-on-write clone where the system supports it, or an isolated recursive
 /// copy otherwise — NEVER symlinking back into `root` so scratch tests cannot mutate the real
 /// worktree. A folder that `base` already tracks is kept; any copy failure fails closed.
-fn link_dependency_folders(root: &Path, scratch: &Path) -> std::result::Result<(), String> {
+pub(super) fn link_dependency_folders(
+    root: &Path,
+    scratch: &Path,
+) -> std::result::Result<(), String> {
     copy_dependency_folders_with_cow(root, scratch, true)
 }
 
@@ -1177,6 +1180,10 @@ fn coding_completion_note(facts: &Facts) -> String {
     } else {
         "The change is written test-first"
     };
+    let proof = facts
+        .regression_shown()
+        .map(|p| format!(" {}", p.sentence()))
+        .unwrap_or_default();
     let skipped: Vec<String> = facts
         .unavailable_checks
         .iter()
@@ -1184,10 +1191,10 @@ fn coding_completion_note(facts: &Facts) -> String {
         .map(|u| format!("{} `{}`", u.stage, u.id))
         .collect();
     if skipped.is_empty() {
-        format!("{what}, checked and self-reviewed.")
+        format!("{what}, checked and self-reviewed.{proof}")
     } else {
         format!(
-            "{what} and self-reviewed. Some checks could not run on this computer and were skipped, not passed: {}.",
+            "{what} and self-reviewed. Some checks could not run on this computer and were skipped, not passed: {}.{proof}",
             skipped.join(", ")
         )
     }
@@ -1325,6 +1332,9 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                         });
                     out["skipped_stages"] = json!(skipped);
                     out["sendback_reason"] = json!(reason);
+                    if let Some(proof) = facts.regression_shown() {
+                        out["regression_proof"] = proof.codes();
+                    }
                 }
             }
             out
@@ -3161,43 +3171,8 @@ impl Workflows {
         let Some(git) = git else {
             return Err(("no_git", "no git to check out the commit".into()));
         };
-        // A folder of Tamma's, outside the agent's scratch folder; the checkout is a fresh
-        // directory made there exclusively, removed when it goes out of scope (a return or a
-        // panic alike).
-        let parent = self
-            .run_baseline_dir(run_id)
-            .map_err(|e| ("no_scratch_folder", format!("no scratch folder: {e}")))?;
-        let scratch = tempfile::Builder::new()
-            .prefix(&format!("baseline-{step_seq}-"))
-            .tempdir_in(&parent)
-            .map_err(|e| ("no_scratch_folder", format!("no scratch folder: {e}")))?;
+        let scratch = self.scratch_checkout(root, run_id, step_seq, git, rev)?;
         let result = (|| {
-            let target = scratch.path().to_string_lossy().into_owned();
-            git.cmd(root)
-                .args([
-                    "clone",
-                    "--quiet",
-                    "--shared",
-                    "--no-checkout",
-                    ".",
-                    &target,
-                ])
-                .run()
-                .map_err(|e| {
-                    (
-                        "checkout_failed",
-                        format!("the scratch checkout could not be made: {e}"),
-                    )
-                })?;
-            git.cmd(scratch.path())
-                .args(["checkout", "--quiet", "--detach", rev])
-                .run()
-                .map_err(|e| {
-                    (
-                        "base_checkout_failed",
-                        format!("the commit could not be checked out: {e}"),
-                    )
-                })?;
             let overlaid = match overlay {
                 Some(paths) => apply_test_overlay(root, scratch.path(), paths)
                     .map_err(|e| ("overlay_failed", e))?,
@@ -3230,17 +3205,80 @@ impl Workflows {
             }
             Ok((out, overlaid, inspected))
         })();
-        // Remove the checkout (a linked dependency folder is removed as a link, not followed).
+        self.drop_scratch_checkout(run_id, scratch);
+        result
+    }
+
+    /// A scratch checkout of `rev` in the run's private temp folder, for
+    /// [`Self::drop_scratch_checkout`] to remove.
+    pub(super) fn scratch_checkout(
+        &self,
+        root: &Path,
+        run_id: &str,
+        step_seq: u32,
+        git: &tamma_git::Git,
+        rev: &str,
+    ) -> std::result::Result<tempfile::TempDir, (&'static str, String)> {
+        // A folder of Tamma's, outside the agent's scratch folder; the checkout is a fresh
+        // directory made there exclusively, removed when it goes out of scope (a return or a
+        // panic alike).
+        let parent = self
+            .run_baseline_dir(run_id)
+            .map_err(|e| ("no_scratch_folder", format!("no scratch folder: {e}")))?;
+        let scratch = tempfile::Builder::new()
+            .prefix(&format!("baseline-{step_seq}-"))
+            .tempdir_in(&parent)
+            .map_err(|e| ("no_scratch_folder", format!("no scratch folder: {e}")))?;
+        let target = scratch.path().to_string_lossy().into_owned();
+        let made = git
+            .cmd(root)
+            .args([
+                "clone",
+                "--quiet",
+                "--shared",
+                "--no-checkout",
+                ".",
+                &target,
+            ])
+            .run()
+            .map_err(|e| {
+                (
+                    "checkout_failed",
+                    format!("the scratch checkout could not be made: {e}"),
+                )
+            })
+            .and_then(|_| {
+                git.cmd(scratch.path())
+                    .args(["checkout", "--quiet", "--detach", rev])
+                    .run()
+                    .map_err(|e| {
+                        (
+                            "base_checkout_failed",
+                            format!("the commit could not be checked out: {e}"),
+                        )
+                    })
+            });
+        if let Err(e) = made {
+            self.drop_scratch_checkout(run_id, scratch);
+            return Err(e);
+        }
+        Ok(scratch)
+    }
+
+    /// Removes the checkout (a linked dependency folder is removed as a link, not followed).
+    pub(super) fn drop_scratch_checkout(&self, run_id: &str, scratch: tempfile::TempDir) {
         if let Err(e) = scratch.close() {
             tracing::warn!(run_id, error = %e, "the scratch checkout could not be removed");
         }
         self.remove_run_baseline_dir(run_id);
-        result
     }
 
     /// Returns (creating if absent) the atomic cancellation flag for `run_id`'s in-flight test
     /// commands, pre-set to `true` if `run_id` is already cancelled/terminal in the store.
-    fn devrun_test_cancel_flag(&self, run_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+    pub(super) fn devrun_test_cancel_flag(
+        &self,
+        run_id: &str,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
         let already_stopped = self
             .read(|c| store::load(c, run_id))
             .ok()
@@ -5060,8 +5098,37 @@ impl Workflows {
             if facts.base_tracked_snapshot_incomplete {
                 return self.devrun_unread_folder_stop(row, data.facts.clone(), &unreadable);
             }
+            // Once, before the first turn: a later attempt starts from the fix so far.
+            if facts.reviewed_revision.is_none()
+                && facts.turn_authors.is_empty()
+                && facts.interrupted_turns == 0
+            {
+                facts.reviewed_revision = git.as_ref().and_then(|g| {
+                    super::regression_proof::ReviewedRevision::now(
+                        g,
+                        &root,
+                        facts.base_tracked_snapshot.clone(),
+                    )
+                });
+            }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+        }
+        // A self-review that sends a direct fix back ends a round: the next one is judged against
+        // the work that was reviewed, not against the first round's.
+        if kind == Kind::Coding && facts.direct_fix_reason.is_some() {
+            let round = facts.fix_self_reviewed;
+            match stage.as_str() {
+                coding::SELF_REVIEW => facts.fix_self_reviewed = true,
+                coding::GREEN | coding::SESSION if round => {
+                    facts.next_regression_round(git.as_ref(), &root);
+                }
+                _ => {}
+            }
+            if facts.fix_self_reviewed != round {
+                let saved = facts.clone();
+                self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+            }
         }
         // Session fell back to staged RED after its red measurement was refused: drop the
         // session's non-test production changes back to `base_oid` while keeping its test files
@@ -7239,6 +7306,23 @@ impl Workflows {
                         }
                     }
                 }
+                // A direct fix has no red: its new tests are proven here, on the reviewed revision.
+                if facts.direct_fix_reason.is_some() && passed {
+                    let proof =
+                        self.prove_regression_tests(root, run_id, step_seq, git, facts, &guards)?;
+                    receipt
+                        .coding
+                        .get_or_insert_with(Default::default)
+                        .passes_on_reviewed =
+                        (!proof.still_passing.is_empty()).then(|| proof.still_passing.clone());
+                    if proof.code == super::regression_proof::FIX_RUN_TIMED_OUT {
+                        facts.regression_fix_timed_out = facts.test_command.clone();
+                    }
+                    facts.regression_proof = Some(proof);
+                } else {
+                    facts.regression_proof = None;
+                }
+                let proof_codes = facts.regression_proof.as_ref().map(|p| p.codes());
                 if let Some(o) = &run {
                     if matches!(stage, coding::SESSION | coding::GREEN | coding::VERIFY) {
                         self.record_measured(
@@ -7249,7 +7333,10 @@ impl Workflows {
                             root,
                             facts,
                             json!({"failingGuards": redacted_names(&failing_guards)}),
-                            json!({"failingGuardCount": failing_guards.len()}),
+                            match proof_codes {
+                                None => json!({"failingGuardCount": failing_guards.len()}),
+                                Some(p) => json!({"failingGuardCount": failing_guards.len(), "regressionProof": p}),
+                            },
                         )?;
                     }
                 }
@@ -11472,11 +11559,11 @@ enum BaseVerify {
 
 /// How a run the load gate turned away is told apart in [`Workflows::run_at`]'s reasons: Tamma
 /// is shutting down, and the step is left for the restart.
-const SHUTTING_DOWN: &str = "shutting_down";
+pub(super) const SHUTTING_DOWN: &str = "shutting_down";
 
 /// The reason a heavy step the load gate did not let run gives: [`SHUTTING_DOWN`] for one the
 /// shutdown turned away, `load_gate` otherwise.
-fn gate_refusal(e: &WorkflowError) -> &'static str {
+pub(super) fn gate_refusal(e: &WorkflowError) -> &'static str {
     if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) {
         SHUTTING_DOWN
     } else {
@@ -11895,14 +11982,14 @@ fn red_guarded_files(
     Ok((guarded, touched_base))
 }
 
-type JournalSnapshot = (
+pub(super) type JournalSnapshot = (
     Vec<(String, Option<String>)>,
     std::collections::BTreeMap<String, Vec<u8>>,
 );
 
 /// Snapshots the pre-swap working-tree state of `paths` into git's object database (`hash-object
 /// -w`) and returns `(journal_entries, saved_blobs)` for atomic in-place base verification.
-fn snapshot_working_tree_for_journal(
+pub(super) fn snapshot_working_tree_for_journal(
     git: &tamma_git::Git,
     root: &Path,
     paths: &[String],
@@ -11964,7 +12051,7 @@ fn snapshot_working_tree_for_journal(
 
 /// Writes/removes/symlinks `entries` into `root` using `blobs` for regular files and records
 /// `ACT.FILES.CHANGED`.
-fn write_working_tree_entries(
+pub(super) fn write_working_tree_entries(
     root: &Path,
     entries: &[(String, Option<String>)],
     blobs: &std::collections::BTreeMap<String, Vec<u8>>,
