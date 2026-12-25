@@ -7927,7 +7927,7 @@ impl Workflows {
             if let Some(s) = kept
                 .iter()
                 .rev()
-                .find(|s| s.role == role && s.stage_id != "clarify")
+                .find(|s| s.role == role && s.stage_id != "clarify" && !s.is_review())
             {
                 out.push((
                     kind,

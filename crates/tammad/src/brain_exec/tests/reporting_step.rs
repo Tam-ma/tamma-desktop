@@ -4,7 +4,7 @@
 //! verdict, and a `reviewer` step that declares nothing is a review, as before.
 
 use super::triage_run::{reply, world, World};
-use super::DaemonExecutor;
+use super::{DaemonExecutor, TurnPermissions};
 use serde_json::{json, Value};
 use tamma_brain_client::driver::{CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use tamma_brain_client::mock::CatalogStage;
@@ -253,31 +253,112 @@ async fn every_declared_review_and_a_silent_reviewer_step_still_need_their_verdi
     }
 }
 
+/// Flow files let other roles vote on a change too. Their vote gives and takes the approval as a
+/// reviewer's does, also a `developer`'s, whose other turns start a new change and clear it; and
+/// the change after it, or the next vote, gets their review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vote_of_any_role_is_the_review_and_starts_no_change() {
+    for role in [Role::Pentester, Role::Developer, Role::Tester] {
+        let w = world().await;
+        let exec = w.executor("#1181");
+        let mut vote = read_only_step("judge", role, None);
+        vote.review_vote = Some(true);
+        for (body, approved) in [
+            (json!({"verdict": "approve", "issues": []}), true),
+            (
+                json!({"verdict": "request_changes", "issues": [
+                    {"id": "x1", "severity": "blocking", "description": "OPEN-ISSUE"}]}),
+                false,
+            ),
+        ] {
+            set_delivery(&exec, !approved);
+            let (out, prompt) = run(&w, &exec, &vote, &body.to_string());
+            assert_eq!(out.status, CallStatus::Succeeded, "{role:?}: {out:?}");
+            assert_eq!(out.review_approved, Some(approved), "{role:?}");
+            assert!(prompt.contains(VERDICT_PROMPT), "{role:?}: {prompt}");
+            // Still verified: the vote changed nothing.
+            assert_eq!(delivery(&exec), (true, approved), "{role:?}");
+            assert!(exec.delivery.lock().unwrap().authors.is_empty(), "{role:?}");
+        }
+
+        let (_, prompt) = run(&w, &exec, &vote, r#"{"verdict": "comment"}"#);
+        assert!(
+            prompt.contains("Your previous review"),
+            "{role:?}: {prompt}"
+        );
+        assert!(prompt.contains("OPEN-ISSUE"), "{role:?}: {prompt}");
+        let next = read_only_step("next", Role::Implementer, None);
+        let (_, prompt) = run(&w, &exec, &next, "done");
+        assert!(prompt.contains("OPEN-ISSUE"), "{role:?}: {prompt}");
+    }
+}
+
 /// What a turn saves says whether its step was a review, and a later change or a re-review gets the
-/// review, never the newer report.
+/// review, never the newer report. The same in a child run, which starts with a copy of the report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_change_and_a_re_review_get_the_review_and_not_a_newer_report() {
-    let w = world().await;
-    let exec = w.executor("#1181");
-    let mut review = read_only_step("judge", Role::Reviewer, None);
-    review.step_seq = 1;
-    let body = json!({"verdict": "request_changes", "issues": [
-        {"id": "x1", "severity": "blocking", "description": "OPEN-ISSUE"}]});
-    run(&w, &exec, &review, &body.to_string());
-    let mut report = reporting_step();
-    report.step_seq = 2;
-    let (out, _) = run(
-        &w,
-        &exec,
-        &report,
-        r#"{"fit": "fits", "note": "REPORT-ONLY"}"#,
-    );
-    assert_eq!(out.status, CallStatus::Succeeded, "{out:?}");
+    for copied_to_a_child_run in [false, true] {
+        let w = world().await;
+        let exec = w.executor("#1181");
+        let mut review = read_only_step("judge", Role::Reviewer, None);
+        review.step_seq = 1;
+        let body = json!({"verdict": "request_changes", "issues": [
+            {"id": "x1", "severity": "blocking", "description": "OPEN-ISSUE"}]});
+        run(&w, &exec, &review, &body.to_string());
+        let mut report = reporting_step();
+        report.step_seq = 2;
+        let (out, _) = run(
+            &w,
+            &exec,
+            &report,
+            r#"{"fit": "fits", "note": "REPORT-ONLY"}"#,
+        );
+        assert_eq!(out.status, CallStatus::Succeeded, "{out:?}");
 
-    for role in [Role::Implementer, Role::Reviewer] {
-        let (_, prompt) = run(&w, &exec, &read_only_step("next", role, None), "done");
-        assert!(prompt.contains("OPEN-ISSUE"), "{role:?}: {prompt}");
-        assert!(!prompt.contains("REPORT-ONLY"), "{role:?}: {prompt}");
+        if copied_to_a_child_run {
+            // The copy is the newest output now.
+            exec.prepare_child_inputs(
+                "run-reporting-step",
+                "run-child",
+                &["look_over".to_owned()],
+                &Default::default(),
+            );
+            let id = &exec.workflow.as_ref().unwrap().workflow_id;
+            let copy =
+                w.wf.cloud_step_output_by_stage(id, "run-child", "look_over")
+                    .unwrap()
+                    .expect("the child run has its copy");
+            assert!(copy.text.contains("REPORT-ONLY"));
+            assert_eq!(copy.review, Some(false));
+        }
+
+        for role in [Role::Implementer, Role::Reviewer] {
+            let (_, prompt) = run(&w, &exec, &read_only_step("next", role, None), "done");
+            assert!(prompt.contains("OPEN-ISSUE"), "{role:?}: {prompt}");
+            assert!(!prompt.contains("REPORT-ONLY"), "{role:?}: {prompt}");
+        }
+    }
+}
+
+/// The approval asks for what the step does. The action it is judged by does not change.
+#[test]
+fn a_reporting_step_does_not_ask_to_review() {
+    let asked = |d: &StepDirective| {
+        let p = TurnPermissions::for_turn(d, d.role, &["read".to_owned()]).unwrap();
+        p.actions
+            .into_iter()
+            .find(|(action, _)| *action == "agent-action:review-diff")
+            .expect("the review action")
+            .1
+    };
+    assert_eq!(
+        asked(&reporting_step()),
+        "Read the project changes and report on them?"
+    );
+    let mut review = reporting_step();
+    review.review_vote = Some(true);
+    for d in [review, read_only_step("judge", Role::Reviewer, None)] {
+        assert_eq!(asked(&d), "Review the project changes?");
     }
 }
 
