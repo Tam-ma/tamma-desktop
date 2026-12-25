@@ -1422,9 +1422,10 @@ impl LiveTurn {
     /// engine decides by the levels of the actions it names. `routing` says who answers and how
     /// the model judged it.
     ///
-    /// Layer 3: when the model's allow of a call of this exact shape was remembered for the
-    /// project ([`crate::approvals::ReadPolicy::judge_shape`]), the call is answered from it with
-    /// no model call, the engine classing the same read actions on this call's own paths
+    /// Layer 3: when the model's allow of a call of this exact shape (a tool on an MCP server
+    /// the action map does not know) was remembered for the project
+    /// ([`crate::approvals::ReadPolicy::judge_shape`]), the call is answered from it with no
+    /// model call, the engine classing the same read actions again
     /// ([`crate::orchestrator_judge::replay`]); the entry that answered it comes back. When the
     /// model is asked and allows a call that may be remembered, with a list of reads only, its
     /// allow is kept for the shape, unless an entry for the shape is kept already (nothing is
@@ -1466,10 +1467,7 @@ impl LiveTurn {
             if r.decision != MemoryDecision::Allow || r.source != MemorySource::Orchestrator {
                 continue;
             }
-            let paths = shape.as_ref().map_or(&[][..], |s| s.paths.as_slice());
-            if let Some(record) =
-                crate::orchestrator_judge::replay(ask, &r.entry_id, actions, paths)
-            {
+            if let Some(record) = crate::orchestrator_judge::replay(ask, &r.entry_id, actions) {
                 routing.to = RouteTo::Orchestrator;
                 routing.answer = Some(OrchestratorAnswer::Judged);
                 routing.judge = Some(record);
@@ -1478,18 +1476,17 @@ impl LiveTurn {
         }
         let record = crate::orchestrator_judge::run(judge, ask, project_id, cancelled);
         if record.outcome == JudgeOutcome::Allowed && !kept_deny {
-            // Only a list of reads is kept ([`crate::approvals::JUDGE_MEMORY_ACTIONS`]), and
-            // never over an entry the shape has already.
+            // Only a list of reads is kept ([`crate::approvals::JUDGE_MEMORY_MCP_ACTIONS`]),
+            // and never over an entry the shape has already.
             let named = record
                 .actions
                 .iter()
                 .map(|a| a.action.clone())
                 .collect::<Vec<_>>();
-            // An allow that rests on a folder the turn did not know is this call's alone.
-            let folder_unknown = crate::orchestrator_judge::unknown_folder(ask);
+            // The shape is an MCP tool's (Layer 3): no shell folder for the allow to rest on.
             if let Some(key) = shape
                 .as_ref()
-                .filter(|_| !kept && !folder_unknown)
+                .filter(|_| !kept)
                 .and_then(|s| s.key_for(&named))
             {
                 policy.memory.remember(&NewMemory {

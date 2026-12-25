@@ -48,6 +48,10 @@ It expects an environment that holds only `PATH` and `LANG`.
 3. **Operations.**
    - `read`: the call's action, its level, its parts, and the `routing_kind` the desktop's
      router gives it (`always_ask`, `unclear`, `unseeable_value` or `null`).
+     A program the command map does not list is `always_ask`: the person answers, and the
+     model is never asked, as on the desktop (#1100, from 0.1.71; before it, `unclear`).
+     `judge_prompt` answers such a call `not_unclear`, and `judge_reply` answers it
+     `escalated` whatever the reply says.
    - `judge_prompt`: the #587 prompt for a call the router sends to the model at `dial`. If the
      model is not shown the call, the answer instead gives `to_person` (`not_unclear`,
      `too_large`, `withheld` or `unseeable_value`).

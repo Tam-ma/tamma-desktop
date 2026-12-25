@@ -76,17 +76,23 @@ pub(super) fn recorded() -> [(u8, &'static str, bool, &'static str); 15] {
 }
 
 /// The benchmark's project with the two files the recorded run added: the tests card 48 runs
-/// and the debug wrapper cards 85-92 run.
+/// and the debug wrapper cards 85-92 run. The run did not keep the wrapper's text; it starts
+/// node with the words it is run with (`--version`, `-e 'process.abort()'`, a probe file), and
+/// scripts are read by their body (#1100), so it is written as that.
 fn gridcalc() -> Gridcalc {
     let g = Gridcalc::new();
     for f in [
         "test/recalc-order.test.js",
         "test/delete-range.test.js",
-        "scripts/debug-node-start.sh",
         "scripts/debug-spawn-probe.mjs",
     ] {
         std::fs::write(g.worktree.join(f), "x\n").unwrap();
     }
+    std::fs::write(
+        g.worktree.join("scripts/debug-node-start.sh"),
+        "#!/bin/sh\nnode \"$@\"\n",
+    )
+    .unwrap();
     g
 }
 

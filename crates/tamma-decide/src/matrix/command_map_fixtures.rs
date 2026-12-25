@@ -1431,6 +1431,12 @@ pub fn everyday_fixture_spec() -> CommandMapSpec {
     CommandMapSpec {
         schema_version: COMMAND_MAP_SCHEMA_VERSION,
         allow_s1_git_commit_push_chain: false,
+        exact_programs: Vec::new(),
+        output_flags: Vec::new(),
+        launchers: Vec::new(),
+        launcher_suffixes: Vec::new(),
+        dependency_folders: Vec::new(),
+        project_wrappers: Vec::new(),
         forms,
     }
 }

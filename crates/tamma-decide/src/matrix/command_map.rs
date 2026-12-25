@@ -33,6 +33,9 @@ pub const COMMAND_MAP_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum accepted size (in bytes) of the signed command-map envelope and decoded JSON payload.
 pub const MAX_COMMAND_MAP_BYTES: usize = 512 * 1024;
+/// The program a shape names for a program run by a path the rules cannot read (`./x.sh`,
+/// `bin/tool`, `/tmp/ls`, a shell running a script file whose body was not read).
+pub const UNTRUSTED_PATH: &str = "<untrusted_path>";
 
 /// Maximum number of forms accepted in a single command map.
 pub const MAX_COMMAND_MAP_FORMS: usize = 1_000;
@@ -379,8 +382,111 @@ pub struct CommandMapSpec {
     /// Defaults to `false` (off until the git commit/push workflow decision lands).
     #[serde(default)]
     pub allow_s1_git_commit_push_chain: bool,
+    /// Programs every use of which a form must name: one no form matches is ACTION.MISSING,
+    /// as a program the map does not list, never a rejection of a form (`map.*`, 85). For a
+    /// program that can also change things outside this computer (`wrangler deploy`,
+    /// `xcodebuild archive`, `rails s -e production`), whose forms list only its local uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_programs: Vec<String>,
+    /// [`OutputFlagsSpec`]: per program, the flags before its subcommand that change only what
+    /// it prints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_flags: Vec<OutputFlagsSpec>,
+    /// [`LauncherSpec`]: the package managers' launchers, and when each may fetch a package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launchers: Vec<LauncherSpec>,
+    /// The endings a launcher's program file may have on Windows (`npx.cmd`, `bunx.exe`),
+    /// matched in any case: the launcher is the same program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launcher_suffixes: Vec<String>,
+    /// Folders dependencies are installed into (`node_modules`, `vendor/bundle`), matched as
+    /// whole path segments anywhere in a path, in any case: a script in one is never read by
+    /// its body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_folders: Vec<String>,
+    /// Programs run by a path that are the project's own wrapper of a listed tool, read by
+    /// their own forms (`./gradlew`), never as a program file the rules cannot read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_wrappers: Vec<String>,
     #[serde(default)]
     pub forms: Vec<CommandFormSpec>,
+}
+
+/// The flags a build or package tool takes before its subcommand that change only what it
+/// prints (`cargo -q test`, `npm --silent test`, `pnpm -s exec vitest run`). None of them
+/// chooses what runs, where, or against which host (`docker -H`, `docker --context`, `pnpm
+/// --dir` and `go -C` are never listed, and stay as written).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputFlagsSpec {
+    pub program: String,
+    /// Flags with no value.
+    #[serde(default)]
+    pub plain: Vec<String>,
+    /// Flags with a value, one of a fixed list (`--color never` or `--color=never`).
+    #[serde(default)]
+    pub valued: Vec<ValuedFlagSpec>,
+}
+
+/// A flag and the values it may take ([`OutputFlagsSpec::valued`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValuedFlagSpec {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
+/// When a launcher may fetch a package from a registry and run it ([`LauncherSpec::fetch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherFetch {
+    /// Never: it runs the project's own binary, or `PATH`'s (`pnpm exec`).
+    Never,
+    /// Unless one of its [`LauncherSpec::offline_flags`] is given (`npx --no`).
+    UnlessOffline,
+    /// Always may (`pnpm dlx`, `bunx`).
+    Always,
+}
+
+/// A package manager's launcher: the program it runs comes after it and its own flags (`npx
+/// --no vitest run`, `pnpm -s exec vitest run`). The matcher reads that program in its place
+/// only when the launcher cannot fetch it; the router looks through every launcher to the
+/// program it runs ([`CommandMap::launched`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LauncherSpec {
+    pub program: String,
+    /// The word after the program (and its [`OutputFlagsSpec`] flags) that makes it a launcher
+    /// (`exec` of `pnpm exec`); none for a program that is only one (`npx`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcommand: Option<String>,
+    pub fetch: LauncherFetch,
+    /// Its own flags that change nothing about what runs (`-q`, `--silent`).
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// Flags that keep it from fetching anything (`--no`, `--offline`).
+    #[serde(default)]
+    pub offline_flags: Vec<String>,
+    /// Flags that let it fetch without asking (`-y`, `--yes`).
+    #[serde(default)]
+    pub fetch_flags: Vec<String>,
+    /// Whether an offline flag counts only with `--` ending the launcher's options (`npm exec
+    /// --offline -- CMD`).
+    #[serde(default)]
+    pub offline_needs_double_dash: bool,
+}
+
+/// What the launcher at a word runs ([`CommandMap::launched`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Launched {
+    /// The word is not a launcher of the map's.
+    NotLauncher,
+    /// A launcher with a flag the map does not list (`npx -p pkg`, `npm exec -c`): what it
+    /// runs cannot be told.
+    Hidden,
+    /// The program it runs starts at word `at` (which may be past the end), and whether the
+    /// launcher may fetch it from a registry first.
+    Runs { at: usize, fetches: bool },
 }
 
 /// Raw top-level payload used during per-form validation so a single unrecognized/unsafe form
@@ -391,6 +497,18 @@ struct RawCommandMapPayload {
     schema_version: u32,
     #[serde(default)]
     allow_s1_git_commit_push_chain: bool,
+    #[serde(default)]
+    exact_programs: Vec<String>,
+    #[serde(default)]
+    output_flags: Vec<OutputFlagsSpec>,
+    #[serde(default)]
+    launchers: Vec<LauncherSpec>,
+    #[serde(default)]
+    launcher_suffixes: Vec<String>,
+    #[serde(default)]
+    dependency_folders: Vec<String>,
+    #[serde(default)]
+    project_wrappers: Vec<String>,
     #[serde(default)]
     forms: Vec<serde_json::Value>,
 }
@@ -447,6 +565,18 @@ pub struct CommandMap {
     key_id: Option<String>,
     issued_at: Option<String>,
     allow_s1_git_commit_push_chain: bool,
+    /// [`CommandMapSpec::exact_programs`].
+    exact_programs: HashSet<String>,
+    /// [`CommandMapSpec::output_flags`].
+    output_flags: Vec<OutputFlagsSpec>,
+    /// [`CommandMapSpec::launchers`].
+    launchers: Vec<LauncherSpec>,
+    /// [`CommandMapSpec::launcher_suffixes`], in lower case.
+    launcher_suffixes: Vec<String>,
+    /// [`CommandMapSpec::dependency_folders`], each split into its lower-case segments.
+    dependency_folders: Vec<Vec<String>>,
+    /// [`CommandMapSpec::project_wrappers`].
+    project_wrappers: Vec<String>,
     dropped_forms: Vec<DroppedForm>,
 }
 
@@ -711,7 +841,7 @@ pub fn build_command_shape(
     let command = if untrusted_path || raw_argv0_full.contains('/') || raw_argv0_full.contains('\\')
     {
         if untrusted_path {
-            "<untrusted_path>".to_owned()
+            UNTRUSTED_PATH.to_owned()
         } else {
             let base = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
             if is_valid_command_name(base) && base.len() <= 40 && shape_name_shown(base) {
@@ -2247,6 +2377,12 @@ impl CommandMap {
             key_id: None,
             issued_at: None,
             allow_s1_git_commit_push_chain: false,
+            exact_programs: HashSet::new(),
+            output_flags: Vec::new(),
+            launchers: Vec::new(),
+            launcher_suffixes: Vec::new(),
+            dependency_folders: Vec::new(),
+            project_wrappers: Vec::new(),
             dropped_forms: Vec::new(),
         }
     }
@@ -2410,6 +2546,25 @@ impl CommandMap {
             key_id: None,
             issued_at: None,
             allow_s1_git_commit_push_chain: raw.allow_s1_git_commit_push_chain,
+            exact_programs: raw.exact_programs.into_iter().collect(),
+            output_flags: raw.output_flags,
+            launchers: raw.launchers,
+            launcher_suffixes: raw
+                .launcher_suffixes
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+            dependency_folders: raw
+                .dependency_folders
+                .iter()
+                .map(|f| {
+                    f.split('/')
+                        .filter(|seg| !seg.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                })
+                .collect(),
+            project_wrappers: raw.project_wrappers,
             dropped_forms,
         })
     }
@@ -2510,7 +2665,127 @@ impl CommandMap {
                 }
             }
         }
+        // A use of an exact program no form names is not a rejected form of it.
+        if self.exact_programs.contains(cmd0) {
+            return SegmentMapOutcome::Rejected(MapRejectionReason::UnmappedSubcommand);
+        }
         SegmentMapOutcome::Rejected(best_rejection)
+    }
+
+    /// The index after the [`OutputFlagsSpec`] flags of the program at `words[at]` (`at + 1`
+    /// when it takes none there). Any word that is not one of them ends them.
+    pub fn output_flags_end<S: AsRef<str>>(&self, words: &[S], at: usize) -> usize {
+        let Some(word) = words.get(at).map(AsRef::as_ref) else {
+            return at;
+        };
+        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let mut end = at + 1;
+        let Some(spec) = self.output_flags.iter().find(|o| o.program == base) else {
+            return end;
+        };
+        let value_ok = |name: &str, value: &str| {
+            spec.valued
+                .iter()
+                .any(|v| v.name == name && v.values.iter().any(|x| x == value))
+        };
+        while let Some(flag) = words.get(end).map(AsRef::as_ref) {
+            if spec.plain.iter().any(|p| p == flag)
+                || flag.split_once('=').is_some_and(|(n, v)| value_ok(n, v))
+            {
+                end += 1;
+            } else if words
+                .get(end + 1)
+                .is_some_and(|v| !flag.contains('=') && value_ok(flag, v.as_ref()))
+            {
+                end += 2;
+            } else {
+                break;
+            }
+        }
+        end
+    }
+
+    /// What the launcher at `words[at]` runs ([`LauncherSpec`]): its output flags, its
+    /// subcommand and its own flags off, up to `--` or the first other word. A package
+    /// spec with a version (`pkg@1.0`) is always fetched.
+    pub fn launched<S: AsRef<str>>(&self, words: &[S], at: usize) -> Launched {
+        let Some(word) = words.get(at).map(AsRef::as_ref) else {
+            return Launched::NotLauncher;
+        };
+        // The program's name: its file name, out of any quotes a caller wrote it back in
+        // (`'C:\nodejs\npx.cmd'`), in lower case and without a Windows ending the map lists.
+        let file = word
+            .trim_matches(['\'', '"'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(word)
+            .trim_matches(['\'', '"'])
+            .to_ascii_lowercase();
+        let base = self
+            .launcher_suffixes
+            .iter()
+            .find_map(|s| file.strip_suffix(s.as_str()))
+            .unwrap_or(file.as_str());
+        let mut j = self.output_flags_end(words, at);
+        let next = words.get(j).map(AsRef::as_ref);
+        let Some(spec) = self.launchers.iter().find(|l| {
+            l.program == base && l.subcommand.as_deref().is_none_or(|sub| next == Some(sub))
+        }) else {
+            return Launched::NotLauncher;
+        };
+        if spec.subcommand.is_some() {
+            j += 1;
+        }
+        let listed = |list: &[String], f: &str| list.iter().any(|x| x == f);
+        let (mut offline, mut fetch_flag, mut double_dash) = (false, false, false);
+        while let Some(flag) = words
+            .get(j)
+            .map(AsRef::as_ref)
+            .filter(|f| f.starts_with('-'))
+        {
+            j += 1;
+            if flag == "--" {
+                double_dash = true;
+                break;
+            }
+            if listed(&spec.offline_flags, flag) {
+                offline = true;
+            } else if listed(&spec.fetch_flags, flag) {
+                fetch_flag = true;
+            } else if !listed(&spec.flags, flag) {
+                return Launched::Hidden;
+            }
+        }
+        let offline = offline && !fetch_flag && (double_dash || !spec.offline_needs_double_dash);
+        let fetches = match spec.fetch {
+            LauncherFetch::Never => false,
+            LauncherFetch::UnlessOffline => !offline,
+            LauncherFetch::Always => true,
+        } || words.get(j).is_some_and(|cmd| cmd.as_ref().contains('@'));
+        Launched::Runs { at: j, fetches }
+    }
+
+    /// Whether `argv0`, a program run by a path, is one of the map's
+    /// [`CommandMapSpec::project_wrappers`] (`./gradlew`).
+    pub fn is_project_wrapper(&self, argv0: &str) -> bool {
+        self.project_wrappers.iter().any(|w| w == argv0)
+    }
+
+    /// Whether `path` passes through one of the map's [`CommandMapSpec::dependency_folders`]
+    /// (`node_modules/.bin/vitest`, `packages/a/node_modules/x/run.sh`,
+    /// `vendor/bundle/ruby/bin/rake`), compared segment by segment in any case.
+    pub fn in_dependency_folder(&self, path: &std::path::Path) -> bool {
+        let segs: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        self.dependency_folders
+            .iter()
+            .filter(|f| !f.is_empty())
+            .any(|f| segs.windows(f.len()).any(|w| w == f.as_slice()))
     }
 }
 
