@@ -48,6 +48,7 @@ struct Fx {
     agent: Arc<ScriptedDevAgent>,
     runner: Arc<Recording>,
     limit: Duration,
+    base: Option<String>,
 }
 
 fn git(repo: &Path, args: &[&str]) {
@@ -92,6 +93,7 @@ fn fx() -> Fx {
         agent,
         runner,
         limit: Duration::from_secs(30),
+        base: None,
     }
 }
 
@@ -150,7 +152,7 @@ impl Fx {
                 request_id: None,
                 test_command: command.map(|c| c.iter().map(|s| (*s).to_owned()).collect()),
                 lint_command: None,
-                base_oid: None,
+                base_oid: self.base.clone(),
                 single_session,
                 direct_fix_reason: Some("diff_review".into()),
             })
@@ -199,7 +201,7 @@ fn a_new_test_that_fails_only_on_the_reviewed_code_is_proven() {
     assert_eq!(
         *seen(&view),
         json!({"code": proof::PROVEN, "proven": true, "newTests": 1, "failed": 1,
-            "timedOut": 0, "stillPassing": 0})
+            "timedOut": 0, "stillPassing": 0, "atLeastOne": false})
     );
     // One run with the fix and one on the reviewed code, of the changed test file alone.
     let runs = f.scratch_runs();
@@ -309,17 +311,18 @@ fn a_sent_back_test_the_agent_corrects_is_proven() {
     assert_eq!(f.prompts().len(), 2);
 }
 
+/// Never settles on the reviewed code (the timer keeps the process up past the limit).
+const HANGS_THERE: &str = "test('odd halves are whole', async () => { while (m.half(5) !== 2) await new Promise((r) => setTimeout(r, 40000)); });\n";
+
 #[test]
-fn a_test_that_hangs_on_the_reviewed_code_counts_as_failing_there_and_says_so() {
+fn a_test_that_hangs_on_the_reviewed_code_is_run_alone_and_said_to_time_out() {
     let mut f = fx();
-    f.limit = Duration::from_secs(6);
-    // Never settles on the reviewed code (the timer keeps the process up past the limit).
-    let hangs = "test('odd halves are whole', async () => { while (m.half(5) !== 2) await new Promise((r) => setTimeout(r, 25000)); });\n";
+    f.limit = Duration::from_secs(8);
     f.fix(
         coding::SESSION,
         &[
             ("src/math.js", FIXED),
-            ("tests/math.test.js", &with_old(hangs)),
+            ("tests/math.test.js", &with_old(HANGS_THERE)),
         ],
     );
     let started = std::time::Instant::now();
@@ -328,11 +331,175 @@ fn a_test_that_hangs_on_the_reviewed_code_counts_as_failing_there_and_says_so() 
     assert_eq!(seen["code"], proof::PROVEN_BY_TIMEOUT, "{view}");
     assert_eq!(seen["timedOut"], 1);
     assert_eq!(seen["failed"], 0);
+    // Both files' runs, then that test alone on the reviewed code and with the fix.
+    let runs = f.scratch_runs();
+    let alone = |r: &Vec<String>| {
+        r.iter()
+            .any(|a| a == "--test-name-pattern=odd halves are whole")
+    };
+    assert_eq!(
+        runs.iter().map(alone).collect::<Vec<_>>(),
+        [false, false, true, true],
+        "{runs:?}"
+    );
     assert!(
-        started.elapsed() < Duration::from_secs(25),
+        started.elapsed() < Duration::from_secs(39),
         "stopped at the limit: {:?}",
         started.elapsed()
     );
+}
+
+/// The second test never ran, and would pass there: neither is proven by the first one's hang.
+#[test]
+fn a_hanging_test_proves_nothing_of_the_one_it_kept_from_running() {
+    let mut f = fx();
+    f.limit = Duration::from_secs(5);
+    f.fix(
+        coding::SESSION,
+        &[
+            ("src/math.js", FIXED),
+            (
+                "tests/math.test.js",
+                &with_old(&format!("{HANGS_THERE}{PASSES_THERE}")),
+            ),
+        ],
+    );
+    let (_wf, view) = f.run(Some(NODE));
+    let seen = seen(&view);
+    assert_eq!(seen["code"], proof::TIMEOUT_UNCLEAR, "{view}");
+    assert_eq!(seen["proven"], false);
+    assert_eq!(f.scratch_runs().len(), 2);
+    assert_eq!(f.prompts().len(), 1);
+}
+
+/// The person committed, or a sync moved the branch, after the run's base: what was reviewed
+/// is the commit checked out then, not the base.
+#[test]
+fn the_reviewed_revision_is_the_commit_checked_out_then_and_not_the_runs_base() {
+    let mut f = fx();
+    let head = |repo: &Path| {
+        tamma_git::Git::system()
+            .unwrap()
+            .cmd(repo)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .text()
+            .trim()
+            .to_owned()
+    };
+    write(
+        &f.repo,
+        &[("src/math.js", "exports.half = (n) => n / 2;\n")],
+    );
+    git(&f.repo, &["commit", "-aqm", "base", "--no-verify"]);
+    f.base = Some(head(&f.repo));
+    write(&f.repo, &[("src/math.js", REVIEWED)]);
+    git(&f.repo, &["commit", "-aqm", "double", "--no-verify"]);
+    f.fix(
+        coding::SESSION,
+        &[
+            ("src/math.js", FIXED),
+            ("tests/math.test.js", &with_old(PASSES_THERE)),
+        ],
+    );
+    f.fix(coding::SESSION, &[]);
+    let (_wf, view) = f.run(Some(NODE));
+    // On the base `double` is missing and the test fails; on the reviewed code it passes.
+    assert_eq!(seen(&view)["code"], proof::PASSES_ON_REVIEWED, "{view}");
+}
+
+/// What the first run leaves behind, new or in a tracked file, is gone in the second.
+#[test]
+fn what_the_first_run_left_in_the_checkout_never_reads_as_proof() {
+    let f = fx();
+    write(
+        &f.repo,
+        &[
+            (".gitignore", "left.json\nnode_modules\n"),
+            ("count.txt", "0"),
+        ],
+    );
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-qm", "files", "--no-verify"]);
+    write(
+        &f.repo,
+        &[("node_modules/dep/index.js", "module.exports = 10;\n")],
+    );
+    // Passes in a checkout that is as it was made; the worktree itself is left alone.
+    let leaves = "const fs = require('node:fs');\ntest('starts clean', () => {\n  assert.equal(m.double(5), require('dep'));\n  if (!process.cwd().includes('baseline-')) return;\n  assert.ok(!fs.existsSync('left.json'));\n  assert.equal(fs.readFileSync('count.txt', 'utf8'), '0');\n  fs.writeFileSync('left.json', '1');\n  fs.writeFileSync('count.txt', '1');\n});\n";
+    f.fix(
+        coding::SESSION,
+        &[
+            ("src/math.js", FIXED),
+            ("tests/math.test.js", &with_old(leaves)),
+        ],
+    );
+    f.fix(coding::SESSION, &[]);
+    let (_wf, view) = f.run(Some(NODE));
+    assert_eq!(seen(&view)["code"], proof::PASSES_ON_REVIEWED, "{view}");
+}
+
+/// Another file's test of the same name passes on the reviewed code: the new one is not sent
+/// back for it.
+#[test]
+fn a_same_named_test_in_another_file_sends_nothing_back() {
+    let f = fx();
+    let head = "const { test } = require('node:test');\nconst assert = require('node:assert/strict');\nconst m = require('../src/math');\n";
+    let same = |body: &str| format!("{head}test('rounds', () => {{ {body} }});\n");
+    write(
+        &f.repo,
+        &[("tests/other.test.js", &same("assert.equal(m.half(4), 2);"))],
+    );
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-qm", "other", "--no-verify"]);
+    f.fix(
+        coding::SESSION,
+        &[
+            ("src/math.js", FIXED),
+            ("tests/new.test.js", &same("assert.equal(m.half(5), 2);")),
+        ],
+    );
+    // Names its files, so it is run whole.
+    let (_wf, view) = f.run(Some(&[
+        "node",
+        "--test",
+        "tests/other.test.js",
+        "tests/new.test.js",
+        "tests/math.test.js",
+    ]));
+    let seen = seen(&view);
+    assert_eq!(seen["stillPassing"], 0, "{view}");
+    assert_eq!(f.prompts().len(), 1, "not sent back");
+    assert!(
+        seen["code"] == proof::PROVEN || seen["code"] == proof::TESTS_AMBIGUOUS,
+        "{view}"
+    );
+}
+
+/// A project whose run with the fix reaches the limit is not timed again for the next version.
+#[test]
+fn a_fix_run_that_reached_the_limit_is_not_made_again() {
+    let mut f = fx();
+    f.limit = Duration::from_secs(2);
+    let slow = "test('slow', async () => { await new Promise((r) => setTimeout(r, 4000)); assert.equal(m.half(5), 2); });\n";
+    f.fix(
+        coding::GREEN,
+        &[
+            ("src/math.js", FIXED),
+            ("tests/math.test.js", &with_old(slow)),
+        ],
+    );
+    f.fix(
+        coding::REFACTOR,
+        &[("src/math.js", &format!("// Halves and doubles.\n{FIXED}"))],
+    );
+    for stage in [coding::VERIFY, coding::SELF_REVIEW] {
+        f.fix(stage, &[]);
+    }
+    let (_wf, view) = f.run_as(Some(NODE), false);
+    assert_eq!(seen(&view)["code"], proof::FIX_RUN_TIMED_OUT, "{view}");
+    assert_eq!(f.scratch_runs().len(), 1);
 }
 
 /// A test that is as slow with the fix shows nothing by reaching the limit.
@@ -457,4 +624,62 @@ fn a_test_that_fails_for_what_the_checkout_lacks_is_not_proven() {
     );
     let (_wf, view) = f.run(Some(NODE));
     assert_eq!(seen(&view)["code"], proof::FIX_RUN_FAILED, "{view}");
+}
+
+/// A self-review that sends the fix back starts a new round. Its test is for a bug the first
+/// fix brought in, which the code the first review saw did not have.
+#[test]
+fn a_round_after_a_self_review_is_judged_against_the_work_that_was_reviewed() {
+    let f = fx();
+    let broken = "exports.half = (n) => Math.floor(n / 2);\nexports.double = (n) => n * 3;\n";
+    f.fix(
+        coding::GREEN,
+        &[
+            ("src/math.js", broken),
+            ("tests/math.test.js", &with_old(FAILS_THERE)),
+        ],
+    );
+    let both = with_old(&format!("{FAILS_THERE}{PASSES_THERE}"));
+    f.fix(
+        coding::GREEN,
+        &[("src/math.js", FIXED), ("tests/math.test.js", &both)],
+    );
+    for stage in [
+        coding::REFACTOR,
+        coding::VERIFY,
+        coding::REFACTOR,
+        coding::VERIFY,
+    ] {
+        f.fix(stage, &[]);
+    }
+    let checks: Vec<Value> = coding::required_checks(coding::SELF_REVIEW)
+        .iter()
+        .map(|id| json!({"id": id, "status": "done", "evidence": "read"}))
+        .collect();
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "checks": checks, "review_approved": false,
+            "review_issues": [{"id": "double", "severity": "major", "category": "acceptance",
+                "summary": "double() triples"}]}),
+    );
+    f.fix(coding::SELF_REVIEW, &[]);
+    let (_wf, view) = f.run_as(Some(NODE), false);
+    let seen = seen(&view);
+    assert_eq!(seen["code"], proof::PROVEN, "{view}");
+    assert_eq!(seen["newTests"], 2, "both rounds' tests");
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .count();
+    assert_eq!(greens, 2, "the second test is not sent back");
+    let codes: Vec<Value> =
+        f.h.events_of("DEVRUN.TESTS.MEASURED")
+            .iter()
+            .filter(|e| e["measuredStage"] == coding::GREEN)
+            .map(|e| e["regressionProof"]["newTests"].clone())
+            .collect();
+    assert_eq!(codes, [json!(1), json!(1)], "each round has its own");
 }

@@ -12400,7 +12400,7 @@ impl Workflows {
                 state["passed"] = json!(true);
                 // The reviewer reads whether the fix's new tests were proven, and never a claim
                 // Tamma did not check.
-                let summary = match &facts.regression_proof {
+                let summary = match facts.regression_shown() {
                     Some(proof) => format!("{summary} {}", proof.sentence()),
                     None => summary.to_owned(),
                 };

@@ -332,7 +332,7 @@ pub(super) const DEPENDENCY_FOLDERS: &[&str] = &["node_modules", ".venv", "venv"
 /// Discovers root and nested dependency folders (e.g. `node_modules`, `packages/sub/node_modules`,
 /// `.venv`, `venv`) inside `root` without following symlinks and without descending into `.git`,
 /// build outputs, or already-matched dependency folders.
-fn discover_dependency_folders(root: &Path) -> Vec<std::path::PathBuf> {
+pub(super) fn discover_dependency_folders(root: &Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &Path, rel: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
         if depth > 8 {
             return;
@@ -1181,8 +1181,7 @@ fn coding_completion_note(facts: &Facts) -> String {
         "The change is written test-first"
     };
     let proof = facts
-        .regression_proof
-        .as_ref()
+        .regression_shown()
         .map(|p| format!(" {}", p.sentence()))
         .unwrap_or_default();
     let skipped: Vec<String> = facts
@@ -1333,7 +1332,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                         });
                     out["skipped_stages"] = json!(skipped);
                     out["sendback_reason"] = json!(reason);
-                    if let Some(proof) = &facts.regression_proof {
+                    if let Some(proof) = facts.regression_shown() {
                         out["regression_proof"] = proof.codes();
                     }
                 }
@@ -5104,17 +5103,32 @@ impl Workflows {
                 && facts.turn_authors.is_empty()
                 && facts.interrupted_turns == 0
             {
-                facts.reviewed_revision =
-                    facts
-                        .base_oid
-                        .clone()
-                        .map(|base| super::regression_proof::ReviewedRevision {
-                            base,
-                            files: facts.base_tracked_snapshot.clone(),
-                        });
+                facts.reviewed_revision = git.as_ref().and_then(|g| {
+                    super::regression_proof::ReviewedRevision::now(
+                        g,
+                        &root,
+                        facts.base_tracked_snapshot.clone(),
+                    )
+                });
             }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+        }
+        // A self-review that sends a direct fix back ends a round: the next one is judged against
+        // the work that was reviewed, not against the first round's.
+        if kind == Kind::Coding && facts.direct_fix_reason.is_some() {
+            let round = facts.fix_self_reviewed;
+            match stage.as_str() {
+                coding::SELF_REVIEW => facts.fix_self_reviewed = true,
+                coding::GREEN | coding::SESSION if round => {
+                    facts.next_regression_round(git.as_ref(), &root);
+                }
+                _ => {}
+            }
+            if facts.fix_self_reviewed != round {
+                let saved = facts.clone();
+                self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+            }
         }
         // Session fell back to staged RED after its red measurement was refused: drop the
         // session's non-test production changes back to `base_oid` while keeping its test files
@@ -7301,6 +7315,9 @@ impl Workflows {
                         .get_or_insert_with(Default::default)
                         .passes_on_reviewed =
                         (!proof.still_passing.is_empty()).then(|| proof.still_passing.clone());
+                    if proof.code == super::regression_proof::FIX_RUN_TIMED_OUT {
+                        facts.regression_fix_timed_out = facts.test_command.clone();
+                    }
                     facts.regression_proof = Some(proof);
                 } else {
                     facts.regression_proof = None;
