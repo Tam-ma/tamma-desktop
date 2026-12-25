@@ -214,4 +214,6 @@ A flow may name fields of a step's reply that later steps or a question need but
 
 ## 10. A Commit Step With Nothing to Commit (`nothing_to_do`)
 
-Desktop reports `action_outcome: nothing_to_do` only for the action `commit`, only when git has nothing new, and only when the step's `accepts_action_outcomes` names it. The receipt stays `failed` with `git_action.nothing_to_commit`. If the gateway refuses it with a 400, the same receipt goes once more without the value.
+Desktop reports `action_outcome: nothing_to_do` only for the action `commit`, only when git has nothing new, and only when the step's `accepts_action_outcomes` names it. The receipt stays `failed` with `git_action.nothing_to_commit`. If the gateway refuses it with a 400 `bad_request`, the same receipt goes once more without the value.
+
+Desktop's own record of the step says `nothing_to_do`, not `failed`. So a run that the flow takes on from there and the server calls completed posts its result and ends its work. No screen shows the status of a single step. A push after such a step still needs a new approval.

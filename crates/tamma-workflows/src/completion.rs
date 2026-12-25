@@ -8219,7 +8219,7 @@ pub(crate) fn cloud_step_failed(wf: &WorkflowRow) -> bool {
             return true;
         };
         match entry["status"].as_str() {
-            Some("succeeded") => {}
+            Some("succeeded" | crate::engine::STEP_NOTHING_TO_DO) => {}
             Some("failed") => {
                 let stage = entry["stage_id"].as_str().unwrap_or_default();
                 let retried_ok = steps.iter().any(|(other_seq_str, other)| {
@@ -18926,6 +18926,18 @@ mod rr889_probes {
         wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
             "1": {"stage_id": "audit", "status": "failed"},
             "2": {"stage_id": "summarize", "status": "succeeded"},
+        });
+        assert!(cloud_step_failed(&wf));
+
+        // A commit that had nothing to commit is no failure, and excuses none of another step.
+        wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
+            "1": {"stage_id": "save", "status": "nothing_to_do"},
+            "2": {"stage_id": "summarize", "status": "succeeded"},
+        });
+        assert!(!cloud_step_failed(&wf));
+        wf.outputs["cloud_runs"]["run-1"]["steps"] = json!({
+            "1": {"stage_id": "save", "status": "failed"},
+            "2": {"stage_id": "save", "status": "nothing_to_do"},
         });
         assert!(cloud_step_failed(&wf));
 

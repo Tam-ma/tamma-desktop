@@ -8,16 +8,16 @@ use tamma_brain_client::protocol::{ActionOutcome, ModelTier};
 use tokio_util::sync::CancellationToken;
 
 /// A run with its own worktree of a repository with one commit.
-struct Run {
-    w: World,
-    row: WorkflowRow,
-    repo: PathBuf,
-    wt: PathBuf,
-    base: String,
+pub(super) struct Run {
+    pub(super) w: World,
+    pub(super) row: WorkflowRow,
+    pub(super) repo: PathBuf,
+    pub(super) wt: PathBuf,
+    pub(super) base: String,
     _repo_dir: tempfile::TempDir,
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     let git = tamma_git::Git::system().unwrap();
     git.cmd(dir)
         .args(args.iter().copied())
@@ -37,7 +37,7 @@ fn turn_call() -> ExactCall {
     }
 }
 
-fn commit_call() -> ExactCall {
+pub(super) fn commit_call() -> ExactCall {
     ExactCall::GitAction {
         action_key: "commit".into(),
         base_ref: None,
@@ -51,7 +51,7 @@ const BASE_TEST: &str = "test('adds', () => { assert.equal(add(1, 2), 3); });\n"
 const WEAKENED_TEST: &str = "test('adds', () => {});\n";
 
 impl Run {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let w = world_with_checkouts().await;
         let repo_dir = tempfile::tempdir().unwrap();
         let repo = std::fs::canonicalize(repo_dir.path()).unwrap();

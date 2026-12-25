@@ -12,6 +12,7 @@
 //!   answer at a gate that binds the hash, given for the hash kept now, went forward; a
 //!   reported hash that differs from the kept one fires `hash_changed` at once, whatever the
 //!   receipt's status;
+//! - a step that takes `nothing_to_do` goes on to the next stage with it;
 //! - a report or hashes on a step that declares neither is refused with `400`.
 //!
 //! Not modelled: retries (a failed attempt ends the run with its reason), routes other than
@@ -23,9 +24,9 @@ use serde_json::{json, Value};
 
 use super::{err, mint, RunState, State};
 use crate::protocol::{
-    AwaitHumanDirective, Decision, ErrorCode, EscalationDirective, HumanWaitKind, NextStepRequest,
-    ReceiptStatus, RespondRequest, RunSummary, StepDirective, WaitBinds, WaitOption,
-    PROTOCOL_VERSION,
+    ActionOutcome, AwaitHumanDirective, Decision, ErrorCode, EscalationDirective, HumanWaitKind,
+    NextStepRequest, ReceiptStatus, RespondRequest, RunSummary, StepDirective, WaitBinds,
+    WaitOption, PROTOCOL_VERSION,
 };
 
 /// One stage of an engine 8 catalog flow (see [`super::MockBrain::set_catalog_flow`]).
@@ -299,6 +300,13 @@ pub(super) fn next(
                 }
             }
         }
+    }
+    // The stage's own route for a commit with nothing to commit: here always the next stage.
+    if req.receipt.action_outcome == Some(ActionOutcome::NothingToDo)
+        && d.accepts_action_outcome(ActionOutcome::NothingToDo)
+    {
+        c.at += 1;
+        return issue(st, run_id);
     }
     if req.receipt.status != ReceiptStatus::Succeeded {
         return escalate(st, run_id, &d.stage_id, "stage_failed");
