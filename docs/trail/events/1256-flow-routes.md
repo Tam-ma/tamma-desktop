@@ -16,6 +16,7 @@ A flow's `routes` say where a run goes after a step's result or a person's choic
 ## What we learned
 - Real flows found what made-up ones did not: a `commit` call that never counted as done, and a locked text used after an answer that was no approval.
 - The stand-in follows the cell's code as read, not a live cell. Its header lists what it leaves out.
+- A check that cannot fail proves nothing: Desktop records an approval only for the id `approve` here, and no flow in the test has one, so "no approval was recorded" was always true. A test's name must also say no more than it checks.
 
 ## Keep doing
 - Take test flows from the flows repo, without their texts, and never name one in the code under test.

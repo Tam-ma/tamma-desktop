@@ -2760,11 +2760,10 @@ impl ExactCallExecutor for DaemonExecutor {
                 )
                 .ok()??,
         };
-        // The cell holds the hash as the receipt carried it, never the output's own.
-        let sha_differs = |sha256: &str| {
-            expected_sha.is_some_and(|expected| {
-                w.sent_hash(&wf.workflow_id, run_id, sha256)
-                    .map_or(true, |sent| sent != expected)
+        let sha_differs = |own: &str| {
+            expected_sha.is_some_and(|held| {
+                !w.is_held_hash(&wf.workflow_id, run_id, own, held)
+                    .unwrap_or(false)
             })
         };
         let truncated = step.is_truncated();
@@ -2971,6 +2970,15 @@ impl ExactCallExecutor for DaemonExecutor {
         w.sent_hash(&wf.workflow_id, run_id, sha256)
             .inspect_err(|e| tracing::warn!(error = %e, "could not hash a saved output to send"))
             .ok()
+    }
+
+    fn is_held_hash(&self, run_id: &str, own: &str, held: &str) -> bool {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return false;
+        };
+        w.is_held_hash(&wf.workflow_id, run_id, own, held)
+            .inspect_err(|e| tracing::warn!(error = %e, "could not check a hash the server holds"))
+            .unwrap_or(false)
     }
 
     fn on_output_refused(
@@ -4157,6 +4165,11 @@ Return a JSON object with:
         }
         if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
             let status_str = match outcome.status {
+                // The receipt says `failed`, but nothing went wrong, and the flow has its own way
+                // on from here: a run that gets to its end did all of its work.
+                _ if tamma_brain_client::is_nothing_to_do(ctx.directive, call, &outcome) => {
+                    tamma_workflows::engine::STEP_NOTHING_TO_DO
+                }
                 CallStatus::Succeeded => "succeeded",
                 CallStatus::NeedsRevision => "needs_revision",
                 CallStatus::Failed => "failed",
@@ -9608,6 +9621,7 @@ mod tests {
     mod held_inherited_env;
     mod held_secret_write;
     mod matrix_tool_resolution;
+    mod nothing_to_do_run;
     mod out_of_time;
     mod plan_approval_binding;
     mod probe816;

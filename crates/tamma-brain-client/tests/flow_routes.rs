@@ -21,8 +21,8 @@ use tamma_brain_client::driver::{
 };
 use tamma_brain_client::fill::LocalStageOutput;
 use tamma_brain_client::protocol::{
-    capabilities_for, ActionOutcome, AnsweredBy, AwaitHumanDirective, DocumentKind, ExactCall,
-    IssueContext, StartRunRequest, PROTOCOL_VERSION_V2,
+    capabilities_for, ActionOutcome, AnsweredBy, AwaitHumanDirective, DocumentKind, ErrorCode,
+    ExactCall, IssueContext, StartRunRequest, PROTOCOL_VERSION_V2,
 };
 use tamma_brain_client::step_output::output_hash;
 use tamma_brain_client::store::BrainStore;
@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 #[path = "flow_routes/cell.rs"]
 mod cell;
 
-use cell::{Answer, FlowCell, RUN_ID};
+use cell::{Answer, FlowCell, RUN_ID, STEP_BUDGET};
 
 /// What the agent does with one turn.
 #[derive(Clone)]
@@ -523,6 +523,85 @@ async fn a_result_the_wire_does_not_name_is_not_guessed() {
     );
 }
 
+/// What the executor names as the result is no result of its own beside a valid report.
+#[tokio::test]
+async fn the_report_decides_over_a_result_the_executor_names() {
+    let run = Run::start(
+        write_and_prove_tests(),
+        vec![
+            (
+                "receive_plan",
+                vec![Turn::Claims("some", json!({"plan_result": "none"}))],
+            ),
+            (
+                "return_tests",
+                vec![Turn::Says(json!({"tests_result": "nothing_to_test"}))],
+            ),
+        ],
+    )
+    .await;
+    let (_, cell) = run.finish().await;
+    assert_eq!(
+        cell.results(),
+        [
+            result("receive_plan", Some("none")),
+            result("return_tests", Some("nothing_to_test")),
+        ]
+    );
+    assert!(cell.failures().is_empty(), "{:?}", cell.failures());
+}
+
+// The limits of a flow.
+
+/// A draft and a check whose result sends it back, at most twice.
+fn looping_flow(max_steps: u64) -> Value {
+    json!({
+        "workflow_id": "routes-loop",
+        "max_steps": max_steps,
+        "loops": {"rounds": {"max": 2}},
+        "stages": [
+            {"stage_id": "draft", "title": "Draft", "role": "tech_writer", "kind": "work"},
+            {
+                "stage_id": "look", "title": "Look", "role": "researcher", "kind": "work",
+                "result": ["fine", "again"],
+                "output": {"report": {"found": {"enum": ["fine", "again"]}}, "result_from": "found"},
+                "routes": {"fine": "next", "again": {"goto": "draft", "loop": "rounds"}},
+            },
+        ],
+    })
+}
+
+#[tokio::test]
+async fn results_that_go_round_end_the_run_at_the_loops_cap() {
+    let again = vec![("look", vec![Turn::Says(json!({"found": "again"}))])];
+    let run = Run::start(looping_flow(60), again).await;
+    let (outcome, cell) = run.finish().await;
+
+    // The first round and the two the loop allows. The third `again` has no round left.
+    assert_eq!(
+        stages(&cell),
+        ["draft", "look", "draft", "look", "draft", "look"]
+    );
+    assert_eq!(cell.outcome().as_deref(), Some("loop_cap_reached"));
+    let RunOutcome::Escalated { .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+}
+
+#[tokio::test]
+async fn a_run_stops_at_the_flows_number_of_steps() {
+    let again = vec![("look", vec![Turn::Says(json!({"found": "again"}))])];
+    let run = Run::start(looping_flow(3), again).await;
+    let (outcome, cell) = run.finish().await;
+
+    assert_eq!(stages(&cell), ["draft", "look", "draft"]);
+    assert_eq!(cell.outcome().as_deref(), Some(STEP_BUDGET));
+    let RunOutcome::Halted { code, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(code, STEP_BUDGET);
+}
+
 // Named choices.
 
 #[tokio::test]
@@ -607,6 +686,46 @@ async fn an_id_the_question_does_not_offer_is_refused_here() {
     assert_eq!(run.cell.responds(), Vec::<Value>::new());
     assert_eq!(run.open().unwrap().wait_id, wait.wait_id);
     run.task.abort();
+}
+
+#[tokio::test]
+async fn an_answer_to_a_question_that_was_replaced_is_refused_here() {
+    let run = Run::start(gated_flow(json!("none")), vec![]).await;
+    let first = run.question().await;
+    run.answer(&first, "redraft", AnsweredBy::User)
+        .await
+        .unwrap();
+    let second = run.question().await;
+
+    assert!(run
+        .answer(&first, "ship-it", AnsweredBy::User)
+        .await
+        .is_err());
+    assert_eq!(run.cell.responds().len(), 1, "only the first answer went");
+    assert_eq!(run.open().unwrap().wait_id, second.wait_id);
+    run.task.abort();
+}
+
+/// The person is told that an answer with the token of a past step was not taken. It is not sent
+/// again, no step runs on it, and the run stops here as failed.
+#[tokio::test]
+async fn an_answer_with_a_stale_run_token_is_not_taken() {
+    let run = Run::start(gated_flow(json!("none")), vec![]).await;
+    let wait = run.question().await;
+    run.cell.renew_token_elsewhere();
+
+    let refused = run
+        .answer(&wait, "ship-it", AnsweredBy::User)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::StaleStep), "{refused:?}");
+    assert_eq!(run.cell.responds().len(), 1);
+    assert_eq!(run.cell.answers(), []);
+    let (outcome, cell) = run.finish().await;
+    let RunOutcome::Failed { .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(stages(&cell), ["draft"]);
 }
 
 // Who may pick.
@@ -823,8 +942,9 @@ async fn a_locked_text_that_is_gone_refuses_the_yes_and_takes_the_no() {
 const ONLY_HERE: &str = "Keep the export in this release.";
 
 /// Runs `flow` to the gate that binds a hash, picks `choice` there, and gives the run back once
-/// `after` has reported. Checks that the text the person saw is the one `after` worked on, and
-/// that the answer recorded no approval.
+/// `after` has reported. Checks by hash that `after` ran on the text the person saw, and that the
+/// answer recorded no approval: the gate marks another option as the yes. What `after` then posts
+/// is not looked at here.
 async fn goes_on_without_a_yes(
     flow: Value,
     choice: &str,
@@ -864,7 +984,7 @@ async fn goes_on_without_a_yes(
 }
 
 #[tokio::test]
-async fn a_rejected_scope_change_is_still_posted_from_the_locked_text() {
+async fn a_rejected_scope_change_still_runs_its_post_step_on_the_locked_text() {
     goes_on_without_a_yes(
         real_flow(include_str!("flow_routes/scope-change.json")),
         "reject",

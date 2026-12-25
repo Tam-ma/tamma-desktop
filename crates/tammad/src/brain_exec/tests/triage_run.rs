@@ -120,7 +120,7 @@ pub(super) struct World {
     pub(super) issues: Arc<RecordingIssues>,
     pub(super) mock: MockBrain,
     pub(super) svc: BrainService,
-    checkout: PathBuf,
+    pub(super) checkout: PathBuf,
     /// The run's own worktree: where its turns work.
     pub(super) worktree: PathBuf,
     pids: tamma_core::agent_pids::AgentPidRegistry,

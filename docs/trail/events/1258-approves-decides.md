@@ -1,7 +1,7 @@
 ---
 schema: 1
-kind: incident
-issue: 1215
+kind: pr
+pr: 1258
 title: The option a flow marks as approving decides what a yes is
 date: 2026-12-25
 session: f53bb4c8-0ed9-4349-aec2-1cfdf65c493b
