@@ -389,6 +389,12 @@ export function providerHealthText(v: unknown): string | null {
       return i18n.t("providerHealth.chat.tools_hidden", { account });
     case "hooks_off":
       return i18n.t("providerHealth.chat.hooks_off", { account });
+    case "files_left_out": {
+      if (Array.isArray(h["files"]) && h["files"].includes("*")) return i18n.t("providerHealth.chat.files_left_out_all");
+      const files = Array.isArray(h["files"]) ? h["files"].filter((f): f is string => typeof f === "string").join(", ") : "";
+      const more = typeof h["more"] === "number" ? h["more"] : 0;
+      return i18n.t(more > 0 ? "providerHealth.chat.files_left_out_more" : "providerHealth.chat.files_left_out", { files, more: String(more) });
+    }
     case "tools_back":
       return i18n.t("providerHealth.chat.toolsBack", { account });
     case "back":

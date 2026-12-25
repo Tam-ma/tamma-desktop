@@ -190,6 +190,40 @@ fn hooks_that_do_not_run_are_told_once_per_account_and_change_nothing_else() {
 }
 
 #[test]
+fn files_left_out_of_a_turn_are_told_once_until_they_change() {
+    let rig = rig("claude", true);
+    let turn = |files: &[&str]| {
+        let exec = TurnExecutionContext::default();
+        exec.note_files_left_out(&files.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>());
+        rig.hub
+            .run_turn_streaming(
+                spec(json!({"workflow_id": "wf", "role": "coder", "input": "work"})),
+                &exec,
+            )
+            .unwrap();
+    };
+    turn(&[]);
+    turn(&["CLAUDE.md"]);
+    turn(&["CLAUDE.md"]);
+    turn(&["a", "b", "c", "d", "e", "f", "g"]);
+    let told: Vec<_> = rig
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| t == ev::ACCOUNT_FILES_LEFT_OUT)
+        .map(|(_, p)| (p["files"].clone(), p["more"].clone()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (json!(["CLAUDE.md"]), json!(0)),
+            (json!(["a", "b", "c", "d", "e"]), json!(2)),
+        ]
+    );
+}
+
+#[test]
 fn stripped_tools_mark_the_account_until_a_turn_sees_them() {
     let rig = rig("claude", true);
     rig.streamed_turn(vec![inventory(Some("connected"), 0)])

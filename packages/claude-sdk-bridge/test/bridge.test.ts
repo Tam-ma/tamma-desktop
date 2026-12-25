@@ -17,7 +17,7 @@ import {
   parseInbound,
   runBridge,
 } from "../src/index.js";
-import { userMessage } from "../src/bridge.js";
+import { MESSAGE_END, userMessage } from "../src/bridge.js";
 
 it("accepts UTF-8 frames at the byte limit and rejects larger ones", () => {
   const empty = JSON.stringify({ type: "user", text: "" });
@@ -171,7 +171,7 @@ describe("runBridge", () => {
   it("never ends a message with a text that mentions a path", () => {
     const texts = (text: string) => userMessage(text).message.content.map((b) => b.text);
     expect(texts("go")).toEqual(["go"]);
-    expect(texts("see @.env")).toEqual(["see @.env", "(End of message.)"]);
+    expect(texts("see @.env")).toEqual(["see @.env", MESSAGE_END]);
   });
 
   it("streams SDK messages and maps start onto SDK options", async () => {

@@ -34,10 +34,14 @@ export function errorText(e: unknown): string {
   return raw.length > ERROR_BUDGET ? `${raw.slice(0, ERROR_BUDGET)}…` : raw;
 }
 
-/** Claude Code loads the file behind each `@path` in a message's last text block by itself,
- * with no tool call to ask about: a text with an `@` is never the last block. */
+/** Ends a message with an `@` in it. */
+export const MESSAGE_END =
+  "(End of message. A file named after an at sign is not attached: if the message asks you to look at it, read it with your tools.)";
+
+/** A message attaches no file: the agent reads the text as written, and reads a file it wants
+ * through a tool call. */
 export function userMessage(text: string): SdkUserMessage {
-  const blocks = text.includes("@") ? [text, "(End of message.)"] : [text];
+  const blocks = text.includes("@") ? [text, MESSAGE_END] : [text];
   return {
     type: "user",
     message: { role: "user", content: blocks.map((t) => ({ type: "text", text: t })) },

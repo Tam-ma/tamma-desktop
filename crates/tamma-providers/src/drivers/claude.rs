@@ -32,6 +32,7 @@ use crate::driver::{
     ProviderError, ReasonCode, TokenUsage, TurnEvent, TurnExecutionContext, TurnOutcome,
     TurnRequest, UserQuestionRequest,
 };
+use crate::drivers::claude_files::LeftOut;
 use crate::drivers::harness::{
     classify_stderr, classify_text, claude_limit_notice_error, claude_result_after_with_models,
     claude_usage, claude_usage_reported, is_claude_limit_notice, normalize_claude_model,
@@ -803,13 +804,12 @@ fn rate_limit_window(kind: &str) -> String {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StreamJsonWire;
 
-/// Ends a message that mentions a path ([`user_content`]).
-const MESSAGE_END: &str = "(End of message.)";
+/// Ends a message with an `@` in it ([`user_content`]).
+const MESSAGE_END: &str = "(End of message. A file named after an at sign is not attached: if \
+the message asks you to look at it, read it with your tools.)";
 
-/// A message to the agent. Claude Code loads the file behind each `@path` in a message's last
-/// text block by itself, with no tool call to ask about, and Tamma's prompts carry text from
-/// elsewhere (an issue, another agent). So a text with an `@` is never the last block: the
-/// agent reads it as written, and asks for a file it wants.
+/// A message to the agent. It attaches no file: the agent reads the text as written, and reads
+/// a file it wants through a tool call.
 fn user_content(text: &str) -> Value {
     let mut blocks = vec![json!({"type": "text", "text": text})];
     if text.contains('@') {
@@ -1805,7 +1805,7 @@ fn drive_inner(
                         _ => continue,
                     };
                     if let Err(e) = checked {
-                        // Nothing was sent to a model, and nothing will be.
+                        // The prompt was not sent, and will not be.
                         outcome = Some(Err(e));
                         peer.close_stdin();
                         break 'frames;
@@ -1933,6 +1933,8 @@ pub(crate) struct Launch {
     pub opening: Opening,
     pub transport: ClaudeTransport,
     pub mcp_file: Option<McpConfigFile>,
+    /// See [`LeftOut::names`].
+    pub left_out: Vec<String>,
 }
 
 fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String> {
@@ -1993,7 +1995,7 @@ fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
     let asks = now["permissions"]["ask"]
         .as_array()
         .is_some_and(|rules| rules.iter().any(|r| r == "*"));
-    // An organization's hooks run whatever Tamma sets, and may answer before Tamma does.
+    // Tamma cannot turn an organization's hooks off.
     let foreign_hooks = sources
         .into_iter()
         .flatten()
@@ -2025,32 +2027,21 @@ fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
 
 /// The settings every turn starts with, on top of the person's own: each tool call asks Tamma,
 /// and nothing else answers in its place. The person's `deny` rules still count.
-fn gate_settings(ctx: &DriverContext) -> Map<String, Value> {
+fn gate_settings(ctx: &DriverContext, left_out: &LeftOut) -> Map<String, Value> {
     let mut settings = Map::new();
-    // A hook can answer a permission request before Tamma does.
+    // Tamma decides every call, so no hook does.
     settings.insert("disableAllHooks".into(), Value::Bool(true));
-    // Otherwise a command in Claude Code's own sandbox runs without asking.
+    // A command asks in Claude Code's own sandbox too.
     settings.insert("sandbox".into(), json!({"autoAllowBashIfSandboxed": false}));
     settings.insert("permissions".into(), claude_projects_permissions(ctx));
-    let mut excluded = secret_file_globs();
-    if let Some(cwd) = &ctx.cwd {
-        let real = tamma_core::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
-        for link in links_out(cwd) {
-            excluded.push(path_glob(&link));
-            // The same link, as the turn's folder was given.
-            if let Some(inside) = link.strip_prefix(&real).ok().filter(|_| real != *cwd) {
-                excluded.push(path_glob(&cwd.join(inside)));
-            }
-        }
-    }
-    settings.insert("claudeMdExcludes".into(), json!(excluded));
+    settings.insert("claudeMdExcludes".into(), json!(left_out.globs));
     settings
 }
 
-/// `text` with each mention of a file parted from its `@` (`@ src/a.rs`), so Claude Code loads
-/// none by itself. A mention is an `@` at the start of a word, before something that is written
+/// `text` with each mention of a file parted from its `@` (`@ src/a.rs`): a mention attaches
+/// nothing. A mention is an `@` at the start of a word, before something that is written
 /// as a path or that names something in `cwd`: a mail address, `@types/node` or `@decorator`
-/// stays as it is. The second guard, next to [`user_content`].
+/// stays as it is. See [`user_content`].
 fn part_mentions(text: &str, cwd: Option<&Path>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut before = None;
@@ -2078,83 +2069,6 @@ fn names_a_file(rest: &str, cwd: Option<&Path>) -> bool {
         .unwrap_or_default()
         .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
     !name.is_empty() && cwd.is_some_and(|dir| dir.join(name).symlink_metadata().is_ok())
-}
-
-/// The links in the project that lead out of it or to a secret file. Claude Code loads a
-/// `CLAUDE.md`, a rule or an import through one by itself, with no tool call to ask about.
-/// In a repository every link git does not ignore, submodules aside; elsewhere the
-/// instruction files of the folder itself.
-fn links_out(cwd: &Path) -> Vec<PathBuf> {
-    let Ok(cwd) = tamma_core::paths::canonicalize(cwd) else {
-        return Vec::new();
-    };
-    let rules = std::fs::read_dir(cwd.join(".claude/rules"));
-    let mut found: Vec<PathBuf> = ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"]
-        .map(|name| cwd.join(name))
-        .into_iter()
-        .chain(rules.into_iter().flatten().flatten().map(|e| e.path()))
-        .collect();
-    let mut root = cwd.clone();
-    if let Ok(git) = tamma_git::Git::system() {
-        let git = git.with_deadline(Some(Instant::now() + LINKS_TIME));
-        let list = |dir: &Path, args: &[&str]| {
-            let out = git.cmd(dir).args(args.iter().copied()).run();
-            out.map(|out| out.stdout).unwrap_or_default()
-        };
-        let top = list(&cwd, &["rev-parse", "--show-toplevel"]);
-        let top = String::from_utf8_lossy(&top).trim().to_owned();
-        if let Some(top) = (!top.is_empty())
-            .then(|| tamma_core::paths::canonicalize(Path::new(&top)).ok())
-            .flatten()
-        {
-            root = top;
-            let tracked = list(&root, &["ls-files", "-s", "-z"]);
-            let new = list(&root, &["ls-files", "-o", "--exclude-standard", "-z"]);
-            let tracked = tamma_git::runner::split_nul(&tracked)
-                .filter(|entry| entry.starts_with(b"120000 "))
-                .filter_map(|entry| entry.splitn(2, |b| *b == b'\t').nth(1));
-            found.extend(
-                tracked
-                    .chain(tamma_git::runner::split_nul(&new))
-                    .map(|path| root.join(String::from_utf8_lossy(path).as_ref())),
-            );
-        }
-    }
-    found.retain(|path| {
-        path.is_symlink()
-            && tamma_core::paths::canonicalize(path).is_ok_and(|real| {
-                !real.starts_with(&root) || tamma_sensitive_paths::is_secret_path(&real)
-            })
-    });
-    found.sort();
-    found.dedup();
-    found
-}
-
-/// `path` as a glob. Claude Code's globs have no escape that holds, so a character that means
-/// something in one is any single character.
-fn path_glob(path: &Path) -> String {
-    let path = tamma_core::paths::simplified(path).to_string_lossy();
-    let part = |c| match c {
-        '\\' if cfg!(windows) => '/',
-        '\\' | '*' | '[' | ']' | '{' | '}' | '(' | ')' | '!' | '+' | '@' | '|' => '?',
-        c => c,
-    };
-    path.chars().map(part).collect()
-}
-
-/// How long [`links_out`] may take.
-const LINKS_TIME: Duration = Duration::from_secs(5);
-
-/// The project's secret files, which a `CLAUDE.md` may not import (`@.env`): an import is
-/// loaded with no tool call to ask about.
-fn secret_file_globs() -> Vec<String> {
-    use tamma_sensitive_paths::{SECRET_DIRS, SECRET_NAMES, SECRET_PREFIXES, SECRET_SUFFIXES};
-    let dirs = SECRET_DIRS.iter().map(|d| format!("**/{d}/**"));
-    let names = SECRET_NAMES.iter().map(|n| format!("**/{n}"));
-    let prefixes = SECRET_PREFIXES.iter().map(|p| format!("**/{p}*"));
-    let suffixes = SECRET_SUFFIXES.iter().map(|s| format!("**/*{s}"));
-    dirs.chain(names).chain(prefixes).chain(suffixes).collect()
 }
 
 /// `--settings` permission rules: every tool asks, and Claude Code's own `projects` folder
@@ -2293,6 +2207,9 @@ impl ClaudeDriver {
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
         let prompt = part_mentions(&Self::prompt(req), ctx.cwd.as_deref());
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = ctx.env.get(home);
+        let left_out = LeftOut::of(ctx.cwd.as_deref(), home.map(Path::new));
         match transport {
             ClaudeTransport::StreamJson => {
                 let mut args: Vec<String> = vec![
@@ -2311,7 +2228,7 @@ impl ClaudeDriver {
                 if let Some(model) = model {
                     args.push(format!("--model={model}"));
                 }
-                let mut settings = gate_settings(ctx);
+                let mut settings = gate_settings(ctx, &left_out);
                 if let Some(options) = &req.options {
                     if let Some(level) = options.reasoning_effort.as_deref() {
                         args.push(format!("--effort={}", safe_token("effort", level)?));
@@ -2406,6 +2323,7 @@ impl ClaudeDriver {
                     },
                     transport,
                     mcp_file,
+                    left_out: left_out.names,
                 })
             }
             ClaudeTransport::AgentSdk => {
@@ -2439,7 +2357,7 @@ impl ClaudeDriver {
                     "includePartialMessages": true,
                 });
                 // On every turn: a bridge that does not know it refuses the turn.
-                start["settings"] = json!(Value::Object(gate_settings(ctx)).to_string());
+                start["settings"] = json!(Value::Object(gate_settings(ctx, &left_out)).to_string());
                 // Sent only on restricted turns: an older bridge rejects the unknown fields
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
@@ -2467,6 +2385,7 @@ impl ClaudeDriver {
                     },
                     transport,
                     mcp_file: None,
+                    left_out: left_out.names,
                 })
             }
         }
@@ -2856,6 +2775,7 @@ impl ProviderDriver for ClaudeDriver {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
+        exec.note_files_left_out(&launch.left_out);
         let mut extra_env_owned: Vec<(&str, String)> = Vec::new();
         if let Some(g) = launcher_guard.as_ref() {
             if let Some(script) = g.script_path().to_str() {

@@ -54,6 +54,12 @@ pub(crate) enum Signal {
     },
     /// This account's tool has hooks that do not run in Tamma.
     HooksOff { id: String },
+    /// Files were left out of this account's turn.
+    FilesLeftOut {
+        id: String,
+        files: Vec<String>,
+        more: u64,
+    },
     /// The hub and the Orchestrator are open: handle what waited, look at known issues.
     Wake,
 }
@@ -95,6 +101,24 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
         ev::QUOTA_RECOVERED => s("accountId")
             .map(|id| vec![account(id, s("switchedFrom").is_some())])
             .unwrap_or_default(),
+        ev::ACCOUNT_FILES_LEFT_OUT => {
+            let files: Vec<String> = p["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect();
+            s("accountId")
+                .filter(|_| !files.is_empty())
+                .map(|id| {
+                    vec![Signal::FilesLeftOut {
+                        id: id.to_owned(),
+                        files,
+                        more: p["more"].as_u64().unwrap_or(0),
+                    }]
+                })
+                .unwrap_or_default()
+        }
         ev::ACCOUNT_HOOKS_OFF => s("accountId")
             .map(|id| vec![Signal::HooksOff { id: id.to_owned() }])
             .unwrap_or_default(),
@@ -297,7 +321,7 @@ impl Tracker {
                 self.announced.remove(&key);
                 self.posted.insert((key, state), now);
             }
-            ProviderNotice::HooksOff { .. } => {
+            ProviderNotice::HooksOff { .. } | ProviderNotice::FilesLeftOut { .. } => {
                 self.unposted_notices
                     .retain(|n| !(key_of(n) == key && n.state() == state));
             }
@@ -316,7 +340,7 @@ impl Tracker {
     /// once the person has a chat; nothing is recorded as told.
     pub(crate) fn not_posted(&mut self, notice: &ProviderNotice) {
         match notice {
-            ProviderNotice::HooksOff { .. } => {
+            ProviderNotice::HooksOff { .. } | ProviderNotice::FilesLeftOut { .. } => {
                 if !self.unposted_notices.contains(notice) && self.unposted_notices.len() < 64 {
                     self.unposted_notices.push(notice.clone());
                 }
@@ -569,6 +593,11 @@ fn decide(
             let h = hub.account_health(&id)?;
             tracker.observe(&h, switched_back, || last(&id), now)
         }
+        Signal::FilesLeftOut { id, files, more } => Some(ProviderNotice::FilesLeftOut {
+            account: hub.account_health(&id)?.account,
+            files,
+            more,
+        }),
         Signal::HooksOff { id } => Some(ProviderNotice::HooksOff {
             account: hub.account_health(&id)?.account,
         }),
@@ -1088,6 +1117,18 @@ mod tests {
             signals(&e),
             vec![Signal::HooksOff {
                 id: "claude-msd".into()
+            }]
+        );
+        let left_out = json!({"accountId": "claude-msd", "files": ["CLAUDE.md"], "more": 1});
+        assert_eq!(
+            signals(&ProviderEvent::new(
+                tamma_providers::events::ACCOUNT_FILES_LEFT_OUT,
+                left_out
+            )),
+            vec![Signal::FilesLeftOut {
+                id: "claude-msd".into(),
+                files: vec!["CLAUDE.md".into()],
+                more: 1
             }]
         );
         let mut t = Tracker::default();

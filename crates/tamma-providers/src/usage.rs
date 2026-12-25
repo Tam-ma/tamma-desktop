@@ -542,6 +542,9 @@ pub struct UsageState {
     /// The person was told that their tool's hooks do not run in Tamma.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hooks_off_told: bool,
+    /// The files the person was last told were left out of a turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out_told: Vec<String>,
     /// `Some(false)` once a probe reported unsupported.
     #[serde(default)]
     pub probe_supported: Option<bool>,

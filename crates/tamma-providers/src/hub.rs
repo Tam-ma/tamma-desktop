@@ -5414,6 +5414,27 @@ impl ProviderHub {
         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
     }
 
+    /// Names the files left out of a turn, once until they change.
+    fn note_files_left_out(&self, inner: &mut Inner, id: &str, files: Vec<String>) {
+        const NAMED: usize = 5;
+        let Some(inst) = inner.state.registry.live(id).ok().cloned() else {
+            return;
+        };
+        let usage = inner.state.usage_mut(&inst);
+        let files: Vec<String> = files.into_iter().take(64).collect();
+        if files.is_empty() || usage.left_out_told == files {
+            return;
+        }
+        usage.left_out_told.clone_from(&files);
+        let more = files.len().saturating_sub(NAMED);
+        self.emit(vec![ProviderEvent::new(
+            ev::ACCOUNT_FILES_LEFT_OUT,
+            json!({"accountId": inst.instance_id, "files": &files[..files.len() - more],
+                "more": more}),
+        )
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
+    }
+
     /// Records what a completed attempt showed about Tamma's own tools on its account, and
     /// says so when the account starts or stops hiding them.
     fn note_tamma_tools(
@@ -9881,6 +9902,9 @@ impl ProviderHub {
                 .map(TurnExecutionContext::take_tamma_tools)
                 .unwrap_or_default();
             let hooks_off = exec.is_some_and(TurnExecutionContext::take_hooks_off);
+            let left_out = exec
+                .map(TurnExecutionContext::take_files_left_out)
+                .unwrap_or_default();
             let handshake_armed = handshake.is_some();
             let listed = handshake.and_then(HandshakeSlot::take);
             // Taken after every attempt, so the next attempt starts from none.
@@ -9891,6 +9915,7 @@ impl ProviderHub {
             if hooks_off {
                 self.note_hooks_off(inner, &dispatch.selection.instance_id);
             }
+            self.note_files_left_out(inner, &dispatch.selection.instance_id, left_out);
             if !observed.is_empty() {
                 // Only the account this turn ran on (generations never repeat for an id, so a
                 // removed account's late limits never land on a new one under the same name).

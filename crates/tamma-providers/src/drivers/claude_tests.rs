@@ -2931,7 +2931,7 @@ fn write_roots_without_a_sandbox_launcher_refuse_the_turn() {
 /// What `get_settings` answers for a session with [`gate_settings`], changed by `change`.
 fn settings_answer(change: impl FnOnce(&mut Value)) -> Value {
     let (_tmp, ctx) = context(json!({}));
-    let flags = Value::Object(gate_settings(&ctx));
+    let flags = Value::Object(gate_settings(&ctx, &LeftOut::default()));
     let mut answer = json!({
         "effective": flags,
         "sources": [{"source": "flagSettings", "settings": flags}],
@@ -3205,26 +3205,6 @@ fn a_message_that_mentions_a_path_never_ends_with_it() {
 }
 
 #[test]
-fn a_projects_instructions_never_import_a_secret_file() {
-    let (_tmp, ctx) = context(json!({}));
-    let settings = Value::Object(gate_settings(&ctx));
-    let excluded = settings["claudeMdExcludes"].as_array().unwrap();
-    for glob in [
-        "**/.env",
-        "**/.env.*",
-        "**/*.pem",
-        "**/.ssh/**",
-        "**/id_rsa*",
-    ] {
-        assert!(excluded.iter().any(|g| g == glob), "{glob}");
-    }
-    // The project's own instructions stay.
-    assert!(!excluded
-        .iter()
-        .any(|g| g.as_str().unwrap().contains("CLAUDE")));
-}
-
-#[test]
 fn a_mentioned_file_is_parted_from_its_at_sign() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -3249,50 +3229,5 @@ fn a_mentioned_file_is_parted_from_its_at_sign() {
         "git show HEAD@{1}",
     ] {
         assert_eq!(parted(text), text);
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn instructions_behind_a_link_out_of_the_project_are_left_out() {
-    use std::os::unix::fs::symlink;
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::write(outside.path().join("note"), "x").unwrap();
-    for repository in [true, false] {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tamma_core::paths::canonicalize(tmp.path()).unwrap();
-        for folder in ["sub [1]", ".claude/rules"] {
-            std::fs::create_dir_all(dir.join(folder)).unwrap();
-        }
-        for file in ["AGENTS.md", ".env"] {
-            std::fs::write(dir.join(file), "x").unwrap();
-        }
-        let git = tamma_git::Git::system().unwrap();
-        if repository {
-            git.cmd(&dir).args(["init", "-q"]).run().unwrap();
-        }
-        symlink("AGENTS.md", dir.join("CLAUDE.md")).unwrap();
-        symlink(outside.path().join("note"), dir.join("CLAUDE.local.md")).unwrap();
-        symlink("../../.env", dir.join(".claude/rules/a.md")).unwrap();
-        symlink(outside.path().join("note"), dir.join("sub [1]/CLAUDE.md")).unwrap();
-        if repository {
-            git.cmd(&dir).args(["add", "sub [1]"]).run().unwrap();
-        }
-        let (_tmp, mut ctx) = context(json!({}));
-        ctx.cwd = Some(dir.clone());
-        let settings = Value::Object(gate_settings(&ctx));
-        let excluded = |glob: String| {
-            settings["claudeMdExcludes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|g| *g == glob)
-        };
-        let base = path_glob(&dir);
-        assert!(excluded(format!("{base}/CLAUDE.local.md")));
-        assert!(excluded(format!("{base}/.claude/rules/a.md")));
-        assert_eq!(excluded(format!("{base}/sub ?1?/CLAUDE.md")), repository);
-        // A link that stays in the project is an ordinary file.
-        assert!(!excluded(format!("{base}/CLAUDE.md")));
     }
 }

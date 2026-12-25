@@ -1990,6 +1990,8 @@ pub struct TurnExecutionContext {
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
     /// See [`Self::note_hooks_off`].
     hooks_off: Arc<AtomicBool>,
+    /// See [`Self::note_files_left_out`].
+    left_out: Arc<Mutex<Vec<String>>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
     /// True once the current attempt was allowed a tool call that may change something
@@ -2282,6 +2284,7 @@ impl TurnExecutionContext {
         });
         TurnExecutionContext {
             hooks_off: Arc::default(),
+            left_out: Arc::default(),
             tamma_tools,
             rate_limits,
             tool_activity,
@@ -2437,6 +2440,22 @@ impl TurnExecutionContext {
     /// Takes whether the last attempt said so ([`Self::note_hooks_off`]).
     pub fn take_hooks_off(&self) -> bool {
         self.hooks_off.swap(false, Ordering::Relaxed)
+    }
+
+    /// Files the project's instructions lead to that the tool would have loaded without asking:
+    /// left out of the turn.
+    pub fn note_files_left_out(&self, names: &[String]) {
+        if let Ok(mut left_out) = self.left_out.lock() {
+            *left_out = names.to_vec();
+        }
+    }
+
+    /// Takes what the last attempt left out ([`Self::note_files_left_out`]).
+    pub fn take_files_left_out(&self) -> Vec<String> {
+        self.left_out
+            .lock()
+            .map(|mut names| std::mem::take(&mut *names))
+            .unwrap_or_default()
     }
 
     /// Takes the tokens the current attempt reported so far (its last running total).
