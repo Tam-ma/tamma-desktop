@@ -762,7 +762,36 @@ fn defers(sentence: &str) -> bool {
         "you decide",
         "your call",
     ];
-    DEFERS.iter().any(|d| s.contains(d))
+    DEFERS.iter().any(|d| s.contains(d)) || source_is_silent(&s)
+}
+
+/// "The ticket doesn't specify that": what the person was given does not settle it. Only said
+/// of the request itself, because "the export doesn't specify the currency" reports a bug.
+/// `lower` is in lower case with straight apostrophes.
+fn source_is_silent(lower: &str) -> bool {
+    const SOURCES: &[&str] = &[
+        "ticket",
+        "issue",
+        "request",
+        "spec",
+        "specification",
+        "story",
+        "description",
+        "requirements",
+    ];
+    const SILENT: &[&str] = &["specify", "mention", "state", "define", "cover"];
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        let verb = match words[i + 1..] {
+            ["doesn't" | "don't" | "didn't", verb, ..] => verb,
+            ["does" | "do" | "did", "not", verb, ..] => verb,
+            _ => return false,
+        };
+        SOURCES.contains(w) && SILENT.contains(&verb)
+    })
 }
 
 /// A clause that only acknowledges: every word of it thanks, agrees or praises ("OK",
@@ -3979,6 +4008,44 @@ mod tests {
             ]
         );
         assert_eq!(l.items[2].kind, SourceKind::Answer);
+    }
+
+    /// #1229: an answer that says the ticket leaves it open asks for nothing. A request in the
+    /// same answer is kept, and a report that something in the product is missing is a request.
+    #[test]
+    fn an_answer_that_the_ticket_does_not_specify_is_not_an_ask() {
+        let asks = |text: &str| -> Vec<String> {
+            let answer = Source {
+                id: "a1".into(),
+                kind: SourceKind::Answer,
+                text: text.into(),
+            };
+            build(&[answer])
+                .items
+                .into_iter()
+                .map(|i| i.quote)
+                .collect()
+        };
+        for open in [
+            "No preference; the ticket doesn't specify that.",
+            "No preference; the ticket doesn’t specify that…",
+            "The ticket does not specify that.",
+            "The requirements don't mention it.",
+        ] {
+            assert_eq!(asks(open), Vec::<String>::new(), "{open}");
+        }
+        assert_eq!(
+            asks("The ticket doesn't specify that, but show the old time too"),
+            ["show the old time too"]
+        );
+        for request in [
+            "The export doesn't specify the currency.",
+            "The ticket page doesn't mention the owner.",
+        ] {
+            assert_eq!(asks(request), [request]);
+        }
+        // The list is English only: the same answer in Arabic is still read as an ask.
+        assert_eq!(asks("لا تفضيل؛ التذكرة لا تحدد ذلك.").len(), 1);
     }
 
     #[test]
