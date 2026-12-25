@@ -107,6 +107,46 @@ impl Checkout {
         (turn, exec)
     }
 
+    /// A Claude Code turn at `dial`: a coding step's, a review's, or the project's chat.
+    fn turn(&self, kind: &str, dial: u8) -> (Arc<LiveTurn>, TurnExecutionContext) {
+        let mut spec = serde_json::from_value::<TurnStartSpec>(json!({
+            "workflow_id": format!("{kind}-{dial}"), "project_id": "proj", "input": "go",
+        }))
+        .unwrap()
+        .turn_spec();
+        let role = match kind {
+            "coding" => "developer",
+            "review" => "reviewer",
+            _ => "orchestrator",
+        };
+        spec.role = Some(role.into());
+        spec.phase = Some(kind.into());
+        spec.cwd = Some(self.root.clone());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial,
+            worktree_edits: kind == "coding",
+            workflow_step: kind != "chat",
+            scratch_dir: Some(self.scratch.path().to_path_buf()),
+            commands: vec![
+                vec!["npm".into(), "run".into(), "test".into()],
+                vec!["npm".into(), "run".into(), "lint".into()],
+            ],
+            ..Default::default()
+        };
+        let sub_thread = (kind != "chat").then(|| format!("wf:{kind}"));
+        self.registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                sub_thread.as_deref(),
+                true,
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap()
+    }
+
     fn audits(&self) -> Vec<Value> {
         self.stored
             .lock()
@@ -314,4 +354,62 @@ fn release_gridcalc_approvals_within_10ms_p95_cold_and_warm() {
     );
     assert!(cold_p95 <= budget, "cold p95 {cold_p95:?}");
     assert!(warm_p95 <= budget, "warm p95 {warm_p95:?}");
+}
+
+/// Claude Code asks about every call it makes (`drivers::claude`), so a turn's ordinary reads
+/// of its own project reach this gate too: a coding step, a review and a chat settle each at
+/// its level, and none opens a card.
+#[test]
+fn a_projects_ordinary_reads_open_no_card() {
+    let call = |name: &str, input: Value| (name.to_owned(), input);
+    let sh = |command: &str| call("Bash", json!({"command": command}));
+    for (kind, dial) in [
+        ("coding", 50),
+        ("coding", 75),
+        ("review", 50),
+        ("review", 75),
+        ("chat", 50),
+        ("chat", 75),
+    ] {
+        let c = Checkout::new();
+        let file = c.root.join("src/cli.js");
+        let (turn, _exec) = c.turn(kind, dial);
+        let calls = [
+            call("Read", json!({"file_path": file})),
+            call("Read", json!({"file_path": file, "offset": 1, "limit": 5})),
+            call(
+                "Grep",
+                json!({"pattern": "export", "path": c.root.join("src")}),
+            ),
+            call("Glob", json!({"pattern": "**/*.js", "path": c.root})),
+            call(
+                "ToolSearch",
+                json!({"query": "select:Monitor", "max_results": 3}),
+            ),
+            sh("ls"),
+            sh("cat src/cli.js | head -20"),
+            sh("rg -n export src"),
+            sh("git status --short"),
+            sh("git log --oneline -5"),
+            sh("git diff"),
+        ];
+        for (i, (name, input)) in calls.into_iter().enumerate() {
+            let req = ApprovalRequest {
+                request_id: format!("r{i}"),
+                tool_name: name,
+                input,
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(crate::tool_actions::ToolSet::Claude),
+            };
+            let settled = turn.approval(&req, Some(Duration::from_secs(2)), true);
+            assert_eq!(
+                settled,
+                crate::approvals::Disposition::Run,
+                "{kind} at {dial}: {} {}",
+                req.tool_name,
+                req.input
+            );
+        }
+    }
 }

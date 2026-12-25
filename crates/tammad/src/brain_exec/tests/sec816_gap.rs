@@ -819,7 +819,17 @@ async fn a_confined_claude_brain_step_credits_sandbox_verified_for_project_comma
     let script = r#"#!/usr/bin/env python3
 import json, os, subprocess, sys
 
-prompt_line = sys.stdin.readline()
+def first_prompt():
+    """Answers the questions a turn opens with, then returns the prompt's line."""
+    settings = {"permissions": {"ask": ["*"]}, "disableAllHooks": True, "sandbox": {"autoAllowBashIfSandboxed": False}}
+    for _ in range(2):
+        asked = json.loads(sys.stdin.readline())
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {"version": "99.0.0"} if version else {"effective": settings, "sources": []}
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": answer}}), flush=True)
+    return sys.stdin.readline()
+
+prompt_line = first_prompt()
 prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
 
 def ask_bash(req_id, tool_use_id, command):

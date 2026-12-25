@@ -539,6 +539,9 @@ pub struct UsageState {
         skip_serializing_if = "crate::mcp_visibility::ToolsHidden::is_empty"
     )]
     pub tools_hidden: crate::mcp_visibility::ToolsHidden,
+    /// The person was told that their tool's hooks do not run in Tamma.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hooks_off_told: bool,
     /// `Some(false)` once a probe reported unsupported.
     #[serde(default)]
     pub probe_supported: Option<bool>,

@@ -88,6 +88,10 @@ pub fn account_state_words(entry: &serde_json::Value) -> String {
         ("out", _) => until.map_or_else(|| "out of usage".to_owned(), |t| format!("out until {t}")),
         ("cannot_run", Some("billing_past_due")) => "payment past due".to_owned(),
         ("cannot_run", Some("subscription_unusable")) => "subscription can't be used".to_owned(),
+        ("cannot_run", Some("claude_code_outdated")) => "update Claude Code".to_owned(),
+        ("cannot_run", Some("claude_code_managed")) => {
+            "a setting on this computer keeps Tamma from being asked first".to_owned()
+        }
         ("cannot_run", _) => "can't run".to_owned(),
         ("sign_in", _) => "needs sign-in".to_owned(),
         ("unreachable", _) => "not responding".to_owned(),

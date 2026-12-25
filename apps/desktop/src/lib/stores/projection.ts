@@ -364,12 +364,12 @@ export function providerHealthText(v: unknown): string | null {
   const resetsAt = num(h, "resetsAt");
   const event = str(h, "event");
   const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string => {
-    // An account its own tool refused for billing says so, not just "can't run".
+    // An account that can't run for a known reason says so, not just "can't run".
     const code = str(h, "code");
     const what =
       issue === "out" && resetsAt !== null
         ? i18n.t("providerHealth.chat.outUntil", { account, time: formatResetTime(resetsAt) })
-        : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable")
+        : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable" || code === "claude_code_outdated" || code === "claude_code_managed")
           ? i18n.t(`providerHealth.chat.${code}`, { account })
           : i18n.t(`providerHealth.chat.${issue}`, { account });
     if (fallback) {
@@ -387,6 +387,8 @@ export function providerHealthText(v: unknown): string | null {
     // Tamma keeps using the account: no fallback, just what to check.
     case "tools_hidden":
       return i18n.t("providerHealth.chat.tools_hidden", { account });
+    case "hooks_off":
+      return i18n.t("providerHealth.chat.hooks_off", { account });
     case "tools_back":
       return i18n.t("providerHealth.chat.toolsBack", { account });
     case "back":

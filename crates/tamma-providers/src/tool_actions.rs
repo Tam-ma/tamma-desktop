@@ -207,9 +207,8 @@ fn claude_shape(name: &str) -> Option<Shape> {
         "NotebookEdit" => Shape::Edit,
         "Monitor" => Shape::Shell(true),
         "Task" | "Agent" => Shape::Fixed("agent.delegate"),
-        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "ToolSearch" => {
-            Shape::Fixed("agent.analyze")
-        }
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "ToolSearch"
+        | "ReportFindings" => Shape::Fixed("agent.analyze"),
         // Leaving plan mode is the person's approval of the plan.
         "ExitPlanMode" | "EnterPlanMode" => Shape::Fixed("agent.mode.switch"),
         // Only the person can answer: the approval reply carries no answers.
@@ -223,7 +222,7 @@ fn claude_shape(name: &str) -> Option<Shape> {
         "ListMcpResourcesTool" | "ReadMcpResourceTool" => Shape::McpResource,
         "CronCreate" | "ScheduleWakeup" => Shape::Fixed("schedule.create"),
         "CronDelete" => Shape::Fixed("schedule.delete"),
-        "CronList" => Shape::Fixed("data.read"),
+        "CronList" | "ListAgents" => Shape::Fixed("data.read"),
         // What a remote agent goes on to do is never seen here, and is hard to undo.
         "RemoteTrigger" => Shape::Unseen("agent.dispatch.remote"),
         "EnterWorktree" => Shape::Worktree,

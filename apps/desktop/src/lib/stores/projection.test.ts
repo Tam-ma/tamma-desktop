@@ -835,6 +835,9 @@ describe("live projection", () => {
     expect(hidden).toMatch(/^kimi-code's own plugins or settings are hiding Tamma's tools from the model/);
     expect(hidden).toMatch(/Tamma doesn't change that tool's own config/);
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
+    expect(providerHealthText({ event: "hooks_off", account: claude })).toMatch(/^Your Claude Code or project settings have hooks\. They don't run in Tamma, on claude-msd/);
+    expect(providerHealthText({ event: "cannot_run", code: "claude_code_outdated", account: claude, fallback: kimi })).toBe("claude-msd needs a newer Claude Code; I'll use kimi-code meanwhile.");
+    expect(providerHealthText({ event: "cannot_run", code: "claude_code_managed", account: claude, fallback: kimi })).toMatch(/keeps Claude Code from asking Tamma first; I'll use kimi-code meanwhile\.$/);
   });
 
   it.each([

@@ -241,6 +241,9 @@ case " $* " in *" -p "*) ;; *) echo "2.1.0 (Claude Code)"; exit 0;; esac
   printf 'entries=%s\n' "$(ls -A | tr '\n' ' ')"
   for a in "$@"; do printf 'arg=%s\n' "$a"; done
 } > '@LOG@'
+IFS= read -r version; IFS= read -r settings
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"tamma-version","response":{"version":"99.0.0"}}}'
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"tamma-settings","response":{"effective":{"permissions":{"ask":["*"]},"disableAllHooks":true,"sandbox":{"autoAllowBashIfSandboxed":false}},"sources":[]}}}'
 IFS= read -r prompt
 ask() {
   printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"%s","input":%s,"tool_use_id":"tu-%s"}}\n' "$1" "$2" "$3" "$1"
@@ -726,7 +729,6 @@ fn other_turns_are_unchanged() {
         for flag in [
             "--setting-sources",
             "--strict-mcp-config",
-            "--permission-mode",
             "--no-session-persistence",
         ] {
             assert!(!s.args.iter().any(|a| a.starts_with(flag)), "no {flag}");

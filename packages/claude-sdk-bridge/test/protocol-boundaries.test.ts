@@ -16,6 +16,7 @@ it("enforces the inbound byte budget on multibyte steering text", () => {
 it.each([
   [{ requireToolApproval: false }, "requireToolApproval"],
   [{ ownSettingsOnly: false }, "ownSettingsOnly"],
+  [{ settings: { permissions: {} } }, "settings"],
   [{ includePartialMessages: "true" }, "booleans"],
   [{ forkSession: 1 }, "booleans"],
   [{ mcpServers: [] }, "must be an object"],

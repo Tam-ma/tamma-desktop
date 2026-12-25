@@ -84,6 +84,10 @@ export function cannotRunReason(code: string | null | undefined): string {
       return i18n.t("provider.cannotRun.billing_past_due");
     case "subscription_unusable":
       return i18n.t("provider.cannotRun.subscription_unusable");
+    case "claude_code_outdated":
+      return i18n.t("provider.cannotRun.claude_code_outdated");
+    case "claude_code_managed":
+      return i18n.t("provider.cannotRun.claude_code_managed");
     default:
       return i18n.t("provider.cannotRun.other");
   }

@@ -885,6 +885,10 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
         "model_unavailable" => "cannot use that model",
+        "claude_code_outdated" => "needs a newer Claude Code",
+        "claude_code_managed" => {
+            "has a Claude Code setting that keeps Tamma from being asked first"
+        }
         crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
             "couldn't confirm it was using its own sign-in"
         }
@@ -5394,6 +5398,22 @@ impl ProviderHub {
         (true, Some(slot))
     }
 
+    /// Says once per account that its tool's own hooks do not run in Tamma.
+    fn note_hooks_off(&self, inner: &mut Inner, id: &str) {
+        let Some(inst) = inner.state.registry.live(id).ok().cloned() else {
+            return;
+        };
+        let usage = inner.state.usage_mut(&inst);
+        if std::mem::replace(&mut usage.hooks_off_told, true) {
+            return;
+        }
+        self.emit(vec![ProviderEvent::new(
+            ev::ACCOUNT_HOOKS_OFF,
+            json!({"accountId": inst.instance_id}),
+        )
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
+    }
+
     /// Records what a completed attempt showed about Tamma's own tools on its account, and
     /// says so when the account starts or stops hiding them.
     fn note_tamma_tools(
@@ -9860,6 +9880,7 @@ impl ProviderHub {
             let tamma_tools = exec
                 .map(TurnExecutionContext::take_tamma_tools)
                 .unwrap_or_default();
+            let hooks_off = exec.is_some_and(TurnExecutionContext::take_hooks_off);
             let handshake_armed = handshake.is_some();
             let listed = handshake.and_then(HandshakeSlot::take);
             // Taken after every attempt, so the next attempt starts from none.
@@ -9867,6 +9888,9 @@ impl ProviderHub {
             let now = self.now();
             let mut guard = self.lock();
             let inner = &mut *guard;
+            if hooks_off {
+                self.note_hooks_off(inner, &dispatch.selection.instance_id);
+            }
             if !observed.is_empty() {
                 // Only the account this turn ran on (generations never repeat for an id, so a
                 // removed account's late limits never land on a new one under the same name).

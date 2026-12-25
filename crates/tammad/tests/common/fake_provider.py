@@ -120,7 +120,17 @@ if "app-server" in sys.argv:
     sys.exit()
 
 model = cli_model()
-prompt = json.loads(sys.stdin.readline())["message"]["content"][0]["text"]
+def first_prompt():
+    """Answers the questions a turn opens with, then returns the prompt's line."""
+    settings = {"permissions": {"ask": ["*"]}, "disableAllHooks": True, "sandbox": {"autoAllowBashIfSandboxed": False}}
+    for _ in range(2):
+        asked = json.loads(sys.stdin.readline())
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {"version": "99.0.0"} if version else {"effective": settings, "sources": []}
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": answer}}), flush=True)
+    return sys.stdin.readline()
+
+prompt = json.loads(first_prompt())["message"]["content"][0]["text"]
 emit({"type": "system", "subtype": "init", "session_id": "fixture"})
 result = respond(prompt, model=model)
 emit({"type":"result","subtype":"success","is_error":False,"session_id":"fixture",

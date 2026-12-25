@@ -30,7 +30,7 @@
   });
 
   const STATES = new Set(["sign_in", "unreachable", "model_unavailable", "budget", "off", "near"]);
-  const CODES = new Set(["billing_past_due", "subscription_unusable"]);
+  const CODES = new Set(["billing_past_due", "subscription_unusable", "claude_code_outdated", "claude_code_managed"]);
 
   function why(a: ProviderStatusEntry): string {
     if (a.state === "out") return a.resetsAt !== null ? i18n.t("chat.accounts.outUntil", { time: formatResetTime(a.resetsAt) }) : i18n.t("chat.accounts.out");

@@ -17,6 +17,7 @@ import {
   parseInbound,
   runBridge,
 } from "../src/index.js";
+import { userMessage } from "../src/bridge.js";
 
 it("accepts UTF-8 frames at the byte limit and rejects larger ones", () => {
   const empty = JSON.stringify({ type: "user", text: "" });
@@ -167,6 +168,12 @@ describe("protocol", () => {
 });
 
 describe("runBridge", () => {
+  it("never ends a message with a text that mentions a path", () => {
+    const texts = (text: string) => userMessage(text).message.content.map((b) => b.text);
+    expect(texts("go")).toEqual(["go"]);
+    expect(texts("see @.env")).toEqual(["see @.env", "(End of message.)"]);
+  });
+
   it("streams SDK messages and maps start onto SDK options", async () => {
     const { sdk, calls } = mockSdk(async function* (_args, prompts) {
       const first = await prompts.next();
@@ -375,6 +382,43 @@ describe("runBridge", () => {
     expect(free.calls[0]?.options).not.toHaveProperty("maxTurns");
     expect(free.calls[0]?.options).not.toHaveProperty("settingSources");
     u.lines.close();
+  });
+
+  it("holds the prompt until the driver has seen the settings", async () => {
+    const settings = JSON.stringify({ permissions: { ask: ["*"] } });
+    const run = (getSettings?: () => Promise<unknown>) => {
+      const seen: string[] = [];
+      const mock = mockSdk(async function* (_args, prompts) {
+        seen.push(textOf((await prompts.next()).value as SdkUserMessage));
+        yield result("ok");
+      });
+      const sdk: SdkModule = {
+        query: (args) => Object.assign(mock.sdk.query(args), getSettings ? { getSettings } : {}),
+      };
+      return { seen, calls: mock.calls, s: session(sdk) };
+    };
+
+    const held = run(async () => ({ effective: { permissions: { ask: ["*"] } } }));
+    held.s.lines.push(startFrame({ settings, allowedTools: ["Read"] }));
+    expect((await held.s.waitFor("settings")).settings).toEqual({ effective: { permissions: { ask: ["*"] } } });
+    held.s.lines.push(JSON.stringify({ type: "user", text: "too early" }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(held.seen).toEqual([]);
+    held.s.lines.push(JSON.stringify({ type: "proceed" }));
+    expect(await held.s.done).toBe(0);
+    expect(held.seen).toEqual(["hello"]);
+    expect(held.calls[0]?.options).toMatchObject({ extraArgs: { settings }, allowedTools: [], permissionMode: "default" });
+    held.s.lines.close();
+
+    // An SDK that cannot say, or fails to: the driver gets `null` and refuses the session.
+    for (const cannot of [undefined, async () => Promise.reject(new Error("no"))]) {
+      const t = run(cannot);
+      t.s.lines.push(startFrame({ settings }));
+      expect((await t.s.waitFor("settings")).settings).toBeNull();
+      expect(t.seen).toEqual([]);
+      t.s.lines.close();
+      await t.s.done;
+    }
   });
 
   it("fails closed when an approval times out", async () => {

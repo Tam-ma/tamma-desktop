@@ -34,10 +34,13 @@ export function errorText(e: unknown): string {
   return raw.length > ERROR_BUDGET ? `${raw.slice(0, ERROR_BUDGET)}…` : raw;
 }
 
-function userMessage(text: string): SdkUserMessage {
+/** Claude Code loads the file behind each `@path` in a message's last text block by itself,
+ * with no tool call to ask about: a text with an `@` is never the last block. */
+export function userMessage(text: string): SdkUserMessage {
+  const blocks = text.includes("@") ? [text, "(End of message.)"] : [text];
   return {
     type: "user",
-    message: { role: "user", content: [{ type: "text", text }] },
+    message: { role: "user", content: blocks.map((t) => ({ type: "text", text: t })) },
     parent_tool_use_id: null,
     session_id: "",
   };
@@ -72,6 +75,9 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
     ...(start.allowedTools === null && !start.ownSettingsOnly
       ? {}
       : { settingSources: [], strictMcpConfig: true, permissionMode: "default" as const }),
+    ...(start.settings === null
+      ? {}
+      : { extraArgs: { settings: start.settings }, allowedTools: [], permissionMode: "default" as const }),
     ...(start.maxTurns === null ? {} : { maxTurns: start.maxTurns }),
   };
 }
@@ -131,7 +137,9 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
   }
 
   const prompt = new AsyncQueue<SdkUserMessage>();
-  prompt.push(userMessage(start.prompt));
+  // With `settings` the prompt waits until the driver has seen what the session runs with.
+  let held = start.settings !== null;
+  if (!held) prompt.push(userMessage(start.prompt));
   const abortController = new AbortController();
   const pending = new Map<string, Pending>();
   let nextRequest = 0;
@@ -189,6 +197,18 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     return 1;
   }
 
+  if (held) {
+    void (async () => {
+      let settings: unknown = null;
+      try {
+        settings = (await query.getSettings?.()) ?? null;
+      } catch {
+        // The driver refuses a session that cannot say.
+      }
+      io.write({ type: "settings", settings });
+    })();
+  }
+
   const interrupt = async (): Promise<void> => {
     if (interrupted) return;
     interrupted = true;
@@ -231,7 +251,11 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
         const frame = parseInbound(next.value);
         switch (frame.type) {
           case "user":
-            if (!resultSeen && !interrupted) prompt.push(userMessage(frame.text));
+            if (!held && !resultSeen && !interrupted) prompt.push(userMessage(frame.text));
+            break;
+          case "proceed":
+            if (held && !interrupted) prompt.push(userMessage(start.prompt));
+            held = false;
             break;
           case "approval":
             applyApproval(frame);

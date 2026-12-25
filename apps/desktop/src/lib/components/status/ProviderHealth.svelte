@@ -14,7 +14,7 @@
   import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
   import { formatResetTime } from "../../usage/limits";
-  import { BILLING_CODES, healthRows, issueCount, type HealthKind, type HealthRow } from "../../usage/provider-health";
+  import { NAMED_CODES, healthRows, issueCount, type HealthKind, type HealthRow } from "../../usage/provider-health";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
 
   let open = $state(false);
@@ -58,7 +58,7 @@
     if (r.kind === "out" && r.resetsAt !== null) return i18n.t("providerHealth.kind.outUntil", { time: formatResetTime(r.resetsAt) });
     if (r.kind === "near" && r.resetsAt !== null) return i18n.t("providerHealth.kind.nearUntil", { time: formatResetTime(r.resetsAt) });
     if (r.kind === "ok" && r.inUse) return i18n.t("providerHealth.kind.inUse");
-    if (r.kind === "cannot_run" && r.code && BILLING_CODES.has(r.code)) return i18n.t(`providerHealth.kind.${r.code as "billing_past_due" | "subscription_unusable"}`);
+    if (r.kind === "cannot_run" && r.code && NAMED_CODES.has(r.code)) return i18n.t(`providerHealth.kind.${r.code as "billing_past_due" | "subscription_unusable" | "claude_code_outdated" | "claude_code_managed"}`);
     return i18n.t(`providerHealth.kind.${r.kind}`);
   }
 

@@ -97,6 +97,11 @@ pub enum ReasonCode {
     NotSignedIn,
     /// The account's sign-in expired or was revoked ([`ErrorKind::AuthExpired`]).
     SignInExpired,
+    /// The installed Claude Code is too old for Tamma's approvals ([`ErrorKind::CannotRun`]).
+    ClaudeCodeOutdated,
+    /// A setting on this computer keeps Claude Code from asking Tamma first
+    /// ([`ErrorKind::CannotRun`]).
+    ClaudeCodeManaged,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -111,6 +116,8 @@ impl ReasonCode {
             ReasonCode::SubscriptionUnusable => "subscription_unusable",
             ReasonCode::NotSignedIn => "not_signed_in",
             ReasonCode::SignInExpired => "sign_in_expired",
+            ReasonCode::ClaudeCodeOutdated => "claude_code_outdated",
+            ReasonCode::ClaudeCodeManaged => "claude_code_managed",
             ReasonCode::Other => "other",
         }
     }
@@ -1981,6 +1988,8 @@ pub struct TurnExecutionContext {
     pub sink: Arc<dyn TurnEventSink>,
     /// Rate-limit state the tool reported during the turn (copied off the event stream).
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
+    /// See [`Self::note_hooks_off`].
+    hooks_off: Arc<AtomicBool>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
     /// True once the current attempt was allowed a tool call that may change something
@@ -2272,6 +2281,7 @@ impl TurnExecutionContext {
             tamma_tools: tamma_tools.clone(),
         });
         TurnExecutionContext {
+            hooks_off: Arc::default(),
             tamma_tools,
             rate_limits,
             tool_activity,
@@ -2416,6 +2426,17 @@ impl TurnExecutionContext {
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default()
+    }
+
+    /// The person's or the project's own settings for the tool have hooks, which do not run on
+    /// Tamma's turns.
+    pub fn note_hooks_off(&self) {
+        self.hooks_off.store(true, Ordering::Relaxed);
+    }
+
+    /// Takes whether the last attempt said so ([`Self::note_hooks_off`]).
+    pub fn take_hooks_off(&self) -> bool {
+        self.hooks_off.swap(false, Ordering::Relaxed)
     }
 
     /// Takes the tokens the current attempt reported so far (its last running total).

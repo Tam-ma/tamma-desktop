@@ -56,6 +56,9 @@ export interface StartFrame {
    * MCP servers, and start in the prompting mode. An older bridge must reject it.
    */
   readonly ownSettingsOnly: boolean;
+  /** Claude Code settings (JSON) on top of the person's own: every tool asks. With them
+   * the prompt waits for `proceed`. */
+  readonly settings: string | null;
   /**
    * Tool allowlist (`[]` = no tools). `null` = unrestricted. Only sent on restricted turns;
    * when present it becomes the SDK's `tools` (available built-ins), `allowedTools`
@@ -92,10 +95,17 @@ export interface InterruptFrame {
   readonly type: "interrupt";
 }
 
-export type InboundFrame = StartFrame | UserFrame | ApprovalFrame | InterruptFrame;
+/** The driver has seen the session's `settings`: the held prompt may go. */
+export interface ProceedFrame {
+  readonly type: "proceed";
+}
+
+export type InboundFrame = StartFrame | UserFrame | ApprovalFrame | InterruptFrame | ProceedFrame;
 
 export type OutboundFrame =
   | { readonly type: "ready"; readonly protocol: number; readonly sdkVersion: string | null }
+  /** The settings the session really runs with; `null` when the SDK cannot say. */
+  | { readonly type: "settings"; readonly settings: unknown }
   | { readonly type: "sdk_message"; readonly message: unknown }
   | {
       readonly type: "approval_request";
@@ -179,6 +189,7 @@ function parseStart(o: Json): StartFrame {
     "allowedTools",
     "requireToolApproval",
     "ownSettingsOnly",
+    "settings",
     "maxTurns",
   ]);
   const protocol = o["protocol"];
@@ -213,6 +224,7 @@ function parseStart(o: Json): StartFrame {
     includePartialMessages: partial,
     requireToolApproval: o["requireToolApproval"] === true,
     ownSettingsOnly: o["ownSettingsOnly"] === true,
+    settings: str(o, "settings", { optional: true, nullable: true }) ?? null,
     allowedTools: parseAllowedTools(o["allowedTools"]),
     maxTurns: parseMaxTurns(o["maxTurns"]),
   };
@@ -289,6 +301,9 @@ export function parseInbound(line: string): InboundFrame {
     case "interrupt":
       onlyKeys(raw, ["type"]);
       return { type: "interrupt" };
+    case "proceed":
+      onlyKeys(raw, ["type"]);
+      return { type: "proceed" };
     default:
       throw new ProtocolError(`unknown frame type \`${String(raw["type"])}\``);
   }

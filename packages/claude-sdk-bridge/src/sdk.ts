@@ -62,6 +62,8 @@ export interface SdkOptions {
   readonly settingSources?: string[];
   /** Ignore MCP servers not passed in `mcpServers`. */
   readonly strictMcpConfig?: boolean;
+  /** Extra Claude Code flags, by name without `--`. */
+  readonly extraArgs?: Record<string, string | null>;
   /** Permission mode (`default` prompts through `canUseTool`). */
   readonly permissionMode?: "default";
   readonly canUseTool: CanUseTool;
@@ -70,6 +72,8 @@ export interface SdkOptions {
 
 export interface SdkQuery extends AsyncIterable<SdkMessage> {
   interrupt?(): Promise<void>;
+  /** The settings the session really runs with, and where each comes from. */
+  getSettings?(): Promise<unknown>;
 }
 
 export interface SdkModule {

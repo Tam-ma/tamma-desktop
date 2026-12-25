@@ -156,6 +156,40 @@ fn done() -> TurnOutcome {
 }
 
 #[test]
+fn hooks_that_do_not_run_are_told_once_per_account_and_change_nothing_else() {
+    let rig = rig("claude", true);
+    let told = || {
+        rig.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| t == ev::ACCOUNT_HOOKS_OFF)
+            .map(|(_, p)| p["accountId"].clone())
+            .collect::<Vec<_>>()
+    };
+    let turn = |hooks: bool| {
+        let exec = TurnExecutionContext::default();
+        if hooks {
+            exec.note_hooks_off();
+        }
+        let v = rig
+            .hub
+            .run_turn_streaming(
+                spec(json!({"workflow_id": "wf", "role": "coder", "input": "work"})),
+                &exec,
+            )
+            .unwrap();
+        assert_eq!(v["status"], "completed");
+    };
+    turn(false);
+    assert!(told().is_empty());
+    turn(true);
+    turn(true);
+    assert_eq!(told(), [json!("a")]);
+    assert_eq!(rig.issue(), None, "the account keeps its work");
+}
+
+#[test]
 fn stripped_tools_mark_the_account_until_a_turn_sees_them() {
     let rig = rig("claude", true);
     rig.streamed_turn(vec![inventory(Some("connected"), 0)])

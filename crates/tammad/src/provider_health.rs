@@ -52,6 +52,8 @@ pub(crate) enum Signal {
         to_model: String,
         role: String,
     },
+    /// This account's tool has hooks that do not run in Tamma.
+    HooksOff { id: String },
     /// The hub and the Orchestrator are open: handle what waited, look at known issues.
     Wake,
 }
@@ -92,6 +94,9 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
             .unwrap_or_default(),
         ev::QUOTA_RECOVERED => s("accountId")
             .map(|id| vec![account(id, s("switchedFrom").is_some())])
+            .unwrap_or_default(),
+        ev::ACCOUNT_HOOKS_OFF => s("accountId")
+            .map(|id| vec![Signal::HooksOff { id: id.to_owned() }])
             .unwrap_or_default(),
         t if t.starts_with("PROVIDER.") && t != ev::ACCOUNT_REMOVED => s("accountId")
             .map(|id| vec![account(id, false)])
@@ -292,6 +297,10 @@ impl Tracker {
                 self.announced.remove(&key);
                 self.posted.insert((key, state), now);
             }
+            ProviderNotice::HooksOff { .. } => {
+                self.unposted_notices
+                    .retain(|n| !(key_of(n) == key && n.state() == state));
+            }
             ProviderNotice::Switched { .. } => {
                 self.posted.insert((key, state), now);
             }
@@ -307,6 +316,11 @@ impl Tracker {
     /// once the person has a chat; nothing is recorded as told.
     pub(crate) fn not_posted(&mut self, notice: &ProviderNotice) {
         match notice {
+            ProviderNotice::HooksOff { .. } => {
+                if !self.unposted_notices.contains(notice) && self.unposted_notices.len() < 64 {
+                    self.unposted_notices.push(notice.clone());
+                }
+            }
             ProviderNotice::Issue(_) => {
                 self.unposted.insert(key_of(notice));
             }
@@ -555,6 +569,9 @@ fn decide(
             let h = hub.account_health(&id)?;
             tracker.observe(&h, switched_back, || last(&id), now)
         }
+        Signal::HooksOff { id } => Some(ProviderNotice::HooksOff {
+            account: hub.account_health(&id)?.account,
+        }),
         Signal::Switched { from, to, reason } => {
             let from = hub.account_health(&from)?;
             let to = hub.account_health(&to)?.account;
@@ -1059,6 +1076,35 @@ mod tests {
         ));
         t.record_posted(&retry_issue, 3_000);
         assert!(t.announced.get("codex").map(String::as_str) == Some("sign_in"));
+    }
+
+    #[test]
+    fn a_hooks_notice_waits_for_a_chat_and_is_not_an_issue_of_the_account() {
+        let e = ProviderEvent::new(
+            tamma_providers::events::ACCOUNT_HOOKS_OFF,
+            json!({"accountId": "claude-msd"}),
+        );
+        assert_eq!(
+            signals(&e),
+            vec![Signal::HooksOff {
+                id: "claude-msd".into()
+            }]
+        );
+        let mut t = Tracker::default();
+        let notice = ProviderNotice::HooksOff {
+            account: named("claude-msd"),
+        };
+        t.not_posted(&notice);
+        t.not_posted(&notice);
+        assert_eq!(t.take_unposted_notices(), vec![notice.clone()]);
+        t.not_posted(&notice);
+        t.record_posted(&notice, 1);
+        assert!(t.take_unposted_notices().is_empty());
+        assert!(t.to_recheck().is_empty());
+        assert_eq!(
+            tell(&mut t, &health("claude-msd", None), false, none, 2),
+            None
+        );
     }
 
     #[test]
