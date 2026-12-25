@@ -114,6 +114,14 @@ pub fn brain_call_keys_manifest() -> Value {
 /// The note a `git_action` the staged-secret guard stopped carries: the contract's outcome
 /// (`docs/spec/REPO-HYGIENE-CONTRACT.md`), never a name.
 const BLOCKED_SECRET: &str = "blocked-secret";
+/// A `commit` stage found nothing the run's branch does not already have.
+const NOTHING_TO_COMMIT: &str = "git_action.nothing_to_commit";
+/// The run's branch (or, for a commit that was only sealed, its worktree) no longer has the last
+/// commit Tamma made, or the one the run started from: a reset, a rebase or an amend. Not a commit
+/// that failed, and never nothing to do.
+const COMMIT_LOST: &str = "git_action.commit_lost";
+const COMMIT_ACTION: &str = "agent-action:implement-task";
+const COMMIT_TITLE: &str = "Commit the changes in this worktree?";
 use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
 use tamma_providers::ProviderHub;
 use zeroize::Zeroizing;
@@ -1963,11 +1971,7 @@ merge from it. Push the base branch to have it synced."
         if w.cloud_checkout_tree(wf).as_deref() != Some(checked.as_str()) {
             return Err(failed("the worktree changed after its checks"));
         }
-        if !self.allowed(
-            ctx,
-            "agent-action:implement-task",
-            "Commit the changes in this worktree?",
-        ) {
+        if !self.allowed(ctx, COMMIT_ACTION, COMMIT_TITLE) {
             return Err(Box::new(CallOutcome {
                 action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
                 ..CallOutcome::blocked("governance.denied")
@@ -1989,6 +1993,112 @@ merge from it. Push the base branch to have it synced."
             Err(e) => {
                 tracing::warn!(error = %e, "could not commit the checked work");
                 Err(Box::new(CallOutcome::failed("git_action.failed")))
+            }
+        }
+    }
+
+    /// A stage whose own call is `commit`. It reports what git holds:
+    /// * `done`: the run's branch is at a commit of what the worktree holds, made here or by an
+    ///   agent since Tamma's last one (the approval then says what is in it). A restart between
+    ///   the commit and its report finds that commit: no second one, and nobody is asked again.
+    /// * `denied`: the person or the rules refused; nothing was committed here.
+    /// * [`NOTHING_TO_COMMIT`], with no outcome: the branch has nothing new. The cell
+    ///   has no outcome for it, so it is not reported as one of the others.
+    /// * succeeded, with no outcome: the same after a model's turn. The turn is the step's work
+    ///   and may change no file (it wrote a plan or a report), so the step does not fail for it.
+    /// * [`COMMIT_LOST`], with no outcome: the last commit Tamma made, or the one the run started
+    ///   from, is gone.
+    /// * `needs_revision`, with no outcome: an existing test was edited ([`Self::guard_tests`]).
+    /// * `failed`, or `blocked` for a secret file, with no outcome: nothing was committed, or
+    ///   the question could not be asked.
+    fn commit_step(
+        &self,
+        ctx: &StepContext<'_>,
+        w: &Workflows,
+        wf: &WorkflowRow,
+        turn: &str,
+        delivery: &mut Delivery,
+    ) -> CallOutcome {
+        use tamma_brain_client::protocol::ActionOutcome;
+        use tamma_workflows::engine::CloudAnswer;
+        let mut asked_at = None;
+        let made = w.cloud_commit_made(wf, turn);
+        if !made {
+            // Before anything is asked, also when no agent committed anything: something it left
+            // running can still commit while the approval waits.
+            asked_at = match w.cloud_head(wf) {
+                Ok(at) => at,
+                Err(e) => return commit_failed(&e),
+            };
+            let own = asked_at
+                .as_deref()
+                .map_or(Ok(None), |at| w.cloud_agent_commits(wf, at));
+            let own = match own {
+                Ok(own) => own,
+                Err(e) => return commit_failed(&e),
+            };
+            let card = own.as_ref().map(agent_commits_card);
+            let answer = w.ask_cloud_action(
+                Some(wf),
+                COMMIT_ACTION,
+                COMMIT_TITLE,
+                card.as_ref().map(CardText::as_summary),
+                || ctx.cancel.is_cancelled(),
+            );
+            match answer {
+                Ok(CloudAnswer::Allowed) => {}
+                Ok(CloudAnswer::Refused) => {
+                    return CallOutcome {
+                        action_outcome: Some(ActionOutcome::Denied),
+                        ..CallOutcome::blocked("governance.denied")
+                    }
+                }
+                Ok(CloudAnswer::NotAsked) => return CallOutcome::failed("git_action.failed"),
+                Err(e) => return commit_failed(&e),
+            }
+        }
+        if !self.ensure_worktree(ctx) {
+            return CallOutcome::failed("git_action.failed");
+        }
+        if !made && asked_at.is_none() {
+            // There was no checkout yet: it is where it was just made.
+            asked_at = match w.cloud_head(wf) {
+                Ok(Some(at)) => Some(at),
+                Ok(None) => return CallOutcome::failed("git_action.failed"),
+                Err(e) => return commit_failed(&e),
+            };
+        }
+        // The existing tests, as before any other commit: the commit records exactly the tree that
+        // was checked, also when an agent committed it. One this step already made was checked then.
+        let mut checked = None;
+        if !made {
+            match self.guard_tests(&ctx.directive.stage_id, delivery) {
+                Err(rejected) => return *rejected,
+                Ok(None) => {}
+                Ok(Some(GuardedTests { tree: None, .. })) => {
+                    delivery.invalidate_verification();
+                    delivery.change = None;
+                    return CallOutcome::failed("git_action.failed");
+                }
+                Ok(Some(GuardedTests { tree, .. })) => checked = tree,
+            }
+        }
+        match w.cloud_commit_step(wf, turn, asked_at.as_deref(), checked.as_deref()) {
+            Ok(Some(change)) => {
+                delivery.invalidate_verification();
+                delivery.change = Some(change);
+                CallOutcome {
+                    action_outcome: Some(ActionOutcome::Done),
+                    ..CallOutcome::default()
+                }
+            }
+            // Nothing moved, so what was verified, and the change it holds, still stand.
+            Ok(None) if has_model_turn(ctx.directive) => CallOutcome::default(),
+            Ok(None) => CallOutcome::failed(NOTHING_TO_COMMIT),
+            Err(e) => {
+                delivery.invalidate_verification();
+                delivery.change = None;
+                commit_failed(&e)
             }
         }
     }
@@ -2046,17 +2156,16 @@ merge from it. Push the base branch to have it synced."
                         || ctx.cancel.is_cancelled(),
                     ),
                 );
-            } else if self.allowed(
-                ctx,
-                "agent-action:implement-task",
-                "Commit the changes in this worktree?",
-            ) && self.ensure_worktree(ctx)
-            {
+            }
+            let turn = format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq);
+            if commits_as_its_own_call(ctx.directive) {
+                return self.commit_step(ctx, &w, wf, &turn, delivery);
+            }
+            if self.allowed(ctx, COMMIT_ACTION, COMMIT_TITLE) && self.ensure_worktree(ctx) {
                 delivery.invalidate_verification();
                 // Before the commit, and the commit records exactly the tree that was checked:
                 // an agent's own commit of a weakened test stays behind it in the branch's
                 // history, but what is delivered never holds it.
-                let turn = format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq);
                 let committed = match self.guard_tests(&ctx.directive.stage_id, delivery) {
                     Err(rejected) => return *rejected,
                     Ok(None) => w.cloud_commit(wf, &turn),
@@ -4318,6 +4427,39 @@ fn sanitize_id(s: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || "-_.:".contains(*c))
         .take(64)
         .collect()
+}
+
+/// Whether the flow asks for the commit itself (a stage's own `call`, or one of its
+/// `after_calls`), and not for a model's turn that Tamma commits as part of the same step.
+fn commits_as_its_own_call(d: &tamma_brain_client::protocol::StepDirective) -> bool {
+    d.exact_calls
+        .iter()
+        .any(|c| matches!(c, ExactCall::GitAction { action_key, .. } if action_key == "commit"))
+        && (d.after_calls.unwrap_or(0) > 0 || !has_model_turn(d))
+}
+
+/// Whether a model works in this step, before any commit it also makes.
+fn has_model_turn(d: &tamma_brain_client::protocol::StepDirective) -> bool {
+    d.exact_calls
+        .iter()
+        .any(|c| matches!(c, ExactCall::ProviderTurn { .. }))
+}
+
+/// A `commit` stage that committed nothing because something went wrong. Stopping sends no
+/// receipt: the step runs again after the restart.
+fn commit_failed(e: &tamma_workflows::WorkflowError) -> CallOutcome {
+    if e.is_blocked_secret() {
+        return CallOutcome::blocked(BLOCKED_SECRET);
+    }
+    if e.stable_code() == Some(tamma_workflows::ports::DAEMON_STOPPING) {
+        return CallOutcome::failed(tamma_brain_client::STOPPING);
+    }
+    if e.stable_code() == Some(tamma_workflows::engine::COMMIT_LOST) {
+        tracing::warn!(error = %e, "the run's branch lost a commit it was built on");
+        return CallOutcome::failed(COMMIT_LOST);
+    }
+    tracing::warn!(error = %e, "could not commit the run's work");
+    CallOutcome::failed("git_action.failed")
 }
 
 /// A check the machine-load gate did not let run (#959). It did not run, so it did not fail:
@@ -6805,6 +6947,54 @@ fn shell_card_summary_from_value(
     }
 }
 
+/// What a commit step's approval says when an agent already committed on the run's branch: how
+/// much, and on this computer's card also which commits and files.
+fn agent_commits_card(own: &tamma_workflows::engine::AgentCommits) -> CardText {
+    let some = |n: usize, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    // Not "the agent's": a fast-forward to the base puts the base's own commits here too.
+    let merges = match own.merges {
+        0 => String::new(),
+        1 => ", 1 of them a merge".to_owned(),
+        n => format!(", {n} of them merges"),
+    };
+    let merged = match own.merged_files.len() {
+        0 => String::new(),
+        n => format!(
+            " Merging brought in changes to {}.",
+            some(n, "other file", "other files")
+        ),
+    };
+    let shared = format!(
+        "This run's branch already has {} that Tamma did not make{merges}, changing {}.{merged} \
+         That counts as this step's commit, with anything not committed yet.",
+        some(own.commits.len(), "commit", "commits"),
+        some(own.files.len(), "file", "files"),
+    );
+    let list = |items: &[String]| {
+        format_command_display(&items.join(", "), redact_secrets, MAX_CARD_COMMAND_CHARS).display
+    };
+    CardText {
+        local: format!(
+            "{shared}\nCommits: {}\nFiles: {}{}",
+            list(&own.commits),
+            list(&own.files),
+            if own.merged_files.is_empty() {
+                String::new()
+            } else {
+                format!("\nFiles from merging: {}", list(&own.merged_files))
+            }
+        ),
+        shared,
+        command_local: String::new(),
+        command_local_truncated: 0,
+        command_shared: String::new(),
+        command_shared_truncated: 0,
+    }
+}
+
 /// A command with only secret-shaped values hidden, read as the shell gets it.
 fn redact_secrets(command: &str) -> String {
     tamma_core::redact::redact(command)
@@ -9216,6 +9406,7 @@ mod tests {
     }
 
     mod check_results;
+    mod commit_step;
     mod engine9_fill_open_wait;
     mod file_issue_run;
     mod full_cycle_tools;
