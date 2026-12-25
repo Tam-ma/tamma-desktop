@@ -2558,7 +2558,7 @@ fn with_no_next_model_the_turn_says_which_file_stops_the_tool() {
             "{r}"
         );
         // It is no question of money.
-        assert!(!text.as_str().unwrap().contains("budget veto"), "{r}");
+        assert!(!text.as_str().unwrap().contains("budget"), "{r}");
     }
     assert_eq!(listed(&r, "b")["resets_at_ms"], json!(resets), "{r}");
 
@@ -2572,6 +2572,7 @@ fn with_no_next_model_the_turn_says_which_file_stops_the_tool() {
             text.as_str().unwrap().starts_with(&own_settings().message),
             "{r}"
         );
+        assert!(!text.as_str().unwrap().contains("budget"), "{r}");
     }
 
     // A turn that may only run on this account.

@@ -850,6 +850,12 @@ fn own_settings_key(inst: &ProviderInstance) -> String {
     entry_key(inst, "\u{0}own_tool_settings")
 }
 
+/// The account's tool was not started in this turn ([`own_settings_refused`]).
+fn own_settings_exclusion(x: &Exclusion) -> bool {
+    matches!(x, Exclusion::CannotRun { code }
+        if code == crate::driver::ReasonCode::OwnToolSettings.as_str())
+}
+
 /// Says in a stopped turn's per-account list why a tool was not started ([`own_settings_refused`]):
 /// which file, and what the person can do. Returns those words.
 fn tell_own_settings(accounts: &mut [Value], attempts: &[Value]) -> Option<String> {
@@ -2343,11 +2349,7 @@ fn exclusion_label(e: &Exclusion) -> String {
         Exclusion::AuthRequired => "auth_required".into(),
         Exclusion::UnknownDriver => "unknown_driver".into(),
         Exclusion::ModelNotServed => "model_not_served".into(),
-        Exclusion::CannotRun { code }
-            if code == crate::driver::ReasonCode::OwnToolSettings.as_str() =>
-        {
-            "not started because of its own files".into()
-        }
+        x if own_settings_exclusion(x) => "not started because of its own files".into(),
         Exclusion::CannotRun { .. } => "cannot_run".into(),
         Exclusion::ContextTooSmall {
             needed_tokens,
@@ -2523,8 +2525,13 @@ fn suspension(
             _ => format!("All candidates in chain `{chain_id}` are unavailable."),
         }
     };
+    let any =
+        |test: fn(&Exclusion) -> bool| decisions.iter().any(|d| d.exclusions.iter().any(test));
     let action = if reason == CONTEXT_TOO_SMALL {
         ""
+    } else if any(own_settings_exclusion) && !any(|x| matches!(x, Exclusion::BudgetDenied { .. })) {
+        // Beside "not started because of its own files", the budget would sound like the reason.
+        " Redeem a reset credit, add or re-authenticate an account, or switch manually."
     } else {
         " Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually."
     };
