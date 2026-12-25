@@ -1,8 +1,9 @@
 //! Which open points the person's answers settle (#1232), on the replies of two benchmark runs
 //! (roombook). In both the person answered all five questions of the one round, and the second
 //! assessment then found four points. 0.1.73 rated three low, and its writer linked the medium
-//! one to a question about something else. 0.1.70 rated a true repeat medium. Neither reply has
-//! `kind` or `restates` in its assessment: they are older than both.
+//! one to a question about something else. 0.1.70 rated a true repeat medium. A point is settled
+//! only when it is an asked question in its own words and the person answered that question: a
+//! link the writer adds (`restates` in the saved replies) says nothing.
 
 use super::*;
 
@@ -12,7 +13,7 @@ const MIDNIGHT: &str =
 /// Linked by the writer to r1q4, which asks what happens when a new slot is taken.
 const PAST: &str =
     "Ask: do individually moved later occurrences shift too, and are past ones excluded?";
-/// A low recommendation that restates no question.
+/// A low recommendation, about no question.
 const FORM: &str = "Reuse the existing booking form pattern with labels and data-testid";
 
 const NOT_ANSWERED: &str =
@@ -49,7 +50,6 @@ fn at_write() -> StageInputs {
         Ok(fixture()["assessment"].to_string()),
     );
     inp.seeds = out.seeds.expect("the assessment's points");
-    inp.restated = out.restated;
     inp.assumed = true;
     inp.assumption_reason = Some("round_cap".into());
     inp
@@ -59,28 +59,35 @@ fn write(inp: &StageInputs, reply: &Value) -> StageOutput {
     read_reply(policy::WRITE, inp, Ok(reply.to_string()))
 }
 
-/// [`at_write`], when the assessment also named the question each linked point restates, as
-/// the writer did, except the one the writer linked to a question about something else.
-fn at_write_agreed() -> StageInputs {
+/// Two points of the runs' replies written as the questions they repeat, r1q3 and r1q2, word for
+/// word.
+fn own_words(v: &Value) -> Value {
+    let asked = answered().asked;
+    let json = v
+        .to_string()
+        .replace(ELAPSED, &asked[2].text)
+        .replace(MIDNIGHT, &asked[1].text);
+    serde_json::from_str(&json).unwrap()
+}
+
+/// [`at_write`], with those two points in the questions' own words.
+fn at_write_own_words() -> StageInputs {
     let mut inp = at_write();
-    inp.restated = vec![
-        (ELAPSED.into(), "r1q3".into()),
-        (MIDNIGHT.into(), "r1q2".into()),
-    ];
+    inp.seeds = serde_json::from_value(own_words(&json!(inp.seeds))).unwrap();
     inp
 }
 
 #[test]
 fn the_writer_is_never_told_an_answered_question_was_not_answered() {
-    let prompt = prompt(policy::WRITE, None, &at_write_agreed());
+    let inp = at_write_own_words();
+    let prompt = prompt(policy::WRITE, None, &inp);
     assert!(!prompt.contains(NOT_ANSWERED));
     // The first prompt already asks for the decisions, by question id.
     assert!(prompt.contains("The person answered these questions: r1q1, r1q2, r1q3, r1q4, r1q5."));
-    // Every point is given the same way: which question the assessment named is not told, so
-    // the writer's own link is independent of it.
+    // Every point is given the same way.
     let (_, rest) = prompt.split_once(LEFT_OPEN).expect("the open points");
     let points = rest.split("</tamma-open-points>").next().unwrap();
-    for point in [ELAPSED, MIDNIGHT, PAST, FORM] {
+    for point in &inp.seeds {
         assert!(
             points.contains(&format!("Open point: {point}\n")),
             "{point}"
@@ -97,7 +104,8 @@ fn the_writer_is_never_told_an_answered_question_was_not_answered() {
 #[test]
 fn a_question_left_unanswered_is_still_listed_as_open() {
     for by in ["skipped", crate::orc::asks::BY] {
-        let mut inp = at_write();
+        let mut inp = at_write_own_words();
+        let own = inp.asked[2].text.clone();
         let a = inp.answers[0].answers.remove(2);
         if by != "skipped" {
             inp.answers.push(AnswerRound {
@@ -114,19 +122,20 @@ fn a_question_left_unanswered_is_still_listed_as_open() {
             "case={by}"
         );
         // Its point stays open whatever the writer decides.
-        let out = write(&inp, &fixture()["second_write"]);
+        let out = write(&inp, &own_words(&fixture()["second_write"]));
         let open = open_points(&out.document.expect("a document"));
-        assert!(open.iter().any(|p| p == ELAPSED), "case={by}: {open:?}");
+        assert!(open.contains(&own), "case={by}: {open:?}");
     }
 }
 
-/// The run's second reply decides all three linked points. The two the assessment also named
-/// the same question for are Tamma's decisions, shown with the answers they rest on. The third
-/// is the person's, whatever question the writer links it to: it is asked, and the document
-/// does not state the decision. The recommendation is asked too.
+/// The run's second reply decides three points. The two that are questions the person answered,
+/// word for word, are Tamma's decisions, shown with the answers they rest on. The third is the
+/// person's, whatever question the writer links it to: it is asked, and the document does not
+/// state the decision. The recommendation is asked too.
 #[test]
-fn a_point_only_the_writer_links_goes_to_the_person() {
-    let out = write(&at_write_agreed(), &fixture()["second_write"]);
+fn only_a_question_s_own_text_is_settled() {
+    let inp = at_write_own_words();
+    let out = write(&inp, &own_words(&fixture()["second_write"]));
     assert_eq!(out.retry_code, None);
     let doc = out.document.expect("a document");
     assert_eq!(open_points(&doc), [PAST, FORM]);
@@ -134,8 +143,8 @@ fn a_point_only_the_writer_links_goes_to_the_person() {
         !doc.contains("those already past, are not changed"),
         "{doc}"
     );
-    for settled in [ELAPSED, MIDNIGHT] {
-        assert!(doc.contains(&format!("- {settled}: ")), "{doc}");
+    for q in [&inp.asked[1], &inp.asked[2]] {
+        assert!(doc.contains(&format!("- {}: ", q.text)), "{doc}");
     }
     assert!(doc.contains("No preference; the ticket doesn't specify that."));
     let stated = out.assumptions.expect("the document's assumptions");
@@ -145,10 +154,10 @@ fn a_point_only_the_writer_links_goes_to_the_person() {
     );
 }
 
-/// The run as it was: its assessment named no question, so every point is asked, the three it
-/// rated low included. No rating settles a point.
+/// The run as it was: every point is reworded, so every one is asked, the three it rated low
+/// included. Neither the writer's links nor a rating settle a point.
 #[test]
-fn no_rating_settles_a_point() {
+fn no_link_and_no_rating_settle_a_point() {
     let out = write(&at_write(), &fixture()["second_write"]);
     assert_eq!(out.retry_code, None);
     let doc = out.document.expect("a document");
@@ -167,41 +176,29 @@ fn no_rating_settles_a_point() {
     );
 }
 
-/// The two steps must name the same question.
-#[test]
-fn two_steps_that_name_different_questions_settle_nothing() {
-    let mut inp = at_write_agreed();
-    inp.restated[0].1 = "r1q5".into();
-    let out = write(&inp, &fixture()["second_write"]);
-    assert_eq!(
-        open_points(&out.document.expect("a document")),
-        [ELAPSED, PAST, FORM]
-    );
-}
-
-/// The run's first reply has no decision for the linked points: it goes back for the settled
-/// ones only, and never asks the writer to decide the person's point.
+/// The run's first reply has no decision for the points: it goes back for the answered
+/// questions only, and never asks the writer to decide the person's point.
 #[test]
 fn the_send_back_never_asks_for_a_decision_on_the_persons_point() {
-    let out = write(&at_write_agreed(), &fixture()["first_write"]);
+    let out = write(&at_write_own_words(), &own_words(&fixture()["first_write"]));
     assert_eq!(out.retry_code, Some("linked_open_points"));
     let note = out.retry_note.unwrap();
     assert!(note.contains("r1q2, r1q3."), "{note}");
     assert!(!note.contains("r1q4"), "{note}");
 }
 
-/// When every point restates an answered question for both steps and has its decision, nothing
-/// is left for the open-points card, whether the writer still lists the points or not.
+/// When every point is an answered question and has its decision, nothing is left for the open-points card, whether the writer still lists the points or not.
 #[test]
 fn no_point_is_open_when_every_one_was_answered() {
-    let mut inp = at_write_agreed();
-    inp.seeds.retain(|s| s == ELAPSED || s == MIDNIGHT);
-    let mut reply = fixture()["second_write"].clone();
+    let mut inp = at_write_own_words();
+    let own = [inp.asked[2].text.clone(), inp.asked[1].text.clone()];
+    inp.seeds.retain(|s| own.contains(s));
+    let mut reply = own_words(&fixture()["second_write"]);
     let keep = |v: &Value, key: &str| -> Value {
         v.as_array()
             .unwrap()
             .iter()
-            .filter(|e| e[key] == ELAPSED || e[key] == MIDNIGHT)
+            .filter(|e| own.iter().any(|o| e[key] == o.as_str()))
             .cloned()
             .collect()
     };
@@ -216,15 +213,15 @@ fn no_point_is_open_when_every_one_was_answered() {
     }
 }
 
-/// A question's own text, whatever its case and spacing, needs no link from the assessment.
+/// Case and spacing do not make it another point.
 #[test]
-fn a_question_s_own_text_is_settled_by_its_answer() {
+fn a_question_s_own_text_is_settled_whatever_its_case_and_spacing() {
     let mut inp = at_write();
     let question = inp.asked[2].text.clone();
     let shouted = format!("  {} ", question.to_uppercase());
     inp.seeds = vec![shouted.clone()];
     let mut reply = fixture()["second_write"].clone();
-    reply["openPoints"] = json!([{"point": shouted, "restates": "r1q3"}]);
+    reply["openPoints"] = json!([shouted]);
     reply["assumptions"] = json!([{"about": shouted, "chose": "Elapsed minutes",
         "keeps_existing": true, "why": "Left to Tamma", "ask_id": "r1q3"}]);
     let out = write(&inp, &reply);
@@ -260,10 +257,10 @@ fn a_reworded_or_plain_decision_on_an_open_point_is_not_stated() {
 }
 
 /// The 0.1.70 run, with its real ratings: three medium points, one of them a true repeat of a
-/// question answered "no preference", and one low. It named no questions, so all four are the
-/// person's. Had both steps named r1q4 for the repeat, that one alone would be settled.
+/// question answered "no preference", and one low. All are reworded, so all four are the
+/// person's. Had the repeat been r1q4 word for word, that one alone would be settled.
 #[test]
-fn a_repeat_rated_medium_is_settled_only_when_both_steps_name_its_question() {
+fn a_repeat_rated_medium_is_settled_only_in_the_question_s_own_words() {
     let f: Value =
         serde_json::from_str(include_str!("fixtures/roombook_0170_medium_points.json")).unwrap();
     let mut inp = answered();
@@ -285,75 +282,40 @@ fn a_repeat_rated_medium_is_settled_only_when_both_steps_name_its_question() {
     let own = write(&inp, &f["write"]);
     assert_eq!(open_points(&own.document.expect("a document")).len(), 4);
 
-    let length = inp.seeds[0].clone();
-    let mut reply = f["write"].clone();
-    reply["openPoints"] = json!(inp.seeds);
-    reply["openPoints"][0] = json!({"point": length, "restates": "r1q4", "description": length});
-    reply["assumptions"] = json!([{"about": length, "chose": "Elapsed minutes",
-        "keeps_existing": true, "why": "Left to Tamma", "ask_id": "r1q4"}]);
-    let open = |inp: &StageInputs| open_points(&write(inp, &reply).document.expect("a document"));
-    assert_eq!(open(&inp), inp.seeds, "the writer alone settles nothing");
-    let mut agreed = inp.clone();
-    agreed.restated = vec![(length, "r1q4".into())];
-    assert_eq!(open(&agreed), inp.seeds[1..]);
-}
-
-/// What the assessment calls new, by the question it names for each point (#1232).
-#[test]
-fn only_a_point_no_asked_question_settles_opens_another_round() {
-    let reply = |restates: [Value; 2]| {
-        let [a, b] = restates;
-        json!({"score": 0.6, "rationale": "Open.", "ambiguities": [
-            {"description": PAST, "severity": "medium", "recommendation": PAST,
-                "kind": "question", "restates": a},
-            {"description": FORM, "severity": "low", "recommendation": FORM,
-                "kind": "question", "restates": b},
-        ]})
-        .to_string()
+    let decided = |inp: &StageInputs| {
+        let mut reply = f["write"].clone();
+        reply["openPoints"] = json!(inp.seeds);
+        reply["assumptions"] = json!([{"about": inp.seeds[0], "chose": "Elapsed minutes",
+            "keeps_existing": true, "why": "Left to Tamma", "ask_id": "r1q4"}]);
+        open_points(&write(inp, &reply).document.expect("a document"))
     };
-    for (restates, new) in [
-        ([json!("r1q4"), Value::Null], false),
-        ([Value::Null, json!("r1q4")], true),
-        // No question with that id was asked: the point is new.
-        ([json!("r9q9"), Value::Null], true),
-    ] {
-        let out = read_reply(policy::ASSESS, &answered(), Ok(reply(restates.clone())));
-        assert_eq!(out.receipt.new_questions, Some(new), "{restates:?}");
-        assert_eq!(out.seeds.unwrap(), [PAST, FORM], "no point is lost");
-    }
+    assert_eq!(decided(&inp), inp.seeds, "a reworded repeat is asked again");
+    let question = inp.asked.iter().find(|q| q.id == "r1q4").unwrap();
+    inp.seeds[0] = question.text.clone();
+    assert_eq!(decided(&inp), inp.seeds[1..]);
 }
 
-/// Advice on how to build it is never settled by a link, nor is a point that does not say what
-/// it is. A question's own text is, without one.
+/// What opens another round (#1232): a medium or high point that is no question already asked, a
+/// reworded repeat included. The question itself, answered or not, does not.
 #[test]
-fn a_recommendation_is_never_settled_by_a_link() {
-    let question = answered().asked[0].text.clone();
-    for (text, kind, expected) in [
-        (FORM, json!("recommendation"), None),
-        (FORM, Value::Null, None),
-        (FORM, json!("question"), Some("r1q1")),
-        (question.as_str(), json!("recommendation"), Some("r1q1")),
+fn only_a_point_in_words_not_asked_yet_opens_another_round() {
+    let question = answered().asked[3].text.clone();
+    for (medium, low, new) in [
+        (question.to_uppercase().as_str(), FORM, false),
+        (PAST, question.as_str(), true),
+        (PAST, FORM, true),
     ] {
         let reply = json!({"score": 0.6, "rationale": "Open.", "ambiguities": [
-            {"description": text, "severity": "low", "recommendation": text,
-                "kind": kind, "restates": "r1q1"}]});
-        let mut inp = answered();
-        let out = read_reply(policy::ASSESS, &inp, Ok(reply.to_string()));
-        let named = out.restated.first().map(|(_, id)| id.as_str());
-        assert_eq!(named, expected, "{text} {kind}");
-        // The writer names the question too: still asked unless the assessment did.
-        inp.seeds = out.seeds.unwrap();
-        inp.restated = out.restated;
-        let mut written = fixture()["second_write"].clone();
-        written["openPoints"] = json!([{"point": text, "restates": "r1q1"}]);
-        written["assumptions"] = json!([{"about": text, "chose": "As the booking form does",
-            "keeps_existing": true, "why": "Advice", "ask_id": "r1q1"}]);
-        let doc = write(&inp, &written).document.expect("a document");
-        assert_eq!(open_points(&doc).is_empty(), expected.is_some(), "{doc}");
+            {"description": medium, "severity": "medium", "recommendation": medium},
+            {"description": low, "severity": "low", "recommendation": low},
+        ]});
+        let out = read_reply(policy::ASSESS, &answered(), Ok(reply.to_string()));
+        assert_eq!(out.receipt.new_questions, Some(new), "{medium}");
+        assert_eq!(out.seeds.unwrap(), [medium, low], "no point is lost");
     }
 }
 
-/// A point an earlier round was given to ask, open again in the same words and with no link, is
+/// A point an earlier round was given to ask, open again in the same words, is
 /// asked in its own words, however the model words its question.
 #[test]
 fn a_repeated_point_is_asked_in_its_own_words() {
@@ -370,21 +332,20 @@ fn a_repeated_point_is_asked_in_its_own_words() {
     assert_eq!(texts(&inp), [PAST]);
 }
 
-/// A point that restates a question the person left blank is not asked in another round, but
-/// nothing settles it: it stays open for their card, and Tamma's decision on it is not stated.
+/// A question the person left blank is not asked in another round in the same words, but nothing
+/// settles it: it stays open for their card, and Tamma's decision on it is not stated.
 #[test]
-fn a_point_that_restates_a_blank_question_stays_open() {
-    let mut inp = at_write();
-    inp.restated = vec![(PAST.into(), "r1q4".into())];
-    let decided = write(&inp, &fixture()["second_write"]);
-    let open = open_points(&decided.document.expect("a document"));
-    assert_eq!(open, [ELAPSED, MIDNIGHT, FORM], "the answer settles it");
+fn a_blank_question_stays_open() {
+    let mut inp = at_write_own_words();
+    let own = inp.asked[2].text.clone();
     for round in &mut inp.answers {
-        round.answers.retain(|a| a.question_id != "r1q4");
+        round.answers.retain(|a| a.question_id != "r1q3");
     }
-    let blank = write(&inp, &fixture()["second_write"]);
-    let open = open_points(&blank.document.expect("a document"));
-    assert_eq!(open, [ELAPSED, MIDNIGHT, PAST, FORM]);
+    let out = write(&inp, &own_words(&fixture()["second_write"]));
+    let doc = out.document.expect("a document");
+    assert_eq!(open_points(&doc), [own.as_str(), PAST, FORM]);
+    assert!(!doc.contains(&format!("- {own}: ")), "{doc}");
     let asked = prompt(policy::ASK, None, &inp);
-    assert!(!asked.contains(PAST), "{asked}");
+    assert!(asked.contains(PAST), "{asked}");
+    assert!(!asked.contains(&format!("Open point: {own}")), "{asked}");
 }

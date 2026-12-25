@@ -1160,8 +1160,7 @@ pub(crate) fn approved_requirements(
         });
     }
     // Only the person's own answer settles a point, and only a point that is the question
-    // itself. A point the writer linked to an answered question (`restates`) was written as
-    // Tamma's assumption, never left open (`stages::read_write`). What Tamma chose for a
+    // itself. What Tamma chose for a
     // question it was asked is its assumption (#1113), and a round with no `by` settles nothing. The person's chat message
     // passed on settles no point (`passed_on`), whatever the round asked: the open-points card
     // asks again. A reply to the whole round answers its question only when the round asked
@@ -1755,7 +1754,6 @@ impl Workflows {
             clarified: data.clarified.clone(),
             seeds: data.seeds.clone(),
             asked_points: data.asked_points.clone(),
-            restated: data.restated.clone(),
             asked: data.questions.clone(),
             answers: data.answers.clone(),
             change: data.change_request.clone(),
@@ -1968,7 +1966,6 @@ impl Workflows {
             }
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
-                d.restated.clone_from(&out.restated);
             }
             for p in &out.asked_points {
                 if !d.asked_points.contains(p) {
