@@ -41,12 +41,7 @@ pub struct Synthetic {
 /// rules could not read, or the whole call when they read no part of it (an unknown tool, a
 /// command the engine could not take apart).
 fn unread_parts(ask: &Ask<'_>) -> Vec<String> {
-    let unread = ask
-        .rules
-        .shape
-        .iter()
-        .flat_map(|s| s.parts.iter())
-        .filter(|p| super::route::unread(p))
+    let unread = parts_to_map(ask)
         .map(|p| {
             format!(
                 "{} ({})",
@@ -60,6 +55,25 @@ fn unread_parts(ask: &Ask<'_>) -> Vec<String> {
     } else {
         unread
     }
+}
+
+fn parts_to_map<'a>(ask: &'a Ask<'_>) -> impl Iterator<Item = &'a crate::matrix::PartDecision> {
+    ask.rules
+        .shape
+        .iter()
+        .flat_map(|s| s.parts.iter())
+        .filter(|p| super::route::unread(p))
+}
+
+/// The action the model names for running a container.
+const CONTAINER_RUN: &str = "container.run";
+
+/// Whether part `number` of the list is a container command the rules read in full.
+fn container_read(ask: &Ask<'_>, number: u16) -> bool {
+    usize::from(number)
+        .checked_sub(1)
+        .and_then(|i| parts_to_map(ask).nth(i))
+        .is_some_and(crate::matrix::containers::read_in_full)
 }
 
 /// The judge's prompt for `ask`, or why it is not shown to the model: an input too large to
@@ -417,6 +431,20 @@ fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<
                     "{} is not in the action map",
                     printable_id(&named.action)
                 ));
+            };
+            // Running a container the rules did not read in full is the riskiest container action.
+            let unread = entry.id == CONTAINER_RUN && !container_read(ask, p.part);
+            let host = unread
+                .then(|| matrix.action_by_id(crate::matrix::CONTAINER_HOST))
+                .flatten();
+            let (entry, level) = match host {
+                Some(host) => (
+                    host,
+                    matrix
+                        .effective_level(&host.id)
+                        .map_or(ALWAYS_HUMAN, |(l, _)| l.max(level)),
+                ),
+                None => (entry, level),
             };
             // A write or delete with no target, or a network action with no host, leaves
             // nothing for the rules to class (a read-only step's scope included). A network
@@ -1225,7 +1253,7 @@ pub fn remembered_list(ask: &Ask<'_>, actions: &[&str], paths: &[String]) -> Opt
 pub const MCP_READ: &str = "mcp.read.unverified";
 
 /// The keys a tool input names its working folder by (the desktop's tool action table).
-const FOLDER_KEYS: &[&str] = &["cwd", "directory", "workingDirectory", "workdir"];
+pub(super) const FOLDER_KEYS: &[&str] = &["cwd", "directory", "workingDirectory", "workdir"];
 
 /// Whether the call runs from a folder other than the run folder: its relative paths resolve
 /// there, not where the list's paths are classed.

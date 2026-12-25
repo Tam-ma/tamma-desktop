@@ -1368,7 +1368,7 @@ impl ReadPolicy {
                         Some(AskReason::ExtraPermissions),
                         ReasonCode::PolicyHumanRequired,
                     ))
-                } else if tamma_decide::orchestrator::shell::unread_container(
+                } else if tamma_decide::orchestrator::shell::hidden_container(
                     &req.input,
                     &cls.part_decisions,
                 ) {
@@ -3907,8 +3907,17 @@ fn ask_reason_of(
     if reason == AskReason::AboveDial && raised_by_write_then_read {
         reason = AskReason::WriteThenRead;
     }
-    if reason == AskReason::AboveDial && primary.action_id == "container.run.host" {
-        reason = AskReason::ContainerHost;
+    if reason == AskReason::AboveDial && primary.action_id == tamma_decide::matrix::CONTAINER_HOST {
+        // One the rules read says what it is given; else Tamma did not check.
+        let read = parts.iter().any(|p| {
+            p.action_id == tamma_decide::matrix::CONTAINER_HOST
+                && p.reason != tamma_decide::matrix::CONTAINER_UNREAD
+        });
+        reason = if read {
+            AskReason::ContainerHost
+        } else {
+            AskReason::ContainerUnread
+        };
     }
     (level > dial).then_some(reason)
 }

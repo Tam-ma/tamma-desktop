@@ -1019,9 +1019,12 @@ pub struct Classification {
 /// not know. The part fails closed: it asks at every dial value and counts as a failure.
 pub const ACTION_MISSING: &str = "ACTION.MISSING";
 
-/// Stable code for a container command Tamma cannot fully read ([`super::containers`]). It
-/// fails closed like [`ACTION_MISSING`]: the person answers at every dial value.
+/// Stable code for a container command Tamma cannot fully read ([`super::containers`]). The part
+/// is [`CONTAINER_HOST`], the riskiest container action, or what the rules made it above that.
 pub const CONTAINER_UNREAD: &str = "container.unread";
+
+/// The action of a container given access to the computer beyond the project.
+pub const CONTAINER_HOST: &str = "container.run.host";
 
 /// The action a classification fails closed as when it can't name the call: a check that
 /// stopped (out of time, over its budget) or a call no rule knows. It asks at every dial value.
@@ -1254,11 +1257,11 @@ pub fn shape_key(action_id: &str, parts: &[PartDecision]) -> String {
 }
 
 impl Classification {
-    /// Whether any part is [`ACTION_MISSING`] or [`CONTAINER_UNREAD`].
+    /// Whether any part is [`ACTION_MISSING`].
     pub fn action_missing(&self) -> bool {
         self.part_decisions
             .iter()
-            .any(|p| p.reason == ACTION_MISSING || p.reason == CONTAINER_UNREAD)
+            .any(|p| p.reason == ACTION_MISSING)
     }
 }
 
@@ -6874,7 +6877,7 @@ fn classify_bash(
         if whole.level < ALWAYS_HUMAN || whole.action_id == UNKNOWN_ACTION {
             let opaque = cause.map(|c| (c, Some(command)));
             let mut cls = unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
-            mark_unread_containers(matrix, command, &mut cls.part_decisions);
+            mark_unread_containers(matrix, resolver, command, false, &mut cls.part_decisions);
             return cls;
         }
         reader_cause = cause;
@@ -7033,6 +7036,8 @@ fn classify_bash(
         }
     }
 
+    mark_unread_containers(matrix, resolver, command, flat.is_some(), &mut parts);
+
     // The highest part decides: a part the whole-command pass placed lower raises it.
     if let Some(top) = parts.iter().max_by_key(|p| p.level) {
         if top.level > whole.level {
@@ -7114,7 +7119,6 @@ fn classify_bash(
     for p in parts.iter_mut().filter(|p| p.action_id == SHELL_OPAQUE) {
         p.opaque_cause = reader_cause.or(p.opaque_cause);
     }
-    mark_unread_containers(matrix, command, &mut parts);
     whole.part_decisions = parts;
     whole.target_action_ids = all_target_ids;
     whole.target_actions_truncated = any_truncated;
@@ -7126,8 +7130,14 @@ fn classify_bash(
 
 /// Marks the container commands among `parts` of `command` that Tamma cannot fully read
 /// ([`super::containers`]).
-fn mark_unread_containers(matrix: &ActionMatrix, command: &str, parts: &mut [PartDecision]) {
-    super::containers::mark_unread(command, parts, |text| {
+fn mark_unread_containers(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    command: &str,
+    split: bool,
+    parts: &mut [PartDecision],
+) {
+    let words = |text: &str| {
         let parsed = parse_segment_redirects(text);
         let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
         let changed = !stripped.env_assignments.is_empty()
@@ -7135,7 +7145,14 @@ fn mark_unread_containers(matrix: &ActionMatrix, command: &str, parts: &mut [Par
             || !stripped.env_unset.is_empty()
             || stripped.chdir_override.is_some();
         (stripped.argv, changed)
-    });
+    };
+    // A matrix without the action has no level to give: always ask.
+    let level_of = |action: &str| {
+        matrix
+            .effective_level_with(action, resolver)
+            .map_or(ALWAYS_HUMAN, |(level, _)| level)
+    };
+    super::containers::mark_unread(command, parts, split, words, level_of);
 }
 
 /// The words of each command a shell request runs, as the part-by-part pass reads them

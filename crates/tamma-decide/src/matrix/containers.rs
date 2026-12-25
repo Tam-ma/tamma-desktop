@@ -1,7 +1,9 @@
 //! Which container commands Tamma reads in full, from their words alone. A list of known
 //! subcommands and options: anything not on it (another subcommand, an option it does not
 //! know, options joined in one word, a value it cannot see, a compose command, a command on a
-//! container that exists already) is not read, and the person answers ([`super::CONTAINER_UNREAD`]).
+//! container that exists already) is not read ([`super::CONTAINER_UNREAD`]). It counts as the
+//! riskiest container action, `container.run.host`: above the dial the person answers, never the
+//! model.
 //!
 //! Being read in full is no permission: the matrix rules, the Orchestrator's model and the
 //! dial decide a read command as before. Where a mounted folder is, is the matcher's to say
@@ -9,13 +11,23 @@
 
 /// The programs that start or manage containers.
 const PROGRAMS: &[&str] = &[
+    "apptainer",
+    "buildah",
+    "com.docker.cli",
+    "container",
+    "crictl",
+    "crun",
+    "ctr",
     "docker",
     "docker-buildx",
     "docker-compose",
+    "finch",
     "nerdctl",
     "podman",
     "podman-compose",
     "podman-remote",
+    "runc",
+    "singularity",
 ];
 
 /// The start of the variables these programs read their engine and settings from.
@@ -23,30 +35,8 @@ const SETTINGS: &[&str] = &["DOCKER_", "CONTAINER_", "CONTAINERS_", "PODMAN_"];
 
 /// Subcommands that start nothing and take no option that reaches a file of the computer's.
 const MANAGES: &[&str] = &[
-    "--help",
-    "--version",
-    "-v",
-    "diff",
-    "events",
-    "history",
-    "images",
-    "info",
-    "inspect",
-    "kill",
-    "logs",
-    "pause",
-    "port",
-    "ps",
-    "pull",
-    "rm",
-    "rmi",
-    "search",
-    "stats",
-    "stop",
-    "tag",
-    "top",
-    "unpause",
-    "version",
+    "diff", "events", "history", "images", "info", "inspect", "kill", "logs", "pause", "port",
+    "ps", "pull", "rm", "rmi", "search", "stats", "stop", "tag", "top", "unpause", "version",
     "wait",
 ];
 
@@ -121,14 +111,18 @@ const BUILD: Options = Options {
     ],
 };
 
-/// A word's program name, by path or not, in any case, with or without `.exe`.
+/// A word's program name, by path or not, in any case, without `.exe`, `.cmd` or `.lima`.
 fn program_name(word: &str) -> String {
     let name = word
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(word)
         .to_ascii_lowercase();
-    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+    [".exe", ".cmd", ".bat", ".lima"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(&name)
+        .to_owned()
 }
 
 /// Whether `word` names a container program.
@@ -152,7 +146,8 @@ fn mentions(text: &str) -> usize {
     let joined = text.replace(['\'', '"'], "");
     let names = |s: &str| {
         s.split(|c: char| c.is_whitespace() || ";|&(){}<>`,=$".contains(c))
-            .filter(|w| is_container_program(w))
+            // `container` is a common word: it counts only as a command's own program.
+            .filter(|w| is_container_program(w) && !w.eq_ignore_ascii_case("container"))
             .count()
     };
     // A backslash hides a letter in a POSIX shell and separates folders on Windows.
@@ -195,23 +190,33 @@ pub(super) fn read(argv: &[String], changed: bool) -> Reading {
 
 fn reads_subcommand(sub: &str, args: &[String]) -> bool {
     match sub {
-        "run" => reads_words(&RUN, args, |rest| rest.first().is_some_and(|i| image(i))),
-        "build" => reads_words(
-            &BUILD,
-            args,
-            |rest| matches!(rest, [folder] if in_checkout(folder)),
-        ),
+        "run" => {
+            reads_options(&RUN, args).is_some_and(|rest| rest.first().is_some_and(|i| image(i)))
+        }
+        // One folder, with options on both sides of it.
+        "build" => reads_options(&BUILD, args).is_some_and(|rest| {
+            rest.split_first().is_some_and(|(folder, rest)| {
+                in_checkout(folder) && reads_options(&BUILD, rest).is_some_and(<[_]>::is_empty)
+            })
+        }),
         "container" | "image" | "volume" | "network" => {
             matches!(args.first().map(String::as_str), Some("ls" | "inspect"))
         }
+        "system" => args.first().is_some_and(|a| a == "df"),
+        // With more words these only stand in front of another command.
+        "--help" | "--version" | "-v" => args.is_empty(),
         _ => MANAGES.contains(&sub),
     }
 }
 
-/// Reads `args` as options `known` lists, then hands the operands to `operands`.
-fn reads_words(known: &Options, args: &[String], operands: fn(&[String]) -> bool) -> bool {
+/// The words of `args` after the options in front, when `known` lists each of them.
+fn reads_options<'a>(known: &Options, args: &'a [String]) -> Option<&'a [String]> {
     let mut i = 0;
     while let Some(word) = args.get(i).filter(|w| w.starts_with('-')) {
+        if word == "--" {
+            i += 1;
+            break;
+        }
         let letters = word.strip_prefix('-').unwrap_or_default();
         if known.flags.contains(&word.as_str())
             || (!letters.is_empty() && letters.chars().all(|c| known.letters.contains(c)))
@@ -221,14 +226,22 @@ fn reads_words(known: &Options, args: &[String], operands: fn(&[String]) -> bool
         }
         let (name, value, width) = match word.split_once('=') {
             Some((name, value)) if name.starts_with("--") => (name, Some(value), 1),
-            _ => (word.as_str(), args.get(i + 1).map(String::as_str), 2),
+            _ => {
+                // `-dp 80:80`: a port after letters without a value.
+                let port = letters.len() > 1
+                    && letters
+                        .strip_suffix('p')
+                        .is_some_and(|l| l.chars().all(|c| known.letters.contains(c)));
+                let name = if port { "-p" } else { word.as_str() };
+                (name, args.get(i + 1).map(String::as_str), 2)
+            }
         };
         if !known.valued.contains(&name) || !value.is_some_and(|v| reads_value(name, v)) {
-            return false;
+            return None;
         }
         i += width;
     }
-    args.get(i..).is_some_and(operands)
+    args.get(i..)
 }
 
 /// Whether the value of a known option is one Tamma can read, and gives the container nothing
@@ -246,6 +259,8 @@ fn reads_value(name: &str, value: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
         }
         "-f" | "--file" => in_checkout(value),
+        // A name alone copies the variable from this computer.
+        "-e" | "--env" | "--build-arg" => value.contains('=') && !varies(value),
         _ => !varies(value),
     }
 }
@@ -314,24 +329,170 @@ fn listed_otherwise(part: &super::PartDecision) -> bool {
     part.reason.starts_with("map.")
 }
 
-/// Marks each container command among `parts` that Tamma cannot fully read. `words` gives a
-/// part's words and whether something in front changes its environment or folder. A part a
-/// matrix rule named keeps its action: the rules settled it.
+/// Subcommands whose next words are the container's or a name: nothing after them says what the
+/// program itself does.
+const ENDS: &[&str] = &[
+    "attach", "commit", "config", "cp", "create", "diff", "events", "exec", "export", "history",
+    "images", "import", "info", "inspect", "kill", "load", "logs", "ls", "pause", "port", "ps",
+    "pull", "rename", "restart", "run", "save", "scale", "search", "start", "stats", "stop", "tag",
+    "top", "unpause", "up", "update", "version", "wait", "watch",
+];
+
+const PUBLISH: &str = "pkg.publish.public";
+const SIGN_IN: &str = "account.credentials.change";
+const DELETE: &str = "container.prune.global";
+
+/// The action the matrix has for what a container program's words `args` say it does, when it is
+/// a worse one than running a container: publish an image, sign in, or delete volumes or what
+/// belongs to other projects. Global options may stand anywhere in front, and Tamma does not know
+/// which of them take a value, so a word that may be the subcommand counts as it.
+fn worse_act(args: &[String]) -> Option<&'static str> {
+    let has = |rest: &[String], short: char, long: &[&str]| {
+        rest.iter().any(|w| match w.strip_prefix("--") {
+            // A name cut short is still that option to some of these programs.
+            Some(name) => {
+                let name = name.split('=').next().unwrap_or(name);
+                !name.is_empty() && long.iter().any(|l| l.starts_with(name))
+            }
+            None => w.starts_with('-') && w.contains(short),
+        })
+    };
+    let mut group = "";
+    for (i, word) in args.iter().enumerate() {
+        if word.starts_with('-') {
+            continue;
+        }
+        let rest = &args[i + 1..];
+        let next = rest
+            .iter()
+            .find(|w| !w.starts_with('-'))
+            .map(String::as_str);
+        let act = match word.as_str() {
+            "push" | "publish" | "farm" => Some(PUBLISH),
+            "trust" if !matches!(next, Some("inspect" | "key" | "show")) => Some(PUBLISH),
+            "imagetools" if next == Some("create") => Some(PUBLISH),
+            "build" | "bake" | "b" if pushes(rest) => Some(PUBLISH),
+            "login" => Some(SIGN_IN),
+            "reset" => Some(DELETE),
+            "prune" => match group {
+                "builder" | "buildx" | "network" => None,
+                "image" if !has(rest, 'a', &["all"]) => None,
+                _ => Some(DELETE),
+            },
+            "rm" | "remove" if matches!(group, "volume" | "machine") => Some(DELETE),
+            "rm" | "remove" if has(rest, 'v', &["volumes"]) => Some(DELETE),
+            "down" if has(rest, 'v', &["volumes", "rmi"]) => Some(DELETE),
+            _ => None,
+        };
+        if act.is_some() {
+            return act;
+        }
+        // The word after an option may be its value.
+        let sure = i == 0 || !args[i - 1].starts_with('-');
+        if sure && (ENDS.contains(&word.as_str()) || matches!(word.as_str(), "build" | "bake")) {
+            return None;
+        }
+        group = word;
+    }
+    None
+}
+
+/// Whether the options of a build send what it made to a registry.
+fn pushes(options: &[String]) -> bool {
+    options.iter().enumerate().any(|(i, w)| {
+        let reads_from = w.starts_with("--cache-from")
+            || i.checked_sub(1)
+                .is_some_and(|b| options[b] == "--cache-from");
+        w == "--push"
+            || w.starts_with("--push=")
+            || !reads_from && (w.contains("type=registry") || w.contains("push=true"))
+    })
+}
+
+/// [`worse_act`] of the container commands `text` holds somewhere in its words.
+fn worse_act_within(text: &str) -> Option<&'static str> {
+    let text = text.replace(['\'', '"', '\\'], "");
+    let words = text
+        .split(|c: char| c.is_whitespace() || ";|&(){}<>`".contains(c))
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    (0..words.len())
+        .filter(|i| is_container_program(&words[*i]))
+        .find_map(|i| worse_act(&words[i + 1..]))
+}
+
+/// Whether the matrix holds `argv` as `shell.opaque` for its first two words alone: `exec` runs
+/// a command in a container, and every word of it is plain.
+fn runs_inside(argv: &[String]) -> bool {
+    matches!(argv, [_, sub, rest @ ..] if sub == "exec"
+        && !rest.iter().any(|w| varies(w) || w.contains(['(', '<', '>'])))
+}
+
+/// Whether the rules read `part` as a container command in full.
+pub fn read_in_full(part: &super::PartDecision) -> bool {
+    part.text.is_some()
+        && matches!(part.command.as_str(), "docker" | "podman")
+        && part.reason != super::CONTAINER_UNREAD
+        && !not_taken_apart(part)
+}
+
+/// Marks each container command among `parts` that Tamma cannot fully read, and each part whose
+/// words hold one ([`listed_otherwise`]). Each counts as the riskiest container action
+/// ([`super::CONTAINER_HOST`]), or as the worse one its words name ([`worse_act`]). A part
+/// already at that level keeps its action and level, and so does shell the rules could not take
+/// apart. `words` gives a part's words and whether something in front changes its environment
+/// or folder; `level_of` an action's level; `split` whether the rules split the call into parts.
 pub(super) fn mark_unread(
     command: &str,
     parts: &mut [super::PartDecision],
+    split: bool,
     words: impl Fn(&str) -> (Vec<String>, bool),
+    level_of: impl Fn(&str) -> u8,
 ) {
     let steered = names_settings(command);
-    let settled =
-        |p: &super::PartDecision| p.reason == "rule" && p.level >= 90 && !not_taken_apart(p);
-    for part in parts.iter_mut().filter(|p| !settled(p)) {
-        let Some(text) = part.text.as_deref() else {
+    let host = level_of(super::CONTAINER_HOST);
+    let mark = |part: &mut super::PartDecision, act: Option<&str>| {
+        super::CONTAINER_UNREAD.clone_into(&mut part.reason);
+        let (action, level) = act
+            .map(|a| (a, level_of(a)))
+            .filter(|(_, level)| *level > host)
+            .unwrap_or((super::CONTAINER_HOST, host));
+        if part.level < level {
+            action.clone_into(&mut part.action_id);
+            part.level = level;
+        }
+    };
+    let mut marked = false;
+    for part in parts.iter_mut() {
+        if part.reason == "rule" && part.level >= host && !not_taken_apart(part) {
+            continue;
+        }
+        let Some(text) = part.text.clone() else {
             continue;
         };
-        let (argv, changed) = words(text);
-        if read(&argv, changed || steered) == Reading::Unread {
-            super::CONTAINER_UNREAD.clone_into(&mut part.reason);
+        let (argv, changed) = words(&text);
+        let act = match read(&argv, changed || steered) {
+            Reading::Unread => worse_act(&argv[1..]),
+            Reading::Other if listed_otherwise(part) && mentions(&text) > 0 => {
+                worse_act_within(&text)
+            }
+            Reading::Read | Reading::Other => continue,
+        };
+        if split && part.action_id == super::SHELL_OPAQUE && runs_inside(&argv) {
+            part.level = 0;
+            part.opaque_cause = None;
+        }
+        mark(part, act);
+        marked = true;
+    }
+    // The model is not asked about a call with one of these in it, so a container command it
+    // would have named counts the same.
+    if marked {
+        for part in parts.iter_mut() {
+            if part.reason == super::ACTION_MISSING && read_in_full(part) {
+                mark(part, None);
+            }
         }
     }
 }
@@ -339,29 +500,39 @@ pub(super) fn mark_unread(
 /// Whether a shell call runs containers in a way Tamma cannot fully read: a part marked
 /// [`super::CONTAINER_UNREAD`], or a container program named in a part the rules did not read
 /// (anywhere in the call, when it holds a part they could not take apart). `texts` are the
-/// strings the call runs. Only the person can say what such a call may reach.
+/// strings the call runs. The model is never asked about such a call.
 pub fn unread_container<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     parts: &[super::PartDecision],
 ) -> bool {
-    if parts.iter().any(|p| p.reason == super::CONTAINER_UNREAD) {
-        return true;
-    }
+    parts.iter().any(|p| p.reason == super::CONTAINER_UNREAD) || hidden_container(texts, parts)
+}
+
+/// Whether a container program is named in a part the rules did not read, or in a call with a
+/// part they could not take apart: the container is not the only thing Tamma did not read, so
+/// the person answers at every dial.
+pub fn hidden_container<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    parts: &[super::PartDecision],
+) -> bool {
     let named: usize = texts.into_iter().map(mentions).sum();
     if named == 0 {
         return false;
     }
-    // A container command that is not marked was read in full, or settled by a matrix rule.
-    // One without its text was not looked at.
-    let (containers, others): (Vec<_>, Vec<_>) = parts
-        .iter()
-        .partition(|p| p.text.is_some() && matches!(p.command.as_str(), "docker" | "podman"));
+    // A container command among the parts was looked at on its own ([`mark_unread`]). One
+    // without its text was not.
+    let (containers, others): (Vec<_>, Vec<_>) = parts.iter().partition(|p| {
+        p.text.is_some()
+            && !not_taken_apart(p)
+            && (p.reason == super::CONTAINER_UNREAD
+                || matches!(p.command.as_str(), "docker" | "podman"))
+    });
     let named_in = |p: &super::PartDecision| p.text.as_deref().map_or(0, mentions);
     let taken_apart = !parts.is_empty() && !others.iter().any(|p| not_taken_apart(p));
     if taken_apart {
         others
             .iter()
-            .any(|p| (crate::orchestrator::unread(p) || listed_otherwise(p)) && named_in(p) > 0)
+            .any(|p| crate::orchestrator::unread(p) && named_in(p) > 0)
     } else {
         named > containers.iter().map(|p| named_in(p)).sum()
     }
@@ -393,6 +564,11 @@ mod tests {
             "docker run -v ./src:/app:ro -v $PWD/src:/b -v ${PWD}:/c x@sha256:ab",
             "podman run --mount type=bind,src=$PWD,dst=/app,ro x.io/y/z",
             "docker build -t x --build-arg A=b -f src/Dockerfile .",
+            "docker build . -t x -q",
+            "docker run -dp 80:80 x",
+            "docker run --rm -- x",
+            "docker --help",
+            "docker system df -v",
         ] {
             assert_eq!(read_words(command), Reading::Read, "{command}");
         }
@@ -410,6 +586,14 @@ mod tests {
             "docker run --frob x",
             "docker run -vx:/y z",
             "docker run -e",
+            "docker run -e A x",
+            "docker run -dv 80:80 x",
+            "docker run -- -v",
+            "docker build . -t x y",
+            "docker build . --allow x",
+            "docker --help ps",
+            "docker -v ps",
+            "docker system info",
             "docker run -e {A,B} x",
             "docker run --network HOST x",
             "docker run --network ns:/x y",
