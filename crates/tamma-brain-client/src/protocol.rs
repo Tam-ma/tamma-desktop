@@ -2436,6 +2436,11 @@ pub struct WaitOption {
     /// false, and left out means only the person may pick it. Always a JSON boolean.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator: bool,
+    /// Picking this option approves what the wait asks about (tamma#892). Left out when false, and
+    /// then it is no approval, whatever its id. It says nothing about who may pick it
+    /// ([`Self::orchestrator`]). No option of a wait marked: see `PendingHuman::records_approval`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approves: bool,
 }
 
 /// The question or approval a paused run waits on.

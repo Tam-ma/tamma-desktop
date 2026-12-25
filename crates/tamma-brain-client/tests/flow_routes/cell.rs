@@ -6,7 +6,7 @@
 //! `apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/`:
 //! - `CatalogFlowPolicy.cs`: `ApplyReceipt`, `FailOrRetry`, `StepFor`, `PendingApprovalOf`.
 //! - `CatalogFlowPolicy.Routes.cs`: `Follow`, `FollowGoto`, `RouteHumanResponse`, `KeepsGoing`,
-//!   `RouteBudget` (the start of a child flow is not counted here).
+//!   `ApprovesTheAction`, `RouteBudget` (the start of a child flow is not counted here).
 //! - `CatalogFlowPolicy.Outputs.cs`: `JudgeOutput`.
 //! - `CatalogFlowPolicy.Hashes.cs`: `HashDiffers`, `HashProblem`, `WithLock`, `MatchProblem`.
 //! - `CatalogFlowPolicy.NothingToDo.cs` (tamma `314d8b447`): `TakesNothingToDo`, `NothingToCommit`.
@@ -330,6 +330,7 @@ impl Cell {
 
     fn wait(&mut self, stage: &Value) -> Value {
         let id = text(&stage["stage_id"]);
+        let for_action = !stage["human_approval_action"].is_null();
         let (prefix, kind, reason, options) = match &self.ask {
             Some(ask) => (
                 "ask",
@@ -340,7 +341,7 @@ impl Cell {
                     .map(|(choice, route)| {
                         let marked =
                             ask.orchestrator && choice != "abort" && self.keeps_going(stage, route);
-                        (choice.clone(), label_of(choice), marked)
+                        (choice.clone(), label_of(choice), marked, false)
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -351,11 +352,20 @@ impl Cell {
                 match stage["choices"].as_object() {
                     Some(own) => own
                         .iter()
-                        .map(|(choice, label)| (choice.clone(), text(label), false))
+                        .map(|(choice, label)| {
+                            // `ApprovesTheAction` in the cell.
+                            let approves = for_action && stage["routes"][choice] == "next";
+                            (choice.clone(), text(label), false, approves)
+                        })
                         .collect(),
                     None => vec![
-                        ("approve".to_owned(), "Approve".to_owned(), false),
-                        ("decline".to_owned(), "Decline".to_owned(), false),
+                        (
+                            "approve".to_owned(),
+                            "Approve".to_owned(),
+                            false,
+                            for_action,
+                        ),
+                        ("decline".to_owned(), "Decline".to_owned(), false, false),
                     ],
                 },
             ),
@@ -363,17 +373,20 @@ impl Cell {
         let wait_id = format!("{prefix}-{id}-{}", self.wait_seq + 1);
         let shown: Vec<Value> = options
             .iter()
-            .map(|(choice, label, marked)| {
+            .map(|(choice, label, marked, approves)| {
                 let mut option = json!({"id": choice, "label": label});
                 if *marked {
                     option["orchestrator"] = json!(true);
+                }
+                if *approves {
+                    option["approves"] = json!(true);
                 }
                 option
             })
             .collect();
         self.offered = Some(Offered {
             wait_id: wait_id.clone(),
-            options: options.into_iter().map(|(c, _, m)| (c, m)).collect(),
+            options: options.into_iter().map(|(c, _, m, _)| (c, m)).collect(),
         });
         let open = self.ask.is_some() || stage["timeout"] == "none";
         let mut body = json!({

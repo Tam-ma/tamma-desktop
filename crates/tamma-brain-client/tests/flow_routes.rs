@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,8 +15,9 @@ use serde_json::{json, Value};
 use tamma_brain_client::client::RemoteWorkflowBrain;
 use tamma_brain_client::device::DeviceIdentity;
 use tamma_brain_client::driver::{
-    Artifact, CallOutcome, ExactCallExecutor, HumanAnswer, HumanWaits, PendingHuman,
-    RemoteRunDriver, RetryPolicy, RunOutcome, SavedRow, StepContext, WaitPlanEvidence,
+    ApprovedWaitBinding, Artifact, CallOutcome, ExactCallExecutor, HumanAnswer, HumanWaits,
+    PendingHuman, RemoteRunDriver, RetryPolicy, RunOutcome, SavedRow, StepContext,
+    WaitPlanEvidence,
 };
 use tamma_brain_client::fill::LocalStageOutput;
 use tamma_brain_client::protocol::{
@@ -24,7 +26,7 @@ use tamma_brain_client::protocol::{
 };
 use tamma_brain_client::step_output::output_hash;
 use tamma_brain_client::store::BrainStore;
-use tamma_brain_client::BrainResult;
+use tamma_brain_client::{BrainClientError, BrainResult};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -50,13 +52,16 @@ enum Turn {
 }
 
 /// Plays each stage's turns in order. The last one repeats, and a stage without a script does
-/// its work (or approves, on a review). It keeps each reply and the hash
-/// locks, as the daemon does.
+/// its work (or approves, on a review). It keeps each reply, the hash locks and the approvals,
+/// as the daemon does.
 #[derive(Default)]
 struct Script {
     turns: Mutex<BTreeMap<String, VecDeque<Turn>>>,
     saved: Mutex<Vec<(SavedRow, String)>>,
     locks: Mutex<BTreeMap<String, SavedRow>>,
+    approved: Mutex<Vec<ApprovedWaitBinding>>,
+    /// The locked texts are gone from this computer.
+    lost_texts: AtomicBool,
 }
 
 impl Script {
@@ -162,6 +167,9 @@ impl ExactCallExecutor for Script {
         run_id: &str,
         wait: &AwaitHumanDirective,
     ) -> Option<WaitPlanEvidence> {
+        if self.lost_texts.load(Ordering::SeqCst) {
+            return None;
+        }
         let row = self.hash_lock(run_id, wait.binds.as_ref()?.name())?;
         let LocalStageOutput::Present(body) = self.saved_step_output(run_id, &row) else {
             return None;
@@ -174,12 +182,17 @@ impl ExactCallExecutor for Script {
             invalid: false,
         })
     }
+
+    fn on_wait_approved(&self, _run_id: &str, binding: &ApprovedWaitBinding) {
+        self.approved.lock().unwrap().push(binding.clone());
+    }
 }
 
 /// A run of one flow against the stand-in.
 struct Run {
     cell: FlowCell,
     waits: HumanWaits,
+    script: Arc<Script>,
     task: tokio::task::JoinHandle<RunOutcome>,
     _home: tempfile::TempDir,
 }
@@ -239,6 +252,7 @@ impl Run {
         Self {
             cell,
             waits,
+            script,
             task,
             _home: home,
         }
@@ -873,14 +887,64 @@ async fn the_real_test_plan_flow_runs_through() {
     assert_eq!(cell.outcome().as_deref(), Some("done"));
 }
 
+// Which answer is a yes.
+
+#[tokio::test]
+async fn the_choice_the_flow_marks_records_the_approval() {
+    for (action, choice, recorded) in [
+        (json!("sample.send"), "ship-it", 1),
+        (json!("sample.send"), "decline", 0),
+        // A question about no action marks nothing, so no name but `approve` counts.
+        (Value::Null, "ship-it", 0),
+    ] {
+        let mut flow = gated_flow(json!("none"));
+        flow["stages"][1]["human_approval_action"] = action.clone();
+        let run = Run::start(flow, vec![]).await;
+        let wait = run.question().await;
+        run.answer(&wait, choice, AnsweredBy::User).await.unwrap();
+        let script = run.script.clone();
+        run.finish().await;
+        assert_eq!(
+            script.approved.lock().unwrap().len(),
+            recorded,
+            "{action} {choice}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_locked_text_that_is_gone_refuses_the_yes_and_takes_the_no() {
+    let run = Run::start(
+        real_flow(include_str!("flow_routes/adr.json")),
+        adr_replies(),
+    )
+    .await;
+    run.script.lost_texts.store(true, Ordering::SeqCst);
+    let gate = run.question().await;
+    assert_eq!(gate.plan_body, None);
+    let yes = gate.options.iter().find(|o| o.approves).unwrap().id.clone();
+    assert!(matches!(
+        run.answer(&gate, &yes, AnsweredBy::User).await,
+        Err(BrainClientError::Invalid(_))
+    ));
+    assert_eq!(run.cell.answers(), []);
+    run.answer(&gate, "propose", AnsweredBy::User)
+        .await
+        .unwrap();
+    assert_eq!(run.cell.answers()[0].choice, "propose");
+    assert!(run.script.approved.lock().unwrap().is_empty());
+    run.task.abort();
+}
+
 // Going on with a locked text without a yes.
 
 /// The text of a real flow's `output.local` field: the person reads it here, the cell never does.
 const ONLY_HERE: &str = "Keep the export in this release.";
 
 /// Runs `flow` to the gate that binds a hash, picks `choice` there, and gives the run back once
-/// `after` has reported. Checks by hash that `after` ran on the text the person saw. What it then
-/// posts is not looked at here.
+/// `after` has reported. Checks by hash that `after` ran on the text the person saw, and that the
+/// answer recorded no approval: the gate marks another option as the yes. What `after` then posts
+/// is not looked at here.
 async fn goes_on_without_a_yes(
     flow: Value,
     choice: &str,
@@ -910,6 +974,7 @@ async fn goes_on_without_a_yes(
         .unwrap();
     assert_eq!(receipt["status"], "succeeded", "{receipt}");
     assert!(run.cell.failures().iter().all(|(stage, _)| stage != after));
+    assert!(run.script.approved.lock().unwrap().is_empty());
     let sent = json!([
         run.cell.receipts().iter().map(|r| &r.1).collect::<Vec<_>>(),
         run.cell.responds()
@@ -940,31 +1005,36 @@ async fn a_rejected_scope_change_still_runs_its_post_step_on_the_locked_text() {
     .await;
 }
 
+/// What the steps of the real `adr` flow reply on the way to its gate and past it.
+fn adr_replies() -> Vec<(&'static str, Vec<Turn>)> {
+    vec![
+        (
+            "check_worktree",
+            vec![Turn::Says(json!({"worktree": "clean"}))],
+        ),
+        (
+            "find_related_adrs",
+            vec![Turn::Says(json!({"need": "new"}))],
+        ),
+        (
+            "snapshot_draft",
+            vec![Turn::Says(json!({"scope": "only_record"}))],
+        ),
+        (
+            "check_citations",
+            vec![Turn::Says(json!({"claims": "hold"}))],
+        ),
+        ("check_proposed", vec![Turn::Says(json!({"same": "yes"}))]),
+    ]
+}
+
 #[tokio::test]
 async fn a_proposed_adr_is_still_checked_against_the_locked_text() {
     goes_on_without_a_yes(
         real_flow(include_str!("flow_routes/adr.json")),
         "propose",
         "check_proposed",
-        vec![
-            (
-                "check_worktree",
-                vec![Turn::Says(json!({"worktree": "clean"}))],
-            ),
-            (
-                "find_related_adrs",
-                vec![Turn::Says(json!({"need": "new"}))],
-            ),
-            (
-                "snapshot_draft",
-                vec![Turn::Says(json!({"scope": "only_record"}))],
-            ),
-            (
-                "check_citations",
-                vec![Turn::Says(json!({"claims": "hold"}))],
-            ),
-            ("check_proposed", vec![Turn::Says(json!({"same": "yes"}))]),
-        ],
+        adr_replies(),
     )
     .await;
 }

@@ -106,14 +106,14 @@ Works:
   pr-review-feedback, all 1.1.0.
 - A `commit` with nothing to commit says `nothing_to_do` when the step takes it (#1255), and the run
   goes the flow's own way for that (engine 24, `CatalogFlowPolicy.NothingToDo.cs`).
+- The option a flow marks as a yes counts as one, whatever its name. See the next part (#1215).
 
 Missing:
 
 1. **`decline` is automatic by name.** `PendingHuman::takes_auto` lets an unmarked option called
    `decline` through on an approval with a deadline. The cell refuses that answer and the run stops.
    #1110 removes the exception.
-2. **A yes and a no are told apart by name.** See the next part (#1215).
-3. **No restart.** `HumanWaits` is in memory, and a restart marks the run `interrupted`. #1094
+2. **No restart.** `HumanWaits` is in memory, and a restart marks the run `interrupted`. #1094
    resumes a run and shows its wait again. It does not bring back the wait's `binds` or its filled
    text yet.
 
@@ -121,18 +121,21 @@ Missing:
 
 Desktop needs to know whether a picked choice is a yes, in two places:
 
-- A gate with `binds` approves one exact text. If Desktop cannot show that text whole, it must
-  refuse a yes and still take a no. Today `is_plan_rejection_choice` has a fixed list of words that
-  count as a no. A flow's `keep`, `skip`, `none`, `hold` or `decline` is not on it, so the person
-  cannot say no.
-- After a yes, Desktop records the approval, so the approved action does not ask again. Today only
-  the id `approve` counts (`await_human`). After a flow's `post` or `go` the approved action can
-  ask a second time.
+- A gate with `binds` approves one exact text. If Desktop cannot show that text whole, it refuses a
+  yes and still takes a no.
+- After a yes, Desktop records the approval, so the approved action does not ask again.
 
-An option on the wire does not say this, and Desktop must not guess it from a name. Tam-ma/tamma#892
-added it: `approves: true` on an option, left out when false. Left out means the answer is not an
-approval. The cell sets it on a gate's choice whose route is `next`, and on `approve` of a gate
-without choices. The cells and tamma-brain send it since engine 24. Desktop does not read it yet: #1215.
+The option says so (Tam-ma/tamma#892): `approves: true`, left out when false. The cell sets it on a
+gate's choice whose route is `next`, and on `approve` of a gate without choices. It is there since
+engine 24.
+
+- **At least one option of the question is marked:** the mark decides both. An unmarked option is no
+  approval, also when it is called `approve`, and is taken when the text cannot be shown.
+- **No option is marked:** the server or the flow may be from before the mark, so Desktop keeps its
+  older rule. Only `approve` records an approval. Without the text, only the words in
+  `is_plan_rejection_choice` are taken as a no.
+
+The mark says nothing about who may answer. An automatic answer still needs `orchestrator: true`.
 
 The mark is not the cell's `Approves` (`CatalogFlowPolicy.Hashes.cs:93`). That one says whether the
 run may go on with the locked text, and is true for any choice that goes to a later stage, a `skip`
@@ -150,11 +153,8 @@ is the cell's decision; Desktop checks only that the text is the locked one: a
 ## What is left
 
 1. #1110 for `decline`.
-2. #1215: when options carry `approves`, that decides. `is_plan_rejection_choice` stays only for a
-   question without a marked option. An option without the mark records no approval, and is taken
-   also when the bound text cannot be shown. A `match` step after it still runs.
-3. Restart: with #1094, a gate, an ask and a step with a result each resume, with one answer sent.
-4. Flows sets `routes.desktop` to the release that has all of it.
+2. Restart: with #1094, a gate, an ask and a step with a result each resume, with one answer sent.
+3. Flows sets `routes.desktop` to the release that has all of it.
 
 ## Tests
 
@@ -165,13 +165,13 @@ stages with results), `test-plan` 1.2.0 (asks, a review that sends the draft bac
 `scope-change` 1.1.0 and `adr` 1.1.0 (a locked text used after an answer that was no approval).
 `scope-change` also has an `output.local` field, and its text is in no receipt or answer.
 
+A gate whose bound text is gone takes the flow's own no and refuses its own yes.
+
 All pass but `a_deadline_makes_no_choice_automatic`, which is ignored until #1110 is merged.
 
 Not written yet, because what they call is not on main:
 
 - A gate, an ask and a step with a result, each across a restart, with one answer sent (#1094's
   `resume_run`).
-- A gate with `binds` whose text cannot be shown: the flow's own no is taken and its own yes is
-  refused (#1215).
 - `pr-review` to its end (#1095 for the flow it starts). In the stand-in a
   stage that starts another flow counts as completed.

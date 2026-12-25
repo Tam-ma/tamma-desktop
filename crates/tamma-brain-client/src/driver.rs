@@ -199,7 +199,7 @@ impl std::fmt::Debug for WaitPlanEvidence {
 }
 
 /// Exact approval binding captured when the person explicitly approves a human wait
-/// (`answered_by == AnsweredBy::User`, `choice == "approve"`).
+/// (`answered_by == AnsweredBy::User`, and [`PendingHuman::records_approval`] of the choice).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedWaitBinding {
     pub action_key: Option<String>,
@@ -546,12 +546,13 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     }
 
     /// Called once when the person explicitly approves an `action_approval` human wait in this
-    /// run (`answered_by == AnsweredBy::User`, `choice == "approve"`). Implementations may grant
+    /// run (see [`Self::on_wait_approved`]). Implementations may grant
     /// a single-use approval for that exact action so the person is not asked twice.
     fn on_action_approved(&self, _run_id: &str, _action_key: &str) {}
 
     /// Called once when the person explicitly approves an `action_approval` or `plan_decision`
-    /// human wait (`answered_by == AnsweredBy::User`, `choice == "approve"`), carrying the exact
+    /// human wait (`answered_by == AnsweredBy::User`, and an option marked `approves`, or
+    /// `approve` where none is: [`PendingHuman::records_approval`]), carrying the exact
     /// plan hash that was shown so a later changed target or command re-asks.
     fn on_wait_approved(&self, run_id: &str, binding: &ApprovedWaitBinding) {
         if let Some(action_key) = binding.action_key.as_deref() {
@@ -853,8 +854,9 @@ fn hash_target_list(targets: &[String]) -> String {
 /// (`CatalogFlowPolicy.ChoiceDecline`), exactly as the option is named.
 const DECLINE_CHOICE: &str = "decline";
 
-/// Choices that reject, cancel, defer, or request edits to a bound plan (always permitted even
-/// when local bound-plan evidence is missing, truncated, or mismatched).
+/// Choices that reject, cancel, defer, or request edits to a bound plan, by name. Only for a wait
+/// with no option marked `approves` (a server or a flow from before the mark): these stay
+/// permitted when local bound-plan evidence is missing, truncated, or mismatched.
 fn is_plan_rejection_choice(choice: &str) -> bool {
     matches!(
         choice.to_ascii_lowercase().as_str(),
@@ -1227,6 +1229,7 @@ impl PendingHuman {
                     label: clip(&o.label, limits::MAX_WAIT_OPTION_LABEL_CHARS),
                     id: o.id,
                     orchestrator: o.orchestrator,
+                    approves: o.approves,
                 })
                 .collect(),
             action_key: d
@@ -1264,6 +1267,33 @@ impl PendingHuman {
                     HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
                 )
                 && option.id == DECLINE_CHOICE)
+    }
+
+    /// Whether `choice` is an option marked `approves`, or `None` when no option of this wait is:
+    /// then the server or the flow may be from before the mark, and it says nothing.
+    fn marked_approval(&self, choice: &str) -> Option<bool> {
+        self.options
+            .iter()
+            .any(|o| o.approves)
+            .then(|| self.options.iter().any(|o| o.approves && o.id == choice))
+    }
+
+    /// True when `choice` must be refused because it may approve a bound plan that cannot be
+    /// verified here. The mark decides; without one, every choice but a known refusal is one.
+    fn approves_unverified_plan(&self, choice: &str) -> bool {
+        self.is_structured_bind_unapprovable()
+            && self
+                .marked_approval(choice)
+                .unwrap_or_else(|| !is_plan_rejection_choice(choice))
+    }
+
+    /// True when the person's `choice` approves the action or plan this wait asks about, so the
+    /// approved action does not ask again. The mark decides; without one, only `approve` does.
+    pub fn records_approval(&self, choice: &str) -> bool {
+        matches!(
+            self.kind,
+            HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
+        ) && self.marked_approval(choice).unwrap_or(choice == "approve")
     }
 
     /// True when this wait carries a structured `{name, sha256}` cell binding whose local plan
@@ -1425,9 +1455,7 @@ impl HumanWaits {
                     "only a person may give this answer".into(),
                 ));
             }
-            if slot.pending.is_structured_bind_unapprovable()
-                && !is_plan_rejection_choice(&answer.choice)
-            {
+            if slot.pending.approves_unverified_plan(&answer.choice) {
                 return Err(BrainClientError::Invalid(
                     "cannot approve a bound plan while local evidence is missing, truncated, or mismatched"
                         .into(),
@@ -3221,8 +3249,6 @@ impl RemoteRunDriver {
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
         let wait_id = pending.wait_id.clone();
-        let wait_kind = pending.kind;
-        let bind_unapprovable = pending.is_structured_bind_unapprovable();
         let wait_binding = ApprovedWaitBinding {
             action_key: pending.action_key.clone(),
             binds: pending.binds.clone(),
@@ -3231,7 +3257,7 @@ impl RemoteRunDriver {
             plan_truncated: pending.plan_truncated,
             plan_invalid: pending.plan_invalid,
         };
-        let mut rx = self.waits.register(pending);
+        let mut rx = self.waits.register(pending.clone());
         let _guard = WaitGuard {
             waits: &self.waits,
             run_id,
@@ -3247,7 +3273,7 @@ impl RemoteRunDriver {
                     let Ok((mut answer, delivered)) = got else {
                         return Err(BrainClientError::Local("the wait was closed".into()));
                     };
-                    if bind_unapprovable && !is_plan_rejection_choice(&answer.choice) {
+                    if pending.approves_unverified_plan(&answer.choice) {
                         let err = BrainClientError::Invalid(
                             "cannot approve a bound plan while local evidence is missing, truncated, or mismatched"
                                 .into(),
@@ -3271,11 +3297,8 @@ impl RemoteRunDriver {
                             }
                         }
                     }
-                    let record_approval = matches!(
-                        wait_kind,
-                        HumanWaitKind::ActionApproval | HumanWaitKind::PlanDecision
-                    ) && answer.answered_by == AnsweredBy::User
-                        && answer.choice == "approve";
+                    let record_approval = answer.answered_by == AnsweredBy::User
+                        && pending.records_approval(&answer.choice);
                     let res = self.send_answer(run_id, run_token, answer).await;
                     if res.is_ok() && record_approval {
                         self.exec.on_wait_approved(run_id, &wait_binding);
@@ -3604,11 +3627,13 @@ mod tests {
                         id: "approve".into(),
                         label: "Approve".into(),
                         orchestrator: false,
+                        approves: false,
                     },
                     WaitOption {
                         id: "not an id".into(),
                         label: "x".into(),
                         orchestrator: false,
+                        approves: false,
                     },
                 ],
                 action_key: Some("merge".into()),
@@ -3716,11 +3741,13 @@ mod tests {
                         id: "retry".into(),
                         label: "Continue with my answer".into(),
                         orchestrator: false,
+                        approves: false,
                     },
                     WaitOption {
                         id: "abort".into(),
                         label: "Stop this work".into(),
                         orchestrator: false,
+                        approves: false,
                     },
                 ],
                 action_key: None,
@@ -3748,6 +3775,7 @@ mod tests {
                     id: "approve".into(),
                     label: "Approve".into(),
                     orchestrator: false,
+                    approves: false,
                 }],
                 action_key: Some("merge".into()),
                 assumed: None,
@@ -3814,6 +3842,7 @@ mod tests {
                     id: "approve".into(),
                     label: "Approve".into(),
                     orchestrator: false,
+                    approves: false,
                 }],
                 action_key: Some("tracker.issue.label".into()),
                 assumed: None,
@@ -3870,6 +3899,7 @@ mod tests {
                     id: "approve".into(),
                     label: "Approve".into(),
                     orchestrator: false,
+                    approves: false,
                 }],
                 action_key: None,
                 assumed: None,
@@ -3962,6 +3992,7 @@ mod tests {
                     id: "approve".into(),
                     label: "Approve".into(),
                     orchestrator: false,
+                    approves: false,
                 }],
                 action_key: None,
                 assumed: None,
@@ -4066,6 +4097,7 @@ mod tests {
                     id: (*id).into(),
                     label: (*id).into(),
                     orchestrator: *orchestrator,
+                    approves: false,
                 })
                 .collect(),
             action_key: None,
@@ -4084,8 +4116,16 @@ mod tests {
     /// Answers `choice` as `by`; `Ok(true)` when the answer reached the run, and the wait is
     /// then closed. A refused answer leaves the wait open.
     async fn answer_as(d: AwaitHumanDirective, choice: &str, by: AnsweredBy) -> BrainResult<bool> {
+        answer_pending(PendingHuman::from_directive("run-rule", d), choice, by).await
+    }
+
+    async fn answer_pending(
+        pending: PendingHuman,
+        choice: &str,
+        by: AnsweredBy,
+    ) -> BrainResult<bool> {
         let waits = HumanWaits::default();
-        let mut rx = waits.register(PendingHuman::from_directive("run-rule", d));
+        let mut rx = waits.register(pending);
         let mut answering = tokio::spawn({
             let waits = waits.clone();
             let choice = choice.to_owned();
@@ -4116,6 +4156,82 @@ mod tests {
                 Err(err)
             }
         }
+    }
+
+    /// A wait bound to a plan, with `options` as `(id, approves)`. Without `verified` this
+    /// computer holds no text for it.
+    fn bound_wait(options: &[(&str, bool)], verified: bool) -> PendingHuman {
+        let mut d = answer_rule_wait(HumanWaitKind::ActionApproval, 0, &[]);
+        d.options = options
+            .iter()
+            .map(|(id, approves)| WaitOption {
+                id: (*id).into(),
+                label: (*id).into(),
+                orchestrator: false,
+                approves: *approves,
+            })
+            .collect();
+        d.binds = Some(crate::protocol::WaitBinds::Structured {
+            name: "sample_text".into(),
+            sha256: "a".repeat(64),
+        });
+        PendingHuman::from_directive("run-rule", d).with_plan_evidence(verified.then(|| {
+            WaitPlanEvidence {
+                stage_id: "draft".into(),
+                body: "sample text".into(),
+                sha256: "a".repeat(64),
+                truncated: false,
+                invalid: false,
+            }
+        }))
+    }
+
+    async fn person_may_pick(wait: PendingHuman, choice: &str) -> bool {
+        match answer_pending(wait, choice, AnsweredBy::User).await {
+            Ok(taken) => taken,
+            Err(BrainClientError::Invalid(_)) => false,
+            Err(e) => panic!("{choice}: {e:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unverified_plan_refuses_exactly_the_marked_options_whatever_their_name() {
+        let options = [("edit", true), ("yes", false), ("skip", false)];
+        for (choice, unverified) in [("edit", false), ("yes", true), ("skip", true)] {
+            let wait = bound_wait(&options, false);
+            assert_eq!(person_may_pick(wait, choice).await, unverified, "{choice}");
+            let wait = bound_wait(&options, true);
+            assert!(person_may_pick(wait, choice).await, "{choice}, verified");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unverified_plan_without_a_marked_option_takes_only_known_refusals() {
+        let options = [("approve", false), ("skip", false), ("reject", false)];
+        for (choice, taken) in [("approve", false), ("skip", false), ("reject", true)] {
+            let wait = bound_wait(&options, false);
+            assert_eq!(person_may_pick(wait, choice).await, taken, "{choice}");
+        }
+    }
+
+    #[test]
+    fn the_mark_says_which_answer_is_an_approval_and_not_the_name() {
+        let marked = bound_wait(&[("post", true), ("approve", false)], true);
+        assert!(marked.records_approval("post"));
+        assert!(!marked.records_approval("approve"));
+        // A server from before the mark: only its own `approve` counts.
+        let unmarked = bound_wait(&[("post", false), ("approve", false)], true);
+        assert!(!unmarked.records_approval("post"));
+        assert!(unmarked.records_approval("approve"));
+        // An escalation or a question approves nothing.
+        let mut question = marked;
+        question.kind = HumanWaitKind::Question;
+        assert!(!question.records_approval("post"));
+    }
+
+    #[test]
+    fn an_approving_option_is_not_an_automatic_one() {
+        assert!(!bound_wait(&[("post", true)], true).takes_auto("post"));
     }
 
     #[tokio::test]

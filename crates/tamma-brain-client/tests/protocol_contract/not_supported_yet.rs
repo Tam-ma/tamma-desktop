@@ -39,17 +39,6 @@ pub const NOT_SUPPORTED_YET: &[Group] = &[
         ],
     },
     Group {
-        support: "a wait option's `approves`: tamma#892, #1215",
-        today: "CAN REACH THIS CLIENT: no capability gates it. It asks the person as before. When \
-                the bound plan cannot be verified, a fixed list of rejecting names decides which \
-                answers it still takes: an approving option called `edit` would pass.",
-        examples: &[(
-            "waits.kinds",
-            "ask_post wait-approves",
-            Loses(&["/options/0/approves"]),
-        )],
-    },
-    Group {
         support: "a commit receipt's `action_key`: left out on purpose",
         today:
             "Only ever sent by a client, and this one names delivery actions only. The cell reads \
