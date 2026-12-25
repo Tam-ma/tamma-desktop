@@ -53,7 +53,9 @@ use crate::hub::{ProviderHub, TurnSpec};
 pub const MAX_BUFFERED_EVENTS: usize = 10_000;
 /// Concurrently running streaming turns per daemon.
 pub const MAX_RUNNING_TURNS: usize = 16;
-/// Live-turn slots beyond [`MAX_RUNNING_TURNS`] only the person's messages to the Orchestrator
+/// Live turns in all, those that wait for a person too: each keeps its process.
+pub const MAX_LIVE_TURNS: usize = 64;
+/// Live-turn slots beyond [`MAX_RUNNING_TURNS`] and [`MAX_LIVE_TURNS`] only the person's messages to the Orchestrator
 /// may take ([`crate::hub::is_person_chat_key`]).
 pub const ORCHESTRATOR_RESERVE: usize = 2;
 /// Finished turns kept in memory for hot `events` / `status` reads.
@@ -666,9 +668,10 @@ struct LiveTurn {
     /// A daemon-owned stage or delegated thread turn: its credential may also ask the
     /// Orchestrator and use the designer's tools.
     ask_eligible: bool,
-    /// This turn's approval bound and person-wait clock, for a call it makes through `tamma`
+    /// This turn's approval bound, for a call it makes through `tamma`
     /// ([`ActiveTurnRegistry::decide_proxied_tool`]). `None` for a turn that cannot ask.
-    proxied_approvals: Option<(Duration, Arc<crate::driver::PersonWaitClock>)>,
+    proxied_approvals: Option<Duration>,
+    person_wait: Arc<crate::driver::PersonWaitClock>,
     /// SHA-256 hex digest of the `TAMMA_AGENT_TOKEN` injected on this turn's `tamma` MCP server.
     agent_token_hash: Option<String>,
     workflow_id: String,
@@ -2999,6 +3002,13 @@ impl ActiveTurnRegistry {
             .map(|t| turn_identity(&t))
     }
 
+    /// The clock of a running turn's waits for a person.
+    pub fn person_wait(&self, turn_id: &str) -> Option<Arc<crate::driver::PersonWaitClock>> {
+        let turn = self.lock().get(turn_id).cloned()?;
+        let running = turn.lock().status == LiveTurnStatus::Running;
+        running.then(|| turn.person_wait.clone())
+    }
+
     /// Decides a tool call a running turn makes through its `tamma` MCP server
     /// (`tamma_mcp_call`), as if the harness had asked for it: `req.tool_name` is the call's
     /// own identity (`mcp__<server>__<tool>`). The same approvals decide it as any harness
@@ -3029,7 +3039,7 @@ impl ActiveTurnRegistry {
         let _held =
             tool_info.map(|info| crate::approvals::hold_proxied_tool_info(&req.request_id, info));
         let turn = self.authenticated_turn(turn_id, turn_token)?;
-        let Some((timeout, clock)) = turn.proxied_approvals.clone() else {
+        let Some(timeout) = turn.proxied_approvals else {
             return Some(ApprovalDecision::deny(
                 "this turn cannot ask for approval, so it cannot call an added MCP server",
             ));
@@ -3040,9 +3050,9 @@ impl ActiveTurnRegistry {
         };
         sink.on_event(TurnEvent::ApprovalRequested(req.clone()));
         let approvals = RegistryApprovals {
+            clock: turn.person_wait.clone(),
             turn,
             timeout,
-            clock,
         };
         Some(approvals.decide(req))
     }
@@ -3326,19 +3336,29 @@ impl ActiveTurnRegistry {
         }
         // The person's own messages to the Orchestrator keep a reserve: background agents,
         // wake-ups and step agents filling every slot never leave the person unanswered.
-        let limit = if spec.role.as_deref() == Some(crate::hub::ORCHESTRATOR_ROLE)
+        let reserve = if spec.role.as_deref() == Some(crate::hub::ORCHESTRATOR_ROLE)
             && crate::hub::is_person_chat_key(&spec.workflow_id)
         {
-            MAX_RUNNING_TURNS + ORCHESTRATOR_RESERVE
+            ORCHESTRATOR_RESERVE
         } else {
-            MAX_RUNNING_TURNS
+            0
         };
         // One that waits for a person does nothing meanwhile: it takes no one's slot.
-        let busy = running.iter().filter(|t| t.lock().pending.is_empty());
-        if busy.count() >= limit {
+        let busy = running.iter().filter(|t| !t.person_wait.waiting());
+        if busy.count() >= MAX_RUNNING_TURNS + reserve {
             return Err(HubError::new(
                 tamma_core::ErrorCode::Overloaded,
                 "too many live provider turns",
+            ));
+        }
+        if running.len() >= MAX_LIVE_TURNS + reserve {
+            return Err(HubError::new(
+                tamma_core::ErrorCode::Overloaded,
+                format!(
+                    "{} agents are open already and most of them wait for an answer. Answer or \
+                     stop one, then try again",
+                    running.len()
+                ),
             ));
         }
         let control = thread_execution
@@ -3387,7 +3407,8 @@ impl ActiveTurnRegistry {
             turn_id: turn_id.clone(),
             turn_token,
             ask_eligible,
-            proxied_approvals: interactive.then(|| (timeout, clock.clone())),
+            proxied_approvals: interactive.then_some(timeout),
+            person_wait: clock.clone(),
             agent_token_hash,
             workflow_id: spec.workflow_id.clone(),
             project_id,
@@ -4676,12 +4697,39 @@ mod tests {
         );
         let req: ApprovalRequest =
             serde_json::from_value(json!({"tool_name":"Write","request_id":"1"})).unwrap();
+        // A call Tamma still decides by itself is no wait for a person.
         running[0]
             .1
             .sink
             .on_event(TurnEvent::ApprovalRequested(req));
-        assert!(start(MAX_RUNNING_TURNS).is_ok());
+        assert!(start(MAX_RUNNING_TURNS).is_err());
+        let clocks: Vec<_> = running
+            .iter()
+            .map(|(turn, ..)| registry.person_wait(&turn.turn_id).unwrap())
+            .collect();
+        let _wait = clocks[0].begin();
+        let next = start(MAX_RUNNING_TURNS).unwrap();
         assert!(start(MAX_RUNNING_TURNS + 1).is_err());
+        // Waiting turns keep their processes: there is an end to them too.
+        let _waits: Vec<_> = clocks.iter().map(|c| c.begin()).collect();
+        let next_clock = registry.person_wait(&next.0.turn_id).unwrap();
+        let _next = next_clock.begin();
+        let more: Vec<_> = (MAX_RUNNING_TURNS + 1..MAX_LIVE_TURNS)
+            .map(|i| {
+                let turn = start(i).unwrap();
+                let clock = registry.person_wait(&turn.0.turn_id).unwrap();
+                std::mem::forget(clock.begin());
+                turn
+            })
+            .collect();
+        assert_eq!(running.len() + 1 + more.len(), MAX_LIVE_TURNS);
+        let full = start(MAX_LIVE_TURNS).err().unwrap();
+        assert_eq!(full.code, tamma_core::ErrorCode::Overloaded);
+        assert!(
+            full.message.contains("wait for an answer"),
+            "{}",
+            full.message
+        );
     }
 
     #[test]

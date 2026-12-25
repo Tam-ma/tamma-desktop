@@ -84,9 +84,9 @@ enum ArgType {
 /// The largest object argument (`tamma_mcp_call`'s `arguments`).
 const MAX_OBJECT_ARG_BYTES: usize = 256 * 1024;
 
-/// How long `tamma_mcp_call` waits: 24 days, about the longest a timer in Node takes. The
-/// person may be asked first, and their answer has no deadline; `tammad` bounds the rest of the
-/// call (starting the server, and the tool itself).
+/// How long a call that asks the person waits: 24 days, about the longest a timer in Node takes. The
+/// person's answer has no deadline; `tammad` bounds the rest of the call (for
+/// `tamma_mcp_call`, starting the server and the tool itself).
 pub const MCP_CALL_TIMEOUT_MS: u64 = 24 * 24 * 60 * 60_000;
 
 #[derive(Debug, Clone, Copy)]
@@ -651,7 +651,7 @@ pub static TOOLS: &[ToolDef] = &[
             s("worker", "Cloudflare Worker name."),
             s("path", "Project file for target file, e.g. .env.local (must be git-ignored)."),
             s("client_request_id", "Retry key: the same key returns the same request."),
-            Arg {name: "timeout_ms", description: "How long to wait for the user.", ..LIMIT},
+            Arg {name: "timeout_ms", description: "Leave out: the card waits until the user answers.", ..LIMIT},
         ],
         route: |_| "orc.agent.secret.request",
     },
@@ -671,11 +671,14 @@ pub static TOOLS: &[ToolDef] = &[
             s("worker", "Cloudflare Worker name."),
             s("path", "Project file for target file."),
             s("reason", "Why, shown on the card."),
-            Arg {name: "timeout_ms", description: "How long to wait for the user.", ..LIMIT},
+            Arg {name: "timeout_ms", description: "Leave out: the card waits until the user answers.", ..LIMIT},
         ],
         route: |_| "orc.agent.secret.store_to",
     },
 ];
+
+/// Tools whose call is a card for the person.
+const SECRET_CARD_TOOLS: &[&str] = &["tamma_request_secret", "tamma_store_secret"];
 
 const DELIVERIES: &[&str] = &["secret_ref", "file"];
 const TARGETS: &[&str] = &[
@@ -1366,6 +1369,8 @@ impl<C: ControlPlane> McpServer<C> {
                     Some(ms) if ms > 0 => ms.min(600_000) + 10_000,
                     _ => 30_000,
                 }
+            } else if SECRET_CARD_TOOLS.contains(&def.name) && args["timeout_ms"].is_null() {
+                MCP_CALL_TIMEOUT_MS
             } else {
                 args["timeout_ms"].as_u64().unwrap_or(120000).min(600000) + 10000
             }
