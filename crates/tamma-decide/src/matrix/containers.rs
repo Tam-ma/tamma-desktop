@@ -440,9 +440,20 @@ fn sends(field: &str) -> bool {
     })
 }
 
-/// [`worse_act`] of the container commands `text` holds somewhere in its words.
+/// [`worse_act`] of the container commands `text` holds somewhere in its words, with backslashes
+/// off and as written: one hides a letter in a POSIX shell and separates folders on Windows.
 fn worse_act_within(text: &str) -> Option<&'static str> {
     let text = text.replace(['\'', '"'], "");
+    let bare = worse_act_in(&text.replace('\\', ""));
+    let written = worse_act_in(&text);
+    // What the command does says more than that its program may be any.
+    match bare {
+        Some(act) if act != super::SHELL_OPAQUE => bare,
+        _ => written.or(bare),
+    }
+}
+
+fn worse_act_in(text: &str) -> Option<&'static str> {
     let words = text
         .split(|c: char| c.is_whitespace() || ";|&(){}<>`".contains(c))
         .filter(|w| !w.is_empty())
@@ -502,7 +513,7 @@ pub(super) fn mark_unread(
         let act = match read(&argv, changed || steered) {
             Reading::Unread => worse_act(&argv[1..]).or(path.then_some(super::SHELL_OPAQUE)),
             Reading::Other if listed_otherwise(part, &argv) && mentions(&text) > 0 => {
-                worse_act_within(&text)
+                worse_act_within(&text).or(path.then_some(super::SHELL_OPAQUE))
             }
             Reading::Read | Reading::Other => continue,
         };

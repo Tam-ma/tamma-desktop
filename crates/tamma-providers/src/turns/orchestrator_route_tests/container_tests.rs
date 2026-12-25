@@ -180,6 +180,8 @@ const HIDDEN: &[&str] = &[
     "bin/{d}-compose up",
     "bin/container deploy",
     "find src -exec ./{d} create x ;",
+    "PATH=bin find src -exec {d} create x ;",
+    "export PATH=bin; find src -exec {d} create x ;",
     "eval \"$X\"; {d} compose up",
 ];
 
@@ -236,6 +238,16 @@ const WORSE: &[(&str, &str)] = &[
     ("{d} farm build -t x .", "pkg.publish.public"),
     ("sh -c '{d} image push x'", "pkg.publish.public"),
     ("find src -exec {d} image push x ;", "pkg.publish.public"),
+    ("find src -exec d\\ocker push x ;", "pkg.publish.public"),
+    ("find src -exec p\\odman push x ;", "pkg.publish.public"),
+    (
+        "awk 'BEGIN { system(\"d\\\\ocker push x\") }'",
+        "pkg.publish.public",
+    ),
+    (
+        "awk 'BEGIN { system(\"p\\\\odman push x\") }'",
+        "pkg.publish.public",
+    ),
     ("buildah push x", "pkg.publish.public"),
     ("{d} login", "account.credentials.change"),
     ("{d} --config d login", "account.credentials.change"),
