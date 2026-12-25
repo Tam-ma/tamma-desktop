@@ -581,7 +581,12 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
     if d.asked_points.is_empty() {
         crate::inputs::forget(conn, ASKED_POINTS_SCOPE, run_id)?;
     } else {
-        crate::inputs::keep(conn, ASKED_POINTS_SCOPE, run_id, &serde_json::to_value(&d.asked_points)?)?;
+        crate::inputs::keep(
+            conn,
+            ASKED_POINTS_SCOPE,
+            run_id,
+            &serde_json::to_value(&d.asked_points)?,
+        )?;
     }
     if d.restated.is_empty() {
         crate::inputs::forget(conn, RESTATED_SCOPE, run_id)?;
