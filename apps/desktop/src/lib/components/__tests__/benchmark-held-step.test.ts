@@ -99,9 +99,21 @@ describe("a held step (v0.1.40 roombook n=209)", () => {
     expect(screen.queryByTestId("devrun-retrying")).toBeNull();
   });
 
+  it("says why for each account when none can run the step, and lets the person run it again", async () => {
+    const sent: DaemonOp[] = [];
+    serve(sent);
+    const words = "No account can run this step.\nClaude Code work: used a tool without asking Tamma";
+    render(DevRunCard, { props: { run: normalizeRun(heldRun({ last_error: words, last_error_code: "provider_turn.no_ready_provider" }))! } });
+    expect(screen.getByTestId("devrun-held")).toHaveTextContent(i18n.t("devruns.noAccount.title"));
+    expect(screen.getByTestId("devrun-held-detail").textContent).toBe(words);
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("devruns.held.runAgain") }));
+    await waitFor(() => expect(sent.some((op) => op.op === "devruns_retry")).toBe(true));
+  });
+
   it.each(["en", "ar"] as const)("has the wording in %s", (locale) => {
     i18n.setLocale(locale);
-    for (const key of ["devruns.held.title", "devruns.held.body", "devruns.held.runAgain", "devruns.weaker.title", "devruns.weaker.body", "chat.weakerModelOnly", "dock.error.weakerModelOnly", "devruns.contextTooSmall.title", "devruns.contextTooSmall.body", "chat.contextTooSmall", "dock.error.contextTooSmall"] as const) {
+    for (const key of ["devruns.held.title", "devruns.held.body", "devruns.held.runAgain", "devruns.weaker.title", "devruns.weaker.body", "devruns.noAccount.title", "devruns.noAccount.body", "chat.weakerModelOnly", "dock.error.weakerModelOnly", "devruns.contextTooSmall.title", "devruns.contextTooSmall.body", "chat.contextTooSmall", "dock.error.contextTooSmall"] as const) {
       expect(i18n.t(key)).not.toBe(key);
     }
   });

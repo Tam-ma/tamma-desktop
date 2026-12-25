@@ -232,6 +232,47 @@ fn a_coding_step_that_ran_out_after_editing_is_finished_by_another_provider() {
     }
 }
 
+/// With no other account left the step says so with each account's reason, and is not run again
+/// by itself; one that is out of usage is waited for. The work so far stays.
+#[test]
+fn a_stopped_step_keeps_its_edits_when_no_account_is_left() {
+    for (last, reason, says) in [
+        (
+            ProviderError::refused(
+                ReasonCode::ClaudeCodeDidNotAsk,
+                "used a tool without asking",
+            ),
+            tamma_workflows::ports::NO_ACCOUNT,
+            "used a tool without asking Tamma",
+        ),
+        (
+            ProviderError::quota("five_hour", WindowKind::Session, Some(4_102_444_800_000)),
+            tamma_workflows::ports::WAITING_FOR_LIMITS,
+            "",
+        ),
+    ] {
+        let rig = rig();
+        let (_dir, root) = checkout();
+        let stopped = ProviderError::refused(
+            ReasonCode::ClaudeCodeDidNotAsk,
+            "used a tool without asking",
+        );
+        a_edits_then_stops(&rig, &root, Vec::new(), stopped);
+        rig.factory.account("b").fail_next_turn(last);
+
+        let e = rig.agent.turn(&coding_step(&root)).unwrap_err();
+
+        assert_eq!(rig.factory.account("b").counters().turns, 1);
+        assert_eq!(e.reason.as_deref(), Some(reason), "{e:?}");
+        assert!(!e.outcome_unknown && !e.retryable, "{e:?}");
+        assert!(e.message.contains(says), "{}", e.message);
+        assert_eq!(
+            std::fs::read_to_string(root.join("lib.rs")).unwrap(),
+            "fn a() { b() }\n"
+        );
+    }
+}
+
 #[test]
 fn a_coding_step_that_pushed_before_it_ran_out_is_never_handed_over() {
     let rig = rig();

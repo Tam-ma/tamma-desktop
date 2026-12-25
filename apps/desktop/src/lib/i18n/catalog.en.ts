@@ -2530,6 +2530,8 @@ export const en = {
   "devruns.held.runAgain": "Run the step again",
   "devruns.contextTooSmall.title": "The prompt is too long for every available model",
   "devruns.contextTooSmall.body": "No model Tamma may use for this step can read the whole prompt, and waiting will not change that. Shorten the task, or rank a model with a larger context window for this work by name in Settings → AI accounts → Roles, then run the step again.",
+  "devruns.noAccount.title": "No account can run this step",
+  "devruns.noAccount.body": "The work so far is kept, and Tamma will not run the step again by itself. When an account can work again, run the step again.",
   "devruns.weaker.title": "Only a much weaker model is left",
   "devruns.weaker.body": "Every account with a comparable model is out or unavailable, so Tamma stopped instead of handing the step to a weaker one. Wait for limits to reset or sign in to another account, then run the step again. To use the weaker model, rank it for this work by name in Settings → AI accounts → Roles.",
   "devruns.status.debug.completed": "Debugging done: root cause found, fixed and verified",

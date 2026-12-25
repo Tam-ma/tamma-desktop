@@ -1139,6 +1139,77 @@ fn failed_local_model_turn_enforces_safety_floors_and_pinned_sha_survives_db_rou
     );
 }
 
+/// A flow's step no account can run is held with the reason, without an attempt or a next step,
+/// until the person runs it again.
+#[test]
+fn a_flow_step_with_no_account_left_holds_until_the_person_runs_it_again() {
+    let (h, repo) = Harness::new().with_git();
+    let agent = Arc::new(ScriptedDevAgent {
+        calls: Mutex::new(Vec::new()),
+        handler: Box::new(|_: &DevTurn| {
+            Err(PortError::no_account(&[json!({
+                "account_id": "a", "provider": "Claude Code", "name": "work",
+                "reason": "cannot_run", "reason_code": "claude_code_did_not_ask",
+            })]))
+        }),
+    });
+    let mut cfg = h.config();
+    cfg.devruns.enabled = true;
+    cfg.ports.dev_agent = Some(agent.clone());
+    cfg.ports.runner = ScriptedRunner::new(Vec::new());
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+    let mut doc = sample_coding_flow("2.0.0");
+    doc["stages"] = json!([{
+        "kind": "model", "stage_id": "inspect", "role": "reviewer", "brief": "Read only.",
+        "tools": "read_only", "on": {"succeeded": "complete", "failed": "escalate"},
+    }]);
+    let loaded = shared_flows::load(&[("adl.coding", &doc.to_string())]);
+    assert!(loaded.broken.is_empty(), "{:?}", loaded.broken);
+    wf.set_shared_flows(loaded);
+    let id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thr".into()),
+            work_workflow_id: String::new(),
+            work_stage: "impl".into(),
+            request: "Look".into(),
+            labels: Vec::new(),
+            worktree: repo,
+            origin: "chat".into(),
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: None,
+            parent_run_id: None,
+            request_id: None,
+            single_session: false,
+            direct_fix_reason: None,
+        })
+        .unwrap();
+    for turns in [1, 2] {
+        wf.devrun_drive(&id).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+        assert_eq!(run["status"], "active", "{run}");
+        assert_eq!(run["stage"], "inspect", "{run}");
+        assert_eq!(
+            run["last_error_code"],
+            tamma_workflows::ports::NO_ACCOUNT,
+            "{run}"
+        );
+        assert!(
+            run["last_error"].as_str().unwrap().contains("Claude Code"),
+            "{run}"
+        );
+        assert_eq!(agent.calls.lock().unwrap().len(), turns);
+        if turns == 1 {
+            wf.devruns_retry(json!({"run_id": id}), "local:test")
+                .unwrap();
+        }
+    }
+}
+
 #[test]
 fn mutating_verify_gate_and_added_tests_without_test_command_both_fail_closed() {
     let dir = tempfile::tempdir().unwrap();

@@ -4269,14 +4269,32 @@ fn a_step_too_big_for_every_window_holds_until_the_person_runs_it_again() {
     );
 }
 
+/// No account can go on with a coding step, for example because Tamma stopped the last one:
+/// the run waits for the person, and says why for each account.
+#[test]
+fn a_step_with_no_account_left_holds_until_the_person_runs_it_again() {
+    let accounts = [
+        serde_json::json!({"account_id": "a", "provider": "Claude Code",
+        "name": "work", "reason": "cannot_run", "reason_code": "claude_code_did_not_ask"}),
+    ];
+    let error = tamma_workflows::ports::PortError::no_account(&accounts);
+    let message = tamma_workflows::ports::without_accounts(&error.message).to_owned();
+    assert!(message.contains("Claude Code"), "{message}");
+    holds_with(tamma_workflows::ports::NO_ACCOUNT, &message, error);
+}
+
 fn holds_until_run_again(code: &str, message: &str) {
-    let f = fx();
-    let wf = f.open();
     let weaker = tamma_workflows::ports::PortError {
         reason: Some(code.into()),
         ..tamma_workflows::ports::PortError::fatal(message)
     };
-    f.agent.fail(Kind::Coding, coding::DESIGN, weaker);
+    holds_with(code, message, weaker);
+}
+
+fn holds_with(code: &str, message: &str, error: tamma_workflows::ports::PortError) {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(Kind::Coding, coding::DESIGN, error);
     design_ok(&f.agent);
     f.agent.fail(
         Kind::Coding,
