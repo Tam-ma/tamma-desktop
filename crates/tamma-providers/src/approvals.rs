@@ -5790,6 +5790,12 @@ fn mentions_git_command(command: &str) -> bool {
 }
 
 fn git_programs(cwd: &Path) -> GitPrograms {
+    // Once per decision ([`tamma_core::paths::DiskScope`]), as the settings themselves: every
+    // pass over a command asks, and where the files are not read here each look can start git.
+    tamma_core::paths::looked_once("git_programs", cwd, || git_programs_now(cwd))
+}
+
+fn git_programs_now(cwd: &Path) -> GitPrograms {
     let unknown = GitPrograms {
         diff: true,
         other: true,
