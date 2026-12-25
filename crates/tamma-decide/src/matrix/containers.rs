@@ -136,6 +136,13 @@ fn names_settings(text: &str) -> bool {
         .any(|w| SETTINGS.iter().any(|s| w.starts_with(s)))
 }
 
+/// Whether `text` sets where programs are looked for: a plain name may then be any program.
+fn changes_path(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "_=+".contains(c)))
+        .filter_map(|w| w.split_once('='))
+        .any(|(name, _)| name.trim_end_matches('+').eq_ignore_ascii_case("PATH"))
+}
+
 /// Whether the shell or the engine may read `word` as something else than it says.
 fn varies(word: &str) -> bool {
     word.contains(['$', '`', '{', '*', '?', '['])
@@ -323,10 +330,18 @@ fn not_taken_apart(part: &super::PartDecision) -> bool {
     )
 }
 
-/// Whether `part` runs a program Tamma knows with words it does not (`map.<rejection>`): one of
-/// them may be a command of its own (`find -exec`).
-fn listed_otherwise(part: &super::PartDecision) -> bool {
+/// Whether `part`, whose words are `argv`, runs a program Tamma knows with words it does not
+/// (`map.<rejection>`): one of them may be a command of its own (`find -exec`).
+fn listed_otherwise(part: &super::PartDecision, argv: &[String]) -> bool {
     part.reason.starts_with("map.")
+        && argv
+            .first()
+            .is_some_and(|p| super::CommandMap::builtin_ref().forms_for(p).is_some())
+}
+
+/// Whether `program` is given by where it is: a file there may be any program, whatever its name.
+fn by_path(program: &str) -> bool {
+    program.contains(['/', '\\'])
 }
 
 /// Subcommands whose next words are the container's or a name: nothing after them says what the
@@ -406,15 +421,28 @@ fn pushes(options: &[String]) -> bool {
         let reads_from = w.starts_with("--cache-from")
             || i.checked_sub(1)
                 .is_some_and(|b| options[b] == "--cache-from");
-        w == "--push"
-            || w.starts_with("--push=")
-            || !reads_from && (w.contains("type=registry") || w.contains("push=true"))
+        // A word that is `push` alone is a name.
+        !reads_from && w != "push" && w.to_ascii_lowercase().split(',').any(sends)
+    })
+}
+
+/// Whether one field of a build's option (`--push`, `push=1`, `--output=type=registry`) sends
+/// the image away.
+fn sends(field: &str) -> bool {
+    let words = field.split('=').map(str::trim).collect::<Vec<_>>();
+    words.iter().enumerate().any(|(i, key)| {
+        let value = words.get(i + 1);
+        match key.rsplit('.').next() {
+            Some("push" | "--push") => !matches!(value, Some(&("false" | "f" | "0"))),
+            Some("type" | "-otype") => value == Some(&"registry"),
+            _ => false,
+        }
     })
 }
 
 /// [`worse_act`] of the container commands `text` holds somewhere in its words.
 fn worse_act_within(text: &str) -> Option<&'static str> {
-    let text = text.replace(['\'', '"', '\\'], "");
+    let text = text.replace(['\'', '"'], "");
     let words = text
         .split(|c: char| c.is_whitespace() || ";|&(){}<>`".contains(c))
         .filter(|w| !w.is_empty())
@@ -422,7 +450,9 @@ fn worse_act_within(text: &str) -> Option<&'static str> {
         .collect::<Vec<_>>();
     (0..words.len())
         .filter(|i| is_container_program(&words[*i]))
-        .find_map(|i| worse_act(&words[i + 1..]))
+        .find_map(|i| {
+            worse_act(&words[i + 1..]).or(by_path(&words[i]).then_some(super::SHELL_OPAQUE))
+        })
 }
 
 /// Whether the rules read `part` as a container command in full.
@@ -446,6 +476,7 @@ pub(super) fn mark_unread(
     level_of: impl Fn(&str) -> u8,
 ) {
     let steered = names_settings(command);
+    let moved = changes_path(command);
     let host = level_of(super::CONTAINER_HOST);
     let mark = |part: &mut super::PartDecision, act: Option<&str>| {
         super::CONTAINER_UNREAD.clone_into(&mut part.reason);
@@ -460,16 +491,17 @@ pub(super) fn mark_unread(
     };
     let mut marked = false;
     for part in parts.iter_mut() {
-        if part.reason == "rule" && part.level >= host && !not_taken_apart(part) {
-            continue;
-        }
         let Some(text) = part.text.clone() else {
             continue;
         };
         let (argv, changed) = words(&text);
+        let path = moved || argv.first().is_some_and(|p| by_path(p));
+        if part.reason == "rule" && part.level >= host && !not_taken_apart(part) && !path {
+            continue;
+        }
         let act = match read(&argv, changed || steered) {
-            Reading::Unread => worse_act(&argv[1..]),
-            Reading::Other if listed_otherwise(part) && mentions(&text) > 0 => {
+            Reading::Unread => worse_act(&argv[1..]).or(path.then_some(super::SHELL_OPAQUE)),
+            Reading::Other if listed_otherwise(part, &argv) && mentions(&text) > 0 => {
                 worse_act_within(&text)
             }
             Reading::Read | Reading::Other => continue,
@@ -499,13 +531,21 @@ pub fn unread_container<'a>(
     parts.iter().any(|p| p.reason == super::CONTAINER_UNREAD) || hidden_container(texts, parts)
 }
 
-/// Whether a container program is named in a part the rules did not read, or in a call with a
-/// part they could not take apart: the container is not the only thing Tamma did not read, so
-/// the person answers at every dial.
+/// Whether the container is not the only thing Tamma did not read in the call: the person
+/// answers at every dial. Either a part marked [`super::CONTAINER_UNREAD`] stands beside a part
+/// the rules did not read, or a container program is named in such a part (anywhere in the
+/// call, when it holds a part they could not take apart).
 pub fn hidden_container<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     parts: &[super::PartDecision],
 ) -> bool {
+    let unread = |p: &&super::PartDecision| {
+        p.reason != super::CONTAINER_UNREAD && crate::orchestrator::unread(p)
+    };
+    if parts.iter().any(|p| p.reason == super::CONTAINER_UNREAD) && parts.iter().any(|p| unread(&p))
+    {
+        return true;
+    }
     let named: usize = texts.into_iter().map(mentions).sum();
     if named == 0 {
         return false;
@@ -521,9 +561,7 @@ pub fn hidden_container<'a>(
     let named_in = |p: &super::PartDecision| p.text.as_deref().map_or(0, mentions);
     let taken_apart = !parts.is_empty() && !others.iter().any(|p| not_taken_apart(p));
     if taken_apart {
-        others
-            .iter()
-            .any(|p| crate::orchestrator::unread(p) && named_in(p) > 0)
+        others.iter().any(|p| unread(p) && named_in(p) > 0)
     } else {
         named > containers.iter().map(|p| named_in(p)).sum()
     }
