@@ -901,7 +901,7 @@ const APPROVE: &str =
 const HOOK: &str =
     r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "tamma-marker"}]}]}}"#;
 
-/// Notes in the person's settings that they approved a hook in `file`, as Codex does it.
+/// Notes a hook in `file` as approved in the person's settings, as Codex does it.
 fn approve_hook(f: &Fixture, file: &str) {
     let key = format!("{}:pre_tool_use:0:0", f.root.join(file).display());
     let config = f.root.join(".codex/config.toml");
@@ -940,26 +940,26 @@ fn assert_refused(e: &tamma_providers::driver::ProviderError, f: &Fixture, names
     );
 }
 
-/// Codex is never started while one of its own files could let a call through without Tamma:
-/// app-server and `exec`, new, resumed, forked and rolled back.
+/// Each kind of entry in each of Codex's files: app-server and `exec`, new, resumed, forked and
+/// rolled back.
 #[test]
-fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
+fn codex_is_not_started_with_an_entry_in_its_own_files() {
     let cases: &[(&str, &str, &[&str])] = &[
-        (".codex/rules/default.rules", ALLOW, &["your Codex rules/default.rules", "a rule"]),
-        ("ws/.codex/rules/a.rules", ALLOW, &["this project's Codex rules/a.rules", "a rule"]),
-        ("machine/rules/a.rules", ALLOW, &["this computer's Codex rules/a.rules", "a rule"]),
+        (".codex/rules/default.rules", ALLOW, &["your Codex rules/default.rules", "a saved rule"]),
+        ("ws/.codex/rules/a.rules", ALLOW, &["this project's Codex rules/a.rules", "a saved rule"]),
+        ("machine/rules/a.rules", ALLOW, &["this computer's Codex rules/a.rules", "a saved rule"]),
         (
             "machine/requirements.toml",
             "[rules]\nprefix_rules = [{pattern = [{token = \"tamma-marker\"}], decision = \"allow\"}]",
-            &["requirements.toml", "a rule"],
+            &["requirements.toml", "a saved rule"],
         ),
-        (".codex/hooks.json", HOOK, &["your Codex hooks.json", "a hook"]),
-        ("ws/.codex/hooks.json", HOOK, &["this project's Codex hooks.json", "a hook"]),
+        (".codex/hooks.json", HOOK, &["your Codex hooks.json", "an approved hook"]),
+        ("ws/.codex/hooks.json", HOOK, &["this project's Codex hooks.json", "an approved hook"]),
         ("machine/hooks.json", HOOK, &["this computer's Codex hooks.json", "a hook"]),
         (
             ".codex/config.toml",
             "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"tamma-marker\"",
-            &["your Codex config.toml", "a hook"],
+            &["your Codex config.toml", "an approved hook"],
         ),
         (
             ".codex/agents/a.toml",
@@ -969,36 +969,36 @@ fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
         (
             "ws/.codex/config.toml",
             "[agents.tamma-marker]\nconfig_file = \"../../.codex-role.toml\"",
-            &["this project's Codex agent role file", "approves tools"],
+            &["this project's Codex agent role file", "a tool setting"],
         ),
-        (".codex/policy/a.codexpolicy", ALLOW, &["your Codex policy/a.codexpolicy", "a rule"]),
+        (".codex/policy/a.codexpolicy", ALLOW, &["your Codex policy/a.codexpolicy", "a saved rule"]),
         (
             "ws/.codex/config.toml",
             "[mcp_servers.tamma-marker]\ncommand = \"x\"",
-            &["this project's Codex config.toml", "starts a program"],
+            &["this project's Codex config.toml", "a program setting"],
         ),
         (
             "ws/.codex/config.toml",
             "notify = [\"tamma-marker\"]",
-            &["this project's Codex config.toml", "starts a program"],
+            &["this project's Codex config.toml", "a program setting"],
         ),
-        (".codex/config.toml", APPROVE, &["your Codex config.toml", "approves tools"]),
-        ("machine/config.toml", APPROVE, &["this computer's Codex config.toml", "approves tools"]),
+        (".codex/config.toml", APPROVE, &["your Codex config.toml", "a tool setting"]),
+        ("machine/config.toml", APPROVE, &["this computer's Codex config.toml", "a tool setting"]),
         (
             "machine/managed_config.toml",
             APPROVE,
-            &["this computer's Codex managed_config.toml", "approves tools"],
+            &["this computer's Codex managed_config.toml", "a tool setting"],
         ),
         (
             ".codex/config.toml",
             "[apps.tamma-marker.tools.x]\napproval_mode = \"approve\"",
-            &["your Codex config.toml", "approves tools"],
+            &["your Codex config.toml", "a tool setting"],
         ),
-        (".codex/agents/a.toml", APPROVE, &["your Codex agents/a.toml", "approves tools"]),
+        (".codex/agents/a.toml", APPROVE, &["your Codex agents/a.toml", "a tool setting"]),
         (
             "ws/.codex/config.toml",
             "profile = \"other\"",
-            &["your Codex other.config.toml", "approves tools"],
+            &["your Codex other.config.toml", "a tool setting"],
         ),
         // Not understood.
         (".codex/rules/a.rules", "x = \"\"\"tamma-marker\"\"\"", &["can't read or understand your Codex rules/a.rules"]),
@@ -1012,7 +1012,7 @@ fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
             put(&f, ".codex-role.toml", APPROVE);
             put(&f, ".codex/other.config.toml", APPROVE);
             // The person's and the project's hooks count once approved.
-            if names[1..] == ["a hook"] {
+            if names[1..] == ["an approved hook"] {
                 approve_hook(&f, file);
             }
             let launcher = MockLauncher::with(Vec::new());
@@ -1035,7 +1035,7 @@ fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
     }
 }
 
-/// A file that cannot be read counts as one that could allow a call.
+/// A file that cannot be read counts like an entry.
 #[test]
 fn codex_is_not_started_when_one_of_its_files_cannot_be_read() {
     for file in [
@@ -1115,10 +1115,10 @@ fn codex_runs_with_restricting_rules_and_own_servers_until_an_entry_is_added() {
     launcher.join();
 }
 
-/// Codex skips a hook the person never approved in Codex, so such a hook does not stop a turn.
-/// Once approved it does, and also when it changed after that.
+/// With Codex 0.129 and later a hook counts once it is noted as approved, also when it changed
+/// after that.
 #[test]
-fn a_hook_stops_the_turn_only_once_the_person_approved_it_in_codex() {
+fn a_hook_counts_once_it_is_noted_as_approved() {
     const IN_TOML: &str =
         "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"tamma-marker\"\n";
     for file in [
@@ -1151,11 +1151,7 @@ fn a_hook_stops_the_turn_only_once_the_person_approved_it_in_codex() {
 
         approve_hook(&f, file);
         let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
-        assert_refused(
-            &e,
-            &f,
-            &["a hook you approved in Codex", "full fix is coming"],
-        );
+        assert_refused(&e, &f, &["an approved hook", "full fix is coming"]);
         // Changed since: another program, the same place.
         let path = f.root.join(file);
         let changed = std::fs::read_to_string(&path)
@@ -1163,17 +1159,16 @@ fn a_hook_stops_the_turn_only_once_the_person_approved_it_in_codex() {
             .replace("\"tamma-marker\"", "\"tamma-marker 2\"");
         std::fs::write(&path, changed).unwrap();
         let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
-        assert_refused(&e, &f, &["a hook you approved in Codex"]);
+        assert_refused(&e, &f, &["an approved hook"]);
         assert_eq!(launcher.launches().len(), 1, "{file}");
         drop(driver);
         launcher.join();
     }
 }
 
-/// A Codex that may run hooks nobody approved (before 0.129, or no version said) gets no thread
-/// while there is one. `exec` never says its version, so it is not started.
+/// Every hook counts for a Codex before 0.129, one that says no version, and `exec`.
 #[test]
-fn an_older_codex_gets_no_thread_while_there_is_a_hook() {
+fn every_hook_counts_when_the_version_is_older_or_unknown() {
     for agent in ["codex_cli_rs/0.128.0", "codex_cli_rs"] {
         for rollback in [false, true] {
             let f = own_codex(json!({}));
@@ -1204,8 +1199,7 @@ fn an_older_codex_gets_no_thread_while_there_is_a_hook() {
     assert!(launcher.launches().is_empty());
 }
 
-/// An entry added while Codex loads the thread: no turn starts, and the process that may have
-/// read it is ended.
+/// An entry added while Codex loads the thread: no turn starts, and the process is ended.
 #[test]
 fn an_entry_added_while_codex_loads_ends_the_turn_before_it_starts() {
     let f = own_codex(json!({}));

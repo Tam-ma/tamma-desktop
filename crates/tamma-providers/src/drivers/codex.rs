@@ -1764,8 +1764,7 @@ impl CodexDriver {
     }
 
     /// The process for a turn and its place in the pool. A `quiet` one only answers questions about
-    /// the account: Tamma did not look at Codex's own files before it, so it starts outside the
-    /// project and no turn ever gets it.
+    /// the account: it starts outside the project and no turn ever gets it.
     fn place(ctx: &DriverContext, quiet: bool) -> (RpcLaunch, String) {
         let mut launch = Self::app_server_launch(ctx);
         if quiet {
@@ -1909,7 +1908,7 @@ impl CodexDriver {
         let mut p = json!({
             "model": (!model.is_empty()).then_some(model),
             "approvalPolicy": approval_policy,
-            // Never Codex's own reviewer, which the person's settings can name.
+            // Codex's questions go to Tamma.
             "approvalsReviewer": "user",
         });
         if let Some(cwd) = &ctx.cwd {
@@ -1923,8 +1922,7 @@ impl CodexDriver {
         } else {
             codex_mcp_config(servers)
         };
-        // A plugin brings hooks and tools with their approval already given, and the Codex app
-        // installs some by itself, so a turn runs without plugins ([`codex_refuse`]).
+        // Plugins are off in Tamma's turns.
         config.insert(PLUGINS_FEATURE.into(), json!(false));
         if restricted {
             config.insert("web_search".into(), json!("disabled"));
@@ -2130,7 +2128,7 @@ impl CodexDriver {
                     return (Err(e), reusable);
                 }
             };
-        // Codex has read its files now. A process that may have loaded others ends here.
+        // Codex has read its files now: look again. A refusal ends the process.
         if let Err(e) = self.refuse_own_settings(ctx, conn) {
             return (Err(e), false);
         }
@@ -2518,7 +2516,7 @@ impl CodexDriver {
         }
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
-        // `exec` does not say its version before it runs.
+        // `exec` does not say its version here.
         codex_refuse::check(ctx, &self.machine, true)?;
         let launch = RpcLaunch {
             program: Self::program(&ctx.instance),
@@ -2621,7 +2619,7 @@ impl CodexDriver {
             }
             match ty.as_str() {
                 "thread.started" => {
-                    // Codex has read its files now, and no call has run yet.
+                    // Codex has read its files now: look again.
                     if let Err(e) = codex_refuse::check(ctx, &self.machine, true) {
                         conn.kill();
                         return Err(e);
@@ -3059,7 +3057,7 @@ impl ProviderDriver for CodexDriver {
             )
             .map_err(|e| call_error("thread/resume", e, &mut conn));
         let result = resumed.and_then(|_| {
-            // Codex has read its files now.
+            // Codex has read its files now: look again.
             self.refuse_own_settings(ctx, &mut conn)?;
             match conn.call(
                 "thread/rollback",

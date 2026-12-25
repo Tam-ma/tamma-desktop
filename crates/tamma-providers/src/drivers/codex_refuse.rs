@@ -1,13 +1,12 @@
-//! Refuses a Codex turn while Codex's own files could let a call through without Tamma.
+//! Entries that keep Codex from starting in Tamma.
 //!
-//! Codex reads rules, hooks and settings from its home folder, the project and the machine. In a
-//! Tamma turn Tamma is the one that approves a call, and it cannot switch these off yet. So
-//! [`check`] looks before Codex starts, and again once the thread is loaded, and the turn goes to
-//! the next model instead ([`ReasonCode::OwnToolSettings`]).
+//! Codex reads rules, hooks and settings from its home folder, the project and the machine. Tamma
+//! can't leave them out of its turns yet, so [`check`] looks before Codex starts and again once
+//! the thread is loaded, and the turn goes to the next model instead
+//! ([`ReasonCode::OwnToolSettings`]).
 //!
-//! A hook of the person or the project counts only when Codex may run it: since 0.129 Codex keeps
-//! what the person approved in the person's own settings and skips every other hook. Tamma never
-//! writes there.
+//! A hook of the person or the project counts once Codex noted it as approved in the person's own
+//! settings (0.129 and later). Tamma never writes there.
 //!
 //! Only reads; the message names the file and the kind of entry, never contents or a full path.
 
@@ -142,7 +141,7 @@ fn any_setting(table: &toml::Table, test: &dyn Fn(&str, &toml::Value) -> bool) -
     table.iter().any(|(k, v)| test(k, v) || inside(v, test))
 }
 
-/// The hooks Codex skips unless the person approved them, and what Codex noted as approved.
+/// The hooks of the person and the project, and what Codex noted as approved.
 #[derive(Default)]
 struct Hooks {
     /// Each file with a hook, whose it is and its name.
@@ -152,8 +151,7 @@ struct Hooks {
 }
 
 impl Hooks {
-    /// A hook in `dir/file`. Codex runs the machine's without asking, and an agent role's or a
-    /// profile's is not looked at closer.
+    /// A hook in `dir/file`. The machine's, an agent role's or a profile's is refused at once.
     fn add(&mut self, dir: &Path, whose: &str, file: &str) -> Result<(), ProviderError> {
         if whose == MACHINE || !["hooks.json", "config.toml"].contains(&file) {
             return Err(found(whose, file, "a hook"));
@@ -163,31 +161,30 @@ impl Hooks {
         Ok(())
     }
 
-    /// Refuses for a file with any approval noted, also one for a hook that changed since. With
-    /// `unasked`, this Codex may run hooks nobody approved.
+    /// Refuses for a file with any approval noted, also for a hook that changed since. With
+    /// `unasked`, every hook counts.
     fn check(&self, unasked: bool) -> Result<(), ProviderError> {
         for (path, whose, file) in &self.files {
             let approved = self.approved.iter().any(|key| {
                 key.trim()
                     .rsplitn(4, ':')
                     .nth(3)
-                    // Not written as Tamma knows it: it could be for this file.
+                    // A key this reader does not know counts for this file.
                     .is_none_or(|of| real(Path::new(of)) == real(path))
             });
             if approved {
-                return Err(found(whose, file, "a hook you approved in Codex"));
+                return Err(found(whose, file, "an approved hook"));
             }
             if unasked {
-                let kind = "a hook this Codex may run without your approval";
-                return Err(found(whose, file, kind));
+                return Err(found(whose, file, "a hook"));
             }
         }
         Ok(())
     }
 }
 
-/// Whether the Codex that answered `initialize` with `agent` runs only hooks the person approved:
-/// 0.129 and later. `false` when it does not say which version it is.
+/// Whether the Codex that answered `initialize` with `agent` notes which hooks are approved: 0.129
+/// and later. `false` when it does not say which version it is.
 pub(super) fn asks_about_hooks(agent: &Value) -> bool {
     // `name/1.2.3 (…)` or `name/1.2.3-alpha.4 (…)`.
     let version = agent["userAgent"].as_str().and_then(|text| {
@@ -205,8 +202,7 @@ fn real(path: &Path) -> PathBuf {
     tamma_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// Refuses for a setting that approves tools and, in a project, one that starts a program. Hooks
-/// go to `hooks`.
+/// Refuses for a tool setting and, in a project, a program setting. Hooks go to `hooks`.
 fn check_settings(
     table: &toml::Table,
     dir: &Path,
@@ -228,7 +224,7 @@ fn check_settings(
                 .into_iter()
                 .flatten()
             {
-                // `trusted_hash`, and later also `trusted_content_hash`.
+                // The names of the note, now and in later versions.
                 let noted = |t: &toml::Table| t.keys().any(|k| k.starts_with("trusted"));
                 if state.as_table().is_some_and(noted) {
                     hooks.approved.push(key.clone());
@@ -237,12 +233,12 @@ fn check_settings(
         }
         Some(_) => return Err(unreadable(whose, file)),
     }
-    // Codex asks as usual with these values; `approve` (or one Tamma does not know) skips that.
+    // These values are fine; any other is refused.
     let approves = |k: &str, v: &toml::Value| {
         ["approval_mode", "default_tools_approval_mode"].contains(&k)
             && !matches!(v.as_str(), Some("auto" | "prompt" | "writes"))
     };
-    // Who answers for a server's or an app's tools. For the whole turn Tamma says `user` itself.
+    // Only `user` is fine for a server's or an app's tools, as for the whole turn.
     let reviewer =
         |k: &str, v: &toml::Value| k == "approvals_reviewer" && v.as_str() != Some("user");
     let tools = ["mcp_servers", "apps", "plugins"];
@@ -252,11 +248,7 @@ fn check_settings(
             .filter_map(|k| table.get(*k)?.as_table())
             .any(|t| any_setting(t, &reviewer))
     {
-        return Err(found(
-            whose,
-            file,
-            "a setting that approves tools without asking",
-        ));
+        return Err(found(whose, file, "a tool setting"));
     }
     if whose == PROJECT {
         let program = |k: &str, v: &toml::Value| {
@@ -266,11 +258,11 @@ fn check_settings(
                 || k.ends_with("node_path"))
                 && is_set(v)
         };
-        // A hook's own command counts as the hook.
+        // Hooks were handled above.
         let mut rest = table.clone();
         rest.remove("hooks");
         if any_setting(&rest, &program) {
-            return Err(found(whose, file, "a setting that starts a program"));
+            return Err(found(whose, file, "a program setting"));
         }
     }
     Ok(())
@@ -292,7 +284,7 @@ fn check_hooks_file(dir: &Path, whose: &str, hooks: &mut Hooks) -> Result<(), Pr
     Ok(())
 }
 
-/// Every place in one of Codex's folders that could let a call through. Returns its `config.toml`.
+/// The files [`check`] looks at in one of Codex's folders. Returns its `config.toml`.
 fn check_folder(dir: &Path, whose: &str, hooks: &mut Hooks) -> Result<toml::Table, ProviderError> {
     let mut rules = files_in(dir, whose, "rules", "rules")?;
     // Their place in a Codex before 0.75.
@@ -301,7 +293,7 @@ fn check_folder(dir: &Path, whose: &str, hooks: &mut Hooks) -> Result<toml::Tabl
         let text = read(dir, whose, &file)?.unwrap_or_default();
         let tokens = tokens(&text).ok_or_else(|| unreadable(whose, &file))?;
         if !only_restricts(&tokens) {
-            return Err(found(whose, &file, "a rule that may allow commands"));
+            return Err(found(whose, &file, "a saved rule"));
         }
     }
     check_hooks_file(dir, whose, hooks)?;
@@ -346,7 +338,7 @@ fn check_machine(dir: &Path, hooks: &mut Hooks) -> Result<Vec<toml::Table>, Prov
                 })
         };
         if any_setting(&table, &rules) {
-            return Err(found(MACHINE, file, "a rule that may allow commands"));
+            return Err(found(MACHINE, file, "a saved rule"));
         }
         configs.push(table);
     }
@@ -365,9 +357,8 @@ fn in_main_checkout(folder: &Path, top: &Path) -> Option<PathBuf> {
     Some(main.join(folder.strip_prefix(top).ok()?))
 }
 
-/// Refuses when Codex could let a call through in a turn in `cwd`, trusted project or not:
-/// opening a thread there makes Codex trust it. `unasked`: this Codex may run a hook nobody
-/// approved ([`asks_about_hooks`]).
+/// Refuses a turn in `cwd` while one of Codex's files has such an entry. `unasked`: every hook
+/// counts ([`asks_about_hooks`]).
 pub(super) fn check(
     ctx: &DriverContext,
     machine: &Path,
@@ -408,7 +399,7 @@ pub(super) fn check(
         }
     }
     // A chosen profile can have a settings file of its own. Codex takes it from the person's folder,
-    // whichever file names it; older versions may differ, so every folder counts.
+    // whichever file names it; every folder is looked at.
     for name in configs
         .iter()
         .filter_map(|c| c.get("profile").and_then(toml::Value::as_str))
@@ -456,8 +447,8 @@ fn project_folders(cwd: &Path, all: bool) -> Vec<PathBuf> {
     out
 }
 
-/// Whether a rule file can only restrict: every rule names a `forbidden` or `prompt` (network:
-/// `deny`) decision in plain text, and nothing in the file could make a rule in another way.
+/// Whether a rule file only restricts: every rule names a `forbidden` or `prompt` (network: `deny`)
+/// decision in plain text. Input this reader doesn't know is refused.
 fn only_restricts(tokens: &[Token]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
@@ -478,11 +469,10 @@ fn only_restricts(tokens: &[Token]) -> bool {
                                 break;
                             }
                         }
-                        // A rule made inside a rule's own values.
+                        // Only plain values are read.
                         Some(Token::Word(_)) if tokens.get(i + 1) == Some(&Token::Sign('(')) => {
                             return false
                         }
-                        // `**` could carry a decision.
                         Some(Token::Sign('*')) => return false,
                         Some(Token::Word(w)) if w == "decision" && depth == 1 => {
                             restricts = matches!(
@@ -505,7 +495,7 @@ fn only_restricts(tokens: &[Token]) -> bool {
                     return false;
                 }
             }
-            // Only plain rules are understood here.
+            // Only plain rules are read.
             Token::Word(w)
                 if w != "host_executable" && tokens.get(i + 1) == Some(&Token::Sign('(')) =>
             {
@@ -526,9 +516,8 @@ enum Token {
     Sign(char),
 }
 
-/// The words, texts and signs of a rule file, comments left out. `None` for whatever could make
-/// Codex split the file in another way: a text over several lines, two texts with nothing between
-/// them, a text with a prefix (`r"…"`), an unusual escape, or a line that goes on after a `\`.
+/// The words, texts and signs of a rule file, comments left out. `None` for input this reader
+/// doesn't know: it reads single-line texts without a prefix, with a space or sign between two.
 fn tokens(text: &str) -> Option<Vec<Token>> {
     let mut out = Vec::new();
     let mut chars = text.chars().peekable();
@@ -539,7 +528,7 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
                 let mut value = String::new();
                 loop {
                     match chars.next()? {
-                        // Codex itself writes these for what the person approved.
+                        // Codex writes these itself.
                         '\\' => value.push(match chars.next()? {
                             'n' => '\n',
                             'r' => '\r',
@@ -552,7 +541,7 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
                         other => value.push(other),
                     }
                 }
-                // Three quotes start a text over several lines.
+                // Not a single-line text.
                 if matches!(chars.peek(), Some('"' | '\'')) {
                     return None;
                 }
@@ -602,7 +591,7 @@ mod tests {
         }
         for text in [
             "prefix_rule(pattern=[\"rm\"], decision=\"allow\")",
-            // No decision means `allow`.
+            // No decision.
             "prefix_rule(pattern=[\"rm\"])",
             "prefix_rule(pattern=[\"decision\", \"forbidden\"])",
             "prefix_rule(pattern=[\"rm\"], decision=\"forbidden\" if x else \"allow\")",
@@ -615,13 +604,13 @@ mod tests {
             "def f():\n  pass\n",
             "load(\"x\", \"y\")",
             "prefix_rule(pattern=[\"rm\"], decision=\"forbidden\"",
-            // As Codex writes what the person approved.
+            // As Codex writes it.
             "prefix_rule(pattern=[\"sh\", \"-c\", \"echo \\\"a\\\\b\\\"\\n\"], decision=\"allow\")",
             "# x\nprefix_rule(pattern=[\"rm\"], decision=\"allow\")",
         ] {
             assert_eq!(restricts(text), Some(false), "{text}");
         }
-        // Each could hide a rule in what looks like a text or a comment.
+        // Input the reader doesn't know.
         let rule = "prefix_rule(pattern=[\"rm\"], decision=\"allow\")";
         for text in [
             format!("x = \"\"\"a\" \"\"\"; {rule} #\""),
@@ -702,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_codex_known_to_skip_unapproved_hooks_counts_as_such() {
+    fn the_codex_version_is_read_from_its_user_agent() {
         for (agent, asks) in [
             ("tamma_desktop/0.129.0 (Mac OS 26.0; arm64) x", true),
             ("tamma_desktop/0.180.0-alpha.2 (Linux)", true),

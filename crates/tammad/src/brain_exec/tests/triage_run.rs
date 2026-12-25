@@ -607,7 +607,7 @@ async fn why_a_tool_was_not_started_never_reaches_the_brain() {
     use tamma_providers::driver::{ErrorKind, ProviderError, ReasonCode};
     let w = world().await;
     w.issues.add(issue("acme/ledger#7", &["bug"]));
-    let why = "your Codex rules/CANARY-own-words.rules has a rule that may allow commands";
+    let why = "your Codex rules/CANARY-own-words.rules has a saved rule";
     for _ in 0..20 {
         w.account.fail_next_turn(
             ProviderError::new(ErrorKind::Unsupported, why).with_code(ReasonCode::OwnToolSettings),

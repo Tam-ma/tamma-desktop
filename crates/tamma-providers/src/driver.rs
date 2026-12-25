@@ -97,8 +97,7 @@ pub enum ReasonCode {
     NotSignedIn,
     /// The account's sign-in expired or was revoked ([`ErrorKind::AuthExpired`]).
     SignInExpired,
-    /// The tool's own rules, hooks or settings could let calls through without Tamma, so it was
-    /// not started. The next account takes the turn; this one is not set aside.
+    /// The tool was not started because of an entry in its own files. The next account takes the turn; this one is not set aside.
     OwnToolSettings,
     /// A code from a newer build.
     #[serde(other)]

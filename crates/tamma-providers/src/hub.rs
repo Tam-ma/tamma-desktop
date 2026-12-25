@@ -839,7 +839,7 @@ fn pin_exclusion(err: &HubError) -> String {
         .to_owned()
 }
 
-/// The account's tool was not started: its own files could let calls through without Tamma.
+/// The account's tool was not started because of an entry in its own files.
 fn own_settings_refused(err: &ProviderError) -> bool {
     err.code == Some(crate::driver::ReasonCode::OwnToolSettings)
 }

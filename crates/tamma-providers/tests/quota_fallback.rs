@@ -2513,7 +2513,7 @@ fn own_settings() -> ProviderError {
 /// A tool Tamma does not start because of its own files gives the turn to the next model. The
 /// account is neither signed out nor set aside: the next turn asks it again.
 #[test]
-fn a_tool_with_its_own_allow_settings_gives_the_turn_to_the_next_model() {
+fn a_tool_that_was_not_started_gives_the_turn_to_the_next_model() {
     let rig = Rig::new();
     for wf in ["wf-brief", "wf-plan"] {
         rig.factory.account("a").fail_next_turn(own_settings());
