@@ -45,6 +45,8 @@ struct Route {
     delay: Duration,
     /// A `Location` header, for redirects.
     location: Option<&'static str>,
+    /// Holds the answer until the server has received a request for this path.
+    after: Option<&'static str>,
 }
 
 fn page(path: &'static str, head: &str, body: &str) -> Route {
@@ -58,6 +60,7 @@ fn page(path: &'static str, head: &str, body: &str) -> Route {
         .into_bytes(),
         delay: Duration::ZERO,
         location: None,
+        after: None,
     }
 }
 
@@ -69,6 +72,7 @@ fn icon(path: &'static str) -> Route {
         body: PNG_1X1.to_vec(),
         delay: Duration::ZERO,
         location: None,
+        after: None,
     }
 }
 
@@ -145,6 +149,9 @@ impl Drop for Site {
     }
 }
 
+/// The server closes the first connection that asks for this path, without an answer.
+const DROPPED_ONCE: &str = "/dropped-once.ico";
+
 fn serve(
     mut stream: TcpStream,
     routes: &[Route],
@@ -165,8 +172,18 @@ fn serve(
         .unwrap_or("/")
         .to_owned();
     received.lock().unwrap().push(path.clone());
-    let (status, content_type, body, delay, location) = match routes.iter().find(|r| r.path == path)
-    {
+    if path == DROPPED_ONCE && count(received, |p| p == DROPPED_ONCE) == 1 {
+        return;
+    }
+    let route = routes.iter().find(|r| r.path == path);
+    if let Some(first) = route.and_then(|r| r.after) {
+        // The bound only ends a test whose page never asks for `first`.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while count(received, |p| p == first) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let (status, content_type, body, delay, location) = match route {
         Some(r) => (
             r.status,
             r.content_type,
@@ -427,6 +444,7 @@ fn slow_site() -> Site {
         body: b"not found".to_vec(),
         delay: Duration::from_millis(1500),
         location: None,
+        after: None,
     };
     let slow_script = Route {
         path: "/slow.js",
@@ -435,6 +453,7 @@ fn slow_site() -> Site {
         body: b"window.slowScriptRan = true;".to_vec(),
         delay: Duration::from_millis(1000),
         location: None,
+        after: None,
     };
     Site::start(vec![
         page("/", "", "<h1>Start</h1><a href=\"/slow\">Go slow</a>"),
@@ -455,6 +474,7 @@ fn not_found_after(path: &'static str, delay: Duration) -> Route {
         body: b"not found".to_vec(),
         delay,
         location: None,
+        after: None,
     }
 }
 
@@ -505,6 +525,7 @@ fn a_redirected_favicon_is_remembered_under_the_url_chrome_requested() {
             body: Vec::new(),
             delay: Duration::ZERO,
             location: Some("/real.png"),
+            after: None,
         },
         icon("/real.png"),
     ]);
@@ -715,4 +736,141 @@ fn a_page_that_keeps_swapping_to_hung_icons_does_not_hold_a_click_past_the_bound
          the settle kept waiting for new icon requests past its total bound"
     );
     backend.close_tab(&tab);
+}
+
+/// Missing icons the page below declares in one turn, each replacing the one before.
+const REPLACED_ICONS: usize = 12;
+
+#[test]
+fn missing_icons_replaced_in_the_turn_that_declared_them_are_all_logged() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    // Chrome asks for the icon it finds declared when it gets round to it, so of icons declared
+    // and replaced in one turn it requests one or two and never the rest. What the log shows must
+    // not depend on which.
+    let site = Site::start(vec![
+        icon("/ok.ico"),
+        icon("/app/favicon.ico"),
+        page(
+            "/",
+            "<link rel=\"icon\" href=\"/ok.ico\">",
+            &format!(
+                "<h1>Replaced icons</h1><button onclick=\"const l = document.createElement('link'); l.rel = 'icon'; document.head.append(l); for (let i = 0; i < {REPLACED_ICONS}; i++) l.href = '/missing-' + i + '.ico'; l.href = 'favicon.ico'; history.replaceState(null, '', '/app/');\">Replace icons</button>"
+            ),
+        ),
+    ]);
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    assert!(backend.console(&tab).unwrap().is_empty());
+    click_link(&backend, &tab, "Replace icons");
+    let console = backend.console(&tab).unwrap();
+    let mut expected = (0..REPLACED_ICONS)
+        .map(|i| format!("/missing-{i}.ico"))
+        .collect::<Vec<_>>();
+    // Declared at `/`, before the page changed its URL to `/app/`.
+    expected.push("/favicon.ico".to_owned());
+    for path in expected {
+        let url = site.url(&path);
+        let logged = console
+            .iter()
+            .filter(|e| e.level == "error" && e.url.as_deref() == Some(url.as_str()))
+            .count();
+        // Chrome may still ask for one after the backend did, and log it again.
+        assert!(
+            logged >= 1,
+            "{path} is not logged: {console:?}; the server received {:?}; network: {:?}",
+            site.received.lock().unwrap(),
+            backend.network(&tab)
+        );
+    }
+    let found = site.url("/app/favicon.ico");
+    assert!(console.iter().all(|e| e.url.as_deref() != Some(&found)));
+    backend.close_tab(&tab);
+}
+
+#[test]
+fn a_replaced_icon_whose_connection_drops_once_is_still_logged() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    let site = Site::start(vec![
+        icon("/ok.ico"),
+        page(
+            "/",
+            "<link rel=\"icon\" href=\"/ok.ico\">",
+            &format!("<button onclick=\"const l = document.querySelector('link'); l.href = '{DROPPED_ONCE}'; l.href = '/ok.ico';\">Replace icon</button>"),
+        ),
+    ]);
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    click_link(&backend, &tab, "Replace icon");
+    let console = backend.console(&tab).unwrap();
+    assert_eq!(site.received(DROPPED_ONCE), 2, "{console:?}");
+    let logged = console.iter().map(|e| e.url.clone()).collect::<Vec<_>>();
+    assert_eq!(logged, [Some(site.url(DROPPED_ONCE))], "{console:?}");
+    backend.close_tab(&tab);
+}
+
+/// A page that moves to `/clean` once Chrome has asked for its `icon`, which is missing. The icon
+/// is answered only once `/clean` runs, so its result always comes too late for the page that
+/// asked.
+fn site_that_moves_on_before_its_icon_is_answered(head: &str, icon_path: &'static str) -> Site {
+    let after = |mut route: Route, path: &'static str| {
+        route.after = Some(path);
+        route
+    };
+    Site::start(vec![
+        page(
+            "/",
+            head,
+            "<h1>One</h1><script>addEventListener('load', () => fetch('/icon-asked').then(() => location.replace('/clean')));</script>",
+        ),
+        after(icon("/icon-asked"), icon_path),
+        after(not_found_after(icon_path, Duration::ZERO), "/clean-runs.js"),
+        page("/clean", "", "<h1>Clean</h1><script src=\"/clean-runs.js\"></script>"),
+    ])
+}
+
+/// The console errors about `icon_path` after a visit to that site: whether each belongs to the
+/// page the tab ended on.
+fn icon_errors_after_moving_on(head: &str, icon_path: &'static str) -> Option<Vec<bool>> {
+    let (backend, tab, _dir) = browser()?;
+    let site = site_that_moves_on_before_its_icon_is_answered(head, icon_path);
+    let current = backend.navigate(&tab, &site.url("/")).unwrap().loader_id;
+    assert_eq!(pathname(&backend, &tab), "/clean");
+    let received = site.received.lock().unwrap().clone();
+    let at = |path: &str| received.iter().position(|p| p == path);
+    assert!(
+        at(icon_path).unwrap() < at("/clean").unwrap(),
+        "the first page's icon was asked for: {received:?}"
+    );
+    let console = backend.console(&tab).unwrap();
+    let network = backend.network(&tab).unwrap();
+    let errors = console
+        .iter()
+        .filter(|e| e.url.as_deref() == Some(site.url(icon_path).as_str()))
+        .map(|e| {
+            let request = network.iter().find(|n| n.request_id == e.request_id);
+            request.unwrap().loader_id == current
+        })
+        .collect();
+    backend.close_tab(&tab);
+    Some(errors)
+}
+
+/// Not `/favicon.ico`: that one is checked only if the page was read before it moved on, which
+/// nothing here makes certain. The scripted-browser tests cover it.
+#[test]
+fn a_missing_icon_is_logged_when_its_page_moves_on_before_the_answer() {
+    let declared = "<link rel=\"icon\" href=\"/declared.ico\">";
+    if let Some(errors) = icon_errors_after_moving_on(declared, "/declared.ico") {
+        assert_eq!(errors, [false], "once, under the page that declared it");
+    }
+}
+
+/// `/clean` makes the same request by itself, so only an error of the first page counts.
+#[test]
+fn chromes_own_favicon_request_is_not_logged_when_its_page_moves_on() {
+    if let Some(errors) = icon_errors_after_moving_on("", "/favicon.ico") {
+        assert!(errors.iter().all(|current| *current), "{errors:?}");
+    }
 }

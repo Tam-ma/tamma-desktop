@@ -32,3 +32,8 @@ ed525fb4dd8c6c0cbc9a35f8444ec6a6787e151d:crates/tamma-workflows/src/done_gates.r
 fecbd736a44cf8360b96d30ac6ca5df56e8c07b2:crates/tamma-workflows/src/done_gates.rs:github-pat:6366
 # Fake GitHub token fixture (not a real key) in #1060's brain_catalog redaction test (branch commit); replaced with a runtime-built value in a later commit. Listed on main because gitleaks scans every fetched branch.
 5c5c95abc6f5c8f17b3e54e7a2d36f9a10c0a66c:crates/tammad/tests/brain_catalog.rs:github-pat:547
+# Made-up run tokens (`tok-child-0-proof` and the like, not real keys) in Engine 11's for_each test, on the parked/engine11-for-each-flows branch. Listed on main because gitleaks scans every fetched branch.
+89157a1e320c093258d58e68d3d517b398679e78:crates/tamma-brain-client/tests/for_each_flows.rs:generic-api-key:895
+ba3fb65bf1748d1abedec927ffa0e4fa59805e9d:crates/tamma-brain-client/tests/for_each_flows.rs:generic-api-key:314
+ba3fb65bf1748d1abedec927ffa0e4fa59805e9d:crates/tamma-brain-client/tests/for_each_flows.rs:generic-api-key:322
+ba3fb65bf1748d1abedec927ffa0e4fa59805e9d:crates/tamma-brain-client/tests/for_each_flows.rs:generic-api-key:330

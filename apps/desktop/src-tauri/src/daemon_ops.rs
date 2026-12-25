@@ -258,6 +258,8 @@ pub struct RoleRanking {
 
 /// The shared local flow that finds a project's repositories (`tamma_workflows::shared_flows`).
 const REPOS_DISCOVER_FLOW: &str = "project.repos.discover";
+/// What the id of a start kept until its flow arrives starts with.
+const HELD_PREFIX: &str = "held-";
 /// The triggers Desktop fires it with (`tamma_workflows::shared_flows::trigger`).
 const REPOS_DISCOVER_TRIGGERS: [&str; 2] = ["project-opened", "person-request"];
 
@@ -295,6 +297,11 @@ pub enum DaemonOp {
     },
     /// Where a run's time went, from the event store (`workflow.timing`).
     WorkflowTiming {
+        workflow_id: String,
+    },
+    /// Cancels a work run (`workflow.cancel`): work waiting for a flow the store turned off,
+    /// or for a store it cannot read, can only be cancelled.
+    WorkflowCancel {
         workflow_id: String,
     },
     WorkflowResume {
@@ -1023,6 +1030,11 @@ pub enum DaemonOp {
     ProjectReposDiscover {
         project_id: String,
         trigger: String,
+    },
+    /// Cancels a start kept until its flow arrives (`held_id` of a `workflow.shared.run`
+    /// answer); it never runs. Only a kept start's id is taken: no run is cancelled this way.
+    HeldFlowStartCancel {
+        workflow_id: String,
     },
     /// Whether a project's Tamma may ask Jev while it reasons (`project.jev_reasoning`).
     ProjectJevReasoningGet {
@@ -2603,6 +2615,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.timing"
         }
+        DaemonOp::WorkflowCancel { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.cancel"
+        }
         DaemonOp::WorkflowResume {
             workflow_id,
             force_retest,
@@ -3955,10 +3971,23 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             if !REPOS_DISCOVER_TRIGGERS.contains(&trigger.as_str()) {
                 return Err(bad("trigger must be project-opened or person-request"));
             }
+            // The same ask each time for the project and trigger: asked again while the flow
+            // downloads, it is the one start kept, never another.
+            m.insert(
+                "command_id".into(),
+                json!(format!("{REPOS_DISCOVER_FLOW}:{trigger}")),
+            );
             m.insert("trigger".into(), json!(trigger));
             m.insert("flow_id".into(), json!(REPOS_DISCOVER_FLOW));
             m.insert("wait".into(), json!(true));
             "workflow.shared.run"
+        }
+        DaemonOp::HeldFlowStartCancel { workflow_id } => {
+            if !workflow_id.starts_with(HELD_PREFIX) {
+                return Err(bad("workflow_id must name a kept flow start"));
+            }
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.cancel"
         }
         DaemonOp::ProjectJevReasoningGet { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
@@ -5702,6 +5731,21 @@ mod tests {
         // `project-added` is the daemon's own.
         for trigger in ["project-added", "project-opend", ""] {
             assert!(ask(trigger).is_err(), "{trigger}");
+        }
+    }
+
+    /// Desktop cancels only kept flow starts with this op, by the daemon's own prefix.
+    #[test]
+    fn a_kept_start_cancel_takes_only_a_kept_starts_id() {
+        assert_eq!(HELD_PREFIX, tamma_workflows::prompt_wait::HELD_PREFIX);
+        let ask = |id: &str| {
+            plan(&op(json!({"op": "held_flow_start_cancel", "workflow_id": id})).unwrap())
+        };
+        let (method, params) = ask("held-1").unwrap();
+        assert_eq!(method, "workflow.cancel");
+        assert_eq!(params, json!({"workflow_id": "held-1"}));
+        for id in ["wf-1", "req-1", "", "held"] {
+            assert!(ask(id).is_err(), "{id}");
         }
     }
 

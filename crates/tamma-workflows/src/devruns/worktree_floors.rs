@@ -187,6 +187,67 @@ pub enum FloorOutcome {
     Unavailable { reason: String },
 }
 
+/// Pre-existing tracked tests or helpers a step modified or removed: what changed, and the
+/// files.
+pub(crate) struct ExistingTestEdits {
+    pub detail: String,
+    pub files: Vec<String>,
+}
+
+/// The existing-test guard: the tracked tests and helpers compared with the pre-run baseline
+/// ([`tracked_guard::find_base_tracked_edits`]). `Ok(None)` when none was modified or removed;
+/// `Err` when the comparison could not run (fail closed).
+pub(crate) fn existing_tests_floor(
+    check: &FloorCheck<'_>,
+) -> std::result::Result<Option<ExistingTestEdits>, String> {
+    // A file could not be recorded when the run started, and it may be any of the tests: they
+    // cannot be told from what they were, so the check cannot run (#1158 review 3). It never
+    // falls back to skipping them, even when no test is listed: the list may be what failed.
+    if check.base_tracked_snapshot_incomplete {
+        return Err(SNAPSHOT_INCOMPLETE.into());
+    }
+    if check.tracked_test_files.is_empty() {
+        return Ok(None);
+    }
+    let edits = tracked_guard::find_base_tracked_edits(
+        check.git,
+        check.root,
+        check.base_ref,
+        check.base_tracked_snapshot,
+        check.base_tracked_snapshot_incomplete,
+        check.tracked_test_files,
+    )
+    .map_err(|why| format!("could not inspect pre-existing tracked tests: {why}"))?;
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ExistingTestEdits {
+        files: edits.iter().map(|e| e.path.clone()).collect(),
+        detail: edits
+            .iter()
+            .map(tracked_guard::TrackedFileChange::summary)
+            .collect::<Vec<_>>()
+            .join("; "),
+    }))
+}
+
+/// [`existing_tests_floor`] as a floor's outcome; `None` when it refused nothing.
+fn existing_tests_outcome(check: &FloorCheck<'_>) -> Option<FloorOutcome> {
+    match existing_tests_floor(check) {
+        Ok(None) => None,
+        Ok(Some(e)) => Some(FloorOutcome::ExistingTestsEdited {
+            detail: e.detail,
+            files: e.files,
+        }),
+        Err(reason) => Some(FloorOutcome::Unavailable { reason }),
+    }
+}
+
+/// Why the existing tests cannot be checked: a file could not be recorded when the run
+/// started.
+const SNAPSHOT_INCOMPLETE: &str =
+    "the record of the files before the run is incomplete, so the tests cannot be compared";
+
 /// Parameters for [`enforce_post_turn_floors`].
 #[derive(Debug)]
 pub struct FloorCheck<'a> {
@@ -200,9 +261,15 @@ pub struct FloorCheck<'a> {
     pub tracked_test_files: &'a [String],
     pub base_tracked_snapshot: &'a [(String, Option<String>)],
     pub base_tracked_snapshot_incomplete: bool,
+    /// The files the run changed from its base commit to the worktree, committed edits
+    /// included, less what the person had changed before the run and the run left alone. The
+    /// new-test proof covers all of them, not only what this turn left uncommitted.
+    pub run_changes: &'a [String],
 }
 
 /// Enforces the shared worktree safety floors after any model turn (local engine-3 OR Brain).
+/// A turn that changed nothing gets only the existing-test guard (when it may edit): what an
+/// earlier step left edited still counts.
 ///
 /// `verify_new_tests_fail_on_base` is called ONLY when the turn mutated the worktree AND added
 /// new test markers relative to `base_ref`: it receives the list of changed test files with new
@@ -228,6 +295,14 @@ where
     };
 
     if !worktree_changed {
+        // An editing step that changed nothing still leaves the worktree as the last step did:
+        // an edit of an existing test that was refused, or that no floor saw, stands until it
+        // is put back (#1153). The comparison with the base runs again; it runs no tests.
+        if !check.read_only {
+            if let Some(refused) = existing_tests_outcome(check) {
+                return refused;
+            }
+        }
         return FloorOutcome::Clean {
             worktree_changed: false,
             changed_files: Vec::new(),
@@ -249,38 +324,20 @@ where
 
     // Floor 2: Existing-test guard (additive new tests + safe imports are allowed; modifying or
     // deleting pre-existing tracked tests or tracked helpers fails closed).
-    if !check.tracked_test_files.is_empty() {
-        match tracked_guard::find_base_tracked_edits(
-            check.git,
-            check.root,
-            check.base_ref,
-            check.base_tracked_snapshot,
-            check.base_tracked_snapshot_incomplete,
-            check.tracked_test_files,
-        ) {
-            Ok(edits) if !edits.is_empty() => {
-                let files: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
-                let detail = edits
-                    .iter()
-                    .map(tracked_guard::TrackedFileChange::summary)
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return FloorOutcome::ExistingTestsEdited { detail, files };
-            }
-            Ok(_) => {}
-            Err(why) => {
-                return FloorOutcome::Unavailable {
-                    reason: format!("could not inspect pre-existing tracked tests: {why}"),
-                };
-            }
-        }
+    if let Some(refused) = existing_tests_outcome(check) {
+        return refused;
     }
 
     // Floor 3: Unconditional new-tests-fail-on-base proof whenever new tests were added.
     // A change with zero new tests (docs, pure refactor) passes this proof; review judges
     // whether tests were needed.
-    let new_test_files =
-        files_with_added_tests(check.git, check.root, check.base_ref, &changed_since_start);
+    let mut proved = changed_since_start.clone();
+    for p in check.run_changes {
+        if !proved.contains(p) {
+            proved.push(p.clone());
+        }
+    }
+    let new_test_files = files_with_added_tests(check.git, check.root, check.base_ref, &proved);
     if !new_test_files.is_empty() {
         if let Some(prove) = verify_new_tests_fail_on_base {
             match prove(&new_test_files) {
@@ -411,6 +468,60 @@ mod tests {
         assert!(!cache.covers("fp-2", &["test".into()]));
     }
 
+    /// #1158 review 3: a record of the files before the run that could not be completed (a
+    /// file of the person's could not be read) never turns the check of the existing tests
+    /// off: a weakened test it does not hold cannot be told from the base, so the check cannot
+    /// run, and the step fails as `floor_unavailable`.
+    #[test]
+    fn an_incomplete_record_never_turns_the_existing_test_check_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = tamma_git::Git::system().unwrap();
+        let run = |args: &[&str]| {
+            let out = git.cmd(root).args(args).run().unwrap();
+            assert_eq!(out.code, Some(0), "git {args:?}");
+            out.text()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::create_dir_all(root.join("test")).unwrap();
+        let test = vec!["test/app.test.js".to_owned()];
+        std::fs::write(
+            root.join(&test[0]),
+            "test('add', () => {\n  expect(add(1, 2)).toBe(3);\n});\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        let base = run(&["rev-parse", "HEAD"]);
+        std::fs::write(root.join(&test[0]), "test('add', () => {});\n").unwrap();
+        let check = |incomplete: bool| FloorCheck {
+            git: Some(&git),
+            root,
+            base_ref: base.trim(),
+            dirty_before: &[],
+            before_fp: None,
+            after_fp: None,
+            read_only: false,
+            tracked_test_files: &test,
+            base_tracked_snapshot: &[],
+            base_tracked_snapshot_incomplete: incomplete,
+            run_changes: &[],
+        };
+        assert!(existing_tests_floor(&check(true)).is_err());
+        let complete = existing_tests_floor(&check(false)).unwrap();
+        assert_eq!(complete.map(|e| e.files), Some(test.clone()));
+        // #1158 re-check F4: nor when no test is listed, since the list may be what failed;
+        // a complete record with none listed has nothing to check.
+        let none_listed = |incomplete: bool| FloorCheck {
+            tracked_test_files: &[],
+            ..check(incomplete)
+        };
+        assert!(existing_tests_floor(&none_listed(true)).is_err());
+        assert!(existing_tests_floor(&none_listed(false)).unwrap().is_none());
+    }
+
     #[test]
     fn read_only_step_that_mutates_worktree_fails_floor() {
         let dir = tempfile::tempdir().unwrap();
@@ -425,6 +536,7 @@ mod tests {
                 read_only: true,
                 tracked_test_files: &[],
                 base_tracked_snapshot: &[],
+                run_changes: &[],
                 base_tracked_snapshot_incomplete: false,
             },
             None::<fn(&[String]) -> std::result::Result<bool, String>>,
@@ -469,6 +581,7 @@ mod tests {
                 read_only: false,
                 tracked_test_files: &[],
                 base_tracked_snapshot: &[],
+                run_changes: &[],
                 base_tracked_snapshot_incomplete: false,
             },
             Some(|_: &[String]| {
@@ -506,6 +619,7 @@ mod tests {
                 read_only: false,
                 tracked_test_files: &[],
                 base_tracked_snapshot: &[],
+                run_changes: &[],
                 base_tracked_snapshot_incomplete: false,
             },
             Some(|files: &[String]| {

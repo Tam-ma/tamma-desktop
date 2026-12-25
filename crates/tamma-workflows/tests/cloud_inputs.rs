@@ -82,6 +82,7 @@ fn step<'a>(role: &'a str, stage: &'a str, seq: u32) -> CloudStep<'a> {
         checks: None,
         reads_stages: &[],
         mutating: false,
+        pinned: None,
     }
 }
 
@@ -320,6 +321,7 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
             &CloudStep {
                 reads_stages: &reads,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply", 2)
             },
         )
@@ -344,6 +346,7 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
             &CloudStep {
                 reads_stages: &reads,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply", 4)
             },
         )
@@ -359,6 +362,7 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
             &CloudStep {
                 reads_stages: &missing_reads,
                 mutating: false,
+                pinned: None,
                 ..step("devops", "check", 5)
             },
         )
@@ -376,6 +380,7 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
             &CloudStep {
                 reads_stages: &missing_reads,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply_missing", 6)
             },
         )
@@ -396,6 +401,7 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
             &CloudStep {
                 reads_stages: &trunc_reads,
                 mutating: false,
+                pinned: None,
                 ..step("devops", "review_big", 8)
             },
         )
@@ -410,6 +416,7 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
             &CloudStep {
                 reads_stages: &trunc_reads,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply_big", 9)
             },
         )
@@ -434,6 +441,7 @@ fn reads_stages_forwards_researcher_output_to_devops_and_enforces_missing_and_tr
                 &CloudStep {
                     reads_stages: &bad,
                     mutating: false,
+                    pinned: None,
                     ..step("devops", "apply", 10)
                 },
             )
@@ -480,6 +488,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-2",
                 reads_stages: &reads_u,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply", 2)
             },
         )
@@ -497,6 +506,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-1",
                 reads_stages: &reads_legacy,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply", 2)
             },
         )
@@ -522,6 +532,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-1",
                 reads_stages: &reads_u,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply", 2)
             },
         )
@@ -534,6 +545,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "child-1",
                 reads_stages: &reads_u,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply", 2)
             },
         )
@@ -553,6 +565,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-1",
                 reads_stages: &reads_exact,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply_exact", 4)
             },
         )
@@ -583,6 +596,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-1",
                 reads_stages: &reads_utf8,
                 mutating: false,
+                pinned: None,
                 ..step("devops", "read_utf8", 6)
             },
         )
@@ -609,6 +623,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-1",
                 reads_stages: &ordered,
                 mutating: false,
+                pinned: None,
                 ..step("devops", "read_order", 9)
             },
         )
@@ -632,6 +647,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-1",
                 reads_stages: &reads_empty,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply_empty", 11)
             },
         )
@@ -666,6 +682,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-ev",
                 reads_stages: &reads_early,
                 mutating: true,
+                pinned: None,
                 ..step("devops", "apply_after_retries", 41)
             },
         )
@@ -694,6 +711,7 @@ fn reads_stages_isolates_runs_evicts_superseded_first_and_handles_boundaries_and
                 run_id: "run-ev",
                 reads_stages: &reads_early,
                 mutating: false,
+                pinned: None,
                 ..step("devops", "check_evicted", 99)
             },
         )

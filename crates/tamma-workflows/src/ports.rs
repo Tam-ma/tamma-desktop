@@ -120,6 +120,10 @@ pub const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
 /// Stable code: a step could not run because every account that may do it is out of usage.
 /// The run waits for a reset instead of failing.
 pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
+
+/// A stage's prompt is still downloading from the prompt store: the run waits for it
+/// ([`crate::prompt_wait`]), with no limit, and never runs on another prompt.
+pub const PROMPTS_DOWNLOADING: &str = "PROMPT.DOWNLOADING";
 /// Stable code: only a much weaker model is left for a step (every comparable account is out
 /// or excluded). The step stops and the person is asked; Tamma never runs it again by itself.
 pub const WEAKER_MODEL_ONLY: &str = tamma_providers::hub::WEAKER_MODEL_ONLY;
@@ -2901,8 +2905,16 @@ pub trait Forge: Send + Sync + Debug {
     /// True when this project's work lands through the remote (push and pull request) rather
     /// than a local merge into the user's checkout. Only then does a new checkout start from
     /// the fetched remote default branch.
-    fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
-        false
+    fn lands_remotely(&self, project_id: &str, repo: &std::path::Path) -> bool {
+        self.try_lands_remotely(project_id, repo).unwrap_or(false)
+    }
+    /// [`Self::lands_remotely`], with the error when that could not be read.
+    fn try_lands_remotely(
+        &self,
+        _project_id: &str,
+        _repo: &std::path::Path,
+    ) -> Result<bool, PortError> {
+        Ok(false)
     }
     /// Makes one stale-item edit, reading the pull request first: `{"changed": false}` when
     /// it already says what the edit would make it say (an edit is never made twice).
@@ -3028,8 +3040,12 @@ impl Forge for RecordingForge {
             .map(|(_, v)| v.clone())
     }
 
-    fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
-        self.remote.load(std::sync::atomic::Ordering::SeqCst)
+    fn try_lands_remotely(
+        &self,
+        _project_id: &str,
+        _repo: &std::path::Path,
+    ) -> Result<bool, PortError> {
+        Ok(self.remote.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     fn edit_stale(&self, req: &StaleEditRequest) -> Result<Value, PortError> {
@@ -3671,6 +3687,10 @@ impl HubChat {
     }
 }
 
+/// A string argument of a [`ScriptedChat`] tool call that stands for the id of the message
+/// the turn answers (a test cannot know it before the person's message is recorded).
+pub const TURN_MESSAGE_ID: &str = "$TURN_MESSAGE_ID";
+
 /// Deterministic test double: queued replies, then a fixed acknowledgement.
 #[derive(Debug, Default)]
 pub struct ScriptedChat {
@@ -3744,6 +3764,15 @@ impl ChatModel for ScriptedChat {
         );
         reply.provider_instance_id.get_or_insert(instance);
         reply.models.resolved.get_or_insert(model);
+        for call in &mut reply.tool_calls {
+            if let Some(args) = call.args.as_object_mut() {
+                for v in args.values_mut() {
+                    if v.as_str() == Some(TURN_MESSAGE_ID) {
+                        *v = Value::String(req.message_id.clone());
+                    }
+                }
+            }
+        }
         Ok(reply)
     }
 }

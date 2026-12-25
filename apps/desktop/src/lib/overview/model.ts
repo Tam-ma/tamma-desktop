@@ -10,6 +10,7 @@
  */
 import type { IconName } from "../components/primitives/Icon.svelte";
 import type { MessageKey } from "../i18n/catalog.en";
+import { flowWaitKey } from "../workflows/flow-wait";
 import { i18n, type Params } from "../i18n/i18n.svelte";
 import type {
   LawhDecision,
@@ -417,6 +418,8 @@ const MAX_PLANNED_TASK_STATIONS = 6;
 
 function runWaitingReason(run: WorkflowRunState, subs: readonly SubThread[], t: OverviewTranslator): string | undefined {
   if (run.failure?.message) return run.failure.message;
+  // Its `reason` is a code: the line said is the run line's, never the code.
+  if (run.status === "waiting" && run.waitingForFlow) return t(flowWaitKey(run.waitingForFlow));
   if (run.reason) return run.reason;
   if (run.codingStalled) return t("overview.reason.stalledAt", { stage: run.codingStalled.step ?? run.codingStalled.kind });
   // A run that waits on no one (tammad's word, `stageWaitsOnPerson`) needs no reason.

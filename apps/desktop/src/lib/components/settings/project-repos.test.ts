@@ -190,9 +190,9 @@ function openShop() {
 
 it.each([
   ["is not on this computer", () => OFF_REPLY, en["repos.scanOff"]],
-  ["was never downloaded", () => ({ ...OFF_REPLY, reason: "flows_not_fetched" }), en["repos.scanNotFetched"]],
-  ["is still downloading", () => ({ ...OFF_REPLY, reason: "flow_downloading" }), en["repos.scanDownloading"]],
   ["has a definition that did not load", refusedAsOff, en["repos.scanDisabled"]],
+  ["is turned off in the flow store", () => ({ ...OFF_REPLY, reason: "flow_turned_off", turned_off: "project.repos.discover" }), en["repos.scanTurnedOff"]],
+  ["starts flows that nest too deep", () => ({ ...OFF_REPLY, reason: "flow_too_deep", turned_off: null }), en["repos.scanTooDeep"]],
 ])("when the search flow %s, opening and Scan again say only that, never that nothing was found", async (_, discover, words) => {
   host({ project_repos_list: () => ({ repos: [] }), project_repos_discover: discover });
   openShop();
@@ -335,4 +335,60 @@ it("the discovery record reads a failed step from the answer's step counts", () 
   expect(repoSearchEnd(state, "p")).toBe("failed");
   recordRepoDiscovery(state, "p", { flow_id: "f", workflow_id: "wf", status: "completed", steps: { report: { outcome: "recorded" } } });
   expect(repoSearchEnd(state, "p")).toBe("done");
+});
+
+/** The answer of a search kept until its flow arrives: every start kept for the project. */
+const HELD_REPLY = { ...OFF_REPLY, reason: "flow_downloading", held: true, held_id: "held-2", held_ids: ["held-1", "held-2"] };
+
+let startedSeq = 10;
+/** A run's start, each its own event (a repeated event id is applied once). */
+function started(workflowId: string, definitionId: string) {
+  const seq = String(++startedSeq);
+  applyStoredEvents(daemon.state, [{ seq, type: "WORKFLOW.RUN.STARTED",
+    payload: { workflow_id: workflowId, definition_id: definitionId, project_id: "p", status: "running" },
+    tags: [{ key: "workflowId", value: workflowId }, { key: "projectId", value: "p" }],
+    event_id: `e${seq}`, correlation_id: "c", schema_version: 1, recorded_at: "2026-12-20T12:00:00Z" }], false, []);
+}
+
+it("a search kept until it arrives says so with Cancel, never that nothing was found; Cancel cancels each kept start", async () => {
+  const calls = host({ project_repos_list: () => ({ repos: [] }), project_repos_discover: () => HELD_REPLY, held_flow_start_cancel: () => ({ status: "cancelled" }) });
+  openShop();
+  render(ProjectRepos, { projectId: "p" });
+  expect(await screen.findByTestId("project-repos-held")).toHaveTextContent(en["repos.scanHeld"]);
+  await waitFor(() => expect(screen.queryByText(en["repos.loading"])).toBeNull());
+  expect(screen.queryByTestId("project-repos-empty")).toBeNull();
+  expect(screen.queryByTestId("project-repos-scan-off")).toBeNull();
+  await fireEvent.click(screen.getByTestId("project-repos-held-cancel"));
+  await waitFor(() => expect(screen.queryByTestId("project-repos-held")).toBeNull());
+  expect(calls.filter((op) => op.op === "held_flow_start_cancel")).toEqual([
+    { op: "held_flow_start_cancel", workflow_id: "held-1" },
+    { op: "held_flow_start_cancel", workflow_id: "held-2" },
+  ]);
+  expect(daemon.state.repoSearchHeld).toEqual({});
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("Cancel of a kept search that started or is gone meanwhile clears the line without an error", async () => {
+  const refused = (code: string) => () => { throw Object.assign(new Error("not kept"), { code }); };
+  let answer = refused("WORKFLOW.HELD_START.STARTED");
+  host({ project_repos_list: () => ({ repos: [] }), project_repos_discover: () => HELD_REPLY, held_flow_start_cancel: () => { const a = answer; answer = refused("WORKFLOW.HELD_START.GONE"); return a(); } });
+  openShop();
+  render(ProjectRepos, { projectId: "p" });
+  await fireEvent.click(await screen.findByTestId("project-repos-held-cancel"));
+  await waitFor(() => expect(screen.queryByTestId("project-repos-held")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("a kept search's line clears as soon as its run starts, and the search shows as going", async () => {
+  host({ project_repos_list: () => ({ repos: [] }), project_repos_discover: () => HELD_REPLY });
+  openShop();
+  render(ProjectRepos, { projectId: "p" });
+  await screen.findByTestId("project-repos-held");
+  // Another flow's run in the project changes nothing.
+  started("wf-other", "adl.plan");
+  expect(screen.getByTestId("project-repos-held")).toBeVisible();
+  started("wf-search", "project.repos.discover");
+  await waitFor(() => expect(screen.queryByTestId("project-repos-held")).toBeNull());
+  expect(await screen.findByTestId("project-repos-pending")).toHaveTextContent(en["repos.running"]);
+  expect(daemon.state.repoDiscovery["p"]).toEqual({ workflowId: "wf-search", status: "running", failed: false });
 });

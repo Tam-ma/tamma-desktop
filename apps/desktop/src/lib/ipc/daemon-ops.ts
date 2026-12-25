@@ -129,6 +129,7 @@ export type DaemonOp =
   // The Overview's status: runs `status-answer` and returns its sourced claims (never posts to the chat).
   | { op: "workflow_status_answer"; project_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
+  | { op: "workflow_cancel"; workflow_id: string }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
   | { op: "provider_turn_list" }
@@ -249,6 +250,7 @@ export type DaemonOp =
   | { op: "project_repos_add"; project_id: string; path: string }
   | { op: "project_repos_remove"; project_id: string; name: string }
   | { op: "project_repos_discover"; project_id: string; trigger: FlowTrigger }
+  | { op: "held_flow_start_cancel"; workflow_id: string }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
   | { op: "secret_hook_status" }

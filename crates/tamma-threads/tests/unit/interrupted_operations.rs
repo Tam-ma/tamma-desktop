@@ -42,6 +42,7 @@ fn seed_tester_prompts(threads: &Threads) {
         seq: Some(1),
         listed: 0,
         refused: Default::default(),
+        store_off: false,
     });
 }
 

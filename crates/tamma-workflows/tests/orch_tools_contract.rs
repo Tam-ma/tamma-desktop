@@ -168,6 +168,17 @@ fn schema_to_handler_parity_and_dead_mcp_invoke_removed() {
         }
     }
 
+    // A person's chat reply is passed on with workflow.answer's `person_message_id`: the
+    // closed schema names it.
+    let answer = tools
+        .iter()
+        .find(|t| t["name"] == "workflow.answer")
+        .expect("workflow.answer is advertised");
+    assert!(
+        answer["input_schema"]["properties"]["person_message_id"].is_object(),
+        "workflow.answer must advertise person_message_id"
+    );
+
     // 3. Every Story D15-7 tool in ORCH_TOOLS has exact handler-schema parity, catalogued v2
     //    action, uniform paging fields, no project_id arg, and closed refusal codes on bad input.
     assert_eq!(

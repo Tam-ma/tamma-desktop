@@ -77,6 +77,9 @@ pub struct ServerState {
     pub shutdown: CancellationToken,
     /// The readers of the projects' chat queues, waited for when the daemon stops.
     pub(crate) chat_queues: tokio_util::task::TaskTracker,
+    /// The kept store flow starts made when remote access opens, waited for when the daemon
+    /// stops.
+    pub(crate) kept_starts: tokio_util::task::TaskTracker,
     pub connections: AtomicUsize,
     /// Number of currently connected Desktop capability sessions.
     pub desktop_sessions: AtomicUsize,
@@ -107,6 +110,9 @@ pub struct ServerState {
     /// Hosted Lawh transport (seat-authenticated mirror on Tamma's Cloudflare); `None` when no
     /// hosted origin is configured, Lawh failed to open or the Tamma AI client is unavailable.
     pub lawh_hosted: Option<Arc<super::lawh_hosted::HostedSync>>,
+    /// Told when a connection this app uses comes back (a sign-in to Tamma AI, hosted Lawh
+    /// online again): the flow store is checked at once.
+    pub flow_store_connected: Arc<tokio::sync::Notify>,
     /// Lawh only for people signed in with a Tamma account (`DaemonConfig::lawh_sign_in_required`).
     pub lawh_sign_in_required: bool,
     /// Tamma Saqr secure remote access: pairing, devices, Noise sessions, offline envelopes,
@@ -200,6 +206,7 @@ impl ServerState {
             started: Instant::now(),
             shutdown,
             chat_queues: Default::default(),
+            kept_starts: Default::default(),
             connections: AtomicUsize::new(0),
             desktop_sessions: AtomicUsize::new(0),
             hello_timeout,
@@ -216,6 +223,7 @@ impl ServerState {
             threads: None,
             lawh: None,
             lawh_hosted: None,
+            flow_store_connected: Arc::new(tokio::sync::Notify::new()),
             lawh_sign_in_required: false,
             saqr: None,
             native: None,

@@ -246,9 +246,9 @@ describe("prompt library replies", () => {
     });
     render(PromptsPanel);
     const notes = await screen.findAllByTestId("prompt-fallback");
-    expect(notes.map((n) => n.getAttribute("data-reason"))).toEqual(["refused", "downloading"]);
+    // A prompt still downloading is waited for, never replaced: no reason this app knows.
+    expect(notes.map((n) => n.getAttribute("data-reason"))).toEqual(["refused"]);
     expect(notes[0]).toHaveTextContent("Using the general prompt for this role: this version of Tamma couldn't use");
-    expect(notes[1]).toHaveTextContent("hasn't downloaded yet");
     // A prompt that answers itself has no such note.
     const rows = screen.getAllByTestId("prompt-row");
     const own = rows.find((r) => r.getAttribute("data-prompt") === "release_engineer/review-release");

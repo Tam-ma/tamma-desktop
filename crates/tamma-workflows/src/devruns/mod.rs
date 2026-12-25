@@ -29,6 +29,7 @@ pub mod file_issue;
 pub mod flow_backend;
 pub mod missing_tool;
 pub mod receipt;
+pub mod refusal_check;
 pub mod review_loop;
 pub mod runner_report;
 pub mod shell;
@@ -47,6 +48,107 @@ pub use driver::{
     MAX_INTERRUPTED_TURNS,
 };
 pub use receipt::{DocKind, DocSummary, StepReceipt};
+
+/// The error a new debug or coding run gets when the flow store turned its local flow off
+/// (an explicit `"enabled": false` on `adl.debug` or `adl.coding`). No built-in run takes its
+/// place: off means off. No store entry, or a broken one, still runs the built-in path.
+pub const FLOW_TURNED_OFF: &str = "DEVRUN.FLOW.TURNED_OFF";
+/// The gate a work run waits on while the flow its next debug or coding run needs is turned
+/// off: its request is kept, and it goes on by itself once the flow is on again.
+pub const FLOW_OFF_GATE: &str = "flow_off";
+/// Why work already waiting on [`FLOW_OFF_GATE`] stays waiting: a flow store is in use but no
+/// index of it could be read (none saved, a damaged one, one signed by a key this app no longer
+/// trusts, an address it cannot use), so whether the flow is on again is not known. It fails
+/// closed: the work goes on once an index loads, which Tamma keeps trying on its own.
+pub const FLOW_STORE_UNREADABLE: &str = "flow_store_unreadable";
+/// Why work already waiting on [`FLOW_OFF_GATE`] stays waiting: the flow store address this
+/// Tamma was started with cannot be used, so the store is never asked. Nothing retries: the
+/// work goes on once Tamma starts with a usable address, or the person cancels it.
+pub const FLOW_STORE_ADDRESS_UNUSABLE: &str = "flow_store_address_unusable";
+/// Why work already waiting on [`FLOW_OFF_GATE`] stays waiting: Tamma could not set up its
+/// connection to the flow store in this session, so the store is never asked. The work goes on
+/// once a restart sets it up, or the person cancels it.
+pub const FLOW_STORE_CLIENT_UNUSABLE: &str = "flow_store_client_unusable";
+
+/// What keeps a new run of a kind from starting ([`flow_off`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlowOff {
+    /// The flow of its tree that is off, or whose switch cannot be read.
+    pub flow_id: String,
+    /// [`crate::shared_flows::TURNED_OFF`], or [`crate::shared_flows::SWITCH_UNREADABLE`].
+    pub reason: &'static str,
+}
+
+/// What keeps a new `kind` run on this computer from starting: the first flow of its tree the
+/// flow store turned off, as a shared flow's start walks `requires.flows`, or whose switch is
+/// there but not a boolean (it cannot be read: held as off, fail closed). A coding run hands
+/// off to debug, so debug is in coding's tree. A tree nested too deep to start
+/// ([`crate::shared_flows::Refusal::TooDeep`]) is held as off too, named by the flow whose
+/// start it refuses: no new run starts on a tree that could not run. `None` when the whole
+/// tree is on.
+pub(crate) fn flow_off(flows: &crate::shared_flows::Loaded, kind: Kind) -> Option<FlowOff> {
+    let tree: &[Kind] = match kind {
+        Kind::Coding => &[Kind::Coding, Kind::Debug],
+        Kind::Debug => &[Kind::Debug],
+    };
+    tree.iter().find_map(|k| {
+        let id = k.local_workflow_id();
+        if flows.switch_unreadable.contains(id) {
+            return Some(FlowOff {
+                flow_id: id.to_owned(),
+                reason: crate::shared_flows::SWITCH_UNREADABLE,
+            });
+        }
+        flows.start_refused(id).map(|refused| FlowOff {
+            flow_id: match refused {
+                crate::shared_flows::Refusal::TurnedOff(off) => off,
+                crate::shared_flows::Refusal::TooDeep => id.to_owned(),
+            },
+            reason: crate::shared_flows::TURNED_OFF,
+        })
+    })
+}
+
+/// [`FLOW_TURNED_OFF`] for a new `kind` run held back by `off` (named in the error's data as
+/// `flow_id`, which the work run's wait records, with the kind as `run` and why as `reason`).
+pub(crate) fn flow_turned_off(kind: Kind, off: &FlowOff) -> crate::WorkflowError {
+    let unreadable = off.reason == crate::shared_flows::SWITCH_UNREADABLE;
+    crate::WorkflowError::new(
+        tamma_core::ErrorCode::Conflict,
+        match (kind, unreadable) {
+            (Kind::Debug, false) => {
+                "Debugging is switched off in Tamma's flow store at the moment."
+            }
+            (Kind::Coding, false) => "Coding is switched off in Tamma's flow store at the moment.",
+            (Kind::Debug, true) => {
+                "Tamma can't read whether debugging is switched on in its flow store at the moment."
+            }
+            (Kind::Coding, true) => {
+                "Tamma can't read whether coding is switched on in its flow store at the moment."
+            }
+        },
+    )
+    .with_data(
+        serde_json::json!({"code": FLOW_TURNED_OFF, "flow_id": off.flow_id,
+                                  "run": kind.as_str(), "reason": off.reason}),
+    )
+}
+
+/// The refusal a [`flow_turned_off`] error carries: the kind of run it held back, and what held
+/// it, as it was when the start was refused (never looked up again).
+pub(crate) fn refusal_of(e: &crate::WorkflowError) -> Option<(Kind, FlowOff)> {
+    if e.stable_code() != Some(FLOW_TURNED_OFF) {
+        return None;
+    }
+    let data = e.data.as_ref()?;
+    let kind = Kind::parse(data["run"].as_str()?)?;
+    let flow_id = data["flow_id"].as_str()?.to_owned();
+    let reason = match data["reason"].as_str() {
+        Some(crate::shared_flows::SWITCH_UNREADABLE) => crate::shared_flows::SWITCH_UNREADABLE,
+        _ => crate::shared_flows::TURNED_OFF,
+    };
+    Some((kind, FlowOff { flow_id, reason }))
+}
 
 /// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks
 /// the same list, and `tests/shell_contract.rs` keeps both equal to the waits' own choices.

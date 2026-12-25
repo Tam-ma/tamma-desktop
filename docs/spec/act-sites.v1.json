@@ -643,6 +643,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-brain-client/src/driver/engine8.rs",
+      "function": "read_reply",
+      "kind": "durable_state",
+      "site": "o = exec.execute(&repair, call);"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-brain-client/src/github.rs",
       "function": "valid_install_url",
       "kind": "network",
@@ -6498,6 +6506,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "held_flow_starts",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_1",
       "kind": "durable_state",
       "site": "Ok(tx.execute_batch(MIGRATION_1)?)"
@@ -9238,6 +9254,36 @@
     },
     {
       "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/prompt_wait.rs",
+      "function": "cancel_held_start",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM held_flow_starts WHERE held_id = ?1\", [id])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/prompt_wait.rs",
+      "function": "end_held",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM held_flow_starts WHERE held_id = ?1\", [id])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/prompt_wait.rs",
+      "function": "hold_shared_flow_start",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/repo_files.rs",
       "function": "land",
@@ -10335,6 +10381,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tammad/src/main.rs",
+      "function": "run_store_smoke",
+      "kind": "fs_write",
+      "site": "let root = match std::fs::create_dir_all(&home)"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tammad/src/mcp_servers.rs",
       "function": "save",
       "kind": "fs_write",
@@ -10579,6 +10633,22 @@
       "function": "truncate_log",
       "kind": "fs_write",
       "site": "let file = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/store_smoke.rs",
+      "function": "make_repo",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir).map_err(|e| Failure::new(\"repo.create\", e.kind().to_string()))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/store_smoke.rs",
+      "function": "make_repo",
+      "kind": "fs_write",
+      "site": "std::fs::write(dir.join(\"README.md\"), \"# Smoke\\n\")"
     }
   ],
   "version": 2

@@ -201,6 +201,21 @@ pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevR
     Ok(rows)
 }
 
+/// The local facts of every coding run a work run started, oldest first, ended ones included.
+pub(crate) fn facts_of_work(conn: &Connection, work_id: &str) -> Result<Vec<Facts>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.facts FROM dev_run_data d
+         JOIN dev_runs r ON r.run_id = d.run_id
+         WHERE r.work_workflow_id = ?1
+         ORDER BY r.started_at_ms, r.rowid",
+    )?;
+    let facts = stmt
+        .query_map([work_id], |r| r.get::<_, String>(0))?
+        .map(|raw| raw.map(|raw| facts_from_json(&raw)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(facts)
+}
+
 /// The run a work run's stage started for one attempt (`work_stage` names the stage and the
 /// attempt), if it started one: a retry after a crash reuses it instead of starting another.
 pub(crate) fn for_work_stage(
@@ -600,6 +615,12 @@ pub struct Facts {
     /// manifest would count the dependencies green rightly adds as an edit to the tests.
     #[serde(default)]
     pub guarded_test_files: Vec<String>,
+    /// `guarded_test_files` as red recorded them (`red_guarded_files` in the driver): green
+    /// adds the tracked test files and helpers it changed to this list, never to the files it
+    /// had, so a change reverted leaves the guarded files as red's again. Empty for a run
+    /// recorded before it was kept: green then adds to the files it has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_guarded_files: Vec<String>,
     /// Pre-existing git-tracked test files captured at `red`, kept distinct from newly written
     /// `red_files` so the tracked-test guard can enforce requirement citations and anti-weakening
     /// checks specifically on pre-existing tracked tests.
@@ -648,6 +669,18 @@ pub struct Facts {
     /// the decision on it (see [`RedEditChanges`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_edit_changes: Option<RedEditChanges>,
+    /// The guarded files the last step's edit of the red tests changed, as the files themselves
+    /// show it against red's record (Tam-ma/tamma#875): what the refusal names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_edit_differences: Vec<super::refusal_check::FileDifference>,
+    /// Refusals Tamma's check of the files did not confirm: Tamma's own faults, with names and
+    /// hashes only, each recorded once as `DEVRUN.REFUSAL.UNCONFIRMED`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusal_faults: Vec<RefusalFault>,
+    /// This step's edit the hashes show and the files do not (Tam-ma/tamma#875), for the step's
+    /// receipt: its own hash and what the local policy judges it by. Never kept.
+    #[serde(skip)]
+    pub unconfirmed_red_edit: Option<UnconfirmedRedHash>,
     /// Every test-contract change approved by `red_review` on this run, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_red_changes: Vec<ApprovedRedChange>,
@@ -670,6 +703,15 @@ pub struct Facts {
     /// cached in `tracked_test_files` for this run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_discovery_done: bool,
+    /// True once the run has recorded what was there before it: `dirty_before` and the snapshot
+    /// of those files, next to `base_oid`. Taken when the run starts (#1153); a run an earlier
+    /// version started has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_run_recorded: bool,
+    /// Where the copy of each file the last refusal put back is kept (`<file>: git cat-file -p
+    /// <id>`, or a link's target): the whole list, which the step's note may count instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub put_back_copies: Vec<String>,
     /// Transient escalation reason when a changed existing tracked test cannot be verified
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]
@@ -855,11 +897,52 @@ pub struct RedEditChanges {
     pub text: String,
 }
 
+/// A step's red-test hash the files did not confirm (see `Facts::unconfirmed_red_edit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfirmedRedHash {
+    /// The hash the step's files gave.
+    pub step_sha256: String,
+    /// What the receipt says of it.
+    pub fact: super::receipt::UnconfirmedRedEdit,
+}
+
+/// A refusal Tamma's check of the files did not confirm (Tam-ma/tamma#875): the hash a step's
+/// files gave differed from the one the run is held to, and no file differed from red's record.
+/// Names and hashes only, never content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusalFault {
+    pub step_seq: u32,
+    pub stage: String,
+    /// The refusal that did not stand (`red_tests_edited`).
+    pub check: String,
+    /// The hash the run is held to.
+    pub held_sha256: String,
+    /// The hash the step's files gave.
+    pub step_sha256: String,
+    /// The guarded files the two lists disagree on: in red's record and not guarded now, or
+    /// guarded now and not in red's record.
+    pub files: Vec<String>,
+    /// Whether its event was recorded.
+    #[serde(default)]
+    pub recorded: bool,
+}
+
+impl RefusalFault {
+    /// Faults kept per run (the oldest go first; each was recorded when it went). A storage
+    /// floor that bounds the stored facts. No step is judged by this list, so dropping an old
+    /// fault changes no outcome; a pair of hashes dropped and met again is recorded again.
+    pub const MAX_KEPT: usize = 20;
+}
+
 /// The guarded test files at one red hash: each file's git blob (`None`: the file was missing).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedSnapshot {
     pub sha256: String,
     pub files: Vec<(String, Option<String>)>,
+    /// The guarded paths left out of `files` because a symlink stood there (it is guarded on
+    /// its own). `None`: kept before Tamma recorded them, so which were left out is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlinks: Option<Vec<String>>,
 }
 
 impl RedSnapshot {

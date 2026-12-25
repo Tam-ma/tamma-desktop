@@ -1,0 +1,237 @@
+name: Live store smoke
+
+# Runs `tammad store-smoke` against the live flow store (flows.tamma.dev, production): every
+# prompt and flow meant for that version must be taken, and a planning run's first prompted turn
+# must get the store's prompt. v0.1.70 refused all of the store's prompts and nothing before the
+# release had started the app against the store.
+#
+# Called only: by release.yml (`packaged`, the release's own archives; `publish-release` waits
+# for it) and by live-store-smoke-daily.yml (the schedule, by hand and on pull requests, which
+# also reports a failing daily run). Its one job reads the repository and nothing else, so a
+# caller that grants `contents: read` can call it.
+#
+# Each leg is a platform and a source of `tammad`:
+# - `packaged`: the caller's cli-<platform> archives.
+# - `build`: built from the ref the caller runs on.
+# - `released`: the newest GitHub release (tag v<major>.<minor>.<patch>), its signed Desktop
+#   bundle checked as the updater checks it (scripts/verify-update-signature.py, libsodium
+#   through PyNaCl pinned by hash, and the signed version must be the tag's), and the `tammad`
+#   inside it: what people already have. A release older than the first with `store-smoke`
+#   (0.1.71) is skipped with a notice; the flows side covers those versions.
+#
+# Store-side, Tam-ma/flows runs the latest released `tammad store-smoke` against staging before
+# promoting to production (TAMMA_FLOWS_URL names staging there; this file never sets it).
+#
+# macOS x64 is packaged by release.yml but not smoked here: no Intel runner is used.
+
+on:
+  workflow_call:
+    inputs:
+      release-artifacts:
+        description: "Use the caller's packaged cli-<platform> archives instead of building"
+        type: boolean
+        default: false
+      sources:
+        description: 'The sources of tammad to smoke without release-artifacts, as JSON: ["build"] or ["build", "released"]'
+        type: string
+        default: '["build"]'
+
+permissions: {}
+
+env:
+  # The first release whose tammad has `store-smoke`.
+  FIRST_SMOKE_VERSION: "0.1.71"
+
+jobs:
+  smoke:
+    name: Live store smoke (${{ matrix.platform }}, ${{ matrix.source }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-arm64, linux-x64, windows-x64]
+        source: ${{ fromJSON(inputs.release-artifacts && '["packaged"]' || inputs.sources) }}
+        include:
+          - platform: macos-arm64
+            os: macos-latest
+            archive: tamma-cli-macos-arm64.tar.gz
+            bundle: TammaDesktop-macos-arm64.app.tar.gz
+          - platform: linux-x64
+            os: ubuntu-latest
+            archive: tamma-cli-linux-x64.tar.gz
+            bundle: TammaDesktop-linux-x64.AppImage
+          - platform: windows-x64
+            os: windows-latest
+            archive: tamma-cli-windows-x64.zip
+            bundle: TammaDesktop-windows-x64-setup.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      SOURCE: ${{ matrix.source }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: matrix.source != 'packaged'
+        with:
+          persist-credentials: false
+
+      # One Python on every runner (Git Bash's `python3` on Windows can be the Store stub).
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # PyNaCl (libsodium) pinned by every file's sha256, wheels only; then the check against
+      # v0.1.70's real signed installer (its digest and .sig).
+      - name: Install and test the updater signature check and the release picker
+        if: matrix.source != 'packaged'
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
+            -r scripts/requirements/verify-update-signature.txt
+          python -I scripts/test-verify-update-signature.py
+          python -I scripts/test-pick-release-tag.py
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: matrix.source == 'build'
+        with:
+          toolchain: stable
+
+      - name: Build tammad
+        if: matrix.source == 'build'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p tammad
+          exe=tammad; [ "$RUNNER_OS" = Windows ] && exe=tammad.exe
+          echo "TAMMAD_BIN=$PWD/target/release/$exe" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: matrix.source == 'packaged'
+        with:
+          name: cli-${{ matrix.platform }}
+          path: cli
+
+      - name: Unpack the packaged tammad
+        if: matrix.source == 'packaged'
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          mkdir -p cli/bin
+          case "$ARCHIVE" in
+            *.zip) 7z x -y -ocli/bin "cli/$ARCHIVE" >/dev/null; exe=tammad.exe ;;
+            *) tar -C cli/bin -xzf "cli/$ARCHIVE"; exe=tammad ;;
+          esac
+          echo "TAMMAD_BIN=$PWD/cli/bin/$exe" >> "$GITHUB_ENV"
+
+      # The latest release's signed bundle, checked as the updater checks it, and its tammad.
+      - name: Download the latest release's tammad
+        id: released
+        if: matrix.source == 'released'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          set -euo pipefail
+          # The newest app release (scripts/pick-release-tag.py): `run <tag>` or `skip <tag>`;
+          # anything else, a crash included, fails this step.
+          mkdir -p released/out
+          gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 200 --json tagName --jq '.[].tagName' > released/tags.txt
+          if ! picked=$(python -I scripts/pick-release-tag.py "$FIRST_SMOKE_VERSION" released/tags.txt); then
+            echo "::error::Picking the newest release failed; see the line above."
+            exit 1
+          fi
+          # Exactly one line: a stray \r (or anything else) is no answer.
+          if [[ ! "$picked" =~ ^(run|skip)\ (v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::The release picker gave no answer."
+            exit 1
+          fi
+          verdict=${BASH_REMATCH[1]}
+          tag=${BASH_REMATCH[2]}
+          case "$verdict" in
+            run) ;;
+            skip)
+              echo "::notice::The newest release $tag is older than $FIRST_SMOKE_VERSION, the first whose tammad has store-smoke: the released-app leg is skipped. The flows side covers older versions."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              mkdir -p smoke-log
+              echo "{\"platform\":\"$PLATFORM\",\"source\":\"$SOURCE\",\"status\":\"skipped\",\"release\":\"$tag\"}" > smoke-log/result.json
+              exit 0 ;;
+          esac
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -D released -p "$BUNDLE" -p "$BUNDLE.sig"
+          python -I scripts/verify-update-signature.py --expect-version "$tag" \
+            "released/$BUNDLE" "released/$BUNDLE.sig"
+          case "$BUNDLE" in
+            *.app.tar.gz) tar -C released/out -xzf "released/$BUNDLE"
+                          bin=$(find released/out -path '*Contents/MacOS/tammad' -type f) ;;
+            *.AppImage) chmod +x "released/$BUNDLE"
+                        (cd released/out && "../$BUNDLE" --appimage-extract >/dev/null)
+                        bin=$(find released/out/squashfs-root -name tammad -type f) ;;
+            *.exe) 7z x -y -oreleased/out "released/$BUNDLE" >/dev/null
+                   bin=$(find released/out -iname tammad.exe -type f) ;;
+          esac
+          found=$(printf '%s\n' "$bin" | grep -c . || true)
+          if [ "$found" -ne 1 ]; then
+            echo "::error::Expected exactly one tammad in $BUNDLE, found $found."
+            exit 1
+          fi
+          chmod +x "$bin"
+          echo "TAMMAD_BIN=$PWD/$bin" >> "$GITHUB_ENV"
+          echo "release=$tag" >> "$GITHUB_OUTPUT"
+
+      # A new home made now; the built-in store address and keys (no TAMMA_FLOWS_URL). Only
+      # variable names and codes are printed: CI logs are public.
+      - name: Run tammad store-smoke
+        if: steps.released.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          unset TAMMA_FLOWS_URL
+          home="$(mktemp -d)"
+          echo "SMOKE_HOME=$home" >> "$GITHUB_ENV"
+          # The Windows tammad takes a Windows path, not Git Bash's.
+          if [ "$RUNNER_OS" = Windows ]; then TAMMA_HOME="$(cygpath -w "$home")"; else TAMMA_HOME="$home"; fi
+          export TAMMA_HOME
+          mkdir -p smoke-log
+          "$TAMMAD_BIN" --version
+          "$TAMMAD_BIN" store-smoke --turn-timeout 120 2>&1 | tee smoke-log/store-smoke.txt
+
+      - name: Record the result and the daemon log
+        if: always() && steps.released.outputs.skip != 'true'
+        env:
+          OUTCOME: ${{ job.status }}
+          RELEASE: ${{ steps.released.outputs.release }}
+        run: |
+          set -euo pipefail
+          mkdir -p smoke-log
+          if [ -n "${SMOKE_HOME:-}" ] && [ -d "$SMOKE_HOME/logs" ]; then
+            cp -R "$SMOKE_HOME/logs" smoke-log/daemon-logs
+          fi
+          # The gate's last line holds its codes; nothing else of the output goes in.
+          python -I - "$PLATFORM" "$SOURCE" "$OUTCOME" "$RELEASE" > smoke-log/result.json <<'PY'
+          import json, sys
+          platform, source, outcome, release = sys.argv[1:5]
+          last = {}
+          try:
+              for line in open("smoke-log/store-smoke.txt", encoding="utf-8", errors="replace"):
+                  if line.startswith("{"):
+                      last = json.loads(line)
+          except (OSError, ValueError):
+              pass
+          print(json.dumps({
+              "platform": platform, "source": source, "release": release or None,
+              "status": last.get("status") or ("passed" if outcome == "success" else "failed"),
+              "failures": last.get("failures", []), "refusals": last.get("refusals", {}),
+              "turned_off": last.get("turned_off", []),
+          }))
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: live-store-smoke-${{ matrix.platform }}-${{ matrix.source }}
+          path: smoke-log
+          if-no-files-found: warn
+          retention-days: 14

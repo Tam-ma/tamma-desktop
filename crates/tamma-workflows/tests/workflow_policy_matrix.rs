@@ -139,6 +139,20 @@ fn a_failed_stage_receipt_is_consumed_once_even_when_it_retries_the_same_stage()
                 // No evidence is attached, even when the producer reports success.
                 let receipt = StepReceipt::with_status(status);
                 let next = backend.next_step(&token, 1, stage, &receipt, 0).unwrap();
+                // A coding step that reported it is blocked is asked about at once (tamma
+                // #873), never run again first; the receipt is still consumed once.
+                if kind == Kind::Coding && status == Status::Blocked {
+                    assert!(
+                        matches!(&next.decision, DevDecision::Await(w) if w.reason_code.as_deref() == Some(debug::REPEATING)),
+                        "{kind:?} {stage} {status:?}"
+                    );
+                    let duplicate = backend
+                        .next_step(&next.token, 1, stage, &receipt, 0)
+                        .unwrap();
+                    assert!(duplicate.stale);
+                    assert_eq!(duplicate.decision, next.decision);
+                    continue;
+                }
                 let expected = match status {
                     Status::Failed | Status::NeedsRevision => match (kind, stage) {
                         (
