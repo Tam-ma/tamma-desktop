@@ -17,7 +17,10 @@ The first version left the field out again when the gateway's header went away b
 server's document forbids that: a gateway knows a repeated receipt by its whole content, so a changed
 one is refused. The choice is now made once, when the receipt is built, and kept with it. Only a `400`
 that names the field changes a receipt, once. When the first receipt had been taken and its answer
-lost, that receipt is tried again for 15 minutes; then the run goes on on this computer.
+lost, that receipt is tried again every 5 minutes for 15 minutes, or until the server says the run
+has moved on. Then the work waits for the person, who can continue or cancel. A first version moved
+the run to this computer instead. That was taken out: a run does not change where its flow comes
+from unless the person chooses it.
 
 When Tamma AI gives the same wait back after an automatic answer, it is the person's: one chat
 message, never held for the Orchestrator again, across a restart too.
@@ -37,4 +40,5 @@ message, never held for the Orchestrator again, across a restart too.
 - Letting a test server hand out the same token for ever: it hides a client that keeps an old one.
 
 ## Open
-- Nothing here has run against the real gateway; the server side is not live yet.
+- Nothing here has run against the real gateway. It takes the field, but the cells still run engine
+  24, so the field has no effect yet.

@@ -1117,7 +1117,7 @@ fn waiting_on(wf: &WorkflowRow, tasks: bool, coding: Option<&Value>) -> Option<&
     let coding_asks = coding.is_some_and(|c| {
         c["waiting_for_person"] == true || c["pending_approvals"].as_u64().unwrap_or(0) > 0
     });
-    if tasks || coding_asks {
+    if tasks || coding_asks || paused_for_person(wf) {
         Some("person")
     } else if coding.is_some_and(|c| c["stalled"] == true) {
         Some("stalled")
@@ -2584,6 +2584,9 @@ fn limits_wait_message(
     }
 }
 
+/// The gate, and the escalation key, of [`Workflows::pause_for_person`].
+const HELD_FOR_PERSON: &str = "requirements_held";
+
 /// The run waits out the delay Tamma set after a requirements step kept failing.
 fn paused_after_stage_failures(wf: &WorkflowRow) -> bool {
     wf.status == "waiting"
@@ -2591,6 +2594,16 @@ fn paused_after_stage_failures(wf: &WorkflowRow) -> bool {
             .escalation
             .as_ref()
             .is_some_and(|e| e["cloud_backoff"]["reason"] == "stage_failures")
+}
+
+/// The run waits for the person to try its requirements step again or cancel
+/// ([`Workflows::pause_for_person`]).
+fn paused_for_person(wf: &WorkflowRow) -> bool {
+    wf.status == "waiting"
+        && wf
+            .escalation
+            .as_ref()
+            .is_some_and(|e| e.get(HELD_FOR_PERSON).is_some())
 }
 
 /// Tamma stopped or paused this run by itself: no account could run it, a requirements step
@@ -3738,7 +3751,7 @@ impl Workflows {
             // again too (below, before the drive).
             let stopped_by_tamma = stopped_by_tamma(&wf);
             match wf.status.as_str() {
-                "waiting" if paused_after_stage_failures(&wf) => {
+                "waiting" if paused_after_stage_failures(&wf) || paused_for_person(&wf) => {
                     let changed = tx.execute(
                         "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1 AND generation = ?3 AND status = 'waiting'",
                         params![wf.workflow_id, now, wf.generation],
@@ -4694,6 +4707,22 @@ impl Workflows {
         retry_after_ms: i64,
         text: &str,
     ) -> Result<bool> {
+        self.park(
+            wf,
+            "cloud_backoff",
+            json!({"retry_after_ms": retry_after_ms, "reason": "stage_failures"}),
+            text,
+        )
+    }
+
+    /// Lets a running `wf` wait for the person, with no retry of its own: Continue tries its
+    /// step again, Cancel ends it. Said and refused as [`Self::pause_for_retry`] is.
+    pub(crate) fn pause_for_person(&self, wf: &WorkflowRow, text: &str) -> Result<bool> {
+        self.park(wf, HELD_FOR_PERSON, json!({"waiting_on": "person"}), text)
+    }
+
+    /// Lets `wf` wait at `gate`, kept as its escalation's key, with what `about` says of it.
+    fn park(&self, wf: &WorkflowRow, gate: &str, about: Value, text: &str) -> Result<bool> {
         let now = self.now();
         let stage_id = wf
             .graph
@@ -4705,36 +4734,36 @@ impl Workflows {
             // escalation): it is parked the same. A run waiting on anything else (an account
             // limit, a question) keeps that wait: it is never overwritten here.
             let waits_on_other = cur.status == "waiting"
-                && cur
-                    .escalation
-                    .as_ref()
-                    .is_some_and(|e| e.get("cloud_backoff").is_none());
+                && cur.escalation.as_ref().is_some_and(|e| {
+                    e.get("cloud_backoff").is_none() && e.get(HELD_FOR_PERSON).is_none()
+                });
             if cur.generation != wf.generation
                 || !matches!(cur.status.as_str(), "running" | "waiting")
                 || waits_on_other
             {
                 return Ok(false);
             }
-            let backoff = json!({"cloud_backoff": {
-                "stage_id": stage_id, "retry_after_ms": retry_after_ms,
-                "generation": wf.generation, "reason": "stage_failures",
-            }});
+            let mut held = about.clone();
+            held["stage_id"] = json!(stage_id);
+            held["generation"] = json!(wf.generation);
+            let mut said = about.clone();
+            said["stage_id"] = json!(stage_id);
+            said["gate"] = json!(gate);
+            said["message"] = json!(text);
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
                  WHERE workflow_id = ?1 AND status IN ('running', 'waiting') AND generation = ?4",
-                params![wf.workflow_id, backoff.to_string(), now, wf.generation],
+                params![
+                    wf.workflow_id,
+                    json!({ gate: held }).to_string(),
+                    now,
+                    wf.generation
+                ],
             )?;
             if changed == 0 {
                 return Ok(false);
             }
-            wf_event(
-                tx,
-                "WORKFLOW.RUN.WAITING",
-                wf,
-                "waiting",
-                json!({"stage_id": stage_id, "gate": "cloud_backoff", "reason": "stage_failures",
-                    "retry_after_ms": retry_after_ms, "message": text}),
-            )?;
+            wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", said)?;
             if let Some(stage) = wf.graph.get(wf.stage_index) {
                 sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
             }

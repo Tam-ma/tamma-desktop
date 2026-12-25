@@ -886,10 +886,10 @@ const CHANGES_SCOPE: &str = "requirements.changes";
 /// receipt as first built and whether its answer was lost (see
 /// [`Workflows::settled_by_trouble`]).
 const SETTLED_BY_SCOPE: &str = "requirements.settled-by";
-/// How long the gateway keeps a step's answer for the same receipt. Counted from the refusal,
-/// which is never before the receipt was first sent.
+/// How long the gateway keeps a step's answer for the same receipt, and Tamma tries to fetch it by
+/// itself. Counted from the refusal, which is never before the receipt was first sent.
 const LOST_ANSWER_MS: i64 = 15 * 60 * 1000;
-const LOST_ANSWER_NOTE: &str = "Tamma AI's answer to a requirements step was lost, so Tamma goes on with the requirements on this computer. Your answers are kept.";
+const LOST_ANSWER_NOTE: &str = "Tamma AI has this requirements step, but Tamma can't fetch its answer. Your answers are kept, and this work waits for you: press Continue to try again, or cancel it.";
 /// How many times a run's approval was answered with its late messages (see
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
@@ -1184,8 +1184,7 @@ pub(crate) fn approved_requirements(
         });
     }
     // Only the person's own answer settles a point, and only a point that is the question
-    // itself. A point the writer linked to an answered question (`restates`) was written as
-    // Tamma's assumption, never left open (`stages::read_write`). What Tamma chose for a
+    // itself. What Tamma chose for a
     // question it was asked is its assumption (#1113), and a round with no `by` settles nothing. The person's chat message
     // passed on settles no point (`passed_on`), whatever the round asked: the open-points card
     // asks again. A reply to the whole round answers its question only when the round asked
@@ -1590,8 +1589,10 @@ impl Workflows {
     /// with one exception: a gateway rolled back since refuses the field and has recorded
     /// nothing, so the receipt goes once more without it, and stays so. Refused as another
     /// receipt than the one it took, the first one had arrived and its answer was lost: only
-    /// that one, unchanged, still gets the answer, for [`LOST_ANSWER_MS`]. After that the run
-    /// goes on here, so it never hangs on an answer nobody can get.
+    /// that one, unchanged, still gets the answer, for [`LOST_ANSWER_MS`]. After that, or once
+    /// the server says the run has moved on (its new token came only with the lost answer), the
+    /// work waits for the person, who can try again or cancel. The run stays Tamma AI's: where
+    /// its flow comes from is never changed here.
     fn settled_by_trouble(
         &self,
         run_id: &str,
@@ -1616,53 +1617,26 @@ impl Workflows {
             return Ok(SettledByTrouble::Again);
         };
         let lost = kept["lost"] == true;
-        let taken = matches!(code, super::OTHER_RECEIPT_TAKEN | "TAMMA_AI.STALE_STEP");
+        let moved_on = code == "TAMMA_AI.STALE_STEP";
+        let taken = moved_on || code == super::OTHER_RECEIPT_TAKEN;
         // Nothing says the receipt without the field was not taken: it is sent again as it is.
         if !lost && !taken && code != "TAMMA_AI.UNAUTHORIZED" {
             return Ok(SettledByTrouble::Other);
         }
-        let token = row.bookmark_token.clone().unwrap_or_default();
-        let since = kept["refusedAtMs"].as_i64().unwrap_or_default();
-        if self.now_ms().saturating_sub(since) >= LOST_ANSWER_MS {
-            self.requirements_apply(
-                run_id,
-                Advance {
-                    token: token.clone(),
-                    decision: ReqDecision::Halt {
-                        code: "answer_lost".into(),
-                        message: LOST_ANSWER_NOTE.into(),
-                    },
-                    remote_run_id: None,
-                },
-            )?;
-            if let Err(e) = backend.cancel(&token) {
-                tracing::warn!(
-                    run_id,
-                    code = e.stable_code().unwrap_or("unknown"),
-                    "could not end a run on the server whose answer was lost"
-                );
+        if taken {
+            if !lost {
+                let first = kept["first"].as_str().unwrap_or_default().to_owned();
+                let mut kept = kept.clone();
+                kept["lost"] = json!(true);
+                self.swap_receipt(&row, first, &kept)?;
             }
-            let now = self.now();
-            self.tx(|tx| {
-                // Unless the person cancelled it meanwhile.
-                if store::load(tx, run_id)?.status == status::ACTIVE {
-                    let _ = thread_note(tx, &row, LOST_ANSWER_NOTE, &now)?;
-                }
-                Ok(())
-            })?;
-            return Ok(SettledByTrouble::Again);
-        }
-        if taken && !lost {
-            let first = kept["first"].as_str().unwrap_or_default().to_owned();
-            let mut kept = kept;
-            kept["lost"] = json!(true);
-            self.swap_receipt(&row, first, &kept)?;
+            // An ending is the run's answer. Anything else only says that the run went on.
+            let token = row.bookmark_token.clone().unwrap_or_default();
             match backend.resume(&token) {
                 Ok(ended) if ended.decision.is_terminal() => {
                     self.requirements_apply(run_id, ended)?;
                     return Ok(SettledByTrouble::Again);
                 }
-                // The run went on, and its new token came only with the lost answer.
                 Ok(_) => {}
                 Err(e) => tracing::warn!(
                     run_id,
@@ -1672,8 +1646,34 @@ impl Workflows {
             }
         }
         self.requirements_error(&row, e)?;
-        self.pause_work_run(&row, "Tamma AI's answer to a requirements step was lost")?;
+        let since = kept["refusedAtMs"].as_i64().unwrap_or_default();
+        if moved_on || self.now_ms().saturating_sub(since) >= LOST_ANSWER_MS {
+            self.hold_for_person(&row, LOST_ANSWER_NOTE)?;
+        } else {
+            self.pause_work_run(&row, "Tamma AI's answer to a requirements step was lost")?;
+        }
         Ok(SettledByTrouble::Paused)
+    }
+
+    /// Stops trying the run's step and lets its work run wait for the person, who is told why
+    /// once (`text`). Nothing runs the step again but their Continue
+    /// ([`store::release_trouble`]); cancelling the work cancels it.
+    fn hold_for_person(&self, row: &RequirementsRunRow, text: &str) -> Result<()> {
+        self.tx(|tx| {
+            let mut t = store::trouble(tx, &row.run_id)?;
+            t.paused_until_ms = Some(i64::MAX);
+            store::set_trouble(tx, &row.run_id, &t)
+        })?;
+        if let Some(wf) = self.work_run_of(row) {
+            if self.pause_for_person(&wf, text)? {
+                return Ok(());
+            }
+        }
+        let now = self.now();
+        self.tx(|tx| {
+            let _ = thread_note(tx, row, text, &now)?;
+            Ok(())
+        })
     }
 
     /// Keeps `receipt` as the one to send for `row`'s step, and `kept` beside it, unless the
@@ -1888,7 +1888,6 @@ impl Workflows {
             clarified: data.clarified.clone(),
             seeds: data.seeds.clone(),
             asked_points: data.asked_points.clone(),
-            restated: data.restated.clone(),
             settles_ask: row.stage == ASK
                 && self
                     .requirements_backend(&row.engine)
@@ -2105,7 +2104,6 @@ impl Workflows {
             }
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
-                d.restated.clone_from(&out.restated);
             }
             for p in &out.asked_points {
                 if !d.asked_points.contains(p) {

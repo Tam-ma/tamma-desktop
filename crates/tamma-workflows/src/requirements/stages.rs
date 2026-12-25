@@ -160,10 +160,6 @@ pub struct StageInputs {
     pub seeds: Vec<String>,
     /// The points an earlier question round of this run was given to ask.
     pub asked_points: Vec<String>,
-    /// The ones of `seeds` the assessment that read the answers said a question already asked
-    /// settles, each with that question's id: never asked in another round, and settled only
-    /// when the writer names the same question on its own (see [`covers`]).
-    pub restated: Vec<(String, String)>,
     /// The backend takes what settled the open points when nothing is asked
     /// ([`super::RequirementsBackend::settles_ask`]; `ask` only).
     pub settles_ask: bool,
@@ -281,8 +277,6 @@ pub struct StageOutput {
     pub seeds: Option<Vec<String>>,
     /// The points this question round was given to ask.
     pub asked_points: Vec<String>,
-    /// The ones of `seeds` a question already asked settles, with its id.
-    pub restated: Vec<(String, String)>,
     pub clarified: Option<String>,
     pub document: Option<String>,
     /// Local wording of the questions (by id) when it differs from what is sent.
@@ -305,7 +299,6 @@ impl StageOutput {
             receipt,
             seeds: None,
             asked_points: Vec::new(),
-            restated: Vec::new(),
             clarified: None,
             document: None,
             local_questions: Vec::new(),
@@ -621,19 +614,16 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str(&asked_with_answers());
                 findings.push_str("A question the person answered is settled by that answer, one that leaves the choice to Tamma (\"no preference\", \"use your judgment\") included: do not raise it again in other words. A point no answer settles is new, also when it is about the same subject as a question: list it with its own severity.\n");
             }
-            if !inp.asked.is_empty() {
-                findings.push_str("In \"restates\", name a question by its id (such as \"r1q2\") only when nothing of the point is left to decide after its answer: a point about something that answer does not say is null, even on the same subject. Tamma does not ask such a point in another round; it asks every medium or high one that is null.\n");
-            }
             change_context(&mut findings);
             contract.push_str(&format!(
-                "Score the requirement below. Reply with one JSON object: \"score\" and \"confidence\" (each a decimal from 0.0 to 1.0), \"rationale\" (not empty; 1–2 short sentences) and \"ambiguities\" (a list, empty when there are none; at most 5 genuine ambiguities; each entry has \"type\" as the guidance says, \"description\" (what is unclear, one concise phrase), \"severity\" (\"low\", \"medium\" or \"high\"), \"recommendation\" (the question to ask or the decision to make that resolves it, one concise phrase), \"kind\" (\"question\" for a choice between readings that is still open, \"recommendation\" for advice on how to build it) and \"restates\" (the id of a question already asked whose answer settles all of it; null when there is none)). Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. Add \"causeUnknown\": true only for a bug that nothing in the report lets an engineer reproduce or locate: it happens now and then, it has no steps, inputs or expected result, or the report says nobody can make it happen. A bug the report gives steps, inputs or an expected result for is not one, even when the report does not say which code is wrong: test-first coding reproduces it with a failing test. Never set \"causeUnknown\": true when the request also asks for new features or capabilities alongside a bug: \"causeUnknown\" sends the whole run to bug debugging, and the features would not be built. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Do not manufacture cross-feature restrictions as ambiguities when a section already states its own rules or rejection list (for example, do not ask whether a limit for new user actions also rejects items in a separate bulk import or migration whose rejection cases are already listed). Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
+                "Score the requirement below. Reply with one JSON object: \"score\" and \"confidence\" (each a decimal from 0.0 to 1.0), \"rationale\" (not empty; 1–2 short sentences) and \"ambiguities\" (a list, empty when there are none; at most 5 genuine ambiguities; each entry has \"type\" as the guidance says, \"description\" (what is unclear, one concise phrase), \"severity\" (\"low\", \"medium\" or \"high\") and \"recommendation\" (the question to ask or the decision to make that resolves it, one concise phrase)). Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. Add \"causeUnknown\": true only for a bug that nothing in the report lets an engineer reproduce or locate: it happens now and then, it has no steps, inputs or expected result, or the report says nobody can make it happen. A bug the report gives steps, inputs or an expected result for is not one, even when the report does not say which code is wrong: test-first coding reproduces it with a failing test. Never set \"causeUnknown\": true when the request also asks for new features or capabilities alongside a bug: \"causeUnknown\" sends the whole run to bug debugging, and the features would not be built. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Do not manufacture cross-feature restrictions as ambiguities when a section already states its own rules or rejection list (for example, do not ask whether a limit for new user actions also rejects items in a separate bulk import or migration whose rejection cases are already listed). Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
             ));
         }
         policy::ASK => {
-            // A point a question already asked settles is not asked again (#1232).
+            // A question already asked is not asked again in its own words (#1232).
             let new = points_to_ask(inp);
             fence_points(&mut findings, &new);
-            if new.is_empty() && !inp.restated.is_empty() {
+            if new.is_empty() && !inp.seeds.is_empty() {
                 findings.push_str(
                     "Every open point was already asked: reply with an empty \"questions\" list.\n",
                 );
@@ -693,9 +683,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 if skipped {
                     findings.push_str("Open points the person left to Tamma (they skipped the questions, or already answered Tamma's questions in chat): state the concrete decision you take for each under assumptions, where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
                 } else if person_answered(inp) {
-                    // Which question the assessment named is not said: the writer's own link
-                    // counts only because it is independent (see [`covers`]).
-                    findings.push_str("Points left open after the person's answers. List each under openPoints by its exact text; Tamma asks the person before any planning. Only when the person's answer to one question settles all of a point also name that question in \"restates\" and state, under assumptions, the decision that follows from that answer. Do not settle any other: a point the answer does not speak about, even on the same subject, and advice on how to build it are the person's.\n");
+                    findings.push_str("Points left open after the person's answers. List each under openPoints by its exact text; Tamma asks the person before any planning. Do not settle them, even when an answer is on the same subject, and advice on how to build it is the person's too. Only a point that is word for word a question the person answered is settled: state, under assumptions, the decision that follows from that answer.\n");
                 } else if inp.assumed {
                     findings.push_str("Open points the person has not settled. Do not settle them: list each under openPoints, in words the person can answer. Tamma asks the person before any planning.\n");
                 } else {
@@ -710,9 +698,8 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str("Rewrite the document with the change applied; keep everything the change does not touch.\n");
                 change_context(&mut findings);
             }
-            // The writer's output contract, read by `open_point_entries`: it stays with that code,
-            // not in the stored role prompt.
-            findings.push_str("An openPoints entry that restates a question already asked is {\"point\": \"the point\", \"restates\": \"the question's id, for example r1q5\", \"description\": \"the point again\"}; any other entry is the point as a string.\n");
+            // Read by `open_point_entries`: it stays with that code, not in the stored role prompt.
+            findings.push_str("Each openPoints entry is the point as a string.\n");
             if let Some(items) = inp.asked_items.brief() {
                 findings.push_str(&items);
                 findings.push('\n');
@@ -896,8 +883,8 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
     let Some(score) = body["score"].as_f64().filter(|s| (0.0..=1.0).contains(s)) else {
         return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
     };
-    // (the point, whether it changes what is built or tested, the question that settles it)
-    let points: Vec<(String, bool, Option<String>)> = body["ambiguities"]
+    // (the point, whether it changes what is built or tested)
+    let points: Vec<(String, bool)> = body["ambiguities"]
         .as_array()
         .into_iter()
         .flatten()
@@ -923,32 +910,16 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
                 ),
                 None => return None,
             };
-            // A point in a question's own words is that question. Otherwise only an open
-            // choice can restate one: advice on how to build it, and an entry that does not
-            // say which it is, are never settled by a link.
-            let key = policy::question_key(&text);
-            let same = inp
-                .asked
-                .iter()
-                .rev()
-                .find(|q| policy::question_key(&q.text) == key)
-                .map(|q| q.id.as_str());
-            let named = a["restates"]
-                .as_str()
-                .map(str::trim)
-                .filter(|_| a["kind"] == "question")
-                .filter(|id| inp.asked.iter().any(|q| q.id == *id));
-            let restates = same.or(named).map(str::to_owned);
-            Some((text, decisive, restates))
+            Some((text, decisive))
         })
         .collect();
-    let decisive = points.iter().any(|(_, d, _)| *d);
-    // What another round would ask: a point that changes the work and no question already asked
-    // settles. Without any point listed, a request that needs a person is itself the question.
+    let decisive = points.iter().any(|(_, d)| *d);
+    // What another round would ask: a point that changes the work and is no question already
+    // asked. Without any point listed, a request that needs a person is itself the question.
     let new_questions = if points.is_empty() {
         (body["escalate"] == true).then_some(true)
     } else {
-        Some(points.iter().any(|(_, d, r)| *d && r.is_none()))
+        Some(points.iter().any(|(p, d)| *d && !is_asked(inp, p)))
     };
     // A point that changes the tested behaviour is the person's to decide: it is asked
     // whatever the overall score, never settled by the writer as an assumption.
@@ -961,11 +932,7 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
     } else {
         Verdict::Clarify
     };
-    let restated: Vec<(String, String)> = points
-        .iter()
-        .filter_map(|(s, _, r)| Some((s.clone(), r.clone()?)))
-        .collect();
-    let mut seeds: Vec<String> = points.into_iter().map(|(s, _, _)| s).collect();
+    let mut seeds: Vec<String> = points.into_iter().map(|(s, _)| s).collect();
     if verdict == Verdict::Escalate {
         if let Some(rationale) = body["rationale"]
             .as_str()
@@ -989,7 +956,6 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
         ..ReqReceipt::succeeded()
     });
     out.seeds = Some(seeds);
-    out.restated = restated;
     out
 }
 
@@ -1099,10 +1065,10 @@ pub const SETTLED_LEFT_TO_TAMMA: &str = "left_to_tamma";
 /// What an `ask` step reports to a server that wants to know why nothing is asked: the
 /// questions (text, options), and with none, what settled the open points.
 ///
-/// A question the person already answered or skipped, in the same words, is left out. When nothing is left
-/// to ask, a point counts as settled only as a question's own text that the person answered or
-/// skipped: the writer has not run yet, so no second step can vouch for a link ([`covers`]).
-/// Any other point is asked in its own words. With no point known, nothing is claimed.
+/// A question the person already answered or skipped, in the same words, is left out. When
+/// nothing is left to ask, a point counts as settled only as a question's own text that the
+/// person answered or skipped. Any other point is asked in its own words. With no point known,
+/// nothing is claimed.
 #[allow(clippy::type_complexity)]
 fn ask_outcome(
     inp: &StageInputs,
@@ -1157,11 +1123,20 @@ fn skipped_question(inp: &StageInputs, q: &ReqQuestion) -> bool {
         })
 }
 
-/// The open points a question round asks: every one no question already asked settles.
+/// Whether the point is a question already asked, in its own words ([`policy::question_key`]:
+/// ignoring case and spacing).
+fn is_asked(inp: &StageInputs, point: &str) -> bool {
+    let key = policy::question_key(point);
+    inp.asked
+        .iter()
+        .any(|q| policy::question_key(&q.text) == key)
+}
+
+/// The open points a question round asks: every one that is no question already asked.
 fn points_to_ask(inp: &StageInputs) -> Vec<String> {
     inp.seeds
         .iter()
-        .filter(|p| restated_question(inp, p).is_none())
+        .filter(|p| !is_asked(inp, p))
         .cloned()
         .collect()
 }
@@ -1586,10 +1561,9 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // complete rewrite before dropping any unsettled seeds.
     let OpenPointEntries {
         points: mut open,
-        links: open_point_links,
         unreadable,
         not_a_list,
-    } = open_point_entries(&body["openPoints"], &inp.asked);
+    } = open_point_entries(&body["openPoints"]);
     // An entry in a shape the contract does not name goes back to be written again: its text
     // is never guessed from whichever field it has.
     if not_a_list || !unreadable.is_empty() {
@@ -1608,7 +1582,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             )
         };
         out.retry_note = Some(format!(
-            "{what} Write openPoints as a list, each open point as a string, or as {{\"point\", \"restates\", \"description\"}} when it restates a question already asked."
+            "{what} Write openPoints as a list, each open point as a string."
         ));
         return out;
     }
@@ -1728,45 +1702,29 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             .into_iter()
             .filter(|p| keys.insert(policy::question_key(p))),
     );
-    // A point the writer says restates a question the person answered is not settled by that
-    // answer: the link is the writer's reading, which can be wrong, and the answer may leave the
-    // choice to Tamma ("No preference, use your judgment"), which decides nothing. Where the
-    // answer covers the point ([`covers`]), the writer states the concrete decision under
-    // `assumptions` (`ask_id` naming the question), once sent back; every other point, and one
-    // it still lists after that, stays open for the person's card.
+    // A point that is a question the person answered ([`covers`]) may still need a decision:
+    // the answer may leave the choice to Tamma ("No preference, use your judgment"). The writer
+    // states it under `assumptions` (`ask_id` naming the question), once sent back; every other
+    // point, and one it still lists after that, stays open for the person's card.
     // A decision already stated under assumptions for that question (`ask_id`) is the one the
-    // send-back asks for, but only as the point's own decision: its `about` names the point.
-    // Every linked point still listed for a question needs its own such decision; when one
-    // lacks it, none of that question's points is dropped and the write goes back below. A
-    // dropped point stays in the document as the decision that replaced it (`about: chose`,
-    // read below the same way as one written after a send-back).
-    let mut listed: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
-    for (point, id) in &open_point_links {
-        let key = policy::question_key(point);
-        if open.iter().any(|p| policy::question_key(p) == key) && covers(inp, point, id) {
-            listed.entry(id.as_str()).or_default().insert(key);
-        }
-    }
-    for (id, keys) in &listed {
-        let own = |key: &String| stated.iter().any(|(sid, about)| sid == id && about == key);
-        if keys.iter().all(own) {
-            open.retain(|p| !keys.contains(&policy::question_key(p)));
-        }
-    }
-    let linked_answered: std::collections::BTreeSet<&str> = open_point_links
+    // send-back asks for, but only as the point's own decision: its `about` names the point. The
+    // point then stays in the document as that decision (`about: chose`, read below the same
+    // way as one written after a send-back).
+    open.retain(|p| {
+        let key = policy::question_key(p);
+        !stated
+            .iter()
+            .any(|(id, about)| *about == key && covers(inp, p, id))
+    });
+    let linked_answered: std::collections::BTreeSet<&str> = open
         .iter()
-        .filter(|(point, id)| {
-            let key = policy::question_key(point);
-            open.iter().any(|p| policy::question_key(p) == key) && covers(inp, point, id)
-        })
-        .map(|(_, id)| id.as_str())
+        .filter_map(|p| settling_question(inp, p))
         .collect();
     if !linked_answered.is_empty() && !sent_back_for(inp, "linked_open_points", LINKED_NOTE) {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
         out.retry_code = Some("linked_open_points");
         out.retry_note = Some(format!(
-            "{LINKED_NOTE} {}. Keep each of these points in openPoints as it is, with its \"restates\", and state its concrete decision of what the system does under assumptions, as {{\"about\": the point's exact text, \"chose\", \"keeps_existing\", \"why\", \"ask_id\": the question's id}}, taken from the person's answer; when that answer leaves the choice to Tamma, decide it concretely. A point with no decision of its own stays open for the person.",
+            "{LINKED_NOTE} {}. Keep each of these points in openPoints as it is, and state its concrete decision of what the system does under assumptions, as {{\"about\": the point's exact text, \"chose\", \"keeps_existing\", \"why\", \"ask_id\": the question's id}}, taken from the person's answer; when that answer leaves the choice to Tamma, decide it concretely. A point with no decision of its own stays open for the person.",
             linked_answered.into_iter().collect::<Vec<_>>().join(", ")
         ));
         return out;
@@ -1936,26 +1894,24 @@ fn person_answered(inp: &StageInputs) -> bool {
     inp.asked.iter().any(|q| rests_on(inp, &q.id).is_some())
 }
 
-/// The question already asked that the assessment said settles this open point.
-fn restated_question<'a>(inp: &'a StageInputs, point: &str) -> Option<&'a str> {
-    let key = policy::question_key(point);
-    inp.restated
-        .iter()
-        .find(|(p, _)| policy::question_key(p) == key)
-        .map(|(_, id)| id.as_str())
-}
-
-/// Whether the person's own answer to the question `question_id` covers the open point `point`.
-/// Either the point is that question in its own words, or two steps named the question for it,
-/// each on its own: the assessment that read the answers (`restated`), and the writer, whose
-/// link brought this id. Neither alone is enough, and no rating is: the writer linked "are past
-/// ones excluded?" to a question about taken slots, and Tamma then decided against the person's
-/// words (#1232). Every other point is the person's.
+/// Whether the person's own answer to the question `question_id` settles the open point `point`:
+/// only when the point is that question in its own words. A reworded one is asked again, and the
+/// answer to it settles it. No step's reading settles one: the writer linked "are past ones
+/// excluded?" to a question about taken slots, and Tamma then decided against the person's words
+/// (#1232).
 fn covers(inp: &StageInputs, point: &str, question_id: &str) -> bool {
     rests_on(inp, question_id).is_some_and(|(question, _)| {
         policy::question_key(&question.text) == policy::question_key(point)
-            || restated_question(inp, point) == Some(question_id)
     })
+}
+
+/// The latest question the person answered that settles the open point `point` ([`covers`]).
+fn settling_question<'a>(inp: &'a StageInputs, point: &str) -> Option<&'a str> {
+    inp.asked
+        .iter()
+        .rev()
+        .map(|q| q.id.as_str())
+        .find(|id| covers(inp, point, id))
 }
 
 /// Whether this write was already sent back for `code` since its last written document, or its
@@ -2031,8 +1987,6 @@ fn unmarked(text: &str) -> String {
 /// The writer's open points ([`open_point_entries`]).
 struct OpenPointEntries {
     points: Vec<String>,
-    /// (point, id of the asked question it restates).
-    links: Vec<(String, String)>,
     /// Positions (from 0) of entries that are neither a string nor an object with a `point`
     /// or `description` that says something.
     unreadable: Vec<usize>,
@@ -2040,14 +1994,11 @@ struct OpenPointEntries {
     not_a_list: bool,
 }
 
-/// The writer's open points, and the ones that restate a question asked in this run with
-/// that question's id. An object gives its point as `point`, or as `description` (what
-/// 0.1.70 reads) when `point` is missing or blank; a `restates` that names no question asked
-/// is ignored. A blank string entry is skipped.
-fn open_point_entries(v: &Value, asked: &[ReqQuestion]) -> OpenPointEntries {
+/// The writer's open points. An object gives its point as `point`, or as `description` when
+/// `point` is missing or blank. A blank string entry is skipped.
+fn open_point_entries(v: &Value) -> OpenPointEntries {
     let mut out = OpenPointEntries {
         points: Vec::new(),
-        links: Vec::new(),
         unreadable: Vec::new(),
         not_a_list: !v.is_null() && !v.is_array(),
     };
@@ -2070,13 +2021,6 @@ fn open_point_entries(v: &Value, asked: &[ReqQuestion]) -> OpenPointEntries {
         };
         if text.trim().is_empty() {
             continue;
-        }
-        if let Some(id) = entry["restates"]
-            .as_str()
-            .map(str::trim)
-            .filter(|id| asked.iter().any(|q| q.id == *id))
-        {
-            out.links.push((text.clone(), id.to_owned()));
         }
         out.points.push(text);
     }
@@ -2170,31 +2114,21 @@ mod tests {
     }
 
     #[test]
-    fn an_open_point_object_keeps_its_point_and_link_and_any_other_shape_is_written_again() {
-        let asked = vec![ReqQuestion {
-            id: "r1q5".into(),
-            text: "What happens to a moved meeting later?".into(),
-            options: vec![],
-        }];
+    fn an_open_point_object_keeps_its_point_and_any_other_shape_is_written_again() {
         let OpenPointEntries {
             points,
-            links,
             unreadable,
             not_a_list,
-        } = open_point_entries(
-            &json!([
-                {"point": "Does a moved occurrence shift too?", "restates": "r1q5",
-                 "description": "Does a moved occurrence shift too?"},
-                {"description": "Does it stay where it was moved?", "restates": "r1q5"},
-                {"question": "Which calendar client?", "restates": "r1q5"},
-                {"restates": "r1q5"},
-                7,
-                {"point": "  ", "description": "Is the series end date kept?"},
-                {"point": "", "restates": "r1q5"},
-                "  "
-            ]),
-            &asked,
-        );
+        } = open_point_entries(&json!([
+            {"point": "Does a moved occurrence shift too?", "description": "The point again"},
+            {"description": "Does it stay where it was moved?"},
+            {"question": "Which calendar client?"},
+            {},
+            7,
+            {"point": "  ", "description": "Is the series end date kept?"},
+            {"point": ""},
+            "  "
+        ]));
         assert!(!not_a_list);
         assert_eq!(
             points,
@@ -2207,54 +2141,6 @@ mod tests {
         // Other shapes, and an object whose point says nothing, are never guessed at: they go
         // back to the writer. A blank string is no point.
         assert_eq!(unreadable, [2, 3, 4, 6]);
-        assert_eq!(
-            links,
-            [
-                (
-                    "Does a moved occurrence shift too?".to_owned(),
-                    "r1q5".to_owned()
-                ),
-                (
-                    "Does it stay where it was moved?".to_owned(),
-                    "r1q5".to_owned()
-                )
-            ]
-        );
-    }
-
-    #[test]
-    fn an_open_point_names_the_asked_question_it_restates() {
-        let asked = vec![ReqQuestion {
-            id: "r1q2".into(),
-            text: "Which bookings that cross midnight should London allow?".into(),
-            options: vec![],
-        }];
-        let OpenPointEntries {
-            points,
-            links,
-            unreadable,
-            not_a_list,
-        } = open_point_entries(
-            &json!([
-                {"point": "Is London open all 24 hours?", "restates": "r1q2"},
-                {"point": "Which calendar client?", "restates": "r9q9"},
-                "Which time zone?"
-            ]),
-            &asked,
-        );
-        assert!(unreadable.is_empty() && !not_a_list);
-        assert_eq!(
-            points,
-            [
-                "Is London open all 24 hours?",
-                "Which calendar client?",
-                "Which time zone?"
-            ]
-        );
-        assert_eq!(
-            links,
-            [("Is London open all 24 hours?".to_owned(), "r1q2".to_owned())]
-        );
     }
 
     /// An open point in a shape the contract does not name sends the document back to be
@@ -2676,7 +2562,7 @@ mod tests {
 mod open_point_regression {
     use super::*;
 
-    /// The roombook inputs of the linked-point tests: r1q1 the person answered `answer` on the
+    /// The roombook inputs of the answered-point tests: r1q1 the person answered `answer` on the
     /// card, r1q2 the Orchestrator answered, r1q3 only passed on for the person, and r1q4 in a
     /// round that does not say who gave it (#1109 Fable LOW 6).
     fn linked_inputs(answer: &str) -> StageInputs {
@@ -2697,13 +2583,10 @@ mod open_point_regression {
         };
         StageInputs {
             asked: vec![
-                q(
-                    "r1q1",
-                    "Which bookings that cross midnight should London allow?",
-                ),
-                q("r1q2", "Which calendar client?"),
-                q("r1q3", "Which time zone?"),
-                q("r1q4", "Which day does the week start on?"),
+                q("r1q1", PURGE),
+                q("r1q2", CLIENT),
+                q("r1q3", ZONE),
+                q("r1q4", WEEK),
             ],
             answers: vec![
                 round(Some(crate::orc::asks::PERSON), false, "r1q1", answer),
@@ -2711,28 +2594,27 @@ mod open_point_regression {
                 round(Some(crate::orc::asks::PERSON), true, "r1q3", "UTC"),
                 round(None, false, "r1q4", "Monday"),
             ],
-            // The assessment that read these answers named the same question for both (#1232).
-            restated: vec![
-                (PURGE.into(), "r1q1".into()),
-                (ARCHIVE.into(), "r1q1".into()),
-            ],
             ..Default::default()
         }
     }
 
     const PURGE: &str = "Should bookings be purged after 30 days?";
-    const ARCHIVE: &str = "Should old bookings be archived?";
+    const CLIENT: &str = "Which calendar client?";
+    const ZONE: &str = "Which time zone?";
+    const WEEK: &str = "Which day does the week start on?";
+    /// [`PURGE`] in other words.
+    const REWORDED: &str = "Are bookings older than 30 days deleted?";
 
-    /// The writer's reply: the four points, each linked, with `purge` left out of openPoints
+    /// The writer's reply: the four points, each a question's own text, with `purge` left out of openPoints
     /// when `decided` states it under assumptions instead.
     fn linked_reply(decided: Option<Value>) -> Value {
         let mut points = vec![
-            serde_json::json!({"point": "Which client shows the feed?", "restates": "r1q2"}),
-            serde_json::json!({"point": "Which zone do times show in?", "restates": "r1q3"}),
-            serde_json::json!({"point": "When does the booking week begin?", "restates": "r1q4"}),
+            serde_json::json!(CLIENT),
+            serde_json::json!(ZONE),
+            serde_json::json!(WEEK),
         ];
         if decided.is_none() {
-            points.push(serde_json::json!({"point": PURGE, "restates": "r1q1"}));
+            points.push(serde_json::json!(PURGE));
         }
         serde_json::json!({
             "criteria": [{"id": "AC-1", "statement": "Bookings can cross midnight."}],
@@ -2741,15 +2623,15 @@ mod open_point_regression {
         })
     }
 
-    /// #1109 review (Fable, High 1; re-review C): the writer links a point to a question the
-    /// person answered (here wrongly, and with an answer that may leave the choice to Tamma).
-    /// The answer never settles it: the write goes back once, by code, for the concrete decision
+    /// #1109 review (Fable, High 1; re-review C): an open point is a question the person
+    /// answered, in its own words, and the answer may leave the choice to Tamma. The answer
+    /// is not the decision: the write goes back once, by code, for the concrete decision
     /// under assumptions. That decision is Tamma's assumption, quoting the answer it rests on,
     /// and may change existing behaviour, so the approval stays with the person. A point still
-    /// listed after the send-back stays open. Links to questions the Orchestrator answered, only
+    /// listed after the send-back stays open. Questions the Orchestrator answered, only
     /// passed on, or in a round that does not say who gave it, stay open and send nothing back.
     #[test]
-    fn a_point_linked_to_an_answered_question_is_tammas_decision_never_the_persons_answer() {
+    fn an_answered_question_listed_again_is_tammas_decision_never_the_persons_answer() {
         for (case, answer) in ["Allow them", "No preference, use your judgment"]
             .into_iter()
             .enumerate()
@@ -2793,33 +2675,27 @@ mod open_point_regression {
             doc.contains(&format!("{PURGE}: Bookings are kept")),
             "case=stated_first"
         );
-        // A point is never dropped without its own decision: two points restate r1q1 and only
-        // one has a decision; or the one decision with `ask_id` r1q1 is about something else.
-        // Either way nothing is dropped and the write goes back, by code and ids only.
-        let other = serde_json::json!({"about": "Which rooms can be booked?",
-            "chose": "Every room", "keeps_existing": true, "why": "Not asked", "ask_id": "r1q1"});
-        for (case, extra_point, decision) in [
-            ("two_points_one_decision", Some(ARCHIVE), stated.clone()),
-            ("mislinked_decision", None, other),
-        ] {
-            let mut reply = linked_reply(None);
-            reply["assumptions"] = serde_json::json!([decision]);
-            if let Some(point) = extra_point {
-                reply["openPoints"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(serde_json::json!({"point": point, "restates": "r1q1"}));
-            }
-            let output = read_write(&linked_inputs("Allow them"), &reply);
-            assert_eq!(output.retry_code, Some("linked_open_points"), "case={case}");
-            let note = output.retry_note.unwrap();
-            assert!(note.contains("r1q1"), "case={case}");
-            assert!(
-                !note.contains(PURGE) && !note.contains(ARCHIVE),
-                "case={case}"
-            );
-            assert!(output.document.is_none(), "case={case}");
-        }
+        // The one decision with `ask_id` r1q1 is about something else: the point is not dropped
+        // and the write goes back, by code and ids only.
+        let mut reply = linked_reply(None);
+        reply["assumptions"] = serde_json::json!([{"about": "Which rooms can be booked?",
+            "chose": "Every room", "keeps_existing": true, "why": "Not asked", "ask_id": "r1q1"}]);
+        let output = read_write(&linked_inputs("Allow them"), &reply);
+        assert_eq!(output.retry_code, Some("linked_open_points"));
+        let note = output.retry_note.unwrap();
+        assert!(note.contains("r1q1") && !note.contains(PURGE), "{note}");
+        assert!(output.document.is_none());
+        // A reworded point is not the question (#1232): it stays open whatever the writer
+        // decides for it, the decision is not stated, and nothing is sent back for it.
+        let mut reply = linked_reply(None);
+        reply["openPoints"] = serde_json::json!([REWORDED]);
+        reply["assumptions"] = serde_json::json!([{"about": REWORDED, "chose": "Bookings are kept",
+            "keeps_existing": true, "why": "The answer says so", "ask_id": "r1q1"}]);
+        let output = read_write(&linked_inputs("Allow them"), &reply);
+        assert_eq!(output.retry_code, None, "case=reworded");
+        let doc = output.document.expect("a document");
+        assert_eq!(open_points(&doc), [REWORDED], "case=reworded");
+        assert!(!doc.contains("Bookings are kept"), "case=reworded");
         // Sent back: the writer states the decision, with the question it rests on.
         let mut repairing = linked_inputs("Allow them");
         repairing.retry_note = Some(format!("{LINKED_NOTE} r1q1."));
@@ -2858,9 +2734,9 @@ mod open_point_regression {
     }
 
     /// #1109 re-review (Fable, blocker 1): at the round cap the points are the last assessment's
-    /// (seeds), and the person already answered the question one restates. Tamma's decision for
+    /// (seeds), and one is a question the person already answered. Tamma's decision for
     /// the point (`about` its exact text, `ask_id` the question) accounts for it: it is never
-    /// restored from the seeds, nor sent back as omitted. Listed with its link and no decision,
+    /// restored from the seeds, nor sent back as omitted. Listed with no decision,
     /// the write goes back once, told to keep the point listed and add the decision; done so,
     /// no point is open and nothing sends it back again.
     #[test]
@@ -2878,7 +2754,7 @@ mod open_point_regression {
                 "openPoints": open,
             })
         };
-        let linked = serde_json::json!([{"point": PURGE, "restates": "r1q1"}]);
+        let listed = serde_json::json!([PURGE]);
         // Moved to assumptions, as the note before this fix asked.
         let out = read_write(
             &inp,
@@ -2891,8 +2767,8 @@ mod open_point_regression {
             doc.contains(&format!("{PURGE}: Bookings are kept{OWN_CHOICE}")),
             "case=moved"
         );
-        // Listed with its link and no decision: sent back once, told to keep it listed.
-        let out = read_write(&inp, &reply(serde_json::json!([]), linked.clone()));
+        // Listed with no decision: sent back once, told to keep it listed.
+        let out = read_write(&inp, &reply(serde_json::json!([]), listed.clone()));
         assert_eq!(out.retry_code, Some("linked_open_points"), "case=listed");
         let note = out.retry_note.expect("case=listed");
         assert!(
@@ -2902,14 +2778,14 @@ mod open_point_regression {
         // As the note asks: still listed, with its decision.
         inp.retry_note = Some(note);
         inp.sent_back = vec!["linked_open_points".into()];
-        let out = read_write(&inp, &reply(serde_json::json!([decided]), linked));
+        let out = read_write(&inp, &reply(serde_json::json!([decided]), listed));
         assert_eq!(out.retry_code, None, "case=kept_and_decided");
         let doc = out.document.expect("case=kept_and_decided");
         assert!(open_points(&doc).is_empty(), "case=kept_and_decided");
     }
 
     /// #1109 re-review (Fable, blocker 2): a writer that gives the same reply every time, which a
-    /// deferring assumption, a linked point and a missing asked item each send back. The codes
+    /// deferring assumption, an answered point and a missing asked item each send back. The codes
     /// since the last written document are kept (as the driver keeps them), so each gate sends
     /// it back once and the fourth call is written on the fallbacks: both points open for the
     /// person and the missing item proposed to them. It never alternates.
@@ -2924,7 +2800,7 @@ mod open_point_regression {
         let reply = serde_json::json!({
             "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Export invoices as CSV.", "asks": ["ASK-1"]}],
             "assumptions": ["Rounding is to be decided."],
-            "openPoints": [{"point": PURGE, "restates": "r1q1"}],
+            "openPoints": [PURGE],
         });
         let mut codes: Vec<&str> = Vec::new();
         for call in 1..=8 {
@@ -2936,7 +2812,7 @@ mod open_point_regression {
                     ["deferred_assumptions", "linked_open_points", "asked_items"]
                 );
                 let open = open_points(&out.document.expect("a document"));
-                assert!(open.iter().any(|p| p == PURGE), "case=linked_open");
+                assert!(open.iter().any(|p| p == PURGE), "case=answered_open");
                 assert!(
                     open.iter().any(|p| p.contains("to be decided")),
                     "case=deferred_open"

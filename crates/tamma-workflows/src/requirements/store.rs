@@ -351,9 +351,6 @@ pub(crate) struct LocalData {
     /// The points the question rounds so far were given to ask (see
     /// [`super::stages::StageInputs::asked_points`]).
     pub asked_points: Vec<String>,
-    /// The ones of `seeds` that assessment said a question already asked settles, each with the
-    /// question's id (see [`super::stages::StageInputs::restated`]).
-    pub restated: Vec<(String, String)>,
     /// Every question asked, in the local wording.
     pub questions: Vec<ReqQuestion>,
     pub answers: Vec<super::stages::AnswerRound>,
@@ -373,9 +370,6 @@ pub(crate) struct LocalData {
 
 /// Where the points a run's question rounds were given to ask are kept.
 const ASKED_POINTS_SCOPE: &str = "requirements.asked_points";
-
-/// Where a run's points that restate a question already asked are kept.
-const RESTATED_SCOPE: &str = "requirements.restated_points";
 
 /// Where who asked for a run's current change is kept.
 const CHANGE_BY_SCOPE: &str = "requirements.change_by";
@@ -497,10 +491,6 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     d.asked_points = crate::inputs::kept(conn, ASKED_POINTS_SCOPE, run_id)?
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    // The same: no point counts as settled, so each is the person's.
-    d.restated = crate::inputs::kept(conn, RESTATED_SCOPE, run_id)?
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
     d.assumed = super::assumed::read_kept(crate::inputs::kept_strict(
         conn,
         super::assumed::SCOPE,
@@ -535,7 +525,6 @@ fn local_data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                 clarified: r.get(2)?,
                 seeds: parse(r.get(3)?),
                 asked_points: Vec::new(),
-                restated: Vec::new(),
                 questions: parse(r.get(4)?),
                 answers: parse(r.get(5)?),
                 change_request: r.get(6)?,
@@ -586,16 +575,6 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
             ASKED_POINTS_SCOPE,
             run_id,
             &serde_json::to_value(&d.asked_points)?,
-        )?;
-    }
-    if d.restated.is_empty() {
-        crate::inputs::forget(conn, RESTATED_SCOPE, run_id)?;
-    } else {
-        crate::inputs::keep(
-            conn,
-            RESTATED_SCOPE,
-            run_id,
-            &serde_json::to_value(&d.restated)?,
         )?;
     }
     if d.assumed.is_empty() {

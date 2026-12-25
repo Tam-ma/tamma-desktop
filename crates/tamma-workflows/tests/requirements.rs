@@ -142,14 +142,12 @@ fn vague() -> Value {
         "ambiguities": [{"id": "A1", "description": "Who may export?", "impact": "high", "recommendation": "Ask who may export."}]})
 }
 
-/// An assessment made after the answers: each point with its severity and the question it says
-/// settles it, as an open choice.
-fn assessed(points: &[(&str, &str, Option<&str>)]) -> Value {
+/// An assessment made after the answers: each point with its severity.
+fn assessed(points: &[(&str, &str)]) -> Value {
     let points: Vec<Value> = points
         .iter()
-        .map(|(p, severity, restates)| {
-            json!({"type": "vague", "description": p, "severity": severity, "recommendation": p,
-                "kind": "question", "restates": restates})
+        .map(|(p, severity)| {
+            json!({"type": "vague", "description": p, "severity": severity, "recommendation": p})
         })
         .collect();
     json!({"score": 0.3, "confidence": 0.8, "rationale": "Details are open.", "ambiguities": points})
@@ -1516,7 +1514,7 @@ fn a_follow_up_round_comes_only_when_the_answers_open_a_new_question() {
     );
     model.push(
         "assess",
-        assessed(&[("Should exports include archived invoices?", "medium", None)]),
+        assessed(&[("Should exports include archived invoices?", "medium")]),
     );
     model.push(
         "ask",
@@ -1579,13 +1577,13 @@ fn a_point_worded_as_before_is_not_asked_twice_and_stays_open_in_the_document() 
 }
 
 /// #1109 re-review (Fable, blocker 1): the last assessment is still vague, and
-/// its point restates the question the person already answered ("use your judgment"). The
-/// person is not asked it again: Tamma's own choice, with the answer that left it open, stands in the
-/// document, whether the writer moved the point to assumptions or kept it listed with its link
-/// and its decision, as the send-back asks.
+/// its point is the question the person already answered ("use your judgment"). The
+/// person is not asked it again: Tamma's own choice, with the answer that left it open,
+/// stands in the document, whether the writer moved the point to assumptions or kept it listed with
+/// its decision, as the send-back asks.
 #[test]
 fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
-    const SEED: &str = "Ask who may export.";
+    const SEED: &str = "Who may export?";
     for listed in [false, true] {
         let case = if listed { "listed" } else { "moved" };
         let h = Harness::new();
@@ -1593,13 +1591,13 @@ fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
         let wf = open(&h, &model, None, 1);
         set_dial(&wf, 0);
         model.push("assess", vague());
+        model.push("ask", json!({"phase": "questions", "questions": [SEED]}));
         model.push(
             "incorporate",
             json!({"phase": "resolution", "clarifiedRequirement": "Export invoices.",
             "remainingAmbiguities": ["Who may export?"], "resolved": false}),
         );
-        // The assessment that read the answer names its question, as the writer does.
-        model.push("assess", assessed(&[(SEED, "medium", Some("r1q1"))]));
+        model.push("assess", assessed(&[(SEED, "medium")]));
         let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
         let write = |assumptions: Value, open_points: Value| {
             json!({"issueId": "local", "summary": "Invoice export.",
@@ -1608,10 +1606,10 @@ fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
         };
         let decision = json!({"about": SEED, "chose": "Admins and accountants may export",
             "keeps_existing": true, "why": "The person left it to Tamma", "ask_id": "r1q1"});
-        let link = json!([{"point": SEED, "restates": "r1q1", "description": SEED}]);
+        let open = json!([SEED]);
         if listed {
-            model.push("write", write(json!([]), link.clone()));
-            model.push("write", write(json!([decision]), link));
+            model.push("write", write(json!([]), open.clone()));
+            model.push("write", write(json!([decision]), open));
         } else {
             model.push("write", write(json!([decision]), json!([])));
         }
@@ -1646,7 +1644,7 @@ fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
 }
 
 /// #1109 re-review (Fable, blocker 2): a writer that gives the same reply every time, which a
-/// deferring assumption and a linked point each send back. Each reason sends it back once: the
+/// deferring assumption and an answered point each send back. Each reason sends it back once: the
 /// third call writes the document, with both points open for the person. Before, the two notes
 /// took turns until the provider gave up (about 32 calls, then "Check the accounts in
 /// Settings").
@@ -1658,12 +1656,13 @@ fn a_writer_that_repeats_its_reply_is_sent_back_once_per_reason() {
     set_dial(&wf, 0);
     model.push("assess", vague());
     let point = "Should admins also export archived invoices?";
-    model.push("assess", assessed(&[(point, "medium", Some("r1q1"))]));
+    model.push("ask", json!({"phase": "questions", "questions": [point]}));
+    model.push("assess", assessed(&[(point, "medium")]));
     let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
     let reply = json!({"issueId": "local", "summary": "Invoice export.",
         "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": asks}],
         "outOfScope": [], "assumptions": ["The file format is to be decided."],
-        "openPoints": [{"point": point, "restates": "r1q1", "description": point}]});
+        "openPoints": [point]});
     for _ in 0..40 {
         model.push("write", reply.clone());
     }
@@ -1949,58 +1948,40 @@ fn decisions_beyond_one_rounds_questions_get_another_round() {
     assert_eq!(r["wait"]["questions"][0]["text"], "Point 6?");
 }
 
-/// There is no limit on question rounds (#1232). A model that raises an answered point again in
-/// every assessment, reworded each time and rated medium, never gets it asked again: it names
-/// the question that settles it. A new point is asked, in round 3 too, and only that one. The
-/// document states a decision on the repeated point, which the person sees when they approve.
+/// There is no limit on question rounds (#1232). A model that lists an answered question again in
+/// every assessment, rated medium, never gets it asked again. A new point is asked, in round 3
+/// too, and only that one. The document states a decision on the repeated question, which the
+/// person sees when they approve.
 #[test]
-fn an_answered_point_is_never_asked_again_and_a_new_one_is_asked_in_round_three() {
+fn an_answered_question_is_never_asked_again_and_a_new_one_is_asked_in_round_three() {
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 0);
     set_dial(&wf, 0);
-    let point = |text: &str, restates: Value| {
-        json!({"type": "vague", "description": text, "severity": "medium",
-            "recommendation": text, "kind": "question", "restates": restates})
-    };
-    let assess = |points: Value| json!({"score": 0.6, "confidence": 0.8, "rationale": "Open.", "ambiguities": points});
     let ask = |text: &str| json!({"phase": "questions", "questions": [text]});
-    // Nothing was asked yet: a link to no question asked is no link.
-    model.push(
-        "assess",
-        assess(json!([point("Who may export?", json!("r1q1"))])),
-    );
-    model.push("ask", ask("Who may export?"));
-    model.push(
-        "assess",
-        assess(json!([
-            point("Decide which roles get the export", json!("r1q1")),
-            point("Which formats?", Value::Null),
-        ])),
-    );
-    model.push("ask", ask("Which formats?"));
-    model.push(
-        "assess",
-        assess(json!([
-            point("Settle who has access to exports", json!("r1q1")),
-            point("Are archived invoices included?", Value::Null),
-        ])),
-    );
-    model.push("ask", ask("Are archived invoices included?"));
-    let last = "Clarify the audience of the export";
-    model.push("assess", assess(json!([point(last, json!("r1q1"))])));
+    let first = "Who may export?";
+    model.push("assess", assessed(&[(first, "medium")]));
+    model.push("ask", ask(first));
+    for (repeat, new) in [
+        ("who may  export?", "Which formats?"),
+        ("WHO MAY EXPORT?", "Are archived invoices included?"),
+    ] {
+        model.push("assess", assessed(&[(repeat, "medium"), (new, "medium")]));
+        model.push("ask", ask(new));
+    }
+    model.push("assess", assessed(&[(first, "medium")]));
     let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
     model.push(
         "write",
         json!({"issueId": "local", "summary": "Invoice export.",
             "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": asks}],
             "outOfScope": [], "openPoints": [],
-            "assumptions": [{"about": last, "chose": "Admins may export", "keeps_existing": true,
+            "assumptions": [{"about": first, "chose": "Admins may export", "keeps_existing": true,
                 "why": "The person left it to Tamma", "ask_id": "r1q1"}]}),
     );
     let (work, run) = start(&wf, "Let people export invoices");
     for (round, text, answer) in [
-        (1, "Who may export?", "No preference, use your judgment"),
+        (1, first, "No preference, use your judgment"),
         (2, "Which formats?", "CSV"),
         (3, "Are archived invoices included?", "No"),
     ] {
@@ -2011,7 +1992,10 @@ fn an_answered_point_is_never_asked_again_and_a_new_one_is_asked_in_round_three(
         assert_eq!(qs.len(), 1, "{r}");
         assert_eq!(qs[0]["text"], text);
         let prompt = model.last_prompt("ask");
-        for repeat in ["Decide which roles", "Settle who has access"] {
+        for repeat in [
+            "Open point: who may  export?",
+            "Open point: WHO MAY EXPORT?",
+        ] {
             assert!(!prompt.contains(repeat), "{prompt}");
         }
         answer_all(&wf, &run, answer);
@@ -2027,8 +2011,7 @@ fn an_answered_point_is_never_asked_again_and_a_new_one_is_asked_in_round_three(
 }
 
 /// A repeat cannot loop, with no round limit and no help from the model (#1232): it raises the
-/// same point after every answer, names no question for it, and words its question differently
-/// each time. The second round asks the point in its own words, and that answer settles it.
+/// same point after every answer and words its question differently each time. The second round asks the point in its own words, and that answer settles it.
 #[test]
 fn a_point_the_model_keeps_raising_is_asked_at_most_twice() {
     let h = Harness::new();
@@ -2037,7 +2020,7 @@ fn a_point_the_model_keeps_raising_is_asked_at_most_twice() {
     set_dial(&wf, 0);
     let point = "Decide which roles get the export";
     for n in 0..20 {
-        model.push("assess", assessed(&[(point, "medium", None)]));
+        model.push("assess", assessed(&[(point, "medium")]));
         model.push(
             "ask",
             json!({"phase": "questions", "questions": [format!("Wording {n}: who may export?")]}),
@@ -2099,14 +2082,14 @@ fn an_ask_receipt_says_what_settled_the_points_only_to_a_server_that_takes_it() 
         let wf = open(&h, &model, Some(&brain), 3);
         set_dial(&wf, 0);
         let point = "Who may export?";
-        model.push("assess", assessed(&[(point, "medium", None)]));
+        model.push("assess", assessed(&[(point, "medium")]));
         model.push("ask", json!({"phase": "questions", "questions": [point]}));
         model.push(
             "incorporate",
             json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
                 "remainingAmbiguities": ["Something new"], "resolved": false}),
         );
-        model.push("assess", assessed(&[(point, "medium", None)]));
+        model.push("assess", assessed(&[(point, "medium")]));
         model.push("ask", json!({"phase": "questions", "questions": []}));
         let (_, run) = start(&wf, "Let people export invoices");
         answer_all(&wf, &run, answer);
@@ -2134,14 +2117,14 @@ fn about_to_settle(h: &Harness) -> (Arc<Model>, Arc<FakeBrain>, Workflows, Strin
     let wf = open(h, &model, Some(&brain), 3);
     set_dial(&wf, 0);
     let point = "Who may export?";
-    model.push("assess", assessed(&[(point, "medium", None)]));
+    model.push("assess", assessed(&[(point, "medium")]));
     model.push("ask", json!({"phase": "questions", "questions": [point]}));
     model.push(
         "incorporate",
         json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
             "remainingAmbiguities": ["Something new"], "resolved": false}),
     );
-    model.push("assess", assessed(&[(point, "medium", None)]));
+    model.push("assess", assessed(&[(point, "medium")]));
     model.push("ask", json!({"phase": "questions", "questions": []}));
     let (_, run) = start(&wf, "Let people export invoices");
     (model, brain, wf, run)
@@ -2251,40 +2234,87 @@ fn a_lost_answer_is_fetched_with_the_first_receipt_once_the_gateway_is_back() {
     }
 }
 
-/// The lost answer never comes back. After the gateway's fifteen minutes the run goes on here
-/// with the person's answers, the server's run is ended, and the chat says so once.
+/// The lost answer never comes back. While the server may still have it, the first receipt is
+/// tried every five minutes; after its fifteen minutes, or at once when it says the run has moved
+/// on, the work waits for the person: told once, their answers kept, and the run still Tamma
+/// AI's. Nothing tries again by itself, not even after a restart. Continue tries once more, and
+/// Cancel ends it.
 #[test]
-fn a_run_never_hangs_on_an_answer_that_is_gone() {
-    for kept_no_longer in [false, true] {
-        let h = Harness::new();
-        let (_, brain, wf, run) = about_to_settle(&h);
-        brain.lose_settled.store(true, Ordering::SeqCst);
-        answer_all(&wf, &run, "Admins only");
-        brain.rolled_back.store(true, Ordering::SeqCst);
-        brain.answers_gone.store(kept_no_longer, Ordering::SeqCst);
-        wf.requirements_drive(&run).unwrap();
-        for _ in 0..3 {
-            assert_eq!(get(&wf, &run)["engine"], "brain");
-            h.clock.set(h.clock_now() + 5 * 60_000);
-            tick(&wf);
-        }
-        let r = get(&wf, &run);
-        assert_eq!(r["engine"], "local", "{r}");
-        assert_eq!(r["waiting_for_you"], true, "{r}");
-        assert!(r["last_error"].is_null(), "{r}");
-        assert_eq!(brain.state("srv-1").stage, "halt", "the server's run ended");
-        let told = h
-            .events_of("ORC.MESSAGE.APPENDED")
+fn an_answer_that_is_gone_leaves_the_work_waiting_for_the_person() {
+    let told = |h: &Harness| {
+        h.events_of("ORC.MESSAGE.APPENDED")
             .iter()
             .filter(|e| {
                 e["text"]
                     .as_str()
-                    .is_some_and(|t| t.contains("goes on with the requirements on this computer"))
+                    .is_some_and(|t| t.contains("press Continue to try again, or cancel it"))
             })
-            .count();
-        assert_eq!(told, 1);
-        respond(&wf, &run, "approve");
-        assert_eq!(get(&wf, &run)["status"], "completed");
+            .count()
+    };
+    for moved_on in [false, true] {
+        let h = Harness::new();
+        let (model, brain, wf, run) = about_to_settle(&h);
+        brain.lose_settled.store(true, Ordering::SeqCst);
+        answer_all(&wf, &run, "Admins only");
+        brain.rolled_back.store(true, Ordering::SeqCst);
+        brain.answers_gone.store(moved_on, Ordering::SeqCst);
+        wf.requirements_drive(&run).unwrap();
+        let work = get(&wf, &run)["work_workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for _ in 0..if moved_on { 0 } else { 3 } {
+            assert_eq!(told(&h), 0, "still trying");
+            h.clock.set(h.clock_now() + 5 * 60_000);
+            tick(&wf);
+        }
+        let held = |wf: &Workflows| {
+            let r = get(wf, &run);
+            assert_eq!(r["engine"], "brain", "{r}");
+            assert_eq!(r["status"], "active", "{r}");
+            assert_eq!(r["stage"], "ask", "{r}");
+            assert!(r["answers"].to_string().contains("Admins only"), "{r}");
+            assert_eq!(work_status(wf, &work), "waiting");
+        };
+        held(&wf);
+        assert_eq!(told(&h), 1);
+        let waiting = h.events_of("WORKFLOW.RUN.WAITING");
+        assert_eq!(waiting.last().unwrap()["waiting_on"], "person");
+        assert_ne!(brain.state("srv-1").stage, "halt", "not ended by itself");
+        // Nothing tries again by itself.
+        let sent = settled_sent(&brain).len();
+        drop(wf);
+        let wf = open(&h, &model, Some(&brain), 3);
+        wf.requirements_resume(json!({})).unwrap();
+        h.clock.set(h.clock_now() + 24 * 60 * 60_000);
+        tick(&wf);
+        wf.drive(&work).unwrap();
+        held(&wf);
+        assert_eq!(settled_sent(&brain).len(), sent);
+        // Continue: the first receipt once more, and the work waits again.
+        let go_on = |wf: &Workflows| {
+            wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+                .unwrap()
+        };
+        go_on(&wf);
+        held(&wf);
+        assert_eq!(settled_sent(&brain).len(), sent + 1);
+        assert_eq!(settled_sent(&brain).last().unwrap(), "answers");
+        assert_eq!(told(&h), 2);
+        if moved_on {
+            wf.workflow_cancel(json!({"workflow_id": work}), "local:test")
+                .unwrap();
+            assert_eq!(work_status(&wf, &work), "cancelled");
+            assert_eq!(get(&wf, &run)["status"], "cancelled");
+            assert_eq!(brain.state("srv-1").stage, "halt", "ended there too");
+        } else {
+            // The gateway is back, and still has the answer.
+            brain.rolled_back.store(false, Ordering::SeqCst);
+            go_on(&wf);
+            let r = get(&wf, &run);
+            assert_eq!(r["stage"], "approve", "{r}");
+            assert_eq!(r["engine"], "brain", "{r}");
+        }
     }
 }
 
@@ -2341,7 +2371,7 @@ fn a_run_asks_until_it_is_answered() {
         json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
             "remainingAmbiguities": ["Something new"], "resolved": false}),
     );
-    model.push("assess", assessed(&[(GENERAL_QUESTION, "medium", None)]));
+    model.push("assess", assessed(&[(GENERAL_QUESTION, "medium")]));
     model.push("ask", json!({"phase": "questions", "questions": []}));
     answer_all(&wf, &run, "Admins only, as CSV");
     let r = get(&wf, &run);
@@ -2361,7 +2391,7 @@ fn an_open_point_nothing_asks_is_sent_as_the_question() {
     let wf = open(&h, &model, Some(&brain), 3);
     set_dial(&wf, 0);
     let point = "Who may export?";
-    model.push("assess", assessed(&[(point, "medium", None)]));
+    model.push("assess", assessed(&[(point, "medium")]));
     model.push("ask", json!({"phase": "questions", "questions": []}));
     let (_, run) = start(&wf, "Let people export invoices");
     let r = get(&wf, &run);
@@ -9939,25 +9969,18 @@ enum RoundBy {
     /// The person in chat; the Orchestrator passes the reply on with its reading of it.
     Relayed,
     /// The person on the card, the round then stored without who gave it (as kept before
-    /// rounds said so). Only with points that repeat the questions' own text: a link is read
-    /// when the document is written, and a legacy round had no author then either.
+    /// rounds said so).
     Unrecorded,
 }
 
 /// The s1 roombook run up to the open-points card: the person answers the round (`answer` for
-/// each question id, or `None` to skip it), the writer restates r1q5 and r1q2 as open points
-/// (in the write step's `{point, restates, description}` output shape, which 0.1.70 reads by
-/// `description`), and the person approves on the card. Returns the open-points card, `Null`
-/// when none opened.
+/// each question id, or `None` to skip it), the writer gives r1q5 and r1q2, word for word, as open
+/// points, and the person approves on the card. Returns the open-points card, `Null` when none
+/// opened.
 fn roombook_open_points_after_card_approval(
     answer: impl Fn(&str) -> Option<&'static str>,
 ) -> Value {
     roombook_open_points(RoundBy::Card, answer)
-}
-
-/// [`roombook_open_points_after_card_approval`], with the round answered `by`.
-fn roombook_open_points(by: RoundBy, answer: impl Fn(&str) -> Option<&'static str>) -> Value {
-    roombook_open_points_written(by, answer, false)
 }
 
 /// The r1q5 and r1q2 questions of the roombook round, word for word.
@@ -9965,13 +9988,8 @@ const ROOMBOOK_R1Q5: &str =
     "What should happen to a moved meeting when the series is moved or edited later?";
 const ROOMBOOK_R1Q2: &str = "Which bookings that cross midnight should London allow?";
 
-/// [`roombook_open_points`]; with `echo` the writer gives the open points as the questions'
-/// own text, as plain strings without `restates`.
-fn roombook_open_points_written(
-    by: RoundBy,
-    answer: impl Fn(&str) -> Option<&'static str>,
-    echo: bool,
-) -> Value {
+/// [`roombook_open_points_after_card_approval`], with the round answered `by`.
+fn roombook_open_points(by: RoundBy, answer: impl Fn(&str) -> Option<&'static str>) -> Value {
     let h = Harness::new();
     let model = Model::new();
     let wf = Arc::new(open(&h, &model, None, 3));
@@ -9998,30 +10016,9 @@ fn roombook_open_points_written(
         ]}),
     );
     let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
-    let (moved, london) = if echo {
-        (ROOMBOOK_R1Q5, ROOMBOOK_R1Q2)
-    } else {
-        ("When a later 'this and following' move covers an occurrence that was moved on its own earlier, does that occurrence shift by the same amount from its moved time, or stay where it is?",
-         "Is the London room open all 24 hours, so that any booking that crosses midnight is within opening hours?")
-    };
-    // Rated as in the 0.1.70 run, whose assessment named no question; here it names the ones the
-    // writer does (#1232). In a question's own words no link is needed.
-    let link = |id| if echo { None } else { Some(id) };
-    model.push(
-        "assess",
-        assessed(&[
-            (moved, "medium", link("r1q5")),
-            (london, "low", link("r1q2")),
-        ]),
-    );
-    let open_points = if echo {
-        json!([moved, london])
-    } else {
-        json!([
-            {"point": moved, "restates": "r1q5", "description": moved},
-            {"description": london, "restates": "r1q2"}
-        ])
-    };
+    let (moved, london) = (ROOMBOOK_R1Q5, ROOMBOOK_R1Q2);
+    // Rated as in the 0.1.70 run.
+    model.push("assess", assessed(&[(moved, "medium"), (london, "low")]));
     model.push(
         "write",
         json!({
@@ -10030,14 +10027,14 @@ fn roombook_open_points_written(
             "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking or a series can be moved.", "asks": asks}],
             "outOfScope": [],
             "assumptions": [],
-            "openPoints": open_points
+            "openPoints": [moved, london]
         }),
     );
-    // Sent back when a linked point's question has the person's own answer (`linked_open_points`):
+    // Sent back when a point's question has the person's own answer (`linked_open_points`):
     // the writer states those decisions under assumptions, naming the question, and keeps the
     // rest open. Unused when nothing is sent back.
-    if !echo {
-        let theirs = |id: &str| matches!(by, RoundBy::Card) && answer(id).is_some();
+    {
+        let theirs = |id: &str| by == RoundBy::Card && answer(id).is_some();
         let mut decided = Vec::new();
         let mut still_open = Vec::new();
         for (point, id, chose) in [
@@ -10055,7 +10052,7 @@ fn roombook_open_points_written(
                     "why": "The person left it to Tamma", "ask_id": id}),
                 );
             } else {
-                still_open.push(json!({"point": point, "restates": id, "description": point}));
+                still_open.push(json!(point));
             }
         }
         model.push(
@@ -10160,10 +10157,6 @@ fn roombook_open_points_written(
         }
     }
     if by == RoundBy::Unrecorded {
-        assert!(
-            echo,
-            "a legacy round with links is not a state any run reaches"
-        );
         let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
         let rounds: String = db
             .query_row(
@@ -10184,14 +10177,13 @@ fn roombook_open_points_written(
     }
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve");
-    // The person sees the points as written, without the link.
+    // The person sees both points: open, or as Tamma's decision.
     let doc = r["document"].as_str().unwrap();
     assert!(
         doc.contains(moved) && doc.contains(london),
         "the document keeps both points"
     );
     assert!(!doc.contains("r1q2"), "the document names no question id");
-    assert!(model.last_prompt("write").contains("\"restates\""));
     // The person approves on the card.
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
@@ -10202,29 +10194,24 @@ fn roombook_open_points_written(
 /// Bench run s1 (orch-claude-opus-5): the person answered round questions r1q5 and r1q2 with
 /// "No preference … Use your judgment", the draft turned both into open points, the person
 /// approved the requirements, and an "Open points in the requirements" card asked both again
-/// (13:25:08). An open point that restates a round question names its id (`restates`). The
-/// person's own answer to that question does not settle it: the write goes back for Tamma's
+/// (13:25:08). Here the open points are the questions' own words. The person's own answer to the
+/// question is not the decision: the write goes back for Tamma's
 /// concrete decision, stated as its assumption with the answer it rests on, which the person
 /// approves on the card; approving never opens a second card.
 #[test]
-fn open_points_that_restate_answered_or_delegated_questions_are_never_asked_again() {
+fn open_points_that_are_answered_or_delegated_questions_are_never_asked_again() {
     let card = roombook_open_points_after_card_approval(|id| {
         Some(match id {
             "r1q2" | "r1q5" => LEFT_TO_TAMMA,
             _ => "Let the user pick; same elapsed time; same UID with a higher SEQUENCE.",
         })
     });
-    assert_eq!(
-        card,
-        Value::Null,
-        "points that restate answered questions are not asked again"
-    );
+    assert_eq!(card, Value::Null, "answered questions are not asked again");
 }
 
-/// A link leads to Tamma's decision only from the person's own answer to its question: a
-/// question they skipped leaves its point open, and the card asks it (once).
+/// A question the person skipped leaves its point open, and the card asks it (once).
 #[test]
-fn a_linked_open_point_whose_question_the_person_skipped_is_still_asked() {
+fn an_open_point_whose_question_the_person_skipped_is_still_asked() {
     let card = roombook_open_points_after_card_approval(|id| match id {
         "r1q2" => None,
         "r1q5" => Some(LEFT_TO_TAMMA),
@@ -10236,69 +10223,26 @@ fn a_linked_open_point_whose_question_the_person_skipped_is_still_asked() {
         questions[0]["question"]
             .as_str()
             .unwrap()
-            .starts_with("Is the London room open"),
+            .starts_with(ROOMBOOK_R1Q2),
         "the card asks the London point"
     );
 }
 
-/// The two linked points the roombook card asks when no answer of the person's own settled them.
-fn asks_both_linked_points(card: &Value) {
-    let questions: Vec<&str> = card["subject"]["questions"]
-        .as_array()
-        .expect("an open-points card")
-        .iter()
-        .map(|q| q["question"].as_str().unwrap())
-        .collect();
-    assert_eq!(questions.len(), 2);
-    assert!(
-        questions.iter().any(|q| q.starts_with("When a later"))
-            && questions
-                .iter()
-                .any(|q| q.starts_with("Is the London room open")),
-        "case=both_points_asked, count {}",
-        questions.len()
-    );
-}
-
-/// #1109 review: a link leads to Tamma's decision only from the person's own answer to its
-/// question on the card. Answers the Orchestrator gave by itself, or a note for the whole round,
-/// leave the linked points open: the card asks both.
-#[test]
-fn linked_open_points_stay_open_after_answers_that_are_not_the_persons_own() {
-    let left = |_: &str| Some(LEFT_TO_TAMMA);
-    asks_both_linked_points(&roombook_open_points(RoundBy::Orchestrator, left));
-    asks_both_linked_points(&roombook_open_points(RoundBy::WholeRound, left));
-}
-
-/// #1109 review: when the Orchestrator passes the person's chat reply on, the per-question
-/// answers are its own reading of that reply, never the person's words: the person's message is
-/// recorded whole as their round, the Orchestrator's reading as its own, and the card asks the
-/// linked points.
-#[test]
-fn a_chat_reply_passed_on_settles_no_linked_open_point() {
-    asks_both_linked_points(&roombook_open_points(RoundBy::Relayed, |_| {
-        Some(LEFT_TO_TAMMA)
-    }));
-}
-
-/// #1109 review (Fable, MEDIUM 4): an open point written as a question's own text, with no
-/// `restates`, is settled by text only by the person's own answer to that question on the card.
+/// #1109 review (Fable, MEDIUM 4): an open point written as a question's own text is
+/// settled only by the person's own answer to that question on the card.
 /// The Orchestrator's answers, a note for the whole round, its reading of a chat reply, or a
 /// round that does not say who gave it (`by_person`), settle nothing: the card asks both points.
 #[test]
 fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answer() {
     let left = |_: &str| Some(LEFT_TO_TAMMA);
-    assert_eq!(
-        roombook_open_points_written(RoundBy::Card, left, true),
-        Value::Null
-    );
+    assert_eq!(roombook_open_points(RoundBy::Card, left), Value::Null);
     for by in [
         RoundBy::Orchestrator,
         RoundBy::WholeRound,
         RoundBy::Relayed,
         RoundBy::Unrecorded,
     ] {
-        let card = roombook_open_points_written(by, left, true);
+        let card = roombook_open_points(by, left);
         let questions: Vec<&str> = card["subject"]["questions"]
             .as_array()
             .expect("an open-points card")
@@ -10317,13 +10261,10 @@ fn an_open_point_that_repeats_a_question_is_settled_only_by_the_persons_own_answ
 
 /// Bench run s1 (orch-claude-opus-5, 0.1.70, 15:43–15:45): the person answered round 1 on the
 /// card (r1q3, r1q4 and r1q5 with "No preference …"), the writer reworded r1q4, r1q5 and r1q3
-/// as open points 1–3 without naming them, and the open-points card asked them again. The
-/// questions, answers, points and the assessment's ratings are the run's, word for word.
-/// `writer` and `assessment` say which step names each reworded point's question; in the run
-/// neither did. Only when both do (#1232) are they settled: the write goes back, the writer
-/// states Tamma's decisions from the person's card answers as its assumptions, and the card
-/// asks only the new point. Otherwise all four are asked.
-fn moved_meeting_open_points(writer: bool, assessment: bool) -> Vec<String> {
+/// as open points 1–3, and the open-points card asked them again. The questions, answers, points
+/// and the assessment's ratings are the run's, word for word. A reworded point is a new one
+/// (#1232): all four are asked, also when the writer decides three of them from the answers.
+fn moved_meeting_open_points(writer_decides: bool) -> Vec<String> {
     const LEFT: &str =
         "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request.";
     const SERIES: &str = "For a recurring meeting, ask: \"this one\" or \"this and following\". \"This and following\" shifts every later meeting by the same amount, the same number of days and the same new local start time, and they all stay in the one series. If any new time is taken or outside opening hours, refuse the whole move, say which dates, and leave everything as it was.";
@@ -10347,28 +10288,32 @@ fn moved_meeting_open_points(writer: bool, assessment: bool) -> Vec<String> {
             {"text": "If a meeting has already been moved and someone later moves the whole series, what happens to that meeting?", "options": ["It keeps its own new time", "It follows the series move"]},
         ]}),
     );
-    let link = |id| assessment.then_some(id);
     model.push(
         "assess",
         assessed(&[
-            (length, "medium", link("r1q4")),
-            (moved, "medium", link("r1q5")),
-            (london, "low", link("r1q3")),
-            (room, "medium", None),
+            (length, "medium"),
+            (moved, "medium"),
+            (london, "low"),
+            (room, "medium"),
         ]),
     );
     // A second round would ask the medium points; here that step asks nothing.
     model.push("ask", json!({"phase": "questions", "questions": []}));
-    let open_points = if writer {
-        json!([
-            {"point": length, "restates": "r1q4", "description": length},
-            {"point": moved, "restates": "r1q5", "description": moved},
-            {"point": london, "restates": "r1q3", "description": london},
-            room
-        ])
-    } else {
-        json!([length, moved, london, room])
-    };
+    let mut assumptions = json!([
+        "A move keeps the booking's identity (its id and feed UID) and increases SEQUENCE."
+    ]);
+    if writer_decides {
+        for (point, id, chose) in [
+            (length, "r1q4", "Same elapsed (UTC) time"),
+            (moved, "r1q5", "It shifts from its current time"),
+            (london, "r1q3", "Only an end of exactly 00:00 is allowed"),
+        ] {
+            assumptions.as_array_mut().unwrap().push(
+                json!({"about": point, "chose": chose, "keeps_existing": true,
+                "why": "The person left it to Tamma", "ask_id": id}),
+            );
+        }
+    }
     let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
     model.push(
         "write",
@@ -10377,34 +10322,10 @@ fn moved_meeting_open_points(writer: bool, assessment: bool) -> Vec<String> {
             "summary": "Move a booking to another time, day or room, recurring meetings included.",
             "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking or a series can be moved.", "asks": asks}],
             "outOfScope": [],
-            "assumptions": ["A move keeps the booking's identity (its id and feed UID) and increases SEQUENCE."],
-            "openPoints": open_points
+            "assumptions": assumptions,
+            "openPoints": [length, moved, london, room]
         }),
     );
-    if writer {
-        // Sent back (`linked_open_points`): the decisions from the person's card answers go
-        // under assumptions, naming their questions; the unlinked point stays open.
-        let decide = |point: &str, id: &str, chose: &str| {
-            json!({"about": point, "chose": chose, "keeps_existing": true,
-                "why": "The person left it to Tamma", "ask_id": id})
-        };
-        model.push(
-            "write",
-            json!({
-                "issueId": "local",
-                "summary": "Move a booking to another time, day or room, recurring meetings included.",
-                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A booking or a series can be moved.", "asks": asks}],
-                "outOfScope": [],
-                "assumptions": [
-                    "A move keeps the booking's identity (its id and feed UID) and increases SEQUENCE.",
-                    decide(length, "r1q4", "Same elapsed (UTC) time"),
-                    decide(moved, "r1q5", "It shifts from its current time"),
-                    decide(london, "r1q3", "Only an end of exactly 00:00 is allowed"),
-                ],
-                "openPoints": [room]
-            }),
-        );
-    }
     let (work, run) = start(
         &wf,
         "Move a booking instead of cancelling and re-booking, recurring meetings included. A moved meeting keeps its length. Fix the London room, our 24-hour night desk.",
@@ -10445,27 +10366,17 @@ fn moved_meeting_open_points(writer: bool, assessment: bool) -> Vec<String> {
 }
 
 #[test]
-fn reworded_open_points_the_writer_links_become_tammas_decisions_from_the_persons_card_answers() {
-    let asked = moved_meeting_open_points(true, true);
-    assert_eq!(asked.len(), 1);
-    assert!(
-        asked[0].starts_with("For a \"this and following\" move to another room"),
-        "the card asks the unlinked point"
-    );
-    // One step alone settles nothing. In 0.1.70 neither named a question.
-    for (writer, assessment) in [(true, false), (false, true), (false, false)] {
-        assert_eq!(
-            moved_meeting_open_points(writer, assessment).len(),
-            4,
-            "writer={writer} assessment={assessment}"
-        );
+fn reworded_open_points_are_asked_again() {
+    for writer_decides in [false, true] {
+        let asked = moved_meeting_open_points(writer_decides);
+        assert_eq!(asked.len(), 4, "writer_decides={writer_decides}: {asked:?}");
     }
 }
 
 /// #1109 review (Fable, M2; shepherd ruling): a chat reply the Orchestrator passes on settles
 /// no open point. In a round that asked one question, the person's whole message ("also make
-/// it blue") is their reply to it (#1113), but still no answer to that question's linked open
-/// point: the open-points card asks it.
+/// it blue") is their reply to it (#1113), but still no answer to that question when it is
+/// listed as an open point: the open-points card asks it.
 #[test]
 fn a_chat_reply_passed_on_in_a_one_question_round_settles_no_open_point() {
     let h = Harness::new();
@@ -10481,7 +10392,6 @@ fn a_chat_reply_passed_on_in_a_one_question_round_settles_no_open_point() {
             {"text": colour, "options": ["Blue", "Grey"]},
         ]}),
     );
-    let point = "Should the export button be blue in the dark theme too?";
     let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
     model.push(
         "write",
@@ -10491,7 +10401,7 @@ fn a_chat_reply_passed_on_in_a_one_question_round_settles_no_open_point() {
             "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An export button exports invoices.", "asks": asks}],
             "outOfScope": [],
             "assumptions": [],
-            "openPoints": [{"point": point, "restates": "r1q1", "description": point}]
+            "openPoints": [colour]
         }),
     );
     let (work, run) = start(&wf, "Add an export button for invoices.");
@@ -10532,30 +10442,30 @@ fn a_chat_reply_passed_on_in_a_one_question_round_settles_no_open_point() {
         questions[0]["question"]
             .as_str()
             .unwrap()
-            .starts_with(point),
+            .starts_with(colour),
         "the card asks that point"
     );
 }
 
-/// The open-points card asks only what the person's answers leave open (#1232). The writer links
-/// both points to an answered question and decides them. The first is settled: the assessment
-/// named the same question. The second is asked, and its decision not stated, whatever its
-/// rating, unless the assessment, on its own, named that same question for an open choice. With
-/// both settled there is no card, and the approval shows the decisions with their answers.
+/// The open-points card asks only what the person's answers leave open (#1232). The writer decides
+/// both points from an answered question. The first is that question, word for word: settled. The
+/// second is asked, and its decision not stated, whatever its rating, unless it too is the
+/// question. With both settled there is no card, and the approval shows the decisions with their
+/// answers.
 #[test]
 fn the_open_points_card_asks_only_what_the_answers_leave_open() {
-    let length = "Is the length kept in elapsed minutes?";
+    let length = "How is a meeting's length kept across a clock change?";
+    let taken = "What happens when a new slot is taken?";
     let past = "Are meetings that already took place moved too?";
     let form = "Reuse the existing booking form pattern";
-    for (second, severity, kind, restates, settled) in [
-        (past, "medium", "question", Value::Null, false),
-        (past, "low", "question", Value::Null, false),
-        (past, "low", "question", json!("r1q1"), false),
-        (form, "low", "recommendation", json!("r1q2"), false),
-        (past, "medium", "question", json!("r1q2"), true),
-        (past, "low", "question", json!("r1q2"), true),
+    for (second, severity, settled) in [
+        (past, "medium", false),
+        (past, "low", false),
+        (form, "low", false),
+        (taken, "medium", true),
+        (taken, "low", true),
     ] {
-        let case = format!("{second} {severity} {kind} {restates}");
+        let case = format!("{second} {severity}");
         let h = Harness::new();
         let model = Model::new();
         let wf = open(&h, &model, None, 3);
@@ -10564,14 +10474,14 @@ fn the_open_points_card_asks_only_what_the_answers_leave_open() {
         model.push(
             "ask",
             json!({"phase": "questions", "questions": [
-                {"text": "How is a meeting's length kept across a clock change?"},
-                {"text": "What happens when a new slot is taken?"},
+                {"text": length},
+                {"text": taken},
             ]}),
         );
-        let mut found = assessed(&[(length, severity, Some("r1q1")), (second, severity, None)]);
-        found["ambiguities"][1]["kind"] = json!(kind);
-        found["ambiguities"][1]["restates"] = restates;
-        model.push("assess", found);
+        model.push(
+            "assess",
+            assessed(&[(length, severity), (second, severity)]),
+        );
         // A medium point would be asked in a second round; here that step asks nothing.
         model.push("ask", json!({"phase": "questions", "questions": []}));
         let decision = |about: &str, id: &str, chose: &str| {
@@ -10590,10 +10500,7 @@ fn the_open_points_card_asks_only_what_the_answers_leave_open() {
                     decision(length, "r1q1", "Elapsed minutes stay the same"),
                     decision(second, "r1q2", "Past meetings stay where they are"),
                 ],
-                "openPoints": [
-                    {"point": length, "restates": "r1q1", "description": length},
-                    {"point": second, "restates": "r1q2", "description": second},
-                ]
+                "openPoints": [length, second]
             }),
         );
         let (work, run) = start(&wf, "Let people move a series.");
@@ -11386,7 +11293,7 @@ fn a_message_passed_on_with_one_answer_settles_only_that_question() {
     );
     model.push(
         "assess",
-        assessed(&[("The export period is not given.", "medium", None)]),
+        assessed(&[("The export period is not given.", "medium")]),
     );
     model.push(
         "ask",
@@ -12334,7 +12241,7 @@ fn a_reply_to_the_one_question_a_round_shows_settles_it_beside_a_dropped_repeat(
         json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices.",
                "remainingAmbiguities": ["Which locale?"]}),
     );
-    model.push("assess", assessed(&[("Which locale?", "medium", None)]));
+    model.push("assess", assessed(&[("Which locale?", "medium")]));
     model.push(
         "ask",
         json!({"phase": "questions", "questions": [
