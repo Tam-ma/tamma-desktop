@@ -1754,7 +1754,7 @@ impl Workflows {
             request: data.request.clone(),
             clarified: data.clarified.clone(),
             seeds: data.seeds.clone(),
-            minor: data.minor.clone(),
+            asked_points: data.asked_points.clone(),
             restated: data.restated.clone(),
             asked: data.questions.clone(),
             answers: data.answers.clone(),
@@ -1968,8 +1968,12 @@ impl Workflows {
             }
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
-                d.minor.clone_from(&out.minor);
                 d.restated.clone_from(&out.restated);
+            }
+            for p in &out.asked_points {
+                if !d.asked_points.contains(p) {
+                    d.asked_points.push(p.clone());
+                }
             }
             // The person already answered Tamma's questions in chat before this work started,
             // and their setting accepts requirements: what the assessment still finds unclear

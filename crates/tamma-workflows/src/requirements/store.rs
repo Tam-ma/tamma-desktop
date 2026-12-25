@@ -348,9 +348,9 @@ pub(crate) struct LocalData {
     pub is_bug: bool,
     pub clarified: Option<String>,
     pub seeds: Vec<String>,
-    /// The low ones of `seeds`, from an assessment that had read an answer (see
-    /// [`super::stages::StageInputs::minor`]).
-    pub minor: Vec<String>,
+    /// The points the question rounds so far were given to ask (see
+    /// [`super::stages::StageInputs::asked_points`]).
+    pub asked_points: Vec<String>,
     /// The ones of `seeds` that assessment said a question already asked settles, each with the
     /// question's id (see [`super::stages::StageInputs::restated`]).
     pub restated: Vec<(String, String)>,
@@ -371,8 +371,8 @@ pub(crate) struct LocalData {
     pub assumed: Vec<super::assumed::Assumed>,
 }
 
-/// Where a run's low open points are kept.
-const MINOR_SCOPE: &str = "requirements.minor_points";
+/// Where the points a run's question rounds were given to ask are kept.
+const ASKED_POINTS_SCOPE: &str = "requirements.asked_points";
 
 /// Where a run's points that restate a question already asked are kept.
 const RESTATED_SCOPE: &str = "requirements.restated_points";
@@ -493,11 +493,11 @@ pub(crate) fn release_trouble(conn: &Connection, workflow_id: &str) -> Result<us
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     let mut d = local_data(conn, run_id)?;
     d.change_by = change_author(crate::inputs::kept_strict(conn, CHANGE_BY_SCOPE, run_id)?);
-    // Unreadable or not kept: no point counts as low, so each is the person's.
-    d.minor = crate::inputs::kept(conn, MINOR_SCOPE, run_id)?
+    // Unreadable or not kept: no point counts as given to ask before.
+    d.asked_points = crate::inputs::kept(conn, ASKED_POINTS_SCOPE, run_id)?
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    // The same: no point counts as asked already.
+    // The same: no point counts as settled, so each is the person's.
     d.restated = crate::inputs::kept(conn, RESTATED_SCOPE, run_id)?
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
@@ -534,7 +534,7 @@ fn local_data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                 is_bug: r.get::<_, i64>(1)? != 0,
                 clarified: r.get(2)?,
                 seeds: parse(r.get(3)?),
-                minor: Vec::new(),
+                asked_points: Vec::new(),
                 restated: Vec::new(),
                 questions: parse(r.get(4)?),
                 answers: parse(r.get(5)?),
@@ -578,10 +578,10 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
         Some(by) => crate::inputs::keep(conn, CHANGE_BY_SCOPE, run_id, &Value::from(by))?,
         None => crate::inputs::forget(conn, CHANGE_BY_SCOPE, run_id)?,
     }
-    if d.minor.is_empty() {
-        crate::inputs::forget(conn, MINOR_SCOPE, run_id)?;
+    if d.asked_points.is_empty() {
+        crate::inputs::forget(conn, ASKED_POINTS_SCOPE, run_id)?;
     } else {
-        crate::inputs::keep(conn, MINOR_SCOPE, run_id, &serde_json::to_value(&d.minor)?)?;
+        crate::inputs::keep(conn, ASKED_POINTS_SCOPE, run_id, &serde_json::to_value(&d.asked_points)?)?;
     }
     if d.restated.is_empty() {
         crate::inputs::forget(conn, RESTATED_SCOPE, run_id)?;
