@@ -5637,7 +5637,9 @@ version = "0.1.73"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "hex",
+ "hmac",
  "jsonschema",
  "nix 0.28.0",
  "proc-macro2",
