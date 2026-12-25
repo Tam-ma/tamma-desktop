@@ -80,7 +80,7 @@ pub enum GitError {
     /// The command needs programs only the repository's own settings name, so it wasn't
     /// started ([`crate::programs`]). Setting names, for the person at this computer: they can
     /// hold text the repository chose, so the message holds none.
-    #[error("the repository's own git settings name programs this step would start, so it was not started")]
+    #[error("{REPOSITORY_PROGRAMS}")]
     RepositoryPrograms(Vec<String>),
     #[error("registry: {0}")]
     Registry(String),
@@ -153,6 +153,9 @@ impl GitError {
         }
     }
 }
+
+/// What stopped and who can go on. An agent reads this too, so it says who answers.
+pub const REPOSITORY_PROGRAMS: &str = "this project's own git settings name programs this step would start, so it was not started and nothing was lost; only the person can allow them, in Tamma Desktop under Settings → Projects, and then start the work again";
 
 /// Stable machine code (`data.code`) for [`GitError::RepositoryPrograms`].
 pub const REPOSITORY_PROGRAMS_CODE: &str = "PROJECT.GIT_PROGRAMS";

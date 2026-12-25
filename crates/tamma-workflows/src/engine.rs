@@ -2773,6 +2773,17 @@ impl Workflows {
         }
     }
 
+    /// The project's own Git settings name no program, or the person said to use them: otherwise
+    /// a run would stop at its first step that needs one. While that question is open nobody
+    /// starts work here, the Orchestrator included.
+    fn require_git_programs(&self, repo: &std::path::Path) -> Result<()> {
+        let result = match &self.cfg.ports.workspace {
+            Some(ws) => ws.git().programs_ready(repo),
+            None => tamma_git::Git::system().and_then(|git| git.programs_ready(repo)),
+        };
+        result.map_err(WorkflowError::from_git)
+    }
+
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
         self.start_workflow(raw, principal, false, None)
@@ -2942,6 +2953,7 @@ impl Workflows {
                 ));
             }
             self.require_git_identity(repo)?;
+            self.require_git_programs(repo)?;
         }
         // A caller's test command is never confirmed by being passed. Where the host asks the
         // person (it has a test command store), it is a suggestion for the project's test
@@ -7604,7 +7616,7 @@ impl Workflows {
         let Some(ws) = &self.cfg.ports.workspace else {
             return Ok(repo);
         };
-        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let git_err = WorkflowError::from_git;
         if let Some(id) = wf.outputs.values().find_map(|s| s["worktree_id"].as_str()) {
             // Re-check lockfile/config hashes at the start of each step; non-test stages never
             // block on pending installs, but cleanup/integrity errors fail closed.
@@ -9866,9 +9878,10 @@ impl Workflows {
         let repo = wf.params["repo_path"].as_str().ok_or_else(|| {
             WorkflowError::invalid("Choose a repository folder for this project.")
         })?;
-        let git_error = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let git_error = WorkflowError::from_git;
         let repo = std::path::Path::new(repo);
         self.require_git_identity(repo)?;
+        self.require_git_programs(repo)?;
         if let Some(record) = existing_checkout(ws, wf).map_err(git_error)? {
             return ws.active_path(&record.worktree_id).map_err(git_error);
         }
@@ -10182,7 +10195,7 @@ impl Workflows {
                 .as_str()
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
-        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let git_err = WorkflowError::from_git;
         let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
             .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
@@ -10386,7 +10399,7 @@ impl Workflows {
                 .as_str()
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
-        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let git_err = WorkflowError::from_git;
         let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
             .map_err(git_err)?;
         if let Some(ch) = change {
@@ -11833,13 +11846,7 @@ impl Workflows {
             .ok()
             .filter(|a: &Vec<String>| !a.is_empty());
         let lint: Option<Vec<String>> = serde_json::from_value(wf.params["lint_command"].clone())?;
-        let git_err = |e: tamma_git::GitError| {
-            WorkflowError::coded(
-                tamma_core::ErrorCode::Conflict,
-                "IMPLEMENT.GIT.FAILED",
-                e.to_string(),
-            )
-        };
+        let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.GIT.FAILED", e);
         let mut state = wf
             .outputs
             .get(stage_id)

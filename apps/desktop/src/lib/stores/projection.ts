@@ -2953,7 +2953,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             const open = Array.isArray(c["open"])
               ? (c["open"] as unknown[]).filter((item): item is string => typeof item === "string" && item.trim().length > 0)
               : [];
-            return [{ id, ok, reason: typeof c["reason"] === "string" ? c["reason"] : "", ...(open.length ? { open } : {}) }];
+            return [{ id, ok, reason: typeof c["reason"] === "string" ? c["reason"] : "", ...(open.length ? { open } : {}), ...(typeof c["code"] === "string" ? { code: c["code"] } : {}) }];
           })
         : [];
       const askedItems: CompletionAskedItem[] = Array.isArray(p["asked_items"])

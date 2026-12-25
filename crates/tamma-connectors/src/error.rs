@@ -176,6 +176,8 @@ impl From<tamma_git::GitError> for ConnectorError {
         // A blocked secret keeps its own code and counts (never a name).
         match &e {
             tamma_git::GitError::SecretBlocked(b) => err.with_data(b.data()),
+            tamma_git::GitError::RepositoryPrograms(_) => err
+                .with_data(serde_json::json!({"code": tamma_git::error::REPOSITORY_PROGRAMS_CODE})),
             _ => err,
         }
     }

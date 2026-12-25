@@ -683,6 +683,12 @@ pub(crate) fn run_failed(
         format!(
             "No account can run the {stage} step. Tamma stopped the run. Sign in to an account in Settings → AI accounts, then press Continue."
         )
+    } else if failure.code == Some(tamma_git::error::REPOSITORY_PROGRAMS_CODE) {
+        // Only the person answers it: started again before, the run would stop there again.
+        format!(
+            "Tamma stopped the run at the {stage} step: {} You can also press Continue there. What is done so far is kept.",
+            failure.message
+        )
     } else if failure.code == Some(crate::ports::REQUIREMENTS_STALLED) {
         // Its message already says why and how to go on.
         failure.message.to_owned()

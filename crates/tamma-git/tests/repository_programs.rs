@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tamma_core::spawn_retry::write_executable;
+use tamma_git::program_answers::{keep_in, Answer, Standing, State};
 use tamma_git::runner::Git;
 use tamma_git::{CheckoutMode, CreateRequest, GitError, Workspace, WorkspaceConfig};
 
@@ -114,6 +115,42 @@ impl Fx {
         for name in ["a.f", "a.g", "a.d", "a.t", "a.m"] {
             std::fs::write(self.repo.join(name), "two\n").unwrap();
         }
+    }
+
+    /// `main` and `side` change the same line of `a.m`.
+    fn both_change_a_m(&self) {
+        for (branch, text) in [("side", "side\n"), ("main", "main\n")] {
+            if branch == "side" {
+                assert!(self.plain(&["checkout", "-qf", "-b", "side"]));
+            } else {
+                assert!(self.plain(&["checkout", "-qf", "main"]));
+            }
+            std::fs::write(self.repo.join("a.m"), text).unwrap();
+            assert!(self.plain(&["commit", "-qm", branch, "--", "a.m"]));
+        }
+        self.ran();
+    }
+
+    /// Every test keeps its answers in one folder; each has a repository of its own.
+    fn answers(&self) {
+        static FOLDER: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let folder = FOLDER.get_or_init(|| tempfile::tempdir().unwrap());
+        keep_in(folder.path().join("answers"));
+    }
+
+    fn standing(&self) -> Standing {
+        self.git().programs_standing(&self.repo).unwrap()
+    }
+
+    fn say(&self, answer: Answer) -> Standing {
+        let shown = self.standing().fingerprint.unwrap();
+        let git = self.git();
+        git.answer_programs(&self.repo, &shown, answer).unwrap()
+    }
+
+    fn try_git(&self, args: &[&str]) -> Result<(), GitError> {
+        let out = self.git().cmd(&self.repo).args(args.to_vec()).run();
+        out.map(|_| ())
     }
 
     fn hooks(&self) {
@@ -321,7 +358,13 @@ fn a_step_that_needs_the_repositorys_program_is_not_started() {
     fx.plain(&["config", "--unset", "includeIf.gitdir:**/worktrees/**.path"]);
 
     fx.set("merge.own.driver", &fx.mark("merge"));
-    assert_eq!(stopped(&["merge", "HEAD"]), ["merge.own.driver"]);
+    fx.both_change_a_m();
+    assert!(fx.plain(&["checkout", "-q", "--detach", "main"]));
+    fx.plain(&["merge", "-q", "side"]);
+    assert_eq!(fx.ran(), names(&["merge", "person"]), "the stand-in works");
+    assert!(fx.plain(&["reset", "-q", "--hard", "main"]));
+    fx.ran();
+    assert_eq!(stopped(&["merge", "side"]), ["merge.own.driver"]);
     fx.set("core.sshCommand", &fx.mark("ssh"));
     fx.set("credential.helper", &format!("!{}", fx.mark("helper")));
     assert_eq!(
@@ -329,11 +372,19 @@ fn a_step_that_needs_the_repositorys_program_is_not_started() {
         ["core.sshcommand", "credential.helper"]
     );
     fx.set("commit.gpgSign", "true");
-    fx.set("gpg.program", &fx.mark("gpg"));
+    write_executable(
+        &fx.root.join("gpg"),
+        format!("#!/bin/sh\n{}\n", fx.mark("gpg")).as_bytes(),
+    )
+    .unwrap();
+    fx.set("gpg.program", &format!("{}/gpg", fx.root.display()));
+    fx.plain(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    assert!(fx.ran().contains("gpg"), "the stand-in works");
     assert_eq!(stopped(&["commit", "-q", "-m", "x"]), ["gpg.program"]);
     assert_eq!(fx.ran(), names(&[]));
 
     // What needs none of them goes on, with the person's own filter.
+    std::fs::write(fx.repo.join("a.g"), "three\n").unwrap();
     fx.git()
         .cmd(&fx.repo)
         .args(["add", "--", "a.g"])
@@ -409,4 +460,232 @@ fn a_working_copy_starts_nothing_and_saves_nothing_wrong() {
         Err(GitError::RepositoryPrograms(_))
     ));
     assert_eq!(fx.ran(), names(&[]));
+}
+
+fn is_stopped(result: Result<(), GitError>) -> bool {
+    matches!(result, Err(GitError::RepositoryPrograms(_)))
+}
+
+#[test]
+fn a_yes_counts_for_exactly_the_programs_shown() {
+    let fx = Fx::new();
+    fx.answers();
+    assert_eq!(fx.standing().state, State::None);
+    let own = fx.mark("own cat");
+    fx.set("filter.own.clean", &own);
+    fx.set("filter.own.required", "true");
+    fx.hooks();
+    fx.change();
+
+    assert!(is_stopped(fx.try_git(&["add", "-A"])));
+    let shown = fx.standing();
+    assert_eq!((shown.state, shown.waiting), (State::Asked, true));
+    let question = shown.question.unwrap();
+    let program = question.programs.first().unwrap();
+    assert_eq!(
+        (&*program.setting, &*program.value),
+        ("filter.own.clean", &*own)
+    );
+    assert!(question.named_in.iter().any(|f| f.ends_with(".git/config")));
+
+    // Before any work starts it is the same answer.
+    assert!(is_stopped(fx.git().programs_ready(&fx.repo)));
+    // "Stop" keeps it stopped, and it can still be changed.
+    assert_eq!(fx.say(Answer::Stop).state, State::Stopped);
+    assert!(is_stopped(fx.try_git(&["add", "-A"])));
+    assert_eq!(fx.standing().state, State::Stopped);
+    assert_eq!(fx.ran(), names(&[]));
+
+    assert_eq!(fx.say(Answer::Use).state, State::Used);
+    fx.git().programs_ready(&fx.repo).unwrap();
+    fx.try_git(&["add", "-A"]).unwrap();
+    assert_eq!(fx.ran(), names(&["own"]), "the program, and no hook");
+
+    // Another value is another question, which says what is new.
+    fx.set("filter.own.clean", &fx.mark("other cat"));
+    fx.change();
+    assert!(is_stopped(fx.try_git(&["add", "-A"])));
+    let shown = fx.standing();
+    assert_eq!(shown.state, State::Asked);
+    assert_eq!(shown.changed, ["filter.own.clean"]);
+    // So is one more setting.
+    fx.set("filter.own.clean", &own);
+    fx.try_git(&["add", "-A"]).unwrap();
+    fx.set("core.sshCommand", &fx.mark("ssh"));
+    assert!(is_stopped(fx.try_git(&["add", "-A"])));
+    assert_eq!(fx.standing().changed, ["core.sshcommand"]);
+    assert_eq!(fx.ran(), names(&["own"]));
+
+    // An answer to what was shown before says nothing about what is there now.
+    let old = fx.standing().fingerprint.unwrap();
+    fx.set("core.sshCommand", &fx.mark("ssh2"));
+    let git = fx.git();
+    assert!(git.answer_programs(&fx.repo, &old, Answer::Use).is_err());
+    assert!(is_stopped(fx.try_git(&["add", "-A"])));
+}
+
+#[test]
+fn a_yes_covers_the_projects_own_scripts_until_they_change() {
+    let fx = Fx::new();
+    fx.answers();
+    let tools = fx.repo.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let write = |name: &str, text: &str| {
+        write_executable(&tools.join(name), text.as_bytes()).unwrap();
+    };
+    let lib = format!("ran() {{ {}; }}\n", fx.mark("script"));
+    write(
+        "clean.sh",
+        "#!/bin/sh\n. \"$(dirname \"$0\")/lib\"\nran\ncat\n",
+    );
+    write("lib.sh", &lib);
+    write("lib", ". ./tools/lib.sh\n");
+    fx.set("filter.own.clean", "./tools/clean.sh");
+    fx.change();
+    let add = || fx.try_git(&["add", "--", "a.f"]);
+
+    assert!(is_stopped(add()));
+    let files = fx.standing().question.unwrap().files;
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        ["tools/clean.sh", "tools/lib", "tools/lib.sh"]
+    );
+    fx.say(Answer::Use);
+    add().unwrap();
+    assert_eq!(fx.ran(), names(&["script"]));
+
+    // A script that is only named by another one counts as well.
+    write("lib.sh", &format!("{lib}# new\n"));
+    fx.change();
+    assert!(is_stopped(add()));
+    assert_eq!(fx.standing().changed, ["tools/lib.sh"]);
+    assert_eq!(fx.ran(), names(&[]));
+    write("lib.sh", &lib);
+    add().unwrap();
+    fx.ran();
+    // A link to the same content is a change too.
+    std::fs::rename(tools.join("lib"), tools.join("lib2")).unwrap();
+    std::os::unix::fs::symlink("lib2", tools.join("lib")).unwrap();
+    assert!(is_stopped(add()));
+    assert_eq!(fx.ran(), names(&[]));
+}
+
+/// The same file by another spelling: through a link to the project, or its git folder.
+#[test]
+fn a_script_named_by_its_whole_path_is_covered_too() {
+    let fx = Fx::new();
+    fx.answers();
+    std::os::unix::fs::symlink(&fx.repo, fx.root.join("other")).unwrap();
+    let script = fx.repo.join(".git/clean.sh");
+    let write = |text: &str| write_executable(&script, text.as_bytes()).unwrap();
+    for value in [
+        script.to_string_lossy().into_owned(),
+        format!("sh {}/other/.git/clean.sh", fx.root.display()),
+        "sh \"$(git rev-parse --git-common-dir)/clean.sh\"".to_owned(),
+    ] {
+        write("cat\n");
+        fx.set("filter.own.clean", &value);
+        fx.say(Answer::Use);
+        fx.change();
+        fx.try_git(&["add", "-A"]).unwrap();
+        write("cat; :\n");
+        assert!(is_stopped(fx.try_git(&["add", "-A"])), "{value}");
+        assert_eq!(fx.standing().changed, [".git/clean.sh"], "{value}");
+    }
+}
+
+#[test]
+fn another_versions_script_is_asked_about_before_it_is_written() {
+    let fx = Fx::new();
+    fx.answers();
+    let script = fx.repo.join("filter.sh");
+    let write = |mark: &str| {
+        let text = format!("#!/bin/sh\n{}\n", fx.mark(mark));
+        write_executable(&script, text.as_bytes()).unwrap();
+    };
+    write("first cat");
+    std::fs::write(fx.repo.join("z.m"), "one\n").unwrap();
+    assert!(fx.plain(&["add", "-A"]));
+    assert!(fx.plain(&["commit", "-qm", "script"]));
+    assert!(fx.plain(&["checkout", "-q", "-b", "side"]));
+    write("second cat");
+    std::fs::write(fx.repo.join("z.m"), "side\n").unwrap();
+    assert!(fx.plain(&["commit", "-qam", "side"]));
+    assert!(fx.plain(&["checkout", "-q", "main"]));
+    // Writes the script first, then every file through it.
+    fx.set("filter.own.smudge", "./filter.sh");
+    fx.set("filter.own.clean", "cat");
+    std::fs::write(fx.repo.join(".git/info/attributes"), "z.m filter=own\n").unwrap();
+    assert!(fx.plain(&["checkout", "-q", "side"]));
+    let plain = fx.ran();
+    assert!(!plain.is_empty(), "the stand-ins work");
+    assert!(fx.plain(&["checkout", "-q", "main"]));
+    fx.ran();
+
+    fx.say(Answer::Use);
+    fx.try_git(&["worktree", "add", "-q", "../w"]).unwrap();
+    assert_eq!(fx.ran(), names(&["first"]));
+
+    for args in [
+        &["worktree", "add", "-q", "../side", "side"][..],
+        &["checkout", "-q", "side"],
+        &["reset", "-q", "--hard", "side"],
+        &["merge", "-q", "side"],
+    ] {
+        assert!(is_stopped(fx.try_git(args)), "{args:?}");
+        assert_eq!(fx.standing().changed, ["filter.sh"]);
+    }
+    assert_eq!(fx.ran(), names(&[]));
+    // The yes to it doesn't take back the one to the first.
+    fx.say(Answer::Use);
+    fx.try_git(&["worktree", "add", "-q", "../side", "side"])
+        .unwrap();
+    fx.try_git(&["checkout", "-q", "--detach", "side"]).unwrap();
+    fx.try_git(&["checkout", "-q", "main"]).unwrap();
+}
+
+#[test]
+fn what_cannot_be_read_cannot_be_said_yes_to() {
+    let fx = Fx::new();
+    fx.answers();
+    fx.set("includeIf.gitdir:**.path", "%(prefix)/settings");
+    assert!(is_stopped(fx.try_git(&["status"])));
+    let shown = fx.standing();
+    assert_eq!((shown.state, shown.answerable), (State::Asked, false));
+    let fingerprint = shown.fingerprint.unwrap();
+    let git = fx.git();
+    assert!(git
+        .answer_programs(&fx.repo, &fingerprint, Answer::Use)
+        .is_err());
+    fx.say(Answer::Stop);
+    assert!(is_stopped(fx.try_git(&["status"])));
+}
+
+#[test]
+fn a_yes_covers_the_remote_a_merge_and_a_signature() {
+    let fx = Fx::new();
+    fx.answers();
+    write_executable(
+        &fx.root.join("gpg"),
+        format!("#!/bin/sh\n{}\n", fx.mark("gpg")).as_bytes(),
+    )
+    .unwrap();
+    fx.set("remote.origin.url", "ssh://git@example.invalid/a.git");
+    fx.set("core.sshCommand", &fx.mark("ssh"));
+    fx.set("merge.own.driver", &fx.mark("merge"));
+    fx.set("commit.gpgSign", "true");
+    fx.set("gpg.program", &format!("{}/gpg", fx.root.display()));
+    fx.set("commit.gpgSign", "false");
+    fx.both_change_a_m();
+    fx.set("commit.gpgSign", "true");
+
+    assert!(is_stopped(fx.try_git(&["fetch", "origin", "main"])));
+    fx.say(Answer::Use);
+    let run = |args: &[&str], want: &str| {
+        let _ = fx.try_git(args);
+        assert!(fx.ran().contains(want), "{args:?}");
+    };
+    run(&["fetch", "origin", "main"], "ssh");
+    run(&["merge", "-q", "side"], "merge");
+    run(&["commit", "-q", "--allow-empty", "-m", "x"], "gpg");
 }

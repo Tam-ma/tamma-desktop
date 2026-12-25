@@ -1008,6 +1008,17 @@ pub enum DaemonOp {
     ProjectGitStatus {
         project_id: String,
     },
+    /// The programs a project's own Git settings name, and the person's answer about them.
+    ProjectGitProgramsGet {
+        project_id: String,
+    },
+    /// The person's answer to exactly the question shown (its fingerprint).
+    ProjectGitProgramsAnswer {
+        project_id: String,
+        fingerprint: String,
+        #[serde(rename = "use")]
+        uses: bool,
+    },
     /// "Make this a Git repo": `git init` in the project's own folder (`git.init`), the
     /// person's own request.
     ProjectGitInit {
@@ -3953,6 +3964,20 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.git_status"
         }
+        DaemonOp::ProjectGitProgramsGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.git_programs.get"
+        }
+        DaemonOp::ProjectGitProgramsAnswer {
+            project_id,
+            fingerprint,
+            uses,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("fingerprint".into(), json!(id("fingerprint", fingerprint)?));
+            m.insert("use".into(), json!(uses));
+            "project.git_programs.answer"
+        }
         DaemonOp::ProjectGitInit { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.git_init"
@@ -6101,6 +6126,14 @@ mod tests {
             (
                 json!({"op":"project_git_status","project_id":"p"}),
                 "project.git_status",
+            ),
+            (
+                json!({"op":"project_git_programs_get","project_id":"p"}),
+                "project.git_programs.get",
+            ),
+            (
+                json!({"op":"project_git_programs_answer","project_id":"p","fingerprint":"f1","use":true}),
+                "project.git_programs.answer",
             ),
             (
                 json!({"op":"project_git_init","project_id":"p"}),

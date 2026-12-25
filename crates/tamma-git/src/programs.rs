@@ -15,6 +15,9 @@
 //! The person's own global and system settings stay as they are. Git LFS works when the
 //! repository names it with its standard commands, run from where Tamma finds programs.
 //!
+//! The person can say, on the project's page, to use exactly the programs that are named
+//! ([`crate::program_answers`]): those settings then stay as they are.
+//!
 //! The settings are read right before each command, by `git config --list`, which starts nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +27,7 @@ use std::path::{Path, PathBuf};
 use tamma_core::process::GIT_OFF_ENV;
 
 use crate::error::{GitError, Result};
+use crate::program_answers::{self as answers, Program, Question, When};
 use crate::runner::{split_nul, NULL_DEVICE};
 
 /// Scopes that are the person's own, or the caller's `-c`. `unknown` is the file Apple ships
@@ -333,6 +337,10 @@ struct Setting {
     persons: bool,
     key: String,
     value: String,
+    /// The file it is in, as git names it.
+    from: String,
+    /// What it names, or what else is in effect, can't be told.
+    unread: bool,
 }
 
 /// What a command starts with so that no program of the repository's runs.
@@ -380,7 +388,83 @@ pub(crate) fn take_back(
         return Ok(Off::no_fetch());
     }
     let settings = settings(cwd, list)?;
-    overrides(&settings, needs(command), command, runs_hooks, lfs)
+    let needs = needs(command);
+    let signs = signs(&settings, command);
+    let asked = asked(&settings, signs || could_sign(&settings), lfs);
+    let mut used = false;
+    if !asked.programs.is_empty() {
+        let folders = answers::folders(list)?;
+        let stops = stops(&asked, needs, signs);
+        // A read nobody said yes to needs no look at the files.
+        if !stops.is_empty() || answers::may_use(&folders.common, &asked) {
+            let question = with_files(asked, &folders, command, needs.files, list)?;
+            used = answers::used(&folders.common, &question);
+            if !used && !stops.is_empty() {
+                answers::ask(&folders.common, &question);
+                return Err(GitError::RepositoryPrograms(stops.into_iter().collect()));
+            }
+        }
+    }
+    Ok(overrides(&settings, command, runs_hooks, used, lfs))
+}
+
+/// Where a project stands: what its own settings name, and what the person said.
+pub(crate) fn standing(
+    cwd: &Path,
+    list: &dyn Fn(&[OsString]) -> Result<Vec<u8>>,
+    lfs: &dyn Fn() -> Option<PathBuf>,
+    answer: Option<(&str, answers::Answer)>,
+) -> Result<answers::Standing> {
+    let settings = settings(cwd, list)?;
+    let asked = asked(&settings, could_sign(&settings), lfs);
+    let folders = answers::folders(list)?;
+    let question = if asked.programs.is_empty() {
+        None
+    } else {
+        // As a new working copy would meet them.
+        let command = ["worktree", "add"].map(OsString::from);
+        Some(with_files(asked, &folders, &command, true, list)?)
+    };
+    match answer {
+        Some((fingerprint, answer)) => {
+            answers::answer(&folders.common, question.as_ref(), fingerprint, answer)
+        }
+        None => Ok(answers::standing(&folders.common, question.as_ref())),
+    }
+}
+
+/// Stops before any work is made when the project names programs the person didn't say yes to,
+/// and leaves them the question.
+pub(crate) fn ready(
+    cwd: &Path,
+    list: &dyn Fn(&[OsString]) -> Result<Vec<u8>>,
+    lfs: &dyn Fn() -> Option<PathBuf>,
+) -> Result<()> {
+    let standing = standing(cwd, list, lfs, None)?;
+    match standing.question {
+        Some(question) if standing.state != answers::State::Used => {
+            answers::ask(&answers::folders(list)?.common, &question);
+            let names = question.programs.iter();
+            let names: BTreeSet<_> = names.map(|p| p.setting.to_ascii_lowercase()).collect();
+            Err(GitError::RepositoryPrograms(names.into_iter().collect()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `asked` with the project's files its programs run.
+fn with_files(
+    mut asked: Question,
+    folders: &answers::Folders,
+    command: &[OsString],
+    writes: bool,
+    list: &dyn Fn(&[OsString]) -> Result<Vec<u8>>,
+) -> Result<Question> {
+    let values: Vec<&str> = asked.programs.iter().map(|p| p.value.as_str()).collect();
+    let (files, unread) = answers::files(folders, &values, command, writes, list)?;
+    asked.files = files;
+    asked.unread_files = unread;
+    Ok(asked)
 }
 
 /// Every setting in effect in `cwd`, and every one a conditional include could bring: a new
@@ -412,9 +496,14 @@ fn settings(cwd: &Path, list: &dyn Fn(&[OsString]) -> Result<Vec<u8>>) -> Result
             continue;
         }
         if seen.len() > MAX_INCLUDES {
-            return Err(GitError::Conflict(
-                "too many included settings files".into(),
-            ));
+            found.push(Setting {
+                persons: false,
+                key: "includeif".into(),
+                value: format!("{MAX_INCLUDES}+"),
+                from: file.to_string_lossy().into_owned(),
+                unread: true,
+            });
+            break;
         }
         parse(
             &list(&args(Some(&file)))?,
@@ -455,58 +544,57 @@ fn parse(
         if !include && kind(&lower).is_none() && !lower.ends_with(".gpgsign") {
             continue;
         }
+        let from = String::from_utf8_lossy(origin);
+        let from = from.strip_prefix("file:").unwrap_or(&from).to_owned();
         // Named back to git as it is, so it must be exact.
-        let text = |b: &[u8]| {
-            std::str::from_utf8(b)
-                .map(str::to_owned)
-                .map_err(|_| GitError::Conflict("a setting is not UTF-8".into()))
+        let exact = std::str::from_utf8(key).is_ok() && std::str::from_utf8(value).is_ok();
+        let mut setting = Setting {
+            persons,
+            key: String::from_utf8_lossy(key).into_owned(),
+            value: String::from_utf8_lossy(value).into_owned(),
+            from,
+            unread: !exact,
         };
-        let (key, value) = (text(key)?, text(value)?);
-        if include {
-            includes.push(included(&value, origin, cwd)?);
-        } else {
-            found.push(Setting {
-                persons,
-                key,
-                value,
-            });
+        if include && exact {
+            match included(&setting.value, origin, cwd) {
+                Some(file) => {
+                    includes.push(file);
+                    continue;
+                }
+                None => setting.unread = true,
+            }
+        }
+        // The person's own setting git reads and Tamma can't: theirs, and it stays.
+        if !(persons && setting.unread) {
+            found.push(setting);
         }
     }
     Ok(())
 }
 
-/// The file an include names: from the folder of the file naming it.
-fn included(value: &str, origin: &[u8], cwd: &Path) -> Result<PathBuf> {
+/// The file an include names, from the folder of the file naming it. `None`: it can't be told.
+fn included(value: &str, origin: &[u8], cwd: &Path) -> Option<PathBuf> {
     if let Some(rest) = value.strip_prefix("~/") {
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-        return home
-            .map(|home| Path::new(&home).join(rest))
-            .ok_or_else(|| GitError::Conflict("an included settings file has no home".into()));
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+        return Some(Path::new(&home).join(rest));
     }
     if value.starts_with('~') || value.starts_with("%(") {
-        return Err(GitError::Conflict(
-            "an included settings file can't be found".into(),
-        ));
+        return None;
     }
     let value = Path::new(value);
     if value.is_absolute() {
-        return Ok(value.to_owned());
+        return Some(value.to_owned());
     }
-    let origin = std::str::from_utf8(origin)
-        .ok()
-        .and_then(|o| o.strip_prefix("file:"))
-        .map(Path::new)
-        .ok_or_else(|| GitError::Conflict("an included settings file can't be found".into()))?;
+    let origin = Path::new(std::str::from_utf8(origin).ok()?.strip_prefix("file:")?);
     // Git names `.git/config` from the top of the checkout, which is `cwd` or above it.
     let origin = if origin.is_absolute() {
         origin.to_owned()
     } else {
         cwd.ancestors()
             .map(|dir| dir.join(origin))
-            .find(|p| p.is_file())
-            .ok_or_else(|| GitError::Conflict("an included settings file can't be found".into()))?
+            .find(|p| p.is_file())?
     };
-    Ok(origin.parent().unwrap_or(cwd).join(value))
+    Some(origin.parent().unwrap_or(cwd).join(value))
 }
 
 /// Git's own value for a program setting nobody set. Empty where git takes that for "none".
@@ -555,23 +643,19 @@ fn quoted(program: &Path) -> Option<String> {
     (!text.contains(['\'', '%', '\n'])).then(|| format!("'{text}'"))
 }
 
-fn overrides(
-    settings: &[Setting],
-    needs: Needs,
-    command: &[OsString],
-    runs_hooks: bool,
-    lfs: &dyn Fn() -> Option<PathBuf>,
-) -> Result<Off> {
-    let person_values = |key: &str| -> Vec<&str> {
-        settings
-            .iter()
-            .filter(|s| s.persons && s.key == key)
-            .map(|s| s.value.as_str())
-            .collect()
-    };
-    // The repository's program settings: name → its values.
+/// The person's own values of `key`, in their order.
+fn person_values<'a>(settings: &'a [Setting], key: &str) -> Vec<&'a str> {
+    settings
+        .iter()
+        .filter(|s| s.persons && s.key == key)
+        .map(|s| s.value.as_str())
+        .collect()
+}
+
+/// The repository's program settings: name → its values.
+fn repositorys(settings: &[Setting]) -> BTreeMap<&str, (Kind, Vec<&str>)> {
     let mut own: BTreeMap<&str, (Kind, Vec<&str>)> = BTreeMap::new();
-    for s in settings.iter().filter(|s| !s.persons) {
+    for s in settings.iter().filter(|s| !s.persons && !s.unread) {
         if let Some(kind) = kind(&s.key.to_ascii_lowercase()) {
             own.entry(&s.key)
                 .or_insert((kind, Vec::new()))
@@ -579,6 +663,82 @@ fn overrides(
                 .push(&s.value);
         }
     }
+    own
+}
+
+/// The repository's values are the person's own: theirs to run.
+fn same_as_theirs(settings: &[Setting], key: &str, values: &[&str]) -> bool {
+    let theirs = person_values(settings, key);
+    !theirs.is_empty() && values.iter().all(|v| Some(v) == theirs.last())
+}
+
+/// What `git-lfs` is started with, when every value is one of its standard commands.
+fn standard_lfs(key: &str, values: &[&str]) -> Option<&'static str> {
+    values
+        .iter()
+        .map(|v| lfs_arguments(key, v))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|a| a.last().copied())
+}
+
+/// The programs only the person can say yes to. The project's files are filled in later.
+/// `signs`: this command signs, or one could.
+fn asked(settings: &[Setting], signs: bool, lfs: &dyn Fn() -> Option<PathBuf>) -> Question {
+    let mut asked = Question::default();
+    let mut lfs_found = None;
+    let mut keys = BTreeSet::new();
+    for (key, (kind, values)) in repositorys(settings) {
+        let when = match kind {
+            Kind::Filter if key.to_ascii_lowercase().ends_with(".required") => continue,
+            Kind::Filter => When::Files,
+            Kind::Merge => When::Merge,
+            Kind::Sign if signs => When::Sign,
+            Kind::Connect => When::Connect,
+            _ => continue,
+        };
+        if same_as_theirs(settings, key, &values) {
+            continue;
+        }
+        let missing = standard_lfs(key, &values).is_some();
+        if missing && *lfs_found.get_or_insert_with(|| lfs().as_deref().and_then(quoted).is_some())
+        {
+            continue;
+        }
+        for value in values.iter().filter(|v| !v.trim().is_empty()) {
+            keys.insert(key);
+            asked.programs.insert(Program {
+                setting: key.to_owned(),
+                value: (*value).to_owned(),
+                when,
+                missing,
+            });
+        }
+    }
+    for s in settings.iter().filter(|s| s.unread) {
+        asked.programs.insert(Program {
+            setting: s.key.clone(),
+            value: s.value.clone(),
+            when: When::Unknown,
+            missing: false,
+        });
+    }
+    asked.named_in = settings
+        .iter()
+        .filter(|s| !s.persons && (s.unread || keys.contains(s.key.as_str())))
+        .map(|s| s.from.clone())
+        .collect();
+    asked
+}
+
+/// Whether a setting makes some command sign.
+fn could_sign(settings: &[Setting]) -> bool {
+    settings
+        .iter()
+        .any(|s| s.key.to_ascii_lowercase().ends_with(".gpgsign") && is_true(&s.value))
+}
+
+/// Whether `command` signs.
+fn signs(settings: &[Setting], command: &[OsString]) -> bool {
     let sub = command.first().map(|a| a.to_string_lossy());
     let sub = sub.as_deref().unwrap_or_default();
     let asks_to_sign = command
@@ -591,13 +751,52 @@ fn overrides(
             .find(|s| s.key.eq_ignore_ascii_case(key))
             .is_some_and(|s| is_true(&s.value))
     };
-    let signs = needs.signs
-        && (asks_to_sign
-            || sub != "commit-tree" && last("commit.gpgsign")
-            || sub == "tag" && last("tag.gpgsign"));
+    asks_to_sign
+        || sub != "commit-tree" && last("commit.gpgsign")
+        || sub == "tag" && last("tag.gpgsign")
+}
+
+/// A folder of hooks that can't be: git looks for `<it>/<hook>`. On Windows `NUL/<hook>` can be
+/// a real folder a project brought, so it is under a file there: this program's own.
+fn no_hooks() -> String {
+    if cfg!(windows) {
+        if let Some(program) = std::env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.to_str()?.replace('\\', "/")))
+        {
+            return program;
+        }
+    }
+    NULL_DEVICE.to_owned()
+}
+
+/// The settings a command with these `needs` can't go on without.
+fn stops(question: &Question, needs: Needs, signs: bool) -> BTreeSet<String> {
+    let needed = |p: &&Program| match p.when {
+        When::Files => needs.files,
+        When::Merge => needs.merges,
+        When::Sign => needs.signs && signs,
+        When::Connect => needs.connects,
+        When::Unknown => true,
+    };
+    let named = question.programs.iter().filter(needed);
+    named.map(|p| p.setting.to_ascii_lowercase()).collect()
+}
+
+/// `used`: the person said to use the programs [`asked`] lists, so those settings stay.
+fn overrides(
+    settings: &[Setting],
+    command: &[OsString],
+    runs_hooks: bool,
+    used: bool,
+    lfs: &dyn Fn() -> Option<PathBuf>,
+) -> Off {
+    let own = repositorys(settings);
+    let person_values = |key: &str| person_values(settings, key);
+    let sub = command.first().map(|a| a.to_string_lossy());
+    let sub = sub.as_deref().unwrap_or_default();
 
     let mut off = Off::default();
-    let mut stops = BTreeSet::new();
     let mut lfs_program: Option<Option<String>> = None;
     let mut helpers = false;
     let mut hooks_named: BTreeSet<&str> = BTreeSet::new();
@@ -606,32 +805,20 @@ fn overrides(
         let key = *key;
         let lower = key.to_ascii_lowercase();
         let theirs = person_values(key);
-        // The same as the person's own: theirs to run.
-        let same = !theirs.is_empty() && values.iter().all(|v| Some(v) == theirs.last());
-        let mut stop = |needed: bool| {
-            let switched_off = match kind {
-                Kind::Filter if lower.ends_with(".required") => true,
-                _ => values.iter().all(|v| v.trim().is_empty()),
-            };
-            if needed && !same && !switched_off {
-                stops.insert(lower.clone());
-            }
-        };
+        let same = same_as_theirs(settings, key, values);
         match kind {
             Kind::Filter => {
-                let standard = values
-                    .iter()
-                    .map(|v| lfs_arguments(key, v))
-                    .collect::<Option<Vec<_>>>()
-                    .and_then(|a| a.last().copied());
-                let program = standard.filter(|_| !same).and_then(|arguments| {
-                    lfs_program
-                        .get_or_insert_with(|| lfs().as_deref().and_then(quoted))
-                        .as_ref()
-                        .map(|p| format!("{p} {arguments}"))
-                });
+                let program = standard_lfs(key, values)
+                    .filter(|_| !same)
+                    .and_then(|arguments| {
+                        lfs_program
+                            .get_or_insert_with(|| lfs().as_deref().and_then(quoted))
+                            .as_ref()
+                            .map(|p| format!("{p} {arguments}"))
+                    });
                 match program {
                     Some(program) => off.set(key, &program),
+                    None if used => {}
                     None if key == "filter.lfs.required" => {
                         // Goes with whichever Git LFS runs; with none, the command stops.
                         off.set(
@@ -644,21 +831,18 @@ fn overrides(
                         );
                     }
                     None => {
-                        stop(needs.files);
                         off.set(key, theirs.last().copied().unwrap_or_default());
                     }
                 }
             }
+            Kind::Merge | Kind::Sign | Kind::Connect if used => {}
             Kind::Merge => {
-                stop(needs.merges);
                 off.set(key, theirs.last().copied().unwrap_or_default());
             }
             Kind::Sign => {
-                stop(signs);
                 off.set(key, theirs.last().copied().unwrap_or(builtin(&lower)));
             }
             Kind::Connect => {
-                stop(needs.connects);
                 if lower.ends_with(".helper") {
                     helpers = true;
                 } else if lower == "core.gitproxy" {
@@ -692,9 +876,6 @@ fn overrides(
             Kind::Other => off.set(key, theirs.last().copied().unwrap_or(builtin(&lower))),
         }
     }
-    if !stops.is_empty() {
-        return Err(GitError::RepositoryPrograms(stops.into_iter().collect()));
-    }
     if helpers {
         // One empty value drops every helper; then the person's, in their order.
         off.set("credential.helper", "");
@@ -718,7 +899,7 @@ fn overrides(
             .copied()
             .or(person_values("core.hookspath").last().copied())
             .filter(|p| p.starts_with("~/") || Path::new(p).is_absolute());
-        off.set("core.hooksPath", theirs.unwrap_or(NULL_DEVICE));
+        off.set("core.hooksPath", theirs.unwrap_or(&no_hooks()));
         for name in hooks_named {
             off.set(&format!("hook.{name}.enabled"), "false");
         }
@@ -726,7 +907,7 @@ fn overrides(
     // A submodule has settings of its own.
     off.set("submodule.recurse", "false");
     off.set("fetch.recurseSubmodules", "false");
-    Ok(off)
+    off
 }
 
 #[cfg(test)]
@@ -741,6 +922,15 @@ mod tests {
             .collect()
     }
 
+    /// What a repository without files answers.
+    fn answered(args: &[OsString], settings: Vec<u8>) -> Vec<u8> {
+        match args[0].to_str().unwrap() {
+            "config" => settings,
+            "rev-parse" if args[1] == "--path-format=absolute" => b"/\n/\n".to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The settings `command` is started with.
     fn started(command: &[&str], records: &[(&str, &str)]) -> Result<Vec<(String, String)>> {
         let command: Vec<OsString> = command.iter().map(OsString::from).collect();
@@ -748,7 +938,7 @@ mod tests {
             &command,
             Path::new("/"),
             true,
-            &|_| Ok(listing(records)),
+            &|args| Ok(answered(args, listing(records))),
             &|| Some(PathBuf::from("/opt/tools/git-lfs")),
         )?;
         Ok(off
@@ -971,7 +1161,7 @@ mod tests {
             &["add".into()],
             Path::new("/"),
             false,
-            &|_| Ok(listing(&local)),
+            &|args| Ok(answered(args, listing(&local))),
             &|| None,
         );
         assert!(matches!(none, Err(GitError::RepositoryPrograms(n)) if n.len() == 3));
@@ -984,7 +1174,7 @@ mod tests {
                 &["status".into()],
                 Path::new("/"),
                 false,
-                &|_| Ok(out.to_vec()),
+                &|args| Ok(answered(args, out.to_vec())),
                 &|| None,
             )
         };

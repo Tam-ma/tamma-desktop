@@ -435,6 +435,45 @@ impl Git {
         Ok(setting("user.name")?.zip(setting("user.email")?))
     }
 
+    /// The programs the settings of the repository at `folder` name for Tamma's steps, and
+    /// what the person said about them ([`crate::program_answers`]).
+    pub fn programs_standing(&self, folder: &Path) -> Result<crate::program_answers::Standing> {
+        self.standing(folder, None)
+    }
+
+    /// Stops, before any work is made in the repository at `folder`, when its settings name
+    /// programs the person didn't say yes to.
+    pub fn programs_ready(&self, folder: &Path) -> Result<()> {
+        let cmd = self.cmd(folder);
+        let at = cmd.args.len();
+        crate::programs::ready(folder, &|args| cmd.beside(at, args), &|| find_lfs(folder))
+    }
+
+    /// Records the person's answer to the question with this `fingerprint`.
+    pub fn answer_programs(
+        &self,
+        folder: &Path,
+        fingerprint: &str,
+        answer: crate::program_answers::Answer,
+    ) -> Result<crate::program_answers::Standing> {
+        self.standing(folder, Some((fingerprint, answer)))
+    }
+
+    fn standing(
+        &self,
+        folder: &Path,
+        answer: Option<(&str, crate::program_answers::Answer)>,
+    ) -> Result<crate::program_answers::Standing> {
+        let cmd = self.cmd(folder);
+        let at = cmd.args.len();
+        crate::programs::standing(
+            folder,
+            &|args| cmd.beside(at, args),
+            &|| find_lfs(folder),
+            answer,
+        )
+    }
+
     /// Fails unless the repository can create commits (used to supply a fallback identity).
     pub fn has_identity(&self, repo: &Path) -> Result<bool> {
         Ok(self
@@ -481,6 +520,15 @@ fn find_program(name: &str, cwd: &Path) -> Option<PathBuf> {
         .filter(|dir| cwd.as_os_str().is_empty() || !dir.starts_with(checkout))
         .map(|dir| dir.join(name))
         .find(|p| p.is_file() && tamma_core::tool_path::usable_program(p))
+}
+
+fn find_lfs(cwd: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "git-lfs.exe"
+    } else {
+        "git-lfs"
+    };
+    find_program(name, cwd)
 }
 
 /// Ends `child` and every process it started (its process group on Unix).
@@ -592,42 +640,37 @@ impl<'a> GitCmd<'a> {
         let Some(at) = self.subcommand_at() else {
             return Ok(crate::programs::Off::default());
         };
-        let list = |args: &[OsString]| {
-            let listing = GitCmd {
-                git: self.git,
-                cwd: self.cwd.clone(),
-                args: [&self.args[..at], args].concat(),
-                env: self.env.clone(),
-                stdin: None,
-                timeout: self.timeout,
-                hook_env: self.hook_env,
-                stderr_limit: MAX_STDERR,
-                action: None,
-            };
-            let mut cmd = listing.build(&crate::programs::Off::no_fetch());
-            cmd.part_of_another();
-            let out = listing.run_built(cmd)?;
-            if !out.success() {
-                return Err(command_error(&["config", "--list"], &out));
-            }
-            Ok(out.stdout)
-        };
         crate::programs::take_back(
             &self.args[at..],
             &self.cwd,
             self.hook_env.is_some(),
-            &list,
-            &|| {
-                find_program(
-                    if cfg!(windows) {
-                        "git-lfs.exe"
-                    } else {
-                        "git-lfs"
-                    },
-                    &self.cwd,
-                )
-            },
+            &|args| self.beside(at, args),
+            &|| find_lfs(&self.cwd),
         )
+    }
+
+    /// The output of git started with `args`, in this command's folder and with its options
+    /// (`at` of its arguments), where it starts no program and fetches nothing.
+    fn beside(&self, at: usize, args: &[OsString]) -> Result<Vec<u8>> {
+        let beside = GitCmd {
+            git: self.git,
+            cwd: self.cwd.clone(),
+            args: [&self.args[..at], args].concat(),
+            env: self.env.clone(),
+            stdin: None,
+            timeout: self.timeout,
+            hook_env: self.hook_env,
+            stderr_limit: MAX_STDERR,
+            action: None,
+        };
+        let mut cmd = beside.build(&crate::programs::Off::no_fetch());
+        cmd.part_of_another();
+        let out = beside.run_built(cmd)?;
+        if !out.success() {
+            let name = args.first().map(|a| a.to_string_lossy());
+            return Err(command_error(&[name.as_deref().unwrap_or_default()], &out));
+        }
+        Ok(out.stdout)
     }
 
     fn build(&self, off: &crate::programs::Off) -> Cmd {

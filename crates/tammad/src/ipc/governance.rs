@@ -234,6 +234,12 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // `git.init` from Desktop is the person's own click ("Make this a Git repo"), never an
         // agent's: Tamma asks for one through `project_create` with `git`, which the dial gates.
         "project.git_init" => Some("make a project's folder a Git repository"),
+        // Which programs a project's own Git settings may start: only the person in Tamma
+        // Desktop, at every level. Reading them is theirs too: the text is the project's own.
+        "project.git_programs.get" => Some("read the programs a project's git settings name"),
+        "project.git_programs.answer" => {
+            Some("say whether a project's git settings may start programs")
+        }
         // The check that keeps secret files out of the person's own commits: only the person
         // turns it off, never an agent (it would take the guard off its own commits).
         "secret_hook.set" | "project.secret_hook.set" => {
@@ -1284,6 +1290,8 @@ mod tests {
         );
         assert_eq!(required_action("project.jev_reasoning.get", None), None);
         assert!(required_action("project.git_init", None).is_some());
+        assert!(required_action("project.git_programs.get", None).is_some());
+        assert!(required_action("project.git_programs.answer", None).is_some());
         assert_eq!(required_action("project.git_status", None), None);
 
         assert!(required_action(

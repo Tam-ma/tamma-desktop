@@ -114,10 +114,18 @@ impl Threads {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(id);
-        // A project that cannot have its orch worktree yet (no commit, say) gets no project
+        // A project that cannot have its orch worktree yet (no commit, say, or a question about
+        // its git settings only the person answers) gets no project
         // thread for now; nothing is recorded, so the next call tries again.
         match self.thread_create(json!({"project_id":id,"repo_path":path,"title":title,"workspace_mode":"orch","command_id":format!("project-root-{id}")}), principal) {
-            Err(e) if e.stable_code() == Some(crate::error::codes::WORKSPACE) => {}
+            Err(e)
+                if matches!(
+                    e.stable_code(),
+                    Some(
+                        crate::error::codes::WORKSPACE
+                            | tamma_git::error::REPOSITORY_PROGRAMS_CODE
+                    )
+                ) => {}
             other => {
                 other?;
             }
@@ -307,6 +315,51 @@ impl Threads {
         Ok(json!({"project_id": id, "git": git, "branch": branch}))
     }
 
+    /// `project.git_programs.get {project_id}`: the programs the project's own Git settings name,
+    /// the files of the project they run, and what the person said about them. The settings'
+    /// text can hold anything the project chose, so only Tamma Desktop reads it.
+    pub(crate) fn project_git_programs(&self, raw: Value) -> Result<Value> {
+        let (id, folder) = self.registered_folder(&raw)?;
+        if self.without_git(&folder.to_string_lossy()) {
+            return Ok(json!({"project_id": id, "state": "none"}));
+        }
+        let git = tamma_git::Git::system()?;
+        git_programs_json(&id, &git.programs_standing(&folder)?)
+    }
+
+    /// `project.git_programs.answer {project_id, fingerprint, use}`: the person's answer to
+    /// exactly the question they were shown. Only the person in Tamma Desktop's own session, at
+    /// every level. Records `PROJECT.GIT.PROGRAMS_ANSWERED` with counts only.
+    pub(crate) fn project_git_programs_answer(&self, raw: Value) -> Result<Value> {
+        let uses = raw["use"]
+            .as_bool()
+            .ok_or_else(|| ThreadsError::invalid("use must be true or false"))?;
+        let fingerprint = raw["fingerprint"]
+            .as_str()
+            .ok_or_else(|| ThreadsError::invalid("fingerprint is required"))?;
+        let (id, folder) = self.registered_folder(&raw)?;
+        let answer = if uses {
+            tamma_git::program_answers::Answer::Use
+        } else {
+            tamma_git::program_answers::Answer::Stop
+        };
+        let git = tamma_git::Git::system()?;
+        let standing = git.answer_programs(&folder, fingerprint, answer)?;
+        let question = standing.question.as_ref();
+        let programs = question.map_or(0, |q| q.programs.len());
+        let files = question.map_or(0, |q| q.files.len());
+        self.tx(|tx| {
+            ev(
+                "PROJECT.GIT.PROGRAMS_ANSWERED",
+                json!({"project_id": id, "projectId": id, "use": uses,
+                       "programs": programs, "files": files}),
+            )
+            .tag("projectId", &id)
+            .emit(tx)
+        })?;
+        git_programs_json(&id, &standing)
+    }
+
     /// `project.git_init {project_id}`: makes the registered project folder itself a Git
     /// repository (`git.init`), only because the person asked: their own click in Desktop, or
     /// Tamma's `project_create` with `git`, which went through the dial first. Never a parent
@@ -378,6 +431,21 @@ impl Threads {
             json!({"project_id": id, "git": true, "branch": branch, "git_identity_warning": warning}),
         )
     }
+}
+
+fn git_programs_json(id: &str, standing: &tamma_git::program_answers::Standing) -> Result<Value> {
+    let question = standing.question.as_ref();
+    Ok(json!({
+        "project_id": id,
+        "state": standing.state,
+        "waiting": standing.waiting,
+        "fingerprint": standing.fingerprint,
+        "answerable": standing.answerable,
+        "changed": standing.changed,
+        "programs": question.map(|q| &q.programs),
+        "named_in": question.map(|q| &q.named_in),
+        "files": question.map(|q| q.files.keys().collect::<Vec<_>>()),
+    }))
 }
 
 /// The project setting `project.jev_reasoning` (#245).
