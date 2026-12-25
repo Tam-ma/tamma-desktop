@@ -200,6 +200,10 @@ pub struct CodingReceipt {
     /// held one. Never sent to Tamma AI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_edit_unconfirmed: Option<UnconfirmedRedEdit>,
+    /// Tamma's own, local only: the new tests of a direct fix that pass on the reviewed revision
+    /// too, by name ([`super::regression_proof`]). Never sent to Tamma AI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passes_on_reviewed: Option<Vec<String>>,
 }
 
 /// An edit of the red tests the hashes show and the files do not ([`CodingReceipt`]).

@@ -384,9 +384,9 @@ fn package_script(argv: &[String]) -> Option<(String, String)> {
     Some((manager, name.to_owned()))
 }
 
-/// The runner a package script runs, read from `package.json`: only a script that is one
-/// command on one line (no `&&`, pipe or redirect) whose first word is vitest or jest.
-fn script_runner(root: &Path, script: &str) -> Option<(Runner, Vec<String>)> {
+/// A `package.json` script's words: only a script that is one command on one line (no `&&`,
+/// pipe or redirect).
+fn script_tokens(root: &Path, script: &str) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(root.join("package.json")).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
     let line = json["scripts"][script].as_str()?;
@@ -394,9 +394,13 @@ fn script_runner(root: &Path, script: &str) -> Option<(Runner, Vec<String>)> {
         return None;
     }
     let tokens = shlex::split(line)?;
-    if tokens.iter().any(|t| is_shell_operator(t)) {
-        return None;
-    }
+    (!tokens.iter().any(|t| is_shell_operator(t))).then_some(tokens)
+}
+
+/// The runner a package script runs, read from `package.json`: only one [`script_tokens`] reads
+/// whose first word is vitest or jest.
+fn script_runner(root: &Path, script: &str) -> Option<(Runner, Vec<String>)> {
+    let tokens = script_tokens(root, script)?;
     let runner = match program(tokens.first()?).as_str() {
         "vitest" => Runner::Vitest,
         "jest" => Runner::Jest,
@@ -601,6 +605,58 @@ fn plan_direct(
         injected,
         source,
     })
+}
+
+/// `argv` made to run only the test files `files` (relative to `root`), for a runner that takes
+/// files as arguments: `node --test`, vitest, jest and pytest, alone or as a one-command
+/// `package.json` script. `None` when the command already names anything that is not a flag (a
+/// file, a folder, or a flag's value: files are never added to a list Tamma cannot tell), or
+/// the runner takes no files; the command then runs whole.
+pub fn only_files(root: &Path, argv: &[String], files: &[String]) -> Option<Vec<String>> {
+    // A name that reads as a flag is never passed on.
+    if files.is_empty() || files.iter().any(|f| f.starts_with('-')) {
+        return None;
+    }
+    let (runner, tokens, script) = match package_script(argv) {
+        Some((_, script)) => {
+            // `npm test`, `npm run test`: nothing of its own after the script's name.
+            let named = argv
+                .iter()
+                .position(|t| *t == script || t == "t" || t == "tst")?;
+            if named + 1 != argv.len() {
+                return None;
+            }
+            let tokens = script_tokens(root, &script)?;
+            let (at, runner) = find_runner(&tokens)?;
+            (runner, tokens[at..].to_vec(), true)
+        }
+        None => {
+            let (at, runner) = find_runner(argv)?;
+            (runner, argv[at..].to_vec(), false)
+        }
+    };
+    let own = match runner {
+        Runner::Node | Runner::Jest => 1,
+        Runner::Vitest => 1 + usize::from(tokens.get(1).is_some_and(|t| t == "run")),
+        Runner::Pytest if tokens.get(1).is_some_and(|t| t == "-m") => 3,
+        Runner::Pytest => 1,
+        _ => return None,
+    };
+    if tokens[own..]
+        .iter()
+        .any(|t| !t.starts_with('-') || t == "--")
+    {
+        return None;
+    }
+    let mut out = argv.to_vec();
+    if script {
+        out.push("--".into());
+    }
+    if runner == Runner::Jest {
+        out.push("--runTestsByPath".into());
+    }
+    out.extend(files.iter().cloned());
+    Some(out)
 }
 
 /// Words in a runner's output that say it rejected a flag it was given.

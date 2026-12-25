@@ -543,6 +543,13 @@ pub struct Facts {
     /// The commit the run's change is measured against.
     #[serde(default)]
     pub base_oid: Option<String>,
+    /// The work as the review that sent it back saw it, recorded once, before a direct fix's
+    /// first turn: what its new tests must fail on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_revision: Option<super::regression_proof::ReviewedRevision>,
+    /// What Tamma saw of a direct fix's new tests on that revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_proof: Option<super::regression_proof::RegressionProof>,
     /// The current step's brief (from the policy that runs the run).
     #[serde(default)]
     pub brief: String,

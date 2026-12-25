@@ -2759,6 +2759,12 @@ impl ProcessRunner {
                 Err(_) => break (None, false),
             }
         };
+        // The pipes close once the stopped tree is gone: what it printed before is still read.
+        let deadline = if timed_out {
+            Instant::now() + Duration::from_millis(500)
+        } else {
+            deadline
+        };
         let mut combined = Vec::new();
         for r in readers {
             while !r.is_finished() && !cancelled() && Instant::now() < deadline {

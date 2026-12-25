@@ -30,6 +30,7 @@ pub mod flow_backend;
 pub mod missing_tool;
 pub mod receipt;
 pub mod refusal_check;
+pub mod regression_proof;
 pub mod review_loop;
 pub mod runner_report;
 pub mod shell;

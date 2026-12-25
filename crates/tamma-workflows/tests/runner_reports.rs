@@ -895,3 +895,52 @@ fn a_stale_maven_report_is_never_read_as_this_runs() {
     assert_eq!(runner_report::source_of(&out), ("report", Some("junit")));
     assert_eq!(trusted::failing_tests(&out), names(&["NewTest.fresh"]));
 }
+
+/// Only the named test files run, and only where Tamma can tell the command names none itself.
+#[test]
+fn a_command_is_narrowed_to_test_files_only_when_it_names_nothing_itself() {
+    use tamma_workflows::devruns::runner_report::only_files;
+    let dir = tempfile::tempdir().unwrap();
+    let words = |line: &str| -> Vec<String> { line.split(' ').map(str::to_owned).collect() };
+    let files = ["tests/a.test.js".to_owned()];
+    let narrowed = |line: &str| only_files(dir.path(), &words(line), &files).map(|v| v.join(" "));
+    let script = |line: &str| {
+        let text = serde_json::json!({"scripts": {"test": line}}).to_string();
+        std::fs::write(dir.path().join("package.json"), text).unwrap();
+    };
+    for (given, expected) in [
+        ("node --test", "node --test tests/a.test.js"),
+        ("npx vitest run", "npx vitest run tests/a.test.js"),
+        (
+            "npx jest --ci",
+            "npx jest --ci --runTestsByPath tests/a.test.js",
+        ),
+        (
+            "python3 -m pytest -q",
+            "python3 -m pytest -q tests/a.test.js",
+        ),
+    ] {
+        assert_eq!(narrowed(given).as_deref(), Some(expected));
+    }
+    for whole in [
+        "node --test tests/b.test.js",
+        "npx vitest run --config v.ts",
+        "pytest tests",
+        "cargo test",
+        "go test ./...",
+        "make test",
+    ] {
+        assert_eq!(narrowed(whole), None, "{whole}");
+    }
+    script("node --test");
+    assert_eq!(
+        narrowed("npm test").as_deref(),
+        Some("npm test -- tests/a.test.js")
+    );
+    assert_eq!(narrowed("npm test -- --watch"), None);
+    script("tsc && node --test");
+    assert_eq!(narrowed("npm test"), None);
+    // A file named like a flag is never passed on.
+    let flag = ["--eval=1".to_owned()];
+    assert_eq!(only_files(dir.path(), &words("node --test"), &flag), None);
+}

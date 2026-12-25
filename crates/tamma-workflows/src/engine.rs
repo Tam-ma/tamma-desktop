@@ -12357,6 +12357,12 @@ impl Workflows {
                     _ => "Written test-first: design notes, failing tests, the change, checks and a self-review.",
                 };
                 state["passed"] = json!(true);
+                // The reviewer reads whether the fix's new tests were proven, and never a claim
+                // Tamma did not check.
+                let summary = match &facts.regression_proof {
+                    Some(proof) => format!("{summary} {}", proof.sentence()),
+                    None => summary.to_owned(),
+                };
                 state["green"] = json!({"summary": summary, "devrun_id": run_id});
                 let tail = |t: &str| {
                     let start = t.len().saturating_sub(8 * 1024);
@@ -12423,7 +12429,7 @@ impl Workflows {
                                 && !line.contains(" - fixed:")
                                 && !line.contains(" - out of scope:")
                         })
-                        .unwrap_or(summary);
+                        .unwrap_or(&summary);
                     let brief: String = brief.chars().take(300).collect();
                     let fallback = (facts.tests_passed == Some(true)
                         && state["green"]["test"].is_object()

@@ -603,6 +603,9 @@ pub struct State {
     /// back to staged `RED`.
     #[serde(default)]
     pub session_red_retries: u8,
+    /// A direct fix was sent back once for new tests that pass on the reviewed revision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regression_sent_back: bool,
     /// When set, this coding run skipped `design` and `red` to fix reviewer or person
     /// send-back findings directly from `green` (or `SESSION` when `single_session` is set).
     /// Closed code: `"diff_review"` or `"person_revision"`.
@@ -1027,6 +1030,7 @@ impl State {
                 .any(|l| l.trim().eq_ignore_ascii_case(REVISION_LABEL)),
             single_session: false,
             session_red_retries: 0,
+            regression_sent_back: false,
             direct_fix_reason: None,
             skipped_stages: Vec::new(),
             steps: 0,
@@ -1539,6 +1543,9 @@ impl State {
                             "tests_not_passing",
                         );
                     }
+                    if let Some(again) = next.regression_retry(SESSION, &c) {
+                        return again;
+                    }
                     next.refactor_done = true;
                     return next.after_green();
                 }
@@ -1807,6 +1814,9 @@ impl State {
                         "The red tests do not pass yet."
                     };
                     return next.revise(GREEN, GREEN, Some(note), true, "tests_not_passing");
+                }
+                if let Some(again) = next.regression_retry(GREEN, &c) {
+                    return again;
                 }
                 let Some(accepted) = self.red_tests_sha256.clone() else {
                     return next.after_green();
@@ -2650,6 +2660,26 @@ impl State {
             false,
             code,
         )
+    }
+
+    /// A direct fix whose new tests pass on the reviewed revision too runs again once, told
+    /// their names. It spends no attempt: the fix itself passed. `None` when there is nothing
+    /// to send back, or it was already: a test for something that already worked may be right.
+    fn regression_retry(&self, stage: &str, c: &CodingReceipt) -> Option<State> {
+        let names = c.passes_on_reviewed.as_deref().filter(|n| !n.is_empty())?;
+        if self.direct_fix_reason.is_none() || self.regression_sent_back {
+            return None;
+        }
+        let mut s = self.clone().go(stage);
+        s.regression_sent_back = true;
+        s.is_revision = true;
+        s.last_notes = Some(super::regression_proof::sent_back_note(names));
+        s.rerun = Some(Rerun {
+            reason: super::regression_proof::PASSES_ON_REVIEWED.into(),
+            of: None,
+            attempt: 1,
+        });
+        Some(s)
     }
 
     fn after_green(mut self) -> State {
@@ -3595,7 +3625,7 @@ impl State {
 
     fn goal(&self) -> String {
         match self.stage.as_str() {
-            SESSION if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, add or change tests as needed to cover the findings without breaking existing tests, refactor for clarity, and check docs/config. Report tests_passed from the full run.".into(),
+            SESSION if self.direct_fix_reason.is_some() => format!("This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, add or change tests as needed to cover the findings without breaking existing tests, refactor for clarity, and check docs/config. {REGRESSION_RULE} Report tests_passed from the full run."),
             SESSION => {
                 let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write lean, fast, in-process tests matching the project's existing test style covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces (test modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev servers such as `wrangler dev` or `vite` inside unit tests), leaving existing passing test assertions unchanged (add new test cases for new or changed behaviour rather than modifying existing tests, since Tamma runs your test diff on top of the unmodified base code to verify red and editing an existing test causes `old_test_broke`). Give every test a plain static string literal title: never `${...}` template interpolation, a loop variable or a computed title, and never an unnamed test, since Tamma tells new tests from old ones by their titles and refuses red when it cannot name a failing test. Run them to confirm each new test except a planned guard fails for missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); tests must not read git history (such as `git show`), the network, or files outside the project — verify existing behaviour by running it; do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); keep existing UI forms and controls unchanged unless the request asks to modify them (never add unrequested extra inputs to existing forms), and place helper text or dynamic hints outside `<label>` (linked via `aria-describedby`), never nested inside `<label>`; (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Verify via the project's test suite, linter, and fast in-process checks; once the full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks, leave background servers running, probe external/browser MCP tools (Tamma runs automated visual browser verification right after implement), or reorganize already-passing test helpers. Keep your final `document` field compact (~1–2 KiB: short bullet summary of design choices, changed files, and verification outcome; Tamma reads the git diff and test output directly). Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
                 if self.is_revision_run {
@@ -3611,7 +3641,7 @@ impl State {
                 }
                 g
             }
-            GREEN if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, and add or change tests as needed to cover the findings without breaking existing tests. Report tests_passed from the run.".into(),
+            GREEN if self.direct_fix_reason.is_some() => format!("This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, and add or change tests as needed to cover the findings without breaking existing tests. {REGRESSION_RULE} Report tests_passed from the run."),
             GREEN => "Make the red tests pass by implementing the task against the design notes. Leave the red tests and existing tracked test files unchanged by default: Tamma hashes them after this step and compares the hash with red's, so do not compute or report one. Two reviewer-gated routes exist via coding.red_change_reason → red_review: (1) if a newly written red test is genuinely wrong or conflicts with an existing tracked test because of an unrequested behaviour change, keep the existing tracked test unchanged, fix the conflicting new red test (and implementation) so all tests pass, and explain the conflict in coding.red_change_reason; (2) only when the requirements explicitly ask to change an existing behaviour asserted by an existing tracked test, update that superseded expectation alongside the implementation and cite the specific requirement (e.g. AC-id) in coding.red_change_reason so red_review can approve and record the contract change. Never weaken or change an existing tracked test without an explicit requirement citation. Report tests_passed from the run.".into(),
             RED_REVIEW => format!("The implementation changed guarded test files (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when (1) a newly written red test was wrong or conflicted with an existing tracked test because of an unrequested behaviour change and the updated test still covers the acceptance criteria, OR (2) an existing tracked test's expectation was updated because the requirements explicitly ask for that behaviour change, the reason cites that specific requirement, and no unrelated assertions were weakened. Reject it (review_approved: false) if it weakens acceptance coverage or alters/weakens an existing tracked test without an explicit requirement citation. Change no files.",
                 self.red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_change_reason.as_deref().unwrap_or("")),
@@ -3634,6 +3664,9 @@ impl State {
         }
     }
 }
+
+/// What a direct fix is told of its regression tests: write them, and leave the proof to Tamma.
+const REGRESSION_RULE: &str = "For each finding that changes behaviour, add a regression test that fails without the fix and passes with it, with a plain static title. Do not prove the failing half yourself (no copy, checkout or run of the old code), whatever other guidance says: after this step Tamma runs the new tests on the reviewed revision and on your fix, with a short time limit. A new test that passes on the reviewed revision comes back to you once, by name. When Tamma cannot run that check it records the tests as not proven, so do not report them as proven either.";
 
 /// Findings as `id (severity, category)`, comma-separated (ids and closed values only).
 fn describe<'a>(issues: impl Iterator<Item = &'a ReviewIssue>) -> String {
