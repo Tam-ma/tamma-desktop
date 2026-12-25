@@ -7580,7 +7580,7 @@ impl Workflows {
         let summary = if passed {
             "App screens passed visual checks.".to_owned()
         } else if flow_stop == Some(FlowStop::NotStarted) && !has_blocking {
-            "App screen checks completed; the interactive UI flow check did not start because of a fault in Tamma (not done)."
+            "App screen checks completed; interactive UI flow check did not start (not done)."
                 .to_owned()
         } else if flow_inconclusive && !has_blocking {
             "App screen checks completed; interactive UI flow check did not finish (not done)."
@@ -7766,17 +7766,22 @@ impl Workflows {
                 let reply = match reply_res {
                     ChatTimeoutResult::Replied(Ok(r)) => r,
                     ChatTimeoutResult::Replied(Err(err)) => {
-                        if !retried_turn {
+                        // Tamma is quitting: nothing is stored, and the check runs again after
+                        // the restart.
+                        if err.daemon_stopping() {
+                            return Err(crate::machine::shutting_down());
+                        }
+                        let stop = FlowStop::of_error(&err, turn);
+                        if !retried_turn && stop != FlowStop::Stopped {
                             retried_turn = true;
                             continue;
                         }
-                        let stop = FlowStop::of_error(&err);
                         if stop == FlowStop::NotStarted {
-                            tracing::error!(
+                            tracing::warn!(
                                 code = stop.code(),
                                 workflow_id = %wf.workflow_id,
                                 stage_id,
-                                "Tamma could not start the visual check's click-through"
+                                "the visual check's click-through could not start"
                             );
                         }
                         verdict = Some(FlowVerdict::Inconclusive(

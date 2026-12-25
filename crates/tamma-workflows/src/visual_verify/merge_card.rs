@@ -4,19 +4,20 @@
 use serde_json::Value;
 
 use crate::engine::WorkflowRow;
-use crate::ports::{
-    PortError, NO_ACCOUNT, PROVIDERS_UNAVAILABLE, QUOTA_EXHAUSTED, WEAKER_MODEL_ONLY,
-};
+use crate::ports::{PortError, NO_ACCOUNT, PROVIDERS_UNAVAILABLE, QUOTA_EXHAUSTED, TURN_CANCELLED};
 
 /// Why the click-through of the app did not run or did not finish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FlowStop {
-    /// Tamma could not start the AI turn: a fault in Tamma, never an unclear reply.
+    /// The AI turn could not start: Tamma, the account or its tool refused it. Never an
+    /// unclear reply, and it says nothing about the change.
     NotStarted,
-    /// No AI account could run the turn (out of usage, not signed in, none ranked).
+    /// No AI account could run the turn (out of usage, not signed in).
     NoAccount,
     TimedOut,
-    /// The turn started and ended without a reply.
+    /// The turn was cancelled.
+    Stopped,
+    /// The turn gave no reply, and the cause is not known for sure.
     TurnFailed,
     /// A reply came, but not one the check can use.
     Unclear,
@@ -31,10 +32,11 @@ pub(super) enum FlowStop {
 }
 
 impl FlowStop {
-    const ALL: [FlowStop; 9] = [
+    const ALL: [FlowStop; 10] = [
         FlowStop::NotStarted,
         FlowStop::NoAccount,
         FlowStop::TimedOut,
+        FlowStop::Stopped,
         FlowStop::TurnFailed,
         FlowStop::Unclear,
         FlowStop::OutOfSteps,
@@ -49,6 +51,7 @@ impl FlowStop {
             FlowStop::NotStarted => "turn_not_started",
             FlowStop::NoAccount => "no_account",
             FlowStop::TimedOut => "timed_out",
+            FlowStop::Stopped => "stopped",
             FlowStop::TurnFailed => "turn_failed",
             FlowStop::Unclear => "unclear_reply",
             FlowStop::OutOfSteps => "out_of_steps",
@@ -58,30 +61,28 @@ impl FlowStop {
         }
     }
 
-    pub(super) fn of_error(e: &PortError) -> Self {
+    /// Why the click-through's turn number `turn` gave no reply.
+    pub(super) fn of_error(e: &PortError, turn: usize) -> Self {
         match e.reason.as_deref() {
-            Some(
-                QUOTA_EXHAUSTED
-                | PROVIDERS_UNAVAILABLE
-                | NO_ACCOUNT
-                | WEAKER_MODEL_ONLY
-                | tamma_providers::roles::NEEDS_RANKING,
-            ) => FlowStop::NoAccount,
-            _ if e.never_started() => FlowStop::NotStarted,
+            Some(QUOTA_EXHAUSTED | PROVIDERS_UNAVAILABLE | NO_ACCOUNT) => FlowStop::NoAccount,
+            Some(TURN_CANCELLED) => FlowStop::Stopped,
+            // A later turn that cannot start leaves a click-through that did run in part.
+            _ if turn == 1 && e.never_started() => FlowStop::NotStarted,
             _ => FlowStop::TurnFailed,
         }
     }
 
     fn sentence(self) -> &'static str {
         match self {
-            FlowStop::NotStarted => "The click-through of the app did not finish: Tamma could not start the AI turn that does it. This is a fault in Tamma, not in the change.",
+            FlowStop::NotStarted => "The click-through of the app did not run: Tamma could not start the AI turn for it, so this says nothing about the change.",
             FlowStop::NoAccount => "The click-through of the app did not finish: no AI account could run it.",
             FlowStop::TimedOut => "The click-through of the app did not finish: it ran out of time.",
-            FlowStop::TurnFailed => "The click-through of the app did not finish: the AI stopped before it answered.",
+            FlowStop::Stopped => "The click-through of the app was stopped before it finished.",
+            FlowStop::TurnFailed => "The click-through of the app did not finish.",
             FlowStop::Unclear => "The click-through of the app did not finish: the AI's answer could not be used.",
             FlowStop::OutOfSteps => "The click-through of the app did not finish: it used all its steps before the end.",
             FlowStop::NoPreviewCopy => "The click-through of the app did not run: Tamma could not make a separate copy of the project for it.",
-            FlowStop::NotAllowed => "The click-through of the app did not run: the project's settings do not allow it on this page.",
+            FlowStop::NotAllowed => "The click-through of the app did not run: the app is checked at its preview address, and the project's settings do not allow clicking through it there.",
             FlowStop::NotRun => "The click-through of the app did not run.",
         }
     }
@@ -98,10 +99,10 @@ pub(crate) fn unfinished_note(wf: &WorkflowRow) -> Option<String> {
             "no_app_to_test" => ": Tamma found no page to open",
             "headless_browser_unavailable" => ": there is no browser on this computer for it",
             "headless_browser_failed_to_start" => ": the browser for it did not start",
-            "preview_fingerprint_cap_exceeded" => {
-                ": the project is too large for Tamma to start the app by itself"
+            "preview_fingerprint_cap_exceeded" => start_scripts_unread(&out["summary"]),
+            "preview_deps_limit" => {
+                ": copying the app's packages for it went over Tamma's size or time limit"
             }
-            "preview_deps_limit" => ": the app's packages are too large to copy for it",
             _ => "",
         };
         return Some(format!("The app's screens were not checked{why}."));
@@ -124,6 +125,19 @@ pub(crate) fn unfinished_note(wf: &WorkflowRow) -> Option<String> {
     } else {
         FlowStop::NotRun.sentence().into()
     })
+}
+
+/// Which limit kept Tamma from reading the scripts it would start the app with, by the words
+/// the fingerprint gives it (`PreviewFingerprintResult::CapExceeded`), kept in `summary`.
+fn start_scripts_unread(summary: &Value) -> &'static str {
+    let summary = summary.as_str().unwrap_or_default();
+    if summary.contains("-step safety limit") {
+        ": the scripts that start the app call more scripts than Tamma follows"
+    } else if summary.contains("s time limit") {
+        ": reading the project's package files took too long"
+    } else {
+        ": Tamma could not tell which files start the app"
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +179,7 @@ mod tests {
         );
         cfg.ports.native = Some(Arc::new(NativeRuntime::open(rt, memory_sink().0).unwrap()));
         cfg.ports.chat = chat;
+        cfg.ports.forge = crate::ports::RecordingForge::new();
         let s = Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
         let ticks: Vec<Value> = crate::tutorial::STATEMENTS
             .iter()
@@ -253,6 +268,31 @@ mod tests {
         chat
     }
 
+    /// Every reply fails with this error; how many were asked for.
+    #[derive(Debug)]
+    struct Failing(crate::ports::PortError, std::sync::atomic::AtomicUsize);
+
+    impl crate::ports::ChatModel for Failing {
+        fn reply(
+            &self,
+            _: &crate::ports::ChatRequest,
+        ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Err(self.0.clone())
+        }
+    }
+
+    fn failing(reason: &str, data: Option<Value>) -> Arc<Failing> {
+        Arc::new(Failing(
+            crate::ports::PortError {
+                reason: Some(reason.into()),
+                data,
+                ..crate::ports::PortError::fatal("stopped")
+            },
+            Default::default(),
+        ))
+    }
+
     /// The real hub, whose only account fails every turn with `error`.
     fn hub_failing_with(dir: &Path, error: &ProviderError) -> Arc<dyn crate::ports::ChatModel> {
         use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
@@ -288,7 +328,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        for _ in 0..2 {
+        // More than the check ever asks for, however often it tries again.
+        for _ in 0..32 {
             factory.account("first").fail_next_turn(error.clone());
         }
         let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
@@ -298,31 +339,43 @@ mod tests {
     }
 
     #[test]
-    fn a_click_through_tamma_could_not_start_is_named_as_tammas_fault() {
+    fn a_click_through_that_could_not_start_says_nothing_about_the_change() {
         let dir = tempfile::tempdir().unwrap();
         let refused = ProviderError::unsupported("SECRET-ROOTS is set; the turn did not start");
         let (out, text) = checked(hub_failing_with(dir.path(), &refused), Some(PAGE));
         assert_eq!(out["flow_skipped_code"], "turn_not_started", "{out}");
         assert!(
-            out["summary"].as_str().unwrap().contains("fault in Tamma"),
+            out["summary"].as_str().unwrap().contains("did not start"),
             "{out}"
         );
+        assert!(!out.to_string().contains("fault"), "{out}");
         assert_eq!(
             text,
-            format!("{PLAIN} The click-through of the app did not finish: Tamma could not start the AI turn that does it. This is a fault in Tamma, not in the change.")
+            format!("{PLAIN} The click-through of the app did not run: Tamma could not start the AI turn for it, so this says nothing about the change.")
         );
         assert!(!out.to_string().contains("SECRET-ROOTS"), "{out}");
     }
 
+    /// Refused after the first turn: the click-through did run in part.
     #[test]
-    fn a_turn_that_started_and_failed_is_not_called_tammas_fault() {
+    fn a_later_turn_that_could_not_start_did_not_finish() {
+        let refused = crate::ports::PortError {
+            data: Some(json!({"not_started": true})),
+            ..crate::ports::PortError::retryable("x")
+        };
+        assert_eq!(FlowStop::of_error(&refused, 1), FlowStop::NotStarted);
+        assert_eq!(FlowStop::of_error(&refused, 2), FlowStop::TurnFailed);
+    }
+
+    #[test]
+    fn a_turn_that_failed_gives_no_reason() {
         let dir = tempfile::tempdir().unwrap();
         let failed = ProviderError::new(ErrorKind::Unknown, "exit 1");
         let (out, text) = checked(hub_failing_with(dir.path(), &failed), Some(PAGE));
         assert_eq!(out["flow_skipped_code"], "turn_failed", "{out}");
         assert_eq!(
             text,
-            format!("{PLAIN} The click-through of the app did not finish: the AI stopped before it answered.")
+            format!("{PLAIN} The click-through of the app did not finish.")
         );
     }
 
@@ -342,6 +395,115 @@ mod tests {
                 "{PLAIN} The click-through of the app did not finish: no AI account could run it."
             )
         );
+    }
+
+    /// A turn someone stopped is not asked for again, and is not a failure of the AI.
+    #[test]
+    fn a_stopped_click_through_has_its_own_code_and_sentence() {
+        let chat = failing(crate::ports::TURN_CANCELLED, None);
+        let (out, text) = checked(chat.clone(), Some(PAGE));
+        assert_eq!(out["flow_skipped_code"], "stopped", "{out}");
+        assert_eq!(
+            text,
+            format!("{PLAIN} The click-through of the app was stopped before it finished.")
+        );
+        assert_eq!(chat.1.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_cause_that_is_not_known_for_sure_gives_no_reason() {
+        for reason in [
+            crate::ports::DISK_FULL,
+            crate::ports::CONTEXT_TOO_SMALL,
+            crate::ports::WEAKER_MODEL_ONLY,
+        ] {
+            let (out, text) = checked(failing(reason, None), Some(PAGE));
+            assert_eq!(out["flow_skipped_code"], "turn_failed", "{reason}: {out}");
+            assert_eq!(
+                text,
+                format!("{PLAIN} The click-through of the app did not finish.")
+            );
+        }
+    }
+
+    /// Tamma quits during the click-through: nothing is stored, so the check runs again after
+    /// the restart.
+    #[test]
+    fn a_click_through_that_tamma_quit_stores_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("index.html"), PAGE).unwrap();
+        let s = service(
+            tmp.path(),
+            failing(
+                crate::ports::TURN_CANCELLED,
+                Some(json!({"daemon_stopping": true})),
+            ),
+        );
+        let row = run_row(
+            &s,
+            "wf-quit",
+            json!({"brief": "Add an item with the Add button", "repo_path": repo, "visual_verify": "enabled"}),
+        );
+        let Err(e) = s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+        else {
+            panic!("a check cut short by a quit must not be stored as done");
+        };
+        assert_eq!(e.stable_code(), Some(crate::ports::DAEMON_STOPPING));
+        assert_eq!(events(&s), Vec::<Value>::new());
+    }
+
+    /// The payloads of the check's events.
+    fn events(s: &Workflows) -> Vec<Value> {
+        s.read(|c| {
+            let mut rows = c.prepare("SELECT payload FROM outbox WHERE event_type = ?1")?;
+            let all = rows
+                .query_map([EVENT_VISUAL_VERIFY_COMPLETED], |r| r.get::<_, String>(0))?
+                .map(|p| serde_json::from_str(&p.unwrap()).unwrap())
+                .collect();
+            Ok(all)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_event_carries_the_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = service(tmp.path(), scripted(&[]));
+        let row = run_row(&s, "wf-event", json!({"brief": "x"}));
+        let mut result = VisualVerifyResult::skipped_result("wf-event", "x", "y");
+        result.skipped = false;
+        result.flow_skipped_code = Some(FlowStop::TimedOut.code().into());
+        s.tx(|tx| emit_visual_verify_event(tx, &row, "visual_verify", &result))
+            .unwrap();
+        let sent = events(&s);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["flow_skipped_code"], "timed_out", "{sent:?}");
+    }
+
+    /// The automation level allows the merge: no question, so nowhere to say it, and an
+    /// unfinished check changes nothing.
+    #[test]
+    fn a_merge_without_a_person_asks_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = service(tmp.path(), scripted(&[]));
+        s.governance_dial_set(json!({"value": 100}), "local")
+            .unwrap();
+        let mut row = run_row(&s, "wf-auto", json!({"brief": "x"}));
+        row.outputs.insert(
+            "visual_verify".into(),
+            json!({"skipped": false, "flow_skipped_code": "timed_out"}),
+        );
+        assert!(unfinished_note(&row).is_some());
+        let step = s
+            .run_effect_for(&row, "merge", "effect:forge.pr.merge", None, None)
+            .unwrap();
+        assert!(matches!(step, crate::engine::Step::Done { .. }));
+        let tasks: i64 = s
+            .read(|c| Ok(c.query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(tasks, 0);
     }
 
     #[test]
@@ -405,6 +567,29 @@ mod tests {
                 "severity": "blocking", "message": "port 1", "accepted": true}])
             ),
             format!("{PLAIN} The app's screens were not checked: the app did not open.")
+        );
+        let capped = |id: &str, summary: &str| {
+            ended(id, &|o| {
+                o["skipped"] = json!(true);
+                o["skip_reason"] = json!("preview_fingerprint_cap_exceeded");
+                o["summary"] = json!(summary);
+            })
+        };
+        assert_eq!(
+            capped("cap-steps", "because expanding the preview script graph exceeded the 2048-step safety limit."),
+            format!("{PLAIN} The app's screens were not checked: the scripts that start the app call more scripts than Tamma follows.")
+        );
+        assert_eq!(
+            capped("cap-time", "because manifest scan exceeded the 10s time limit while fingerprinting preview manifests."),
+            format!("{PLAIN} The app's screens were not checked: reading the project's package files took too long.")
+        );
+        assert_eq!(
+            capped("cap-other", "because workspace selector `/secret` did not resolve"),
+            format!("{PLAIN} The app's screens were not checked: Tamma could not tell which files start the app.")
+        );
+        assert_eq!(
+            ended("preview", &|o| o["flow_skipped_code"] = json!("not_allowed")),
+            format!("{PLAIN} The click-through of the app did not run: the app is checked at its preview address, and the project's settings do not allow clicking through it there.")
         );
         assert_eq!(
             ended("no-flow", &|o| o["flow_no_flow"] = json!(true)),

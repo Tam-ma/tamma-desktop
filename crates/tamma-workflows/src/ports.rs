@@ -89,14 +89,22 @@ pub fn without_accounts(message: &str) -> &str {
         .map_or(message, |(head, _)| head)
 }
 
-/// Marks (in [`PortError::data`]) an AI turn that Tamma refused or could not start: nothing ran.
+/// Marks (in [`PortError::data`]) an AI turn that could not start: nothing ran.
 const NOT_STARTED: &str = "not_started";
+/// Marks (in [`PortError::data`]) an AI turn that ended because Tamma is quitting.
+const STOPPING: &str = "daemon_stopping";
 
 impl PortError {
-    /// Tamma refused the AI turn or could not start it, so no model ever saw the request. Not
-    /// set when an account is what is missing ([`QUOTA_EXHAUSTED`], [`PROVIDERS_UNAVAILABLE`]).
+    /// The AI turn could not start, so no model ever saw the request: Tamma, the account or
+    /// its tool refused it (this does not say which). Not set when an account is what is
+    /// missing ([`QUOTA_EXHAUSTED`], [`PROVIDERS_UNAVAILABLE`]).
     pub fn never_started(&self) -> bool {
         self.data.as_ref().is_some_and(|d| d[NOT_STARTED] == true)
+    }
+
+    /// The turn ended because Tamma is quitting: its step is left for the restart.
+    pub fn daemon_stopping(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d[STOPPING] == true)
     }
 
     /// No account can run the step and none waits on a reset: every one of them and why
@@ -3314,6 +3322,7 @@ impl ChatModel for HubChat {
 
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         self.reply_with_cancel(req, None)
+            .map_err(|e| self.mark_stopping(e))
     }
 
     fn reply_cancellable(
@@ -3322,6 +3331,7 @@ impl ChatModel for HubChat {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ChatReply, PortError> {
         self.reply_with_cancel(req, Some(cancel))
+            .map_err(|e| self.mark_stopping(e))
     }
 }
 
@@ -3348,6 +3358,19 @@ impl Drop for LiveTurnGuard {
 }
 
 impl HubChat {
+    /// `e` marked ([`PortError::daemon_stopping`]) when Tamma is quitting.
+    fn mark_stopping(&self, mut e: PortError) -> PortError {
+        if self.turns.is_stopping() {
+            match e.data.as_mut().and_then(Value::as_object_mut) {
+                Some(data) => {
+                    data.insert(STOPPING.into(), json!(true));
+                }
+                None => e.data = Some(json!({STOPPING: true})),
+            }
+        }
+        e
+    }
+
     /// The provider turn that answers `req`.
     fn turn_spec(&self, req: &ChatRequest) -> tamma_providers::hub::TurnSpec {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
@@ -3634,8 +3657,8 @@ fn incomplete_reply(v: &Value) -> PortError {
     }
     PortError {
         reason: v["status"].as_str().map(str::to_owned),
-        // `unsupported` is a driver's refusal before any effect (its sandbox is missing, an
-        // option it cannot keep), so this turn never ran.
+        // `unsupported` is a driver's refusal before any effect (its sandbox is missing, its
+        // tool is too old, the account rejects the model), so this turn never ran.
         data: (v["error"]["kind"] == "unsupported").then(|| json!({NOT_STARTED: true})),
         ..PortError::retryable("The provider did not complete the reply.")
     }
