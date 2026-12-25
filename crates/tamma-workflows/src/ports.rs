@@ -2905,8 +2905,16 @@ pub trait Forge: Send + Sync + Debug {
     /// True when this project's work lands through the remote (push and pull request) rather
     /// than a local merge into the user's checkout. Only then does a new checkout start from
     /// the fetched remote default branch.
-    fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
-        false
+    fn lands_remotely(&self, project_id: &str, repo: &std::path::Path) -> bool {
+        self.try_lands_remotely(project_id, repo).unwrap_or(false)
+    }
+    /// [`Self::lands_remotely`], with the error when that could not be read.
+    fn try_lands_remotely(
+        &self,
+        _project_id: &str,
+        _repo: &std::path::Path,
+    ) -> Result<bool, PortError> {
+        Ok(false)
     }
     /// Makes one stale-item edit, reading the pull request first: `{"changed": false}` when
     /// it already says what the edit would make it say (an edit is never made twice).
@@ -3032,8 +3040,12 @@ impl Forge for RecordingForge {
             .map(|(_, v)| v.clone())
     }
 
-    fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
-        self.remote.load(std::sync::atomic::Ordering::SeqCst)
+    fn try_lands_remotely(
+        &self,
+        _project_id: &str,
+        _repo: &std::path::Path,
+    ) -> Result<bool, PortError> {
+        Ok(self.remote.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     fn edit_stale(&self, req: &StaleEditRequest) -> Result<Value, PortError> {
