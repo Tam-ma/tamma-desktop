@@ -21,7 +21,7 @@ const OTHER_COMMIT: &str = "git show 0123456789abcdef0123456789abcdef01234567:SP
 impl Run {
     /// A live turn a workflow starts for `stage` ([`crate::approvals::ReadPolicy::workflow_step`]),
     /// its sandbox verified, at dial 75.
-    fn workflow_step(
+    pub(super) fn workflow_step(
         &self,
         workflow: &str,
         stage: &str,

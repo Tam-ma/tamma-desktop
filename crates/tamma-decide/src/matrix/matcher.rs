@@ -1019,6 +1019,13 @@ pub struct Classification {
 /// not know. The part fails closed: it asks at every dial value and counts as a failure.
 pub const ACTION_MISSING: &str = "ACTION.MISSING";
 
+/// Stable code for a container command Tamma cannot fully read ([`super::containers`]). The part
+/// is [`CONTAINER_HOST`], the riskiest container action, or what the rules made it above that.
+pub const CONTAINER_UNREAD: &str = "container.unread";
+
+/// The action of a container given access to the computer beyond the project.
+pub const CONTAINER_HOST: &str = "container.run.host";
+
 /// The action a classification fails closed as when it can't name the call: a check that
 /// stopped (out of time, over its budget) or a call no rule knows. It asks at every dial value.
 pub const UNKNOWN_ACTION: &str = "unknown";
@@ -6869,7 +6876,9 @@ fn classify_bash(
     if let Some((action_id, part, reason, cause)) = unsupported {
         if whole.level < ALWAYS_HUMAN || whole.action_id == UNKNOWN_ACTION {
             let opaque = cause.map(|c| (c, Some(command)));
-            return unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
+            let mut cls = unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
+            mark_unread_containers(matrix, resolver, command, &mut cls.part_decisions);
+            return cls;
         }
         reader_cause = cause;
     }
@@ -7027,6 +7036,8 @@ fn classify_bash(
         }
     }
 
+    mark_unread_containers(matrix, resolver, command, &mut parts);
+
     // The highest part decides: a part the whole-command pass placed lower raises it.
     if let Some(top) = parts.iter().max_by_key(|p| p.level) {
         if top.level > whole.level {
@@ -7115,6 +7126,32 @@ fn classify_bash(
         whole.net_target = ctx.net_target.clone();
     }
     whole
+}
+
+/// Marks the container commands among `parts` of `command` that Tamma cannot fully read
+/// ([`super::containers`]).
+fn mark_unread_containers(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    command: &str,
+    parts: &mut [PartDecision],
+) {
+    let words = |text: &str| {
+        let parsed = parse_segment_redirects(text);
+        let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+        let changed = !stripped.env_assignments.is_empty()
+            || stripped.env_cleared
+            || !stripped.env_unset.is_empty()
+            || stripped.chdir_override.is_some();
+        (stripped.argv, changed)
+    };
+    // A matrix without the action has no level to give: always ask.
+    let level_of = |action: &str| {
+        matrix
+            .effective_level_with(action, resolver)
+            .map_or(ALWAYS_HUMAN, |(level, _)| level)
+    };
+    super::containers::mark_unread(command, parts, words, level_of);
 }
 
 /// The words of each command a shell request runs, as the part-by-part pass reads them

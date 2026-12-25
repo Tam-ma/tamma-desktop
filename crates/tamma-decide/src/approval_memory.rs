@@ -99,7 +99,8 @@ pub enum NotRememberable {
     /// `nohup …`): its value is not in the shape, and `PATH=/tmp ls` runs another `ls`.
     Prefixed,
     /// A part no command-map entry reads (`shell.run` with a `map.*` reason): only its program
-    /// and argument count are known, so `node /tmp/a.js` can't be told from `node a.js`.
+    /// and argument count are known, so `node /tmp/a.js` can't be told from `node a.js`. A
+    /// container command Tamma cannot fully read is one too.
     Unmapped,
     /// A wildcard, `.` or `..`, a path through `..`, a git magic pathspec (`:/`), or a
     /// folder, as an argument: it stands for every file it matches or holds, or for a place
@@ -293,7 +294,8 @@ pub fn shape_key(
         {
             return Err(NotRememberable::InlineCode);
         }
-        if p.reason.starts_with(UNMAPPED_REASON) {
+        // A container command Tamma cannot fully read: the shape leaves out what it may reach.
+        if p.reason.starts_with(UNMAPPED_REASON) || p.reason == crate::matrix::CONTAINER_UNREAD {
             return Err(NotRememberable::Unmapped);
         }
         if matches!(p.command.as_str(), "cd" | "pushd" | "popd") {

@@ -16,23 +16,50 @@ const ELEVATING: &[&str] = &[
 /// Every string in a tool input that is run, at any depth: all but the call's own top-level
 /// `description`, which the harness shows and never runs.
 fn run_strings(input: &serde_json::Value) -> Vec<&str> {
-    fn collect<'v>(v: &'v serde_json::Value, out: &mut Vec<&'v str>) {
-        match v {
-            serde_json::Value::String(s) => out.push(s),
-            serde_json::Value::Array(items) => items.iter().for_each(|x| collect(x, out)),
-            serde_json::Value::Object(map) => map.values().for_each(|x| collect(x, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
     match input {
         serde_json::Value::Object(map) => map
             .iter()
             .filter(|(k, _)| k.as_str() != "description")
-            .for_each(|(_, x)| collect(x, &mut out)),
-        other => collect(other, &mut out),
+            .flat_map(|(_, x)| run_strings_in(x))
+            .collect(),
+        other => run_strings_in(other),
     }
-    out
+}
+
+/// Every string in `value`, at any depth.
+fn run_strings_in(value: &serde_json::Value) -> Vec<&str> {
+    match value {
+        serde_json::Value::String(s) => vec![s],
+        serde_json::Value::Array(items) => items.iter().flat_map(run_strings_in).collect(),
+        serde_json::Value::Object(map) => map.values().flat_map(run_strings_in).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// [`run_strings`] without the folder the call runs in: a path, not a command.
+fn commands(input: &serde_json::Value) -> Vec<&str> {
+    match input {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .filter(|(k, _)| {
+                k.as_str() != "description" && !super::judge::FOLDER_KEYS.contains(&k.as_str())
+            })
+            .flat_map(|(_, x)| run_strings_in(x))
+            .collect(),
+        other => run_strings_in(other),
+    }
+}
+
+/// Whether the call runs containers in a way Tamma cannot fully read, given the rules' `parts`
+/// of it ([`crate::matrix::containers`]).
+pub fn unread_container(input: &serde_json::Value, parts: &[crate::matrix::PartDecision]) -> bool {
+    crate::matrix::containers::unread_container(commands(input), parts)
+}
+
+/// Whether a container program is named in what the rules could not take apart or do not know:
+/// the person answers at every dial ([`crate::matrix::containers`]).
+pub fn hidden_container(input: &serde_json::Value, parts: &[crate::matrix::PartDecision]) -> bool {
+    crate::matrix::containers::hidden_container(commands(input), parts)
 }
 
 /// A word's program name as a case-insensitive volume reads it: `/usr/bin/SUDO` is `sudo`,
