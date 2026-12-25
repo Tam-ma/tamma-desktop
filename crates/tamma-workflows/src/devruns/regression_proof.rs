@@ -21,7 +21,7 @@
 //! still passes the run goes on with that recorded.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1035,6 +1035,7 @@ impl From<(&'static str, String)> for Stopped {
 /// The scratch checkout of one proof, and the two states its runs are made on.
 struct Bench<'a> {
     git: &'a tamma_git::Git,
+    made: Made,
     at: &'a Path,
     base: &'a str,
     /// The copied dependency folders, the only thing kept from one run to the next.
@@ -1049,7 +1050,8 @@ impl Bench<'_> {
     /// included), and writes the fix or the reviewed work with the fix's tests.
     fn lay_out(&mut self, reviewed: bool) -> std::result::Result<(), Stopped> {
         std::thread::sleep(MTIME_STEP.saturating_sub(self.written.elapsed()));
-        make_afresh(self.git, self.at, self.base, &self.kept)
+        self.made
+            .afresh(self.git, self.base, &self.kept)
             .map_err(|e| Stopped::from((NOT_RESTORED, e)))?;
         self.write(reviewed)
     }
@@ -1067,59 +1069,115 @@ impl Bench<'_> {
     }
 }
 
-/// Resets the scratch checkout `at` to `base` and removes all else but `kept`. The tests that ran
-/// there may have removed or replaced its `.git`, and git would then look for a repository in the
-/// folders above: before each of the two commands the checkout must be a repository of its own,
-/// and git is told not to look above it. Else nothing is done.
-fn make_afresh(
-    git: &tamma_git::Git,
-    at: &Path,
-    base: &str,
-    kept: &[String],
-) -> std::result::Result<(), String> {
-    let real = std::fs::canonicalize(at).map_err(|e| e.to_string())?;
-    let above = real.parent().ok_or("the checkout has no parent folder")?;
-    let run = |args: Vec<String>| {
-        git.cmd(&real)
-            .env(
-                "GIT_CEILING_DIRECTORIES",
-                tamma_core::paths::simplified(above)
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-            .args(args)
-            .run()
-            .map_err(|e| e.to_string())
-    };
-    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-    let own = || {
-        let same = |said: &str, want: &Path| {
-            let said = said.trim();
-            !said.is_empty() && std::fs::canonicalize(real.join(said)).is_ok_and(|p| p == want)
-        };
-        // A `.git` that is a link or a file, or that names another common folder or work tree,
-        // leads to another repository.
-        let git_dir = real.join(".git");
-        for (asked, want) in [
-            ("--show-toplevel", &real),
-            ("--absolute-git-dir", &git_dir),
-            ("--git-common-dir", &git_dir),
-        ] {
-            if !same(&run(words(&["rev-parse", asked]))?.text(), want) {
-                return Err("the scratch checkout is no longer a repository of its own".to_owned());
+/// The scratch checkout as it was made, before any test ran in it. A test can write to its
+/// `.git`, and what git finds there it follows: another repository, or a program to start (a
+/// filter, a hook), outside whatever confined the test. So no git command runs there after a test
+/// unless its git folder and settings are still these.
+struct Made {
+    /// The checkout's folder, links resolved.
+    at: PathBuf,
+    /// Its `.git/config`.
+    config: Vec<u8>,
+}
+
+impl Made {
+    /// Read right after the checkout was made.
+    fn of(at: &Path) -> std::io::Result<Self> {
+        let at = std::fs::canonicalize(at)?;
+        let config = std::fs::read(at.join(".git/config"))?;
+        Ok(Made { at, config })
+    }
+
+    /// Refuses a git folder that is not a folder of its own with the settings it was made with.
+    fn unchanged(&self) -> std::result::Result<(), String> {
+        let refused = |what: &str| Err(format!("the scratch checkout's {what}"));
+        let meta = |p: &Path| std::fs::symlink_metadata(p);
+        let git = self.at.join(".git");
+        for folder in [&self.at, &git] {
+            if !meta(folder).is_ok_and(|m| m.is_dir()) {
+                return refused("git folder is not its own");
+            }
+        }
+        let config = git.join("config");
+        if !meta(&config).is_ok_and(|m| m.is_file())
+            || std::fs::read(&config).ok().as_ref() != Some(&self.config)
+        {
+            return refused("git settings changed");
+        }
+        // Each names more settings, or another repository.
+        for more in ["config.worktree", "commondir"] {
+            let gone =
+                meta(&git.join(more)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if !gone {
+                return refused("git folder names other settings");
             }
         }
         Ok(())
-    };
-    own()?;
-    run(words(&["reset", "--quiet", "--hard", base]))?;
-    let mut clean = words(&["clean", "-ffdxq"]);
-    for folder in kept {
-        clean.extend(["-e".to_owned(), folder.clone()]);
     }
-    own()?;
-    run(clean)?;
-    Ok(())
+
+    /// Resets the checkout to `base` and removes all else but `kept`. Before each command its
+    /// git folder must be [`Self::unchanged`], and before the two that write, git must find that
+    /// very repository, told not to look in the folders above. Else nothing more is done.
+    fn afresh(
+        &self,
+        git: &tamma_git::Git,
+        base: &str,
+        kept: &[String],
+    ) -> std::result::Result<(), String> {
+        let above = self
+            .at
+            .parent()
+            .ok_or("the checkout has no parent folder")?;
+        let above = tamma_core::paths::simplified(above)
+            .to_string_lossy()
+            .into_owned();
+        // A folder made now, after the tests, and in it one that is never made: no hook is there.
+        let empty = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let hooks = empty.path().join("hooks");
+        let hooks = format!(
+            "core.hooksPath={}",
+            tamma_core::paths::simplified(&hooks).display()
+        );
+        let run = |args: &[&str]| {
+            self.unchanged()?;
+            git.cmd(&self.at)
+                .env("GIT_CEILING_DIRECTORIES", above.as_str())
+                // No submodule was checked out: one that is there now is a test's.
+                .args(["-c", hooks.as_str(), "-c", "submodule.recurse=false"])
+                .args(args.iter().copied())
+                .run()
+                .map_err(|e| e.to_string())
+        };
+        let own = || {
+            let same = |said: &str, want: &Path| {
+                let said = said.trim();
+                !said.is_empty()
+                    && std::fs::canonicalize(self.at.join(said)).is_ok_and(|p| p == want)
+            };
+            let git_dir = self.at.join(".git");
+            for (asked, want) in [
+                ("--show-toplevel", &self.at),
+                ("--absolute-git-dir", &git_dir),
+                ("--git-common-dir", &git_dir),
+            ] {
+                if !same(&run(&["rev-parse", asked])?.text(), want) {
+                    return Err(
+                        "the scratch checkout is no longer a repository of its own".to_owned()
+                    );
+                }
+            }
+            Ok(())
+        };
+        own()?;
+        run(&["reset", "--quiet", "--hard", base])?;
+        let mut clean = vec!["clean", "-ffdxq"];
+        for folder in kept {
+            clean.extend(["-e", folder]);
+        }
+        own()?;
+        run(&clean)?;
+        Ok(())
+    }
 }
 
 /// `rel` as a pattern of git's that matches that folder alone.
@@ -1248,6 +1306,7 @@ impl Workflows {
         let scratch = self.scratch_checkout(root, run_id, step_seq, git, &reviewed.base)?;
         let proof = (|| {
             let at = scratch.path();
+            let made = Made::of(at).map_err(|e| Stopped::from((NOT_RESTORED, e.to_string())))?;
             // The reviewed work, the uncommitted part of it included.
             let specs: Vec<(String, String)> = reviewed
                 .files
@@ -1293,6 +1352,7 @@ impl Workflows {
                 .map_err(|e| Stopped::from(("dependencies_not_linked", e)))?;
             let mut bench = Bench {
                 git,
+                made,
                 at,
                 base: &reviewed.base,
                 kept: driver::discover_dependency_folders(at)
@@ -1750,82 +1810,182 @@ mod tests {
         out.text().trim().to_owned()
     }
 
-    /// Tests may remove or replace the checkout's `.git`: the repository around it, or one it
-    /// points to, is never reset or cleaned.
-    #[test]
-    fn a_checkout_that_lost_its_repository_is_never_reset() {
-        let git = tamma_git::Git::system().unwrap();
-        let outer = tempfile::tempdir().unwrap();
-        let root = outer.path();
-        git_out(&git, root, &["init", "-q"]);
-        std::fs::write(root.join("mine.txt"), "committed").unwrap();
-        git_out(&git, root, &["add", "-A"]);
-        let commit = [
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "commit",
-            "-qm",
-            "one",
-            "--no-verify",
-        ];
-        git_out(&git, root, &commit);
-        let at = root.join("scratch");
-        let target = at.to_string_lossy().into_owned();
-        git_out(&git, root, &["clone", "-q", "--shared", ".", &target]);
-        let base = git_out(&git, root, &["rev-parse", "HEAD"]);
-        // The person's own work, uncommitted.
-        std::fs::write(root.join("mine.txt"), "changed").unwrap();
-        std::fs::write(root.join("new.txt"), "new").unwrap();
-        let untouched = |why: &str| {
-            let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
-            assert_eq!(
-                (read("mine.txt"), read("new.txt")),
-                ("changed".into(), "new".into()),
-                "{why}"
-            );
-            assert_eq!(git_out(&git, root, &["rev-parse", "HEAD"]), base, "{why}");
-        };
+    /// A person's repository with uncommitted work, and in it a scratch checkout.
+    struct Outer {
+        git: tamma_git::Git,
+        dir: tempfile::TempDir,
+        base: String,
+        made: Made,
+    }
 
-        // Its own repository: put back, and cleaned of all but what is kept.
-        for (p, text) in [
-            ("mine.txt", "x"),
-            ("left.txt", "x"),
-            ("dep/node_modules/i.js", "x"),
-        ] {
-            let p = at.join(p);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, text).unwrap();
+    impl Outer {
+        fn new() -> Self {
+            let git = tamma_git::Git::system().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            git_out(&git, root, &["init", "-q"]);
+            std::fs::write(root.join("mine.txt"), "committed").unwrap();
+            git_out(&git, root, &["add", "-A"]);
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            let commit = [&who[..], &["commit", "-qm", "one", "--no-verify"]].concat();
+            git_out(&git, root, &commit);
+            let at = root.join("scratch");
+            let target = at.to_string_lossy().into_owned();
+            git_out(&git, root, &["clone", "-q", "--shared", ".", &target]);
+            let base = git_out(&git, root, &["rev-parse", "HEAD"]);
+            std::fs::write(root.join("mine.txt"), "changed").unwrap();
+            std::fs::write(root.join("new.txt"), "new").unwrap();
+            let made = Made::of(&at).unwrap();
+            Outer {
+                git,
+                dir,
+                base,
+                made,
+            }
         }
-        make_afresh(&git, &at, &base, &["/dep/node_modules".into()]).unwrap();
+
+        fn at(&self) -> PathBuf {
+            self.dir.path().join("scratch")
+        }
+
+        fn afresh(&self) -> std::result::Result<(), String> {
+            self.made
+                .afresh(&self.git, &self.base, &["/dep/node_modules".into()])
+        }
+
+        /// The person's work and commit are as they were.
+        fn untouched(&self, why: &str) {
+            let root = self.dir.path();
+            let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+            assert_eq!(read("mine.txt"), "changed", "{why}");
+            assert_eq!(read("new.txt"), "new", "{why}");
+            let head = git_out(&self.git, root, &["rev-parse", "HEAD"]);
+            assert_eq!(head, self.base, "{why}");
+        }
+
+        /// Refused, with nothing done in the checkout or around it.
+        fn refused(&self, why: &str) {
+            let left = self.at().join("left.txt");
+            std::fs::write(&left, "x").unwrap();
+            assert!(self.afresh().is_err(), "{why}");
+            assert!(left.exists(), "nothing was done: {why}");
+            self.untouched(why);
+        }
+    }
+
+    #[test]
+    fn a_checkout_is_put_back_and_cleaned_of_all_but_its_dependencies() {
+        let o = Outer::new();
+        let at = o.at();
+        std::fs::create_dir_all(at.join("dep/node_modules")).unwrap();
+        for p in ["mine.txt", "left.txt", "dep/node_modules/i.js"] {
+            std::fs::write(at.join(p), "x").unwrap();
+        }
+        o.afresh().unwrap();
         assert_eq!(
             std::fs::read_to_string(at.join("mine.txt")).unwrap(),
             "committed"
         );
         assert!(!at.join("left.txt").exists() && at.join("dep/node_modules/i.js").exists());
-        untouched("a normal reset");
+        o.untouched("a normal reset");
+    }
 
-        std::fs::rename(at.join(".git"), outer.path().join("gone")).unwrap();
-        std::fs::write(at.join("left.txt"), "x").unwrap();
-        assert!(make_afresh(&git, &at, &base, &[]).is_err());
-        untouched("no .git");
-        assert!(at.join("left.txt").exists(), "nothing was done");
+    /// Tests may remove or replace the checkout's `.git`: the repository around it, or one it
+    /// points to, is never reset or cleaned.
+    #[test]
+    fn a_checkout_that_lost_its_repository_is_never_reset() {
+        let o = Outer::new();
+        let (root, at) = (o.dir.path(), o.at());
+        let git_dir = at.join(".git");
+        std::fs::rename(&git_dir, root.join("gone")).unwrap();
+        o.refused("no .git");
 
         let link = format!("gitdir: {}", root.join(".git").to_string_lossy());
-        std::fs::write(at.join(".git"), link).unwrap();
-        assert!(make_afresh(&git, &at, &base, &[]).is_err());
-        untouched("a .git file that names the outer repository");
+        std::fs::write(&git_dir, link).unwrap();
+        o.refused("a .git file that names the outer repository");
 
-        std::fs::remove_file(at.join(".git")).unwrap();
-        std::fs::rename(outer.path().join("gone"), at.join(".git")).unwrap();
-        git_out(
-            &git,
-            &at,
-            &["config", "core.worktree", &root.to_string_lossy()],
-        );
-        assert!(make_afresh(&git, &at, &base, &[]).is_err());
-        untouched("a work tree elsewhere");
+        std::fs::remove_file(&git_dir).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("gone"), &git_dir).unwrap();
+            o.refused("a .git that is a link");
+            std::fs::remove_file(&git_dir).unwrap();
+        }
+        std::fs::rename(root.join("gone"), &git_dir).unwrap();
+        for name in ["config.worktree", "commondir"] {
+            std::fs::write(git_dir.join(name), "../../.git\n").unwrap();
+            o.refused(name);
+            std::fs::remove_file(git_dir.join(name)).unwrap();
+        }
+        o.afresh().unwrap();
+        let elsewhere = root.to_string_lossy();
+        git_out(&o.git, &at, &["config", "core.worktree", &elsewhere]);
+        o.refused("a work tree elsewhere");
+    }
+
+    /// What a test leaves in the checkout's `.git` never starts a program: the reset runs
+    /// outside whatever confined the test.
+    #[cfg(unix)]
+    #[test]
+    fn a_reset_starts_nothing_a_test_planted() {
+        use std::os::unix::fs::PermissionsExt;
+        let o = Outer::new();
+        let at = o.at();
+        let markers = tempfile::tempdir().unwrap();
+        let program = |path: &Path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let marker = markers.path().join(name);
+            let text = format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let started = || -> Vec<_> {
+            std::fs::read_dir(markers.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect()
+        };
+        let reset = || {
+            std::fs::write(at.join("mine.txt"), "x").unwrap();
+            git_out(&o.git, &at, &["reset", "-q", "--hard", &o.base]);
+        };
+
+        // Hooks: the reset is made, and none runs.
+        for hook in [
+            "reference-transaction",
+            "post-index-change",
+            "post-checkout",
+        ] {
+            program(&at.join(".git/hooks").join(hook));
+        }
+        std::fs::write(at.join("mine.txt"), "x").unwrap();
+        o.afresh().unwrap();
+        assert!(started().is_empty(), "{:?}", started());
+        o.untouched("planted hooks");
+        // They would run in a plain reset.
+        reset();
+        assert!(!started().is_empty(), "the hooks are ones git runs");
+        for name in started() {
+            std::fs::remove_file(markers.path().join(name)).unwrap();
+        }
+        std::fs::remove_dir_all(at.join(".git/hooks")).unwrap();
+
+        // A filter: refused, as it needs the settings.
+        let filter = at.join(".git/planted-filter");
+        program(&filter);
+        std::fs::create_dir_all(at.join(".git/info")).unwrap();
+        std::fs::write(at.join(".git/info/attributes"), "* filter=planted\n").unwrap();
+        let command = filter.to_string_lossy();
+        for kind in ["filter.planted.smudge", "filter.planted.clean"] {
+            git_out(&o.git, &at, &["config", kind, &command]);
+        }
+        std::fs::write(at.join("mine.txt"), "x").unwrap();
+        o.refused("a planted filter");
+        assert!(started().is_empty(), "{:?}", started());
+        reset();
+        assert!(!started().is_empty(), "the filter is one git runs");
+        o.untouched("after both");
     }
 
     #[test]
