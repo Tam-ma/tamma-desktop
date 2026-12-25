@@ -3156,7 +3156,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             person,
         } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
-            if person {
+            if *person {
                 m.insert("person".into(), json!(true));
             }
             "provider.quota.probe"
