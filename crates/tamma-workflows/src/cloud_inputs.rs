@@ -298,14 +298,14 @@ fn hash_keys(conn: &rusqlite::Connection, workflow_id: &str) -> Result<HashKeys>
 
 /// The pinned output of a `match` step's turn, from `kept` (one read), or why the turn must
 /// not run: the output is not kept whole, or no longer hashes to what the step was given
-/// (`sent_hash`, [`Workflows::sent_hash`]).
+/// (`is_held`, [`Workflows::is_held_hash`]).
 /// Every other output of the pinned stage in the run is dropped, so whatever the turn reads of
 /// that stage is exactly the locked output.
 fn pin(
     kept: Vec<KeptStep>,
     run_id: &str,
     pinned: &PinnedOutput<'_>,
-    sent_hash: impl Fn(&str) -> Result<String>,
+    is_held: impl Fn(&str) -> Result<bool>,
 ) -> Result<Vec<KeptStep>> {
     let refused = |stable: &str, message: &str| {
         crate::error::WorkflowError::coded(tamma_core::ErrorCode::Conflict, stable, message)
@@ -320,7 +320,7 @@ fn pin(
                 "the locked output is not kept whole",
             )
         })?;
-    if sent_hash(&now)? != pinned.sha256 {
+    if !is_held(&now)? {
         return Err(refused(
             inputs::LOCKED_OUTPUT_CHANGED,
             "the locked output changed",
@@ -474,6 +474,19 @@ impl Workflows {
             .expect("HMAC takes a key of any length");
         mac.update(sha256.as_bytes());
         Ok(hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// Whether `held`, a hash the cell sent back in `run_id`, is of the output whose own hash is
+    /// `own`: every such comparison is this one. A receipt sends [`Self::sent_hash`] only, but a
+    /// run that began before that key existed sent `own` itself, and its cell still holds it.
+    pub fn is_held_hash(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        own: &str,
+        held: &str,
+    ) -> Result<bool> {
+        Ok(held == own || held == self.sent_hash(workflow_id, run_id, own)?)
     }
 
     /// Drops the output saved as `row` in `run_id`, with its copies (the run's last result and
@@ -917,8 +930,8 @@ impl Workflows {
         let asked = self.request_inputs(wf)?;
         let kept = self.cloud_outputs(&wf.workflow_id)?;
         let kept = match &step.pinned {
-            Some(pinned) => pin(kept, step.run_id, pinned, |sha256| {
-                self.sent_hash(&wf.workflow_id, step.run_id, sha256)
+            Some(pinned) => pin(kept, step.run_id, pinned, |own| {
+                self.is_held_hash(&wf.workflow_id, step.run_id, own, pinned.sha256)
             })?,
             None => kept,
         };

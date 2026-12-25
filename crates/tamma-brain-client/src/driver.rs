@@ -369,6 +369,12 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Whether `held`, a hash the cell sent back in `run_id`, is of the output whose own hash is
+    /// `own`. Besides [`Self::sent_hash`] that is `own` itself: a run from before that hash sent it.
+    fn is_held_hash(&self, run_id: &str, own: &str, held: &str) -> bool {
+        held == own || self.sent_hash(run_id, own).as_deref() == Some(held)
+    }
+
     /// The step at `stage_id` does not run, because its flow declares an output that cannot work.
     /// The person is told that the flow is at fault, not their project.
     fn on_output_refused(
@@ -679,6 +685,18 @@ fn or_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
 
 /// The note of a `commit` that found nothing to commit.
 const NOTHING_TO_COMMIT: &str = "git_action.nothing_to_commit";
+
+/// Whether `outcome` of `call` is [`ActionOutcome::NothingToDo`] for this step: Tamma's own commit
+/// found nothing to commit, and the step takes that outcome. A model's reply has no say in it.
+pub fn is_nothing_to_do(
+    directive: &StepDirective,
+    call: &ExactCall,
+    outcome: &CallOutcome,
+) -> bool {
+    matches!(call, ExactCall::GitAction { action_key, .. } if action_key == "commit")
+        && outcome.note.as_deref() == Some(NOTHING_TO_COMMIT)
+        && directive.accepts_action_outcome(ActionOutcome::NothingToDo)
+}
 
 /// The outcome a delivery action reports when its executor did not set one: ran → `done`,
 /// waiting for approval → `needs_approval`, refused → `denied`. A failed or unfinished action
@@ -2221,15 +2239,12 @@ impl RemoteRunDriver {
                     // the receipt says so. Its executor says what git holds; a call that only
                     // ran without an error has no outcome. Like a tracker action it has no
                     // `action_key`, so none is ever named after its stage.
-                    ExactCall::GitAction { action_key, .. } => {
+                    ExactCall::GitAction { .. } => {
                         if o.action_outcome.is_some() {
                             keyless_outcome = o.action_outcome;
                             action = None;
                             said = true;
-                        } else if action_key == "commit"
-                            && o.note.as_deref() == Some(NOTHING_TO_COMMIT)
-                            && directive.accepts_action_outcome(ActionOutcome::NothingToDo)
-                        {
+                        } else if is_nothing_to_do(&directive, call, &o) {
                             // The status and the note stay as for a cell that does not know it.
                             keyless_outcome = Some(ActionOutcome::NothingToDo);
                             action = None;
@@ -2998,8 +3013,9 @@ impl RemoteRunDriver {
     }
 
     /// Reports a step's receipt. A gateway that was rolled back in the middle of a run refuses
-    /// `nothing_to_do` with a 400: the same receipt then goes once more without it (`failed`
-    /// and its note). Any other error, and any error of that second receipt, is the caller's.
+    /// `nothing_to_do` with a 400 `bad_request`, its code for a value it does not know (it has no
+    /// code for this one alone): the same receipt then goes once more without it (`failed` and
+    /// its note). Any other error, and any error of that second receipt, is the caller's.
     ///
     /// The second receipt is kept before it is sent, so a driver that takes the run up after a
     /// stop sends that one, and neither the refused value nor the step's calls again.
@@ -3014,6 +3030,7 @@ impl RemoteRunDriver {
         match self.next(req.clone()).await {
             Err(e)
                 if e.http_status() == Some(400)
+                    && e.code() == Some(ErrorCode::BadRequest)
                     && req.receipt.action_outcome == Some(ActionOutcome::NothingToDo) =>
             {
                 tracing::warn!(
