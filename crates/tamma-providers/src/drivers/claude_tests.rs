@@ -3503,7 +3503,12 @@ fn an_unasked_call_hands_over_only_from_inside_the_project() {
 fn another_installed_claude_code_is_told_apart() {
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
-    let (claude, bridge) = (path("claude"), path("bridge.mjs"));
+    let program = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    let (claude, bridge) = (path(program), path("bridge.mjs"));
     let (_tmp, ctx) = context(json!({"transport": "agent_sdk", "binary": claude,
         "bridge_command": bridge}));
     let now = || ClaudeDriver::new().installed_tool(&ctx);

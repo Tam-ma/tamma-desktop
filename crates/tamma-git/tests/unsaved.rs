@@ -95,8 +95,10 @@ impl Fx {
     }
 }
 
+/// The names with `/` between folders, also on Windows.
 fn names(ignored: &[PathBuf]) -> Vec<String> {
-    ignored.iter().map(|p| p.display().to_string()).collect()
+    let name = |p: &PathBuf| p.display().to_string().replace('\\', "/");
+    ignored.iter().map(name).collect()
 }
 
 #[test]
