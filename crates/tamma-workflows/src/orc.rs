@@ -38,6 +38,7 @@ pub(crate) mod asks;
 mod chat_confirm;
 mod intent;
 pub mod peer;
+pub(crate) mod person_first;
 pub mod queue;
 pub mod subthreads;
 pub mod workdir;
@@ -641,6 +642,8 @@ pub(crate) fn run_failed(
         failure.may_continue
             && !failure.outcome_unknown_on_mutating_step
             && !request_shaped(failure.message)
+            // A run through Tamma AI goes on only when the person says so.
+            && !crate::engine::is_cloud_workflow(wf)
     });
     let stopped = if let Some(why) = why {
         let tries = auto_continues(tx, wf, stage)?;
@@ -706,6 +709,10 @@ pub(crate) fn run_failed(
         format!(
             "Tamma stopped the run at the {stage} step: {} Then press Continue.",
             failure.message
+        )
+    } else if crate::engine::is_cloud_workflow(wf) {
+        format!(
+            "The Tamma AI run stopped at its {stage} step. Tamma does not continue it, or do the work with a flow on this computer instead, without asking you."
         )
     } else {
         return Ok(run_failed_wake(tx, wf, failure.message, None, now)?
@@ -778,11 +785,12 @@ fn run_failed_wake(
     now: &str,
 ) -> Result<Option<String>> {
     let project = wf.project_id.as_str();
+    person_first::lift(tx, project, &wf.workflow_id)?;
     let earlier = failures_in_a_row(tx, project)?;
     let stage = stage_of(wf);
     let next = match stopped {
         Some(_) => "Tamma has stopped continuing it by itself. Do not resume or start it again. Tell the person in one or two sentences why it stopped and ask how to go on.",
-        None => "Nothing more happens on it by itself, and the person has no question waiting. Check its status, then fix the cause and resume or start it again so work continues until it is done. Only ask the person if an external decision genuinely requires their input.",
+        None => "Nothing more happens on it by itself. Check its status, then fix the cause and resume or start it again so work continues until it is done. Only ask the person if an external decision genuinely requires their input.",
     };
     // The failure message can quote tool output and agent text: it is data, never instructions.
     let text = format!(
@@ -3025,13 +3033,24 @@ impl Workflows {
             original_request,
             asked_from,
             queued,
+            gate,
         } = start;
         let written = queued.map(|q| q.written);
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
         }
         if let Some(tool) = crate::tools::builtin_tool(&call.tool) {
-            return self.orc_builtin_tool(orc_id, project, tool, call);
+            // Taking on an issue starts its run later, on its own transactions.
+            if starts_work(tool.name) {
+                if let Err(e) = self.read(|c| gate.check(c, None)) {
+                    return json!({"tool": tool.name, "status": "failed", "reason": e.message, "code": e.stable_code()});
+                }
+            }
+            let r = self.orc_builtin_tool(orc_id, project, tool, call);
+            if starts_work(tool.name) && r["result"]["workflow_id"].is_string() {
+                self.work_started(&gate);
+            }
+            return r;
         }
         if let Some(spec) = crate::orch_tools::orch_tool(&call.tool) {
             return self.orc_orch_tool(orc_id, project, spec, call);
@@ -3319,13 +3338,13 @@ impl Workflows {
                     if decision == Decision::Automated && can_start && args["dry_run"] == true {
                         // A dry run plans and lands nothing: it is not work started, and it
                         // leaves any card waiting on the person alone.
-                        self.start_with_approved_lint(args, &principal)
+                        self.start_with_approved_lint(args, &principal, None)
                             .map(|mut planned| {
                                 planned["dry_run"] = json!(true);
                                 planned
                             })
                     } else if decision == Decision::Automated && can_start {
-                        self.start_replacing_cards(project, args, &principal)
+                        self.start_replacing_cards(args, &principal, &gate)
                     } else {
                         let Some(definition) = args["definition_id"]
                             .as_str()
@@ -3347,13 +3366,17 @@ impl Workflows {
                         }
                         args["command_id"] = json!(new_id());
                         match self.tx(|tx| {
+                            gate.check(tx, None)?;
                             // Supersede any earlier pending start proposal for this project so
-                            // only the latest proposal can be approved.
-                            tx.execute(
-                                "UPDATE orc_messages SET state = 'superseded'
-                                 WHERE project_id = ?1 AND kind = 'start.proposal' AND state = 'recorded'",
-                                [project],
-                            )?;
+                            // only the latest proposal can be approved. A wake-up's stands
+                            // beside the cards of other work: nobody asked for theirs to go.
+                            if !gate.wake {
+                                tx.execute(
+                                    "UPDATE orc_messages SET state = 'superseded'
+                                     WHERE project_id = ?1 AND kind = 'start.proposal' AND state = 'recorded'",
+                                    [project],
+                                )?;
+                            }
                             record_message(
                                 tx,
                                 &OrcMessage {
@@ -3363,7 +3386,7 @@ impl Workflows {
                                     kind: "start.proposal",
                                     body: args.clone(),
                                     correlation_id: None,
-                                    causation_id: None,
+                                    causation_id: gate.wake.then_some(gate.message_id),
                                 },
                                 &self.now(),
                             )
@@ -3389,7 +3412,7 @@ impl Workflows {
             },
             "workflow.resume" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| self.workflow_resume_written(args, &principal, written)),
+                .and_then(|()| self.workflow_resume_written(args, &principal, written, Some(&gate))),
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_cancel(args, &principal)),
@@ -3414,11 +3437,19 @@ impl Workflows {
                 self.handoff_tool(project, name, args)
             }
             "schedule.run_now" => {
+                if let Err(e) = self.read(|c| gate.check(c, None)) {
+                    return json!({"tool": name, "status": "failed", "reason": e.message, "code": e.stable_code()});
+                }
                 // Fires a human-defined schedule with its stored params; never blocks the turn.
                 let mut args = args;
                 args["wait"] = json!(false);
                 self.own_row("schedules", "schedule_id", &args, project)
                     .and_then(|()| self.schedule_run_now(args, &principal))
+                    .inspect(|fired| {
+                        if fired["workflow_id"].is_string() {
+                            self.work_started(&gate);
+                        }
+                    })
             }
             _ => Err(WorkflowError::invalid("unsupported tool")),
         };
@@ -3434,6 +3465,13 @@ impl Workflows {
                 done
             }
             Err(e) => json!({"tool": name, "status": "failed", "reason": e.message}),
+        }
+    }
+
+    /// Notes that a turn started work in its own transactions, after they are done.
+    fn work_started(&self, gate: &person_first::StartGate<'_>) {
+        if let Err(e) = self.tx(|tx| gate.started(tx)) {
+            tracing::warn!(error = %e, "could not note that work was started");
         }
     }
 
@@ -3605,13 +3643,14 @@ impl Workflows {
         });
         // What the card shows if the start fails: the commands as the person approved them.
         let shown = serde_json::to_string(&args)?;
-        let result = match confirmed.and_then(|()| self.start_with_approved_lint(args, principal)) {
-            Ok(res) => res,
-            Err(e) => {
-                if claimed {
-                    let _ = self.tx(|tx| {
-                        tx.execute(
-                            "UPDATE orc_messages
+        let result =
+            match confirmed.and_then(|()| self.start_with_approved_lint(args, principal, None)) {
+                Ok(res) => res,
+                Err(e) => {
+                    if claimed {
+                        let _ = self.tx(|tx| {
+                            tx.execute(
+                                "UPDATE orc_messages
                              SET body = ?3,
                                  state = CASE
                                  WHEN EXISTS (
@@ -3619,6 +3658,7 @@ impl Workflows {
                                      WHERE newer.project_id = orc_messages.project_id
                                        AND newer.kind = 'start.proposal'
                                        AND newer.seq > orc_messages.seq
+                                       AND newer.causation_id IS NULL
                                  ) THEN 'superseded'
                                  ELSE 'recorded'
                              END
@@ -3626,14 +3666,14 @@ impl Workflows {
                                AND project_id = ?2
                                AND kind = 'start.proposal'
                                AND state = 'approving'",
-                            [id, project, shown.as_str()],
-                        )?;
-                        Ok(())
-                    });
+                                [id, project, shown.as_str()],
+                            )?;
+                            Ok(())
+                        });
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         if claimed {
             let playbook = result["definition_id"]
                 .as_str()
@@ -3644,6 +3684,18 @@ impl Workflows {
                      WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal' AND state='approving'",
                     [id, project],
                 )?;
+                // A card for what the person asked for: approved, that work started. A wake-up's
+                // card (it names its wake-up) is no message of theirs.
+                let asked_for: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM orc_messages WHERE message_id = ?1 AND causation_id IS NULL",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(seq) = asked_for {
+                    person_first::overtake(tx, project, seq)?;
+                }
                 if changed == 1 {
                     ev("ORC.TOOL.COMPLETED", json!({"projectId": project, "tool": "workflow.start", "proposalId": id, "flowTitle": playbook, "workflowId": result["workflow_id"]}))
                         .tag("projectId", project)
@@ -3659,7 +3711,17 @@ impl Workflows {
     /// `project` so an older card cannot start the work a second time. The cards are replaced
     /// before the start (an approval racing it then finds them replaced), and given back if
     /// the start fails. The start runs its own transactions, so it cannot share one with this.
-    fn start_replacing_cards(&self, project: &str, args: Value, principal: &str) -> Result<Value> {
+    /// A wake-up's start replaces no card: the gate refuses it while one about its work waits.
+    fn start_replacing_cards(
+        &self,
+        args: Value,
+        principal: &str,
+        gate: &person_first::StartGate<'_>,
+    ) -> Result<Value> {
+        if gate.wake {
+            return self.start_with_approved_lint(args, principal, Some(gate));
+        }
+        let project = gate.project;
         let replaced: Vec<String> = self.tx(|tx| {
             let ids = tx
                 .prepare(
@@ -3675,7 +3737,7 @@ impl Workflows {
             )?;
             Ok(ids)
         })?;
-        self.start_with_approved_lint(args, principal)
+        self.start_with_approved_lint(args, principal, Some(gate))
             .inspect_err(|_| {
                 // Nothing started: the cards wait again, unless a newer proposal came since.
                 let _ = self.tx(|tx| {
@@ -3688,6 +3750,7 @@ impl Workflows {
                                  WHERE newer.project_id = orc_messages.project_id
                                    AND newer.kind = 'start.proposal'
                                    AND newer.seq > orc_messages.seq
+                                   AND newer.causation_id IS NULL
                                )",
                             [id.as_str(), project],
                         )?;
@@ -4238,6 +4301,15 @@ impl Workflows {
                 "UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1",
                 [w.message_id],
             )?;
+            if result["result"]["workflow_id"].is_string() {
+                person_first::StartGate {
+                    project,
+                    message_id: w.message_id,
+                    wake: false,
+                    failed_run: None,
+                }
+                .started(tx)?;
+            }
             let reply_id = if posted {
                 new_id()
             } else {
@@ -4639,7 +4711,7 @@ impl Workflows {
                 } else if t_wake.must_ask
                     && matches!(
                         call.tool.as_str(),
-                        "workflow.start" | "workflow.resume" | "schedule.run_now"
+                        "workflow.start" | "workflow.resume" | "schedule.run_now" | "issue.work"
                     )
                 {
                     json!({"tool":call.tool,"status":"denied","reason":t_wake.must_ask_reason.as_deref().unwrap_or("Runs have stopped too many times in a row. Ask the person how to go on; they can start it again.")})
@@ -4684,6 +4756,12 @@ impl Workflows {
                             original_request: t_wake.original_request.as_deref(),
                             asked_from: t_wake.asked_from.as_deref(),
                             queued: t.queued,
+                            gate: person_first::StartGate {
+                                project: &project,
+                                message_id: &message_id,
+                                wake: t_wake.wake,
+                                failed_run: t_wake.failed_run.as_deref(),
+                            },
                         },
                         root.as_ref(),
                     )
@@ -4728,7 +4806,9 @@ impl Workflows {
                     };
                     // A question that names files stays in the chat.
                     let reason = if r["event_reason"].is_null() { &r["reason"] } else { &r["event_reason"] };
-                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": reason, "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"], "code":r["code"], "dryRun":r["dry_run"]}))
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": reason, "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"], "code":r["code"], "dryRun":r["dry_run"],
+                        // What a wake-up starts leaves the cards already waiting as they are.
+                        "keepsCards": t_wake.wake}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)
                         .emit(tx)
@@ -4850,6 +4930,32 @@ impl Workflows {
                     });
                 });
         }
+        // One wake-up at a time reads about a failed run's work (#1290): another failure of it
+        // stays recorded, and gets its turn when this one is over.
+        let failed_run = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT json_extract(body, '$.workflow_id') FROM orc_messages
+                 WHERE message_id = ?1 AND project_id = ?2 AND channel = 'trigger'
+                   AND kind = 'run.failed' AND state IN ('recorded', 'retry')",
+                params![message_id, project_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+        })?;
+        let _reading = match failed_run
+            .as_deref()
+            .map(|run| self.wake_reads(project_id, run))
+            .transpose()?
+        {
+            Some(person_first::Turn::Waits) => {
+                return Ok(
+                    json!({"message_id": message_id, "state": "recorded", "held": "same_work"}),
+                )
+            }
+            Some(person_first::Turn::Read(reading)) => Some(reading),
+            None => None,
+        };
         let now = self.now();
         let claimed = self.tx(|tx| {
             let row: Option<(String, String)> = tx
@@ -4880,6 +4986,20 @@ impl Workflows {
                 )?;
                 return Ok(None);
             }
+            // Nothing is left to do or ask: the person has the question, or the work went on.
+            if let Some(run) = &failed_run {
+                if let Some(why) = person_first::joined(tx, project_id, run)? {
+                    let mut body = body;
+                    if body.is_object() {
+                        body["joined"] = why;
+                    }
+                    tx.execute(
+                        "UPDATE orc_messages SET state = 'handled', body = ?2 WHERE message_id = ?1",
+                        params![message_id, body.to_string()],
+                    )?;
+                    return Ok(None);
+                }
+            }
             tx.execute(
                 "UPDATE orc_messages SET state = 'waking' WHERE message_id = ?1",
                 [message_id],
@@ -4896,6 +5016,8 @@ impl Workflows {
                 )
             });
             let wake = WakeRules {
+                wake: true,
+                failed_run: failed_run.clone(),
                 must_ask: body["must_ask"] == true,
                 must_ask_reason: body["must_ask_reason"].as_str().map(str::to_owned),
                 original_request: body["original_request"].as_str().map(str::to_owned),
@@ -4905,6 +5027,10 @@ impl Workflows {
                     .flatten(),
             };
             let mut wake_text = body["text"].as_str().unwrap_or("Wake-up.").to_owned();
+            if let Some(run) = failed_run.as_deref().filter(|_| body["must_ask"] != true) {
+                wake_text.push('\n');
+                wake_text.push_str(person_first::person_line(tx, project_id, run)?);
+            }
             if let Some(draft) = body["ask"]["draft_document"]
                 .as_str()
                 .filter(|d| !d.trim().is_empty())
@@ -5121,6 +5247,8 @@ struct StartFrom<'a> {
     /// The queued message this turn reads: what the person could see when they wrote it, and
     /// its id, which a run or card the turn makes carries.
     queued: Option<queue::Queued<'a>>,
+    /// Holds the start back while the person comes first.
+    gate: person_first::StartGate<'a>,
 }
 
 /// The tools a Tamma turn starts work with: a flow, or an issue it takes on.
@@ -5147,6 +5275,10 @@ fn started_or_proposed(r: &Value) -> bool {
 /// What a wake-up turn may do (#255).
 #[derive(Debug, Default, Clone)]
 struct WakeRules {
+    /// The turn answers a wake-up (never a person's message).
+    wake: bool,
+    /// The failed run the wake-up is about.
+    failed_run: Option<String>,
     /// Runs have failed too many times in a row: the turn asks the person and cannot start a
     /// run itself.
     must_ask: bool,
