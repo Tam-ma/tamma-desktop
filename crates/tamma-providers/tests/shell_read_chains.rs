@@ -31,6 +31,11 @@ static STATE: LazyLock<PathBuf> = LazyLock::new(|| {
     let root = tamma_core::paths::canonicalize(&dir).unwrap();
     std::fs::write(root.join("tamma.db"), "sqlite").unwrap();
     env_floor::set_state_root(&root);
+    // Git's settings here are the test's own, never those of whoever runs it.
+    let global = root.join("gitconfig");
+    std::fs::write(&global, "").unwrap();
+    std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+    std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
     root
 });
 
@@ -58,6 +63,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 impl Run {
     fn new(name: &str) -> Self {
+        // Before the first git command.
+        LazyLock::force(&STATE);
         let project_dir = tempfile::tempdir().unwrap();
         let project = tamma_core::paths::canonicalize(project_dir.path()).unwrap();
         for d in ["src", "test", "lib"] {
@@ -1418,9 +1425,22 @@ fn a_history_read_that_checks_signatures_asks() {
         "git log --format='%H %an' {FIRST}..{SHA}",
         "git for-each-ref --format='%(refname) %(contents:signature)'",
         "git for-each-ref --sort=-committerdate",
+        // The same letters where they are no format.
+        "git log -1 --date=format:%G-%V",
+        "git log -1 --format='%h %ad' --date=format:%G-%V",
+        "git grep -c '%GOPATH%'",
+        "git grep -l -e '%GOPATH%' HEAD",
+        "git log -1 --oneline -- 'docs/%GS.md'",
     ] {
         assert!(!asks(line), "{line}");
     }
+    // A commit's message is no format either: the same rule as for any other message.
+    let commit = |text: &str| run.decide(&policy, &bash(&format!("git commit -m '{text}'")));
+    assert_eq!(
+        commit("Handle %GITHUB_TOKEN%"),
+        commit("Handle the token"),
+        "the message changed the answer"
+    );
 }
 
 /// The same when only the settings ask for it: a repository that names its own program and has
