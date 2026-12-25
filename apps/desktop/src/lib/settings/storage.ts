@@ -76,6 +76,8 @@ export interface ClearPlan {
   paths: string[];
   /** Files Git ignores in a worktree (a local `.env`) that go with it. */
   ignored: string[];
+  /** How many there are: `ignored` names the first of them. */
+  ignoredTotal: number;
   bytes: number;
   files: number;
 }
@@ -174,6 +176,7 @@ export function parseClearPlan(raw: unknown): ClearPlan {
     action: s(v["action"]),
     paths: arr(v["paths"]).flatMap((p) => (typeof p === "string" && p ? [p] : [])),
     ignored: arr(v["ignored"]).flatMap((p) => (typeof p === "string" && p ? [p] : [])),
+    ignoredTotal: n(v["ignored_total"]),
     bytes: n(v["bytes"]),
     files: n(v["files"]),
   };

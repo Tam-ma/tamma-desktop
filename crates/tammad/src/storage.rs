@@ -171,6 +171,11 @@ impl SectionReport {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// What a clear will remove, shown before it runs.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct ClearPlan {
@@ -187,6 +192,12 @@ pub(crate) struct ClearPlan {
     /// (local only: never in an event).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    /// How many there are: `ignored` names the first of them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ignored_total: usize,
+    /// The worktree's state the preview showed: a changed one needs a new preview.
+    #[serde(skip)]
+    pub state: Option<String>,
     pub bytes: u64,
     pub files: u64,
 }
@@ -342,6 +353,8 @@ pub(crate) enum ClearError {
     Active(String),
     /// The preview's token is unknown, expired or for another row: preview again.
     PreviewExpired(String),
+    /// The worktree can't be read, so nobody can say what would go with it.
+    Unreadable(String),
     Failed(String),
 }
 
@@ -352,6 +365,7 @@ impl ClearError {
             ClearError::NotClearable(_) => "STORAGE.NOT_CLEARABLE",
             ClearError::Active(_) => "STORAGE.ACTIVE",
             ClearError::PreviewExpired(_) => "STORAGE.PREVIEW_EXPIRED",
+            ClearError::Unreadable(_) => "STORAGE.UNREADABLE",
             ClearError::Failed(_) => "STORAGE.CLEAR_FAILED",
         }
     }
@@ -362,6 +376,7 @@ impl ClearError {
             | ClearError::NotClearable(m)
             | ClearError::Active(m)
             | ClearError::PreviewExpired(m)
+            | ClearError::Unreadable(m)
             | ClearError::Failed(m) => m,
         }
     }

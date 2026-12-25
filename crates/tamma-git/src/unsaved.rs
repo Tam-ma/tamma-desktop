@@ -20,6 +20,16 @@ use crate::Workspace;
 /// checkout with more counts as one that can't be read.
 const MAX_ENTRIES: usize = 500_000;
 
+/// Files inside an ignored folder or a nested repository that a checkout's state looks at, at
+/// most: a folder with more is named all the same.
+const MAX_STAMPED: usize = 50_000;
+
+/// Ignored files an answer names, at most.
+pub const MAX_NAMED: usize = 100;
+
+/// Files the system leaves in any folder it showed. They are nobody's work.
+const JUNK: &[&str] = &[".DS_Store", "Thumbs.db"];
+
 /// What a checkout holds that is not kept anywhere else.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unsaved {
@@ -27,8 +37,8 @@ pub struct Unsaved {
     pub files: u64,
     /// Commits on no other branch and on no remote. The checkout's own branch keeps them.
     pub commits: u64,
-    /// Of the commits checked out here, those no branch, tag or checkpoint holds: they go with
-    /// the checkout.
+    /// Commits made or checked out here that no branch, tag or checkpoint holds, and changes a
+    /// rebase or merge here put aside: they go with the checkout.
     pub loose_commits: u64,
     /// Repositories inside the checkout: their own commits go with it.
     pub repositories: u64,
@@ -51,6 +61,21 @@ impl Unsaved {
             && !self.unreadable
     }
 
+    /// Something goes with the checkout. (`commits` alone stay on its branch.)
+    pub fn takes_work(&self) -> bool {
+        self.files > 0
+            || self.loose_commits > 0
+            || self.repositories > 0
+            || !self.ignored.is_empty()
+            || self.unreadable
+    }
+
+    /// The first ignored files, for an answer that also gives how many there are.
+    pub fn named_ignored(&self) -> Vec<String> {
+        let first = self.ignored.iter().take(MAX_NAMED);
+        first.map(|p| p.display().to_string()).collect()
+    }
+
     /// Names what was found, for a caller that comes back to say it saw it. `None` when it
     /// could not be read: nobody saw what is there.
     pub fn token(&self) -> Option<&str> {
@@ -65,9 +90,9 @@ impl Unsaved {
     }
 
     /// Refuses a removal decided on `self` when the checkout holds `now`, unless nothing is
-    /// unsaved or nothing changed.
+    /// unsaved or nothing changed. One that can't be read is never the same as before.
     pub(crate) fn check(&self, now: &Unsaved) -> Result<()> {
-        if now.is_none() || self == now {
+        if !self.unreadable && (now.is_none() || (!now.unreadable && self == now)) {
             Ok(())
         } else {
             Err(GitError::ChangedSince)
@@ -117,6 +142,7 @@ impl Workspace {
         }
         self.run_before_seen_check();
         seen.check(&self.unsaved_at(path))?;
+        remove_junk(self.git(), path)?;
         let mut cmd = self.git().cmd(repo).args(["worktree", "remove"]);
         if !seen.is_none() {
             cmd = cmd.arg("--force");
@@ -124,6 +150,111 @@ impl Workspace {
         cmd.arg("--end-of-options").arg(path).run()?;
         Ok(())
     }
+}
+
+fn is_junk(rel: &Path) -> bool {
+    rel.file_name()
+        .is_some_and(|n| JUNK.iter().any(|junk| n == *junk))
+}
+
+/// Removes the untracked [`JUNK`] files of `checkout`: git keeps a checkout that holds any.
+pub(crate) fn remove_junk(git: &Git, checkout: &Path) -> Result<()> {
+    let others = git
+        .cmd(checkout)
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
+        .run()?
+        .stdout;
+    for rel in split_nul(&others).map(rel_path).filter(|rel| is_junk(rel)) {
+        std::fs::remove_file(checkout.join(rel))?;
+    }
+    Ok(())
+}
+
+/// Puts what `at` is now into `state`: its size and when it changed, or for a folder the same
+/// for the files in it, for at most `left` entries.
+fn stamp(at: &Path, left: &mut usize, state: &mut Sha256) -> Result<()> {
+    let mut stack = vec![at.to_owned()];
+    while let Some(at) = stack.pop() {
+        state.update(at.as_os_str().as_encoded_bytes());
+        // Gone (a deleted file) is a state too.
+        let Ok(meta) = std::fs::symlink_metadata(&at) else {
+            state.update([0]);
+            continue;
+        };
+        if !meta.is_dir() {
+            let changed = meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            state.update([1]);
+            state.update(meta.len().to_le_bytes());
+            state.update(changed.as_nanos().to_le_bytes());
+        } else {
+            state.update([2]);
+            let mut inside = Vec::new();
+            for entry in std::fs::read_dir(&at)? {
+                let path = entry?.path();
+                // Git writes a repository's index also when it only looks.
+                if is_junk(&path) || path.ends_with(".git/index") {
+                    continue;
+                }
+                let Some(less) = left.checked_sub(1) else {
+                    break;
+                };
+                *left = less;
+                inside.push(path);
+            }
+            inside.sort();
+            stack.extend(inside);
+        }
+    }
+    Ok(())
+}
+
+/// Commits that only this checkout's own records name: those its `HEAD` was on that are not in
+/// its branches' records either (these stay with the branch), and changes a rebase or merge
+/// that is still going on put aside.
+fn only_recorded_here(
+    git: &Git,
+    checkout: &Path,
+    git_dir: &Path,
+    own: &BTreeSet<String>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let record = |of: &str| -> Result<Vec<String>> {
+        let out = git
+            .cmd(checkout)
+            .args([
+                "reflog",
+                "show",
+                "--format=%H",
+                "--end-of-options",
+                of,
+                "--",
+            ])
+            .run()?;
+        Ok(out.text().lines().map(str::to_owned).collect())
+    };
+    let mut here = record("HEAD")?;
+    for aside in [
+        "rebase-merge/autostash",
+        "rebase-apply/autostash",
+        "MERGE_AUTOSTASH",
+    ] {
+        match std::fs::read_to_string(git_dir.join(aside)) {
+            Ok(oid) => here.push(oid.trim().to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut kept = Vec::new();
+    for branch in own {
+        // A branch that is gone keeps nothing.
+        kept.extend(record(branch).unwrap_or_default());
+    }
+    here.sort();
+    here.dedup();
+    here.retain(|oid| !kept.contains(oid));
+    Ok((here, kept))
 }
 
 fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> Result<Unsaved> {
@@ -144,7 +275,7 @@ fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> 
         ])
         .run()?
         .stdout;
-    state.update(&status);
+    let mut stamped = MAX_STAMPED;
     let mut builds = BTreeSet::new();
     for entry in split_nul(&status) {
         let (Some(kind), Some(raw)) = (entry.get(..3), entry.get(3..)) else {
@@ -158,8 +289,13 @@ fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> 
         {
             continue;
         }
+        if matches!(kind, b"?? " | b"!! ") && is_junk(&rel) {
+            continue;
+        }
         if kind != b"!! " {
             found.files += 1;
+            state.update(entry);
+            stamp(&checkout.join(&rel), &mut stamped, &mut state)?;
         } else if tamma_secrets::guard::is_secret_file(&rel.to_string_lossy()) {
             found.ignored.push(rel);
         } else if let Some(build) = build_folder(checkout, &rel) {
@@ -178,6 +314,9 @@ fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> 
         (!secret, rel.clone())
     });
     found.ignored.dedup();
+    for rel in &found.ignored {
+        stamp(&checkout.join(rel), &mut stamped, &mut state)?;
+    }
 
     // Files git was told not to look at: `git status` never shows their changes.
     let listed = git
@@ -193,9 +332,21 @@ fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> 
             && std::fs::symlink_metadata(checkout.join(rel_path(raw))).is_ok()
         {
             found.files += 1;
+            stamp(&checkout.join(rel_path(raw)), &mut stamped, &mut state)?;
         }
     }
-    found.repositories += nested::checked_out(git, checkout, None)?.len() as u64;
+    let nested = nested::checked_out(git, checkout, None)?;
+    found.repositories += nested.len() as u64;
+    let git_dir = git
+        .cmd(checkout)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .run()?
+        .text();
+    let git_dir = Path::new(&git_dir);
+    // The repositories of submodules stay here when their folders are emptied.
+    if nested.is_empty() && git_dir.join("modules").exists() {
+        found.repositories += 1;
+    }
 
     let head = git
         .cmd(checkout)
@@ -234,6 +385,33 @@ fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> 
         "--glob=refs/*",
     ];
     found.loose_commits = count(git, checkout, &tips[..1], any_ref.map(String::from))?;
+    let (here, kept) = only_recorded_here(git, checkout, git_dir, &own)?;
+    if !here.is_empty() {
+        let commits: Vec<String> = here
+            .iter()
+            .cloned()
+            .chain(kept.iter().chain(&tips[..1]).map(|oid| format!("^{oid}")))
+            .collect();
+        // A record can name a commit git has cleaned up since.
+        let lost = git
+            .cmd(checkout)
+            .args([
+                "rev-list",
+                "--count",
+                "--ignore-missing",
+                "--stdin",
+                "--not",
+            ])
+            .args(any_ref)
+            .stdin(commits.join("\n").into_bytes())
+            .run()?;
+        let lost = number(&lost.text())?;
+        found.loose_commits += lost;
+        found.commits += lost;
+        for oid in &here {
+            state.update(oid.as_bytes());
+        }
+    }
 
     for tip in &tips {
         state.update(tip.as_bytes());
@@ -257,8 +435,11 @@ fn count(
         .args(not)
         .arg("--")
         .run()?;
-    out.text()
-        .parse()
+    number(&out.text())
+}
+
+fn number(text: &str) -> Result<u64> {
+    text.parse()
         .map_err(|_| GitError::Conflict("unexpected git output".into()))
 }
 

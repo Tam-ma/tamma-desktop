@@ -261,3 +261,184 @@ fn a_decided_removal_keeps_the_branch_and_the_checkpoints() {
         "draft"
     );
 }
+
+/// Same files in `git status`, other contents: the decision was about the earlier ones.
+#[test]
+fn a_further_edit_after_the_decision_stops_the_removal() {
+    for (rel, before) in [
+        ("README.md", "changed\n"),
+        ("draft.txt", "draft\n"),
+        (".env", "KEY=1\n"),
+        ("notes/idea.md", "one\n"),
+    ] {
+        let fx = Fx::new();
+        let at = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let there = at.clone();
+        let ws = fx.workspace(Some(TestHook(Arc::new(move || {
+            if let Some(at) = there.lock().unwrap().take() {
+                std::fs::write(at, "a further edit\n").unwrap();
+            }
+        }))));
+        let rec = fx.create(&ws);
+        write(&rec.worktree_path, rel, before);
+        let seen = ws.unsaved(&rec);
+        *at.lock().unwrap() = Some(rec.worktree_path.join(rel));
+        let err = ws.remove_seen(&rec.worktree_id, &seen, None).unwrap_err();
+        assert!(matches!(err, GitError::ChangedSince), "{rel}: {err:?}");
+        assert_eq!(
+            std::fs::read_to_string(rec.worktree_path.join(rel)).unwrap(),
+            "a further edit\n"
+        );
+        assert_ne!(ws.unsaved(&rec).token(), seen.token(), "{rel}");
+    }
+}
+
+#[test]
+fn a_further_edit_in_a_copy_tamma_did_not_make_stops_its_removal() {
+    let fx = Fx::new();
+    let ws = fx.workspace(None);
+    git(
+        &fx.repo,
+        &["worktree", "add", "-q", "-b", "mine", "../mine"],
+    );
+    let at = fx.base.join("mine");
+    write(&at, "draft.txt", "draft\n");
+    let seen = ws.unsaved_at(&at);
+    write(&at, "draft.txt", "a further edit\n");
+    let err = ws.remove_unmanaged(&fx.repo, &at, &seen).unwrap_err();
+    assert!(matches!(err, GitError::ChangedSince), "{err:?}");
+    assert!(at.join("draft.txt").exists());
+}
+
+/// Looking twice at the same thing gives the same answer, also with a repository in it.
+#[test]
+fn nothing_changed_is_the_same_state() {
+    let fx = Fx::new();
+    let ws = fx.workspace(None);
+    let rec = fx.create(&ws);
+    let nested = rec.worktree_path.join("inner");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    write(&nested, "a.txt", "a\n");
+    let seen = ws.unsaved(&rec);
+    git(&nested, &["status"]);
+    assert_eq!(ws.unsaved(&rec), seen);
+    ws.remove_seen(&rec.worktree_id, &seen, None).unwrap();
+    assert!(!rec.worktree_path.exists());
+}
+
+#[test]
+fn a_copy_that_cannot_be_read_is_never_removed() {
+    let fx = Fx::new();
+    let ws = fx.workspace(None);
+    let rec = fx.create(&ws);
+    write(&rec.worktree_path, "draft.txt", "draft\n");
+    // Its index is broken: `git worktree remove --force` would still take it.
+    let index = git(&rec.worktree_path, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::write(Path::new(&index).join("index"), "broken").unwrap();
+    let seen = ws.unsaved(&rec);
+    assert!(seen.unreadable);
+    let err = ws.remove_seen(&rec.worktree_id, &seen, None).unwrap_err();
+    assert!(matches!(err, GitError::ChangedSince), "{err:?}");
+    assert!(rec.worktree_path.join("draft.txt").exists());
+}
+
+/// What the system puts in every folder it shows is nobody's work.
+#[test]
+fn files_the_system_leaves_do_not_count() {
+    for ignored in [false, true] {
+        let fx = Fx::new();
+        let ws = fx.workspace(None);
+        if ignored {
+            write(&fx.repo, ".gitignore", ".DS_Store\nThumbs.db\n");
+            commit(&fx.repo, "ignore");
+        }
+        let rec = fx.create(&ws);
+        write(&rec.worktree_path, ".DS_Store", "x");
+        write(&rec.worktree_path, "docs/Thumbs.db", "x");
+        let seen = ws.unsaved(&rec);
+        assert!(seen.is_none(), "{seen:?}");
+        ws.remove_seen(&rec.worktree_id, &seen, None).unwrap();
+        assert!(!rec.worktree_path.exists());
+
+        git(
+            &fx.repo,
+            &["worktree", "add", "-q", "-b", "mine", "../mine"],
+        );
+        let at = fx.base.join("mine");
+        write(&at, ".DS_Store", "x");
+        ws.remove_unmanaged(&fx.repo, &at, &ws.unsaved_at(&at))
+            .unwrap();
+        assert!(!at.exists());
+    }
+}
+
+/// Left behind by a reset on no branch: only this checkout's record still names it.
+#[test]
+fn a_commit_only_the_record_names_counts() {
+    let fx = Fx::new();
+    let ws = fx.workspace(None);
+    let rec = fx.create(&ws);
+    let at = &rec.worktree_path;
+    // One replaced on the run's branch stays in that branch's own record.
+    write(at, "work.txt", "work\n");
+    commit(at, "work");
+    git(
+        at,
+        &["commit", "-q", "--amend", "--no-verify", "-m", "better"],
+    );
+    git(at, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert!(ws.unsaved(&rec).is_none(), "{:?}", ws.unsaved(&rec));
+
+    git(at, &["switch", "-q", "--detach"]);
+    write(at, "loose.txt", "loose\n");
+    commit(at, "loose");
+    git(at, &["reset", "-q", "--hard", "HEAD~1"]);
+    let seen = ws.unsaved(&rec);
+    assert_eq!((seen.files, seen.commits, seen.loose_commits), (0, 1, 1));
+}
+
+/// `git rebase --autostash` that stopped keeps the changes outside every branch and stash.
+#[test]
+fn changes_a_rebase_put_aside_count() {
+    let fx = Fx::new();
+    let ws = fx.workspace(None);
+    let rec = fx.create(&ws);
+    let at = &rec.worktree_path;
+    write(at, "work.txt", "work\n");
+    commit(at, "work");
+    git(
+        &fx.repo,
+        &["branch", "kept", rec.branch.as_deref().unwrap()],
+    );
+    write(at, "README.md", "changed\n");
+    let stopped = Command::new("git")
+        .current_dir(at)
+        .args(["rebase", "-q", "--autostash", "--exec", "false", "HEAD~1"])
+        .output()
+        .unwrap();
+    assert!(!stopped.status.success());
+    let seen = ws.unsaved(&rec);
+    assert_eq!(seen.files, 0, "{seen:?}");
+    assert!(seen.loose_commits > 0, "{seen:?}");
+}
+
+#[test]
+fn an_answer_names_only_the_first_ignored_files() {
+    let fx = Fx::new();
+    let ws = fx.workspace(None);
+    write(&fx.repo, ".gitignore", "*.log\n.env\n");
+    commit(&fx.repo, "ignore");
+    let rec = fx.create(&ws);
+    for n in 0..150 {
+        write(&rec.worktree_path, &format!("{n:03}.log"), "x\n");
+    }
+    write(&rec.worktree_path, ".env", "KEY=\n");
+    let seen = ws.unsaved(&rec);
+    assert_eq!(seen.ignored.len(), 151);
+    let named = seen.named_ignored();
+    assert_eq!(
+        (named.len(), named[0].as_str()),
+        (tamma_git::MAX_NAMED, ".env")
+    );
+}

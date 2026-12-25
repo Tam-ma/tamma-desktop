@@ -1182,8 +1182,13 @@ pub async fn storage(ctx: &Ctx, args: &StorageArgs, json_mode: bool) -> Result<O
                     .filter_map(|p| p.as_str().map(format::clean))
                     .collect();
                 if !ignored.is_empty() {
+                    let total = plan["ignored_total"].as_u64().unwrap_or(0) as usize;
+                    let more = match total.saturating_sub(ignored.len()) {
+                        0 => String::new(),
+                        n => format!(" and {n} more"),
+                    };
                     eprintln!(
-                        "Files that Git ignores are deleted too: {}",
+                        "Files that Git ignores are deleted too: {}{more}",
                         ignored.join(", ")
                     );
                 }

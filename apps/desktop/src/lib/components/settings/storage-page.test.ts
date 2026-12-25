@@ -97,7 +97,7 @@ it("shows the total, every section and the event store's kept-forever note", asy
   const wts = screen.getByTestId("storage-section-worktrees");
   expect(within(wts).getByRole("heading", { name: "Shop" })).toBeVisible();
   const active = within(wts).getByTestId("storage-row-worktrees/worktree:wt-1");
-  expect(active).toHaveTextContent("Run still going");
+  expect(active).toHaveTextContent("Run not finished");
   expect(within(active).queryByTestId("storage-clear")).toBeNull();
   expect(within(within(wts).getByTestId("storage-row-worktrees/worktree:wt-3")).queryByTestId("storage-clear")).toBeNull();
   const done = within(wts).getByTestId("storage-row-worktrees/worktree:wt-2");
@@ -359,7 +359,7 @@ it("stops asking once the page is closed", async () => {
 it("a clear names the files that Git ignores before it happens", async () => {
   serve((op) => {
     if (op.op === "storage_report") return { report: report(), measuring: false };
-    if (op.op === "storage_clear_preview") return { token: "p-3", paths: ["/state/wt/a"], ignored: [".env", 7], bytes: MIB, files: 3 };
+    if (op.op === "storage_clear_preview") return { token: "p-3", paths: ["/state/wt/a"], ignored: [".env", 7], ignored_total: 140, bytes: MIB, files: 3 };
     throw new Error(`unexpected ${op.op}`);
   });
   render(StoragePanel);
@@ -367,4 +367,23 @@ it("a clear names the files that Git ignores before it happens", async () => {
   await fireEvent.click(within(row).getByTestId("storage-clear"));
   const line = await within(row).findByTestId("storage-confirm-ignored");
   expect(line).toHaveTextContent("Files that Git ignores are deleted too: .env");
+  // The daemon names the first ones and says how many there are.
+  expect(line).toHaveTextContent(/and \d+ more/);
+});
+
+it("a working copy that can't be read names its folder instead of a preview", async () => {
+  serve((op) => {
+    if (op.op === "storage_report") {
+      const r = report();
+      for (const s of r.sections) for (const w of s.rows as { id: string; path?: string }[]) if (w.id === "worktree:wt-2") w.path = "/state/wt/2";
+      return { report: r, measuring: false };
+    }
+    throw new TransportError("STORAGE.UNREADABLE", "can't read");
+  });
+  render(StoragePanel);
+  const row = await screen.findByTestId("storage-row-worktrees/worktree:wt-2");
+  await fireEvent.click(within(row).getByTestId("storage-clear"));
+  const error = await within(row).findByTestId("storage-clear-error");
+  expect(error).toHaveTextContent("Tamma can't read this working copy");
+  expect(error).toHaveTextContent("/state/wt/2");
 });

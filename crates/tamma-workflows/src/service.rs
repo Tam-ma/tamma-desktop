@@ -1143,7 +1143,7 @@ impl Workflows {
         f: impl FnOnce(&std::collections::HashSet<String>) -> T,
     ) -> T {
         let conn = lock(&self.store.conn);
-        f(&crate::evidence::finished_ids(&conn))
+        f(&self.finished_ids(&conn))
     }
 
     /// Runs `f` while holding this service's database, like [`Self::with_finished_runs`].
@@ -1851,13 +1851,38 @@ mod tests {
         insert_workflow(&wf, "wf-done", "completed");
         insert_workflow(&wf, "wf-failed", "failed");
         insert_workflow(&wf, "wf-live", "waiting");
+        for (id, verdict) in [("wf-open", "not_finished"), ("wf-merge", "ready_to_merge")] {
+            insert_workflow(&wf, id, "completed");
+            wf.tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_object('completion_check',
+                        json_object('verdict', ?2)) WHERE workflow_id = ?1",
+                    params![id, verdict],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        // Its coding run still works.
+        insert_workflow(&wf, "wf-parent", "completed");
+        insert_dev_run(
+            &wf,
+            "dr-1",
+            "coding",
+            None,
+            Some("wf-parent"),
+            "active",
+            "work",
+            "",
+            None,
+        );
         let seen = wf.with_finished_runs(|runs| {
             // No run can start, resume or finish while the caller looks.
             assert!(wf.store.conn.try_lock().is_err());
             runs.clone()
         });
-        let want: std::collections::HashSet<String> =
-            ["wf-done".to_owned(), "wf-failed".to_owned()].into();
+        // A failed run can go on from where it stopped.
+        let want: std::collections::HashSet<String> = ["wf-done".to_owned()].into();
         assert_eq!(seen, want);
         assert_eq!(wf.finished_run_ids(), want);
         // Released afterwards.

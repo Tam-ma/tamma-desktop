@@ -99,10 +99,11 @@
     }
   }
 
-  function refusal(e: unknown): string {
+  function refusal(e: unknown, path: string | null = null): string {
     const code = toTransportError(e).code;
     if (code === "STORAGE.ACTIVE") return i18n.t("storage.error.active");
     if (code === "STORAGE.NOT_CLEARABLE") return i18n.t("storage.error.notClearable");
+    if (code === "STORAGE.UNREADABLE") return i18n.t("storage.error.unreadable", { path: path ?? "" });
     if (code === "STORAGE.PREVIEW_EXPIRED") return i18n.t("storage.error.expired");
     return i18n.t("storage.error.clear");
   }
@@ -115,7 +116,7 @@
       const plan = parseClearPlan(await daemon.call({ op: "storage_clear_preview", section: section.id, row: row.id }));
       if (pending?.key === key) pending = { ...pending, plan, busy: null };
     } catch (e) {
-      if (pending?.key === key) pending = { ...pending, busy: null, error: refusal(e) };
+      if (pending?.key === key) pending = { ...pending, busy: null, error: refusal(e, row.path) };
     }
   }
 
@@ -131,7 +132,7 @@
       view = view ? { ...view, measuring: true } : view;
       schedule();
     } catch (e) {
-      if (pending?.key === key) pending = { ...pending, busy: null, error: refusal(e) };
+      if (pending?.key === key) pending = { ...pending, busy: null, error: refusal(e, plan.paths[0] ?? null) };
     }
   }
 
@@ -327,7 +328,7 @@
                         <p class="text-fg" data-testid="storage-confirm-ignored">
                           {i18n.t("storage.confirm.ignored")}
                           <bdi class="font-mono text-2xs" dir="ltr">{plan.ignored.slice(0, SHOWN_PATHS).join(", ")}</bdi>
-                          {#if plan.ignored.length > SHOWN_PATHS}{i18n.t("storage.confirm.more", { count: count(plan.ignored.length - SHOWN_PATHS) })}{/if}
+                          {#if plan.ignoredTotal > SHOWN_PATHS}{i18n.t("storage.confirm.more", { count: count(plan.ignoredTotal - SHOWN_PATHS) })}{/if}
                         </p>
                       {/if}
                       <div class="flex justify-end gap-2">

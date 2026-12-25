@@ -9,7 +9,7 @@
 //! * It is looked at again right before the removal, with no run able to start: when it changed
 //!   since, nothing is removed and it is rated again.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -21,6 +21,7 @@ use super::schema::{coded_error, refused_response, resolve_safe_relative_path, R
 use super::{as_builtin, OrchToolSpec};
 use crate::decision::{DecisionReason, ReasonCode};
 use crate::error::Result;
+use crate::evidence::OVER;
 use crate::service::Workflows;
 use crate::tools::{Governed, ToolCaller};
 
@@ -144,13 +145,28 @@ impl Workflows {
                 "managed workspace service is not attached".into(),
             ));
         };
+        let project = self.known_project_folder(project_id)?;
+        // The person works in the project folder, also when that is a working copy itself.
+        let is_project = |path: &Path| {
+            let real = |p: &Path| tamma_core::paths::canonicalize(p).unwrap_or(p.to_owned());
+            project
+                .as_deref()
+                .is_some_and(|project| real(project).starts_with(real(path)))
+        };
+        let project_stays = || {
+            Target::Missing(
+                RefusalCode::Conflict,
+                "that is the project folder itself; it stays".into(),
+            )
+        };
         if let Some(id) = given(&args.worktree_id) {
             return Ok(match ws.get(&id) {
+                Ok(rec) if is_project(&rec.worktree_path) => project_stays(),
                 Ok(rec) => self.managed_target(&ws, project_id, rec)?,
                 Err(e) => Target::Missing(RefusalCode::Conflict, e.to_string()),
             });
         }
-        let Some(project) = self.known_project_folder(project_id)? else {
+        let Some(project) = project.clone() else {
             return Ok(Target::Missing(
                 RefusalCode::NotFound,
                 "no project folder is registered for this project".into(),
@@ -161,6 +177,9 @@ impl Workflows {
                 Ok(path) => path,
                 Err((code, reason)) => return Ok(Target::Missing(code, reason)),
             };
+        if is_project(&path) {
+            return Ok(project_stays());
+        }
         if let Some(rec) = ws.managed_at(&path) {
             return self.managed_target(&ws, project_id, rec);
         }
@@ -277,7 +296,14 @@ impl Workflows {
                 None,
             )))
         };
-        // Without `force`, only the person's own yes takes files with it.
+        // Nobody saw what is in one that can't be read, so nobody can agree to lose it.
+        if unsaved.unreadable {
+            return refused(
+                RefusalCode::Conflict,
+                "Tamma can't read this working copy, so it can't say what would be lost; nothing was removed. Look at its folder before you remove anything.".into(),
+            );
+        }
+        // Without `force`, only the person's own yes takes work with it.
         let person_agreed = matches!(
             caller,
             ToolCaller::Person {
@@ -285,8 +311,7 @@ impl Workflows {
                 ..
             }
         );
-        let takes_files = unsaved.files > 0 || unsaved.repositories > 0 || unsaved.unreadable;
-        if takes_files && !force && !person_agreed {
+        if unsaved.takes_work() && !force && !person_agreed {
             return refused(
                 RefusalCode::Conflict,
                 "the working copy has unsaved work; nothing was removed".into(),
@@ -294,13 +319,7 @@ impl Workflows {
         }
         let removed = match (&ws, target) {
             (_, Target::Missing(code, reason)) => return refused(*code, reason.clone()),
-            (Some(ws), _) => self.with_runs_held(|c| {
-                // A run may have taken it up since.
-                if self.owner(c, target) != owner {
-                    return Err(GitError::ChangedSince);
-                }
-                remove(ws, target, &unsaved)
-            }),
+            (Some(ws), _) => self.remove_held(ws, target, &unsaved, owner),
             (None, _) => return refused(RefusalCode::UpstreamUnavailable, String::new()),
         };
         match removed {
@@ -318,6 +337,23 @@ impl Workflows {
         }
     }
 
+    /// Removes `target` as it was rated, with no run able to start until it is gone.
+    fn remove_held(
+        &self,
+        ws: &Workspace,
+        target: &Target,
+        unsaved: &Unsaved,
+        owner: Owner,
+    ) -> tamma_git::Result<Value> {
+        self.with_runs_held(|c| {
+            // A run may have taken it up since.
+            if self.owner(c, target) != owner {
+                return Err(GitError::ChangedSince);
+            }
+            remove(ws, target, unsaved)
+        })
+    }
+
     /// Whose `target` is, from the runs stored in `c`. A run is finished only when it is over
     /// and can't go on from where it is.
     fn owner(&self, c: &Connection, target: &Target) -> Owner {
@@ -331,10 +367,7 @@ impl Workflows {
             // Lock order: the database, then `driving` (see `running_workflow_count`).
             let over = c
                 .query_row(
-                    "SELECT status IN ('completed', 'cancelled', 'rejected', 'dry_run_completed')
-                        AND COALESCE(json_extract(outputs, '$.completion_check.verdict'), '')
-                            NOT IN ('not_finished', 'ready_to_merge')
-                     FROM workflows WHERE workflow_id = ?1",
+                    &format!("SELECT {OVER} FROM workflows WHERE workflow_id = ?1"),
                     [run],
                     |r| r.get::<_, bool>(0),
                 )
@@ -416,12 +449,12 @@ fn stays(target: &Target, unsaved: &Unsaved, owner: Owner) -> String {
             tamma_git::nested::names(&unsaved.ignored)
         ));
     }
-    let mut text = String::from(
-        "This working copy stays. Tamma doesn't remove it at this automation level, and a yes in chat doesn't change that.",
-    );
-    if unsaved.unreadable {
-        text.push_str(" Tamma can't read it, so it can't say what would be lost.");
-    }
+    let mut text = String::from("This working copy stays.");
+    text.push_str(if unsaved.unreadable {
+        " Tamma can't read it, so it can't say what would be lost."
+    } else {
+        " Tamma doesn't remove it at this automation level, and a yes in chat doesn't change that."
+    });
     if !only_here.is_empty() {
         text.push_str(&format!(" Only there: {}.", only_here.join("; ")));
     }
@@ -446,4 +479,72 @@ fn stays(target: &Target, unsaved: &Unsaved, owner: Owner) -> String {
         _ => " You can remove it yourself with `git worktree remove`. Its branch stays.",
     });
     text
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// It was rated when its run was over; the run goes on before the removal.
+    #[test]
+    fn a_run_that_goes_on_after_the_rating_keeps_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let ws = Workspace::open(tamma_git::WorkspaceConfig::new(base.join("copies"))).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["commit", "-q", "--allow-empty", "--no-verify", "-m", "init"],
+        ] {
+            ws.git().cmd(&repo).args(args).run().unwrap();
+        }
+        let rec = ws
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo,
+                workflow_id: "wf-1".into(),
+                base_ref: "main".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        let wf = Workflows::open(
+            crate::WorkflowsConfig::new(
+                base.join("workflows"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            crate::events::null_sink(),
+        )
+        .unwrap();
+        let store = |status: &str| {
+            wf.with_runs_held(|c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO workflows (workflow_id, definition_id,
+                        definition_version, issue_id, project_id, correlation_id, status,
+                        stage_index, generation, dry_run, params, graph, accepted, outputs,
+                        created_at, updated_at)
+                     VALUES ('wf-1', 'adl.plan', 1, 'I-1', 'proj', 'c-1', ?1, 0, 0, 0, '{}',
+                        '[]', '{}', '{}', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')",
+                    [status],
+                )
+                .unwrap()
+            })
+        };
+        let target = Target::Managed(Box::new(rec.clone()));
+        let unsaved = ws.unsaved(&rec);
+        store("running");
+        let err = wf
+            .remove_held(&ws, &target, &unsaved, Owner::FinishedRun)
+            .unwrap_err();
+        assert!(matches!(err, GitError::ChangedSince), "{err:?}");
+        assert!(rec.worktree_path.exists());
+
+        store("completed");
+        wf.remove_held(&ws, &target, &unsaved, Owner::FinishedRun)
+            .unwrap();
+        assert!(!rec.worktree_path.exists());
+    }
 }

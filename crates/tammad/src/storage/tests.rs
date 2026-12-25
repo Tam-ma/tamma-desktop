@@ -1453,3 +1453,83 @@ fn a_deleted_projects_checkpoints_are_listed_without_a_size() {
 
 #[path = "caches_tests.rs"]
 mod caches_tests;
+
+/// Nothing in a preview may stay unnamed: a worktree that can't be read gets none, and one that
+/// can't be read any more keeps what it holds.
+#[test]
+fn a_worktree_that_cannot_be_read_is_kept() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join(".git/info/exclude"), ".env\nnode_modules\n").unwrap();
+    std::fs::write(repo.join("package.json"), "{}\n").unwrap();
+    let rec = worktree(&fx, &repo, "wf-odd");
+    fx.finish("wf-odd");
+    let at = &rec.worktree_path;
+    std::fs::write(at.join(".env"), "KEY=\n").unwrap();
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    let plan = storage.plan("worktrees", &id).unwrap();
+
+    let ws = fx.workspace.clone().unwrap();
+    let own = ws
+        .git()
+        .cmd(at)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .run()
+        .unwrap()
+        .text();
+    std::fs::write(Path::new(&own).join("index"), "broken").unwrap();
+    let go = storage.clear_and_record(&fx.store, "worktrees", &id, &plan.token, PERSON, |_| {});
+    for err in [go.unwrap_err(), storage.plan("worktrees", &id).unwrap_err()] {
+        assert_eq!(err.code(), "STORAGE.UNREADABLE");
+        assert!(err.message().contains(&at.display().to_string()));
+    }
+    assert!(at.join(".env").exists());
+}
+
+/// The preview named `.env`; what is in it changed since.
+#[test]
+fn an_edit_after_the_preview_needs_a_new_one() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join(".git/info/exclude"), "*.log\n.env\n").unwrap();
+    let rec = worktree(&fx, &repo, "wf-edit");
+    fx.finish("wf-edit");
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    std::fs::write(rec.worktree_path.join(".env"), "KEY=\n").unwrap();
+    for n in 0..120 {
+        std::fs::write(rec.worktree_path.join(format!("{n}.log")), "x").unwrap();
+    }
+    let plan = storage.plan("worktrees", &id).unwrap();
+    assert_eq!((plan.ignored.len(), plan.ignored_total), (100, 121));
+    std::fs::write(rec.worktree_path.join(".env"), "KEY=longer\n").unwrap();
+    let go = storage.clear_and_record(&fx.store, "worktrees", &id, &plan.token, PERSON, |_| {});
+    assert_eq!(go.unwrap_err().code(), "STORAGE.PREVIEW_EXPIRED");
+    assert!(rec.worktree_path.join(".env").exists());
+}
+
+/// Git shows no change in a file it was told to skip, and doesn't look into build output.
+#[test]
+fn unsaved_work_git_does_not_show_keeps_the_worktree() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join("kept.txt"), "one\n").unwrap();
+    let ws = fx.workspace.clone().unwrap();
+    let git = |at: &Path, args: &[&str]| ws.git().cmd(at).args(args).run().unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "kept"]);
+    let rec = worktree(&fx, &repo, "wf-skip");
+    fx.finish("wf-skip");
+    let at = &rec.worktree_path;
+    git(at, &["update-index", "--assume-unchanged", "kept.txt"]);
+    std::fs::write(at.join("kept.txt"), "two\n").unwrap();
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    let err = clear(&storage, &fx.store, "worktrees", &id, PERSON).unwrap_err();
+    assert_eq!(err.code(), "STORAGE.CLEAR_FAILED");
+    assert_eq!(
+        std::fs::read_to_string(at.join("kept.txt")).unwrap(),
+        "two\n"
+    );
+}

@@ -69,7 +69,7 @@ pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
 pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
 pub use sync::{BaseUnread, BranchSyncOutcome, LandsOn};
-pub use unsaved::Unsaved;
+pub use unsaved::{Unsaved, MAX_NAMED};
 pub use worktrees::{
     dir_size_excluding_git, ready_to_merge_message, CreateOptions, CreateRequest, Dirt, Landing,
     MergeBack, RemoveOptions, RemoveOutcome, RootBlock, RootUpdate, WorktreeSize, WorktreeStatus,

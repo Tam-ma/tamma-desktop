@@ -135,9 +135,10 @@ fn spawn_blocking(job: Box<dyn FnOnce() + Send>) {
 fn clear_error(e: &ClearError) -> RpcError {
     let code = match e {
         ClearError::Unknown(_) => ErrorCode::NotFound,
-        ClearError::NotClearable(_) | ClearError::Active(_) | ClearError::PreviewExpired(_) => {
-            ErrorCode::Conflict
-        }
+        ClearError::NotClearable(_)
+        | ClearError::Active(_)
+        | ClearError::PreviewExpired(_)
+        | ClearError::Unreadable(_) => ErrorCode::Conflict,
         ClearError::Failed(_) => ErrorCode::Internal,
     };
     RpcError::new(code, e.message().to_owned()).with_data(json!({"code": e.code()}))

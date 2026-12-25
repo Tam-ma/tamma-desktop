@@ -103,7 +103,7 @@ pub const ORCH_TOOLS: &[OrchToolSpec] = &[
         read_only: false,
         paginated: false,
         step: "Remove Git worktree",
-        description: "Remove a managed or project-relative Git worktree. Its branch and checkpoints stay. It stays when it holds unsaved work and the automation level doesn't allow removing that; the answer says what is there and where the person removes it. Refused while a run still uses it.",
+        description: "Remove a managed or project-relative Git worktree. Its branch and checkpoints stay. It stays when it holds unsaved work and the automation level doesn't allow removing that; the answer says what is there and where the person removes it. Without force, unsaved work always stops it. Refused while its run is not finished, when it can't be read, and for the project folder itself.",
         schema: git_ops::worktree_remove_schema,
     },
     OrchToolSpec {

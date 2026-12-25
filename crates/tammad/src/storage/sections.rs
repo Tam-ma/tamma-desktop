@@ -364,18 +364,26 @@ impl Section for Worktrees {
     }
 }
 
-/// What goes with `rec`'s checkout although Git never showed it as a change.
-fn ignored(ws: &tamma_git::Workspace, rec: &tamma_git::WorktreeRecord) -> Vec<String> {
-    ws.unsaved(rec)
-        .ignored
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect()
+/// What `rec`'s checkout holds that is only there, refused when it can't be read: then nobody
+/// can say what would go with it.
+fn unsaved(
+    ws: &tamma_git::Workspace,
+    rec: &tamma_git::WorktreeRecord,
+) -> Result<tamma_git::Unsaved, ClearError> {
+    let unsaved = ws.unsaved(rec);
+    if unsaved.unreadable {
+        return Err(ClearError::Unreadable(format!(
+            "Tamma can't read this working copy, so it can't say what would be lost. Look at its folder first: {}",
+            rec.worktree_path.display()
+        )));
+    }
+    Ok(unsaved)
 }
 
 impl Clearing for Worktrees {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
         let (ws, rec) = self.finished(row, &(self.0.finished)())?;
+        let unsaved = unsaved(ws, &rec)?;
         let usage = walk::usage(&rec.worktree_path, &AtomicBool::new(false)).unwrap_or_default();
         Ok(ClearPlan {
             token: String::new(),
@@ -384,7 +392,9 @@ impl Clearing for Worktrees {
             kind: "worktree",
             action: CLEAR_WORKTREE,
             paths: vec![rec.worktree_path.display().to_string()],
-            ignored: ignored(ws, &rec),
+            ignored: unsaved.named_ignored(),
+            ignored_total: unsaved.ignored.len(),
+            state: unsaved.token().map(str::to_owned),
             bytes: usage.bytes,
             files: usage.files,
         })
@@ -394,10 +404,11 @@ impl Clearing for Worktrees {
         gates.hold(|held| {
             // Checked again with no run able to start or resume: the run must still be finished.
             let (ws, rec) = self.finished(&plan.row, held.finished_runs)?;
-            // The person agreed to lose the ignored files the preview named, not newer ones.
-            if ignored(ws, &rec).iter().any(|f| !plan.ignored.contains(f)) {
+            // The person agreed to lose what the preview showed, not what changed since.
+            let now = unsaved(ws, &rec)?;
+            if now.token() != plan.state.as_deref() {
                 return Err(ClearError::PreviewExpired(
-                    "the worktree holds new files that Git ignores; preview it again".into(),
+                    "the worktree changed since; preview it again".into(),
                 ));
             }
             let mut freed = Freed::default();
@@ -406,7 +417,21 @@ impl Clearing for Worktrees {
             // Only the checkout goes. One with uncommitted changes, or whose commit no branch or
             // checkpoint holds, is refused; the run branch and every checkpoint are kept, so no
             // commit and no undo point is lost.
-            let removed = ws.remove_checkout_only(&rec.worktree_id);
+            // So is one with work Git doesn't show as a change: the preview names only what Git
+            // ignores.
+            let removed = if now.files > 0 || now.repositories > 0 || now.loose_commits > 0 {
+                let what = if now.files > 0 || now.repositories > 0 {
+                    "The worktree holds unsaved work"
+                } else {
+                    "A commit of the worktree is on no branch or checkpoint"
+                };
+                Err(tamma_git::GitError::Conflict(format!(
+                    "{what}. Checkout kept at {}.",
+                    rec.worktree_path.display()
+                )))
+            } else {
+                ws.remove_checkout_only(&rec.worktree_id)
+            };
             let path = &rec.worktree_path;
             match removed {
                 Ok(_) => {
@@ -823,6 +848,8 @@ impl Clearing for Folders {
             action: self.action,
             paths: paths.iter().map(|p| p.display().to_string()).collect(),
             ignored: Vec::new(),
+            ignored_total: 0,
+            state: None,
             bytes: usage.bytes,
             files: usage.files,
         })
@@ -959,6 +986,8 @@ impl Clearing for ProviderTools {
             action: CLEAR_PROVIDER_CACHE,
             paths: dirs.iter().map(|p| p.display().to_string()).collect(),
             ignored: Vec::new(),
+            ignored_total: 0,
+            state: None,
             bytes: usage.bytes,
             files: usage.files,
         })

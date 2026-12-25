@@ -432,3 +432,115 @@ fn a_change_between_rating_and_removal_is_rated_again() {
     assert_stays(&answer, &rec.worktree_path, "1 file with unsaved changes");
     assert!(rec.worktree_path.join("late.txt").exists());
 }
+
+impl Fx {
+    fn dial(&self, value: u8) {
+        self.wf
+            .governance_dial_set(json!({"value": value}), "local:test")
+            .unwrap();
+    }
+
+    fn unforced(&self, rec: &WorktreeRecord) -> Value {
+        self.tamma(json!({"worktree_id": rec.worktree_id}))
+    }
+}
+
+fn assert_refused(answer: &Value, at: &Path, says: &str) {
+    assert_eq!(answer["status"], "refused", "{answer}");
+    assert!(answer.to_string().contains(says), "{answer}");
+    assert!(at.exists(), "nothing was removed");
+}
+
+/// At 80 and above Tamma may remove one with unsaved work, but only when the call says so.
+#[test]
+fn at_a_high_level_unsaved_work_goes_only_with_force() {
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 4] = [
+        ("changed", |at| {
+            std::fs::write(at.join("README.md"), "changed\n").unwrap()
+        }),
+        ("new", |at| std::fs::write(at.join("a.txt"), "a\n").unwrap()),
+        ("ignored", |at| {
+            std::fs::write(at.join(".env"), "KEY=\n").unwrap()
+        }),
+        ("detached", |at| {
+            git(at, &["switch", "-q", "--detach"]);
+            commit(at);
+        }),
+    ];
+    for dial in [80, 100] {
+        let fx = fixture();
+        fx.dial(dial);
+        for (name, change) in changes {
+            let rec = fx.copy(&format!("wf-{name}"), Some("completed"));
+            change(&rec.worktree_path);
+            assert_refused(&fx.unforced(&rec), &rec.worktree_path, "unsaved work");
+            let answer = fx.forced(&rec);
+            assert_eq!(answer["status"], "completed", "{name} at {dial}: {answer}");
+            assert_eq!(answer["action_id"], "worktree.remove.dirty");
+            assert!(!rec.worktree_path.exists());
+            assert_branch_stays(&fx, &rec);
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_cannot_be_read_stays_at_every_level() {
+    let fx = fixture();
+    let rec = fx.copy("wf-done", Some("completed"));
+    std::fs::write(rec.worktree_path.join("draft.txt"), "draft\n").unwrap();
+    let own = git(&rec.worktree_path, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::write(Path::new(&own).join("index"), "broken").unwrap();
+    for dial in [80, 100] {
+        fx.dial(dial);
+        for answer in [
+            fx.unforced(&rec),
+            fx.forced(&rec),
+            fx.person_agrees(json!({"worktree_id": rec.worktree_id, "force": true})),
+        ] {
+            assert_refused(&answer, &rec.worktree_path, "can't read");
+        }
+    }
+}
+
+#[test]
+fn a_commit_on_no_branch_is_named_and_stays() {
+    let fx = fixture();
+    let rec = fx.copy("wf-done", Some("completed"));
+    git(&rec.worktree_path, &["switch", "-q", "--detach"]);
+    commit(&rec.worktree_path);
+    for answer in [fx.unforced(&rec), fx.forced(&rec)] {
+        assert_stays(&answer, &rec.worktree_path, "1 commit");
+    }
+}
+
+/// The project folder can be a working copy of another repository folder, or one Tamma made.
+#[test]
+fn the_project_folder_itself_stays() {
+    let fx = fixture();
+    let own = fx.h.base.join("own");
+    git(
+        &fx.repo,
+        &["worktree", "add", "-q", "-b", "own", own.to_str().unwrap()],
+    );
+    let rec = fx.copy("wf-done", Some("completed"));
+    fx.dial(100);
+    for (folder, args) in [
+        (own.clone(), json!({"path": ".", "force": true})),
+        (
+            rec.worktree_path.clone(),
+            json!({"path": ".", "force": true}),
+        ),
+        (
+            rec.worktree_path.clone(),
+            json!({"worktree_id": rec.worktree_id, "force": true}),
+        ),
+    ] {
+        let is = folder.clone();
+        fx.wf
+            .set_project_folder(Arc::new(move |_| Ok(Some(is.clone()))));
+        for answer in [fx.tamma(args.clone()), fx.person_agrees(args.clone())] {
+            assert_refused(&answer, &folder, "project folder itself");
+        }
+    }
+}

@@ -1556,6 +1556,9 @@ impl Workspace {
             .iter()
             .any(|e| same_path(&e.path, &rec.worktree_path));
         if registered {
+            if keep.branch && !opts.force {
+                crate::unsaved::remove_junk(&self.git, &rec.worktree_path)?;
+            }
             if !opts.force {
                 if let Some(dirt) = self.dirt(&rec.worktree_path)? {
                     return Err(GitError::Dirty {
