@@ -516,7 +516,7 @@ mod tests {
             };
             h.code = Some(code.into());
             let text = ProviderNotice::Issue(h).text();
-            assert!(text.contains(words), "{text}");
+            assert!(text.contains(words), "{code}");
         }
     }
 

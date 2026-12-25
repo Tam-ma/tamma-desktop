@@ -487,10 +487,7 @@ mod tests {
             std::fs::remove_dir_all(&rules).unwrap();
             std::os::unix::fs::symlink(&p.outside, &rules).unwrap();
             let globs = left_out().globs;
-            assert!(
-                globs.contains(&format!("{}/**", path_glob(&rules))),
-                "{globs:?}"
-            );
+            assert!(globs.contains(&format!("{}/**", path_glob(&rules))));
         }
     }
 
