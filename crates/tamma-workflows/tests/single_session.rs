@@ -912,6 +912,13 @@ struct AcceptAndComplete;
 
 impl ChatModel for AcceptAndComplete {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        // Only fix sizing (and the visual check's planner) asks for a private folder.
+        assert_eq!(
+            req.private_folder,
+            req.message_id.ends_with(":fix-size"),
+            "{}",
+            req.message_id
+        );
         let answer = if let Some((_, raw)) = req.prompt.split_once("Evidence:\n") {
             let evidence: Value = serde_json::from_str(raw).unwrap();
             json!({
@@ -948,6 +955,7 @@ impl ChatModel for SizesFix {
         if !req.message_id.ends_with(":fix-size") {
             return AcceptAndComplete.reply(req);
         }
+        assert!(req.private_folder && req.cwd.is_none());
         self.asked.lock().unwrap().push(req.message_id.clone());
         if self.reject_tool_restrictions && req.allowed_tools.is_some() {
             return Err(PortError {

@@ -664,6 +664,15 @@ pub struct TurnSpec {
     /// `provider.turn.run`.
     #[serde(skip)]
     pub exclude_accounts: Vec<String>,
+    /// The turn names no folder and only answers its prompt (the visual check's planner, fix
+    /// sizing): each attempt runs in a private folder of its own, removed when it ends, with
+    /// none of the person's own settings loaded, and resumes no session. Only the driver and
+    /// the sandbox get that folder: the approval rules still see a turn with no folder, so every
+    /// call asks. Every turn that names no folder runs in one; the flag adds that none of the
+    /// person's settings are loaded. Ignored when `cwd` is set. Not settable over
+    /// `provider.turn.run`.
+    #[serde(skip)]
+    pub private_folder: bool,
 }
 
 /// The account change admitted by governance.
@@ -9434,38 +9443,43 @@ impl ProviderHub {
                 // and the Orchestrator's chat when its own folder could not be made, which names
                 // only a private temp folder) never runs in the account's profile folder, on any
                 // driver. It runs in a private folder: the temp folder it named, or else an empty
-                // one made for this attempt and removed when the attempt ends. That folder is
-                // both its folder and its scratch folder, so on a driver that wraps its commands
-                // in Tamma's sandbox, where a sandbox confines turns (not Windows), it is
+                // one made for this attempt, with a temp folder in it, and removed when the
+                // attempt ends (always so for a `private_folder` turn). On a driver that wraps its
+                // commands in Tamma's sandbox, where a sandbox confines turns (not Windows), it is
                 // confined like any other turn, `TAMMA_SANDBOX_WRITE_ROOTS` included. It never
                 // resumes a native session, and is handed every earlier run of its work
-                // instead. A folder that cannot be made refuses the turn; a
-                // turn that then has no sandbox still refuses to start in the driver when write
-                // roots are set.
+                // instead. Only the driver and the sandbox get the folder: `cwd`, which the
+                // approval rules and Git readings use, stays none. A folder that cannot be made
+                // refuses the turn; a turn that then has no sandbox still refuses to start in the
+                // driver when write roots are set.
                 let folderless = cwd.is_none();
-                let own_folder = if folderless && scratch_dir.is_none() {
-                    match own_turn_folder(&self.own_turn_folders_root()) {
-                        Some(folder) => Some(folder),
-                        None => {
-                            let _ = inner.attempts.finish(&fence);
-                            inner.state.cost.release(&fence.attempt_id);
-                            self.save(inner)?;
-                            self.emit(events);
-                            return Err(HubError::internal(
-                                "could not make a private folder for this turn; it did not start",
-                            ));
-                        }
+                // Loads none of the person's settings either (`TurnRequest::private_folder`).
+                let private = spec.private_folder && folderless;
+                let own_folder = if folderless && (private || scratch_dir.is_none()) {
+                    let made = own_turn_folder(&self.own_turn_folders_root()).and_then(|f| {
+                        let temp = f.path().join(OWN_TURN_TEMP);
+                        std::fs::create_dir(&temp).ok().map(|()| (f, temp))
+                    });
+                    if made.is_none() {
+                        let _ = inner.attempts.finish(&fence);
+                        inner.state.cost.release(&fence.attempt_id);
+                        self.save(inner)?;
+                        self.emit(events);
+                        return Err(HubError::internal(
+                            "could not make a private folder for this turn; it did not start",
+                        ));
                     }
+                    made
                 } else {
                     None
                 };
-                let (turn_root, scratch_dir) = match (&own_folder, folderless) {
-                    (Some(folder), _) => {
-                        let dir = folder.path().to_path_buf();
-                        (Some(dir.clone()), Some(dir))
+                let (own_folder, turn_root, scratch_dir) = match own_folder {
+                    Some((folder, temp)) => {
+                        let root = folder.path().to_path_buf();
+                        (Some(folder), Some(root), Some(temp))
                     }
-                    (None, true) => (scratch_dir.clone(), scratch_dir),
-                    (None, false) => (cwd.clone(), scratch_dir),
+                    None if folderless => (None, scratch_dir.clone(), scratch_dir),
+                    None => (None, cwd.clone(), scratch_dir),
                 };
                 if folderless {
                     ctx.cwd = turn_root.clone();
@@ -9608,7 +9622,7 @@ impl ProviderHub {
                         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
                     );
                 }
-                let local_server = self.local_test_server_enabled();
+                let local_server = self.local_test_server_enabled() && !folderless;
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
                 let launched_model = inst
                     .effective_model(&selection.model)
@@ -9657,6 +9671,7 @@ impl ProviderHub {
                     no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
                     own_mcp_only: crate::roles::recorded_role(spec.role.as_deref())
                         != "orchestrator",
+                    private_folder: private,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -12540,6 +12555,9 @@ fn sanitize_catalog(models: &[String]) -> Vec<String> {
 /// state root: the only place outside a run a turn policy accepts as a run or scratch folder).
 /// The daemon clears it at startup ([`sweep_own_turn_folders`]).
 const OWN_TURN_FOLDERS: &str = "turn-scratch";
+
+/// The temp folder inside a turn's own folder ([`own_turn_folder`]): its `TMPDIR`.
+const OWN_TURN_TEMP: &str = "tmp";
 
 /// A new, empty, private (`0700` on Unix) folder for one attempt of a turn that names none, so
 /// the command sandbox can confine it. Removed, with whatever the turn left in it, when the

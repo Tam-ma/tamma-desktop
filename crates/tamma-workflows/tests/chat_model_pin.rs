@@ -73,6 +73,7 @@ fn request(pin: Option<ModelPin>) -> ChatRequest {
         model: pin,
         options: None,
         strict_pin: false,
+        private_folder: false,
     }
 }
 
@@ -377,6 +378,26 @@ fn probe_r4_stale_cancel_poisons_next_turn_on_same_key() {
         second.is_ok(),
         "a stale cancel must not cancel a later turn on the same key: {second:?}"
     );
+}
+
+/// The chat's private-folder flag reaches the driver; a chat without it gets no folder.
+#[test]
+fn a_private_folder_request_reaches_the_driver_as_one() {
+    let (factory, chat) = chat();
+    let mut req = request(None);
+    chat.reply(&req).unwrap();
+    req.private_folder = true;
+    chat.reply(&req).unwrap();
+    let account = factory.account("first");
+    let flags: Vec<bool> = account
+        .requests()
+        .iter()
+        .map(|r| r.private_folder)
+        .collect();
+    assert_eq!(flags, [false, true]);
+    let cwd = account.cwd_seen();
+    assert_eq!(cwd[0], None);
+    assert!(cwd[1].as_deref().is_some_and(|c| !c.exists()));
 }
 
 // ---- review r5 probes ----

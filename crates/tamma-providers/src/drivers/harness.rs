@@ -2674,6 +2674,7 @@ mod tests {
             options: None,
             no_native_agents: false,
             own_mcp_only: false,
+            private_folder: false,
         };
         for driver in [DriverKind::ClaudeAgent, DriverKind::Codex] {
             let h = HarnessDriver::new(HarnessSpec::for_driver(&driver));

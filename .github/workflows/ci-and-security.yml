@@ -452,6 +452,7 @@ jobs:
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
           # The Orchestrator's advisory turns (no folder of their own) confined to the write roots.
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test advisory_turn_confinement
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test private_folder_turns
           # TAM-110: the project checks Tamma runs itself, confined as the agent's commands.
           cargo build -p tammad --bin tammad
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tammad --lib -- brain_exec::tests::sec816_gap
@@ -641,6 +642,9 @@ jobs:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
       # The Orchestrator's advisory turns (no folder of their own) confined to the write roots.
       - run: cargo test --locked -p tamma-providers --test advisory_turn_confinement
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      - run: cargo test --locked -p tamma-providers --test private_folder_turns
         env:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
       # TAM-110: Tamma's own runs of the project checks run agent-written code in the same

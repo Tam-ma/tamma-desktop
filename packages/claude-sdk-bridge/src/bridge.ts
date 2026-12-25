@@ -66,12 +66,12 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
       : {
           tools: [...start.allowedTools],
           allowedTools: start.requireToolApproval ? [] : [...start.allowedTools],
-          // No user/project/local settings (their allow rules or permissive modes could
-          // approve tools past `canUseTool`), no foreign MCP servers, prompting mode.
-          settingSources: [],
-          strictMcpConfig: true,
-          permissionMode: "default" as const,
         }),
+    // No user/project/local settings (their allow rules or permissive modes could
+    // approve tools past `canUseTool`), no foreign MCP servers, prompting mode.
+    ...(start.allowedTools === null && !start.ownSettingsOnly
+      ? {}
+      : { settingSources: [], strictMcpConfig: true, permissionMode: "default" as const }),
     ...(start.maxTurns === null ? {} : { maxTurns: start.maxTurns }),
   };
 }

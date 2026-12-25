@@ -2114,7 +2114,8 @@ impl RemoteRunDriver {
             };
             let mut outcomes = Vec::with_capacity(calls.len());
             let mut action: Option<(String, ActionOutcome)> = None;
-            let mut tracker_outcome: Option<ActionOutcome> = None;
+            // Of a call that is not a delivery action: sent without an `action_key`.
+            let mut keyless_outcome: Option<ActionOutcome> = None;
             let mut main_failed = false;
             // Calls of the step that did not run because of what engine 8 found in a reply.
             let mut calls_skipped = false;
@@ -2135,6 +2136,7 @@ impl RemoteRunDriver {
                 // denial on a stage named `push`/`merge`/`open_pull_request` is never attributed
                 // to a delivery `action_key`, and takes precedence over an earlier delivery call
                 // in a mixed-call step.
+                let mut said = false;
                 let key = match call {
                     // `tracker_action` never returns `needs_approval` (the cell ends the run on
                     // that); carry `denied` / `done` when reported while keeping `action_key`
@@ -2144,13 +2146,26 @@ impl RemoteRunDriver {
                             o.action_outcome,
                             Some(ActionOutcome::Done | ActionOutcome::Denied)
                         ) {
-                            tracker_outcome = o.action_outcome;
+                            keyless_outcome = o.action_outcome;
                             action = None;
+                            said = true;
                         }
                         None
                     }
                     ExactCall::GitAction { action_key, .. } if is_delivery_action(action_key) => {
                         Some(action_key.as_str())
+                    }
+                    // Any other git action (a `commit`): the cell counts it as done only when
+                    // the receipt says so. Its executor says what git holds; a call that only
+                    // ran without an error has no outcome. Like a tracker action it has no
+                    // `action_key`, so none is ever named after its stage.
+                    ExactCall::GitAction { .. } => {
+                        if o.action_outcome.is_some() {
+                            keyless_outcome = o.action_outcome;
+                            action = None;
+                            said = true;
+                        }
+                        None
                     }
                     // `file_issue` reports its own outcome (done, needs_approval, denied); a
                     // client that cannot file says `blocked` with the note `unsupported`.
@@ -2163,9 +2178,12 @@ impl RemoteRunDriver {
                     _ => None,
                 };
                 if let Some(key) = key {
+                    // An earlier call's outcome is not this one's: a commit that was done says
+                    // nothing of the push after it that failed.
+                    keyless_outcome = None;
                     if let Some(out) = derive_action_outcome(&o) {
                         action = Some((key.to_owned(), out));
-                        tracker_outcome = None;
+                        said = true;
                     }
                 }
                 // A reply that never gave the step's declared values, or output that cannot be
@@ -2177,6 +2195,12 @@ impl RemoteRunDriver {
                     || engine8.stops_calls();
                 outcomes.push(o);
                 if stop {
+                    // The call that ended the step says how it ended. An earlier one's `done` would
+                    // read as the outcome of a step that did not get there.
+                    if !said {
+                        keyless_outcome = None;
+                        action = None;
+                    }
                     main_failed = true;
                     break;
                 }
@@ -2203,13 +2227,16 @@ impl RemoteRunDriver {
                             break;
                         }
                         let o = exec.execute(&ctx, call);
+                        // A `commit` here is not named on the receipt's `action_outcome`: the cell
+                        // takes `after_calls` from `calls` only, and reads that field for a
+                        // stage's own `call`.
                         if matches!(call, ExactCall::TrackerAction { .. })
                             && matches!(
                                 o.action_outcome,
                                 Some(ActionOutcome::Done | ActionOutcome::Denied)
                             )
                         {
-                            tracker_outcome = o.action_outcome;
+                            keyless_outcome = o.action_outcome;
                             action = None;
                         }
                         let call_status = classify_after_call(&o);
@@ -2248,14 +2275,14 @@ impl RemoteRunDriver {
                 || has_outcome_note("git_action.no_workspace");
             let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
                 let mut r = build_desktop_triage_receipt(&stage_id, outcomes);
-                if let Some(out) = tracker_outcome {
+                if let Some(out) = keyless_outcome {
                     r.action_key = None;
                     r.action_outcome = Some(out);
                 }
                 r
             } else {
                 let mut r = build_receipt(outcomes);
-                if let Some(out) = tracker_outcome {
+                if let Some(out) = keyless_outcome {
                     r.action_key = None;
                     r.action_outcome = Some(out);
                 } else if let Some((key, out)) = action {

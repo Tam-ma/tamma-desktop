@@ -102,3 +102,8 @@ harness = false
 name = "agent_shell_commands"
 path = "tests/agent_shell_commands.rs"
 harness = false
+
+[[test]]
+name = "private_folder_turns"
+path = "tests/private_folder_turns.rs"
+harness = false

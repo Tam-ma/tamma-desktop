@@ -127,7 +127,10 @@ fn syncing_a_moving_base_replaces_the_reviewed_tree_only_after_a_clean_merge() {
                 tamma_git::BranchSyncOutcome::Conflict { .. }
             ));
             assert!(updated.is_none());
-            assert_eq!(run.saved()["implement"], run.change);
+            // The sync put the change on the branch before it met the conflict.
+            let mut on_branch = run.change.clone();
+            on_branch["on_branch"] = serde_json::json!(true);
+            assert_eq!(run.saved()["implement"], on_branch);
             assert!(run.wf.cloud_checkout_matches(&run.row, &run.change));
         } else {
             assert!(matches!(

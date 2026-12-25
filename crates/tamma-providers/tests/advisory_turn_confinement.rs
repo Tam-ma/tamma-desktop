@@ -353,7 +353,7 @@ fn ran_in_its_own_folder(f: &Folders, seen: &Seen) -> PathBuf {
     cwd
 }
 
-/// The turn starts in an empty folder. On Linux the one thing there is the sandbox's own: bwrap
+/// The turn starts in a folder with only its own empty temp folder. On Linux the other thing there is the sandbox's own: bwrap
 /// keeps a run folder's `.git` read-only, and where there is none it mounts an empty read-only
 /// one, which leaves an empty `.git` folder as its mount point (`tamma-sandbox` `linux`
 /// `bwrap_args`); the turn's own sandbox check has run by then. Anything else fails.
@@ -362,16 +362,18 @@ fn starts_empty(confined: &tamma_providers::drivers::SeenSandbox) {
         .cwd_entries
         .clone()
         .expect("the turn's folder is there when it starts");
-    let sandbox_own: &[(String, bool)] = &[(".git".to_owned(), true)];
+    let temp = ("tmp".to_owned(), true);
+    let sandbox_own = [(".git".to_owned(), true), temp.clone()];
     if cfg!(target_os = "linux") {
         assert!(
-            entries.is_empty() || entries == sandbox_own,
-            "the turn starts in an empty folder: {entries:?}"
+            entries == [temp] || entries == sandbox_own,
+            "the turn starts with only its temp folder: {entries:?}"
         );
     } else {
-        assert!(
-            entries.is_empty(),
-            "the turn starts in an empty folder: {entries:?}"
+        assert_eq!(
+            entries,
+            [temp],
+            "the turn starts with only its temp folder: {entries:?}"
         );
     }
 }
@@ -387,7 +389,11 @@ fn confined_with_and_without_write_roots(turn: fn() -> TurnSpec) {
         .sandbox
         .expect("a turn with no folder still gets a prepared sandbox");
     assert_eq!(confined.run_root, cwd);
-    assert_eq!(confined.scratch, cwd, "one folder for both");
+    assert_eq!(
+        confined.scratch,
+        cwd.join("tmp"),
+        "its temp folder is inside"
+    );
     assert_eq!(confined.write_roots, None);
     assert!(!confined.local_server, "an advisory turn runs no servers");
     starts_empty(&confined);
@@ -402,7 +408,11 @@ fn confined_with_and_without_write_roots(turn: fn() -> TurnSpec) {
             .expect("a turn with no folder still gets a prepared sandbox");
         assert_eq!(confined.write_roots, Some(vec![f.out.clone()]));
         assert_eq!(confined.run_root, cwd);
-        assert_eq!(confined.scratch, cwd, "one folder for both");
+        assert_eq!(
+            confined.scratch,
+            cwd.join("tmp"),
+            "its temp folder is inside"
+        );
         starts_empty(&confined);
     } else {
         assert!(
@@ -598,8 +608,8 @@ fn on_any_driver_a_folderless_turn_runs_in_its_own_folder() {
         );
         assert_eq!(
             entries,
-            &vec![dir.clone()],
-            "while it runs, its folder is the only one there, and empty"
+            &vec![dir.join("tmp"), dir.clone()],
+            "while it runs, its folder is the only one there, with only its temp folder"
         );
         assert!(!dir.exists(), "its folder is removed when the turn ends");
     }
@@ -633,8 +643,8 @@ fn through_the_turn_registry_judge_and_planner_turns_start_confined() {
             .expect("a turn sent through the registry gets a prepared sandbox");
         assert_eq!(
             (&confined.run_root, &confined.scratch),
-            (&cwd, &cwd),
-            "one folder for both"
+            (&cwd, &cwd.join("tmp")),
+            "its temp folder is inside"
         );
 
         let with_roots = dispatch_via(&f, &sb, turn(), true, Via::Registry);
@@ -646,8 +656,8 @@ fn through_the_turn_registry_judge_and_planner_turns_start_confined() {
             assert_eq!(confined.write_roots, Some(vec![f.out.clone()]));
             assert_eq!(
                 (&confined.run_root, &confined.scratch),
-                (&cwd, &cwd),
-                "one folder for both"
+                (&cwd, &cwd.join("tmp")),
+                "its temp folder is inside"
             );
             starts_empty(&confined);
         } else {
