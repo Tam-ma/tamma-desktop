@@ -4715,8 +4715,8 @@ impl Workflows {
         )
     }
 
-    /// Lets a running `wf` wait for the person, with no retry of its own: Continue tries its
-    /// step again, Cancel ends it. Said and refused as [`Self::pause_for_retry`] is.
+    /// Lets a running `wf` wait for the person, with no retry of its own: a resume tries its
+    /// step again, a cancel ends it. Said and refused as [`Self::pause_for_retry`] is.
     pub(crate) fn pause_for_person(&self, wf: &WorkflowRow, text: &str) -> Result<bool> {
         self.park(wf, HELD_FOR_PERSON, json!({"waiting_on": "person"}), text)
     }

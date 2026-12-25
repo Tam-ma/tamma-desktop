@@ -2237,8 +2237,8 @@ fn a_lost_answer_is_fetched_with_the_first_receipt_once_the_gateway_is_back() {
 /// The lost answer never comes back. While the server may still have it, the first receipt is
 /// tried every five minutes; after its fifteen minutes, or at once when it says the run has moved
 /// on, the work waits for the person: told once, their answers kept, and the run still Tamma
-/// AI's. Nothing tries again by itself, not even after a restart. Continue tries once more, and
-/// Cancel ends it.
+/// AI's. Nothing tries again by itself, not even after a restart. A resume tries once more, and a
+/// cancel ends it.
 #[test]
 fn an_answer_that_is_gone_leaves_the_work_waiting_for_the_person() {
     let told = |h: &Harness| {
@@ -2247,7 +2247,7 @@ fn an_answer_that_is_gone_leaves_the_work_waiting_for_the_person() {
             .filter(|e| {
                 e["text"]
                     .as_str()
-                    .is_some_and(|t| t.contains("press Continue to try again, or cancel it"))
+                    .is_some_and(|t| t.contains("tell Tamma here to try again, or to cancel it"))
             })
             .count()
     };
@@ -2291,7 +2291,7 @@ fn an_answer_that_is_gone_leaves_the_work_waiting_for_the_person() {
         wf.drive(&work).unwrap();
         held(&wf);
         assert_eq!(settled_sent(&brain).len(), sent);
-        // Continue: the first receipt once more, and the work waits again.
+        // Resumed: the first receipt once more, and the work waits again.
         let go_on = |wf: &Workflows| {
             wf.workflow_resume(json!({"workflow_id": work}), "local:test")
                 .unwrap()

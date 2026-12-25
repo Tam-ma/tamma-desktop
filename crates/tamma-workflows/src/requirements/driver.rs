@@ -889,7 +889,7 @@ const SETTLED_BY_SCOPE: &str = "requirements.settled-by";
 /// How long the gateway keeps a step's answer for the same receipt, and Tamma tries to fetch it by
 /// itself. Counted from the refusal, which is never before the receipt was first sent.
 const LOST_ANSWER_MS: i64 = 15 * 60 * 1000;
-const LOST_ANSWER_NOTE: &str = "Tamma AI has this requirements step, but Tamma can't fetch its answer. Your answers are kept, and this work waits for you: press Continue to try again, or cancel it.";
+const LOST_ANSWER_NOTE: &str = "Tamma AI has this requirements step, but Tamma can't fetch its answer. Your answers are kept, and this work waits for you: tell Tamma here to try again, or to cancel it.";
 /// How many times a run's approval was answered with its late messages (see
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
@@ -1656,7 +1656,7 @@ impl Workflows {
     }
 
     /// Stops trying the run's step and lets its work run wait for the person, who is told why
-    /// once (`text`). Nothing runs the step again but their Continue
+    /// once (`text`). Nothing runs the step again but a resume of the work
     /// ([`store::release_trouble`]); cancelling the work cancels it.
     fn hold_for_person(&self, row: &RequirementsRunRow, text: &str) -> Result<()> {
         self.tx(|tx| {

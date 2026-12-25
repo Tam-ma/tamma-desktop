@@ -18,7 +18,7 @@ server's document forbids that: a gateway knows a repeated receipt by its whole 
 one is refused. The choice is now made once, when the receipt is built, and kept with it. Only a `400`
 that names the field changes a receipt, once. When the first receipt had been taken and its answer
 lost, that receipt is tried again every 5 minutes for 15 minutes, or until the server says the run
-has moved on. Then the work waits for the person, who can continue or cancel. A first version moved
+has moved on. Then the work waits for the person, who can try again or cancel. A first version moved
 the run to this computer instead. That was taken out: a run does not change where its flow comes
 from unless the person chooses it.
 
