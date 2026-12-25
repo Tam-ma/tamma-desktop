@@ -113,6 +113,18 @@ pub(crate) fn record_message(conn: &Connection, m: &OrcMessage<'_>, now: &str) -
     Ok(id)
 }
 
+/// `text` as the person reads it: opened with `notice` when there is one (then `noticed`).
+fn opened_with(notice: Option<String>, noticed: &mut bool, text: &str) -> String {
+    let Some(notice) = notice else {
+        return text.to_owned();
+    };
+    *noticed = true;
+    if text.is_empty() {
+        return notice;
+    }
+    format!("{notice}\n\n{text}")
+}
+
 /// A tool that only reads: it does not count toward a reply's actions. `thread_wait` reads but
 /// blocks for up to 30 seconds, so it counts as an action, which keeps a reply short.
 fn lookup_tool(name: &str) -> bool {
@@ -4499,9 +4511,18 @@ impl Workflows {
         let mut rounds = 0;
         let mut actions = 0;
         let mut lookups = 0;
+        // Why a tool was not started this time: each round finds it again, the person reads it
+        // once, before the first words.
+        let mut notice: Option<String> = None;
+        let mut noticed = false;
         let (reply_text, failure, quota) = loop {
-            let reply = match self.cfg.ports.chat.reply(&req) {
-                Ok(reply) => reply,
+            let reply = match self.cfg.ports.chat.reply_to_person(&req) {
+                Ok((reply, found)) => {
+                    if !noticed {
+                        notice = notice.or(found);
+                    }
+                    reply
+                }
                 // Out of usage: the real reason and reset time, and the account the person
                 // may switch to (account ids only; Desktop shows its own labels).
                 // Or no account can answer at all: every account and why (billing, sign-in,
@@ -4565,6 +4586,7 @@ impl Workflows {
             rounds += 1;
             let step_text = reply.text.trim();
             if !step_text.is_empty() {
+                let step_text = opened_with(notice.take(), &mut noticed, step_text);
                 self.tx(|tx| {
                     let step_id = record_message(
                         tx,
@@ -4718,6 +4740,7 @@ impl Workflows {
         // Keys this turn used alone are dropped from the provider's routes now.
         drop(forget);
         let not_started = NotStarted::of(&tool_results, work_request, &reply_text);
+        let reply_text = opened_with(notice, &mut noticed, &reply_text);
         let now = self.now();
         self.tx(|tx| {
             tx.execute(

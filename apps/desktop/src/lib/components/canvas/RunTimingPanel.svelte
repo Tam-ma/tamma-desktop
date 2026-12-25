@@ -257,7 +257,7 @@
                   <td>{turn.resumed === null ? "?" : t(turn.resumed ? "runTiming.resumed" : "runTiming.newSession")}</td>
                   <td>
                     {#if turn.fellBack}
-                      {t("runTiming.fellBack")} <bdi dir="ltr" class="font-mono">{turn.fallbackReason ?? ""}</bdi>
+                      {t("runTiming.fellBack")} {#if turn.fallbackReason === "own_tool_settings"}{t("runTiming.ownToolSettings")}{:else}<bdi dir="ltr" class="font-mono">{turn.fallbackReason ?? ""}</bdi>{/if}
                     {:else if turn.fellBack === false}
                       {t("runTiming.noFallback")}
                     {:else}

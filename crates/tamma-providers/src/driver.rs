@@ -102,6 +102,8 @@ pub enum ReasonCode {
     /// A setting on this computer keeps Claude Code from asking Tamma first
     /// ([`ErrorKind::CannotRun`]).
     ClaudeCodeManaged,
+    /// The tool was not started because of an entry in its own files. The next account takes the turn; this one is not set aside.
+    OwnToolSettings,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -118,6 +120,7 @@ impl ReasonCode {
             ReasonCode::SignInExpired => "sign_in_expired",
             ReasonCode::ClaudeCodeOutdated => "claude_code_outdated",
             ReasonCode::ClaudeCodeManaged => "claude_code_managed",
+            ReasonCode::OwnToolSettings => "own_tool_settings",
             ReasonCode::Other => "other",
         }
     }

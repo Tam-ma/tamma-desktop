@@ -152,12 +152,12 @@ fn expected() -> Vec<Expected> {
         ),
         ps(
             "codex",
-            r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#,
+            r#"powershell -ExecutionPolicy ByPass -c "& ([scriptblock]::Create((irm https://chatgpt.com/codex/install.ps1))) -Release 0.180.0""#,
             &[
                 "-ExecutionPolicy",
                 "ByPass",
                 "-Command",
-                "irm https://chatgpt.com/codex/install.ps1 | iex",
+                "& ([scriptblock]::Create((irm https://chatgpt.com/codex/install.ps1))) -Release 0.180.0",
             ],
             CODEX_WINDOWS_DOCS,
             CODEX.1,
@@ -165,14 +165,14 @@ fn expected() -> Vec<Expected> {
         sh(
             "codex",
             Macos,
-            "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            "curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0",
             CODEX.0,
             CODEX.1,
         ),
         sh(
             "codex",
             Linux,
-            "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            "curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0",
             CODEX.0,
             CODEX.1,
         ),

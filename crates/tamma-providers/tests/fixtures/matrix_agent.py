@@ -60,7 +60,7 @@ else:
                   "error": {"code": -32601, "message": "method not found"}})
             continue
         if method == "initialize":
-            result = {"protocolVersion": 1, "userAgent": "fixture/1",
+            result = {"protocolVersion": 1, "userAgent": "fixture/0.180.0",
                       "authMethods": [{"id": "fixture"}],
                       "agentCapabilities": {"_meta": {"models": ["fixture/test-model"],
                                                       "quotaMethod": "_fixture/quota"}}}

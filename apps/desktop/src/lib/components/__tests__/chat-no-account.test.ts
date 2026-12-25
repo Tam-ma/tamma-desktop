@@ -96,6 +96,15 @@ describe("no account can answer the chat", () => {
     expect(i18n.t("chat.accounts.billing_past_due")).not.toBe("payment past due");
   });
 
+  it("says which file keeps a tool from starting", () => {
+    const detail = "Tamma did not start Codex: your Codex hooks.json has a hook.";
+    const row = reply("providers_unavailable", {
+      accounts: [{ account_id: "codex", provider: "Codex", name: "codex", state: "cannot_run", code: "own_tool_settings", detail, resets_at_ms: null }],
+    });
+    render(OrcRow, { props: { item: row } });
+    expect(screen.getByTestId("provider-status-Codex")).toHaveTextContent(`codex: ${detail}`);
+  });
+
   it("keeps a stopped or waiting run's own next step under the list, in English and Arabic", () => {
     const note = (kind: string, hint: string): MessageItem => {
       const s = initialDaemonState();

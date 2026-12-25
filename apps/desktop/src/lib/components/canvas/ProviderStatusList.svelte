@@ -33,6 +33,7 @@
   const CODES = new Set(["billing_past_due", "subscription_unusable", "claude_code_outdated", "claude_code_managed"]);
 
   function why(a: ProviderStatusEntry): string {
+    if (a.detail) return a.detail;
     if (a.state === "out") return a.resetsAt !== null ? i18n.t("chat.accounts.outUntil", { time: formatResetTime(a.resetsAt) }) : i18n.t("chat.accounts.out");
     if (a.state === "cannot_run") return i18n.t(a.code && CODES.has(a.code) ? (`chat.accounts.${a.code}` as MessageKey) : "chat.accounts.cannot_run");
     if (STATES.has(a.state)) return i18n.t(`chat.accounts.${a.state}` as MessageKey);

@@ -312,7 +312,7 @@ export function parseProviderStatus(v: unknown): ProviderStatusEntry[] {
     const accountId = str(a, "account_id");
     const state = str(a, "state");
     if (!accountId || !state) return [];
-    return [{ accountId, provider: str(a, "provider") ?? "", name: str(a, "name") ?? accountId, state, code: str(a, "code"), resetsAt: num(a, "resets_at_ms") }];
+    return [{ accountId, provider: str(a, "provider") ?? "", name: str(a, "name") ?? accountId, state, code: str(a, "code"), detail: str(a, "detail"), resetsAt: num(a, "resets_at_ms") }];
   });
 }
 

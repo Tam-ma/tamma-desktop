@@ -78,6 +78,9 @@ impl NamedAccount {
 /// What an account's entry in a stopped turn's per-account list (`accounts`) says, in English:
 /// "out until Dec 5 04:59", "payment past due", "needs sign-in".
 pub fn account_state_words(entry: &serde_json::Value) -> String {
+    if let Some(detail) = entry["detail"].as_str() {
+        return detail.to_owned();
+    }
     let until = entry["resets_at_ms"]
         .as_i64()
         .map(crate::limits::local_time_label);

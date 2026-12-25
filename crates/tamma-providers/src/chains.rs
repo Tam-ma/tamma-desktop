@@ -595,6 +595,11 @@ pub trait Oracle {
     /// Budget admission check for a paid candidate (`Err(detail)` when denied).
     fn budget(&self, instance: &ProviderInstance, model: &str) -> Result<(), String>;
     fn now_ms(&self) -> i64;
+    /// Why the account's tool was not started earlier in this turn (a stable code), when that
+    /// holds for the rest of the turn only.
+    fn not_started(&self, _instance: &ProviderInstance) -> Option<String> {
+        None
+    }
     /// Whether `instance` can enforce the turn's tool allowlist / turn budget (always `true`
     /// for an unrestricted turn).
     fn enforces_restrictions(&self, _instance: &ProviderInstance) -> bool {
@@ -672,6 +677,7 @@ pub fn evaluate(
                     if let Some(code) = oracle
                         .usage(&e.instance_id)
                         .and_then(|u| u.cannot_run_at(now).map(str::to_owned))
+                        .or_else(|| oracle.not_started(inst))
                     {
                         ex.push(Exclusion::CannotRun { code });
                     }
