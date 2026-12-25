@@ -746,7 +746,7 @@ fn rejected_a_flag(plan: &Plan, outcome: &CommandOutcome) -> bool {
 /// Runs the test command `argv` in `root` with its runner's reporter, and attaches what the
 /// report says ([`CommandOutcome::report`]). The report is written to a temporary folder
 /// outside the worktree, removed before this returns. A command whose runner rejects the
-/// added flags runs again as given, with no report and in what is left of `timeout`.
+/// added flags runs again as given, with no report.
 pub fn run_with_report(
     runner: &dyn CommandRunner,
     root: &Path,
@@ -764,6 +764,29 @@ pub fn run_with_report_cancellable(
     argv: &[String],
     timeout: Duration,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> CommandOutcome {
+    run_planned(runner, root, argv, timeout, cancelled, false)
+}
+
+/// Like [`run_with_report_cancellable`], with one `limit` for all of it: a second run without the
+/// reporter gets only what the first left.
+pub fn run_with_report_within(
+    runner: &dyn CommandRunner,
+    root: &Path,
+    argv: &[String],
+    limit: Duration,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> CommandOutcome {
+    run_planned(runner, root, argv, limit, cancelled, true)
+}
+
+fn run_planned(
+    runner: &dyn CommandRunner,
+    root: &Path,
+    argv: &[String],
+    timeout: Duration,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+    one_limit: bool,
 ) -> CommandOutcome {
     // Check whether this command even uses a temp report folder before touching `TMPDIR`.
     // Commands that fall back to heuristics (e.g. `npm run test` wrapping `node --test`) or read
@@ -800,8 +823,11 @@ pub fn run_with_report_cancellable(
             runner = plan.runner.as_str(),
             "the test runner rejected its reporter's flags; running the command as given"
         );
-        // Both runs stay within the caller's one limit.
-        let left = timeout.saturating_sub(started.elapsed());
+        let left = if one_limit {
+            timeout.saturating_sub(started.elapsed())
+        } else {
+            timeout
+        };
         return runner.run_cancellable_with(root, argv, left, cancelled);
     }
     outcome.report = report.map(|r| Arc::new(r.finish()));

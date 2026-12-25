@@ -987,9 +987,10 @@ fn a_command_is_narrowed_to_one_test_by_a_plain_pattern() {
     assert_eq!(run("cargo test", "tests/a.rs", "adds", "adds"), None);
 }
 
-/// A runner that rejects the reporter's flags is run again in what is left of the limit.
+/// A runner that rejects the reporter's flags is run again: with the whole limit as ever, or,
+/// for a caller with one limit for both, in what is left of it.
 #[test]
-fn the_run_without_the_reporter_stays_within_the_same_limit() {
+fn the_run_without_the_reporter_stays_within_one_limit_only_when_asked() {
     #[derive(Debug, Default)]
     struct Rejects(std::sync::Mutex<Vec<Duration>>);
     impl CommandRunner for Rejects {
@@ -1006,11 +1007,16 @@ fn the_run_without_the_reporter_stays_within_the_same_limit() {
         }
     }
     let root = tempfile::tempdir().unwrap();
-    let runner = Rejects::default();
     let limit = Duration::from_secs(5);
-    runner_report::run_with_report(&runner, root.path(), &argv(&["pytest"]), limit);
+    let command = argv(&["pytest"]);
+    let runner = Rejects::default();
+    runner_report::run_with_report(&runner, root.path(), &command, limit);
+    assert_eq!(*runner.0.lock().unwrap(), [limit, limit]);
+
+    let runner = Rejects::default();
+    runner_report::run_with_report_within(&runner, root.path(), &command, limit, &|| false);
     let given = runner.0.lock().unwrap().clone();
-    assert_eq!(given.len(), 2);
-    assert_eq!(given[0], limit);
-    assert!(given[1] <= limit - Duration::from_millis(200), "{given:?}");
+    assert_eq!((given.len(), given[0]), (2, limit));
+    // The first run took 200 ms, give or take a tick of the system's timer.
+    assert!(given[1] <= limit - Duration::from_millis(100), "{given:?}");
 }

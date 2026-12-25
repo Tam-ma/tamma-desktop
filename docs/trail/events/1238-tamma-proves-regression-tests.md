@@ -21,6 +21,9 @@ Issue #1227, for 0.1.75. A fix after a review or the person's send-back skips re
 - Judge each test by name, not the run by its exit code: one failing test hides another that passes.
 - A run stopped at its limit is no result. The first version called every test without a result proven, also one that never ran. Now one test must hang alone, right beside its own quick pass with the fix.
 - Match a test by its file as well as its name. Another file's test of the same name passed, and the right test was sent back.
+- Count the cases of a parametrised test. `pytest -x` stops after the first failing case, and the others may pass on the reviewed code.
+- Before `git reset --hard` or `git clean` in a scratch checkout that ran someone's tests, check that it is still a repository of its own. Without its `.git`, git uses the one in a folder above.
+- Each review round needs its own reviewed revision: a test for a bug the first fix brought in passes on the code of the first review.
 - Make the checkout afresh between two runs. A file the first run left can make the second one fail, which reads as proof.
 - When only existing tests changed, count failures only from the files the fix changed. Another file's failure says nothing about the fix.
 - After a stopped run, wait briefly for the pipes. What it had printed names the tests that had already passed.

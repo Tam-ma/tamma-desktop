@@ -1181,8 +1181,7 @@ fn coding_completion_note(facts: &Facts) -> String {
         "The change is written test-first"
     };
     let proof = facts
-        .regression_proof
-        .as_ref()
+        .regression_shown()
         .map(|p| format!(" {}", p.sentence()))
         .unwrap_or_default();
     let skipped: Vec<String> = facts
@@ -1333,7 +1332,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                         });
                     out["skipped_stages"] = json!(skipped);
                     out["sendback_reason"] = json!(reason);
-                    if let Some(proof) = &facts.regression_proof {
+                    if let Some(proof) = facts.regression_shown() {
                         out["regression_proof"] = proof.codes();
                     }
                 }
@@ -5114,6 +5113,22 @@ impl Workflows {
             }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+        }
+        // A self-review that sends a direct fix back ends a round: the next one is judged against
+        // the work that was reviewed, not against the first round's.
+        if kind == Kind::Coding && facts.direct_fix_reason.is_some() {
+            let round = facts.fix_self_reviewed;
+            match stage.as_str() {
+                coding::SELF_REVIEW => facts.fix_self_reviewed = true,
+                coding::GREEN | coding::SESSION if round => {
+                    facts.next_regression_round(git.as_ref(), &root);
+                }
+                _ => {}
+            }
+            if facts.fix_self_reviewed != round {
+                let saved = facts.clone();
+                self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+            }
         }
         // Session fell back to staged RED after its red measurement was refused: drop the
         // session's non-test production changes back to `base_oid` while keeping its test files

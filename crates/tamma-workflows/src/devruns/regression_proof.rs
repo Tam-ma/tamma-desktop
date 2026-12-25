@@ -37,8 +37,9 @@ use crate::service::Workflows;
 
 /// Every new test failed on the reviewed revision and passes with the fix.
 pub const PROVEN: &str = "proven";
-/// As [`PROVEN`], but one new test does not end on the reviewed revision: run alone, it reaches
-/// the time limit there and ends well within it with the fix.
+/// As [`PROVEN`], but the run of one new test does not end on the reviewed revision: alone, it
+/// reaches the time limit there and ends well within it with the fix. That run may hang in the
+/// test or after it, so it is never said that the test failed.
 pub const PROVEN_BY_TIMEOUT: &str = "proven_by_timeout";
 /// At least one new test passes on the reviewed revision too.
 pub const PASSES_ON_REVIEWED: &str = "passes_on_reviewed";
@@ -101,6 +102,39 @@ impl ReviewedRevision {
     }
 }
 
+impl ReviewedRevision {
+    /// The worktree as it is now, its uncommitted files read here. `None` when one cannot be.
+    pub(super) fn taken(git: &tamma_git::Git, root: &Path) -> Option<Self> {
+        let paths: Vec<String> = trusted::try_dirty_files(git, root)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        let (files, unreadable) = tracked_guard::snapshot_baseline_files_listing(git, root, &paths);
+        if !unreadable.is_empty() {
+            return None;
+        }
+        Self::now(git, root, files)
+    }
+}
+
+impl Facts {
+    /// What the run's rounds show together of the fix's new tests ([`RegressionProof::after`]).
+    pub fn regression_shown(&self) -> Option<RegressionProof> {
+        let last = self.regression_proof.clone()?;
+        Some(last.after(self.regression_earlier.as_ref()))
+    }
+
+    /// Starts a new round: the fix so far was reviewed, and what follows is judged against it.
+    pub(super) fn next_regression_round(&mut self, git: Option<&tamma_git::Git>, root: &Path) {
+        self.regression_earlier = self
+            .regression_shown()
+            .or_else(|| self.regression_earlier.take());
+        self.regression_proof = None;
+        self.reviewed_revision = git.and_then(|g| ReviewedRevision::taken(g, root));
+        self.fix_self_reviewed = false;
+    }
+}
+
 /// What Tamma saw of a direct fix's new tests. Test names stay on this computer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegressionProof {
@@ -119,6 +153,9 @@ pub struct RegressionProof {
     /// tests' titles could not be read, so not every one of them was looked at by name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_least_one: bool,
+    /// The fix also changed a test, or test code, that was there already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed_existing: bool,
     /// Those that pass there too, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub still_passing: Vec<String>,
@@ -126,8 +163,8 @@ pub struct RegressionProof {
     /// run twice.
     #[serde(default)]
     pub key: String,
-    /// The worktree the proof was made for, as the test run beside it was recorded: a later
-    /// step on the same tree reads no file to find that nothing changed.
+    /// The worktree and test command the proof was made for, as the test run beside it was
+    /// recorded: a later step with the same ones reads no file to find that nothing changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
 }
@@ -137,6 +174,41 @@ impl RegressionProof {
         RegressionProof {
             code: code.into(),
             ..Default::default()
+        }
+    }
+
+    /// What two rounds of one run show together. The later round's proof is made on the work as
+    /// the earlier round left it, so it says nothing of the earlier round's tests: those keep
+    /// their own proof, and one round that is not proven leaves the whole not proven.
+    pub(super) fn after(self, earlier: Option<&RegressionProof>) -> Self {
+        let Some(e) = earlier else {
+            return self;
+        };
+        if self.code == NO_NEW_TESTS {
+            // No test changed since: what was shown of them still holds.
+            return e.clone();
+        }
+        if e.code == NO_NEW_TESTS {
+            return self;
+        }
+        let code = if !self.is_proven() {
+            self.code.clone()
+        } else if !e.is_proven() || e.code == PROVEN_BY_TIMEOUT {
+            e.code.clone()
+        } else {
+            self.code.clone()
+        };
+        let mut still_passing = e.still_passing.clone();
+        still_passing.extend(self.still_passing.iter().cloned());
+        RegressionProof {
+            code,
+            new_tests: e.new_tests + self.new_tests,
+            failed: e.failed + self.failed,
+            timed_out: e.timed_out + self.timed_out,
+            at_least_one: e.at_least_one || self.at_least_one || self.changed_existing,
+            changed_existing: e.changed_existing || self.changed_existing,
+            still_passing,
+            ..self
         }
     }
 
@@ -162,7 +234,18 @@ impl RegressionProof {
         match self.code.as_str() {
             PROVEN if self.at_least_one => "Tamma ran the test files the fix changed on the reviewed revision, where at least one test fails, and with the fix, where they pass.".into(),
             PROVEN => "Tamma ran the new tests on the reviewed revision, where they fail, and with the fix, where they pass.".into(),
-            PROVEN_BY_TIMEOUT => "Tamma ran the new tests on the reviewed revision, where they fail (one does not end within the time limit there, also when it runs alone), and with the fix, where they pass.".into(),
+            PROVEN_BY_TIMEOUT => {
+                let hangs = match self.timed_out {
+                    0 | 1 => "the run of one new test does not end".to_owned(),
+                    n => format!("the runs of {n} new tests do not end"),
+                };
+                let others = match (self.failed, self.at_least_one) {
+                    (0, _) => "",
+                    (_, false) => " The other new tests fail there.",
+                    (_, true) => " At least one other test fails there.",
+                };
+                format!("Tamma ran the new tests with the fix, where they pass, and on the reviewed revision, where {hangs} within the time limit, also when it runs alone.{others}")
+            }
             PASSES_ON_REVIEWED => format!("Not proven: {} of the {} new tests also pass on the reviewed revision, so they do not show the reported problem.", self.still_passing.len(), self.new_tests),
             NO_NEW_TESTS => "The fix added no test.".into(),
             code => format!("Not proven: Tamma could not show that the new or changed tests fail on the reviewed revision ({code})."),
@@ -352,7 +435,8 @@ fn elsewhere(
     whole: bool,
 ) -> BTreeSet<Title> {
     const MOST: usize = 200;
-    let other = |file: &str, path: &str| file != path && extension(file) == extension(path);
+    // Any source file: `a.test.ts` and `b.test.js` run together.
+    let other = |file: &str, path: &str| file != path && as_file(file).is_some();
     let mut found: BTreeSet<Title> = titles
         .iter()
         .filter(|(path, title)| {
@@ -408,6 +492,19 @@ fn one(declared: &str) -> trusted::Declared {
         d.names.insert(declared.to_owned());
     }
     d
+}
+
+/// Whether the result `s` has the title `declared`. A report numbers results of one file that
+/// share a name (`adds #2`).
+fn is_named(s: &Seen, declared: &str) -> bool {
+    let d = one(declared);
+    let numbered = || {
+        let (name, n) = s.name.rsplit_once(" #")?;
+        n.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| trusted::named_in(name, &d))
+    };
+    trusted::named_in(&s.name, &d) || numbered().unwrap_or(false)
 }
 
 /// One test a run gave a result for, with its file where the run says it.
@@ -612,13 +709,11 @@ fn fits_module(name: &str, path: &str) -> bool {
 
 /// What `run` says of the test `title` of the file `path`: only a result of that file, or one
 /// that can be no other file's. `elsewhere` holds the titles another file may declare too.
-fn verdict(run: &[Seen], title: &Title, elsewhere: &BTreeSet<Title>) -> Verdict {
+///
+/// With it, how many results that was read from: a parametrised test has one for each case.
+fn verdict(run: &[Seen], title: &Title, elsewhere: &BTreeSet<Title>) -> (Verdict, usize) {
     let (path, declared) = title;
-    let d = one(declared);
-    let named: Vec<&Seen> = run
-        .iter()
-        .filter(|s| trusted::named_in(&s.name, &d))
-        .collect();
+    let named: Vec<&Seen> = run.iter().filter(|s| is_named(s, declared)).collect();
     let mut ours: Vec<&Seen> = named
         .iter()
         .copied()
@@ -646,18 +741,19 @@ fn verdict(run: &[Seen], title: &Title, elsewhere: &BTreeSet<Title>) -> Verdict 
         } else if fits.len() == 1 && unsaid.len() > 1 {
             fits
         } else if unsaid.is_empty() {
-            return Verdict::Nothing;
+            return (Verdict::Nothing, 0);
         } else {
-            return Verdict::Ambiguous;
+            return (Verdict::Ambiguous, unsaid.len());
         };
     }
-    match ours.split_first() {
+    let said = match ours.split_first() {
         None => Verdict::Nothing,
         Some((first, more)) if more.iter().all(|s| s.result == first.result) => {
             Verdict::Was(first.result)
         }
         _ => Verdict::Ambiguous,
-    }
+    };
+    (said, ours.len())
 }
 
 /// The two runs and what they were of, for [`judge`].
@@ -676,7 +772,7 @@ struct Runs<'a> {
 }
 
 /// What the two runs show, and the one new test that may hang on the reviewed revision: only a
-/// run of that test alone can say so ([`judge_alone`]).
+/// run of that test alone can say so ([`alone_there`]).
 fn judge(runs: &Runs) -> (RegressionProof, Option<Title>) {
     let Runs {
         reviewed, titles, ..
@@ -703,8 +799,8 @@ fn judge(runs: &Runs) -> (RegressionProof, Option<Title>) {
                     .any(|f| f.name == s.name && f.file == s.file && f.result == Ended::Passed)
         });
         let by_title = titles.changed.iter().any(|t| {
-            verdict(&there, t, runs.elsewhere) == failed
-                && verdict(&with_fix, t, runs.elsewhere) == passed
+            verdict(&there, t, runs.elsewhere).0 == failed
+                && verdict(&with_fix, t, runs.elsewhere).0 == passed
         });
         let shown = (by_file || by_title) && !runs.left_out;
         let proof = RegressionProof {
@@ -718,30 +814,36 @@ fn judge(runs: &Runs) -> (RegressionProof, Option<Title>) {
             .into(),
             failed: u32::from(shown),
             at_least_one: shown,
+            changed_existing: true,
             ..Default::default()
         };
         return (proof, None);
     }
     let mut proof = RegressionProof {
         new_tests: count(titles.new.len()),
+        changed_existing: runs.tests.iter().any(TestFile::changes_what_was_there),
         ..Default::default()
     };
     let (mut unknown, mut ambiguous) = (0u32, false);
     let mut unended = Vec::new();
     for title in &titles.new {
-        let fixed = verdict(&with_fix, title, runs.elsewhere);
-        let was = verdict(&there, title, runs.elsewhere);
-        // A runner that names no test it ran: the changed files' whole run passed there.
+        let (fixed, cases) = verdict(&with_fix, title, runs.elsewhere);
+        let (was, cases_there) = verdict(&there, title, runs.elsewhere);
+        // A run that passed there and names no test, though it named this one with the fix: the
+        // changed files' whole run passed there.
         let whole_run_passed = runs.narrowed && reviewed.passed() && there.is_empty();
-        if was == passed || whole_run_passed {
-            proof.still_passing.push(title.1.clone());
-        } else if !with_fix.is_empty() && fixed != passed {
-            // It gave no pass with the fix (skipped, or never run): it shows nothing.
+        // Each case of a parametrised test must have its result: the ones a stopped run never
+        // reached may be the ones that pass.
+        let every_case = cases_there >= cases;
+        if fixed != passed {
+            // It gave no pass with the fix (skipped, never run, or not named): it shows nothing.
             unknown += 1;
             ambiguous |= fixed == Verdict::Ambiguous || was == Verdict::Ambiguous;
-        } else if was == failed {
+        } else if (was == passed && every_case) || whole_run_passed {
+            proof.still_passing.push(title.1.clone());
+        } else if was == failed && every_case {
             proof.failed += 1;
-        } else if reviewed.timed_out && was == Verdict::Nothing {
+        } else if reviewed.timed_out && was == Verdict::Nothing && cases == 1 {
             unended.push(title);
         } else {
             unknown += 1;
@@ -754,15 +856,12 @@ fn judge(runs: &Runs) -> (RegressionProof, Option<Title>) {
         PASSES_ON_REVIEWED
     } else if !unended.is_empty() {
         if let [title] = unended[..] {
-            let others = with_fix
-                .iter()
-                .filter(|s| !trusted::named_in(&s.name, &one(&title.1)));
+            let others = with_fix.iter().filter(|s| !is_named(s, &title.1));
             let clear = unknown == 0
                 && !runs.left_out
                 && !titles.unread
-                && !with_fix.is_empty()
                 && all_have_a_result(others, &there)
-                && !runs.tests.iter().any(TestFile::changes_what_was_there)
+                && !proof.changed_existing
                 // Near the limit with the fix as well, a run stopped there may only be slow.
                 && runs.fix_took.saturating_mul(2) <= runs.limit;
             alone = clear.then(|| title.clone());
@@ -809,7 +908,7 @@ fn all_have_a_result<'a>(tests: impl Iterator<Item = &'a Seen>, there: &[Seen]) 
 /// made: [`PROVEN_BY_TIMEOUT`] when it did not end there, [`PROVEN`] when it failed there, and
 /// `None` when it says nothing (it passed, or was not run).
 fn alone_there(there: &CommandOutcome, title: &Title) -> Option<&'static str> {
-    match verdict(&results(there), title, &BTreeSet::new()) {
+    match verdict(&results(there), title, &BTreeSet::new()).0 {
         Verdict::Nothing if there.timed_out => Some(PROVEN_BY_TIMEOUT),
         Verdict::Was(Ended::Failed) if !there.timed_out => Some(PROVEN),
         _ => None,
@@ -823,12 +922,11 @@ fn quick_alone(fix: &CommandOutcome, took: Duration, limit: Duration, title: &Ti
         .into_iter()
         .filter(|s| s.result != Ended::Skipped)
         .collect();
-    let d = one(&title.1);
     fix.passed()
-        && !ran.is_empty()
+        && ran.len() == 1
         && ran
             .iter()
-            .all(|s| s.result == Ended::Passed && trusted::named_in(&s.name, &d))
+            .all(|s| s.result == Ended::Passed && is_named(s, &title.1))
         && took.saturating_mul(4) <= limit
 }
 
@@ -950,19 +1048,9 @@ impl Bench<'_> {
     /// Puts the checkout back to its commit, removes what the last run left (ignored files
     /// included), and writes the fix or the reviewed work with the fix's tests.
     fn lay_out(&mut self, reviewed: bool) -> std::result::Result<(), Stopped> {
-        let failed = |e: tamma_git::GitError| Stopped::from((NOT_RESTORED, e.to_string()));
         std::thread::sleep(MTIME_STEP.saturating_sub(self.written.elapsed()));
-        self.git
-            .cmd(self.at)
-            .args(["reset", "--quiet", "--hard", self.base])
-            .run()
-            .map_err(failed)?;
-        let mut clean = vec!["clean".to_owned(), "-ffdxq".to_owned()];
-        for folder in &self.kept {
-            clean.push("-e".to_owned());
-            clean.push(folder.clone());
-        }
-        self.git.cmd(self.at).args(clean).run().map_err(failed)?;
+        make_afresh(self.git, self.at, self.base, &self.kept)
+            .map_err(|e| Stopped::from((NOT_RESTORED, e)))?;
         self.write(reviewed)
     }
 
@@ -977,6 +1065,61 @@ impl Bench<'_> {
         self.written = Instant::now();
         Ok(())
     }
+}
+
+/// Resets the scratch checkout `at` to `base` and removes all else but `kept`. The tests that ran
+/// there may have removed or replaced its `.git`, and git would then look for a repository in the
+/// folders above: before each of the two commands the checkout must be a repository of its own,
+/// and git is told not to look above it. Else nothing is done.
+fn make_afresh(
+    git: &tamma_git::Git,
+    at: &Path,
+    base: &str,
+    kept: &[String],
+) -> std::result::Result<(), String> {
+    let real = std::fs::canonicalize(at).map_err(|e| e.to_string())?;
+    let above = real.parent().ok_or("the checkout has no parent folder")?;
+    let run = |args: Vec<String>| {
+        git.cmd(&real)
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                tamma_core::paths::simplified(above)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .args(args)
+            .run()
+            .map_err(|e| e.to_string())
+    };
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    let own = || {
+        let same = |said: &str, want: &Path| {
+            let said = said.trim();
+            !said.is_empty() && std::fs::canonicalize(real.join(said)).is_ok_and(|p| p == want)
+        };
+        // A `.git` that is a link or a file, or that names another common folder or work tree,
+        // leads to another repository.
+        let git_dir = real.join(".git");
+        for (asked, want) in [
+            ("--show-toplevel", &real),
+            ("--absolute-git-dir", &git_dir),
+            ("--git-common-dir", &git_dir),
+        ] {
+            if !same(&run(words(&["rev-parse", asked]))?.text(), want) {
+                return Err("the scratch checkout is no longer a repository of its own".to_owned());
+            }
+        }
+        Ok(())
+    };
+    own()?;
+    run(words(&["reset", "--quiet", "--hard", base]))?;
+    let mut clean = words(&["clean", "-ffdxq"]);
+    for folder in kept {
+        clean.extend(["-e".to_owned(), folder.clone()]);
+    }
+    own()?;
+    run(clean)?;
+    Ok(())
 }
 
 /// `rel` as a pattern of git's that matches that folder alone.
@@ -1035,12 +1178,16 @@ impl Workflows {
         facts: &Facts,
         guards: &BTreeSet<String>,
     ) -> Result<RegressionProof> {
-        // The tree the step's own test run was recorded for: an earlier proof of it stands.
+        // The tree the step's own test run was recorded for, and its command: an earlier proof of
+        // both stands.
         let tree = facts
             .cached_test_run
             .as_ref()
             .filter(|c| Some(&c.command) == facts.test_command.as_ref())
-            .map(|c| c.worktree_sha256.clone());
+            .map(|c| {
+                let both = json!([c.worktree_sha256, c.command]).to_string();
+                hex::encode(Sha256::digest(both.as_bytes()))
+            });
         if let Some(done) = facts
             .regression_proof
             .as_ref()
@@ -1187,9 +1334,7 @@ impl Workflows {
                 left_out: split.left_out,
             });
             let alone = hangs.and_then(|title| {
-                let full = results(&fix)
-                    .into_iter()
-                    .find(|s| trusted::named_in(&s.name, &one(&title.1)))?;
+                let full = results(&fix).into_iter().find(|s| is_named(s, &title.1))?;
                 let run = runner_report::only_test(at, &cmd, &title.0, &full.name, &title.1)?;
                 Some((title, run))
             });
@@ -1252,7 +1397,7 @@ impl Workflows {
                 crate::machine::HeavyStep::Check("tests"),
                 || {
                     let started = Instant::now();
-                    let out = runner_report::run_with_report_cancellable(
+                    let out = runner_report::run_with_report_within(
                         self.cfg.ports.runner.as_ref(),
                         at,
                         cmd,
@@ -1473,7 +1618,7 @@ mod tests {
         );
         let zero: Title = ("tests/a.test.js".into(), "keeps".into());
         let run = printed("✔ keeps zero (1.2ms)\n");
-        assert_eq!(verdict(&run, &zero, &BTreeSet::new()), Verdict::Nothing);
+        assert_eq!(verdict(&run, &zero, &BTreeSet::new()).0, Verdict::Nothing);
     }
 
     #[test]
@@ -1516,6 +1661,217 @@ mod tests {
         ))
         .sentence()
         .contains("at least one"));
+    }
+
+    /// The cases of a parametrised test that a stopped run never reached may be the ones that
+    /// pass: whichever way it stopped, the test is not proven by the first one.
+    #[test]
+    fn a_parametrised_test_is_proven_only_when_every_case_has_a_result() {
+        let new =
+            "@pytest.mark.parametrize('n', [1, 2, 3])\ndef test_half(n):\n    assert half(n)\n";
+        let run = |code: Option<i32>, cases: &[(u32, bool)]| -> CommandOutcome {
+            let rows: String = cases
+                .iter()
+                .map(|(n, ok)| {
+                    let body = if *ok { "" } else { "<failure message=\"x\"/>" };
+                    format!("<testcase classname=\"tests.test_a\" name=\"test_half[{n}]\" file=\"tests/test_a.py\">{body}</testcase>")
+                })
+                .collect();
+            let report = runner_report::parse_junit(
+                runner_report::Runner::Pytest,
+                &[format!(
+                    "<testsuites><testsuite name=\"pytest\">{rows}</testsuite></testsuites>"
+                )],
+                None,
+            );
+            CommandOutcome {
+                report: report.map(std::sync::Arc::new),
+                ..out(code, "")
+            }
+        };
+        let c = Case {
+            fix: run(Some(0), &[(1, true), (2, true), (3, true)]),
+            ..case(&[("tests/test_a.py", "", new)], "")
+        };
+        // Stopped at the limit, and by `pytest -x`.
+        for code in [None, Some(1)] {
+            let (p, alone) = c.judge(&run(code, &[(1, false)]));
+            assert!(!p.is_proven() && alone.is_none(), "{code:?} {p:?}");
+            assert_eq!(p.failed, 0);
+        }
+        // Stopped with only a passing case: not sent back either.
+        let p = c.judge(&run(None, &[(1, true)])).0;
+        assert!(p.still_passing.is_empty() && !p.is_proven(), "{p:?}");
+        // None had a result: which one hangs is not known.
+        assert_eq!(c.judge(&out(None, "")).1, None);
+
+        let p = c
+            .judge(&run(Some(1), &[(1, false), (2, false), (3, false)]))
+            .0;
+        assert_eq!((p.code.as_str(), p.failed), (PROVEN, 1));
+        // Cases that pass there as well make the test neither proven nor one to send back.
+        let p = c
+            .judge(&run(Some(1), &[(1, false), (2, true), (3, true)]))
+            .0;
+        assert_eq!(p.code, TESTS_AMBIGUOUS);
+    }
+
+    /// `passWithNoTests`: a run that ran nothing says nothing of the new tests.
+    #[test]
+    fn a_run_that_ran_nothing_sends_nothing_back() {
+        let nothing = out(Some(0), "No tests found, exiting with code 0\n");
+        let c = Case {
+            narrowed: true,
+            fix: nothing.clone(),
+            ..two_new()
+        };
+        let p = c.judge(&nothing).0;
+        assert_eq!(p.code, TESTS_NOT_NAMED, "{p:?}");
+        assert!(p.still_passing.is_empty());
+    }
+
+    /// Another language's file of the same runner counts as another file.
+    #[test]
+    fn a_same_named_test_is_looked_for_in_every_source_file() {
+        let git = tamma_git::Git::system().unwrap();
+        let t: Title = ("src/a.test.ts".into(), "sorts".into());
+        let among = [("src/b.test.js", "it('sorts', () => {});")];
+        let at = Path::new(".");
+        let found = |among: &[(&str, &str)]| {
+            elsewhere(&git, at, std::slice::from_ref(&t), among, false).len()
+        };
+        assert_eq!(found(&among), 1);
+        assert_eq!(found(&[("README.md", "it sorts")]), 0);
+        assert_eq!(found(&[("src/a.test.ts", "it('sorts')")]), 0);
+    }
+
+    fn git_out(git: &tamma_git::Git, at: &Path, args: &[&str]) -> String {
+        let out = git.cmd(at).args(args.iter().copied()).run().unwrap();
+        out.text().trim().to_owned()
+    }
+
+    /// Tests may remove or replace the checkout's `.git`: the repository around it, or one it
+    /// points to, is never reset or cleaned.
+    #[test]
+    fn a_checkout_that_lost_its_repository_is_never_reset() {
+        let git = tamma_git::Git::system().unwrap();
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path();
+        git_out(&git, root, &["init", "-q"]);
+        std::fs::write(root.join("mine.txt"), "committed").unwrap();
+        git_out(&git, root, &["add", "-A"]);
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "one",
+            "--no-verify",
+        ];
+        git_out(&git, root, &commit);
+        let at = root.join("scratch");
+        let target = at.to_string_lossy().into_owned();
+        git_out(&git, root, &["clone", "-q", "--shared", ".", &target]);
+        let base = git_out(&git, root, &["rev-parse", "HEAD"]);
+        // The person's own work, uncommitted.
+        std::fs::write(root.join("mine.txt"), "changed").unwrap();
+        std::fs::write(root.join("new.txt"), "new").unwrap();
+        let untouched = |why: &str| {
+            let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+            assert_eq!(
+                (read("mine.txt"), read("new.txt")),
+                ("changed".into(), "new".into()),
+                "{why}"
+            );
+            assert_eq!(git_out(&git, root, &["rev-parse", "HEAD"]), base, "{why}");
+        };
+
+        // Its own repository: put back, and cleaned of all but what is kept.
+        for (p, text) in [
+            ("mine.txt", "x"),
+            ("left.txt", "x"),
+            ("dep/node_modules/i.js", "x"),
+        ] {
+            let p = at.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        make_afresh(&git, &at, &base, &["/dep/node_modules".into()]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(at.join("mine.txt")).unwrap(),
+            "committed"
+        );
+        assert!(!at.join("left.txt").exists() && at.join("dep/node_modules/i.js").exists());
+        untouched("a normal reset");
+
+        std::fs::rename(at.join(".git"), outer.path().join("gone")).unwrap();
+        std::fs::write(at.join("left.txt"), "x").unwrap();
+        assert!(make_afresh(&git, &at, &base, &[]).is_err());
+        untouched("no .git");
+        assert!(at.join("left.txt").exists(), "nothing was done");
+
+        let link = format!("gitdir: {}", root.join(".git").to_string_lossy());
+        std::fs::write(at.join(".git"), link).unwrap();
+        assert!(make_afresh(&git, &at, &base, &[]).is_err());
+        untouched("a .git file that names the outer repository");
+
+        std::fs::remove_file(at.join(".git")).unwrap();
+        std::fs::rename(outer.path().join("gone"), at.join(".git")).unwrap();
+        git_out(
+            &git,
+            &at,
+            &["config", "core.worktree", &root.to_string_lossy()],
+        );
+        assert!(make_afresh(&git, &at, &base, &[]).is_err());
+        untouched("a work tree elsewhere");
+    }
+
+    #[test]
+    fn two_rounds_are_proven_only_when_both_are() {
+        let p = |code: &str, new_tests: u32| RegressionProof {
+            new_tests,
+            failed: u32::from(code == PROVEN) * new_tests,
+            ..RegressionProof::not_proven(code)
+        };
+        let both = |last: RegressionProof, first: &str| last.after(Some(&p(first, 1)));
+        let all = both(p(PROVEN, 2), PROVEN);
+        assert_eq!(
+            (all.code.as_str(), all.new_tests, all.failed),
+            (PROVEN, 3, 3)
+        );
+        assert!(!all.at_least_one);
+        // The later round changed a test the earlier one had proven.
+        let changed = RegressionProof {
+            changed_existing: true,
+            ..p(PROVEN, 1)
+        };
+        assert!(both(changed, PROVEN).at_least_one);
+        // No test changed since, so the earlier round's still hold.
+        assert_eq!(both(p(NO_NEW_TESTS, 0), PROVEN).code, PROVEN);
+        assert_eq!(both(p(PROVEN, 1), NO_NEW_TESTS).code, PROVEN);
+        assert_eq!(
+            both(p(PROVEN, 1), PROVEN_BY_TIMEOUT).code,
+            PROVEN_BY_TIMEOUT
+        );
+        assert_eq!(both(p(PROVEN, 1), FIX_RUN_FAILED).code, FIX_RUN_FAILED);
+        assert_eq!(both(p(PARTLY_PROVEN, 1), PROVEN).code, PARTLY_PROVEN);
+    }
+
+    #[test]
+    fn a_run_that_does_not_end_is_never_said_to_be_a_failing_test() {
+        let p = RegressionProof {
+            timed_out: 1,
+            new_tests: 1,
+            ..RegressionProof::not_proven(PROVEN_BY_TIMEOUT)
+        };
+        let said = p.sentence();
+        assert!(
+            said.contains("the run of one new test does not end within the time limit")
+                && !said.contains("fail"),
+            "{said}"
+        );
     }
 
     /// A test of the same name in another file is never the new one's result.
@@ -1583,7 +1939,7 @@ mod tests {
         ];
         let halves = |path: &str| {
             let t: Title = (path.into(), "halves".into());
-            verdict(&run, &t, &BTreeSet::from([t.clone()]))
+            verdict(&run, &t, &BTreeSet::from([t.clone()])).0
         };
         assert_eq!(halves("crates/x/src/a/b.rs"), Verdict::Was(Ended::Failed));
         assert_eq!(halves("crates/x/src/c/mod.rs"), Verdict::Was(Ended::Passed));

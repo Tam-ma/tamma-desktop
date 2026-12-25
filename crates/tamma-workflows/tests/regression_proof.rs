@@ -625,3 +625,61 @@ fn a_test_that_fails_for_what_the_checkout_lacks_is_not_proven() {
     let (_wf, view) = f.run(Some(NODE));
     assert_eq!(seen(&view)["code"], proof::FIX_RUN_FAILED, "{view}");
 }
+
+/// A self-review that sends the fix back starts a new round. Its test is for a bug the first
+/// fix brought in, which the code the first review saw did not have.
+#[test]
+fn a_round_after_a_self_review_is_judged_against_the_work_that_was_reviewed() {
+    let f = fx();
+    let broken = "exports.half = (n) => Math.floor(n / 2);\nexports.double = (n) => n * 3;\n";
+    f.fix(
+        coding::GREEN,
+        &[
+            ("src/math.js", broken),
+            ("tests/math.test.js", &with_old(FAILS_THERE)),
+        ],
+    );
+    let both = with_old(&format!("{FAILS_THERE}{PASSES_THERE}"));
+    f.fix(
+        coding::GREEN,
+        &[("src/math.js", FIXED), ("tests/math.test.js", &both)],
+    );
+    for stage in [
+        coding::REFACTOR,
+        coding::VERIFY,
+        coding::REFACTOR,
+        coding::VERIFY,
+    ] {
+        f.fix(stage, &[]);
+    }
+    let checks: Vec<Value> = coding::required_checks(coding::SELF_REVIEW)
+        .iter()
+        .map(|id| json!({"id": id, "status": "done", "evidence": "read"}))
+        .collect();
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "checks": checks, "review_approved": false,
+            "review_issues": [{"id": "double", "severity": "major", "category": "acceptance",
+                "summary": "double() triples"}]}),
+    );
+    f.fix(coding::SELF_REVIEW, &[]);
+    let (_wf, view) = f.run_as(Some(NODE), false);
+    let seen = seen(&view);
+    assert_eq!(seen["code"], proof::PROVEN, "{view}");
+    assert_eq!(seen["newTests"], 2, "both rounds' tests");
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .count();
+    assert_eq!(greens, 2, "the second test is not sent back");
+    let codes: Vec<Value> =
+        f.h.events_of("DEVRUN.TESTS.MEASURED")
+            .iter()
+            .filter(|e| e["measuredStage"] == coding::GREEN)
+            .map(|e| e["regressionProof"]["newTests"].clone())
+            .collect();
+    assert_eq!(codes, [json!(1), json!(1)], "each round has its own");
+}
