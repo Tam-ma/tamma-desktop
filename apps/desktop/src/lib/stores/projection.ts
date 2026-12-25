@@ -1526,7 +1526,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const dryRun = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && p["dryRun"] === true;
       // A start that ran without a card replaces any card still waiting in that project.
       const startRan = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && !proposalId && !dryRun;
-      if (((pending && proposalId) || startRan) && state.threads[projectId]) {
+      // What Tamma starts or proposes by itself after a failure leaves a waiting card as it is.
+      if (((pending && proposalId) || startRan) && p["keepsCards"] !== true && state.threads[projectId]) {
         for (const existing of state.threads[projectId]) {
           if (existing.kind === "activity" && existing.proposalId && existing.proposalId !== proposalId) {
             existing.proposalId = null;

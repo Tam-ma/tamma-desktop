@@ -96,6 +96,18 @@ it("keeps one actionable start proposal when a newer permission request supersed
   ]);
 });
 
+it("keeps a waiting start card when Tamma proposes or starts other work by itself", () => {
+  const { state, append } = replay();
+  append("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "docs", proposalId: "first" });
+  append("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "docs", proposalId: "second", keepsCards: true });
+  append("ORC.TOOL.COMPLETED", { projectId: "docs", tool: "workflow.start", workflowId: "wf-3", keepsCards: true });
+  const cards = state.threads["docs"]!.filter((i) => i.kind === "activity" && i.proposalId);
+  expect(cards).toMatchObject([
+    { id: "first", proposalId: "first", label: "Ready to start" },
+    { id: "second", proposalId: "second", label: "Ready to start" },
+  ]);
+});
+
 it("bounds switch history across redelivery and switches involving accounts absent from the snapshot", () => {
   const { state, append } = replay();
   for (let n = 1; n <= 201; n++) {
