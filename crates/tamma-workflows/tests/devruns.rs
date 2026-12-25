@@ -4279,7 +4279,7 @@ fn a_step_with_no_account_left_holds_until_the_person_runs_it_again() {
     ];
     let error = tamma_workflows::ports::PortError::no_account(&accounts);
     let message = tamma_workflows::ports::without_accounts(&error.message).to_owned();
-    assert!(message.contains("Claude Code"), "{message}");
+    assert!(message.contains("Claude Code"));
     holds_with(tamma_workflows::ports::NO_ACCOUNT, &message, error);
 }
 
