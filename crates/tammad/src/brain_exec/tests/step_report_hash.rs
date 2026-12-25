@@ -118,6 +118,17 @@ fn sha256(text: &str) -> String {
     tamma_brain_client::device::sha256_hex(text.as_bytes())
 }
 
+/// The hash the receipt carries for `proposal`: 64 hex digits, never `text`'s own hash.
+fn sent_for(receipt: &Value, text: &str) -> String {
+    let sent = receipt["hashes"]["proposal"].as_str().unwrap().to_owned();
+    assert!(
+        tamma_brain_client::protocol::is_valid_sha256_hex(&sent),
+        "{receipt}"
+    );
+    assert_ne!(sent, sha256(text), "{receipt}");
+    sent
+}
+
 /// The open wait, once the run reaches it.
 async fn open_wait(w: &World) -> Value {
     for _ in 0..400 {
@@ -205,14 +216,12 @@ async fn a_step_reports_declared_values_locks_its_saved_output_and_the_gate_and_
         json!({"kind": "bug", "edits": 3, "risky": true}),
         "{receipts:?}"
     );
-    assert_eq!(
-        receipts[0]["hashes"],
-        json!({"proposal": sha256(&repaired)}),
-        "the lock is the app's hash of the saved output: {receipts:?}"
-    );
+    let locked = sent_for(&receipts[0], &repaired);
+    assert_ne!(locked, MODEL_HASH, "never one the reply gives");
     assert_eq!(
         receipts[1]["hashes"],
-        json!({"proposal": sha256(&repaired)})
+        json!({"proposal": locked}),
+        "the same output has the same hash in the run"
     );
     assert!(receipts[1].get("report").is_none(), "{receipts:?}");
 
@@ -278,10 +287,9 @@ async fn a_match_step_whose_locked_output_changed_fires_hash_changed_and_never_r
 
     let receipts = w.mock.receipts();
     assert_eq!(receipts.len(), 2, "{receipts:?}");
-    assert_eq!(receipts[0]["hashes"], json!({"proposal": sha256(&drafted)}));
-    assert_eq!(
-        receipts[1]["hashes"],
-        json!({"proposal": sha256("changed after the lock")}),
+    assert_ne!(
+        sent_for(&receipts[1], "changed after the lock"),
+        sent_for(&receipts[0], &drafted),
         "the match reports the hash recomputed just before the step: {receipts:?}"
     );
     assert_eq!(
@@ -508,9 +516,9 @@ async fn a_lock_outlives_its_driver_and_a_new_driver_runs_the_matching_step() {
     assert_eq!(receipts.len(), 2, "{receipts:?}");
     assert_eq!(receipts[1]["status"], "succeeded", "{receipts:?}");
     assert_eq!(
-        receipts[1]["hashes"],
-        json!({"proposal": sha256(&drafted)}),
-        "{receipts:?}"
+        sent_for(&receipts[1], &drafted),
+        sent_for(&receipts[0], &drafted),
+        "the key outlives the driver too: {receipts:?}"
     );
     let turns = w.account.requests();
     assert_eq!(turns.len(), 2, "draft, then apply on the new driver");
@@ -521,23 +529,24 @@ async fn a_lock_outlives_its_driver_and_a_new_driver_runs_the_matching_step() {
 async fn a_lock_outlives_its_driver_and_changed_output_still_fires_hash_changed() {
     let w = world().await;
     let wf = w.wf.clone();
-    let (outcome, receipts, _) = approve_after_a_restart(&w, "acme/ledger#27", |run_id, row| {
-        wf.keep_cloud_output(
-            row,
-            run_id,
-            "planner",
-            "draft",
-            1,
-            "changed while it waited",
-        )
-        .unwrap();
-    })
-    .await;
+    let (outcome, receipts, drafted) =
+        approve_after_a_restart(&w, "acme/ledger#27", |run_id, row| {
+            wf.keep_cloud_output(
+                row,
+                run_id,
+                "planner",
+                "draft",
+                1,
+                "changed while it waited",
+            )
+            .unwrap();
+        })
+        .await;
     assert_eq!(outcome.status(), "escalated", "{outcome:?} {receipts:?}");
     assert_eq!(receipts.len(), 2, "{receipts:?}");
-    assert_eq!(
-        receipts[1]["hashes"],
-        json!({"proposal": sha256("changed while it waited")}),
+    assert_ne!(
+        sent_for(&receipts[1], "changed while it waited"),
+        sent_for(&receipts[0], &drafted),
         "{receipts:?}"
     );
     assert_eq!(w.account.requests().len(), 1, "apply never ran");
@@ -709,18 +718,20 @@ fn has_canary(bytes: &[u8]) -> bool {
     String::from_utf8_lossy(bytes).contains(LOCAL_CANARY)
 }
 
-/// Every row of the run store as text, but for the two places that keep a step's output: the
-/// saved outputs and the work item's own row.
+/// Every row of the run store as text, but for the one place that keeps a step's output: the
+/// saved outputs.
 fn stored_elsewhere(w: &World) -> String {
     let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
     let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name <> 'workflows'")
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert!(tables.iter().any(|t| t == "outbox"), "{tables:?}");
+    for table in ["outbox", "workflows", "orc_messages"] {
+        assert!(tables.iter().any(|t| t == table), "{tables:?}");
+    }
     let mut text = String::new();
     for table in tables {
         let only = if table == "receipts" {
@@ -989,6 +1000,93 @@ async fn no_log_line_or_event_has_a_local_value() {
         "the log was read"
     );
     assert!(!has_canary(&log), "no log line has a local value");
+}
+
+/// A run that ends on a local step says so in the chat, and nothing it stores or announces there
+/// has the text: not the last result, the plan's tasks or a review's findings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_step_that_ends_the_run_shows_no_text_of_it() {
+    let text = json!({"max_items": 3, "max_chars": 200});
+    let mut review = step(
+        "judge",
+        Role::Reviewer,
+        Some(json!({"local": {"issues": {"max_items": 3}}})),
+        None,
+    );
+    review.review_vote = Some(true);
+    for (reference, last, given) in [
+        (
+            "acme/ledger#41",
+            step(
+                "plan",
+                Role::Planner,
+                Some(json!({"local": {"tasks": text}})),
+                None,
+            ),
+            json!({"tasks": [LOCAL_CANARY]}),
+        ),
+        (
+            "acme/ledger#42",
+            review,
+            json!({"verdict": "approve",
+                   "issues": [{"severity": "minor", "description": LOCAL_CANARY}]}),
+        ),
+    ] {
+        let w = world().await;
+        w.mock
+            .set_catalog_flow(FLOW, vec![CatalogStage::Step(Box::new(last))]);
+        w.account.next_turn_from(move |_| reply(given.to_string()));
+        let exec = w.executor(reference);
+        let work = exec.workflow.clone().unwrap().workflow_id;
+        let result = w.svc.run_from_chat(start_params(), exec).await.unwrap();
+        assert_eq!(result["status"], "completed", "{result}");
+        let run_id = result["run_id"].as_str().unwrap();
+        w.wf.finish_cloud_workflow_run(&work, FLOW, run_id, "completed")
+            .unwrap();
+        let stored = stored_elsewhere(&w);
+        assert!(!stored.contains(LOCAL_CANARY), "{reference}");
+        assert!(
+            stored.contains("stays with this work on the computer that ran it"),
+            "the person is told where the output is"
+        );
+        let wire = serde_json::to_string(&w.mock.request_bodies()).unwrap();
+        assert!(!wire.contains(LOCAL_CANARY));
+    }
+}
+
+/// A reply over its cap whose repair turn fails leaves nothing behind: not the saved output, not
+/// the run's last result, not the file of a result too large for the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_repair_turn_leaves_no_copy_of_the_reply() {
+    let w = world().await;
+    let exec = w.executor("acme/ledger#43");
+    let work = exec.workflow.clone().unwrap().workflow_id;
+    w.mock.set_catalog_flow(FLOW, change_then_tell(5));
+    let big = json!({"status": "done", "summary": "Changed", "for_approval": LOCAL_CANARY,
+                     "data": {"rest": "x".repeat(150 * 1024)}});
+    let scratch = w.wf.run_scratch_dir(&work).unwrap().join("steps/change/1");
+    let file = scratch.join("result.json");
+    w.account.next_turn_from(move |_| reply(big.to_string()));
+    w.account
+        .fail_next_turn(tamma_providers::driver::ProviderError::unsupported("no"));
+    let result = w.svc.run_from_chat(start_params(), exec).await.unwrap();
+    assert_ne!(result["status"], "completed", "{result}");
+    assert_eq!(w.account.requests().len(), 2, "the turn and its repair");
+    assert!(w.wf.cloud_outputs(&work).unwrap().is_empty());
+    assert!(!file.exists());
+    assert!(!stored_elsewhere(&w).contains(LOCAL_CANARY));
+}
+
+/// A flow whose declaration cannot work is at fault, and the person reads that in the chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_declaration_is_told_as_the_flows_fault() {
+    let w = world().await;
+    let (_, receipts, turns) = run_with(&w, "acme/ledger#44", change_then_tell(0), vec![]).await;
+    assert!(turns.is_empty());
+    assert_eq!(receipts[0]["notes"], "output_invalid", "{receipts:?}");
+    let stored = stored_elsewhere(&w);
+    assert!(stored.contains("mistake in the workflow"), "{stored}");
+    assert!(stored.contains("\u{201c}for_approval\u{201d}"), "{stored}");
 }
 
 /// The driver's limits are this app's own: what the store keeps, and the names a saved result has.

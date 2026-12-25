@@ -470,7 +470,9 @@ async fn structured_binds_verifies_cell_sha256_and_for_each_targets_reads_untrun
     let mut matching_wait = make_wait(HumanWaitKind::PlanDecision, "confirm", None, None);
     matching_wait.binds = Some(tamma_brain_client::protocol::WaitBinds::Structured {
         name: "draft".into(),
-        sha256: draft_sha.clone(),
+        sha256: wf
+            .sent_hash(&wf_row.workflow_id, "run-struct-bind", &draft_sha)
+            .unwrap(),
     });
     let ev_ok = exec
         .wait_plan_evidence("run-struct-bind", &matching_wait)

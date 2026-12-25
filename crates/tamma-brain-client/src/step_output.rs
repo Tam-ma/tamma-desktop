@@ -20,8 +20,9 @@
 //!   the value.
 //! - A field cannot have a name the saved result has for itself ([`RESERVED_FIELDS`]), be both
 //!   reported and local, or be larger than what is kept of a step: such a step does not run.
-//! - A hash is the SHA-256 (lowercase hex) of the step's saved output, computed here, never
-//!   read from the reply.
+//! - A hash is of the step's saved output, computed here, never read from the reply. What leaves
+//!   this computer is that SHA-256 under a random key of the run ([`output_hash`]): 64 lowercase
+//!   hex digits, equal for equal text within the run. The cell only compares them.
 
 use std::collections::BTreeMap;
 
@@ -82,27 +83,36 @@ pub struct LocalCaps {
 }
 
 impl LocalCaps {
-    fn parse(spec: &Value) -> Result<Self, Malformed> {
+    /// `Err` says what is wrong with the caps, for [`Refused`].
+    fn parse(spec: &Value) -> Result<Self, &'static str> {
         let spec = spec
             .as_object()
             .filter(|o| !o.is_empty())
-            .ok_or(Malformed)?;
+            .ok_or("it has no caps")?;
         let mut caps = LocalCaps {
             max_items: None,
             max_chars: None,
         };
         for (name, value) in spec {
-            let (cap, most) = match name.as_str() {
-                "max_items" => (&mut caps.max_items, MAX_LOCAL_ITEMS),
-                "max_chars" => (&mut caps.max_chars, MAX_LOCAL_CHARS),
-                _ => return Err(Malformed),
+            let (cap, most, wrong) = match name.as_str() {
+                "max_items" => (
+                    &mut caps.max_items,
+                    MAX_LOCAL_ITEMS,
+                    "its max_items is not a whole number from 1 to 100",
+                ),
+                "max_chars" => (
+                    &mut caps.max_chars,
+                    MAX_LOCAL_CHARS,
+                    "its max_chars is not a whole number from 1 to 10,000",
+                ),
+                _ => return Err("it has a cap this app does not know"),
             };
             *cap = Some(
                 value
                     .as_u64()
                     .filter(|n| (1..=most).contains(n))
                     .and_then(|n| usize::try_from(n).ok())
-                    .ok_or(Malformed)?,
+                    .ok_or(wrong)?,
             );
         }
         Ok(caps)
@@ -183,8 +193,8 @@ pub struct OutputContract {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
 
-/// An output declaration that cannot be used, for this computer's log: the reason, and the field
-/// (an id from the flow) when one is to blame.
+/// An output declaration that cannot be used, for this computer's log and the person: the reason,
+/// and the field (an id from the flow) when one is to blame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub field: Option<String>,
@@ -337,7 +347,15 @@ impl OutputContract {
         None
     }
 
-    fn parse(directive: &StepDirective) -> Result<Option<Self>, Malformed> {
+    fn parse(directive: &StepDirective) -> Result<Option<Self>, Refused> {
+        let of = |field: &str, reason| Refused {
+            field: Some(field.to_owned()),
+            reason,
+        };
+        let bad_name = Refused {
+            field: None,
+            reason: "a field has a name that is not allowed",
+        };
         let Some(output) = &directive.output else {
             return Ok(None);
         };
@@ -355,22 +373,28 @@ impl OutputContract {
             .flatten()
             .map(|(name, spec)| {
                 if !is_id(name) {
-                    return Err(Malformed);
+                    return Err(bad_name.clone());
                 }
-                Ok((name.clone(), LocalCaps::parse(spec)?))
+                let caps = LocalCaps::parse(spec).map_err(|why| of(name, why))?;
+                Ok((name.clone(), caps))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if local.len() > MAX_LOCAL_FIELDS {
-            return Err(Malformed);
+            return Err(Refused {
+                field: None,
+                reason: "it has more than 16 local fields",
+            });
         }
         let fields = declared("report")?
             .into_iter()
             .flatten()
             .map(|(name, spec)| {
                 if !is_id(name) {
-                    return Err(Malformed);
+                    return Err(bad_name.clone());
                 }
-                Ok((name.clone(), FieldType::parse(spec)?))
+                let t = FieldType::parse(spec)
+                    .map_err(|_| of(name, "its type is not one this app knows"))?;
+                Ok((name.clone(), t))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let result_from = match output.get("result_from") {
@@ -382,7 +406,7 @@ impl OutputContract {
             {
                 Some(from.clone())
             }
-            Some(_) => return Err(Malformed),
+            Some(_) => return Err(Malformed.into()),
         };
         let repair_turns = match output.get("repair_turns") {
             None => DEFAULT_REPAIR_TURNS,
@@ -571,6 +595,18 @@ pub fn declared_summary_is_empty(directive: &StepDirective, reply: &str) -> bool
             .is_some_and(|r| r[SUMMARY].as_str().is_some_and(|s| s.trim().is_empty()))
 }
 
+/// `reply` without the fields its step declares `local`: what may be shown or noted outside the
+/// saved output. `None` when the step declares none. Empty when the reply is no JSON object, as
+/// then nothing tells the local text apart.
+pub fn without_local(directive: &StepDirective, reply: &str) -> Option<String> {
+    let local = directive.output.as_ref()?.get("local")?.as_object()?;
+    let Some(Value::Object(mut fields)) = crate::fill::parse_stage_json(reply) else {
+        return Some(String::new());
+    };
+    fields.retain(|name, _| !local.contains_key(name));
+    Some(Value::Object(fields).to_string())
+}
+
 /// The note a repair turn's brief gets: what was wrong with the reply. The turn corrects the
 /// reply only; what the step did stays done and is not done again.
 pub fn repair_note(problems: &[String]) -> String {
@@ -633,7 +669,9 @@ impl HashRule {
     }
 }
 
-/// The app's own hash of a step's saved output.
+/// The app's own hash of a step's saved output. It stays on this computer: a short text can be
+/// found by trying texts against it. What a receipt carries is
+/// [`crate::ExactCallExecutor::sent_hash`] of it.
 pub fn output_hash(saved: &str) -> String {
     crate::device::sha256_hex(saved.as_bytes())
 }
@@ -714,6 +752,38 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_declaration_names_its_field_and_what_is_wrong() {
+        let refused = |output: Value| {
+            let why = OutputContract::read(&directive(Some(output), None)).unwrap_err();
+            (why.field, why.reason)
+        };
+        for (caps, reason) in [
+            (json!({"max_chars": 0}), "max_chars"),
+            (json!({"max_items": 101}), "max_items"),
+            (json!({}), "no caps"),
+            (json!({"most": 3}), "does not know"),
+        ] {
+            let (field, why) = refused(json!({"local": {"note": caps}}));
+            assert_eq!(field.as_deref(), Some("note"));
+            assert!(why.contains(reason), "{why}");
+        }
+        let (field, _) = refused(json!({"report": {"size": {"text": true}}}));
+        assert_eq!(field.as_deref(), Some("size"));
+        // A name that is no id is not repeated.
+        let (field, _) = refused(json!({"local": {"Not an id": {"max_chars": 3}}}));
+        assert_eq!(field, None);
+    }
+
+    #[test]
+    fn a_reply_without_its_local_fields_has_the_others_only() {
+        let d = directive(Some(json!({"local": {"note": {"max_chars": 9}}})), None);
+        let reply = "Done.\n```json\n{\"note\": \"secret\", \"tasks\": [\"a\"]}\n```";
+        assert_eq!(without_local(&d, reply).unwrap(), r#"{"tasks":["a"]}"#);
+        assert_eq!(without_local(&d, "secret, no JSON").unwrap(), "");
+        assert_eq!(without_local(&directive(None, None), reply), None);
     }
 
     #[test]

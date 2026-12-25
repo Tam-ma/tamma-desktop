@@ -88,8 +88,9 @@ pub struct StepResult {
     /// untruncated to `<scratch_dir>/steps/<stage_id>/<attempt>/result.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_json_path: Option<String>,
-    /// The reply's other top-level fields, as it gave them: a flow declares its own
-    /// (`output.report`, `output.local`), and later steps read them from the saved result.
+    /// The reply's other top-level fields, as it gave them, for a step whose flow declares fields
+    /// of its own ([`MaterializeContext::keep_extra`]): later steps read them from the saved
+    /// result.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -169,6 +170,9 @@ impl StepResult {
         let full = serde_json::to_string(self)
             .map_err(|e| StepResultError::Io(format!("serialize step result: {e}")))?;
         if full.len() <= MAX_INLINE_JSON_BYTES {
+            // A corrected reply replaces the earlier one, and its file with it.
+            remove_full_json(scratch_dir, stage_id, attempt)
+                .map_err(|e| StepResultError::Io(format!("remove result.json: {e}")))?;
             return Ok(full);
         }
         let dir = step_artifact_dir(scratch_dir, stage_id, attempt)?;
@@ -296,6 +300,9 @@ pub struct MaterializeContext<'a> {
     pub worktree: Option<&'a Path>,
     pub stage_id: &'a str,
     pub attempt: u32,
+    /// Whether the step's flow declares fields of its own (`output.report`, `output.local`): the
+    /// saved result then keeps the reply's other top-level fields too.
+    pub keep_extra: bool,
 }
 
 /// Extracts the JSON object from `raw`, tolerating prose before/after a fenced JSON block or a
@@ -564,7 +571,7 @@ pub fn parse_and_materialize(
 
     let extra = obj
         .iter()
-        .filter(|(name, _)| !OWN_FIELDS.contains(&name.as_str()))
+        .filter(|(name, _)| ctx.keep_extra && !OWN_FIELDS.contains(&name.as_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
 
@@ -576,6 +583,21 @@ pub fn parse_and_materialize(
         full_json_path: None,
         extra,
     })
+}
+
+/// Removes the file of a full result this step saved earlier, when there is one.
+pub(crate) fn remove_full_json(
+    scratch_dir: &Path,
+    stage_id: &str,
+    attempt: u32,
+) -> std::io::Result<()> {
+    let Ok(dir) = step_artifact_dir(scratch_dir, stage_id, attempt) else {
+        return Ok(());
+    };
+    match std::fs::remove_file(dir.join("result.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn step_artifact_dir(
@@ -720,6 +742,7 @@ mod tests {
                 worktree: None,
                 stage_id: "review",
                 attempt: 1,
+                keep_extra: false,
             },
         )
         .unwrap();
@@ -737,6 +760,7 @@ mod tests {
             worktree: None,
             stage_id: "plan",
             attempt: 1,
+            keep_extra: true,
         };
         let raw = r#"{"status": "done", "summary": "Planned", "for_approval": "Item 1",
                       "full_json_path": "/elsewhere", "data_omitted_inline": true}"#;
@@ -750,6 +774,13 @@ mod tests {
             saved.get("full_json_path").is_none() && saved.get("data_omitted_inline").is_none(),
             "a reply never sets this module's own fields: {saved}"
         );
+
+        // A step whose flow declares no field keeps this module's own only.
+        let ctx = MaterializeContext {
+            keep_extra: false,
+            ..ctx
+        };
+        assert!(parse_and_materialize(raw, &ctx).unwrap().extra.is_empty());
     }
 
     #[test]
@@ -761,6 +792,7 @@ mod tests {
             worktree: None,
             stage_id: "plan",
             attempt: 1,
+            keep_extra: false,
         };
         let broken = parse_and_materialize("{not valid json", &ctx).unwrap_err();
         assert!(matches!(broken, StepResultError::InvalidJson(_)));
@@ -783,6 +815,7 @@ mod tests {
                 worktree: None,
                 stage_id: "audit",
                 attempt: 2,
+                keep_extra: false,
             },
         )
         .unwrap();
@@ -820,6 +853,7 @@ mod tests {
                 worktree: Some(worktree.path()),
                 stage_id: "build",
                 attempt: 1,
+                keep_extra: false,
             },
         )
         .unwrap_err();
@@ -840,6 +874,7 @@ mod tests {
                 worktree: None,
                 stage_id: "audit",
                 attempt: 1,
+                keep_extra: false,
             },
         )
         .unwrap_err();

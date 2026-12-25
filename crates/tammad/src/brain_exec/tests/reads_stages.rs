@@ -911,7 +911,7 @@ async fn a_match_turn_reads_exactly_its_locked_output_and_only_while_it_still_ha
 
     let mut apply = directive_for(2, "apply", Role::Planner, &["read"], &["draft"]);
     apply.hash = Some(json!({"match": "proposal",
-        "sha256": tamma_brain_client::step_output::output_hash(approved)}));
+        "sha256": exec.sent_hash(run_id, &tamma_brain_client::step_output::output_hash(approved))}));
     let seen = Arc::new(Mutex::new(String::new()));
     let seen_c = Arc::clone(&seen);
     w.account.next_turn_from(move |req| {
@@ -950,7 +950,7 @@ async fn a_match_turn_reads_exactly_its_locked_output_and_only_while_it_still_ha
     // A lock that is gone stops the turn too.
     let mut unlocked = apply.clone();
     unlocked.hash = Some(json!({"match": "other",
-        "sha256": tamma_brain_client::step_output::output_hash(approved)}));
+        "sha256": exec.sent_hash(run_id, &tamma_brain_client::step_output::output_hash(approved))}));
     let o = run(&unlocked);
     assert_eq!(
         (o.status, o.note.as_deref()),

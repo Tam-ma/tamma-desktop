@@ -38,6 +38,8 @@ pub(super) struct Engine8 {
     repairs_left: u8,
     /// Whether every reply so far gave the values the step declares (`None`: no turn replied).
     report_ok: Option<bool>,
+    /// The last reply that was read did not fit, and no later one did.
+    unfit: bool,
     /// Why the step runs no further call: its report is invalid, or there is nothing to lock.
     stop: Option<&'static str>,
     /// The app's hash of what the step's last turn saved, when a field or the lock needs it and
@@ -49,8 +51,8 @@ pub(super) struct Engine8 {
     turn_role: Option<String>,
 }
 
-/// The app's own hash of the output saved as `row` in `run_id`, and that output, when it is
-/// there whole.
+/// The hash of the output saved as `row` in `run_id` as a receipt may carry it
+/// ([`ExactCallExecutor::sent_hash`]), and that output, when it is there whole.
 fn saved_output(
     exec: &dyn ExactCallExecutor,
     run_id: &str,
@@ -58,7 +60,7 @@ fn saved_output(
 ) -> Option<(String, LocalStageOutput)> {
     match exec.saved_step_output(run_id, row) {
         LocalStageOutput::Present(text) => Some((
-            step_output::output_hash(&text),
+            exec.sent_hash(run_id, &step_output::output_hash(&text))?,
             LocalStageOutput::Present(text),
         )),
         LocalStageOutput::Missing | LocalStageOutput::Truncated => None,
@@ -141,6 +143,7 @@ impl Engine8 {
                 reason = why.reason,
                 "the step's output declaration cannot be used; the step does not run"
             );
+            exec.on_output_refused(run_id, &directive.stage_id, &why);
             refused("output_invalid")
         })?;
         let mut e = Engine8 {
@@ -152,6 +155,7 @@ impl Engine8 {
             matched: None,
             snapshot: None,
             report_ok: None,
+            unfit: false,
             stop: None,
             saved_sha: None,
             locked: false,
@@ -343,8 +347,10 @@ impl Engine8 {
                     .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
                     .unwrap_or_default(),
             );
+            self.unfit = true;
             match contract.judge(&reply, &o.report, &self.computed) {
                 Judged::Fits(report) => {
+                    self.unfit = false;
                     o.result = contract.result(&report).or(o.result.take());
                     o.report = report;
                     self.reply_fits();
@@ -380,6 +386,46 @@ impl Engine8 {
         }
     }
 
+    /// Whether what a turn that was not read saved (it failed, or it sends the step back) has
+    /// every local field within its caps, or there is none to hold to.
+    fn saved_fits(
+        &self,
+        exec: &dyn ExactCallExecutor,
+        run_id: &str,
+        row: Option<&SavedRow>,
+    ) -> bool {
+        let Some(contract) = self.contract.as_ref().filter(|c| !c.local.is_empty()) else {
+            return true;
+        };
+        match row.map(|row| exec.saved_step_output(run_id, row)) {
+            Some(LocalStageOutput::Present(text)) => contract.keeps_local(&text),
+            _ => false,
+        }
+    }
+
+    /// A step with local fields sends no digest and no length its reply could be found from by
+    /// trying texts: each document gets the hash under the run's key and a fixed length. With
+    /// `nothing` (the reply does not fit), or without a key, the digest is a fixed one too. The
+    /// cell needs both fields, and counts a document only with a length above 0.
+    fn seal(
+        &self,
+        receipt: &mut StepReceipt,
+        exec: &dyn ExactCallExecutor,
+        run_id: &str,
+        nothing: bool,
+    ) {
+        if self.contract.as_ref().is_none_or(|c| c.local.is_empty()) {
+            return;
+        }
+        for doc in &mut receipt.documents {
+            doc.byte_len = 1;
+            doc.sha256 = (!nothing)
+                .then(|| exec.sent_hash(run_id, &doc.sha256))
+                .flatten()
+                .unwrap_or_else(|| "0".repeat(64));
+        }
+    }
+
     /// Fills the receipt's `sha256` report fields and its `hashes` with the app's own hashes
     /// of the step turn's saved output, and settles the lock of exactly that output. On a
     /// succeeded receipt, a report that does not fit (any reply's, or, when no turn replied,
@@ -389,7 +435,8 @@ impl Engine8 {
     /// app computed (the cell routes a step it sends back on them), and none when the report is
     /// invalid. With `result_from`, the result is that field or nothing. The hash is the one
     /// taken at the turn ([`Self::report_from_reply`]). The saved output of a reply that does not
-    /// fit is dropped.
+    /// fit is dropped, however the step ended, also when the turn that should correct it failed.
+    /// The documents of a step with local fields say nothing of its reply ([`Self::seal`]).
     pub(super) fn after(
         &self,
         receipt: &mut StepReceipt,
@@ -441,11 +488,17 @@ impl Engine8 {
             }
         }
         // No later step reads an output that did not fit.
-        if !fits || self.report_ok == Some(false) {
-            if let Some(row) = self.row(stage_id) {
-                exec.drop_step_output(run_id, &row);
+        let row = self.row(stage_id);
+        let dropped = !fits
+            || self.report_ok == Some(false)
+            || self.unfit
+            || (!succeeded && !self.saved_fits(exec, run_id, row.as_ref()));
+        if dropped {
+            if let Some(row) = &row {
+                exec.drop_step_output(run_id, row);
             }
         }
+        self.seal(receipt, exec, run_id, dropped);
         if let Some(code) = self.stop {
             add_note(receipt, code);
         }
@@ -496,6 +549,19 @@ mod tests {
         briefs: Mutex<Vec<String>>,
         /// The rows it was told to drop.
         dropped: Mutex<Vec<SavedRow>>,
+        /// There is no key to hash with for a receipt.
+        no_key: bool,
+        /// The stages refused for their declaration, with the field at fault.
+        refused: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    fn sent_hash(sha256: &str) -> String {
+        crate::device::sha256_hex(format!("the run's key {sha256}").as_bytes())
+    }
+
+    /// The hash of `text` as a receipt may carry it.
+    fn sent(text: &str) -> String {
+        sent_hash(&step_output::output_hash(text))
     }
 
     fn row(stage: &str, seq: u32, role: &str) -> SavedRow {
@@ -544,6 +610,17 @@ mod tests {
                 .get(&(row.stage_id.clone(), row.step_seq, row.role.clone()))
                 .cloned()
                 .unwrap_or(LocalStageOutput::Missing)
+        }
+
+        fn sent_hash(&self, _run_id: &str, sha256: &str) -> Option<String> {
+            (!self.no_key).then(|| sent_hash(sha256))
+        }
+
+        fn on_output_refused(&self, _run_id: &str, stage_id: &str, why: &step_output::Refused) {
+            self.refused
+                .lock()
+                .unwrap()
+                .push((stage_id.into(), why.field.clone()));
         }
 
         fn drop_step_output(&self, _run_id: &str, row: &SavedRow) {
@@ -655,6 +732,14 @@ mod tests {
         let bad_local = directive(Some(json!({"local": {"a": {"max_chars": 0}}})), None);
         let r = Engine8::before(&fake, "run", &bad_local).err().unwrap();
         assert_eq!(r.notes.as_deref(), Some("output_invalid"));
+        assert_eq!(
+            *fake.refused.lock().unwrap(),
+            [
+                ("draft".to_owned(), Some("a".to_owned())),
+                ("draft".to_owned(), Some("a".to_owned())),
+            ],
+            "the person is told which field of the flow is at fault"
+        );
         let bad_hash = directive(None, Some(json!({"lock": "Not An Id"})));
         let r = Engine8::before(&fake, "run", &bad_hash).err().unwrap();
         assert_eq!(r.notes.as_deref(), Some("hash_missing"));
@@ -662,7 +747,7 @@ mod tests {
 
     #[test]
     fn a_match_without_a_readable_lock_does_not_run() {
-        let sha = step_output::output_hash("draft text");
+        let sha = sent("draft text");
         let m = directive(None, Some(json!({"match": "proposal", "sha256": sha})));
         let mut fake = Fake::default();
         let draft = row("draft", 1, "planner");
@@ -764,7 +849,7 @@ mod tests {
         let o = run_turn(&mut e, &fake, &d);
         let mut r = build_receipt_of(o);
         e.after(&mut r, &fake, "run", "draft");
-        let sha = step_output::output_hash("the plan");
+        let sha = sent("the plan");
         assert_eq!(
             r.report.get("digest"),
             Some(&ReportValue::Text(sha.clone()))
@@ -1004,7 +1089,7 @@ mod tests {
 
     #[test]
     fn a_turn_the_executor_refused_for_a_changed_lock_carries_the_new_hash() {
-        let sha = step_output::output_hash("draft text");
+        let sha = sent("draft text");
         let m = directive(None, Some(json!({"match": "proposal", "sha256": sha})));
         let draft = row("draft", 1, "planner");
         let mut fake = Fake {
@@ -1020,10 +1105,87 @@ mod tests {
         assert_eq!(o.note.as_deref(), Some("hash_changed"));
         let mut r = build_receipt_of(o);
         e.after(&mut r, &fake, "run", "apply");
-        assert_eq!(
-            r.hashes.get("proposal"),
-            Some(&step_output::output_hash("edited"))
-        );
+        assert_eq!(r.hashes.get("proposal"), Some(&sent("edited")));
+    }
+
+    /// Nothing on the receipt of a step with local fields can be found by trying texts: no hash of
+    /// its own, no length. Without a key to hash with, the step fails.
+    #[test]
+    fn a_receipt_has_no_digest_or_length_a_short_local_text_can_be_found_from() {
+        let text = json!({"answer": "yes"}).to_string();
+        let own = step_output::output_hash(&text);
+        for no_key in [false, true] {
+            let d = directive(
+                Some(json!({"local": {"answer": {"max_chars": 5}},
+                            "report": {"digest": {"sha256": true}}})),
+                Some(json!({"lock": "proposal"})),
+            );
+            let mut fake = Fake {
+                replies: Mutex::new(vec![reply(&text)]),
+                no_key,
+                ..Default::default()
+            };
+            fake.save(
+                &row("draft", 1, "planner"),
+                LocalStageOutput::Present(text.clone()),
+            );
+            let mut e = Engine8::before(&fake, "run", &d).ok().unwrap();
+            let mut r = build_receipt_of(run_turn(&mut e, &fake, &d));
+            e.after(&mut r, &fake, "run", "draft");
+            assert!(!serde_json::to_string(&r).unwrap().contains(&own), "{r:?}");
+            assert_eq!(r.documents.len(), 1);
+            assert_eq!(r.documents[0].byte_len, 1);
+            if no_key {
+                assert_eq!(r.notes.as_deref(), Some("output_invalid"));
+                assert!(r.hashes.is_empty() && r.report.is_empty());
+                assert_eq!(r.documents[0].sha256, "0".repeat(64));
+            } else {
+                assert_eq!(r.documents[0].sha256, sent(&text));
+                assert_eq!(r.hashes["proposal"], sent(&text));
+                assert_eq!(r.report["digest"], ReportValue::Text(sent(&text)));
+            }
+        }
+    }
+
+    /// However a step ends, output with a local field over its cap does not stay: a repair turn
+    /// that failed, and a turn that sends the step back and is never read. One within its caps
+    /// stays, for the step that answers it.
+    #[test]
+    fn output_over_a_local_cap_never_stays_saved() {
+        let d = directive(Some(json!({"local": {"answer": {"max_chars": 5}}})), None);
+        let long = json!({"answer": "far too long"}).to_string();
+        let short = json!({"answer": "yes"}).to_string();
+        let sent_back = |text: &str| CallOutcome {
+            status: CallStatus::NeedsRevision,
+            ..reply(text)
+        };
+        for (case, replies, saved, dropped) in [
+            (
+                "the repair turn failed",
+                vec![reply(&long), CallOutcome::failed("provider_turn.failed")],
+                &long,
+                true,
+            ),
+            ("sent back, too long", vec![sent_back(&long)], &long, true),
+            ("sent back, fits", vec![sent_back(&short)], &short, false),
+        ] {
+            let mut fake = Fake {
+                replies: Mutex::new(replies),
+                ..Default::default()
+            };
+            fake.save(
+                &row("draft", 1, "planner"),
+                LocalStageOutput::Present(saved.clone()),
+            );
+            let mut e = Engine8::before(&fake, "run", &d).ok().unwrap();
+            let mut r = build_receipt_of(run_turn(&mut e, &fake, &d));
+            assert_ne!(r.status, ReceiptStatus::Succeeded, "{case}");
+            e.after(&mut r, &fake, "run", "draft");
+            assert_eq!(!fake.dropped.lock().unwrap().is_empty(), dropped, "{case}");
+            for doc in &r.documents {
+                assert_eq!(doc.sha256 == "0".repeat(64), dropped, "{case}");
+            }
+        }
     }
 
     /// What was saved decides, not the reply: one that was cut when stored, or saved as a pointer

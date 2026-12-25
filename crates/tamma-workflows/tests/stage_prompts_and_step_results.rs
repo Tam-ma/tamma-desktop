@@ -137,6 +137,7 @@ fn assert_three_step_result_cases_for_driver(driver_name: &str, reader_has_file_
         worktree: None,
         stage_id: &format!("stage_{driver_name}"),
         attempt: 1,
+        keep_extra: false,
     };
 
     // 1. Prose around JSON (including a fenced block and trailing commentary) succeeds cleanly.
