@@ -361,7 +361,8 @@ fn a_step_that_needs_the_repositorys_program_is_not_started() {
     fx.both_change_a_m();
     assert!(fx.plain(&["checkout", "-q", "--detach", "main"]));
     fx.plain(&["merge", "-q", "side"]);
-    assert_eq!(fx.ran(), names(&["merge", "person"]), "the stand-in works");
+    // Whether the filter of the unchanged files runs too depends on their times.
+    assert!(fx.ran().contains("merge"), "the stand-in works");
     assert!(fx.plain(&["reset", "-q", "--hard", "main"]));
     fx.ran();
     assert_eq!(stopped(&["merge", "side"]), ["merge.own.driver"]);
@@ -642,6 +643,29 @@ fn another_versions_script_is_asked_about_before_it_is_written() {
         .unwrap();
     fx.try_git(&["checkout", "-q", "--detach", "side"]).unwrap();
     fx.try_git(&["checkout", "-q", "main"]).unwrap();
+}
+
+#[test]
+fn a_read_uses_them_after_a_yes_and_not_before() {
+    let fx = Fx::new();
+    fx.answers();
+    std::fs::write(fx.repo.join("z.m"), "one\n").unwrap();
+    std::fs::write(fx.repo.join(".git/info/attributes"), "z.m filter=own\n").unwrap();
+    assert!(fx.plain(&["add", "-A"]));
+    assert!(fx.plain(&["commit", "-qm", "z"]));
+    fx.set("filter.own.clean", &fx.mark("clean cat"));
+    std::fs::write(fx.repo.join("z.m"), "two\n").unwrap();
+    fx.plain(&["diff", "--quiet"]);
+    assert_eq!(fx.ran(), names(&["clean"]), "the stand-in works");
+
+    fx.try_git(&["diff"]).unwrap();
+    assert_eq!(fx.ran(), names(&[]));
+    fx.say(Answer::Use);
+    fx.try_git(&["diff"]).unwrap();
+    assert_eq!(fx.ran(), names(&["clean"]));
+    fx.say(Answer::Stop);
+    fx.try_git(&["diff"]).unwrap();
+    assert_eq!(fx.ran(), names(&[]));
 }
 
 #[test]
