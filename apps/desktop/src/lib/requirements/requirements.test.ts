@@ -16,7 +16,6 @@ const waiting = {
   phase: "human",
   stage: "ask",
   round: 2,
-  max_rounds: 3,
   waiting_for_you: true,
   origin: "chat",
   title: "Export invoices",

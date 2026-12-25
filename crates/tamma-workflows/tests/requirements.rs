@@ -7,7 +7,7 @@
 mod common;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -172,6 +172,8 @@ struct FakeBrain {
     marks: Mutex<Vec<&'static str>>,
     /// The earlier stages each stage's step reads (`reads_stages`), as a flow declares them.
     reads: Mutex<HashMap<String, Vec<String>>>,
+    /// The server flow's own round limit (0: none); the app has none (#1232).
+    round_limit: AtomicU32,
 }
 
 impl FakeBrain {
@@ -243,7 +245,7 @@ impl RequirementsBackend for FakeBrain {
         "brain"
     }
 
-    fn start(&self, run_id: &str, ctx: &RunContext, max_rounds: u32, _: i64) -> Result<Advance> {
+    fn start(&self, run_id: &str, ctx: &RunContext, _: i64) -> Result<Advance> {
         self.record(json!({"start": run_id, "run_context": ctx}))?;
         let existing = self.by_client.lock().unwrap().get(run_id).cloned();
         if let Some(id) = existing {
@@ -258,7 +260,7 @@ impl RequirementsBackend for FakeBrain {
         self.runs.lock().unwrap().insert(
             id.clone(),
             (
-                policy::State::initial(max_rounds, policy::DEFAULT_WAIT_SECS),
+                policy::State::initial(policy::DEFAULT_WAIT_SECS),
                 ctx.clone(),
             ),
         );
@@ -279,7 +281,14 @@ impl RequirementsBackend for FakeBrain {
         if state.stage != stage_id || state.steps + 1 != step_seq || state.pending.is_some() {
             return Ok(self.advance(token, state));
         }
-        Ok(self.advance(token, state.advance(receipt, now_ms)))
+        // Past its limit the server writes on stated assumptions, and it has no rule for what an
+        // assessment calls new.
+        let limit = self.round_limit.load(Ordering::SeqCst);
+        let mut receipt = receipt.clone();
+        if stage_id == policy::ASSESS {
+            receipt.new_questions = (limit > 0 && state.rounds >= limit).then_some(false);
+        }
+        Ok(self.advance(token, state.advance(&receipt, now_ms)))
     }
 
     fn respond(
@@ -358,23 +367,22 @@ fn open(
     h: &Harness,
     model: &Arc<Model>,
     brain: Option<&Arc<FakeBrain>>,
-    max_rounds: u32,
+    server_rounds: u32,
 ) -> Workflows {
-    open_with_agent(h, model, brain, max_rounds, h.agent.clone())
+    open_with_agent(h, model, brain, server_rounds, h.agent.clone())
 }
 
 fn open_with_agent(
     h: &Harness,
     model: &Arc<Model>,
     brain: Option<&Arc<FakeBrain>>,
-    max_rounds: u32,
+    server_rounds: u32,
     agent: Arc<dyn Agent>,
 ) -> Workflows {
     let mut cfg = h.config();
     cfg.ports.agent = agent;
     cfg.ports.requirements = model.clone();
     cfg.requirements.gate_work = true;
-    cfg.requirements.max_rounds = max_rounds;
     let events = h.events.clone();
     let wf = Workflows::open(
         cfg,
@@ -387,6 +395,7 @@ fn open_with_agent(
     wf.confirm_caller_test_commands_for_tests();
     h.seed_finished_tutorial();
     if let Some(b) = brain {
+        b.round_limit.store(server_rounds, Ordering::SeqCst);
         wf.set_requirements_brain(b.clone());
     }
     wf
@@ -1388,7 +1397,7 @@ fn a_follow_up_round_comes_only_when_the_answers_open_a_new_question() {
 }
 
 #[test]
-fn the_round_cap_writes_the_document_on_stated_assumptions() {
+fn a_point_worded_as_before_is_not_asked_twice_and_stays_open_in_the_document() {
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 1);
@@ -1404,9 +1413,9 @@ fn the_round_cap_writes_the_document_on_stated_assumptions() {
     answer_all(&wf, &run, "Admins");
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "approve", "{r}");
-    assert_eq!(r["round"], 1, "no second round past the cap");
+    assert_eq!(r["round"], 1, "the same question is not asked again");
     assert_eq!(r["assumed"], true);
-    assert_eq!(r["assumption_reason"], "round_cap");
+    assert_eq!(r["assumption_reason"], "no_new_questions");
     // The unanswered point is not settled by a reading: it stays open, for the person.
     assert!(model
         .last_prompt("write")
@@ -1415,18 +1424,18 @@ fn the_round_cap_writes_the_document_on_stated_assumptions() {
     // No filler sentence stands in for a decision under assumptions.
     assert!(doc.contains("## Assumptions\n\n- None"), "{doc}");
     assert!(doc.contains("## Open points"), "{doc}");
-    // The point the last assessment found, unanswered when the rounds ran out.
+    // The point the last assessment found, which no answer settles.
     assert!(doc.contains("- Ask who may export."), "{doc}");
     assert!(!doc.contains("most likely reading"), "{doc}");
 }
 
-/// #1109 re-review (Fable, blocker 1): at the round cap the last assessment is still vague, and
+/// #1109 re-review (Fable, blocker 1): the last assessment is still vague, and
 /// its point restates the question the person already answered ("use your judgment"). The
 /// person is not asked it again: Tamma's decision, resting on their answer, stands in the
 /// document, whether the writer moved the point to assumptions or kept it listed with its link
 /// and its decision, as the send-back asks.
 #[test]
-fn at_the_round_cap_an_answered_point_is_tammas_decision_never_asked_again() {
+fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
     const SEED: &str = "Ask who may export.";
     for listed in [false, true] {
         let case = if listed { "listed" } else { "moved" };
@@ -1464,7 +1473,7 @@ fn at_the_round_cap_an_answered_point_is_tammas_decision_never_asked_again() {
         let r = get(&wf, &run);
         assert_eq!(r["stage"], "approve", "case={case}");
         assert_eq!(r["round"], 1, "case={case}");
-        assert_eq!(r["assumption_reason"], "round_cap", "case={case}");
+        assert_eq!(r["assumption_reason"], "no_new_questions", "case={case}");
         let doc = r["document"].as_str().unwrap();
         assert!(
             !doc.contains("## Open points"),
@@ -1791,6 +1800,83 @@ fn decisions_beyond_one_rounds_questions_get_another_round() {
     assert_eq!(r["wait"]["questions"][0]["text"], "Point 6?");
 }
 
+/// There is no limit on question rounds (#1232). A model that raises an answered point again in
+/// every assessment, reworded each time and rated medium, never gets it asked again: it names
+/// the question that settles it. A new point is asked, in round 3 too, and only that one. The
+/// document states a decision on the repeated point, which the person sees when they approve.
+#[test]
+fn an_answered_point_is_never_asked_again_and_a_new_one_is_asked_in_round_three() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 0);
+    set_dial(&wf, 0);
+    let point = |text: &str, restates: Value| {
+        json!({"type": "vague", "description": text, "severity": "medium",
+            "recommendation": text, "restates": restates})
+    };
+    let assess = |points: Value| json!({"score": 0.6, "confidence": 0.8, "rationale": "Open.", "ambiguities": points});
+    let ask = |text: &str| json!({"phase": "questions", "questions": [text]});
+    // Nothing was asked yet: a link to no question asked is no link.
+    model.push(
+        "assess",
+        assess(json!([point("Who may export?", json!("r1q1"))])),
+    );
+    model.push("ask", ask("Who may export?"));
+    model.push(
+        "assess",
+        assess(json!([
+            point("Decide which roles get the export", json!("r1q1")),
+            point("Which formats?", Value::Null),
+        ])),
+    );
+    model.push("ask", ask("Which formats?"));
+    model.push(
+        "assess",
+        assess(json!([
+            point("Settle who has access to exports", json!("r1q1")),
+            point("Are archived invoices included?", Value::Null),
+        ])),
+    );
+    model.push("ask", ask("Are archived invoices included?"));
+    let last = "Clarify the audience of the export";
+    model.push("assess", assess(json!([point(last, json!("r1q1"))])));
+    let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+    model.push(
+        "write",
+        json!({"issueId": "local", "summary": "Invoice export.",
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": asks}],
+            "outOfScope": [], "openPoints": [],
+            "assumptions": [{"about": last, "chose": "Admins may export", "keeps_existing": true,
+                "why": "The person left it to Tamma", "ask_id": "r1q1"}]}),
+    );
+    let (work, run) = start(&wf, "Let people export invoices");
+    for (round, text, answer) in [
+        (1, "Who may export?", "No preference, use your judgment"),
+        (2, "Which formats?", "CSV"),
+        (3, "Are archived invoices included?", "No"),
+    ] {
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "{r}");
+        assert_eq!(r["round"], round);
+        let qs = r["wait"]["questions"].as_array().unwrap();
+        assert_eq!(qs.len(), 1, "{r}");
+        assert_eq!(qs[0]["text"], text);
+        let prompt = model.last_prompt("ask");
+        for repeat in ["Decide which roles", "Settle who has access"] {
+            assert!(!prompt.contains(repeat), "{prompt}");
+        }
+        answer_all(&wf, &run, answer);
+    }
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    let doc = r["document"].as_str().unwrap();
+    assert!(doc.contains("Admins may export"), "{doc}");
+    assert!(!doc.contains("## Open points"), "{doc}");
+    respond(&wf, &run, "approve");
+    wf.drive(&work).unwrap();
+    assert_eq!(open_points_task(&wf, &work), Value::Null);
+}
+
 /// A document written on assumptions in place of unanswered questions waits for the person
 /// even when the automation level would approve it.
 #[test]
@@ -1809,7 +1895,7 @@ fn automation_does_not_approve_requirements_written_on_assumptions() {
     let (work, run) = start(&wf, "Let people export invoices");
     answer_all(&wf, &run, "Admins");
     let r = get(&wf, &run);
-    assert_eq!(r["assumption_reason"], "round_cap", "{r}");
+    assert_eq!(r["assumption_reason"], "no_new_questions", "{r}");
     assert_eq!(r["stage"], "approve", "{r}");
     assert_eq!(r["waiting_for_you"], true, "the person approves: {r}");
     assert_eq!(work_status(&wf, &work), "waiting");
@@ -4739,10 +4825,9 @@ fn expired_remote_requirements_persists_local_engine_on_reopen() {
             &self,
             id: &str,
             ctx: &tamma_workflows::requirements::RunContext,
-            max: u32,
             now: i64,
         ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.start(id, ctx, max, now)
+            self.0.start(id, ctx, now)
         }
         fn next_step(
             &self,
@@ -7466,13 +7551,7 @@ fn workflow_not_available_halts_requirements_without_local_fallback_or_retry() {
         fn engine(&self) -> &'static str {
             "brain"
         }
-        fn start(
-            &self,
-            run_id: &str,
-            ctx: &RunContext,
-            max_rounds: u32,
-            now: i64,
-        ) -> Result<Advance> {
+        fn start(&self, run_id: &str, ctx: &RunContext, now: i64) -> Result<Advance> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             if self.held.load(Ordering::SeqCst) {
                 return Err(WorkflowError::coded(
@@ -7481,7 +7560,7 @@ fn workflow_not_available_halts_requirements_without_local_fallback_or_retry() {
                     tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE,
                 ));
             }
-            self.fake.start(run_id, ctx, max_rounds, now)
+            self.fake.start(run_id, ctx, now)
         }
         fn next_step(
             &self,
@@ -9805,6 +9884,8 @@ fn the_open_points_card_asks_only_what_the_answers_leave_open() {
         let mut found = low(&[length, past]);
         found["ambiguities"][1]["severity"] = json!(second);
         model.push("assess", found);
+        // The medium point would be asked in a second round; here that step asks nothing.
+        model.push("ask", json!({"phase": "questions", "questions": []}));
         let decision = |about: &str, id: &str, chose: &str| {
             json!({"about": about, "chose": chose, "keeps_existing": true,
                 "why": "The answer covers it", "ask_id": id})

@@ -80,8 +80,8 @@ impl RequirementsBackend for Directory {
     fn engine(&self) -> &'static str {
         "brain"
     }
-    fn start(&self, id: &str, ctx: &RunContext, max: u32, now: i64) -> Result<Advance> {
-        self.0.start(id, ctx, max, now)
+    fn start(&self, id: &str, ctx: &RunContext, now: i64) -> Result<Advance> {
+        self.0.start(id, ctx, now)
     }
     fn next_step(&self, t: &str, seq: u32, s: &str, r: &ReqReceipt, n: i64) -> Result<Advance> {
         self.0.next_step(t, seq, s, r, n)

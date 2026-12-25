@@ -198,3 +198,45 @@ fn an_assessment_before_any_answer_marks_no_point_low() {
     assert_eq!(out.seeds.map(|s| s.len()), Some(4));
     assert!(out.minor.is_empty());
 }
+
+/// What the assessment calls new, by the question it names for each point (#1232).
+#[test]
+fn only_a_point_no_asked_question_settles_opens_another_round() {
+    let reply = |restates: [Value; 2]| {
+        let [a, b] = restates;
+        json!({"score": 0.6, "rationale": "Open.", "ambiguities": [
+            {"description": PAST, "severity": "medium", "recommendation": PAST, "restates": a},
+            {"description": FORM, "severity": "low", "recommendation": FORM, "restates": b},
+        ]})
+        .to_string()
+    };
+    for (restates, new) in [
+        ([json!("r1q4"), Value::Null], false),
+        ([Value::Null, json!("r1q4")], true),
+        // No question with that id was asked: the point is new.
+        ([json!("r9q9"), Value::Null], true),
+    ] {
+        let out = read_reply(policy::ASSESS, &answered(), Ok(reply(restates.clone())));
+        assert_eq!(out.receipt.new_questions, Some(new), "{restates:?}");
+        assert_eq!(out.seeds.unwrap(), [PAST, FORM], "no point is lost");
+    }
+}
+
+/// A point that restates a question the person left blank is not asked in another round, but
+/// nothing settles it: it stays open for their card, and Tamma's decision on it is not stated.
+#[test]
+fn a_point_that_restates_a_blank_question_stays_open() {
+    let mut inp = at_write();
+    inp.restated = vec![(PAST.into(), "r1q4".into())];
+    let decided = write(&inp, &fixture()["second_write"]);
+    let open = open_points(&decided.document.expect("a document"));
+    assert_eq!(open, [FORM], "the answer settles it");
+    for round in &mut inp.answers {
+        round.answers.retain(|a| a.question_id != "r1q4");
+    }
+    let blank = write(&inp, &fixture()["second_write"]);
+    let open = open_points(&blank.document.expect("a document"));
+    assert_eq!(open, [PAST, FORM]);
+    let asked = prompt(policy::ASK, None, &inp);
+    assert!(!asked.contains(PAST), "{asked}");
+}

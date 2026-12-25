@@ -48,7 +48,7 @@ fn late_answers_to_ended_local_runs_replay_the_stored_outcome_including_legacy_d
             json!({"kind":"escalate","stage_id":"review","reason_code":"review_required","message":"Review the invoices"}),
         ),
     ] {
-        let initial = serde_json::to_value(policy::State::initial(1, 60)).unwrap();
+        let initial = serde_json::to_value(policy::State::initial(60)).unwrap();
         let token = terminal_token(initial, stage, detail);
         let req = RequirementsPolicy::default()
             .respond("req-1", &token, "old-question", "proceed", None, 0)

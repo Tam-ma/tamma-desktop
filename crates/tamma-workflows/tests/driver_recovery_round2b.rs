@@ -346,7 +346,7 @@ fn replaying_a_saved_question_only_increments_the_round_for_a_new_wait() {
     let h = Harness::new();
     let wf = h.open();
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-    let mut token = policy::State::initial(2, 60);
+    let mut token = policy::State::initial(60);
     token.stage = policy::ASK.into();
     token.pending = Some(policy::PendingWait {
         wait_id: "wait-1".into(),

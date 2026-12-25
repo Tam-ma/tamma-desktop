@@ -68,8 +68,6 @@ const MAX_ANSWER_CHARS: usize = 8_000;
 pub struct RequirementsConfig {
     /// Chat, issue and connector work starts go through the requirements stage.
     pub gate_work: bool,
-    /// Question rounds before the document is written on stated assumptions.
-    pub max_rounds: u32,
     /// How long a question waits for the person (seconds; the local engine).
     pub wait_secs: u64,
 }
@@ -78,7 +76,6 @@ impl Default for RequirementsConfig {
     fn default() -> Self {
         RequirementsConfig {
             gate_work: true,
-            max_rounds: policy::DEFAULT_MAX_ROUNDS,
             wait_secs: policy::DEFAULT_WAIT_SECS,
         }
     }
@@ -1372,7 +1369,6 @@ impl Workflows {
                 wire_project_id: Some(&wire_project),
                 request_id: gate.request_id.as_deref(),
                 origin: gate.origin.as_str(),
-                max_rounds: self.cfg.requirements.max_rounds,
                 request,
                 is_bug,
                 now_ms,
@@ -1449,7 +1445,7 @@ impl Workflows {
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
-                    backend.start(&row.run_id, &ctx, row.max_rounds, now_ms)
+                    backend.start(&row.run_id, &ctx, now_ms)
                 }
                 phase::STEP => {
                     let receipt: ReqReceipt = match &row.pending_receipt {
@@ -1759,6 +1755,7 @@ impl Workflows {
             clarified: data.clarified.clone(),
             seeds: data.seeds.clone(),
             minor: data.minor.clone(),
+            restated: data.restated.clone(),
             asked: data.questions.clone(),
             answers: data.answers.clone(),
             change: data.change_request.clone(),
@@ -1972,6 +1969,7 @@ impl Workflows {
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
                 d.minor.clone_from(&out.minor);
+                d.restated.clone_from(&out.restated);
             }
             // The person already answered Tamma's questions in chat before this work started,
             // and their setting accepts requirements: what the assessment still finds unclear
@@ -2174,7 +2172,6 @@ impl Workflows {
                                     Some(policy::REASON_SKIPPED_NOT_BY_PERSON)
                                 }
                             }
-                            (phase::STEP, ASSESS) if clarify_or_escalate && row.round >= row.max_rounds => Some("round_cap"),
                             (phase::STEP, ASSESS) if clarify_or_escalate => Some("no_new_questions"),
                             (phase::STEP, ASK) => Some("no_new_questions"),
                             _ => None,

@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS requirements_runs (
     waiting_for TEXT NOT NULL,
     wait TEXT,
     round INTEGER NOT NULL DEFAULT 0,
-    max_rounds INTEGER NOT NULL,
+    max_rounds INTEGER NOT NULL, -- no longer read: there is no round limit (#1232)
     bookmark_token TEXT,
     pending_receipt TEXT,
     pending_choice TEXT,
@@ -114,7 +114,6 @@ pub struct RequirementsRunRow {
     pub waiting_for: String,
     pub wait: Option<ReqWait>,
     pub round: u32,
-    pub max_rounds: u32,
     #[serde(skip)]
     pub bookmark_token: Option<String>,
     #[serde(skip)]
@@ -171,7 +170,6 @@ fn row(r: &Row<'_>) -> rusqlite::Result<RequirementsRunRow> {
         waiting_for: r.get(15)?,
         wait: wait.and_then(|w| serde_json::from_str(&w).ok()),
         round: r.get(17)?,
-        max_rounds: r.get(18)?,
         bookmark_token: r.get(19)?,
         pending_receipt: r.get(20)?,
         pending_choice: r.get(21)?,
@@ -310,7 +308,6 @@ pub(crate) struct NewRun<'a> {
     pub wire_project_id: Option<&'a str>,
     pub request_id: Option<&'a str>,
     pub origin: &'a str,
-    pub max_rounds: u32,
     pub request: &'a str,
     pub is_bug: bool,
     pub now_ms: i64,
@@ -322,7 +319,7 @@ pub(crate) fn insert(conn: &Connection, n: &NewRun<'_>) -> Result<()> {
             thread_id, wire_thread_id, wire_project_id, request_id, origin, status, phase, stage,
             waiting_for, max_rounds, started_at_ms, updated_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', 'start', 'assess', 'step',
-            ?11, ?12, ?12)",
+            0, ?11, ?11)",
         params![
             n.run_id,
             n.workflow_id,
@@ -334,7 +331,6 @@ pub(crate) fn insert(conn: &Connection, n: &NewRun<'_>) -> Result<()> {
             n.wire_project_id,
             n.request_id,
             n.origin,
-            n.max_rounds,
             n.now_ms
         ],
     )?;
@@ -355,12 +351,16 @@ pub(crate) struct LocalData {
     /// The low ones of `seeds`, from an assessment that had read an answer (see
     /// [`super::stages::StageInputs::minor`]).
     pub minor: Vec<String>,
+    /// The ones of `seeds` that assessment said a question already asked settles, each with the
+    /// question's id (see [`super::stages::StageInputs::restated`]).
+    pub restated: Vec<(String, String)>,
     /// Every question asked, in the local wording.
     pub questions: Vec<ReqQuestion>,
     pub answers: Vec<super::stages::AnswerRound>,
     pub change_request: Option<String>,
     pub document: Option<String>,
-    /// Why the document rests on assumptions (`round_cap`, `user_skipped`, `no_new_questions`).
+    /// Why the document rests on assumptions (`user_skipped`, `no_new_questions`; the server's
+    /// `round_cap`).
     pub assumption_reason: Option<String>,
     /// A chat message held while the person says whether it answers the questions.
     pub held_message: Option<Value>,
@@ -373,6 +373,9 @@ pub(crate) struct LocalData {
 
 /// Where a run's low open points are kept.
 const MINOR_SCOPE: &str = "requirements.minor_points";
+
+/// Where a run's points that restate a question already asked are kept.
+const RESTATED_SCOPE: &str = "requirements.restated_points";
 
 /// Where who asked for a run's current change is kept.
 const CHANGE_BY_SCOPE: &str = "requirements.change_by";
@@ -494,6 +497,10 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     d.minor = crate::inputs::kept(conn, MINOR_SCOPE, run_id)?
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
+    // The same: no point counts as asked already.
+    d.restated = crate::inputs::kept(conn, RESTATED_SCOPE, run_id)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     d.assumed = super::assumed::read_kept(crate::inputs::kept_strict(
         conn,
         super::assumed::SCOPE,
@@ -528,6 +535,7 @@ fn local_data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                 clarified: r.get(2)?,
                 seeds: parse(r.get(3)?),
                 minor: Vec::new(),
+                restated: Vec::new(),
                 questions: parse(r.get(4)?),
                 answers: parse(r.get(5)?),
                 change_request: r.get(6)?,
@@ -574,6 +582,16 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
         crate::inputs::forget(conn, MINOR_SCOPE, run_id)?;
     } else {
         crate::inputs::keep(conn, MINOR_SCOPE, run_id, &serde_json::to_value(&d.minor)?)?;
+    }
+    if d.restated.is_empty() {
+        crate::inputs::forget(conn, RESTATED_SCOPE, run_id)?;
+    } else {
+        crate::inputs::keep(
+            conn,
+            RESTATED_SCOPE,
+            run_id,
+            &serde_json::to_value(&d.restated)?,
+        )?;
     }
     if d.assumed.is_empty() {
         crate::inputs::forget(conn, super::assumed::SCOPE, run_id)?;

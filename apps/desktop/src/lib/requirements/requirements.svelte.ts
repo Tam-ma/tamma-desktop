@@ -58,7 +58,6 @@ export interface RequirementsRun {
   status: string;
   stage: RequirementsStage;
   round: number;
-  maxRounds: number;
   waitingForYou: boolean;
   wait: RequirementsWait | null;
   title: string | null;
@@ -169,7 +168,6 @@ export function normalizeRun(v: unknown): RequirementsRun | null {
     status: s(o["status"], "active"),
     stage: (STAGES.has(stage) ? stage : "assess") as RequirementsStage,
     round: n(o["round"]),
-    maxRounds: n(o["max_rounds"], 3),
     waitingForYou: b(o["waiting_for_you"]),
     wait: o["wait"] ? normalizeWait(o["wait"]) : null,
     title: title ? title.slice(0, 200) : null,

@@ -16,7 +16,6 @@ interface DemoRun {
   phase: string;
   stage: string;
   round: number;
-  max_rounds: number;
   waiting_for: string;
   wait: Record<string, unknown> | null;
   origin: string;
@@ -57,7 +56,6 @@ export class DemoRequirements {
       phase: "human",
       stage: "ask",
       round: 1,
-      max_rounds: 3,
       waiting_for: "human",
       wait: this.askWait(),
       origin: "chat",

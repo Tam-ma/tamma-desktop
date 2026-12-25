@@ -597,7 +597,6 @@ fn requirements_assess_escalate_never_cancels_parent_and_write_prompt_protects_s
     let mut cfg = h.config();
     cfg.ports.requirements = model.clone();
     cfg.requirements.gate_work = true;
-    cfg.requirements.max_rounds = 2;
     let events = h.events.clone();
     let wf = common::open_after_tutorial(
         cfg,
@@ -756,7 +755,6 @@ fn requirements_write_does_not_reinject_stale_earlier_open_points_when_settled()
     let mut cfg = h.config();
     cfg.ports.requirements = model.clone();
     cfg.requirements.gate_work = true;
-    cfg.requirements.max_rounds = 3;
     let events = h.events.clone();
     let wf = common::open_after_tutorial(
         cfg,
@@ -1344,17 +1342,15 @@ fn cloud_drive_polls_awaiting_human_and_restarts_cleanly_on_expired_unknown_inst
 }
 
 // ---------------------------------------------------------------------------------------
-// 14. Default requirements max_rounds caps questions to at most 1 round
+// 14. No limit on question rounds: a question the answers opened is asked in the next one
 
 #[test]
-fn requirements_default_max_rounds_caps_questions_to_one_round() {
+fn requirements_ask_a_new_question_in_a_second_round_by_default() {
     let h = Harness::new();
     let model = ScriptedReqModel::new();
     let mut cfg = h.config();
     cfg.ports.requirements = model.clone();
     cfg.requirements.gate_work = true;
-    // Do NOT override `cfg.requirements.max_rounds` — verify the production default is 1.
-    assert_eq!(cfg.requirements.max_rounds, 1);
     let events = h.events.clone();
     let wf = common::open_after_tutorial(
         cfg,
@@ -1380,8 +1376,6 @@ fn requirements_default_max_rounds_caps_questions_to_one_round() {
         "ask",
         json!({"phase": "questions", "questions": [{"text": "Sort empty cells first or last?"}]}),
     );
-    // Even if incorporate reports remaining ambiguities / new questions after round 1,
-    // default max_rounds == 1 proceeds straight to WRITE on stated assumptions!
     model.push(
         "incorporate",
         json!({
@@ -1400,6 +1394,10 @@ fn requirements_default_max_rounds_caps_questions_to_one_round() {
             "rationale": "Locale collation could still be clarified.",
             "ambiguities": [{"id": "A2", "description": "Locale collation?", "impact": "medium"}]
         }),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Should locale collation be used?"}]}),
     );
     model.push(
         "write",
@@ -1445,18 +1443,12 @@ fn requirements_default_max_rounds_caps_questions_to_one_round() {
     )
     .unwrap();
     let r2 = wf.requirements_get(json!({"run_id": run_id})).unwrap();
+    assert_eq!(r2["stage"], "ask", "{r2}");
+    assert_eq!(r2["round"], 2, "{r2}");
     assert_eq!(
-        r2["stage"], "approve",
-        "must write document after 1 question round rather than asking round 2: {r2}"
+        r2["wait"]["questions"][0]["text"],
+        "Should locale collation be used?"
     );
-    let ask_turns = model
-        .turns
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|t| t.stage == "ask")
-        .count();
-    assert_eq!(ask_turns, 1, "at most 1 ask round under DEFAULT_MAX_ROUNDS");
 }
 
 // ---------------------------------------------------------------------------------------
