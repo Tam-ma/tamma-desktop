@@ -1,7 +1,7 @@
 ---
 schema: 1
-kind: incident
-issue: 1173
+kind: pr
+pr: 1255
 title: A commit stage with nothing to commit can say nothing_to_do
 date: 2026-12-24
 session: f53bb4c8-0ed9-4349-aec2-1cfdf65c493b

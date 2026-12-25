@@ -176,6 +176,10 @@ impl ExactCallExecutor for Scripted {
         Some(self.execute(ctx, &call))
     }
 
+    fn sent_hash(&self, _run_id: &str, sha256: &str) -> Option<String> {
+        Some(sent_hash(sha256))
+    }
+
     fn saved_step_output(&self, run_id: &str, row: &SavedRow) -> LocalStageOutput {
         assert_eq!(
             row.role, "planner",
@@ -249,8 +253,13 @@ fn step(stage: &str, extra: Value) -> StepDirective {
     serde_json::from_value(d).unwrap()
 }
 
-fn sha256(text: &str) -> String {
-    tamma_brain_client::device::sha256_hex(text.as_bytes())
+/// The hash of `text` as [`Scripted`] lets a receipt carry it: never the text's own.
+fn sent(text: &str) -> String {
+    sent_hash(&tamma_brain_client::step_output::output_hash(text))
+}
+
+fn sent_hash(sha256: &str) -> String {
+    tamma_brain_client::device::sha256_hex(format!("the run's key {sha256}").as_bytes())
 }
 
 async fn paid(dir: &std::path::Path, mock: &MockBrain, exec: Arc<Scripted>) -> BrainService {
@@ -373,10 +382,7 @@ async fn a_match_step_fills_its_brief_from_the_exact_bytes_it_hashed() {
     let exec = Scripted::replying(&[json!({"kind": "bug"}), json!({"done": true})]);
     let (result, receipts) = run(fill_flow(), exec.clone()).await;
     assert_eq!(result["status"], "completed", "{result}");
-    assert_eq!(
-        receipts[1]["hashes"],
-        json!({"proposal": sha256(&approved)})
-    );
+    assert_eq!(receipts[1]["hashes"], json!({"proposal": sent(&approved)}));
     let turns = exec.turns();
     assert_eq!(turns[1].0, "apply");
     assert!(
@@ -409,7 +415,7 @@ async fn a_match_step_fills_its_brief_from_the_exact_bytes_it_hashed() {
     assert!(result.to_string().contains("hash_changed"), "{result}");
     assert_eq!(
         receipts[1]["hashes"],
-        json!({"proposal": sha256(&changed)}),
+        json!({"proposal": sent(&changed)}),
         "{receipts:?}"
     );
 }
@@ -445,12 +451,12 @@ async fn a_repair_turn_on_a_match_step_rechecks_the_hash_first() {
     );
     assert_ne!(
         receipts[1]["hashes"],
-        json!({"proposal": sha256(&approved)}),
+        json!({"proposal": sent(&approved)}),
         "the receipt never claims the old hash: {receipts:?}"
     );
     assert_eq!(
         receipts[1]["hashes"],
-        json!({"proposal": sha256("changed while apply ran")}),
+        json!({"proposal": sent("changed while apply ran")}),
         "the receipt carries the current digest: {receipts:?}"
     );
     assert_eq!(result["status"], "escalated", "{result}");
@@ -801,7 +807,7 @@ async fn output_that_cannot_be_hashed_stops_the_steps_later_calls() {
             let (result, receipts) = run(flow(), exec.clone()).await;
             assert_eq!(result["status"], "completed", "{case}: {result}");
             assert_eq!(*exec.git_actions.lock().unwrap(), ["commit", "push"]);
-            let sha = sha256(&reply.to_string());
+            let sha = sent(&reply.to_string());
             if output == Some(&report) {
                 assert_eq!(receipts[0]["report"]["digest"], sha, "{case}: {receipts:?}");
             }

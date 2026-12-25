@@ -62,6 +62,16 @@ pub fn render_fill_template(
     lookup_stage: &mut dyn FnMut(&str) -> LocalStageOutput,
     max_chars: usize,
 ) -> Result<String, FillError> {
+    render_with(template, max_chars, &mut |source, field| {
+        resolve_placeholder(source, field, inputs, lookup_stage)
+    })
+}
+
+fn render_with(
+    template: &str,
+    max_chars: usize,
+    resolve: &mut dyn FnMut(&str, &str) -> Result<String, FillError>,
+) -> Result<String, FillError> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find('{') {
@@ -77,7 +87,7 @@ pub fn render_fill_template(
         let expr = &after_open[..close];
         if let Some((source, field)) = expr.split_once('.') {
             if is_placeholder_ident(source) && is_placeholder_ident(field) {
-                let value = resolve_placeholder(source, field, inputs, lookup_stage)?;
+                let value = resolve(source, field)?;
                 out.push_str(&value);
                 if out.chars().count() > max_chars {
                     return Err(FillError::TooLong);
@@ -198,8 +208,9 @@ pub fn extract_questions_from(
             .as_str()
             .or_else(|| entry.get("text").and_then(Value::as_str))
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(q) = q else { continue };
+            .filter(|s| !s.is_empty())
+            // An entry this app cannot show is not left out: the person would answer without it.
+            .ok_or(FillError::MissingStageOutput)?;
         if dedupe && !seen.insert(q.to_ascii_lowercase()) {
             continue;
         }
@@ -212,7 +223,32 @@ pub fn extract_questions_from(
         }
         out.push(q.to_owned());
     }
+    if out.is_empty() {
+        return Err(FillError::MissingStageOutput);
+    }
     Ok(out)
+}
+
+/// Renders a wait's `question_fill`. When every `{stage.field}` in it is empty, the person would
+/// get a question about nothing: that is a missing stage output.
+pub fn fill_question(
+    template: &str,
+    inputs: &BTreeMap<String, ReportValue>,
+    lookup_stage: &mut dyn FnMut(&str) -> LocalStageOutput,
+) -> Result<String, FillError> {
+    let (mut fields, mut empty) = (0, 0);
+    let filled = render_with(template, MAX_FILLED_QUESTION_CHARS, &mut |source, field| {
+        let value = resolve_placeholder(source, field, inputs, lookup_stage)?;
+        if source != "input" {
+            fields += 1;
+            empty += usize::from(value.trim().is_empty());
+        }
+        Ok(value)
+    })?;
+    if fields > 0 && empty == fields {
+        return Err(FillError::MissingStageOutput);
+    }
+    Ok(filled)
 }
 
 fn is_placeholder_ident(s: &str) -> bool {
@@ -374,5 +410,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(qs, vec!["Deploy now?", "Keep backups?"]);
+    }
+
+    #[test]
+    fn a_list_the_person_cannot_be_shown_whole_is_missing() {
+        for questions in [
+            json!([]),
+            json!(["Deploy now?", {"id": "q2"}]),
+            json!(["Deploy now?", " "]),
+            json!([{"text": ""}]),
+        ] {
+            let text = json!({"questions": questions}).to_string();
+            assert_eq!(
+                extract_questions_from(
+                    &json!({"stage": "plan", "field": "questions"}),
+                    &mut |_| LocalStageOutput::Present(text.clone()),
+                ),
+                Err(FillError::MissingStageOutput),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_about_nothing_is_missing_and_one_empty_part_is_not() {
+        let fill = |template: &str| {
+            fill_question(template, &BTreeMap::new(), &mut |_| {
+                LocalStageOutput::Present(r#"{"plan": " ", "list": [], "risk": "low"}"#.into())
+            })
+        };
+        assert_eq!(
+            fill("Go ahead with {draft.plan}?"),
+            Err(FillError::MissingStageOutput)
+        );
+        assert_eq!(
+            fill("{draft.plan}{draft.list}"),
+            Err(FillError::MissingStageOutput)
+        );
+        assert_eq!(
+            fill("Risk: {draft.risk}. Open: {draft.list}").as_deref(),
+            Ok("Risk: low. Open: ")
+        );
+        assert_eq!(fill("Go ahead?").as_deref(), Ok("Go ahead?"));
     }
 }

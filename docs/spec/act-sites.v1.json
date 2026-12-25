@@ -7734,6 +7734,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "drop_cloud_result",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
       "function": "fail_unbound_cloud_workflow",
       "kind": "durable_state",
       "site": "tx.execute("
@@ -9769,6 +9777,14 @@
       "function": "parse_and_materialize",
       "kind": "fs_write",
       "site": "std::fs::write(&dest, content.as_bytes())"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/step_result.rs",
+      "function": "remove_full_json",
+      "kind": "fs_write",
+      "site": "match std::fs::remove_file(dir.join(\"result.json\")) {"
     },
     {
       "count": 1,
