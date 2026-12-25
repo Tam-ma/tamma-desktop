@@ -16,7 +16,7 @@ fn a_detached_checkout_keeps_its_own_commit_when_the_remote_advances() {
         Err(GitError::Conflict(_))
     ));
     assert!(matches!(
-        ws.sync_branch(&rec.worktree_id),
+        ws.sync_branch(&rec.worktree_id, tamma_git::LandsOn::LocalBranch),
         Err(GitError::Conflict(_))
     ));
     assert!(!ws.refresh_detached_from_origin(&rec.worktree_id).unwrap());
@@ -130,7 +130,9 @@ fn a_legacy_record_without_a_branch_ref_cannot_publish_or_sync_changes() {
     std::fs::write(&registry, serde_json::to_vec(&data).unwrap()).unwrap();
     let reopened = fx.workspace();
     for err in [
-        reopened.sync_branch(&rec.worktree_id).unwrap_err(),
+        reopened
+            .sync_branch(&rec.worktree_id, tamma_git::LandsOn::LocalBranch)
+            .unwrap_err(),
         reopened
             .materialize_commit(&rec.worktree_id, &head, &tree)
             .unwrap_err(),
@@ -215,7 +217,8 @@ fn a_managed_branch_that_lost_its_tip_cannot_sync_or_materialize() {
         &["update-ref", "-d", rec.branch.as_deref().unwrap()],
     );
     for err in [
-        ws.sync_branch(&rec.worktree_id).unwrap_err(),
+        ws.sync_branch(&rec.worktree_id, tamma_git::LandsOn::LocalBranch)
+            .unwrap_err(),
         ws.materialize_commit(&rec.worktree_id, &head, &tree)
             .unwrap_err(),
     ] {

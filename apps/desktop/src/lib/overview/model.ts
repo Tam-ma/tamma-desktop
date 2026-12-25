@@ -10,6 +10,7 @@
  */
 import type { IconName } from "../components/primitives/Icon.svelte";
 import type { MessageKey } from "../i18n/catalog.en";
+import { flowWaitKey } from "../workflows/flow-wait";
 import { i18n, type Params } from "../i18n/i18n.svelte";
 import type {
   LawhDecision,
@@ -348,7 +349,8 @@ function runStatusToWorkStatus(run: WorkflowRunState): WorkStatus {
   if (run.status === "failed" || run.status === "rejected" || run.status === "cancelled" || run.codingStalled) {
     return "blocked";
   }
-  if (run.status === "escalated" || run.codingAsks || (run.status === "waiting" && !run.codingWait && !run.heldForOrchestrator)) {
+  // Waiting for the flow store is Tamma's wait, not the person's (they can only cancel it).
+  if (run.status === "escalated" || run.codingAsks || (run.status === "waiting" && !run.codingWait && !run.heldForOrchestrator && !run.waitingForFlow)) {
     return "waiting_on_person";
   }
   const currentStage = run.currentStageId ? run.stages[run.currentStageId] : undefined;
@@ -387,6 +389,8 @@ const MAX_PLANNED_TASK_STATIONS = 6;
 
 function runWaitingReason(run: WorkflowRunState, t: OverviewTranslator): string | undefined {
   if (run.failure?.message) return run.failure.message;
+  // Its `reason` is a code: the line said is the run line's, never the code.
+  if (run.status === "waiting" && run.waitingForFlow) return t(flowWaitKey(run.waitingForFlow));
   if (run.reason) return run.reason;
   if (run.codingStalled) return t("overview.reason.stalledAt", { stage: run.codingStalled.step ?? run.codingStalled.kind });
   if (run.codingAsks) return t("overview.reason.needsAnswer", { stage: run.codingAsks.step ?? run.codingAsks.kind });

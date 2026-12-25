@@ -299,6 +299,11 @@ pub enum DaemonOp {
     WorkflowTiming {
         workflow_id: String,
     },
+    /// Cancels a work run (`workflow.cancel`): work waiting for a flow the store turned off,
+    /// or for a store it cannot read, can only be cancelled.
+    WorkflowCancel {
+        workflow_id: String,
+    },
     WorkflowResume {
         workflow_id: String,
         #[serde(default)]
@@ -2609,6 +2614,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::WorkflowTiming { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.timing"
+        }
+        DaemonOp::WorkflowCancel { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.cancel"
         }
         DaemonOp::WorkflowResume {
             workflow_id,

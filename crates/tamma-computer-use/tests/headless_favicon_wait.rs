@@ -716,3 +716,48 @@ fn a_page_that_keeps_swapping_to_hung_icons_does_not_hold_a_click_past_the_bound
     );
     backend.close_tab(&tab);
 }
+
+/// Missing icons the page below declares in one turn, each replacing the one before.
+const REPLACED_ICONS: usize = 12;
+
+#[test]
+fn missing_icons_replaced_in_the_turn_that_declared_them_are_all_logged() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    // Chrome asks for the icon it finds declared when it gets round to it, so of icons declared
+    // and replaced in one turn it requests one or two and never the rest. What the log shows must
+    // not depend on which.
+    let site = Site::start(vec![
+        icon("/ok.ico"),
+        icon("/app/favicon.ico"),
+        page(
+            "/",
+            "<link rel=\"icon\" href=\"/ok.ico\">",
+            &format!(
+                "<h1>Replaced icons</h1><button onclick=\"const l = document.createElement('link'); l.rel = 'icon'; document.head.append(l); for (let i = 0; i < {REPLACED_ICONS}; i++) l.href = '/missing-' + i + '.ico'; l.href = 'favicon.ico'; history.replaceState(null, '', '/app/');\">Replace icons</button>"
+            ),
+        ),
+    ]);
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    assert!(backend.console(&tab).unwrap().is_empty());
+    click_link(&backend, &tab, "Replace icons");
+    let console = backend.console(&tab).unwrap();
+    let mut expected = (0..REPLACED_ICONS)
+        .map(|i| format!("/missing-{i}.ico"))
+        .collect::<Vec<_>>();
+    // Declared at `/`, before the page changed its URL to `/app/`.
+    expected.push("/favicon.ico".to_owned());
+    for path in expected {
+        let url = site.url(&path);
+        let logged = console
+            .iter()
+            .filter(|e| e.level == "error" && e.url.as_deref() == Some(url.as_str()))
+            .count();
+        // Chrome may still ask for one after the backend did, and log it again.
+        assert!(logged >= 1, "{path} is not logged: {console:?}");
+    }
+    let found = site.url("/app/favicon.ico");
+    assert!(console.iter().all(|e| e.url.as_deref() != Some(&found)));
+    backend.close_tab(&tab);
+}
