@@ -1526,6 +1526,16 @@ mod tests {
         }
         let file = state.join("workflows").join("orc-chat").join("file");
         std::fs::write(&file, "x").unwrap();
+        // Written out: on Windows `join("..")` on a `\\?\` path (what `canonicalize` gives)
+        // drops the last folder instead of keeping the `..`, and would name a real own folder.
+        let spelled = |from: &Path, parts: &[&str]| {
+            let mut path = from.as_os_str().to_owned();
+            for part in parts {
+                path.push(std::path::MAIN_SEPARATOR_STR);
+                path.push(part);
+            }
+            PathBuf::from(path)
+        };
         for bad in [
             state.clone(),
             state.join("workflows"),
@@ -1533,14 +1543,11 @@ mod tests {
             state.join("threads").join("scratch"),
             chat.join("deeper"),
             state.join("workflows").join("orc-chat").join(".hidden"),
-            chat.join("..").join("other-5e6f7a8b"),
-            thread
-                .join("..")
-                .join("..")
-                .join("..")
-                .join("workflows")
-                .join("orc-chat")
-                .join("proj-1a2b3c4d"),
+            spelled(&chat, &["..", "other-5e6f7a8b"]),
+            spelled(
+                &thread,
+                &["..", "..", "..", "workflows", "orc-chat", "proj-1a2b3c4d"],
+            ),
             state.join("workflows").join("other").join("proj-1a2b3c4d"),
             state.join("threads").join("other").join("th-1"),
             file,
