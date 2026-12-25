@@ -116,6 +116,8 @@ struct Script {
     /// The working folder each turn ran in, in order.
     cwd_seen: Vec<Option<std::path::PathBuf>>,
     write_roots_seen: Vec<Vec<std::path::PathBuf>>,
+    /// The confined policy each streaming turn was handed by the hub, in order (`None`: none).
+    sandbox_seen: Vec<Option<SeenSandbox>>,
     /// Events the next streaming turns stream before they answer, one list per turn.
     streamed: VecDeque<Vec<TurnEvent>>,
 }
@@ -214,6 +216,7 @@ impl ScriptedAccount {
                 mcp_seen: Vec::new(),
                 cwd_seen: Vec::new(),
                 write_roots_seen: Vec::new(),
+                sandbox_seen: Vec::new(),
                 streamed: VecDeque::new(),
             }),
         }
@@ -284,6 +287,12 @@ impl ScriptedAccount {
 
     pub fn set_capabilities(&self, caps: Capabilities) {
         self.lock().capabilities = caps;
+    }
+
+    /// Says the driver wraps its turns' shell commands in Tamma's command sandbox (as Claude
+    /// Code's stream-json transport does), so the hub prepares a sandbox for its turns.
+    pub fn set_command_sandbox(&self, wraps: bool) {
+        self.lock().capabilities.supports_command_sandbox = wraps;
     }
 
     /// Simulates a driver that cannot enforce tool allowlists / turn budgets: capabilities
@@ -393,6 +402,42 @@ impl ScriptedAccount {
     pub fn write_roots_seen(&self) -> Vec<Vec<std::path::PathBuf>> {
         self.lock().write_roots_seen.clone()
     }
+
+    /// The prepared sandbox each streaming turn was handed, in order (`None`: the hub prepared
+    /// none, so the turn's commands would run unconfined).
+    pub fn sandbox_seen(&self) -> Vec<Option<SeenSandbox>> {
+        self.lock().sandbox_seen.clone()
+    }
+}
+
+/// Each entry directly in `dir`, sorted by name, with whether it is an empty real folder.
+fn folder_entries(dir: &std::path::Path) -> Option<Vec<(String, bool)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let empty_dir = entry.file_type().ok()?.is_dir()
+            && std::fs::read_dir(entry.path()).ok()?.next().is_none();
+        out.push((entry.file_name().to_string_lossy().into_owned(), empty_dir));
+    }
+    out.sort();
+    Some(out)
+}
+
+/// What a streaming turn's prepared sandbox confined it to, as the hub handed it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenSandbox {
+    /// The policy's run folder.
+    pub run_root: std::path::PathBuf,
+    /// The policy's scratch folder.
+    pub scratch: std::path::PathBuf,
+    /// The policy's write roots (`None`: unlimited within the run).
+    pub write_roots: Option<Vec<std::path::PathBuf>>,
+    /// The turn's commands may run local servers (the person's setting, unless the hub took it
+    /// away for this turn).
+    pub local_server: bool,
+    /// What the turn's working folder held when the turn started: each entry's name and
+    /// whether it is an empty folder (`None`: no folder, or it could not be read).
+    pub cwd_entries: Option<Vec<(String, bool)>>,
 }
 
 fn wait_steer(exec: &TurnExecutionContext) -> Result<String, ProviderError> {
@@ -518,8 +563,19 @@ impl ProviderDriver for ScriptedDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
+        let seen = exec
+            .sandbox_controller()
+            .take_prepared()
+            .map(|prepared| SeenSandbox {
+                run_root: prepared.policy.run_root().to_path_buf(),
+                scratch: prepared.policy.scratch().to_path_buf(),
+                write_roots: prepared.policy.write_roots().map(<[_]>::to_vec),
+                local_server: prepared.local_server,
+                cwd_entries: ctx.cwd.as_deref().and_then(folder_entries),
+            });
         let (script, streamed) = {
             let mut s = self.account.lock();
+            s.sandbox_seen.push(seen);
             s.mcp_seen
                 .push(ctx.mcp_servers.iter().map(|m| m.name.clone()).collect());
             (s.interactive.pop_front(), s.streamed.pop_front())
@@ -689,6 +745,7 @@ impl ScriptedDriver {
         let thread = {
             let mut s = self.account.lock();
             s.requests.push(req.clone());
+            s.cwd_seen.push(ctx.cwd.clone());
             check_restrictions(&s.capabilities, req)?;
             // A tool call costs one model turn and the final answer another (enforced only when
             // the scripted account declares native `enforces_max_turns`).

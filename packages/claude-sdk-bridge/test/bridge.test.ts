@@ -352,6 +352,19 @@ describe("runBridge", () => {
     expect(governed.calls[0]?.options).toMatchObject({ tools: ["Edit", "Bash"], allowedTools: [], settingSources: [] });
     edit.lines.close();
 
+    // A turn in a private folder with no tool list: every tool, none of the person's settings.
+    const own = mockSdk(async function* () { yield result("ok"); });
+    const priv = session(own.sdk);
+    priv.lines.push(startFrame({ ownSettingsOnly: true }));
+    expect(await priv.done).toBe(0);
+    expect(own.calls[0]?.options).toMatchObject({
+      settingSources: [],
+      strictMcpConfig: true,
+      permissionMode: "default",
+    });
+    expect(own.calls[0]?.options).not.toHaveProperty("tools");
+    priv.lines.close();
+
     const free = mockSdk(async function* () {
       yield result("ok");
     });

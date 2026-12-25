@@ -205,6 +205,7 @@ impl TurnStartSpec {
             strict_pin: false,
             quota_switch: Default::default(),
             exclude_accounts: Vec::new(),
+            private_folder: false,
         }
     }
 

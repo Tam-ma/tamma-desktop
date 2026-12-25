@@ -7705,7 +7705,8 @@ impl Workflows {
                 // history while reading untrusted page content. `allowed_tools: None` avoids
                 // failing closed (`restrictions_unenforced`) on drivers without native tool
                 // allowlists (Codex, ACP), and any reply containing tool calls is retried once
-                // before reporting the check as not done.
+                // before reporting the check as not done. `private_folder`: it runs in an empty
+                // folder of its own.
                 let call_seq = NEXT_FLOW_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let turn_key = format!("{}:{stage_id}:flow:{turn}:{call_seq:x}", wf.workflow_id);
                 let req = crate::ports::ChatRequest {
@@ -7721,6 +7722,7 @@ impl Workflows {
                     model: None,
                     options: None,
                     strict_pin: false,
+                    private_folder: true,
                 };
                 let turn_budget = deadline
                     .saturating_duration_since(std::time::Instant::now())
@@ -15568,8 +15570,10 @@ mod rev580r6 {
         impl crate::ports::ChatModel for CancelAwareChat {
             fn reply(
                 &self,
-                _req: &crate::ports::ChatRequest,
+                req: &crate::ports::ChatRequest,
             ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
+                // The planner names no folder and asks for a private one.
+                assert!(req.private_folder && req.cwd.is_none());
                 self.replying.store(true, Ordering::SeqCst);
                 if self.forgotten.load(Ordering::SeqCst) {
                     self.forgot_before_reply_ended.store(true, Ordering::SeqCst);
