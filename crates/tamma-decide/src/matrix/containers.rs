@@ -332,10 +332,10 @@ fn listed_otherwise(part: &super::PartDecision) -> bool {
 /// Subcommands whose next words are the container's or a name: nothing after them says what the
 /// program itself does.
 const ENDS: &[&str] = &[
-    "attach", "commit", "config", "cp", "create", "diff", "events", "exec", "export", "history",
-    "images", "import", "info", "inspect", "kill", "load", "logs", "ls", "pause", "port", "ps",
-    "pull", "rename", "restart", "run", "save", "scale", "search", "start", "stats", "stop", "tag",
-    "top", "unpause", "up", "update", "version", "wait", "watch",
+    "attach", "commit", "config", "cp", "create", "diff", "events", "export", "history", "images",
+    "import", "info", "inspect", "kill", "load", "logs", "ls", "pause", "port", "ps", "pull",
+    "rename", "restart", "run", "save", "scale", "search", "start", "stats", "stop", "tag", "top",
+    "unpause", "up", "update", "version", "wait", "watch",
 ];
 
 const PUBLISH: &str = "pkg.publish.public";
@@ -343,9 +343,10 @@ const SIGN_IN: &str = "account.credentials.change";
 const DELETE: &str = "container.prune.global";
 
 /// The action the matrix has for what a container program's words `args` say it does, when it is
-/// a worse one than running a container: publish an image, sign in, or delete volumes or what
-/// belongs to other projects. Global options may stand anywhere in front, and Tamma does not know
-/// which of them take a value, so a word that may be the subcommand counts as it.
+/// a worse one than running a container: publish an image, sign in, delete volumes or what
+/// belongs to other projects, or run a command in a container that exists. Global options may
+/// stand anywhere in front, and Tamma does not know which of them take a value, so a word that
+/// may be the subcommand counts as it.
 fn worse_act(args: &[String]) -> Option<&'static str> {
     let has = |rest: &[String], short: char, long: &[&str]| {
         rest.iter().any(|w| match w.strip_prefix("--") {
@@ -374,6 +375,8 @@ fn worse_act(args: &[String]) -> Option<&'static str> {
             "build" | "bake" | "b" if pushes(rest) => Some(PUBLISH),
             "login" => Some(SIGN_IN),
             "reset" => Some(DELETE),
+            // A command in a container that exists: what it may reach is not in the call.
+            "exec" => Some(super::SHELL_OPAQUE),
             "prune" => match group {
                 "builder" | "buildx" | "network" => None,
                 "image" if !has(rest, 'a', &["all"]) => None,
@@ -422,13 +425,6 @@ fn worse_act_within(text: &str) -> Option<&'static str> {
         .find_map(|i| worse_act(&words[i + 1..]))
 }
 
-/// Whether the matrix holds `argv` as `shell.opaque` for its first two words alone: `exec` runs
-/// a command in a container, and every word of it is plain.
-fn runs_inside(argv: &[String]) -> bool {
-    matches!(argv, [_, sub, rest @ ..] if sub == "exec"
-        && !rest.iter().any(|w| varies(w) || w.contains(['(', '<', '>'])))
-}
-
 /// Whether the rules read `part` as a container command in full.
 pub fn read_in_full(part: &super::PartDecision) -> bool {
     part.text.is_some()
@@ -442,11 +438,10 @@ pub fn read_in_full(part: &super::PartDecision) -> bool {
 /// ([`super::CONTAINER_HOST`]), or as the worse one its words name ([`worse_act`]). A part
 /// already at that level keeps its action and level, and so does shell the rules could not take
 /// apart. `words` gives a part's words and whether something in front changes its environment
-/// or folder; `level_of` an action's level; `split` whether the rules split the call into parts.
+/// or folder, and `level_of` an action's level.
 pub(super) fn mark_unread(
     command: &str,
     parts: &mut [super::PartDecision],
-    split: bool,
     words: impl Fn(&str) -> (Vec<String>, bool),
     level_of: impl Fn(&str) -> u8,
 ) {
@@ -479,10 +474,6 @@ pub(super) fn mark_unread(
             }
             Reading::Read | Reading::Other => continue,
         };
-        if split && part.action_id == super::SHELL_OPAQUE && runs_inside(&argv) {
-            part.level = 0;
-            part.opaque_cause = None;
-        }
         mark(part, act);
         marked = true;
     }

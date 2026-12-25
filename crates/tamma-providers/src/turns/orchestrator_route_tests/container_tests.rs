@@ -70,10 +70,6 @@ const UNREAD: &[&str] = &[
     "{d} container create x",
     "{d} start web",
     "{d} restart web",
-    "{d} exec web ls",
-    "{d} exec -it web ls",
-    "{d} exec --privileged web ls",
-    "{d} container exec web ls",
     // Files, engines and settings.
     "{d} cp web:/a src/a.txt",
     "{d} volume create --opt type=none v",
@@ -90,7 +86,6 @@ const UNREAD: &[&str] = &[
     "{d} compose up -d",
     "{d} compose -f compose.yaml up",
     "{d} compose run web",
-    "{d} compose exec web ls",
     "{d} compose down",
     "{d} compose logs",
     "{d}-compose up",
@@ -216,6 +211,23 @@ const WORSE: &[(&str, &str)] = &[
     ("{d} image prune -af", "container.prune.global"),
     ("{d} container prune", "container.prune.global"),
     ("{d} system reset", "container.prune.global"),
+    ("{d} exec web ls", "shell.opaque"),
+    ("{d} exec -it web sh", "shell.opaque"),
+    ("{d} exec --privileged web ls", "shell.opaque"),
+    ("{d} --context c exec web ls", "shell.opaque"),
+    ("{d} container exec web ls", "shell.opaque"),
+    ("{d} compose exec web ls", "shell.opaque"),
+    ("{d} compose -f compose.yaml exec -T web ls", "shell.opaque"),
+    ("{d}-compose exec web ls", "shell.opaque"),
+    ("env A=1 {d} exec web ls", "shell.opaque"),
+    ("env A=1 {d} container exec web ls", "shell.opaque"),
+    ("sh -c '{d} exec web ls'", "shell.opaque"),
+    ("sh -c '{d} compose exec web ls'", "shell.opaque"),
+    ("find src -exec {d} exec web ls ;", "shell.opaque"),
+    ("find src -exec {d} container exec web ls ;", "shell.opaque"),
+    ("find src -exec {d} compose exec web ls ;", "shell.opaque"),
+    ("nohup {d} exec web ls", "shell.opaque"),
+    ("{d} ps && {d} exec web ls", "shell.opaque"),
     ("{d} machine rm", "container.prune.global"),
 ];
 
@@ -310,8 +322,7 @@ fn what_always_asks_still_does_around_a_container() {
 #[test]
 fn a_name_is_not_taken_for_what_the_program_does() {
     for command in [
-        "docker exec push ls",
-        "docker exec web npm login",
+        "docker compose run web npm login",
         "docker compose up push",
         "docker compose run web prune",
         "docker start login",

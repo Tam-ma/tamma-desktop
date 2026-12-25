@@ -6877,7 +6877,7 @@ fn classify_bash(
         if whole.level < ALWAYS_HUMAN || whole.action_id == UNKNOWN_ACTION {
             let opaque = cause.map(|c| (c, Some(command)));
             let mut cls = unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
-            mark_unread_containers(matrix, resolver, command, false, &mut cls.part_decisions);
+            mark_unread_containers(matrix, resolver, command, &mut cls.part_decisions);
             return cls;
         }
         reader_cause = cause;
@@ -7036,7 +7036,7 @@ fn classify_bash(
         }
     }
 
-    mark_unread_containers(matrix, resolver, command, flat.is_some(), &mut parts);
+    mark_unread_containers(matrix, resolver, command, &mut parts);
 
     // The highest part decides: a part the whole-command pass placed lower raises it.
     if let Some(top) = parts.iter().max_by_key(|p| p.level) {
@@ -7134,7 +7134,6 @@ fn mark_unread_containers(
     matrix: &ActionMatrix,
     resolver: &dyn LevelResolver,
     command: &str,
-    split: bool,
     parts: &mut [PartDecision],
 ) {
     let words = |text: &str| {
@@ -7152,7 +7151,7 @@ fn mark_unread_containers(
             .effective_level_with(action, resolver)
             .map_or(ALWAYS_HUMAN, |(level, _)| level)
     };
-    super::containers::mark_unread(command, parts, split, words, level_of);
+    super::containers::mark_unread(command, parts, words, level_of);
 }
 
 /// The words of each command a shell request runs, as the part-by-part pass reads them
