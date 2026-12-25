@@ -620,3 +620,136 @@ fn only_the_person_approves_a_file_issue_card() {
     assert!(handled.get());
     assert!(allowed);
 }
+
+/// #1267: a run on Tamma AI has no step yet that takes another reading back into the run. Its
+/// delivery approval names what nobody decided, says what a "no" does before the person
+/// chooses, and is only the person's. A "no" delivers nothing and loses nothing.
+#[test]
+fn a_cloud_delivery_with_undecided_behaviour_is_asked_and_a_no_keeps_the_change() {
+    for (response, expected) in [("accept", true), ("reject", false)] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = h.open();
+        wf.set_kicker(Arc::new(|_| {}));
+        let capture = Arc::new(Capture {
+            stop_after_start: true,
+            ..Default::default()
+        });
+        wf.set_cloud_planner(capture.clone());
+        // The dial alone never delivers an open point.
+        wf.governance_dial_set(json!({"value":100}), "local:test")
+            .unwrap();
+        wf.workflow_start(
+            json!({"definition_id":"tamma-ai.issue-to-pr","repo_path":repo,
+            "project_id":"shop","brief":"Update the greeting.","test_command":["cargo","test"]}),
+            "local:test",
+        )
+        .unwrap_err();
+        let row = capture.row.lock().unwrap().clone().unwrap();
+        let tree = wf.cloud_worktree(&row).unwrap();
+        std::fs::write(tree.join("README.md"), "hello from the branch\n").unwrap();
+        wf.cloud_commit(&row, "greeting").unwrap();
+        assert!(wf.undecided_delivery(&row).unwrap().is_none());
+
+        let point = |case: &str| {
+            json!({"undecided": case, "built": "it is greeted", "other": "it is refused",
+                "example": {"when": "greet nobody", "built": "hello", "other": "an error"}, "touches": []})
+        };
+        let reply =
+            |points: Value| json!({"verdict":"approve","issues":[],"undecided":points}).to_string();
+        // Both seats name it; one of several cannot drop it. An older reply names nothing.
+        wf.undecided_cloud_reviewed(
+            &row,
+            "seat-0",
+            &reply(json!([point("An empty name")])),
+            false,
+        )
+        .unwrap();
+        let dropped =
+            json!([{"id":"p1","because":"unobservable","touches":[],"why":"nobody looks"}]);
+        wf.undecided_cloud_reviewed(&row, "seat-1", &reply(dropped), false)
+            .unwrap();
+        wf.undecided_cloud_reviewed(
+            &row,
+            "seat-2",
+            r#"{"verdict":"approve","issues":[]}"#,
+            false,
+        )
+        .unwrap();
+        assert!(wf
+            .undecided_cloud_brief(&row)
+            .unwrap()
+            .contains("[p1] An empty name"));
+
+        let open = wf.undecided_delivery(&row).unwrap().unwrap();
+        assert_eq!(open.ids, ["p1"]);
+        assert!(!open.shared.contains("An empty name"), "{}", open.shared);
+        let folder = tree.file_name().unwrap().to_str().unwrap();
+        for text in [
+            "An empty name",
+            "Built: it is greeted",
+            "Other reading: it is refused",
+            "greet nobody",
+            "Reject to deliver nothing: this run then ends without a merge",
+            folder,
+        ] {
+            assert!(open.local.contains(text), "{text}: {}", open.local);
+        }
+
+        let handled = std::cell::Cell::new(false);
+        let delivered = wf
+            .ask_undecided_delivery(&row, &open, || {
+                let card = common::pending_task(&wf, &row.workflow_id);
+                if card.is_null() || handled.get() {
+                    return false;
+                }
+                assert!(!card.to_string().contains("An empty name"), "{card}");
+                let local = wf
+                    .task_inbox_local(json!({"workflow_id": row.workflow_id}))
+                    .unwrap();
+                assert_eq!(local["tasks"][0]["subject"]["local_summary"], open.local);
+                let refused = wf
+                    .task_respond(
+                        json!({"task_id": card["task_id"], "expected_revision": card["revision"],
+                            "command_id": "not-the-person", "response": response}),
+                        "agent:reviewer",
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    refused.stable_code(),
+                    Some(tamma_workflows::undecided::PERSON_ONLY)
+                );
+                common::respond(&wf, &card, response, json!({}));
+                handled.set(true);
+                false
+            })
+            .unwrap();
+        assert!(handled.get());
+        assert_eq!(delivered, expected);
+        assert_eq!(wf.undecided_delivery(&row).unwrap().is_none(), expected);
+        drop(wf);
+
+        // The change and the point outlive a restart, and the run's own result says where the
+        // change is and what the person can do with it.
+        let wf = h.open();
+        wf.set_kicker(Arc::new(|_| {}));
+        let details = wf.undecided_details(&row.workflow_id).unwrap();
+        assert_eq!(details[0]["state"], if expected { "kept" } else { "open" });
+        assert_eq!(details[0]["question"], "An empty name");
+        assert_eq!(
+            std::fs::read_to_string(tree.join("README.md")).unwrap(),
+            "hello from the branch\n"
+        );
+        if !expected {
+            wf.set_cloud_planner(Arc::new(Capture::default()));
+            wf.recover().unwrap();
+            wf.drive(&row.workflow_id).unwrap();
+            let check = status(&wf, &row.workflow_id)["completion_check"].to_string();
+            for text in [
+                "One behaviour is not decided, so the change was not merged.",
+                "Reply with the behaviour you want",
+            ] {
+                assert!(check.contains(text), "{text}: {check}");
+            }
+        }
+    }
+}

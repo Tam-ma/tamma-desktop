@@ -790,7 +790,7 @@ fn same_action_key(a: &str, b: &str) -> bool {
         && matrix.canonical_action_id(a) == matrix.canonical_action_id(b)
 }
 
-fn is_automated_threshold(t: &crate::governance::ResolvedThreshold) -> bool {
+pub(crate) fn is_automated_threshold(t: &crate::governance::ResolvedThreshold) -> bool {
     !t.always_escalate && t.decision == crate::governance::Decision::Automated && t.automated
 }
 

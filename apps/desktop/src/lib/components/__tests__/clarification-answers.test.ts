@@ -112,6 +112,47 @@ describe("A clarity check's questions", () => {
     expect(op["answers"]).toEqual([{ questionId: "a1", answer: "Per account." }]);
   });
 
+  it("offers both readings of behaviour nobody decided, or the person's own words", async () => {
+    const ev = published();
+    const subject = (ev.payload as Record<string, unknown>)["subject"] as Record<string, unknown>;
+    const point = (questionId: string) => ({
+      questionId,
+      question: `Case ${questionId}`,
+      impact: "high",
+      built: `built ${questionId}`,
+      other: `other ${questionId}`,
+      example: { when: "a meeting yesterday", built: "error 400", other: "it is saved" },
+      avoided: ["past dates are skipped"],
+    });
+    subject["questions"] = [point("p1"), point("p2"), point("p3"), point("p4")];
+    applyStoredEvents(daemon.state, [ev], false, []);
+    const decision = daemon.state.decisions.find((d) => d.id === "task-clarify-1")!;
+    const request = vi.spyOn(daemon, "request").mockResolvedValue({ task: null });
+    render(DecisionCard, { props: { decision } });
+    const p1 = screen.getByTestId("undecided-question-p1");
+    for (const text of ["Case p1", "built p1", "other p1", "a meeting yesterday", "error 400", "it is saved", "past dates are skipped"]) {
+      expect(p1).toHaveTextContent(text);
+    }
+    // Nothing is chosen for the person.
+    expect(screen.getAllByRole("radio").filter((r) => (r as HTMLInputElement).checked)).toEqual([]);
+    expect(screen.getByTestId("clarification-submit")).toBeDisabled();
+    await fireEvent.click(screen.getByTestId("undecided-keep-p1"));
+    await fireEvent.click(screen.getByTestId("undecided-other-p2"));
+    // Own words take the place of a choice, and a choice the place of own words.
+    await fireEvent.click(screen.getByTestId("undecided-keep-p3"));
+    await fireEvent.input(screen.getByTestId("clarification-answer-p3"), { target: { value: "Warn, then save." } });
+    expect(screen.getByTestId("undecided-keep-p3")).not.toBeChecked();
+    await fireEvent.click(screen.getByTestId("clarification-submit"));
+    const respondOp = () =>
+      request.mock.calls.map((c) => (c[1] as { op: Record<string, unknown> }).op).find((o) => o["op"] === "task_respond");
+    await vi.waitFor(() => expect(respondOp()).toBeDefined());
+    expect(respondOp()!["answers"]).toEqual([
+      { questionId: "p1", answer: "keep" },
+      { questionId: "p2", answer: "other" },
+      { questionId: "p3", answer: "Warn, then save." },
+    ]);
+  });
+
   it("an escalated clarification card sends its answers too", async () => {
     const ev = published();
     (ev.payload as Record<string, unknown>)["escalated"] = true;

@@ -18482,3 +18482,321 @@ fn what_the_tests_leave_open_reaches_the_reviewer_and_only_the_local_merge_card(
         }
     }
 }
+
+/// One behaviour nobody decided, as a coding turn or a reviewer names it (#1267).
+fn undecided_point(case: &str) -> Value {
+    json!({
+        "undecided": format!("{case} is not decided"),
+        "built": format!("{case} is greeted"),
+        "other": format!("{case} is refused"),
+        "example": {"when": format!("greet with {case}"), "built": "hi", "other": "an error"},
+        "touches": [],
+    })
+}
+
+/// Starts a work run whose coding rounds report `rounds` and whose diff reviews all pass and
+/// name `reviews` (`null`: a reply without the field).
+fn undecided_work(f: &Fx, wf: &Workflows, rounds: &[Value], reviews: &[Value]) -> String {
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    for said in reviews {
+        let mut patch = json!({"verdict": "approve"});
+        if !said.is_null() {
+            patch["undecided"] = said.clone();
+        }
+        f.h.agent.push(Review, Scripted::ReviewPatch(patch));
+    }
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for (round, said) in rounds.iter().enumerate() {
+        let mut green = json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)});
+        if !said.is_null() {
+            green["undecided"] = said.clone();
+        }
+        let code = format!("pub fn greet() -> &'static str {{ \"hi {round}\" }}\n");
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            green,
+            &[("src/greet.rs", &code)],
+        );
+        script_coding_rest(&f.agent, 0);
+        f.runner.push(0, PASS4);
+    }
+    f.start(wf, "Add greeting", json!({"labels": ["tamma:feature"]}))
+}
+
+fn green_prompts(f: &Fx) -> Vec<String> {
+    f.agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt)
+        .collect()
+}
+
+/// Each point of a run as (id, what became of it).
+fn undecided_states(wf: &Workflows, work: &str) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    wf.undecided_details(work)
+        .unwrap()
+        .iter()
+        .map(|p| (text(&p["questionId"]), text(&p["state"])))
+        .collect()
+}
+
+fn states(all: &[(&str, &str)]) -> Vec<(String, String)> {
+    all.iter()
+        .map(|(id, state)| ((*id).to_owned(), (*state).to_owned()))
+        .collect()
+}
+
+fn landed(f: &Fx) -> bool {
+    f.repo.join("src/greet.rs").exists()
+}
+
+/// #1267: what the coding run reports and what the reviewer finds reach the person on one card,
+/// the same point once. Nothing is merged while one of them is open, also with automatic merge
+/// and after a restart. Only the person answers, and the words stay on this computer.
+#[test]
+fn behaviour_nobody_decided_is_asked_once_on_one_card_before_an_automatic_merge() {
+    let f = fx();
+    let wf = open_completable(&f);
+    let work = undecided_work(
+        &f,
+        &wf,
+        &[json!([undecided_point("an empty name")])],
+        &[json!([
+            {"id": "p1"},
+            undecided_point("a long name"),
+            undecided_point("An  empty name"),
+        ])],
+    );
+    let task = common::pending_task(&wf, &work);
+    assert_eq!(task["kind"], "clarification", "{task}");
+    assert_eq!(task["action_key"], "orc.resolve.ambiguity", "{task}");
+    assert_eq!(task["subject"]["questions"].as_array().unwrap().len(), 2);
+    assert!(!landed(&f));
+
+    // The reviewer was given the report's point under the id the person's card uses.
+    let asked = f.h.agent.calls().iter().any(|call| {
+        let call = format!("{call:#?}");
+        call.contains("[p1] an empty name is not decided")
+            && call.contains("Behaviour nobody decided")
+    });
+    assert!(asked, "the reviewer judges what was reported");
+
+    // Desktop's own read has the words, both readings and their results.
+    let local = |wf: &Workflows| {
+        wf.task_inbox_local(json!({"workflow_id": work})).unwrap()["tasks"][0]["subject"]
+            ["questions"]
+            .clone()
+    };
+    let questions = local(&wf);
+    for (i, case) in ["an empty name", "a long name"].iter().enumerate() {
+        let q = &questions[i];
+        assert_eq!(q["questionId"], format!("p{}", i + 1), "{questions}");
+        assert_eq!(q["question"], format!("{case} is not decided"));
+        assert_eq!(q["built"], format!("{case} is greeted"));
+        assert_eq!(q["other"], format!("{case} is refused"));
+        assert_eq!(q["example"]["other"], "an error");
+    }
+
+    // Everything that may leave this computer has ids and counts only.
+    let mut shared = vec![task.to_string(), status(&wf, &work).to_string()];
+    for kind in f.h.event_types() {
+        shared.extend(f.h.events_of(&kind).iter().map(ToString::to_string));
+    }
+    for text in &shared {
+        for words in ["an empty name", "a long name"] {
+            assert!(!text.contains(words), "{words}: {text}");
+        }
+    }
+
+    for (i, who) in ["agent:coder", "orc:proj:orc-1", "schedule:nightly"]
+        .iter()
+        .enumerate()
+    {
+        let answer = json!({"task_id": task["task_id"], "expected_revision": task["revision"],
+            "command_id": format!("not-the-person-{i}"), "response": "accept",
+            "answers": [{"questionId": "p1", "answer": "keep"}, {"questionId": "p2", "answer": "keep"}]});
+        let refused = wf.task_respond(answer, who).unwrap_err();
+        assert_eq!(
+            refused.stable_code(),
+            Some(tamma_workflows::undecided::PERSON_ONLY),
+            "{who}"
+        );
+    }
+
+    // After a restart the card is still there, and nothing was merged.
+    drop(wf);
+    let wf = open_completable(&f);
+    wf.recover().unwrap();
+    let again = common::pending_task(&wf, &work);
+    assert_eq!(again["task_id"], task["task_id"], "{again}");
+    assert_eq!(local(&wf), questions);
+    assert!(!landed(&f));
+
+    // One answer leaves the other point open: it is asked again, alone.
+    common::respond(
+        &wf,
+        &again,
+        "accept",
+        json!({"answers": [{"questionId": "p1", "answer": "keep"}]}),
+    );
+    let rest = common::pending_task(&wf, &work);
+    assert_ne!(rest["task_id"], task["task_id"], "{rest}");
+    assert_eq!(rest["subject"]["questions"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["subject"]["questions"][0]["questionId"], "p2");
+    assert!(!landed(&f));
+
+    // Keeping what was built changes no code: the merge follows with no other coding round.
+    common::respond(
+        &wf,
+        &rest,
+        "accept",
+        json!({"answers": [{"questionId": "p2", "answer": "keep"}]}),
+    );
+    let st = status(&wf, &work);
+    assert_eq!(st["status"], "completed", "{st}");
+    assert!(landed(&f));
+    assert_eq!(green_prompts(&f).len(), 1);
+    assert_eq!(
+        undecided_states(&wf, &work),
+        states(&[("p1", "kept"), ("p2", "kept")])
+    );
+    assert_eq!(
+        wf.undecided_details(&work).unwrap()[0]["decided_by"],
+        "person"
+    );
+    let asked: Vec<Value> =
+        f.h.events_of("WORKFLOW.UNDECIDED.ASKED")
+            .iter()
+            .map(|e| e["asked"].clone())
+            .collect();
+    assert_eq!(asked, [json!(2), json!(1)]);
+}
+
+/// The other reading is a fix round: built from the person's answer, reviewed like any fix, and
+/// neither answered point is asked again when a turn or the reviewer names it once more.
+#[test]
+fn choosing_the_other_reading_is_one_reviewed_fix_round_and_is_not_asked_again() {
+    let f = fx();
+    let wf = open_completable(&f);
+    let both = json!([
+        undecided_point("an empty name"),
+        undecided_point("a long name")
+    ]);
+    let work = undecided_work(
+        &f,
+        &wf,
+        &[both, json!([{"id": "b1"}, {"id": "b2"}])],
+        &[json!([]), json!([undecided_point("an empty name")])],
+    );
+    let task = common::pending_task(&wf, &work);
+    assert_eq!(task["kind"], "clarification", "{task}");
+    common::respond(
+        &wf,
+        &task,
+        "accept",
+        json!({"answers": [{"questionId": "p1", "answer": "other"}, {"questionId": "p2", "answer": "keep"}]}),
+    );
+    let st = status(&wf, &work);
+    assert_eq!(st["status"], "completed", "{st}");
+    assert!(landed(&f));
+    let greens = green_prompts(&f);
+    assert_eq!(greens.len(), 2);
+    for text in [
+        "Behaviour p1: an empty name is not decided",
+        "Not what was built. Do this instead: an empty name is refused",
+        "Keep what was built: a long name is greeted",
+        "[b1] an empty name is not decided",
+    ] {
+        assert!(greens[1].contains(text), "{text}: {}", greens[1]);
+    }
+    let reviews =
+        f.h.agent
+            .calls()
+            .iter()
+            .filter(|call| format!("{call:?}").contains("Behaviour nobody decided"))
+            .count();
+    assert_eq!(reviews, 2, "the fix is reviewed");
+    assert_eq!(f.h.events_of("WORKFLOW.UNDECIDED.ASKED").len(), 1);
+    assert_eq!(
+        undecided_states(&wf, &work),
+        states(&[("p1", "changed"), ("p2", "kept")])
+    );
+}
+
+/// The rule for the requirements holds here too: Tamma decides alone only when the action's
+/// level and the dial are both 100, and it is recorded as Tamma's choice. Work whose agents say
+/// nothing about it, as before #1267, goes on as it did.
+#[test]
+fn tamma_keeps_what_was_built_only_when_the_level_and_the_dial_are_both_100() {
+    for (level, dial, reported, asks) in [
+        (true, 100, true, false),
+        (true, 90, true, true),
+        (false, 100, false, false),
+    ] {
+        let f = fx();
+        let wf = open_completable(&f);
+        if level {
+            wf.governance_action_override_set(
+                json!({"action_id": "orc.resolve.ambiguity", "level": 100, "acknowledged": "always-ask-warning/1"}),
+                "local:test",
+            )
+            .unwrap();
+        }
+        wf.governance_dial_set(json!({"value": dial}), "local:test")
+            .unwrap();
+        let said = if reported {
+            json!([undecided_point("an empty name")])
+        } else {
+            Value::Null
+        };
+        let work = undecided_work(&f, &wf, &[said], &[Value::Null]);
+        let case = format!("level {level}, dial {dial}, reported {reported}");
+        if asks {
+            let task = common::pending_task(&wf, &work);
+            assert_eq!(task["kind"], "clarification", "{case}: {task}");
+            assert!(!landed(&f), "{case}");
+            continue;
+        }
+        let st = status(&wf, &work);
+        assert_eq!(st["status"], "completed", "{case}: {st}");
+        assert!(landed(&f), "{case}");
+        assert!(f.h.events_of("WORKFLOW.UNDECIDED.ASKED").is_empty());
+        let details = wf.undecided_details(&work).unwrap();
+        assert_eq!(details.len(), usize::from(reported), "{case}");
+        for p in details {
+            assert_eq!(p["state"], "kept", "{case}: {p}");
+            assert_eq!(p["decided_by"], "tamma", "{case}: {p}");
+        }
+    }
+}
+
+/// Rejecting the card stops the work there: nothing is merged and the point stays readable.
+#[test]
+fn rejecting_the_card_merges_nothing_and_keeps_the_point_readable() {
+    let f = fx();
+    let wf = open_completable(&f);
+    let work = undecided_work(
+        &f,
+        &wf,
+        &[json!([undecided_point("an empty name")])],
+        &[json!([])],
+    );
+    let task = common::pending_task(&wf, &work);
+    common::respond(&wf, &task, "reject", json!({}));
+    let st = status(&wf, &work);
+    assert_ne!(st["status"], "completed", "{st}");
+    assert!(!landed(&f));
+    assert_eq!(undecided_states(&wf, &work), states(&[("p1", "open")]));
+}

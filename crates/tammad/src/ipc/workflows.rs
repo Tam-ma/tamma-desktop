@@ -753,7 +753,17 @@ pub(crate) async fn dispatch(
     let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {
         if method == "workflow.status" {
-            return workflow_status_call(&wf, &turns, threads.as_deref(), is_agent, raw);
+            // What became of the behaviour nobody decided, in the agents' words: only for Tamma
+            // Desktop on this computer.
+            let details = desktop
+                .then(|| raw["workflow_id"].as_str().map(str::to_owned))
+                .flatten();
+            let mut status = workflow_status_call(&wf, &turns, threads.as_deref(), is_agent, raw)?;
+            if let Some(id) = details {
+                status["undecided"] =
+                    serde_json::json!(wf.undecided_details(&id).map_err(rpc_error)?);
+            }
+            return Ok(status);
         }
         if method.starts_with("orc.agent.")
             || matches!(

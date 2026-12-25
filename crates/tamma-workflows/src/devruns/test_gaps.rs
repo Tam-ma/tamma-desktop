@@ -57,20 +57,7 @@ impl Said {
             *self = Said::default();
         }
         for line in lines {
-            let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            let bare = words.trim_end_matches('.');
-            if bare.is_empty()
-                || bare.eq_ignore_ascii_case("none")
-                || bare.eq_ignore_ascii_case("n/a")
-            {
-                continue;
-            }
-            let text = if words.chars().count() > MAX_CHARS {
-                let cut: String = words.chars().take(MAX_CHARS - 1).collect();
-                format!("{cut}…")
-            } else {
-                words
-            };
+            let Some(text) = clean(&line) else { continue };
             if let Some(same) = self.lines.iter_mut().find(|l| l.text == text) {
                 same.earlier = false;
             } else if self.lines.len() < MOST_KEPT {
@@ -105,6 +92,20 @@ impl Said {
         }
         out.join("\n")
     }
+}
+
+/// One reported text on one line, bounded; `None` when it says nothing.
+pub(crate) fn clean(line: &str) -> Option<String> {
+    let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bare = words.trim_end_matches('.');
+    if bare.is_empty() || bare.eq_ignore_ascii_case("none") || bare.eq_ignore_ascii_case("n/a") {
+        return None;
+    }
+    if words.chars().count() <= MAX_CHARS {
+        return Some(words);
+    }
+    let cut: String = words.chars().take(MAX_CHARS - 1).collect();
+    Some(format!("{cut}…"))
 }
 
 /// The lines of a reply's field; `None` when the reply does not say (no field, or nothing in it
@@ -145,6 +146,22 @@ pub struct TestGaps {
 impl TestGaps {
     pub fn is_empty(&self) -> bool {
         self.avoided.count() == 0 && self.not_written.count() == 0
+    }
+
+    /// The places in a reply's `avoided` list, as the texts they are kept under: `""` for one
+    /// that says nothing, so the places still count.
+    pub(crate) fn avoided_places(reply: &Value) -> Vec<String> {
+        said_lines(&reply["avoided"])
+            .unwrap_or_default()
+            .iter()
+            .map(|l| clean(l).unwrap_or_default())
+            .collect()
+    }
+
+    /// The same without the known behaviours in `asked`, which the person was asked about.
+    pub(crate) fn without_avoided(mut self, asked: &[String]) -> Self {
+        self.avoided.lines.retain(|l| !asked.contains(&l.text));
+        self
     }
 
     /// Reads a reply of a turn that writes tests.

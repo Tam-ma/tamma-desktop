@@ -1684,11 +1684,17 @@ impl Workflows {
     /// What a coding run's turns say its tests leave open. The words stay in the run's own
     /// data: a work run's output is read by the Orchestrator and by paired devices.
     pub(crate) fn said_test_gaps(&self, run_id: &str) -> super::test_gaps::TestGaps {
+        self.reported(run_id).0
+    }
+
+    /// What a coding run's turns reported for the next one to check: what its tests leave open,
+    /// and the behaviour nobody decided.
+    fn reported(&self, run_id: &str) -> (super::test_gaps::TestGaps, crate::undecided::Undecided) {
         match self.read(|c| store::data(c, run_id)) {
-            Ok(data) => data.facts.test_gaps,
+            Ok(data) => (data.facts.test_gaps, data.facts.undecided),
             Err(e) => {
-                tracing::warn!(run_id, error = %e, "what the tests leave open could not be read");
-                super::test_gaps::TestGaps::default()
+                tracing::warn!(run_id, error = %e, "what the run reported could not be read");
+                Default::default()
             }
         }
     }
@@ -1740,8 +1746,10 @@ impl Workflows {
                 .map(|o| o.text())
                 .filter(|s| !s.is_empty())
         });
+        let (test_gaps, undecided) = before.map(|id| self.reported(id)).unwrap_or_default();
         let mut facts = Facts {
-            test_gaps: before.map(|id| self.said_test_gaps(id)).unwrap_or_default(),
+            test_gaps,
+            undecided,
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
             single_session,

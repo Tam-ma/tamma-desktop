@@ -3282,6 +3282,7 @@ export function applyStoredEvents(
   const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
+  const undecidedCards = new Set<string>();
   const chatQuestions = new Set<string>();
   const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
@@ -3307,6 +3308,8 @@ export function applyStoredEvents(
       if (sub && typeof sub === "object" && (sub as Payload)["kind"] === "git-commit-push" && (sub as Payload)["id"] === "hooks") {
         if (id) hookCards.add(id);
       }
+      // A delivery approval with behaviour nobody decided: what it is stays out of the event.
+      if (id && sub && typeof sub === "object" && Array.isArray((sub as Payload)["undecided"])) undecidedCards.add(id);
     }
     if (!suppressTransients && ev.type === "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED" && !effects.some((e) => e.type === "roles.appended")) {
       effects.push({ type: "roles.appended" });
@@ -3370,7 +3373,7 @@ export function applyStoredEvents(
   }
   if (waiting.size) effects.push({ type: "tasks.refresh", workflowIds: [...waiting] });
   const escalated = new Set<string>();
-  for (const id of escalationCards) {
+  for (const id of [...escalationCards, ...undecidedCards]) {
     const d = decision(state, id);
     if (d?.status === "pending" && d.workflowId) escalated.add(d.workflowId);
   }

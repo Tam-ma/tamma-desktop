@@ -659,7 +659,7 @@ pub const LOCAL_COMMAND: &str = "local_command";
 pub const LOCAL_COMMAND_TRUNCATED: &str = "local_command_truncated";
 
 /// A task's subject without its local-only fields ([`LOCAL_SUMMARY`], [`LOCAL_COMMAND`],
-/// [`LOCAL_COMMAND_TRUNCATED`]).
+/// [`LOCAL_COMMAND_TRUNCATED`], the words of undecided behaviour).
 fn without_local_summary(subject: &Value) -> Value {
     let mut out = subject.clone();
     if let Some(o) = out.as_object_mut() {
@@ -667,6 +667,7 @@ fn without_local_summary(subject: &Value) -> Value {
         o.remove(LOCAL_COMMAND);
         o.remove(LOCAL_COMMAND_TRUNCATED);
     }
+    crate::undecided::without_words(&mut out);
     out
 }
 
@@ -960,6 +961,7 @@ impl Workflows {
             // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
             crate::asked::check_answer(tx, &task.bookmark_id, principal)?;
+            crate::undecided::check_answer(&task.subject, principal)?;
             crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
             crate::deferred_issue::check_person_answer(tx, &task.bookmark_id, principal)?;
             let bookmark = get_bookmark(tx, &task.bookmark_id)?;

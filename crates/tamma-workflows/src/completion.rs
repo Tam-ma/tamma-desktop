@@ -10916,6 +10916,13 @@ impl Workflows {
             {
                 landed_reason = msg.to_owned();
             }
+            // Held back for behaviour nobody decided: say so, where the change is and what
+            // the person can do with it.
+            if !landed {
+                if let Some(left) = self.undecided_left(wf) {
+                    landed_reason = left;
+                }
+            }
             summary = base.summary.clone();
             test_count = base.tests.len();
             test_cache = base.test_cache.clone();

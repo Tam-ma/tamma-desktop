@@ -405,6 +405,42 @@ impl DaemonExecutor {
         self.allowed_until(ctx.cancel, action, title)
     }
 
+    /// What a reviewer of the change is asked about behaviour nobody decided.
+    fn undecided_brief(&self) -> Option<String> {
+        let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
+        match w.undecided_cloud_brief(wf) {
+            Ok(ask) => Some(format!("\n\n{ask}")),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the behaviour nobody decided");
+                None
+            }
+        }
+    }
+
+    /// Whether the reviewed change may be delivered: the review's own acceptance, or the
+    /// person's answer when the change holds behaviour nobody decided. If those points cannot be
+    /// read, nothing is delivered.
+    fn accept_delivery(&self, ctx: &StepContext<'_>) -> bool {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return false;
+        };
+        let asked = match w.undecided_delivery(wf) {
+            Ok(Some(open)) => w.ask_undecided_delivery(wf, &open, || ctx.cancel.is_cancelled()),
+            Ok(None) => {
+                return self.allowed(
+                    ctx,
+                    "document-type:review",
+                    "Accept the review and deliver this change?",
+                )
+            }
+            Err(e) => Err(e),
+        };
+        asked.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not ask about behaviour nobody decided");
+            false
+        })
+    }
+
     fn allowed_forced_human(&self, ctx: &StepContext<'_>, action: &str, title: &str) -> bool {
         self.workflows.upgrade().is_some_and(|w| {
             w.authorize_cloud_action_forced(self.workflow.as_ref(), action, title, || {
@@ -758,6 +794,8 @@ impl DaemonExecutor {
                 }
             }
         }
+        // A review of a change also looks for behaviour nobody decided; one of a plan has none yet.
+        let asks_undecided = is_review && !is_triage && (diff.is_some() || delivery.verified);
         if is_review {
             delivery.approved = false;
             input.push_str(
@@ -766,6 +804,11 @@ Return a JSON object with:
 - "verdict": "approve", "request_changes", or "reject"
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
             );
+            if asks_undecided {
+                if let Some(ask) = self.undecided_brief() {
+                    input.push_str(&ask);
+                }
+            }
         }
         // The run's own records, private temp folder, commits, and (when running in a managed
         // worktree) the project's original checkout, from the run as stored now (not the row this
@@ -1199,6 +1242,17 @@ Return a JSON object with:
                                     stage = %d.stage_id,
                                     "could not save the cloud step's local output"
                                 );
+                                output_unsaved = true;
+                            }
+                        }
+                        // The points a review names are asked before delivery: a review whose
+                        // points could not be kept approves nothing.
+                        if asks_undecided && !output_unsaved && verdict != Some(None) {
+                            let key = format!("{}:{}:{}", ctx.run_id, d.stage_id, d.step_seq);
+                            if let Err(e) =
+                                w.undecided_cloud_reviewed(wf, &key, &text_to_keep, true)
+                            {
+                                tracing::warn!(error = %e, stage = %d.stage_id, "could not keep the review's undecided behaviour");
                                 output_unsaved = true;
                             }
                         }
@@ -1921,11 +1975,7 @@ merge from it. Push the base branch to have it synced."
         if !delivery.verified || !delivery.approved {
             return CallOutcome::blocked("git_action.requires_approval");
         }
-        if !self.allowed(
-            ctx,
-            "document-type:review",
-            "Accept the review and deliver this change?",
-        ) {
+        if !self.accept_delivery(ctx) {
             return denied("governance.denied");
         }
         let change = match self.deliverable_change(ctx, &w, wf, delivery) {
@@ -2131,11 +2181,7 @@ merge from it. Push the base branch to have it synced."
                 if !delivery.verified || !delivery.approved {
                     return CallOutcome::blocked("git_action.requires_approval");
                 }
-                if !self.allowed(
-                    ctx,
-                    "document-type:review",
-                    "Accept the review and deliver this change?",
-                ) {
+                if !self.accept_delivery(ctx) {
                     return CallOutcome {
                         action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
                         ..CallOutcome::blocked("governance.denied")
@@ -3508,6 +3554,11 @@ Return a JSON object with:
 - "verdict": "approve", "request_changes", or "reject"
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
         );
+        if diff.is_some() || !check_output.trim().is_empty() {
+            if let Some(ask) = self.undecided_brief() {
+                input.push_str(&ask);
+            }
+        }
 
         let in_worktree = self.worktree.get().is_some();
         let (evidence, original_checkout, revisions, scratch_dir) =
@@ -3795,8 +3846,17 @@ Return a JSON object with:
             votes.rejected,
             votes.undecided
         ));
+        let mut undecided_unsaved = false;
         if let Some(panel) = panel {
-            for seat in panel.seats {
+            let alone = panel.seats.len() == 1;
+            for (i, seat) in panel.seats.into_iter().enumerate() {
+                if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                    let key = format!("{}:{}:{}:{i}", ctx.run_id, d.stage_id, d.step_seq);
+                    if let Err(e) = w.undecided_cloud_reviewed(wf, &key, &seat.output, alone) {
+                        tracing::warn!(error = %e, stage = %d.stage_id, "could not keep a seat's undecided behaviour");
+                        undecided_unsaved = true;
+                    }
+                }
                 let status_label = match seat.approved {
                     Some(true) => "approved",
                     Some(false) => "rejected",
@@ -3810,7 +3870,7 @@ Return a JSON object with:
                 all_open_issues.extend(seat.open_issues);
             }
         }
-        let mut persistence_failed = false;
+        let mut persistence_failed = undecided_unsaved;
         match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
                 if let Err(e) = w.keep_cloud_output(

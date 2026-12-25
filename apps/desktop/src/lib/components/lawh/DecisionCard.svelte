@@ -20,6 +20,7 @@
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { DecisionOption, LawhDecision } from "../../ipc/types";
+  import { KEEP_BUILT, OTHER_READING } from "../../lawh/clarification";
   import { decisionDetailRows, formatDecisionHeader } from "../../lawh/document-view";
   import { escalationReason, escalationSummary, escalationText } from "../../lawh/escalation";
   import { reversible, snoozePresets, type PerformOptions, type ReversibleKind } from "../../reversible/actions.svelte";
@@ -74,6 +75,12 @@
       return answer ? [{ questionId: q.id, answer }] : [];
     }),
   );
+  // Behaviour nobody decided: each point is a choice between two readings, or the person's own.
+  const isUndecided = $derived(questions.some((q) => q.readings));
+  const ownWords = (id: string): string => {
+    const answer = answers[answerKey(id)] ?? "";
+    return answer === KEEP_BUILT || answer === OTHER_READING ? "" : answer;
+  };
   // A test command card: the suggested command in an editable field. Confirm sends the field's
   // command (edited or not); Decline is the only other choice.
   const isTestCommand = $derived(isTask && decision.taskKind === "test_command");
@@ -752,8 +759,44 @@
               if (answered.length) void submit("accept");
             }}
           >
-            <p class="text-2xs text-muted">{i18n.t("decision.clarifyIntro")}</p>
+            <p class="text-2xs text-muted">{i18n.t(isUndecided ? "undecided.intro" : "decision.clarifyIntro")}</p>
             {#each questions as q (q.id)}
+              {#if q.readings}
+                {@const r = q.readings}
+                <fieldset class="flex flex-col gap-1 border-t border-line pt-2 text-xs" disabled={busy || blockedByCliDaemon} data-testid="undecided-question-{q.id}">
+                  <legend class="break-words text-fg">{q.text}</legend>
+                  <p class="break-words text-muted">{i18n.t("undecided.example", { text: r.when })}</p>
+                  {#each [{ value: KEEP_BUILT, label: "undecided.keep", text: r.built, result: r.builtResult }, { value: OTHER_READING, label: "undecided.change", text: r.other, result: r.otherResult }] as const as choice (choice.value)}
+                    <label class="flex items-start gap-2">
+                      <input
+                        type="radio"
+                        class="mt-0.5"
+                        name="{clarifyFieldPrefix}-{q.id}-reading"
+                        value={choice.value}
+                        checked={answers[answerKey(q.id)] === choice.value}
+                        onchange={() => (answers[answerKey(q.id)] = choice.value)}
+                        data-testid="undecided-{choice.value}-{q.id}"
+                      />
+                      <span class="min-w-0 break-words">
+                        {i18n.t(choice.label, { text: choice.text })}
+                        <span class="block text-muted">{i18n.t("undecided.result", { text: choice.result })}</span>
+                      </span>
+                    </label>
+                  {/each}
+                  {#each r.avoided as line (line)}
+                    <p class="break-words text-2xs text-muted">{i18n.t("undecided.avoided", { text: line })}</p>
+                  {/each}
+                  <textarea {...plainText}
+                    aria-label={i18n.t("undecided.own")}
+                    rows="1"
+                    class="field h-auto w-full resize-y py-1.5 text-xs"
+                    placeholder={i18n.t("undecided.own")}
+                    value={ownWords(q.id)}
+                    oninput={(e) => (answers[answerKey(q.id)] = e.currentTarget.value)}
+                    data-testid="clarification-answer-{q.id}"
+                  ></textarea>
+                </fieldset>
+              {:else}
               <label for="{clarifyFieldPrefix}-{q.id}" class="flex flex-col gap-1 text-2xs text-muted">
                 <span class="text-xs text-fg" aria-hidden="true">{q.text}</span>
                 <textarea {...plainText}
@@ -767,6 +810,7 @@
                   data-testid="clarification-answer-{q.id}"
                 ></textarea>
               </label>
+              {/if}
             {/each}
             <div class="flex flex-wrap items-center justify-end gap-2">
               {#if requiresAck && !ack}
