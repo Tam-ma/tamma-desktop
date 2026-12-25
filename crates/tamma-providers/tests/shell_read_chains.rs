@@ -1368,3 +1368,136 @@ fn the_floor_is_off_only_inside_the_verified_sandbox() {
         "{line}: {action}"
     );
 }
+
+/// Reading the history starts no program: a field, an option or a command that checks a
+/// signature asks, whatever the repository's settings say.
+#[test]
+fn a_history_read_that_checks_signatures_asks() {
+    let run = Run::new("history-fields");
+    let policy = run.policy(CHECKS);
+    let asks = |line: &str| run.decide(&policy, &bash(&run.fill(line))).1;
+    let wrong: Vec<&str> = [
+        "git log -1 --format='%G?'",
+        "git log -1 --format='%h %+GS'",
+        "git log -1 --format='%-GK'",
+        "git log -1 --format='% GF'",
+        "git log -1 --format='%<(9)%GP'",
+        "git log -1 --format='%%%GT'",
+        "git log -1 --pretty='format:%GG'",
+        "git log -1 --stat --format=\"%G?\"",
+        "git show -s --format='%G?' HEAD",
+        "git reflog -1 --format='%G?'",
+        "git reflog show -1 --format='%G?'",
+        "git rev-list -1 --format='%G?' HEAD",
+        "git diff-tree -s --format='%G?' HEAD",
+        "git shortlog -1 --format='%G?' HEAD",
+        "git log -1 --show-signature",
+        "git show -s --show-signature HEAD",
+        "git for-each-ref --format='%(signature)'",
+        "git for-each-ref --format='%(refname) %(signature:grade)'",
+        "git for-each-ref --sort=signature:grade",
+        "git for-each-ref --sort -signature:grade",
+        "git branch --format='%(signature:grade)'",
+        "git branch --sort=-signature:grade",
+        "git tag -v v1",
+        "git tag --verify v1",
+        "git verify-tag v1",
+        "git verify-commit HEAD",
+        "f='%G?'; git log -1 --format=\"$f\"",
+        "for f in '%G?'; do git log -1 --format=\"$f\"; done",
+        "git log -1 --format=\"$(echo %G?)\"",
+        "git --no-pager log -1 --format='%G?'",
+        "ls && git log -1 --format='%G?' | head -1",
+    ]
+    .into_iter()
+    .filter(|line| !asks(line))
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for line in [
+        "git log -1 --format='%h %s 100%%G'",
+        "git log --format='%H %an' {FIRST}..{SHA}",
+        "git for-each-ref --format='%(refname) %(contents:signature)'",
+        "git for-each-ref --sort=-committerdate",
+    ] {
+        assert!(!asks(line), "{line}");
+    }
+}
+
+/// The same when only the settings ask for it: a repository that names its own program and has
+/// plain reads check signatures. One of the two alone changes nothing.
+#[test]
+fn settings_that_check_signatures_make_a_history_read_ask() {
+    let reads = [
+        "git log -1",
+        "git log --stat -1",
+        "git log -1 --format='%H'",
+        "git show --stat HEAD",
+    ];
+    let program = ("gpg.program", "/bin/false");
+    for (n, (settings, held)) in [
+        (vec![program], false),
+        (vec![("log.showSignature", "true")], false),
+        (vec![program, ("log.showSignature", "false")], false),
+        (vec![program, ("pretty.mine", "%h")], false),
+        (vec![program, ("log.showSignature", "true")], true),
+        (vec![program, ("format.pretty", "%h %G?")], true),
+        (vec![program, ("pretty.mine", "%G?")], true),
+        (
+            vec![
+                ("gpg.ssh.program", "/bin/false"),
+                ("log.showSignature", "true"),
+            ],
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new(&format!("history-settings-{n}"));
+        for (key, value) in &settings {
+            git(&run.worktree, &["config", key, value]);
+        }
+        let policy = run.policy(CHECKS);
+        for line in reads {
+            assert_eq!(
+                run.decide(&policy, &bash(line)).1,
+                held,
+                "{line}: {settings:?}"
+            );
+        }
+    }
+}
+
+/// Settings the repository's own config includes, and those of the worktree's own config,
+/// count like its own.
+#[test]
+fn included_and_worktree_settings_count_as_the_repositorys_own() {
+    const BOTH: &str = "[gpg]\n\tprogram = /bin/false\n[log]\n\tshowSignature = true\n";
+    for (n, (setup, held)) in [
+        (vec!["include.path"], true),
+        (vec!["includeIf.gitdir:**.path"], true),
+        (vec!["includeIf.gitdir:/no/such/folder/.path"], false),
+        (vec!["--worktree"], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new(&format!("history-includes-{n}"));
+        let extra = run.scratch.join("extra.gitconfig");
+        if setup == ["--worktree"] {
+            git(
+                &run.worktree,
+                &["config", "extensions.worktreeConfig", "true"],
+            );
+            for (key, value) in [("gpg.program", "/bin/false"), ("log.showSignature", "true")] {
+                git(&run.worktree, &["config", "--worktree", key, value]);
+            }
+        } else {
+            std::fs::write(&extra, BOTH).unwrap();
+            let extra = extra.to_str().unwrap().replace('\\', "/");
+            git(&run.worktree, &["config", setup[0], &extra]);
+        }
+        let asks = |line: &str| run.decide(&run.policy(CHECKS), &bash(line)).1;
+        assert_eq!(asks("git log -1 --stat"), held, "{setup:?}");
+    }
+}
