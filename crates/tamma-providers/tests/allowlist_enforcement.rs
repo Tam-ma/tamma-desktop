@@ -110,6 +110,15 @@ impl Agent {
     }
 
     fn reply(&self, req: &Value, result: Value) {
+        // Codex says which permission profile a thread runs.
+        let mut result = result;
+        let wanted = &req["params"]["config"]["default_permissions"];
+        if wanted.is_string()
+            && result.get("thread").is_some()
+            && result.get("activePermissionProfile").is_none()
+        {
+            result["activePermissionProfile"] = json!({"id": wanted});
+        }
         self.emit(json!({"id": req["id"], "result": result}));
     }
 
@@ -317,6 +326,8 @@ fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
         mcp_servers: Vec::new(),
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        read_roots: Vec::new(),
+        dial: None,
     };
     Fixture {
         _tmp: tmp,
@@ -349,6 +360,21 @@ fn fast_rpc_limits() -> RpcLimits {
 // 1. Codex (`app-server`): read-only sandbox + pre-execution allowlist enforcement.
 // ---------------------------------------------------------------------------------------------
 
+/// What `start` sets in the permission profile it selects.
+fn profile_of(start: &Value) -> impl Fn(&str) -> Value + '_ {
+    let config = &start["params"]["config"];
+    let name = config["default_permissions"].as_str().expect("a profile");
+    // A `sandbox` field would replace the profile.
+    assert!(start["params"].get("sandbox").is_none(), "{start}");
+    move |key: &str| config[format!("permissions.{name}.{key}")].clone()
+}
+
+fn assert_read_only_profile(start: &Value) {
+    let set = profile_of(start);
+    assert_eq!(set("extends"), ":read-only", "{start}");
+    assert!(set("network.enabled").is_null(), "{start}");
+}
+
 #[test]
 fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows_read() {
     for home in [AccountHome::Isolated, AccountHome::System] {
@@ -364,19 +390,13 @@ fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows
             let cfg_read = a.expect("config/read");
             a.reply(&cfg_read, json!({"config": {}, "layers": []}));
 
-            // thread/start MUST use `sandbox: "read-only"` and `approvalPolicy: "untrusted"`,
-            // never `workspace-write` or `tamma-workspace`.
+            // thread/start MUST use a `:read-only` profile without network and
+            // `approvalPolicy: "untrusted"`, never one that may write.
             let start = a.expect("thread/start");
-            assert_eq!(start["params"]["sandbox"], "read-only", "{home:?}: {start}");
+            assert_read_only_profile(&start);
             assert_eq!(
                 start["params"]["approvalPolicy"], "untrusted",
                 "{home:?}: {start}"
-            );
-            assert!(
-                start["params"]
-                    .pointer("/config/default_permissions")
-                    .is_none(),
-                "read-only step must not use workspace-write profile: {start}"
             );
             a.reply(&start, json!({"thread": {"id": "th-1"}, "model": "gpt-5"}));
             let mcp_list = a.expect("mcpServerStatus/list");
@@ -1387,7 +1407,7 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
         let start = a.expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
         assert_eq!(start["params"]["approvalsReviewer"], "user");
-        assert_eq!(start["params"]["sandbox"], "read-only");
+        assert_read_only_profile(&start);
         let cfg = &start["params"]["config"];
         assert_eq!(cfg["web_search"], "disabled", "{cfg}");
         assert_eq!(cfg["features.multi_agent"], false, "{cfg}");
@@ -1619,7 +1639,7 @@ fn acp_fs_read_text_file_routes_through_exec_decide_and_blocks_env_secrets() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
+fn codex_read_run_is_not_strictly_read_only_runs_test_command_and_denies_edit() {
     let f = fixture(
         "codex",
         json!({"transport": "app_server"}),
@@ -1634,10 +1654,12 @@ fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
         let start = a.expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
         assert_eq!(start["params"]["approvalsReviewer"], "user");
-        assert_ne!(
-            start["params"].get("sandbox").and_then(Value::as_str),
-            Some("read-only"),
-            "readRun step must NOT enter read-only sandbox: {start}"
+        // A separate sign-in's commands write once they were approved; only a step that may never
+        // run one is without network.
+        assert_eq!(
+            profile_of(&start)("network.enabled"),
+            true,
+            "readRun step must NOT enter the strict read-only profile: {start}"
         );
         a.reply(&start, json!({"thread": {"id": "th-rr"}}));
         let mcp_list = a.expect("mcpServerStatus/list");

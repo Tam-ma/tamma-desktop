@@ -14,9 +14,20 @@ Codex can keep its own saved rules, approved hooks and similar settings. For now
 
 The work goes to the next model for the role, and the chat says which file it was and which model continues. With no other model, Tamma says which file it is: remove the entry, or use another tool. Codex plugins are off in Tamma's turns.
 
-Tamma starts Codex versions 0.150 to 0.180. With an older one, update Codex to 0.180. With a newer one, the work goes to the next model until a Tamma update supports it.
+Tamma starts Codex versions 0.161 to 0.180. With an older one, update Codex to 0.180. With a newer one, the work goes to the next model until a Tamma update supports it.
 
 A full fix is coming: Codex will then run in Tamma without these entries, and you can keep them.
+
+## Files Codex's commands can't read
+
+Commands that Codex runs in Tamma can't read your keys and sign-in files, your browser's and other tools' data, Tamma's own data, or `.env` files of this and your other projects. This also holds for a command you allowed. If a command needs a value from such a file, run it yourself.
+
+- Tamma looks for `.env` files before each message. One that is made while Codex works is closed from the next message on. `.env.example`, `.env.sample` and `.env.template` stay readable.
+- Your Git settings are closed too, because they can hold passwords. Codex's commands get your name, your email and what a commit needs, but no passwords and no aliases.
+- If you sign your commits, Codex can't make one: the commit stops with a message, and you can make it yourself.
+- `~/.npmrc` is closed, so a private package may not install. Install it yourself first.
+- With too many private files to close, Tamma does not start Codex and says so.
+- On Windows this needs Codex's sandbox with administrator setup. Without it, Tamma checks every command Codex wants to run, but a command you allow can read everything you can read.
 
 ## Sign in
 

@@ -112,6 +112,15 @@ impl Agent {
     }
 
     fn reply(&self, req: &Value, result: Value) {
+        // Codex says which permission profile a thread runs.
+        let mut result = result;
+        let wanted = &req["params"]["config"]["default_permissions"];
+        if wanted.is_string()
+            && result.get("thread").is_some()
+            && result.get("activePermissionProfile").is_none()
+        {
+            result["activePermissionProfile"] = json!({"id": wanted});
+        }
         self.emit(json!({"id": req["id"], "result": result}));
     }
 
@@ -311,6 +320,8 @@ fn fixture_at(
         mcp_servers: vec![McpServerSpec::new("tamma", "tamma").arg("mcp")],
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        read_roots: Vec::new(),
+        dial: None,
     };
     Fixture {
         _tmp: tmp,
@@ -422,7 +433,8 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
         let (thread, ts) = codex_open(&a, "thread/start", "th-1", "tu-1");
         let p = &thread["params"];
         assert_eq!(p["model"], "gpt-6.2-astra");
-        assert_eq!(p["approvalPolicy"], "on-request");
+        // A separate sign-in: every command asks.
+        assert_eq!(p["approvalPolicy"], "untrusted");
         assert!(p["cwd"].as_str().unwrap().ends_with("ws"));
         // Context-level and turn-level MCP servers are injected per thread.
         assert_eq!(p["config"]["mcp_servers.tamma"]["command"], "tamma");
@@ -537,6 +549,161 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
     assert!(launches[0].env.values().all(|v| !v.contains("canary")));
     // The process stays alive for the next turn.
     assert_eq!(driver.idle_sessions(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+/// The files `req` keeps closed.
+fn closed_files(req: &Value) -> Vec<String> {
+    let config = &req["params"]["config"];
+    let name = config["default_permissions"].as_str().expect("a profile");
+    let files = config[format!("permissions.{name}.filesystem")]
+        .as_object()
+        .expect("files")
+        .clone();
+    files
+        .into_iter()
+        .filter(|(_, access)| access == "deny")
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// The project's `.env` files are looked up before each turn. A thread that is still loaded keeps
+/// the list it was loaded with: then the turn runs on a new process.
+#[test]
+fn a_new_env_file_is_closed_from_the_next_turn_on() {
+    let f = own_codex(json!({}));
+    let first = put(&f, "ws/.env", "A=1\n");
+    let second = f.root.join("ws/api/.env.local");
+    let (one, both) = (first.clone(), [first, second.clone()]);
+    let has = |req: &Value, path: &std::path::Path| {
+        let real = std::fs::canonicalize(path).unwrap();
+        closed_files(req).contains(&real.to_str().unwrap().to_owned())
+    };
+    let launcher = MockLauncher::with(vec![
+        script(move |a| {
+            codex_handshake(&a);
+            let (start, _) = codex_open(&a, "thread/start", "th-1", "tu-1");
+            assert!(has(&start, &one), "{start}");
+            codex_complete(&a, "th-1", "tu-1");
+            // Nothing changed: the same process and profile.
+            let (again, _) = codex_open(&a, "thread/resume", "th-1", "tu-2");
+            let name = "/params/config/default_permissions";
+            assert_eq!(again.pointer(name), start.pointer(name));
+            codex_complete(&a, "th-1", "tu-2");
+            // As Codex answers for a loaded thread: the profile it has.
+            let resume = a.expect("thread/resume");
+            assert_ne!(resume.pointer(name), start.pointer(name));
+            a.reply(
+                &resume,
+                json!({"thread": {"id": "th-1"}, "model": "m",
+                    "activePermissionProfile": {"id": start.pointer(name)}}),
+            );
+            assert!(a.rx.recv_timeout(WAIT).is_err(), "no turn starts here");
+        }),
+        script(move |a| {
+            codex_handshake(&a);
+            let (resume, _) = codex_open(&a, "thread/resume", "th-1", "tu-3");
+            assert!(both.iter().all(|p| has(&resume, p)), "{resume}");
+            codex_complete(&a, "th-1", "tu-3");
+        }),
+    ]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    driver.run_turn(&f.ctx, &turn("m", "one")).unwrap();
+    let mut next = turn("m", "two");
+    next.native_thread_id = Some("th-1".into());
+    driver.run_turn(&f.ctx, &next).unwrap();
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::write(&second, "B=2\n").unwrap();
+    driver.run_turn(&f.ctx, &next).unwrap();
+    assert_eq!(launcher.launches().len(), 2);
+    drop(driver);
+    launcher.join();
+}
+
+/// Real commits with the Git settings Codex's commands get: with the person's name, and never
+/// unsigned on a computer that signs.
+#[cfg(unix)]
+#[test]
+fn a_commit_has_the_persons_name_and_is_never_left_unsigned() {
+    for (more, signs) in [
+        ("", false),
+        ("[commit]\n\tgpgsign = true\n", true),
+        (
+            "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = ~/.ssh/id\n",
+            true,
+        ),
+    ] {
+        let f = own_codex(json!({}));
+        let own = put(
+            &f,
+            ".gitconfig",
+            &format!("[user]\n\tname = Ada\n\temail = a@example.com\n[credential]\n\thelper = marker\n{more}"),
+        );
+        let (tell, told) = mpsc::channel();
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            codex_handshake(&a);
+            let (start, _) = codex_open(&a, "thread/start", "th-1", "tu-1");
+            tell.send(start).unwrap();
+            codex_complete(&a, "th-1", "tu-1");
+        })]);
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+        let start = told.recv_timeout(WAIT).unwrap();
+        let own = std::fs::canonicalize(own).unwrap();
+        assert!(closed_files(&start).contains(&own.to_str().unwrap().to_owned()));
+        let config = start["params"]["config"]["shell_environment_policy.set.GIT_CONFIG_GLOBAL"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!std::fs::read_to_string(&config).unwrap().contains("marker"));
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(f.root.join("ws"))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        let made = git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        let says = String::from_utf8_lossy(&made.stderr).into_owned();
+        assert_eq!(made.status.success(), !signs, "{says}");
+        assert_eq!(says.contains("signs its commits"), signs, "{says}");
+        let log = git(&["log", "--format=%an %ae"]).stdout;
+        let want = if signs { "" } else { "Ada a@example.com" };
+        assert_eq!(String::from_utf8_lossy(&log).trim(), want);
+        drop(driver);
+        launcher.join();
+    }
+}
+
+/// A Codex that doesn't say it uses Tamma's profile runs no turn.
+#[test]
+fn a_codex_that_does_not_take_the_profile_runs_no_turn() {
+    let f = own_codex(json!({}));
+    let other = |id: Value| {
+        script(move |a| {
+            codex_handshake(&a);
+            let start = a.expect("thread/start");
+            a.reply(
+                &start,
+                json!({"thread": {"id": "th-1"}, "activePermissionProfile": id}),
+            );
+            assert!(a.rx.recv_timeout(WAIT).is_err());
+        })
+    };
+    let launcher = MockLauncher::with(vec![other(json!({"id": ":workspace"})), other(Value::Null)]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+    assert!(e.message.contains("list of files"), "{}", e.message);
+    // Both processes, the first and the fresh one, are gone.
+    assert_eq!((launcher.launches().len(), driver.idle_sessions()), (2, 0));
+    assert!(launcher.kills() >= 2);
     drop(driver);
     launcher.join();
 }
@@ -1241,7 +1408,7 @@ fn a_hook_counts_once_it_is_noted_as_approved() {
             ),
         );
         let launcher = MockLauncher::with(vec![script(|a| {
-            codex_handshake_as(&a, "tamma_desktop/0.150.0 (Test)");
+            codex_handshake_as(&a, "tamma_desktop/0.161.0 (Test)");
             codex_open(&a, "thread/start", "th-1", "tu-1");
             codex_complete(&a, "th-1", "tu-1");
             a.wait_eof();
@@ -1295,8 +1462,8 @@ fn a_codex_version_tamma_does_not_know_runs_no_turn() {
         ),
         ("codex_cli_rs/1.0.0", "codex-cli 1.0.0", "(1.0.0) is newer"),
         (
-            "codex_cli_rs/0.149.1",
-            "codex-cli 0.149.1",
+            "codex_cli_rs/0.160.1",
+            "codex-cli 0.160.1",
             "Update Codex to 0.180",
         ),
         ("codex_cli_rs", "something else", "can't tell its version"),
@@ -1317,7 +1484,7 @@ fn a_codex_version_tamma_does_not_know_runs_no_turn() {
                 "fork" => driver.fork_session(&f.ctx, &req, &exec).unwrap_err(),
                 _ => driver.run_turn(&f.ctx, &req).unwrap_err(),
             };
-            assert_refused(&e, &f, &[why, "versions 0.150 to 0.180 work"]);
+            assert_refused(&e, &f, &[why, "versions 0.161 to 0.180 work"]);
             assert_eq!((launcher.kills() > 0, driver.idle_sessions()), (true, 0));
             drop(driver);
             launcher.join();
@@ -1327,7 +1494,7 @@ fn a_codex_version_tamma_does_not_know_runs_no_turn() {
         *launcher.version.lock().unwrap() = Some(version);
         let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
         let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
-        assert_refused(&e, &f, &[why, "versions 0.150 to 0.180 work"]);
+        assert_refused(&e, &f, &[why, "versions 0.161 to 0.180 work"]);
         assert!(launcher.launches().is_empty(), "exec: {version}");
 
         let f = own_codex(json!({}));
@@ -1347,7 +1514,7 @@ fn a_codex_version_tamma_does_not_know_runs_no_turn() {
 /// The oldest and newest known ones run, a later patch included.
 #[test]
 fn a_known_codex_version_runs_a_turn_each_way() {
-    for version in ["0.150.0", "0.180.0", "0.180.9"] {
+    for version in ["0.161.0", "0.180.0", "0.180.9"] {
         let f = own_codex(json!({}));
         let launcher = MockLauncher::with(vec![script(move |a| {
             codex_handshake_as(&a, &format!("tamma_desktop/{version} (Test)"));
@@ -1360,7 +1527,7 @@ fn a_known_codex_version_runs_a_turn_each_way() {
         drop(driver);
         launcher.join();
     }
-    for said in ["codex-cli 0.150.0", "codex-cli 0.180.9"] {
+    for said in ["codex-cli 0.161.0", "codex-cli 0.180.9"] {
         let f = own_codex(json!({"transport": "exec"}));
         let launcher = MockLauncher::with(vec![script(|a| {
             a.emit(json!({"type": "thread.started", "thread_id": "th-1"}));

@@ -466,6 +466,11 @@ pub struct DriverContext {
     /// own passes them on as the only extra folders it may write (Codex: its `workspace-write`
     /// sandbox's writable roots).
     pub sandbox_write_roots: Vec<PathBuf>,
+    /// Folders outside [`Self::cwd`] the turn may read
+    /// ([`crate::approvals::ReadPolicy::read_roots`]), for a driver that keeps other folders closed.
+    pub read_roots: Vec<PathBuf>,
+    /// The automation dial, for a driver that can't ask during the turn.
+    pub dial: Option<u8>,
 }
 
 /// A stdio MCP server Tamma injects into a harness session.
@@ -3214,6 +3219,8 @@ mod streaming_tests {
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
             sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
         };
         (tmp, ctx)
     }

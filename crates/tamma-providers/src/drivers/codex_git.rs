@@ -1,0 +1,258 @@
+//! Git's settings for the commands Codex runs.
+//!
+//! The person's own Git settings can hold tokens and name programs that hand out passwords, so
+//! they are closed to these commands ([`super::codex_reads`]). `GIT_CONFIG_GLOBAL` names a file
+//! Tamma writes instead, with what a commit needs: the name, the email and how files are stored.
+//! Nothing with a web address goes in.
+//!
+//! Signing a commit needs a key that is closed too. Then the commit stops with a message
+//! ([`NO_SIGN`]): it is never made unsigned because Tamma left the setting out.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use crate::driver::{DriverContext, ProviderError};
+use crate::drivers::codex_refuse::refuse;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What is taken over, as Git prints the names.
+const KEPT: &[&str] = &[
+    "user.name",
+    "user.email",
+    "user.useconfigonly",
+    "user.signingkey",
+    "author.name",
+    "author.email",
+    "committer.name",
+    "committer.email",
+    "commit.gpgsign",
+    "commit.cleanup",
+    "tag.gpgsign",
+    "tag.forcesignannotated",
+    "gpg.format",
+    "core.autocrlf",
+    "core.eol",
+    "core.safecrlf",
+    "core.whitespace",
+    "core.quotepath",
+    "core.longpaths",
+    "core.precomposeunicode",
+    "core.hookspath",
+    "i18n.commitencoding",
+    "init.defaultbranch",
+    "merge.conflictstyle",
+    "merge.ff",
+    "pull.ff",
+    "pull.rebase",
+    "rebase.autosquash",
+    "rebase.autostash",
+    "diff.algorithm",
+    "push.default",
+    "safe.directory",
+];
+
+/// Git LFS as its own installer sets it up: without it a large file would be committed whole.
+const LFS: &str = "[filter \"lfs\"]\n\tclean = \"git-lfs clean -- %f\"\n\tsmudge = \"git-lfs smudge -- %f\"\n\tprocess = \"git-lfs filter-process\"\n\trequired = true\n";
+
+/// Stands in for the program that signs.
+const NO_SIGN: &str = "#!/bin/sh\n\
+echo 'This computer signs its commits, and Tamma keeps the signing key closed to Codex. The commit was not made. Do not turn signing off: tell the person, who can make this commit.' >&2\n\
+exit 1\n";
+
+/// Writes the settings for a turn in `ctx` and returns their folder and file.
+pub(super) fn write(
+    ctx: &DriverContext,
+    home: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), ProviderError> {
+    let env: Vec<(String, String)> = ctx
+        .env
+        .vars()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let own: Vec<PathBuf> = own_files(ctx, home);
+    let listed = if own.iter().any(|f| f.exists()) {
+        let args = ["config", "--global", "--includes", "-z", "--list"].map(str::to_owned);
+        let out = crate::detect::run_probe_command(
+            "git",
+            &args,
+            &env,
+            ctx.cwd.as_deref(),
+            TIMEOUT,
+            &ctx.agent_pids.for_quiet_checks(),
+        );
+        match out {
+            Ok(out) if out.success => out.stdout,
+            // Without Git there is no commit to get wrong.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            _ => return Err(unusable()),
+        }
+    } else {
+        String::new()
+    };
+    let beside = |name: &str| {
+        // What Git falls back to when the setting is missing.
+        let listed = listed
+            .split('\0')
+            .filter_map(|e| e.split_once('\n'))
+            .rfind(|(k, _)| *k == format!("core.{name}sfile"))
+            .map(|(_, v)| match (v.strip_prefix("~/"), home) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => PathBuf::from(v),
+            });
+        let file = listed.or_else(|| {
+            let xdg = ctx.env.get("XDG_CONFIG_HOME").filter(|v| !v.is_empty());
+            let base = xdg
+                .map(PathBuf::from)
+                .or_else(|| Some(home?.join(".config")));
+            let name = if name == "exclude" {
+                "ignore"
+            } else {
+                "attributes"
+            };
+            Some(base?.join("git").join(name))
+        });
+        file.and_then(|f| std::fs::read_to_string(f).ok())
+            .unwrap_or_default()
+    };
+    let (ignore, attributes) = (beside("exclude"), beside("attribute"));
+    let text = settings(&listed);
+    let mut hash = Sha256::new();
+    for part in [&text, &ignore, &attributes, NO_SIGN] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    let mark: String = hash
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    // Named for what is in it: turns side by side don't write over each other.
+    let dir = ctx.profile_root.join("codex-git").join(mark);
+    let at = |name: &str| dir.join(name);
+    let text = format!(
+        "{text}[core]\n\texcludesfile = {}\n\tattributesfile = {}\n[gpg]\n\tprogram = {no}\n[gpg \"ssh\"]\n\tprogram = {no}\n[gpg \"x509\"]\n\tprogram = {no}\n",
+        quoted(&at("ignore").to_string_lossy()),
+        quoted(&at("attributes").to_string_lossy()),
+        no = quoted(&at("no-sign").to_string_lossy()),
+    );
+    put(&dir, "ignore", &ignore)
+        .and_then(|()| put(&dir, "attributes", &attributes))
+        .and_then(|()| put(&dir, "no-sign", NO_SIGN))
+        .and_then(|()| put(&dir, "config", &text))
+        .map_err(|_| unusable())?;
+    let file = at("config");
+    Ok((dir, file))
+}
+
+/// The person's Git settings files, which are closed.
+pub(super) fn own_files(ctx: &DriverContext, home: Option<&Path>) -> Vec<PathBuf> {
+    let var = |n: &str| ctx.env.get(n).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(file) = var("GIT_CONFIG_GLOBAL") {
+        return vec![file];
+    }
+    let mut files: Vec<PathBuf> = home.map(|h| h.join(".gitconfig")).into_iter().collect();
+    files.extend(
+        var("XDG_CONFIG_HOME")
+            .or_else(|| Some(home?.join(".config")))
+            .map(|c| c.join("git/config")),
+    );
+    files
+}
+
+fn unusable() -> ProviderError {
+    refuse(
+        "Tamma did not start Codex: it can't read your Git settings. Check `.gitconfig` with `git config --global --list`, or use another tool."
+            .into(),
+    )
+}
+
+/// The kept settings from `git config -z --list`, as a settings file.
+fn settings(listed: &str) -> String {
+    let mut out = String::from("# Written by Tamma for the commands Codex runs.\n");
+    let mut lfs = false;
+    for entry in listed.split('\0').filter(|e| !e.is_empty()) {
+        // Without a value Git prints the name alone: it means true.
+        let (name, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        lfs |= name == "filter.lfs.clean" || name == "filter.lfs.process";
+        let Some((section, key)) = name.split_once('.').filter(|_| KEPT.contains(&name)) else {
+            continue;
+        };
+        if value.contains("://") {
+            continue;
+        }
+        out.push_str(&format!("[{section}]\n\t{key} = {}\n", quoted(value)));
+    }
+    if lfs {
+        out.push_str(LFS);
+    }
+    out
+}
+
+fn quoted(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Writes `dir/name` in one step, unless it is there as it should be.
+fn put(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    let to = dir.join(name);
+    if std::fs::read_to_string(&to).is_ok_and(|now| now == text) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{name}.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    if name == "no-sign" {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, &to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_a_commit_needs_is_taken_over() {
+        let listed = [
+            "user.name\nA \"B\" \\ C",
+            "user.email\na@example.com",
+            "commit.gpgsign",
+            "credential.helper\nstore",
+            "url.https://u:tok@host/.insteadof\nhttps://host/",
+            "http.https://host/.extraheader\nAuthorization: tok",
+            "include.path\n~/tok.inc",
+            "alias.x\n!sh -c tok",
+            "core.sshcommand\nssh -i tok",
+            "core.hookspath\nhttps://u:tok@host",
+            "gpg.program\n/x/tok",
+            "safe.directory\n/a",
+            "safe.directory\n/b",
+            "filter.lfs.clean\ntok",
+        ]
+        .join("\0");
+        let text = settings(&listed);
+        assert!(!text.contains("tok"), "{text}");
+        assert!(!text.contains("credential") && !text.contains("include"));
+        assert!(text.contains(r#"name = "A \"B\" \\ C""#), "{text}");
+        assert!(text.contains("gpgsign = \"true\""), "{text}");
+        assert_eq!(text.matches("directory = ").count(), 2);
+        assert!(text.contains("git-lfs clean"), "{text}");
+    }
+}

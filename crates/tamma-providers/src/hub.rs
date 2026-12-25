@@ -5438,6 +5438,8 @@ impl ProviderHub {
             mcp_servers: self.default_mcp_servers.clone(),
             agent_pids: self.agent_pids.clone(),
             sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
         })
     }
 
@@ -9499,6 +9501,8 @@ impl ProviderHub {
                 match tamma_core::sandbox_write_roots::from_env() {
                     Ok(roots) => {
                         ctx.sandbox_write_roots = roots.unwrap_or_default();
+                        ctx.read_roots.clone_from(&spec.approval_policy.read_roots);
+                        ctx.dial = Some(spec.approval_policy.dial);
                         // Only Claude Code (its shell commands, on macOS) and Codex take the
                         // roots; say so when another driver runs a turn with them set.
                         if !ctx.sandbox_write_roots.is_empty()
