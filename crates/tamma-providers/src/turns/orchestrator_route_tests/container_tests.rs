@@ -498,7 +498,9 @@ fn a_codex_shell_call_is_decided_the_same() {
                 ..bash("x", "")
             };
             let (_, decision, audit) = ask_at(&run, "wf-x", "implement", true, &req, dial);
-            assert_eq!(decision.is_allow(), dial >= 95, "{dial} {words} {audit}");
+            // On Windows this shell is not a POSIX one, so any call of it asks.
+            let runs = dial >= 95 && !cfg!(windows);
+            assert_eq!(decision.is_allow(), runs, "{dial} {words} {audit}");
             assert_eq!(audit["level"], 95, "{audit}");
             assert_eq!(judge.calls(), 0, "{words}");
         }
