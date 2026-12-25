@@ -267,6 +267,8 @@ describe("the card is in the main chat, not the agent's thread", () => {
     };
     expect(line("spend_over_limit")).toContain("the project is past its monthly spend limit");
     expect(line("outside_checkout")).toContain("it reaches a file or folder outside this run's checkout");
+    expect(line("container_unread")).toContain("it uses containers, and Tamma did not check what they could reach on this computer");
+    expect(line("container_host")).toContain("it gives a container access to this computer beyond the project");
     expect(line("always_asks")).toContain("this action always asks you");
     expect(line()).toContain("this action always asks you");
   });

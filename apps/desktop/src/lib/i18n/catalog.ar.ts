@@ -1208,6 +1208,8 @@ export const ar: Record<MessageKey, string> = {
   "approval.reason.access_floor": "قواعد الوصول في هذه البيئة تطلب سؤالك",
   "approval.reason.spend_over_limit": "تجاوز المشروع حد إنفاقه الشهري",
   "approval.reason.action_missing": "لا يعرف Tamma جزءًا من هذا الأمر",
+  "approval.reason.container_unread": "يستخدم حاويات، ولم يتحقق Tamma مما قد تصل إليه على هذا الحاسوب",
+  "approval.reason.container_host": "يمنح حاوية وصولًا إلى هذا الحاسوب يتجاوز المشروع",
   "approval.reason.unknown_tool": "لا توجد لدى Tamma قاعدة لهذه الأداة",
   "approval.reason.tool_input_unseen": "لا تُظهر الأداة ما تعمل عليه",
   "dock.waitingOnOrchestrator": "{agent} بانتظار Tamma ({tool})",

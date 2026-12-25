@@ -44,6 +44,8 @@
 //!   policy or scope guard holds it too. The engine decides by the levels of the actions the
 //!   model names (`mcp.read.unverified`, `mcp.write.unverified`, ...).
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
+//! - A container command Tamma cannot fully read (`container.unread`) goes to the person at
+//!   every dial, with no model call ([`crate::matrix::containers`]).
 //! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
 //!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
 //!   every dial, and goes to the person as a guard, with no model call
@@ -112,6 +114,7 @@ pub fn route(ask: &Ask<'_>) -> Routing {
     if to_person
         && ask.rules.action_id != ASK_PERSON_ACTION
         && !(ask.shell && super::shell::elevates(ask.input))
+        && !unread_container(ask)
         && unknown_folder_only(ask)
     {
         routing.to = RouteTo::Judge;
@@ -120,6 +123,13 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         routing.answer = None;
     }
     routing
+}
+
+/// Whether a shell ask runs containers in a way Tamma cannot fully read
+/// ([`super::shell::unread_container`]).
+fn unread_container(ask: &Ask<'_>) -> bool {
+    let parts = ask.rules.shape.as_ref().map_or(&[][..], |s| &s.parts);
+    ask.shell && super::shell::unread_container(ask.input, parts)
 }
 
 /// [`route`], by the rules alone.
@@ -152,6 +162,11 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
     // rules hold it as `shell.run.elevated` (101), and the person answers.
     if ask.shell && super::shell::elevates(ask.input) {
         return routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None);
+    }
+    // A container command Tamma cannot fully read is never the model's to name: what it may
+    // reach of the computer is not in what the model is shown. The person answers.
+    if unread_container(ask) {
+        return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
     }
     // Unclear to the rules: the model maps it, unless the engine reads a command in it above
     // the dial itself.

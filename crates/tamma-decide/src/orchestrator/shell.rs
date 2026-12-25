@@ -35,6 +35,12 @@ fn run_strings(input: &serde_json::Value) -> Vec<&str> {
     out
 }
 
+/// Whether the call runs containers in a way Tamma cannot fully read, given the rules' `parts`
+/// of it ([`crate::matrix::containers`]).
+pub fn unread_container(input: &serde_json::Value, parts: &[crate::matrix::PartDecision]) -> bool {
+    crate::matrix::containers::unread_container(run_strings(input), parts)
+}
+
 /// A word's program name as a case-insensitive volume reads it: `/usr/bin/SUDO` is `sudo`,
 /// `C:\Windows\System32\RUNAS.EXE` is `runas`.
 fn elevating_name(word: &str, separators: &[char]) -> String {

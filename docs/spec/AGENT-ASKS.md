@@ -18,6 +18,7 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 |---|---|---|---|
 | 0 | `agent_question` | the agent asks the person a question (`agent.ask.person`: AskUserQuestion), whatever its level | the person, with no judge (`routing.kind: agent_question`) |
 | 0a | `guard_needs_person` | a shell call that changes the user or the privileges anywhere in it (`sudo`, `sudoedit`, `doas`, `su`, `pkexec`, `runas`, `run0`, `gosu`, `su-exec`, `setpriv`, `chroot`, `nsenter`, `unshare`, `capsh`, AppleScript's `with administrator privileges`, PowerShell's `Start-Process -Verb RunAs`): alone, by path, in any case, behind a wrapper (`xargs sudo`, `env -i sudo`), in a script (`bash -c 'sudo …'`, `eval sudo …`), in a function, or after a command the engine could not read | the person, at every dial, with no model call |
+| 0b | `always_ask` | a container command Tamma cannot fully read (`container.unread`): any but the subcommands and options `tamma_decide::matrix::containers` lists, a compose command, a command on a container that exists already, or a container program named in a part the rules could not read. A command it reads in full is decided by the rules below, and one whose access to the computer the rules read stays `container.run.host` (95) | the person, at every dial, with no model call |
 | 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or a shell command the engine could not take apart or reduce (`actionId: "unknown"` as seq 902 was, or `shell.opaque`: `eval`, `xargs`, `sh` of a file the line wrote, `bash -c "$X"`; level 101) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person; a known escalation inside it (below) goes to the person as `always_ask` with no model call |
 | 2 | `always_ask` | a known action at level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
 | 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | as rule 1 |
@@ -43,7 +44,7 @@ person is needed (supervisor's ruling on Addition 1). The guard partition is
 `git_outside_run`, `shell_outside_checkout`, `non_posix_shell` and `read_only_step` are soft;
 `tool_input_unseen` (a tool that hides its input forces a person), `access_floor`, `spend_over_limit`, `extra_permissions`,
 `check_changed`, `protected_dependency`, `dial`, `always_asks`, `write_then_read`,
-`unknown_tool` and `action_missing` are not. The engine names a scope guard before a forced
+`unknown_tool`, `action_missing`, `container_unread` and `container_host` are not. The engine names a scope guard before a forced
 person, so a soft guard is triaged only when nothing else holds the call too: no extra grant, no
 changed check, no forced person (a managed rule, a protected dependency), no always-ask or
 unknown action, no action or part above the dial, and no entry beside it that asks (the access

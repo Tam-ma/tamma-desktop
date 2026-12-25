@@ -1153,6 +1153,8 @@ export const en = {
   "approval.reason.access_floor": "this environment's access rules ask you for it",
   "approval.reason.spend_over_limit": "the project is past its monthly spend limit",
   "approval.reason.action_missing": "Tamma does not know part of this command",
+  "approval.reason.container_unread": "it uses containers, and Tamma did not check what they could reach on this computer",
+  "approval.reason.container_host": "it gives a container access to this computer beyond the project",
   "approval.reason.unknown_tool": "Tamma has no rule for this tool",
   "approval.reason.tool_input_unseen": "the tool does not show what it acts on",
   "dock.waitingOnOrchestrator": "{agent} is waiting on Tamma ({tool})",

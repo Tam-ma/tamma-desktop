@@ -65,6 +65,10 @@ pub enum AskReason {
     NonPosixShell,
     /// A shell part the command map has no entry for (`ACTION.MISSING`).
     ActionMissing,
+    /// A container command Tamma cannot fully read: what it may reach is not known.
+    ContainerUnread,
+    /// A container given access to the computer beyond the project (`container.run.host`).
+    ContainerHost,
     /// The tool asks for network access or permissions beyond the sandbox.
     ExtraPermissions,
     /// A pinned project check changed since it was confirmed.
@@ -97,6 +101,8 @@ impl AskReason {
             | Self::UnknownTool
             | Self::AlwaysAsks
             | Self::ActionMissing
+            | Self::ContainerUnread
+            | Self::ContainerHost
             | Self::ProtectedDependency
             | Self::ExtraPermissions
             | Self::CheckChanged
@@ -121,6 +127,8 @@ impl AskReason {
             Self::GitOutsideRun => "git_outside_run",
             Self::NonPosixShell => "non_posix_shell",
             Self::ActionMissing => "action_missing",
+            Self::ContainerUnread => "container_unread",
+            Self::ContainerHost => "container_host",
             Self::ExtraPermissions => "extra_permissions",
             Self::CheckChanged => "check_changed",
             Self::AccessFloor => "access_floor",
@@ -1360,6 +1368,11 @@ impl ReadPolicy {
                         Some(AskReason::ExtraPermissions),
                         ReasonCode::PolicyHumanRequired,
                     ))
+                } else if tamma_decide::orchestrator::shell::unread_container(
+                    &req.input,
+                    &cls.part_decisions,
+                ) {
+                    Some((Some(AskReason::ContainerUnread), ReasonCode::ActionMissing))
                 } else if cls.action_missing() {
                     // B10: fails closed and asks at every dial; the fix is the map.
                     Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
@@ -3893,6 +3906,9 @@ fn ask_reason_of(
         .any(|p| p.level > dial && p.raised_by.as_deref() == Some("write_then_read"));
     if reason == AskReason::AboveDial && raised_by_write_then_read {
         reason = AskReason::WriteThenRead;
+    }
+    if reason == AskReason::AboveDial && primary.action_id == "container.run.host" {
+        reason = AskReason::ContainerHost;
     }
     (level > dial).then_some(reason)
 }

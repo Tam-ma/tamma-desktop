@@ -1019,6 +1019,10 @@ pub struct Classification {
 /// not know. The part fails closed: it asks at every dial value and counts as a failure.
 pub const ACTION_MISSING: &str = "ACTION.MISSING";
 
+/// Stable code for a container command Tamma cannot fully read ([`super::containers`]). It
+/// fails closed like [`ACTION_MISSING`]: the person answers at every dial value.
+pub const CONTAINER_UNREAD: &str = "container.unread";
+
 /// The action a classification fails closed as when it can't name the call: a check that
 /// stopped (out of time, over its budget) or a call no rule knows. It asks at every dial value.
 pub const UNKNOWN_ACTION: &str = "unknown";
@@ -1250,11 +1254,11 @@ pub fn shape_key(action_id: &str, parts: &[PartDecision]) -> String {
 }
 
 impl Classification {
-    /// Whether any part is [`ACTION_MISSING`].
+    /// Whether any part is [`ACTION_MISSING`] or [`CONTAINER_UNREAD`].
     pub fn action_missing(&self) -> bool {
         self.part_decisions
             .iter()
-            .any(|p| p.reason == ACTION_MISSING)
+            .any(|p| p.reason == ACTION_MISSING || p.reason == CONTAINER_UNREAD)
     }
 }
 
@@ -6869,7 +6873,9 @@ fn classify_bash(
     if let Some((action_id, part, reason, cause)) = unsupported {
         if whole.level < ALWAYS_HUMAN || whole.action_id == UNKNOWN_ACTION {
             let opaque = cause.map(|c| (c, Some(command)));
-            return unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
+            let mut cls = unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
+            mark_unread_containers(matrix, command, &mut cls.part_decisions);
+            return cls;
         }
         reader_cause = cause;
     }
@@ -7108,6 +7114,7 @@ fn classify_bash(
     for p in parts.iter_mut().filter(|p| p.action_id == SHELL_OPAQUE) {
         p.opaque_cause = reader_cause.or(p.opaque_cause);
     }
+    mark_unread_containers(matrix, command, &mut parts);
     whole.part_decisions = parts;
     whole.target_action_ids = all_target_ids;
     whole.target_actions_truncated = any_truncated;
@@ -7115,6 +7122,20 @@ fn classify_bash(
         whole.net_target = ctx.net_target.clone();
     }
     whole
+}
+
+/// Marks the container commands among `parts` of `command` that Tamma cannot fully read
+/// ([`super::containers`]).
+fn mark_unread_containers(matrix: &ActionMatrix, command: &str, parts: &mut [PartDecision]) {
+    super::containers::mark_unread(command, parts, |text| {
+        let parsed = parse_segment_redirects(text);
+        let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+        let changed = !stripped.env_assignments.is_empty()
+            || stripped.env_cleared
+            || !stripped.env_unset.is_empty()
+            || stripped.chdir_override.is_some();
+        (stripped.argv, changed)
+    });
 }
 
 /// The words of each command a shell request runs, as the part-by-part pass reads them
