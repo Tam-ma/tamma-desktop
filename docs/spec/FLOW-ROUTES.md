@@ -54,8 +54,9 @@ and `answered_by` (`BrainCellDtos.cs:1129`). An id that was not offered is refus
 would refuse it too (`invalid_choice`, `BrainCellBridgeService.cs:1142`).
 
 Only an option marked `orchestrator: true` may be picked automatically (`answered_by: auto`).
-Every other answer is the person's. An option's name, its position and a deadline change nothing
-about that. The cell holds the same line (`approval_requires_user`,
+Every other answer is the person's. An option's name, its position and a deadline should change
+nothing about that. One case still does until #1110 is merged: on an approval with a deadline,
+Desktop lets an automatic `decline` through by its name. The cell holds the same line (`approval_requires_user`,
 `CatalogFlowPolicy.cs:443`, `BrainCellBridgeService.cs:1161`).
 
 An answer's `client_request_id` comes from the run and the wait, so a retry, also after a restart,
