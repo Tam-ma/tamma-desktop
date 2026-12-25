@@ -894,6 +894,7 @@ class ThisRepoTests(unittest.TestCase):
         "crates/tamma-jev-eval/src/points.rs: crates/tamma-workflows/src/lifecycle/review_triage.rs": "`source:` metadata",
         "crates/tamma-jev-eval/src/points.rs: crates/tamma-workflows/src/orc/intent.rs": "`source:` metadata",
         "crates/tamma-jev-eval/src/points.rs: crates/tammad/src/ipc/router/notifications.rs": "`source:` metadata",
+        "crates/tamma-providers/src/drivers/claude_tests.rs: .claude/settings.json": "path inside a temporary project",
         "crates/tamma-providers/src/handoff.rs: crates/tamma-context/src/projections.rs": "file names in a handoff under test",
         "crates/tamma-providers/src/handoff.rs: crates/tamma-context/src/search.rs": "file names in a handoff under test",
         "crates/tamma-providers/src/orchestrator_judge/tests.rs: .claude/settings.json": "a path in a judged command",
