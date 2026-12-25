@@ -10277,9 +10277,15 @@ fn forwarded_change(
             .map(|i| i["kind"].clone())
             .collect()
     };
+    // An answer that leaves the decision open asks for nothing (#1229).
     let theirs = kinds(format!("{run}:change1"));
+    assert_eq!(
+        theirs.is_empty(),
+        person.starts_with("No preference;"),
+        "{ledger}"
+    );
     assert!(
-        !theirs.is_empty() && theirs.iter().all(|k| k == "answer"),
+        theirs.iter().all(|k| k == "answer"),
         "the person's words are their answer: {ledger}"
     );
     let tammas = kinds(format!("{run}:change2"));
