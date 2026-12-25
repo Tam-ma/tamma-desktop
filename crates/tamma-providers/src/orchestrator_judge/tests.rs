@@ -690,6 +690,31 @@ fn no_reply_by_the_deadline_a_failed_turn_or_no_judge_goes_to_the_person() {
     assert_eq!(record.outcome, JudgeOutcome::Unavailable);
 }
 
+/// A failed turn's cause keeps no path, whichever system it comes from and whether or not it is
+/// below a home folder (a temp folder is on Windows, and isn't on Linux).
+#[test]
+fn a_failure_cause_keeps_no_path_below_a_home_folder() {
+    for path in [
+        r"C:\Users\someone\AppData\Local\Temp\proj\settings.json",
+        r"\\?\C:\Users\someone\proj\settings.json",
+        "C:/Users/someone/proj/settings.json",
+        "/Users/someone/Library/Application Support/proj/settings.json",
+        "/home/someone/proj/settings.json",
+        "/srv/data/proj/settings.json",
+    ] {
+        let cause = failure_cause(&format!("could not read {path}: denied"));
+        assert!(
+            cause.contains(tamma_core::redact::LOCAL_PATH_REDACTED),
+            "{cause}"
+        );
+        for part in ["someone", "proj", "settings", "AppData", "Support"] {
+            assert!(!cause.contains(part), "{part}: {cause}");
+        }
+    }
+    let long = failure_cause(&"word ".repeat(200));
+    assert!(long.len() <= JUDGE_FAILURE_BUDGET);
+}
+
 #[test]
 fn an_input_with_a_value_the_secret_guard_holds_is_not_judged() {
     let root = tempfile::tempdir().unwrap();

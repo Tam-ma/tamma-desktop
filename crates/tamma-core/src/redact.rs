@@ -869,6 +869,29 @@ pub fn redact_local_paths(input: &str) -> Cow<'_, str> {
     })
 }
 
+/// A path below a home folder [`redact_personal`] already shortened (`~/a`, `~\a`, escaped `~\\a`).
+/// A folder name may hold a space (`Application Support`), so a following word that itself
+/// goes on into a path is part of it; a word with a `:` (a web address, `C:\`) is not.
+fn below_home_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile(
+            r#"~[/\\][^\s"'`<>()\[\]{},;:]*(?: [^\s"'`<>()\[\]{},;:/\\]+[/\\][^\s"'`<>()\[\]{},;:]*)*"#,
+        )
+    })
+}
+
+/// Replaces what is left of a path below a home folder (`~/.claude/settings.json`,
+/// `~\AppData\Local\..`) with [`LOCAL_PATH_REDACTED`]. [`redact_personal`] takes the account out
+/// of such a path and keeps the rest; text where the path has no use (a failure's cause) drops
+/// the rest too. Run it after [`redact_personal`], which shortens a home folder to `~`.
+pub fn redact_paths_below_home(input: &str) -> Cow<'_, str> {
+    if !input.contains('~') {
+        return Cow::Borrowed(input);
+    }
+    below_home_pattern().replace_all(input, LOCAL_PATH_REDACTED)
+}
+
 fn strip_key_control_and_bidi(input: &str) -> String {
     input
         .chars()
@@ -972,6 +995,35 @@ mod tests {
             let out = redact(&format!("value {sample} end"));
             assert!(!out.contains(&sample), "leaked: {out}");
             assert!(out.contains(REDACTED), "no marker: {out}");
+        }
+    }
+
+    #[test]
+    fn a_path_below_a_home_folder_is_replaced_whole() {
+        for (text, want) in [
+            (
+                "could not read ~/.claude/settings.json: denied",
+                "could not read [LOCAL_PATH]: denied",
+            ),
+            (
+                r"open ~\AppData\Local\Temp\x.json now",
+                "open [LOCAL_PATH] now",
+            ),
+            (r#"{"p":"~\\AppData\\x"}"#, r#"{"p":"[LOCAL_PATH]"}"#),
+            (
+                "~/Library/Application Support/App/db is locked",
+                "[LOCAL_PATH] is locked",
+            ),
+            (
+                "~/a and https://example.org/b",
+                "[LOCAL_PATH] and https://example.org/b",
+            ),
+            (
+                "about ~5 files in src/app.rs",
+                "about ~5 files in src/app.rs",
+            ),
+        ] {
+            assert_eq!(redact_paths_below_home(text), want);
         }
     }
 

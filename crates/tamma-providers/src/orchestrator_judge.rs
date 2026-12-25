@@ -329,8 +329,13 @@ const JUDGE_FAILURE_BUDGET: usize = 300;
 /// home path, an email or a secret in it is replaced (it reaches the deny's message and audit),
 /// and so are control characters.
 fn failure_cause(cause: &str) -> String {
-    let cleaned = tamma_core::redact::sanitize_history_text(cause, JUDGE_FAILURE_BUDGET);
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    use tamma_core::redact;
+    // The history sanitizer keeps what follows a home folder (`~/.claude/..`), so that goes here,
+    // before the cut: a path cut short is still replaced whole.
+    let cleaned = redact::sanitize_history_text(cause, usize::MAX);
+    let cleaned = redact::redact_paths_below_home(&cleaned);
+    let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    redact::truncate_to_budget(&line, JUDGE_FAILURE_BUDGET).into_owned()
 }
 
 /// Runs one turn of `attached`'s model on `prompt` on a background thread, on a key of its own
