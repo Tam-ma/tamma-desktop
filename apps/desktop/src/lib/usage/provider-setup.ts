@@ -221,6 +221,8 @@ export const APPROVAL_REASONS = [
   "access_floor",
   "spend_over_limit",
   "action_missing",
+  "container_unread",
+  "container_host",
   "unknown_tool",
   "tool_input_unseen",
 ] as const;

@@ -1364,11 +1364,13 @@ impl LiveTurn {
             // a soft guard's triage), whatever it said or if it did not answer in time, is held.
             // Also skip calling the model on spend.over_limit so we do not spend more tokens.
             let judged_already = routing.judge.is_some();
-            let spend_over_limit = ask.rules.action_id == "spend.over_limit";
+            // A container command Tamma cannot fully read is the person's: no model is asked.
+            let no_model = ask.rules.action_id == "spend.over_limit"
+                || crate::orchestrator_route::unread_container(&ask);
             routing.to = RouteTo::Orchestrator;
             routing.answer = Some(OrchestratorAnswer::StepHeld);
             person_decided = person_covers();
-            if !person_decided && !judged_already && !spend_over_limit {
+            if !person_decided && !judged_already && !no_model {
                 let judge = if self.workflow_id.starts_with(crate::hub::JUDGE_KEY_PREFIX) {
                     None
                 } else {
