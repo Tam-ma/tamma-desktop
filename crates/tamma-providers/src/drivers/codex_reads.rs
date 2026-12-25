@@ -248,9 +248,7 @@ impl Denied {
                 denied.close_env_files(&found, &open);
             }
         }
-        if let Some(project) = &project {
-            denied.close_env_elsewhere(project, &work, home.and_then(real).as_deref());
-        }
+        denied.close_env_elsewhere(project.as_deref(), &work, home.and_then(real).as_deref());
         if denied.unnamed || denied.entries.len() > LONGEST {
             return Err(too_many());
         }
@@ -393,15 +391,20 @@ impl Denied {
     }
 
     /// The `.env` files of other projects: beside each folder on the way to the project, from
-    /// the home folder on. On macOS as patterns, which never match in the turn's own folders.
-    fn close_env_elsewhere(&mut self, project: &Path, work: &[PathBuf], home: Option<&Path>) {
+    /// the home folder on; without a project, in the home folder. On macOS as patterns, which never match in the turn's own folders.
+    fn close_env_elsewhere(
+        &mut self,
+        project: Option<&Path>,
+        work: &[PathBuf],
+        home: Option<&Path>,
+    ) {
         let mut on_the_way: Vec<&Path> = project
-            .ancestors()
-            .skip(1)
+            .into_iter()
+            .flat_map(|p| p.ancestors().skip(1))
             .filter(|a| a.parent().is_some())
             .take_while(|a| !home.is_some_and(|h| h.starts_with(a) && h != *a))
             .collect();
-        if let Some(home) = home.filter(|h| !on_the_way.contains(h) && *h != project) {
+        if let Some(home) = home.filter(|h| !on_the_way.contains(h) && Some(*h) != project) {
             on_the_way.push(home);
         }
         for dir in on_the_way {
@@ -892,6 +895,30 @@ mod tests {
 
     /// Other projects' `.env` files are closed too, by patterns that can't match in the project:
     /// there they would stop Codex from renaming a folder.
+    #[test]
+    fn without_a_project_env_files_below_home_are_closed() {
+        let h = Home::new(&[
+            "code/app/.env",
+            "other/.env.local",
+            "notes.txt",
+            ".tool/.env",
+        ]);
+        let places = Places {
+            home: Some(&h.root),
+            state: Some(&h.at(".tamma")),
+            codex: None,
+            cwd: None,
+            closed: &[],
+            write_roots: &[],
+            read_roots: &[],
+        };
+        let d = Denied::build(&places, &|_| None).unwrap();
+        for p in ["code/app/.env", "other/.env.local"] {
+            assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
+        assert!(!closed(&d, &h.at("notes.txt")), "{d:?}");
+    }
+
     #[test]
     fn env_files_of_other_projects_are_closed() {
         let h = Home::new(&[
