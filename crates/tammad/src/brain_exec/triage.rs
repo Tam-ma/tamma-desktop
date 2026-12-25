@@ -20,7 +20,7 @@ use tamma_workflows::issues::IssueRef;
 use tamma_workflows::triage_markers::{TriageChild, MAX_TRIAGE_CHILDREN};
 use zeroize::Zeroizing;
 
-use super::{turn_restriction_gap, DaemonExecutor, Delivery, TurnPermissions};
+use super::{turn_restriction_gap, DaemonExecutor, Delivery, TurnExtra, TurnPermissions};
 
 /// The governance action every tracker write of a triage run goes through.
 const TRIAGE_ACTION: &str = "agent-action:triage-issue";
@@ -439,8 +439,17 @@ impl DaemonExecutor {
         if let Some(ask) = stage_instructions(stage) {
             extra.push_str(&ask);
         }
-        let mut outcome =
-            self.provider_turn(ctx, role, allowed_tools, max_turns, delivery, Some(&extra));
+        let mut outcome = self.provider_turn(
+            ctx,
+            role,
+            allowed_tools,
+            max_turns,
+            delivery,
+            TurnExtra {
+                input: Some(&extra),
+                ..Default::default()
+            },
+        );
         drop(extra);
         if outcome.status != CallStatus::Succeeded {
             return outcome;

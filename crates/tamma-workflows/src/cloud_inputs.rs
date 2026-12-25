@@ -54,9 +54,19 @@ pub struct KeptStep {
     /// Empty on legacy rows written before plan-hash binding; use [`KeptStep::effective_sha256`].
     #[serde(default)]
     pub sha256: String,
+    /// Whether the step was a review. `None` on rows an older version wrote and on outputs that
+    /// are no model turn's: the role alone decides then ([`KeptStep::is_review`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<bool>,
 }
 
 impl KeptStep {
+    /// The run's review: what a repair answers and a re-review checks first. A `reviewer` step
+    /// whose flow declares a report of its own is none.
+    pub fn is_review(&self) -> bool {
+        self.role == "reviewer" && self.review != Some(false)
+    }
+
     /// True when the stored step output was truncated (either recorded explicitly or carrying
     /// the legacy truncation marker).
     pub fn is_truncated(&self) -> bool {
@@ -321,26 +331,41 @@ impl Workflows {
         step_seq: u32,
         text: &str,
     ) -> Result<()> {
+        let row = StepRow {
+            stage_id: stage_id.to_owned(),
+            step_seq,
+            role: role.to_owned(),
+        };
+        self.keep_cloud_step(wf, run_id, &row, None, text)
+    }
+
+    /// [`Self::keep_cloud_output`] of a model's turn, with whether its step was a review
+    /// ([`KeptStep::review`]).
+    pub fn keep_cloud_step(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        row: &StepRow,
+        review: Option<bool>,
+        text: &str,
+    ) -> Result<()> {
+        let stage_id = row.stage_id.as_str();
         self.tx(|tx| {
             let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            steps.retain(|s| {
-                !(s.run_id == run_id
-                    && s.stage_id == stage_id
-                    && s.step_seq == step_seq
-                    && s.role == role)
-            });
+            steps.retain(|s| !row.is(run_id, s));
             let truncated = text.len() > MAX_TEXT;
             let sha256 = crate::requirements::stages::sha256_hex(text.as_bytes());
             steps.push(KeptStep {
                 run_id: run_id.to_owned(),
-                role: role.to_owned(),
+                role: row.role.clone(),
                 stage_id: stage_id.to_owned(),
-                step_seq,
+                step_seq: row.step_seq,
                 text: cut(text, MAX_TEXT),
                 truncated,
                 sha256,
+                review,
             });
             let evicted = evict_excess(&mut steps, &hash_locks(tx, &wf.workflow_id)?);
             let mut tombstones: std::collections::BTreeMap<String, Vec<String>> =
@@ -384,6 +409,21 @@ impl Workflows {
                     &wf.workflow_id,
                     &serde_json::to_value(&tombstones)?,
                 )?;
+            }
+            inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
+        })
+    }
+
+    /// Drops the output saved as `row` in `run_id`: what it holds is not what its step declares.
+    pub fn drop_cloud_output(&self, wf: &WorkflowRow, run_id: &str, row: &StepRow) -> Result<()> {
+        self.tx(|tx| {
+            let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let before = steps.len();
+            steps.retain(|s| !row.is(run_id, s));
+            if steps.len() == before {
+                return Ok(());
             }
             inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
         })
@@ -953,7 +993,7 @@ impl Workflows {
             }
             // A review to answer (the implementer after request_changes) or the reviewer's own
             // earlier review (a re-review checks it first).
-            let last_review = kept.iter().rev().position(|s| s.role == "reviewer");
+            let last_review = kept.iter().rev().position(KeptStep::is_review);
             let last_change = kept
                 .iter()
                 .rev()
@@ -1479,6 +1519,7 @@ mod plan_binding_tests {
             text: format!("cut body{CUT_MARKER}"),
             truncated: false,
             sha256: String::new(),
+            review: None,
         };
         assert!(legacy.is_truncated());
         assert_eq!(

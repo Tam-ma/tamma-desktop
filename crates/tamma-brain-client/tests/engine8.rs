@@ -1,8 +1,11 @@
 //! Engine 8 through the real driver ([`BrainService`]) against the mock Brain's cell rules
 //! ([`CatalogStage`]), with an executor whose saved outputs can change between reads:
 //!
-//! * a seats, `for_each` or `output.local` step that engine 8 does not support yet refuses
-//!   before any call runs;
+//! * a seats or `for_each` step, or one with `output.local` `sections` or `documents`, that
+//!   engine 8 does not support yet refuses before any call runs;
+//! * `output.local` fields are held to their caps here and never sent; a step that declares
+//!   nothing else fails when its reply never fits;
+//! * a repair turn corrects the reply only: the step's work happens once;
 //! * a `match` step hashes its locked output once and fills its brief from those same bytes;
 //! * a repair turn on a `match` step rechecks the hash first;
 //! * a step gets one repair turn in all (unless its flow names another number), and any
@@ -40,6 +43,14 @@ struct Scripted {
     replies: Mutex<VecDeque<String>>,
     /// `(stage, brief)` of every turn, in order.
     turns: Mutex<Vec<(String, String)>>,
+    /// The tools of every turn, in order.
+    tools: Mutex<Vec<Vec<String>>>,
+    /// How often the step's work was done: a turn does it whenever it may edit.
+    work_done: Mutex<usize>,
+    /// The replies a repair turn was given to correct.
+    corrected: Mutex<Vec<String>>,
+    /// This executor cannot correct a reply without repeating the work.
+    never_corrects: bool,
     saved: Mutex<HashMap<String, String>>,
     /// The store cut every output it was given.
     truncates: bool,
@@ -106,9 +117,13 @@ impl ExactCallExecutor for Scripted {
                 ..Default::default()
             };
         }
-        let ExactCall::ProviderTurn { .. } = call else {
+        let ExactCall::ProviderTurn { allowed_tools, .. } = call else {
             return CallOutcome::blocked("unsupported");
         };
+        if allowed_tools.iter().any(|t| t == "edit") {
+            *self.work_done.lock().unwrap() += 1;
+        }
+        self.tools.lock().unwrap().push(allowed_tools.clone());
         self.turns
             .lock()
             .unwrap()
@@ -139,6 +154,26 @@ impl ExactCallExecutor for Scripted {
             o.result = Some(progress.into());
         }
         o
+    }
+
+    fn correct_reply(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        previous_reply: &str,
+    ) -> Option<CallOutcome> {
+        if self.never_corrects {
+            return None;
+        }
+        self.corrected
+            .lock()
+            .unwrap()
+            .push(previous_reply.to_owned());
+        let mut call = call.clone();
+        if let ExactCall::ProviderTurn { allowed_tools, .. } = &mut call {
+            allowed_tools.retain(|t| t == "read");
+        }
+        Some(self.execute(ctx, &call))
     }
 
     fn saved_step_output(&self, run_id: &str, row: &SavedRow) -> LocalStageOutput {
@@ -266,7 +301,7 @@ fn draft_locking() -> CatalogStage {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_seats_for_each_or_local_step_with_engine_8_refuses_before_any_call() {
+async fn a_seats_for_each_or_local_lists_step_with_engine_8_refuses_before_any_call() {
     let cases = [
         (
             "seats with a report",
@@ -290,8 +325,12 @@ async fn a_seats_for_each_or_local_step_with_engine_8_refuses_before_any_call() 
                    "output": {"local": {"summary": {"max_items": 2}}}}),
         ),
         (
-            "a plain step with local caps",
-            json!({"output": {"local": {"summary": {"max_items": 2}}}}),
+            "a plain step with local sections",
+            json!({"output": {"local": {"sections": ["scope", "risks"]}}}),
+        ),
+        (
+            "a plain step with local documents next to caps",
+            json!({"output": {"local": {"documents": ["plan"], "summary": {"max_chars": 9}}}}),
         ),
     ];
     for (case, extra) in cases {
@@ -503,6 +542,111 @@ async fn a_review_sent_back_keeps_its_computed_progress_and_result_for_the_cell(
         .is_none_or(|n| !n.to_string().contains("output_invalid")));
 }
 
+const LOCAL_CANARY: &str = "CANARY-LOCAL-VALUE-1173";
+
+/// A provider turn that may edit: [`Scripted`] counts each one as the step's work done.
+fn editing_turn() -> Value {
+    json!({"type": "provider_turn", "role": "planner", "tier": "balanced",
+           "allowed_tools": ["read", "edit"]})
+}
+
+fn one_step(extra: Value) -> Vec<CatalogStage> {
+    vec![CatalogStage::Step(Box::new(step("draft", extra)))]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_with_only_local_fields_passes_when_they_keep_to_their_caps() {
+    let flow = || {
+        one_step(json!({"output": {"local": {
+            "for_approval": {"max_chars": 40}, "follow_up": {"max_items": 1}}}}))
+    };
+    for reply in [
+        json!({"for_approval": LOCAL_CANARY, "follow_up": [{"question": LOCAL_CANARY}]}),
+        json!({"for_approval": "", "follow_up": []}),
+    ] {
+        let exec = Scripted::replying(&[reply]);
+        let (result, receipts) = run(flow(), exec.clone()).await;
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(exec.turns().len(), 1);
+        assert!(
+            exec.turns()[0]
+                .1
+                .contains("\"for_approval\": a text of at most 40"),
+            "the brief names the field and its cap"
+        );
+        assert_eq!(receipts[0]["status"], "succeeded");
+        assert!(receipts[0].get("report").is_none());
+        assert!(
+            !json!([result, receipts]).to_string().contains(LOCAL_CANARY),
+            "no local value leaves this computer"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_with_only_local_fields_that_never_fit_reports_failed_with_a_code() {
+    let too_long = json!({"for_approval": LOCAL_CANARY});
+    let exec = Scripted::replying(&[too_long.clone(), too_long.clone(), json!({})]);
+    // A second call after the bad reply must not run either.
+    let flow = one_step(json!({"exact_calls": [turn(), turn()],
+                               "output": {"local": {"for_approval": {"max_chars": 5}}}}));
+    let (result, receipts) = run(flow, exec.clone()).await;
+    assert_eq!(exec.turns().len(), 2, "the turn and its one repair");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["status"], "failed");
+    assert_eq!(receipts[0]["notes"], "output_invalid");
+    assert_ne!(result["status"], "completed");
+    assert!(
+        !json!([result, receipts]).to_string().contains(LOCAL_CANARY),
+        "no local value leaves this computer"
+    );
+    assert!(
+        !exec.turns()[1].1.contains(LOCAL_CANARY),
+        "a problem line names the field and its cap, never the value"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_turn_corrects_the_reply_and_never_repeats_the_steps_work() {
+    let bad = json!({"kind": "chore", "for_approval": "ok"});
+    let good = json!({"kind": "bug", "for_approval": "ok"});
+    let extra = json!({"exact_calls": [editing_turn()],
+        "output": {"report": {"kind": {"enum": ["bug", "feature"]}},
+                   "local": {"for_approval": {"max_chars": 5}}, "repair_turns": 2}});
+    let exec = Scripted::replying(&[bad.clone(), bad.clone(), good]);
+    let (result, receipts) = run(one_step(extra.clone()), exec.clone()).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(receipts[0]["report"], json!({"kind": "bug"}));
+    assert_eq!(exec.turns().len(), 3, "the turn and two repairs");
+    assert_eq!(*exec.work_done.lock().unwrap(), 1, "the work was done once");
+    assert_eq!(
+        *exec.tools.lock().unwrap(),
+        [vec!["read", "edit"], vec!["read"], vec!["read"]]
+    );
+    assert_eq!(
+        *exec.corrected.lock().unwrap(),
+        [bad.to_string(), bad.to_string()],
+        "each repair gets the reply it corrects"
+    );
+    let brief = &exec.turns()[1].1;
+    assert!(
+        brief.contains("Do not do any of it again") && !brief.contains("Do the step again"),
+        "the repair turn asks for the reply only"
+    );
+
+    // An executor that cannot correct the reply alone leaves it invalid: no second turn.
+    let exec = Arc::new(Scripted {
+        replies: Mutex::new([bad.to_string()].into()),
+        never_corrects: true,
+        ..Default::default()
+    });
+    let (result, receipts) = run(one_step(extra), exec.clone()).await;
+    assert_eq!(exec.turns().len(), 1);
+    assert_eq!(*exec.work_done.lock().unwrap(), 1);
+    assert!(result.to_string().contains("output_invalid"), "{result}");
+    assert!(receipts[0].get("report").is_none());
+}
+
 /// A push after a report nobody could read acts on nothing: it never runs, whether it is one of
 /// the step's own calls or one of its `after_calls`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -550,14 +694,61 @@ async fn a_report_that_stays_invalid_stops_the_steps_later_calls() {
     }
 }
 
-/// A turn whose saved output cannot be hashed for a `sha256` field or for the lock ends the step
-/// there: nothing is committed or pushed, as own calls or as `after_calls`.
+/// A field that can never work stops the step before any call: a name the saved result has for
+/// itself, one name in both places, and caps larger than what is kept of a step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declaration_that_can_never_work_runs_nothing() {
+    let mut large = serde_json::Map::new();
+    for i in 0..7 {
+        large.insert(format!("f{i}"), json!({"max_chars": 10_000}));
+    }
+    for (case, output) in [
+        (
+            "a local result field",
+            json!({"local": {"files": {"max_items": 3}}}),
+        ),
+        (
+            "a reported status",
+            json!({"report": {"status": {"enum": ["done"]}}}),
+        ),
+        (
+            "a reported summary",
+            json!({"report": {"summary": {"enum": ["ok"]}}}),
+        ),
+        (
+            "one name in both",
+            json!({"report": {"kind": {"bool": true}}, "local": {"kind": {"max_chars": 3}}}),
+        ),
+        ("caps that cannot be kept", json!({"local": large})),
+    ] {
+        let exec = Scripted::replying(&[]);
+        let (result, receipts) = run(one_step(json!({"output": output})), exec.clone()).await;
+        assert_eq!(*exec.calls.lock().unwrap(), 0, "{case}: no call ran");
+        assert_eq!(receipts[0]["status"], "failed", "{case}: {receipts:?}");
+        assert_eq!(
+            receipts[0]["notes"], "output_invalid",
+            "{case}: {receipts:?}"
+        );
+        assert_ne!(result["status"], "completed", "{case}: {result}");
+    }
+}
+
+/// A turn whose saved output is not whole for a local field, a `sha256` field or the lock ends the
+/// step there: nothing is committed or pushed, as own calls or as `after_calls`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn output_that_cannot_be_hashed_stops_the_steps_later_calls() {
     let git = |key: &str| json!({"type": "git_action", "action_key": key});
     let report = json!({"report": {"kind": {"enum": ["bug"]}, "digest": {"sha256": true}}});
+    let local = json!({"local": {"kind": {"max_chars": 10}}});
     let lock = json!({"lock": "proposal"});
     for (case, output, hash, note) in [
+        ("a local field", Some(&local), None, "output_invalid"),
+        (
+            "a local field and a lock",
+            Some(&local),
+            Some(&lock),
+            "output_invalid",
+        ),
         ("a field", Some(&report), None, "output_invalid"),
         ("a lock", None, Some(&lock), "hash_missing"),
         ("both", Some(&report), Some(&lock), "output_invalid"),
@@ -611,7 +802,7 @@ async fn output_that_cannot_be_hashed_stops_the_steps_later_calls() {
             assert_eq!(result["status"], "completed", "{case}: {result}");
             assert_eq!(*exec.git_actions.lock().unwrap(), ["commit", "push"]);
             let sha = sha256(&reply.to_string());
-            if output.is_some() {
+            if output == Some(&report) {
                 assert_eq!(receipts[0]["report"]["digest"], sha, "{case}: {receipts:?}");
             }
             if hash.is_some() {

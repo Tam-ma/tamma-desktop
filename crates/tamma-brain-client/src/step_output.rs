@@ -14,6 +14,12 @@
 //!   [`MAX_COUNT`]), a `bool`, or a `sha256`. A `sha256` field is never read from the reply: a
 //!   model never supplies a hash. The driver fills it with the app's own hash of the step's
 //!   saved output.
+//! - A local value (`output.local`) is read from the same JSON object and kept to its caps. It
+//!   stays on this computer: later steps and gates read it from the step's saved output, and no
+//!   receipt, event, log or note carries it. A problem line names the field and its cap, never
+//!   the value.
+//! - A field cannot have a name the saved result has for itself ([`RESERVED_FIELDS`]), be both
+//!   reported and local, or be larger than what is kept of a step: such a step does not run.
 //! - A hash is the SHA-256 (lowercase hex) of the step's saved output, computed here, never
 //!   read from the reply.
 
@@ -40,12 +46,135 @@ pub const MAX_REPAIR_TURNS: u8 = 3;
 /// The repair turns a step gets when its flow names none.
 pub const DEFAULT_REPAIR_TURNS: u8 = 1;
 
-/// A step's declared `output.report`, by field name (the directive's JSON object keeps no
-/// order), its `result_from`, and how many repair turns its replies get in all
+/// The most fields `output.local` declares (the cell's `MaxLocalFields`).
+pub const MAX_LOCAL_FIELDS: usize = 16;
+/// The largest `max_items` (the cell's `MaxLocalItems`).
+pub const MAX_LOCAL_ITEMS: u64 = 100;
+/// The largest `max_chars` (the cell's `MaxLocalChars`).
+pub const MAX_LOCAL_CHARS: u64 = 10_000;
+/// The most bytes of one step's output this app keeps whole: local fields that can only be
+/// larger are refused before the step runs. (The daemon's store limit; a test there holds the
+/// two together.)
+pub const MAX_KEPT_BYTES: usize = 64 * 1024;
+
+/// The names a declared field cannot have: a saved step result has them for itself
+/// (`tamma_workflows::step_result`; a test in the daemon holds the two together). A reply's
+/// `status` is always the step's own, never a declared field.
+pub const RESERVED_FIELDS: [&str; 5] = [
+    "status",
+    "data",
+    "files",
+    "full_json_path",
+    "data_omitted_inline",
+];
+/// The one result field of its own a step may also declare, and only in `output.local`: as a
+/// text it is the result's own summary, which is never empty.
+pub const SUMMARY: &str = "summary";
+
+/// The caps of one `output.local` field. With `max_items` the value is a list of at most that
+/// many entries, and `max_chars` then caps each entry; with `max_chars` alone it is one text.
+/// Characters are Unicode scalar values. An empty text or list fits: the field is there and
+/// says there is nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalCaps {
+    pub max_items: Option<usize>,
+    pub max_chars: Option<usize>,
+}
+
+impl LocalCaps {
+    fn parse(spec: &Value) -> Result<Self, Malformed> {
+        let spec = spec
+            .as_object()
+            .filter(|o| !o.is_empty())
+            .ok_or(Malformed)?;
+        let mut caps = LocalCaps {
+            max_items: None,
+            max_chars: None,
+        };
+        for (name, value) in spec {
+            let (cap, most) = match name.as_str() {
+                "max_items" => (&mut caps.max_items, MAX_LOCAL_ITEMS),
+                "max_chars" => (&mut caps.max_chars, MAX_LOCAL_CHARS),
+                _ => return Err(Malformed),
+            };
+            *cap = Some(
+                value
+                    .as_u64()
+                    .filter(|n| (1..=most).contains(n))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(Malformed)?,
+            );
+        }
+        Ok(caps)
+    }
+
+    fn fits(&self, value: &Value) -> bool {
+        let short = |text: &str| self.max_chars.is_none_or(|n| text.chars().count() <= n);
+        match self.max_items {
+            None => value.as_str().is_some_and(short),
+            Some(most) => value.as_array().is_some_and(|items| {
+                items.len() <= most
+                    && items.iter().all(|item| match item {
+                        Value::String(text) => short(text),
+                        other => short(&other.to_string()),
+                    })
+            }),
+        }
+    }
+
+    /// What the reply must give, for the reply format and a repair turn.
+    fn wanted(&self) -> String {
+        match (self.max_items, self.max_chars) {
+            (None, None) => "a text".to_owned(),
+            (None, Some(chars)) => format!("a text of at most {}", many(chars, "character")),
+            (Some(items), None) => format!("a list of at most {}", many(items, "item")),
+            (Some(items), Some(chars)) => format!(
+                "a list of at most {}, each at most {}",
+                many(items, "item"),
+                many(chars, "character")
+            ),
+        }
+    }
+
+    /// The characters a value at its caps has, as far as they say: each takes at least a byte.
+    /// With `max_items` alone nothing caps an entry (10,000 is the most `max_chars` may say, not
+    /// a default), so such a list counts for nothing here and only the saved output decides.
+    fn at_most(&self) -> usize {
+        self.max_items
+            .unwrap_or(1)
+            .saturating_mul(self.max_chars.unwrap_or(0))
+    }
+}
+
+fn many(n: usize, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
+}
+
+/// The two `output.local` names that are lists of ids, not a field with caps.
+const LOCAL_LISTS: [&str; 2] = ["sections", "documents"];
+
+/// The step's `output.local.sections` or `.documents`, when it declares one. What a reply must
+/// do to have them is written nowhere, so this client cannot check them.
+pub fn declared_local_list(directive: &StepDirective) -> Option<&'static str> {
+    let local = directive.output.as_ref()?.get("local")?;
+    LOCAL_LISTS
+        .into_iter()
+        .find(|name| local.get(name).is_some())
+}
+
+/// A step's declared `output.report` and `output.local`, by field name (the directive's JSON
+/// object keeps no order), its `result_from`, and how many repair turns its replies get in all
 /// (`output.repair_turns`, 0 to [`MAX_REPAIR_TURNS`], [`DEFAULT_REPAIR_TURNS`] when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputContract {
+    /// The report's fields. Empty when the step declares only `output.local`.
     pub fields: Vec<(String, FieldType)>,
+    /// The local fields: checked here, sent nowhere.
+    pub local: Vec<(String, LocalCaps)>,
     pub result_from: Option<String>,
     pub repair_turns: u8,
 }
@@ -53,6 +182,23 @@ pub struct OutputContract {
 /// Why a declaration from the directive cannot be used. The step does not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
+
+/// An output declaration that cannot be used, for this computer's log: the reason, and the field
+/// (an id from the flow) when one is to blame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub field: Option<String>,
+    pub reason: &'static str,
+}
+
+impl From<Malformed> for Refused {
+    fn from(_: Malformed) -> Self {
+        Refused {
+            field: None,
+            reason: "the output declaration does not read",
+        }
+    }
+}
 
 /// The cell's id shape (`^[a-z][a-z0-9_-]{0,31}$`).
 fn is_id(s: &str) -> bool {
@@ -145,22 +291,81 @@ pub enum Judged {
 }
 
 impl OutputContract {
-    /// The step's report contract. `Ok(None)` when it declares no `output.report` (an
-    /// `output` with only `local` caps, or none at all).
+    /// The step's output contract. `Ok(None)` when it declares neither `output.report` nor
+    /// `output.local`.
     pub fn of(directive: &StepDirective) -> Result<Option<Self>, Malformed> {
+        Self::read(directive).map_err(|_| Malformed)
+    }
+
+    /// [`Self::of`], saying what is wrong with a declaration that cannot be used.
+    pub fn read(directive: &StepDirective) -> Result<Option<Self>, Refused> {
+        let contract = Self::parse(directive)?;
+        match contract.as_ref().and_then(Self::refused) {
+            Some(refused) => Err(refused),
+            None => Ok(contract),
+        }
+    }
+
+    /// A field that reads but can never work: its name is the saved result's own or is declared
+    /// twice, or the local caps together are more than this app keeps of a step.
+    fn refused(&self) -> Option<Refused> {
+        let because = |field: &str, reason| {
+            Some(Refused {
+                field: Some(field.to_owned()),
+                reason,
+            })
+        };
+        let names = || self.fields.iter().map(|(n, _)| n.as_str());
+        let local = || self.local.iter().map(|(n, _)| n.as_str());
+        if let Some(name) = names()
+            .find(|n| RESERVED_FIELDS.contains(n) || *n == SUMMARY)
+            .or_else(|| local().find(|n| RESERVED_FIELDS.contains(n)))
+        {
+            return because(name, "the name is a step result's own");
+        }
+        if let Some(name) = names().find(|n| local().any(|l| l == *n)) {
+            return because(name, "the name is in both report and local");
+        }
+        let total = self
+            .local
+            .iter()
+            .fold(0_usize, |sum, (_, caps)| sum.saturating_add(caps.at_most()));
+        if total > MAX_KEPT_BYTES {
+            let (largest, _) = self.local.iter().max_by_key(|(_, caps)| caps.at_most())?;
+            return because(largest, "the local caps are more than is kept of a step");
+        }
+        None
+    }
+
+    fn parse(directive: &StepDirective) -> Result<Option<Self>, Malformed> {
         let Some(output) = &directive.output else {
             return Ok(None);
         };
         let output = output.as_object().ok_or(Malformed)?;
-        let Some(report) = output.get("report") else {
+        if output.get("report").is_none() && output.get("local").is_none() {
             return Ok(None);
+        }
+        let declared = |key: &str| match output.get(key) {
+            None => Ok(None),
+            Some(Value::Object(fields)) if !fields.is_empty() => Ok(Some(fields)),
+            Some(_) => Err(Malformed),
         };
-        let report = report.as_object().ok_or(Malformed)?;
-        if report.is_empty() {
+        let local = declared("local")?
+            .into_iter()
+            .flatten()
+            .map(|(name, spec)| {
+                if !is_id(name) {
+                    return Err(Malformed);
+                }
+                Ok((name.clone(), LocalCaps::parse(spec)?))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if local.len() > MAX_LOCAL_FIELDS {
             return Err(Malformed);
         }
-        let fields = report
-            .iter()
+        let fields = declared("report")?
+            .into_iter()
+            .flatten()
             .map(|(name, spec)| {
                 if !is_id(name) {
                     return Err(Malformed);
@@ -189,6 +394,7 @@ impl OutputContract {
         };
         Ok(Some(OutputContract {
             fields,
+            local,
             result_from,
             repair_turns,
         }))
@@ -215,6 +421,11 @@ impl OutputContract {
         let lines: Vec<String> = self
             .reply_fields(|n| computed.iter().any(|c| c == n))
             .map(|(name, _, wanted)| format!("- \"{name}\": {wanted}"))
+            .chain(
+                self.local
+                    .iter()
+                    .map(|(name, caps)| format!("- \"{name}\": {}", caps.wanted())),
+            )
             .collect();
         (!lines.is_empty()).then(|| {
             format!(
@@ -224,6 +435,12 @@ impl OutputContract {
                 lines.join("\n")
             )
         })
+    }
+
+    /// Whether the step declares only `output.local`: the cell sees no field of it, so a reply
+    /// that does not fit must fail the step here.
+    pub fn local_only(&self) -> bool {
+        self.fields.is_empty()
     }
 
     /// Every declared field but the `sha256` ones: what the app supplies itself when no reply
@@ -280,6 +497,16 @@ impl OutputContract {
                 },
             }
         }
+        for (name, caps) in &self.local {
+            match parsed.as_ref().and_then(|o| o.get(name)) {
+                None => problems.push(format!("- \"{name}\" is missing")),
+                Some(Value::String(text)) if name == SUMMARY && text.trim().is_empty() => {
+                    problems.push(format!("- \"{name}\" must not be empty"));
+                }
+                Some(v) if caps.fits(v) => {}
+                Some(_) => problems.push(format!("- \"{name}\" must be {}", caps.wanted())),
+            }
+        }
         if parsed.is_none() && !problems.is_empty() {
             problems.insert(0, "- the reply is not a JSON object".to_owned());
         }
@@ -288,6 +515,17 @@ impl OutputContract {
         } else {
             Judged::Repair(problems)
         }
+    }
+
+    /// Whether `saved`, the step's output as this app kept it, has every local field within its
+    /// caps: what a later step reads, not what the reply said.
+    pub fn keeps_local(&self, saved: &str) -> bool {
+        self.local.is_empty()
+            || crate::fill::parse_stage_json(saved).is_some_and(|kept| {
+                self.local
+                    .iter()
+                    .all(|(name, caps)| kept.get(name).is_some_and(|v| caps.fits(v)))
+            })
     }
 
     /// Whether a field is the app's hash of the step's saved output.
@@ -320,13 +558,35 @@ impl OutputContract {
     }
 }
 
-/// The note a repair turn's brief gets: what was wrong with the reply.
+/// Whether `reply` gives an empty `summary` to a step that declares it as a local field. That
+/// is the driver's to correct or refuse, like any other local field that does not fit.
+pub fn declared_summary_is_empty(directive: &StepDirective, reply: &str) -> bool {
+    let declared = directive
+        .output
+        .as_ref()
+        .and_then(|o| o.get("local"))
+        .is_some_and(|local| local.get(SUMMARY).is_some());
+    declared
+        && crate::fill::parse_stage_json(reply)
+            .is_some_and(|r| r[SUMMARY].as_str().is_some_and(|s| s.trim().is_empty()))
+}
+
+/// The note a repair turn's brief gets: what was wrong with the reply. The turn corrects the
+/// reply only; what the step did stays done and is not done again.
 pub fn repair_note(problems: &[String]) -> String {
     format!(
-        "\n\nYour previous reply did not give the values this step must report:\n{}\nDo the \
-         step again and reply in the format above.",
+        "\n\nYou have already done this step, and its work stands. Do not do any of it again: \
+         change nothing and run nothing. Only your reply is corrected now. It did not give the \
+         values this step must give:\n{}\nReply once more with the whole reply in the format \
+         above, with these values corrected and everything else as it was.",
         problems.join("\n")
     )
+}
+
+/// The reply a repair turn corrects, word for word: the turn starts without the earlier one's
+/// session.
+pub fn previous_reply_note(reply: &str) -> String {
+    format!("Your previous reply, word for word:\n{reply}")
 }
 
 /// What a step does with one of the flow's hashes (`hash`): exactly one of these.
@@ -405,7 +665,7 @@ mod tests {
     #[test]
     fn a_contract_reads_each_declared_type_and_refuses_malformed_declarations() {
         let c = contract(json!({
-            "kind": {"enum": ["bug", "feature"]}, "files": {"count": true},
+            "kind": {"enum": ["bug", "feature"]}, "edits": {"count": true},
             "risky": {"bool": true}, "digest": {"sha256": true},
         }));
         assert_eq!(c.fields.len(), 4);
@@ -419,13 +679,6 @@ mod tests {
         assert_eq!(with_from.result_from.as_deref(), Some("kind"));
 
         assert_eq!(OutputContract::of(&directive(None, None)), Ok(None));
-        assert_eq!(
-            OutputContract::of(&directive(
-                Some(json!({"local": {"n": {"max_items": 2}}})),
-                None
-            )),
-            Ok(None)
-        );
         for bad in [
             json!("x"),
             json!({"report": []}),
@@ -439,6 +692,21 @@ mod tests {
             json!({"report": {"a": {"count": true}}, "result_from": "a"}),
             json!({"report": {"a": {"enum": ["x"]}}, "result_from": "b"}),
             json!({"report": {"a": {"enum": ["x"]}}, "result_from": 3}),
+            json!({"local": {"a": {"max_chars": 3}}, "result_from": "a"}),
+            json!({"local": []}),
+            json!({"local": {}}),
+            json!({"local": {"Bad": {"max_items": 1}}}),
+            json!({"local": {"a": {}}}),
+            json!({"local": {"a": 3}}),
+            json!({"local": {"a": {"max_items": 0}}}),
+            json!({"local": {"a": {"max_items": 101}}}),
+            json!({"local": {"a": {"max_chars": 10_001}}}),
+            json!({"local": {"a": {"max_chars": 1.5}}}),
+            json!({"local": {"a": {"max_chars": 5, "min_chars": 1}}}),
+            json!({"local": (0..17).map(|n| (format!("f{n}"), json!({"max_items": 1})))
+                .collect::<serde_json::Map<_, _>>()}),
+            json!({"local": {"a": {"max_chars": 5}}, "repair_turns": 4}),
+            json!({"report": {}, "local": {"a": {"max_chars": 5}}}),
         ] {
             assert_eq!(
                 OutputContract::of(&directive(Some(bad.clone()), None)),
@@ -451,12 +719,12 @@ mod tests {
     #[test]
     fn a_reply_fits_or_names_each_problem_and_app_values_are_kept() {
         let c = contract(json!({
-            "kind": {"enum": ["bug", "feature"]}, "files": {"count": true},
+            "kind": {"enum": ["bug", "feature"]}, "edits": {"count": true},
             "risky": {"bool": true}, "digest": {"sha256": true},
         }));
         let none = BTreeMap::new();
         let fits = c.judge(
-            "Done.\n```json\n{\"kind\": \"bug\", \"files\": 3, \"risky\": false, \"digest\": \"zz\"}\n```",
+            "Done.\n```json\n{\"kind\": \"bug\", \"edits\": 3, \"risky\": false, \"digest\": \"zz\"}\n```",
             &none,
             &[],
         );
@@ -464,7 +732,7 @@ mod tests {
             panic!("{fits:?}")
         };
         assert_eq!(report.get("kind"), Some(&ReportValue::Text("bug".into())));
-        assert_eq!(report.get("files"), Some(&ReportValue::Count(3)));
+        assert_eq!(report.get("edits"), Some(&ReportValue::Count(3)));
         assert_eq!(report.get("risky"), Some(&ReportValue::Bool(false)));
         assert!(
             !report.contains_key("digest"),
@@ -473,31 +741,31 @@ mod tests {
 
         assert_eq!(
             c.judge(
-                &json!({"kind": "chore", "files": 1_000_001, "risky": "yes"}).to_string(),
+                &json!({"kind": "chore", "edits": 1_000_001, "risky": "yes"}).to_string(),
                 &none,
                 &[]
             ),
             Judged::Repair(vec![
-                "- \"files\" must be a whole number from 0 to 1000000".into(),
+                "- \"edits\" must be a whole number from 0 to 1000000".into(),
                 "- \"kind\" must be one of \"bug\", \"feature\"".into(),
                 "- \"risky\" must be true or false".into(),
             ])
         );
         assert_eq!(
             c.judge(
-                &json!({"kind": "bug", "files": -1, "risky": true}).to_string(),
+                &json!({"kind": "bug", "edits": -1, "risky": true}).to_string(),
                 &none,
                 &[]
             ),
             Judged::Repair(vec![
-                "- \"files\" must be a whole number from 0 to 1000000".into()
+                "- \"edits\" must be a whole number from 0 to 1000000".into()
             ])
         );
         assert_eq!(
             c.judge("no json here", &none, &[]),
             Judged::Repair(vec![
                 "- the reply is not a JSON object".into(),
-                "- \"files\" is missing".into(),
+                "- \"edits\" is missing".into(),
                 "- \"kind\" is missing".into(),
                 "- \"risky\" is missing".into(),
             ])
@@ -532,12 +800,97 @@ mod tests {
     }
 
     #[test]
+    fn local_values_are_kept_to_their_caps_and_never_reported() {
+        let c = OutputContract::of(&directive(
+            Some(json!({"local": {
+                "for_approval": {"max_chars": 5},
+                "questions": {"max_items": 2, "max_chars": 4},
+                "follow_up": {"max_items": 1},
+            }})),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(c.local_only());
+        assert_eq!(c.repair_turns, DEFAULT_REPAIR_TURNS);
+        let format = c.reply_format(&[]).unwrap();
+        for line in [
+            "- \"for_approval\": a text of at most 5 characters",
+            "- \"questions\": a list of at most 2 items, each at most 4 characters",
+            "- \"follow_up\": a list of at most 1 item",
+        ] {
+            assert!(format.contains(line), "{line}");
+        }
+        let judge = |reply: Value| c.judge(&reply.to_string(), &BTreeMap::new(), &[]);
+        let fits = Judged::Fits(BTreeMap::new());
+        // Five characters, more than five bytes.
+        assert_eq!(
+            judge(
+                json!({"for_approval": "ééééé", "questions": ["four", "four"],
+                         "follow_up": [{"question": "any shape and length"}]})
+            ),
+            fits
+        );
+        // Nothing to say is said with an empty text or list.
+        assert_eq!(
+            judge(json!({"for_approval": "", "questions": [], "follow_up": []})),
+            fits
+        );
+        // Each problem names its field and cap, never the value.
+        assert_eq!(
+            judge(json!({"for_approval": "CANARY", "questions": ["CANARY"], "follow_up": "x"})),
+            Judged::Repair(vec![
+                "- \"follow_up\" must be a list of at most 1 item".into(),
+                "- \"for_approval\" must be a text of at most 5 characters".into(),
+                "- \"questions\" must be a list of at most 2 items, each at most 4 characters"
+                    .into(),
+            ])
+        );
+        assert_eq!(
+            judge(json!({"for_approval": null, "questions": ["a", "b", "c"]})),
+            Judged::Repair(vec![
+                "- \"follow_up\" is missing".into(),
+                "- \"for_approval\" must be a text of at most 5 characters".into(),
+                "- \"questions\" must be a list of at most 2 items, each at most 4 characters"
+                    .into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_local_field_next_to_a_report_is_judged_with_it_and_left_out_of_it() {
+        let c = OutputContract::of(&directive(
+            Some(json!({"report": {"kind": {"enum": ["bug"]}},
+                        "local": {"for_approval": {"max_chars": 5}}})),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!c.local_only());
+        assert_eq!(
+            c.judge(
+                r#"{"kind": "bug", "for_approval": "short"}"#,
+                &BTreeMap::new(),
+                &[]
+            ),
+            Judged::Fits(BTreeMap::from([(
+                "kind".to_owned(),
+                ReportValue::Text("bug".into())
+            )]))
+        );
+        assert_eq!(
+            c.judge(r#"{"kind": "bug"}"#, &BTreeMap::new(), &[]),
+            Judged::Repair(vec!["- \"for_approval\" is missing".into()])
+        );
+    }
+
+    #[test]
     fn a_computed_value_the_executor_did_not_supply_is_invalid_and_never_read_from_the_reply() {
         let computed = ["progress".to_owned()];
         let c = contract(json!({
-            "progress": {"enum": ["approved", "progress", "stuck"]}, "files": {"count": true},
+            "progress": {"enum": ["approved", "progress", "stuck"]}, "edits": {"count": true},
         }));
-        let reply = json!({"progress": "approved", "files": 2}).to_string();
+        let reply = json!({"progress": "approved", "edits": 2}).to_string();
         assert_eq!(
             c.judge(&reply, &BTreeMap::new(), &computed),
             Judged::Invalid
@@ -555,7 +908,7 @@ mod tests {
         );
         assert_eq!(
             c.judge("{}", &app, &computed),
-            Judged::Repair(vec!["- \"files\" is missing".into()])
+            Judged::Repair(vec!["- \"edits\" is missing".into()])
         );
     }
 
@@ -625,6 +978,7 @@ mod tests {
         assert_eq!(contract(json!({"a": {"bool": true}})).result(&report), None);
         let counted = OutputContract {
             fields: Vec::new(),
+            local: Vec::new(),
             result_from: Some("n".into()),
             repair_turns: DEFAULT_REPAIR_TURNS,
         };
@@ -673,5 +1027,76 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_field_that_can_never_work_is_refused_by_name() {
+        let refused = |output: Value| {
+            OutputContract::read(&directive(Some(output), None))
+                .unwrap_err()
+                .field
+        };
+        for name in RESERVED_FIELDS {
+            let local = json!({"local": {name: {"max_chars": 5}}});
+            assert_eq!(refused(local).as_deref(), Some(name));
+            let report = json!({"report": {name: {"enum": ["done", "failed"]}}});
+            assert_eq!(refused(report).as_deref(), Some(name));
+        }
+        // `summary` is a text of the result's own: local, never an id in a report.
+        let report = json!({"report": {"summary": {"enum": ["good"]}}});
+        assert_eq!(refused(report).as_deref(), Some("summary"));
+        for caps in [json!({"max_chars": 500}), json!({"max_items": 5})] {
+            let local = directive(Some(json!({"local": {"summary": caps}})), None);
+            assert!(OutputContract::of(&local).unwrap().is_some());
+        }
+        // One name, one meaning.
+        let both = json!({"report": {"plan": {"bool": true}}, "local": {"plan": {"max_chars": 5}}});
+        assert_eq!(refused(both).as_deref(), Some("plan"));
+        // Seven full fields would never be kept whole; six could.
+        let full = |n: usize| {
+            let mut local = serde_json::Map::new();
+            local.insert("list".into(), json!({"max_items": 2, "max_chars": 10_000}));
+            for i in 2..n {
+                local.insert(format!("f{i}"), json!({"max_chars": 10_000}));
+            }
+            json!({"local": local})
+        };
+        assert_eq!(refused(full(7)).as_deref(), Some("list"));
+        assert!(OutputContract::of(&directive(Some(full(6)), None)).is_ok());
+    }
+
+    #[test]
+    fn an_empty_summary_does_not_fit_and_other_local_fields_may_be_empty() {
+        let d = directive(
+            Some(json!({"local": {"summary": {"max_chars": 9}, "notes": {"max_chars": 9}}})),
+            None,
+        );
+        let c = OutputContract::of(&d).unwrap().unwrap();
+        let empty = json!({"status": "done", "summary": " ", "notes": ""}).to_string();
+        assert_eq!(
+            c.judge(&empty, &BTreeMap::new(), &[]),
+            Judged::Repair(vec!["- \"summary\" must not be empty".to_owned()])
+        );
+        assert!(declared_summary_is_empty(&d, &empty));
+        assert!(!declared_summary_is_empty(&directive(None, None), &empty));
+        let ok = json!({"summary": "s", "notes": ""}).to_string();
+        assert!(matches!(
+            c.judge(&ok, &BTreeMap::new(), &[]),
+            Judged::Fits(_)
+        ));
+        assert!(!declared_summary_is_empty(&d, &ok));
+    }
+
+    #[test]
+    fn a_cap_of_one_reads_as_one() {
+        let caps = |items, chars| LocalCaps {
+            max_items: items,
+            max_chars: chars,
+        };
+        assert_eq!(caps(Some(1), None).wanted(), "a list of at most 1 item");
+        assert_eq!(
+            caps(Some(2), Some(1)).wanted(),
+            "a list of at most 2 items, each at most 1 character"
+        );
     }
 }

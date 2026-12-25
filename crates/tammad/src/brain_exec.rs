@@ -117,7 +117,8 @@ const BLOCKED_SECRET: &str = "blocked-secret";
 /// A `commit` stage found nothing the run's branch does not already have.
 const NOTHING_TO_COMMIT: &str = "git_action.nothing_to_commit";
 /// The run's branch (or, for a commit that was only sealed, its worktree) no longer has the last
-/// commit Tamma made: a reset or a rebase. Not a commit that failed, and never nothing to do.
+/// commit Tamma made, or the one the run started from: a reset, a rebase or an amend. Not a commit
+/// that failed, and never nothing to do.
 const COMMIT_LOST: &str = "git_action.commit_lost";
 const COMMIT_ACTION: &str = "agent-action:implement-task";
 const COMMIT_TITLE: &str = "Commit the changes in this worktree?";
@@ -561,7 +562,7 @@ impl DaemonExecutor {
         allowed_tools: &[String],
         max_turns: Option<u16>,
         delivery: &mut Delivery,
-        extra_input: Option<&str>,
+        extra: TurnExtra<'_>,
     ) -> CallOutcome {
         let permissions = match TurnPermissions::for_call(role, allowed_tools) {
             Ok(p) => p,
@@ -612,6 +613,11 @@ impl DaemonExecutor {
         let is_review_vote = d.is_review_vote()
             || tamma_brain_client::triage::is_desktop_triage_review_stage(&d.stage_id);
         let is_review = d.is_review_operation(role);
+        // The flow says what the answer is (`is_review`); the role says who answers and what
+        // it is shown. A `reviewer` step that only reports still reads the change and the
+        // checks, starts fresh, runs on an account that did not write the change, and does not
+        // become one of its authors.
+        let as_reviewer = is_review || role == Role::Reviewer;
         // A triage or review turn never records a plan for the run.
         let plans = role.canonical() == CanonicalRole::Architect
             && d.stage_id != "clarify"
@@ -652,13 +658,13 @@ impl DaemonExecutor {
             input.push_str("\n\n");
             input.push_str(note);
         }
-        if let Some(extra) = extra_input {
+        if let Some(text) = extra.input {
             input.push_str("\n\n");
-            input.push_str(extra);
+            input.push_str(text);
         }
         // The change under work, read before an implementing step starts a new one: a review
         // operation reviews it and the repairer repairs it.
-        let diff = if (is_review || role == Role::Repairer) && delivery.change.is_some() {
+        let diff = if (as_reviewer || role == Role::Repairer) && delivery.change.is_some() {
             match self.review_diff(ctx, delivery) {
                 Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
                 Err(()) => return CallOutcome::blocked("git_action.failed"),
@@ -685,7 +691,7 @@ impl DaemonExecutor {
                     step_seq: d.step_seq,
                     run_id: &run_id,
                     diff: diff.as_deref().map(String::as_str),
-                    checks: (is_review || role == Role::Repairer)
+                    checks: (as_reviewer || role == Role::Repairer)
                         .then_some(checks)
                         .flatten(),
                     live_turn_id: Some(live_turn_id.as_str()),
@@ -750,7 +756,7 @@ impl DaemonExecutor {
                 input.push_str("\nLocal verification output:\n");
                 input.push_str(&delivery.check_output);
             }
-            if is_review {
+            if as_reviewer {
                 if let Some(diff) = &diff {
                     input.push_str("\nLocal diff to review:\n");
                     input.push_str(diff);
@@ -812,7 +818,7 @@ Return a JSON object with:
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
-        let review_authors = if is_review && !is_triage {
+        let review_authors = if as_reviewer && !is_triage {
             tamma_providers::model_kinds::author_lists(&delivery.authors)
         } else {
             Default::default()
@@ -862,7 +868,7 @@ Return a JSON object with:
             review_author_reported_models: review_authors.2,
             start_at: None,
             ephemeral: true,
-            fresh_session: is_review,
+            fresh_session: as_reviewer,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns,
@@ -1108,7 +1114,7 @@ Return a JSON object with:
                         .map(str::to_owned);
                     // Every step that produced content (a plan, a spec, a change, a test) is an
                     // author: a later review must not be one of them, nor resume their session.
-                    if !is_review && !is_triage {
+                    if !as_reviewer && !is_triage {
                         let vendor = v
                             .get("vendor")
                             .and_then(Value::as_str)
@@ -1147,9 +1153,13 @@ Return a JSON object with:
                         .flatten()
                         .map(|(_, open)| open)
                         .unwrap_or_default();
-                    delivery.approved = verdict == Some(Some(true));
-                    if delivery.approved {
-                        delivery.refused = false;
+                    // A step that only reports neither gives nor clears an approval (one that
+                    // may write already cleared it, before its turn).
+                    if is_review || !d.declares_report() {
+                        delivery.approved = verdict == Some(Some(true));
+                        if delivery.approved {
+                            delivery.refused = false;
+                        }
                     }
                     // A plan or step output this computer could not save would leave later steps
                     // or completion checks reading stale or missing state: fail closed instead of
@@ -1162,14 +1172,27 @@ Return a JSON object with:
                         let scratch_for_step = w
                             .run_scratch_dir(&wf.workflow_id)
                             .unwrap_or_else(|| cwd.clone());
-                        let text_to_keep = match self.maybe_materialize_step_result(
-                            &raw_text,
-                            !permissions.write && !matrix_mutates_tree,
-                            &scratch_for_step,
-                            Some(&cwd),
-                            &d.stage_id,
-                            d.step_seq,
-                        ) {
+                        // An empty `summary` the step declares goes to the driver as it is, which
+                        // asks for a corrected reply or fails the step's output.
+                        let empty_summary =
+                            tamma_brain_client::step_output::declared_summary_is_empty(
+                                d, &raw_text,
+                            );
+                        let materialized = if empty_summary {
+                            Ok(None)
+                        } else {
+                            self.maybe_materialize_step_result(
+                                &raw_text,
+                                !permissions.write
+                                    && !matrix_mutates_tree
+                                    && !extra.names_worktree_files,
+                                &scratch_for_step,
+                                Some(&cwd),
+                                &d.stage_id,
+                                d.step_seq,
+                            )
+                        };
+                        let text_to_keep = match materialized {
                             Ok(Some(normalized)) => normalized,
                             Ok(None) => raw_text.into_owned(),
                             Err(err) => {
@@ -1184,12 +1207,15 @@ Return a JSON object with:
                         };
                         if !output_unsaved && verdict != Some(None) {
                             // Kept on this computer for later steps (the server gets a hash).
-                            if let Err(e) = w.keep_cloud_output(
+                            if let Err(e) = w.keep_cloud_step(
                                 wf,
                                 ctx.run_id,
-                                role.as_str(),
-                                &d.stage_id,
-                                d.step_seq,
+                                &tamma_workflows::cloud_inputs::StepRow {
+                                    stage_id: d.stage_id.clone(),
+                                    step_seq: d.step_seq,
+                                    role: role.as_str().to_owned(),
+                                },
+                                Some(is_review),
                                 &text_to_keep,
                             ) {
                                 tracing::warn!(
@@ -2003,7 +2029,10 @@ merge from it. Push the base branch to have it synced."
     /// * `denied`: the person or the rules refused; nothing was committed here.
     /// * [`NOTHING_TO_COMMIT`], with no outcome: the branch has nothing new. The cell
     ///   has no outcome for it, so it is not reported as one of the others.
-    /// * [`COMMIT_LOST`], with no outcome: the last commit Tamma made is gone.
+    /// * succeeded, with no outcome: the same after a model's turn. The turn is the step's work
+    ///   and may change no file (it wrote a plan or a report), so the step does not fail for it.
+    /// * [`COMMIT_LOST`], with no outcome: the last commit Tamma made, or the one the run started
+    ///   from, is gone.
     /// * `needs_revision`, with no outcome: an existing test was edited ([`Self::guard_tests`]).
     /// * `failed`, or `blocked` for a secret file, with no outcome: nothing was committed, or
     ///   the question could not be asked.
@@ -2088,6 +2117,8 @@ merge from it. Push the base branch to have it synced."
                     ..CallOutcome::default()
                 }
             }
+            // Nothing moved, so what was verified, and the change it holds, still stand.
+            Ok(None) if has_model_turn(ctx.directive) => CallOutcome::default(),
             Ok(None) => CallOutcome::failed(NOTHING_TO_COMMIT),
             Err(e) => {
                 delivery.invalidate_verification();
@@ -2904,6 +2935,15 @@ impl ExactCallExecutor for DaemonExecutor {
         tamma_brain_client::LocalStageOutput::Present(step.text)
     }
 
+    fn drop_step_output(&self, run_id: &str, row: &tamma_brain_client::SavedRow) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        if let Err(e) = w.drop_cloud_output(wf, run_id, &step_row(row)) {
+            tracing::warn!(error = %e, stage = %row.stage_id, "could not drop a step's invalid output");
+        }
+    }
+
     fn local_stage_output(
         &self,
         run_id: &str,
@@ -3012,7 +3052,7 @@ impl ExactCallExecutor for DaemonExecutor {
         call: &ExactCall,
         target: &tamma_brain_client::ForEachTarget<'_>,
     ) -> CallOutcome {
-        self.execute_inner(ctx, call, Some(target))
+        self.execute_inner(ctx, call, Some(target), None)
     }
 
     fn execute_seat_review(
@@ -3037,7 +3077,46 @@ impl ExactCallExecutor for DaemonExecutor {
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
     // through that role's ranking on this computer (Settings → AI accounts → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
-        self.execute_inner(ctx, call, None)
+        self.execute_inner(ctx, call, None, None)
+    }
+
+    /// The turn keeps the step's own harness read tools (`read`, `grep`, `glob`) and nothing
+    /// else, so it cannot edit, run or send anything again; the worktree floor holds it to
+    /// that. The stages this app runs itself (a triage stage, `sync`) have no reply of a model
+    /// alone to correct.
+    fn correct_reply(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        previous_reply: &str,
+    ) -> Option<CallOutcome> {
+        use tamma_workflows::brain_tools::{lookup_harness_tool, HarnessToolKind};
+        let stage = ctx.directive.stage_id.as_str();
+        if stage == "sync" || tamma_brain_client::is_desktop_triage_stage(stage) {
+            return None;
+        }
+        let mut reading = call.clone();
+        let ExactCall::ProviderTurn {
+            role,
+            allowed_tools,
+            skill,
+            ..
+        } = &mut reading
+        else {
+            return None;
+        };
+        // The reply may name files the step wrote in the worktree, as the first one could.
+        let names_worktree_files = TurnPermissions::for_call(*role, allowed_tools)
+            .is_ok_and(|p| p.write || p.has_non_readonly_matrix_action);
+        allowed_tools.retain(|name| {
+            lookup_harness_tool(name).is_some_and(|t| t.kind == HarnessToolKind::Read)
+        });
+        *skill = None;
+        let correction = Correction {
+            previous_reply,
+            names_worktree_files,
+        };
+        Some(self.execute_inner(ctx, &reading, None, Some(&correction)))
     }
 
     fn prepare_child_inputs(
@@ -3054,12 +3133,15 @@ impl ExactCallExecutor for DaemonExecutor {
             if let Ok(Some(parent_step)) =
                 w.cloud_step_output_by_stage(&wf.workflow_id, parent_run_id, stage)
             {
-                let _ = w.keep_cloud_output(
+                let _ = w.keep_cloud_step(
                     wf,
                     child_run_id,
-                    &parent_step.role,
-                    stage,
-                    parent_step.step_seq,
+                    &tamma_workflows::cloud_inputs::StepRow {
+                        stage_id: stage.clone(),
+                        step_seq: parent_step.step_seq,
+                        role: parent_step.role,
+                    },
+                    parent_step.review,
                     &parent_step.text,
                 );
             }
@@ -3855,6 +3937,7 @@ Return a JSON object with:
         ctx: &StepContext<'_>,
         call: &ExactCall,
         target: Option<&tamma_brain_client::ForEachTarget<'_>>,
+        correction: Option<&Correction<'_>>,
     ) -> CallOutcome {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
@@ -3938,13 +4021,25 @@ Return a JSON object with:
                                 }
                             }
                         }
+                        if let Some(c) = correction {
+                            if !extra.is_empty() {
+                                extra.push_str("\n\n");
+                            }
+                            extra.push_str(&tamma_brain_client::step_output::previous_reply_note(
+                                c.previous_reply,
+                            ));
+                        }
                         self.provider_turn(
                             ctx,
                             *role,
                             allowed_tools,
                             *max_turns,
                             &mut delivery,
-                            (!extra.is_empty()).then_some(extra.as_str()),
+                            TurnExtra {
+                                input: (!extra.is_empty()).then_some(extra.as_str()),
+                                names_worktree_files: correction
+                                    .is_some_and(|c| c.names_worktree_files),
+                            },
                         )
                     }
                 },
@@ -4033,6 +4128,23 @@ Return a JSON object with:
         }
         outcome
     }
+}
+
+/// What a model turn gets besides its step's directive.
+#[derive(Default, Clone, Copy)]
+struct TurnExtra<'a> {
+    /// Text put after the step's brief.
+    input: Option<&'a str>,
+    /// The turn only corrects the reply of a step that could write: it edits nothing, and its
+    /// reply may still name the files that step left in the worktree.
+    names_worktree_files: bool,
+}
+
+/// A turn that only corrects an earlier turn's reply ([`ExactCallExecutor::correct_reply`]).
+struct Correction<'a> {
+    previous_reply: &'a str,
+    /// The corrected step could change the worktree, so its reply may name files there.
+    names_worktree_files: bool,
 }
 
 /// Translate recognized remote tool names — harness tools (`read`, `edit`, `bash`, ...) and
@@ -4426,9 +4538,17 @@ fn sanitize_id(s: &str) -> String {
 /// Whether the flow asks for the commit itself (a stage's own `call`, or one of its
 /// `after_calls`), and not for a model's turn that Tamma commits as part of the same step.
 fn commits_as_its_own_call(d: &tamma_brain_client::protocol::StepDirective) -> bool {
-    let has = |wanted: fn(&ExactCall) -> bool| d.exact_calls.iter().any(wanted);
-    has(|c| matches!(c, ExactCall::GitAction { action_key, .. } if action_key == "commit"))
-        && (d.after_calls.unwrap_or(0) > 0 || !has(|c| matches!(c, ExactCall::ProviderTurn { .. })))
+    d.exact_calls
+        .iter()
+        .any(|c| matches!(c, ExactCall::GitAction { action_key, .. } if action_key == "commit"))
+        && (d.after_calls.unwrap_or(0) > 0 || !has_model_turn(d))
+}
+
+/// Whether a model works in this step, before any commit it also makes.
+fn has_model_turn(d: &tamma_brain_client::protocol::StepDirective) -> bool {
+    d.exact_calls
+        .iter()
+        .any(|c| matches!(c, ExactCall::ProviderTurn { .. }))
 }
 
 /// A `commit` stage that committed nothing because something went wrong. Stopping sends no
@@ -4441,7 +4561,7 @@ fn commit_failed(e: &tamma_workflows::WorkflowError) -> CallOutcome {
         return CallOutcome::failed(tamma_brain_client::STOPPING);
     }
     if e.stable_code() == Some(tamma_workflows::engine::COMMIT_LOST) {
-        tracing::warn!(error = %e, "the run's branch lost a commit Tamma made");
+        tracing::warn!(error = %e, "the run's branch lost a commit it was built on");
         return CallOutcome::failed(COMMIT_LOST);
     }
     tracing::warn!(error = %e, "could not commit the run's work");
@@ -9407,6 +9527,7 @@ mod tests {
     mod probe816;
     mod reads_stages;
     mod refused_test_edit;
+    mod reporting_step;
     mod review_progress;
     mod role_floor;
     mod seats;
