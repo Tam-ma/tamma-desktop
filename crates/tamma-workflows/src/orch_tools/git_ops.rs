@@ -6,7 +6,6 @@ use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tamma_core::process::Cmd;
 use tamma_core::ErrorCode;
 
 use super::schema::{
@@ -380,29 +379,27 @@ fn run_git(
     action_id: &'static str,
     args: &[&str],
 ) -> std::result::Result<String, (RefusalCode, String)> {
-    let out = Cmd::new("git")
-        .act_as(action_id)
-        .current_dir(repo)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(args)
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                (
-                    RefusalCode::BinaryMissing,
-                    "git binary not found on PATH".into(),
-                )
-            } else {
-                (RefusalCode::IoError, format!("failed to run git: {e}"))
+    use tamma_git::GitError;
+    // Through the shared runner: no program the repository's own settings name starts.
+    let out = tamma_git::Git::system()
+        .and_then(|git| git.cmd(repo).act_as(action_id).args(args).run_allow_fail())
+        .map_err(|e| match e {
+            GitError::GitUnavailable(_) => (
+                RefusalCode::BinaryMissing,
+                "git binary not found on PATH".into(),
+            ),
+            GitError::RepositoryPrograms(_) | GitError::SecretBlocked(_) => {
+                (RefusalCode::CommandFailed, e.to_string())
             }
+            e => (RefusalCode::IoError, format!("failed to run git: {e}")),
         })?;
-    if !out.status.success() {
-        let stderr = tamma_core::redact::sanitize(&String::from_utf8_lossy(&out.stderr), 1_000);
+    if !out.success() {
+        let stderr = tamma_core::redact::sanitize(&out.stderr, 1_000);
         return Err((
             RefusalCode::CommandFailed,
             format!(
                 "git failed (exit {}): {}",
-                out.status.code().unwrap_or(-1),
+                out.code.unwrap_or(-1),
                 stderr.trim()
             ),
         ));

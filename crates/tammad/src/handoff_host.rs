@@ -41,13 +41,13 @@ fn folder_name(title: &str) -> String {
 
 /// `base` when the repository has it, else `HEAD` (a new project has no `origin` yet).
 fn base_or_head(repo: &Path, base: &str) -> String {
-    let known = tamma_core::process::Cmd::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
-        .arg(format!("{base}^{{commit}}"))
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let known = tamma_git::Git::system().is_ok_and(|git| {
+        git.cmd(repo)
+            .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+            .arg(format!("{base}^{{commit}}"))
+            .run_allow_fail()
+            .is_ok_and(|o| o.success())
+    });
     if known {
         base.to_owned()
     } else {

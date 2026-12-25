@@ -16,12 +16,20 @@ use std::time::{Duration, SystemTime};
 use tamma_git::nested::{stage, Stage};
 use tamma_git::Git;
 
+/// The person's own settings for a case ([`Base::person`]), else none.
+fn global(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .map(|d| d.join("person.gitconfig"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| "/dev/null".into())
+}
+
 fn try_git(dir: &Path, args: &[&str]) -> Output {
     Command::new("git")
         .current_dir(dir)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", global(dir))
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
@@ -109,6 +117,15 @@ impl Base {
 
     fn config(&self, key: &str, value: &str) {
         git(&self.dir, &["config", key, value]);
+    }
+
+    /// A setting of the person's own. Tamma runs no filter the repository names.
+    fn person(&self, key: &str, value: &str) {
+        let file = self.dir.with_file_name("person.gitconfig");
+        git(
+            &self.dir,
+            &["config", "--file", file.to_str().unwrap(), key, value],
+        );
     }
 }
 
@@ -257,16 +274,16 @@ const CASES: &[Case] = &[
     ("a clean filter", |b| {
         write(&b.dir, ".gitattributes", b"*.up filter=up\n");
         write(&b.dir, "x.up", b"abc");
-        b.config("filter.up.clean", "printf '%s:' %f; tr a-z A-Z");
-        b.config("filter.up.required", "true");
+        b.person("filter.up.clean", "printf '%s:' %f; tr a-z A-Z");
+        b.person("filter.up.required", "true");
         let d = b.commit();
         write(d, "x.up", b"abcd");
         write(d, "sub/n w.up", b"new");
     }),
     ("a required filter that fails", |b| {
         write(&b.dir, ".gitattributes", b"*.up filter=up\n");
-        b.config("filter.up.clean", "false");
-        b.config("filter.up.required", "true");
+        b.person("filter.up.clean", "false");
+        b.person("filter.up.required", "true");
         let d = b.commit();
         write(d, "new.up", b"new");
         write(d, "a", b"edited");
@@ -488,7 +505,7 @@ fn check(case: &Case, beside: bool, what: Stage) {
     let git_bin = Git::system()
         .unwrap()
         .with_env("GIT_CONFIG_NOSYSTEM", "1")
-        .with_env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .with_env("GIT_CONFIG_GLOBAL", global(ours));
     let staged = stage(&git_bin, ours, None, what);
 
     assert!(!ran.exists(), "{label}: a nested repository's filter ran");

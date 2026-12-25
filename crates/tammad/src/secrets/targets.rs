@@ -416,17 +416,13 @@ fn resolve_inside(root: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> 
 
 fn git_ignores(root: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(root).unwrap_or(path);
-    Cmd::new("git")
-        .foldable()
-        .arg("-C")
-        .arg(root)
-        .args(["check-ignore", "-q", "--"])
-        .arg(rel)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    tamma_git::Git::system().is_ok_and(|git| {
+        git.cmd(root)
+            .args(["check-ignore", "-q", "--"])
+            .arg(rel)
+            .run_allow_fail()
+            .is_ok_and(|o| o.success())
+    })
 }
 
 fn quote(value: &str) -> Result<String, String> {

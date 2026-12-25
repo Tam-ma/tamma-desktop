@@ -26,6 +26,7 @@ pub struct Cmd {
     inner: Command,
     action: Option<&'static str>,
     fold: bool,
+    unrecorded: bool,
     runs: Option<(String, Vec<String>)>,
     /// Started leading a process group of its own (`process_group(0)`).
     leads_group: bool,
@@ -37,6 +38,7 @@ impl Cmd {
             inner: Command::new(program),
             action: None,
             fold: false,
+            unrecorded: false,
             runs: None,
             leads_group: false,
         }
@@ -46,6 +48,13 @@ impl Cmd {
     /// folder): its act may be coalesced whatever its action id's level ([`crate::act_own`]).
     pub fn foldable(&mut self) -> &mut Cmd {
         self.fold = true;
+        self
+    }
+
+    /// Not an act of its own: a read that is part of starting another command, which is recorded
+    /// (git's settings, before each git command).
+    pub fn part_of_another(&mut self) -> &mut Cmd {
+        self.unrecorded = true;
         self
     }
 
@@ -236,6 +245,9 @@ impl Cmd {
     }
 
     fn record(&self) {
+        if self.unrecorded {
+            return;
+        }
         let (program, args) = match &self.runs {
             Some((program, args)) => (program.clone(), args.clone()),
             None => (
@@ -662,6 +674,10 @@ fn git_action(args: &[String]) -> &'static str {
     }
 }
 
+/// The start of the names of the variables Tamma's git runner gives `--config-env` to switch
+/// off what a repository's own settings would start.
+pub const GIT_OFF_ENV: &str = "TAMMA_GIT_OFF_";
+
 /// Whether every global option before git's subcommand is one that runs nothing else: a folder
 /// (`-C`, `--git-dir`, `--work-tree`), no pager, and `-c` settings [`known_config`] knows.
 fn known_globals(globals: &[String]) -> bool {
@@ -675,6 +691,12 @@ fn known_globals(globals: &[String]) -> bool {
             _ if a.starts_with("--git-dir=")
                 || a.starts_with("--work-tree=")
                 || a.starts_with("--namespace=") =>
+            {
+                (true, 1)
+            }
+            _ if a.starts_with("--config-env=")
+                && a.rsplit_once('=')
+                    .is_some_and(|(_, name)| name.starts_with(GIT_OFF_ENV)) =>
             {
                 (true, 1)
             }
@@ -1427,6 +1449,10 @@ mod tests {
     #[test]
     fn global_options_are_skipped_and_an_unknown_form_maps_up() {
         assert_eq!(id(&["--config-env", "a=B", "push", "o", "b"]), "git.push");
+        assert_eq!(
+            id(&["--config-env=hook.a=b.enabled=TAMMA_GIT_OFF_0", "status"]),
+            "git.read"
+        );
         assert_eq!(
             id(&["--config-env=a=B", "push", "-f"]),
             "git.push.force.own"

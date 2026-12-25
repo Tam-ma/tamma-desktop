@@ -35,6 +35,7 @@ pub mod hygiene;
 pub mod init;
 pub mod nested;
 pub mod observe;
+mod programs;
 pub mod reconcile;
 pub mod registry;
 pub mod repo_guard;
