@@ -230,6 +230,7 @@ pub(super) fn issue(st: &mut State, run_id: &str) -> (u16, Value) {
                         id,
                         label,
                         orchestrator: false,
+                        approves: false,
                     })
                     .collect(),
                 action_key: None,

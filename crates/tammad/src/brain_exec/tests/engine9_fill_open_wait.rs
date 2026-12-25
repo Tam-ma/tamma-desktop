@@ -92,11 +92,13 @@ fn wait(wait_id: &str, stage: &str, question: &str) -> AwaitHumanDirective {
                 id: "yes".into(),
                 label: "Tidy them".into(),
                 orchestrator: false,
+                approves: false,
             },
             WaitOption {
                 id: "no".into(),
                 label: "Leave them".into(),
                 orchestrator: false,
+                approves: false,
             },
         ],
         action_key: None,

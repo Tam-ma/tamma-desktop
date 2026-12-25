@@ -741,11 +741,13 @@ async fn structured_binds_blocks_approval_before_respond_and_allows_rejection() 
                 id: "yes".into(),
                 label: "Go ahead".into(),
                 orchestrator: false,
+                approves: false,
             },
             WaitOption {
                 id: "edit".into(),
                 label: "Change it".into(),
                 orchestrator: false,
+                approves: false,
             },
         ],
         action_key: None,
