@@ -26,7 +26,12 @@ const FLOW: &str = "made-up-engine8";
 /// A hash the model claims in its reply. The receipt must never carry it.
 const MODEL_HASH: &str = "abababababababababababababababababababababababababababababababab";
 
-fn step(stage: &str, role: Role, output: Option<Value>, hash: Option<Value>) -> StepDirective {
+pub(super) fn step(
+    stage: &str,
+    role: Role,
+    output: Option<Value>,
+    hash: Option<Value>,
+) -> StepDirective {
     StepDirective {
         step_id: format!("step-{stage}"),
         step_seq: 0,

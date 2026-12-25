@@ -6,15 +6,18 @@
 //! `apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/`:
 //! - `CatalogFlowPolicy.cs`: `ApplyReceipt`, `FailOrRetry`, `StepFor`, `PendingApprovalOf`.
 //! - `CatalogFlowPolicy.Routes.cs`: `Follow`, `FollowGoto`, `RouteHumanResponse`, `KeepsGoing`,
-//!   `ApprovesTheAction`.
+//!   `ApprovesTheAction`, `RouteBudget` (the start of a child flow is not counted here).
 //! - `CatalogFlowPolicy.Outputs.cs`: `JudgeOutput`.
 //! - `CatalogFlowPolicy.Hashes.cs`: `HashDiffers`, `HashProblem`, `WithLock`, `MatchProblem`.
 //! - `CatalogFlowPolicy.NothingToDo.cs` (tamma `314d8b447`): `TakesNothingToDo`, `NothingToCommit`.
 //! - `BrainCellBridgeService.cs`: `invalid_choice` and `approval_requires_user`.
 //!
+//! Each reply carries a new run token. The gateway answers `stale_step` for the token of a step that
+//! is past (tamma-brain `2e16fad`, `routes.rs`), and so does the stand-in for all but the newest.
+//!
 //! Not modelled: a child flow's own run (a `sub_flow` stage counts as completed), the check of
-//! `executed_role`, a call's params, `when`, seats, `for_each`, undo and `finally` stages, the
-//! step budget, output rules, report fields other than `enum`, and the cell's refusal to mark
+//! `executed_role`, a call's params, `when`, seats, `for_each`, undo and `finally` stages,
+//! output rules, report fields other than `enum`, and the cell's refusal to mark
 //! a choice that would repeat a change.
 
 use std::collections::BTreeMap;
@@ -26,6 +29,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// The one run a stand-in drives.
 pub const RUN_ID: &str = "run-routes";
+
+/// How a run ends that has no step left in its flow's `max_steps`.
+pub const STEP_BUDGET: &str = "step_budget_exhausted";
 
 /// One answer the cell took: the wait, the picked id exactly as it came, and who answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +72,8 @@ struct Cell {
     at: usize,
     step_seq: u32,
     wait_seq: u32,
+    /// The number of the newest run token.
+    token: u32,
     attempts: BTreeMap<String, u64>,
     loops: BTreeMap<String, u64>,
     locks: BTreeMap<String, Lock>,
@@ -98,6 +106,7 @@ impl FlowCell {
             at: 0,
             step_seq: 0,
             wait_seq: 0,
+            token: 0,
             attempts: BTreeMap::new(),
             loops: BTreeMap::new(),
             locks: BTreeMap::new(),
@@ -133,6 +142,11 @@ impl FlowCell {
     /// Loses the next `n` replies to `respond`, after the answer was applied.
     pub fn lose_respond_replies(&self, n: u32) {
         self.lock().lost_replies = n;
+    }
+
+    /// The run got a newer token that the client does not have.
+    pub fn renew_token_elsewhere(&self) {
+        self.lock().token += 1;
     }
 
     /// Every receipt in order, with the stage it came for.
@@ -191,6 +205,10 @@ impl Cell {
         self.spec["stages"][self.at].clone()
     }
 
+    fn run_token(&self) -> String {
+        format!("tok-{}", self.token)
+    }
+
     fn handle(&mut self, path: &str, body: &Value) -> (u16, Value) {
         match path {
             "/v1/workflows/start" => {
@@ -203,12 +221,15 @@ impl Cell {
                         "run_id": RUN_ID,
                         "pack_version": "flow-routes@1.0.0",
                         "workflow_version": "1.0.0",
-                        "run_token": "tok",
+                        "run_token": self.run_token(),
                         "directive": first["body"],
                     }),
                 )
             }
             "/v1/workflows/next-step" => {
+                if body["run_token"] != self.run_token().as_str() {
+                    return error(409, "stale_step");
+                }
                 let stage = text(&self.stage()["stage_id"]);
                 if self.end.is_some()
                     || self.offered.is_some()
@@ -236,13 +257,22 @@ impl Cell {
     }
 
     fn reply(&mut self) -> Value {
-        json!({"protocol_version": "v2", "run_token": "tok", "decision": self.decision()})
+        self.token += 1;
+        let decision = self.decision();
+        json!({"protocol_version": "v2", "run_token": self.run_token(), "decision": decision})
     }
 
     /// What the client does next.
     fn decision(&mut self) -> Value {
+        let stage = self.stage();
+        let is_step = self.end.is_none() && self.ask.is_none() && stage["kind"] != "gate";
+        if is_step && self.spec["max_steps"].as_u64() == Some(self.step_seq.into()) {
+            self.finish(false, STEP_BUDGET);
+        }
         if let Some(end) = &self.end {
-            return if end.complete {
+            return if end.outcome == STEP_BUDGET {
+                json!({"kind": "halt", "body": {"code": STEP_BUDGET, "message": "The run ended."}})
+            } else if end.complete {
                 json!({"kind": "complete", "body": {
                     "run_id": RUN_ID,
                     "steps_executed": self.step_seq,
@@ -256,7 +286,6 @@ impl Cell {
                 }})
             };
         }
-        let stage = self.stage();
         if self.ask.is_some() || stage["kind"] == "gate" {
             return self.wait(&stage);
         }
@@ -382,6 +411,9 @@ impl Cell {
         let request = text(&body["client_request_id"]);
         if let Some(given) = self.replays.get(&request) {
             return (200, given.clone());
+        }
+        if body["run_token"] != self.run_token().as_str() {
+            return error(409, "stale_step");
         }
         let Some(offered) = &self.offered else {
             return error(409, "conflict");

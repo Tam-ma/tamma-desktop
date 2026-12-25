@@ -826,6 +826,10 @@ pub struct BrainWorkflowStart<'a> {
     pub seat_scope: Option<&'a str>,
 }
 
+/// The recorded outcome of a commit step that had nothing to commit, and whose flow takes that
+/// (`nothing_to_do`): no failure, whatever its receipt's status.
+pub const STEP_NOTHING_TO_DO: &str = "nothing_to_do";
+
 /// Prefix for server-side Tamma AI playbooks (`tamma-ai.<playbook>`).
 pub const CLOUD_PREFIX: &str = "tamma-ai.";
 
@@ -10558,7 +10562,7 @@ impl Workflows {
     /// workflow. Each `step_seq` is stored separately under `outputs.cloud_runs[run_id].steps`
     /// so an earlier refusal or failure is never overwritten by a later step; within the same
     /// `(run_id, step_seq)` the strictest outcome wins (`blocked > failed > needs_revision >
-    /// succeeded`).
+    /// nothing_to_do > succeeded`).
     pub fn record_cloud_step_outcome(
         &self,
         wf: &WorkflowRow,
@@ -10571,10 +10575,11 @@ impl Workflows {
         fn rank(s: &str) -> u8 {
             match s {
                 "succeeded" => 0,
-                "needs_revision" => 1,
-                "failed" => 2,
-                "blocked" => 3,
-                _ => 2,
+                STEP_NOTHING_TO_DO => 1,
+                "needs_revision" => 2,
+                "failed" => 3,
+                "blocked" => 4,
+                _ => 3,
             }
         }
         let now = self.now();

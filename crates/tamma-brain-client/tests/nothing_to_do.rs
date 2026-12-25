@@ -376,6 +376,16 @@ async fn any_other_refusal_stays_an_error_and_is_not_sent_again() {
         ("save_it", false, vec![refused()], 1),
         // A second 400: the receipt without the value is refused too.
         ("save_it", true, vec![refused(), refused()], 2),
+        // A 400 about something else in the receipt.
+        (
+            "save_it",
+            true,
+            vec![Reply::Answer(
+                400,
+                json!({"code": "invalid_report", "message": "x"}),
+            )],
+            1,
+        ),
         // Not a 400.
         (
             "save_it",

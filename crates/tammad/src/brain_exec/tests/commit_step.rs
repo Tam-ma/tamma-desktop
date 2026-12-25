@@ -37,7 +37,7 @@ fn turn_call() -> ExactCall {
     }
 }
 
-fn commit_call() -> ExactCall {
+pub(super) fn commit_call() -> ExactCall {
     ExactCall::GitAction {
         action_key: "commit".into(),
         base_ref: None,
