@@ -10998,6 +10998,13 @@ impl ProviderHub {
                     budget_excluded.insert(own_settings_key(&inst));
                     true
                 }
+                // Only this turn moves on: the account itself is fine, and in another project
+                // (or once the entry is gone) the next turn runs on it again.
+                ErrorKind::Unsupported if own_settings_refused(err) => {
+                    budget_excluded.insert(inst.instance_id.fold_key());
+                    budget_excluded.insert(own_settings_key(&inst));
+                    true
+                }
                 ErrorKind::BudgetExceeded => {
                     budget_excluded.insert(inst.instance_id.fold_key());
                     true
