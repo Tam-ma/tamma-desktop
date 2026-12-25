@@ -16,23 +16,36 @@
 //!   each one is (the appends' whole times, the host's stalls included);
 //! - not too many appends with the host's stall taken off: at most [`MAX_EXCUSED`] in a burst.
 //!
-//! The host's stall: a canary, plain SQLite flushing every commit on its own thread, runs through
-//! the burst. When it finished nothing for [`HOST_GAP_FLOOR`] or more inside an append of
-//! [`STALL`] or more, the disk or the machine stopped, not the store: the storm checks count that
-//! append as its time less that gap, never less than the median append. Windows jobs
-//! 156457125293 and 156458016377 (same main, six minutes apart) each had two appends of 4 s or
-//! more while the plain inserts beside them stayed under 1 s; those inserts cover about a
-//! twentieth of the burst, so a host stall almost always lands on an append. A store stall the
-//! canary does not share (a lock, CPU work, a slow projection, or a scanner holding only the
-//! store's own files) leaves it finishing, and counts in full.
+//! No checkpoint in the timed burst: with `synchronous = NORMAL` an append flushes nothing to disk,
+//! except when its commit takes the WAL past [`AUTOCHECKPOINT_FRAMES`] pages. SQLite then runs a
+//! checkpoint before the append returns: it flushes about 4 MB of WAL, writes the pages back to
+//! the database and flushes that. In this burst that is 14 of the 200 appends, more than the p95
+//! leaves out, and how long they take depends on how fast the disk flushes. On a Windows runner with
+//! a slow disk two took 16.4 s and 11.2 s (job 159663189618), or 8.2 s and 5.3 s (job
+//! 159700057682), while the canary, whose one-row commits never reach a checkpoint, saw gaps of 0.8
+//! to 1.7 s. So a reader ([`CheckpointHold`]) keeps checkpoints out of the burst, and
+//! `an_append_does_a_bounded_amount_of_disk_work` holds what the store writes and how often it
+//! checkpoints to counts, with no clock: one commit per append, a bounded number of pages, and no
+//! checkpoint before the WAL has [`AUTOCHECKPOINT_FRAMES`] pages.
 //!
-//! Not enforced: a few stalls shorter than that, and a single long one. Shared CI runners stall a
-//! few percent of appends for about half a second even when this test runs alone (Windows job
-//! 150918627984: 2,009 events/s, append p95 528 ms), and once for 10 s (Windows job
-//! 156370183936, where the medians were 4.9 ms). One stall of any length cannot be told apart
-//! from the runner and passes. A 600 ms stall on every tenth append passes only where the plain
-//! inserts add up to about a second, as on Windows runners. Throughput is printed
-//! but not held to a floor: one runner stall decides it (529 events/s in that job).
+//! **No gate times a checkpoint.** In production it still runs inside the append, about 1 append of
+//! this size in 14, and makes that append wait for the disk. Moving it off the append path is issue
+//! #1207.
+//!
+//! The host's stall: a canary, plain SQLite committing on its own thread, runs through the burst.
+//! It writes as an append does: to the WAL, with no flush and no checkpoint. When it finished
+//! nothing for [`HOST_GAP_FLOOR`] or more inside an append of [`STALL`] or more, the disk or the
+//! machine stopped, not the store: the storm checks count that append as its time less that gap,
+//! never less than the median append. The plain inserts timed beside the appends can't show it:
+//! they cover about a twentieth of the burst, so a host stall almost always lands on an append. A
+//! store stall the canary does not share (a lock, CPU work, a slow projection, or a scanner holding
+//! only the store's own files) leaves it finishing, and counts in full.
+//!
+//! Not enforced: a few stalls shorter than that, and a single long one. One stall of any length
+//! cannot be told apart from the runner and passes. One flush to disk per append, outside SQLite,
+//! isn't caught either: it costs a few milliseconds, less than the cost check notices, and is not
+//! in the WAL's counts (one per event is caught, and so is `synchronous = FULL`). Throughput is printed but not held to a floor:
+//! one runner stall decides it.
 //!
 //! Also enforced:
 //! - DCB replay that rebuilds the live projections exactly, within 60 s;
@@ -104,13 +117,11 @@ const TOTAL_SLACK: Duration = Duration::from_secs(5);
 /// whole: one of 10 ms usually has no canary insert inside it at all.
 const STALL: Duration = Duration::from_secs(1);
 /// How long the canary waits between its inserts. Short enough that a host stall of a second
-/// shows as a gap many times its usual one. Not shorter: at 10 ms its flushes (about 70 a second)
-/// slowed the store's appends on Windows runners, with the second longest up to 2.4 s in scratch
-/// run 50706312954, against at most 534 ms in the 11 runs without a canary before it.
+/// shows as a gap many times its usual one, and long enough not to load the disk it watches.
 const CANARY_PAUSE: Duration = Duration::from_millis(50);
 /// A canary gap this long or longer is the host's. Shorter ones are the canary's own rhythm, its
-/// pause and flush: 91 to 315 ms in ten Windows runs (scratch run 50706802578). Taking those off
-/// too would forgive every store stall about 300 ms of its time.
+/// pause and insert: up to 315 ms in ten Windows runs of a canary that also flushed (scratch run
+/// 50706802578). Taking those off too would forgive every store stall about 300 ms of its time.
 const HOST_GAP_FLOOR: Duration = Duration::from_millis(500);
 /// The share of the batches, in percent, that may have the host's stall taken off in one burst.
 const MAX_EXCUSED_PERCENT: usize = 5;
@@ -134,6 +145,8 @@ impl PlainSqlite {
             .unwrap();
         assert!(mode.eq_ignore_ascii_case("wal"), "{mode}");
         conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        // No checkpoint, like the store's burst.
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
         conn.execute_batch(
             "CREATE TABLE events (seq INTEGER PRIMARY KEY, type TEXT NOT NULL, payload TEXT NOT NULL);
              CREATE TABLE tags (seq INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
@@ -174,9 +187,10 @@ impl PlainSqlite {
     }
 }
 
-/// Plain SQLite that flushes every commit to disk (WAL, `synchronous = FULL`), on its own thread
-/// in its own folder, inserting a row every [`CANARY_PAUSE`] through the whole burst: when the
-/// host stalls (the disk or the machine stops), it stops too.
+/// Plain SQLite with the store writer's journal and sync settings, on its own thread in its own
+/// folder, inserting a row every [`CANARY_PAUSE`] through the whole burst: when the host stalls (the
+/// disk or the machine stops), it stops too. Like the burst's appends it never flushes: a canary
+/// that did would excuse a store stall for a slow flush no append was waiting on.
 struct Canary {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<Vec<Instant>>>,
@@ -195,7 +209,8 @@ impl Canary {
                 .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
                 .unwrap();
             assert!(mode.eq_ignore_ascii_case("wal"), "{mode}");
-            conn.pragma_update(None, "synchronous", "FULL").unwrap();
+            conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
             conn.execute_batch("CREATE TABLE beats (n INTEGER NOT NULL)")
                 .unwrap();
             let mut beats = Vec::new();
@@ -588,6 +603,157 @@ fn the_host_gap_is_the_longest_time_without_a_finished_insert() {
     assert_eq!(host_gap(&[], at(0), at(300)), ms(300));
 }
 
+/// WAL pages at which SQLite checkpoints before a commit returns (its default, which the store
+/// keeps).
+const AUTOCHECKPOINT_FRAMES: u64 = 1_000;
+
+/// Keeps checkpoints out of a store's appends while it lives: a reader whose snapshot is older than
+/// every append, so SQLite's automatic checkpoint finds nothing it may write back and returns
+/// without writing or flushing.
+struct CheckpointHold {
+    _reader: rusqlite::Connection,
+    db: std::path::PathBuf,
+    db_bytes: u64,
+}
+
+impl CheckpointHold {
+    fn new(store: &tamma_store::Store) -> Self {
+        // An empty WAL first, so the reader's snapshot is the database file alone.
+        assert!(!store.checkpoint(CheckpointMode::Truncate).unwrap().busy);
+        let db = store.db_path().to_owned();
+        let reader = rusqlite::Connection::open(&db).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        let db_bytes = std::fs::metadata(&db).unwrap().len();
+        Self {
+            _reader: reader,
+            db,
+            db_bytes,
+        }
+    }
+
+    /// Ends the hold, and fails if a checkpoint wrote to the database during it. Appends of new
+    /// rows only reach the database file in a checkpoint, and make it longer.
+    fn release(self) {
+        assert_eq!(
+            std::fs::metadata(&self.db).unwrap().len(),
+            self.db_bytes,
+            "a checkpoint ran inside the timed appends, so they were timed waiting for the disk"
+        );
+    }
+}
+
+/// How much a store's WAL holds, read from the file (<https://www.sqlite.org/fileformat2.html#walformat>).
+/// Only the WAL is opened: closing any handle on the database or its `-shm` file would drop this
+/// process's locks on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Wal {
+    /// Counts up each time a commit starts the WAL over, which it can only do after a checkpoint.
+    generation: u32,
+    /// Pages written since the WAL last started over.
+    frames: u64,
+    /// Transactions committed since the WAL last started over.
+    commits: u64,
+}
+
+impl Wal {
+    /// `None` when a checkpoint emptied the WAL.
+    fn read(path: &std::path::Path) -> Option<Self> {
+        let bytes = std::fs::read(path).unwrap();
+        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        if bytes.len() < 32 {
+            return None;
+        }
+        let page = word(8) as usize;
+        let mut wal = Wal {
+            generation: word(12),
+            ..Wal::default()
+        };
+        // Frames after the last one of this generation carry an older generation's salt.
+        let mut at = 32;
+        while at + 24 + page <= bytes.len() && bytes[at + 8..at + 16] == bytes[16..24] {
+            wal.frames += 1;
+            // The frame that ends a transaction holds the database's size.
+            wal.commits += u64::from(word(at + 4) != 0);
+            at += 24 + page;
+        }
+        Some(wal)
+    }
+}
+
+/// Batches in the disk work check: enough for the WAL to pass [`AUTOCHECKPOINT_FRAMES`] several
+/// times.
+const WORK_BATCHES: usize = 60;
+/// The most pages an append of [`BATCH`] events may write on average: about twice what one writes,
+/// 65 in this check's [`WORK_BATCHES`] appends and 75 over the burst's [`BATCHES`], as the indexes
+/// grow.
+const MAX_FRAMES_PER_APPEND: u64 = 150;
+
+/// What an append makes the disk do, in counts read from the WAL after each append, so a slow disk
+/// changes nothing: the timed burst below leaves checkpoints out, and this holds them.
+#[test]
+fn an_append_does_a_bounded_amount_of_disk_work() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    assert_eq!(
+        store.pragmas().unwrap().synchronous,
+        1,
+        "synchronous = NORMAL: a commit does not flush the WAL"
+    );
+    assert!(!store.checkpoint(CheckpointMode::Truncate).unwrap().busy);
+    let wal_path = fx.db().with_extension("db-wal");
+    let mut last: Option<Wal> = None;
+    let mut frames = 0;
+    let mut checkpoints = 0;
+    for b in 0..WORK_BATCHES {
+        store.append(batch(b)).unwrap();
+        let wal = Wal::read(&wal_path)
+            .unwrap_or_else(|| panic!("append {b} emptied the WAL with a checkpoint"));
+        let before = match last {
+            Some(l) if l.generation == wal.generation => l,
+            Some(l) => {
+                checkpoints += 1;
+                assert_eq!(wal.generation, l.generation + 1, "append {b}");
+                assert!(
+                    l.frames >= AUTOCHECKPOINT_FRAMES,
+                    "checkpoint on the append path: the WAL was checkpointed at {} pages, before \
+                     SQLite's own {AUTOCHECKPOINT_FRAMES} (append {b}, checkpoint {checkpoints})",
+                    l.frames
+                );
+                assert!(
+                    l.frames < AUTOCHECKPOINT_FRAMES + MAX_FRAMES_PER_APPEND,
+                    "the WAL reached {} pages before a checkpoint (append {b}): one is due in the \
+                     append that passes {AUTOCHECKPOINT_FRAMES}",
+                    l.frames
+                );
+                Wal::default()
+            }
+            None => Wal::default(),
+        };
+        assert_eq!(
+            wal.commits - before.commits,
+            1,
+            "append {b} of {BATCH} events must be one transaction"
+        );
+        frames += wal.frames - before.frames;
+        last = Some(wal);
+    }
+    println!(
+        "perf: {WORK_BATCHES} appends of {BATCH} events wrote {frames} WAL pages in \
+         {WORK_BATCHES} commits, with {checkpoints} checkpoints"
+    );
+    assert!(checkpoints >= 1, "the check never saw a checkpoint");
+    let limit = MAX_FRAMES_PER_APPEND * WORK_BATCHES as u64;
+    assert!(
+        frames <= limit,
+        "an append writes too much: {frames} WAL pages in {WORK_BATCHES} appends (limit {limit})"
+    );
+}
+
 #[test]
 fn burst_append_replay_query_and_checkpoint_gates() {
     let fx = Fixture::new();
@@ -602,6 +768,7 @@ fn burst_append_replay_query_and_checkpoint_gates() {
     let mut plain_sqlite = PlainSqlite::open();
     let mut plain = Vec::with_capacity(BATCHES);
     let mut spans = Vec::with_capacity(BATCHES);
+    let hold = CheckpointHold::new(&store);
     let canary = Canary::start();
     for b in 0..BATCHES {
         // Each side goes first every other batch, so neither alone runs into what the other
@@ -628,6 +795,7 @@ fn burst_append_replay_query_and_checkpoint_gates() {
     }
     drop(small_store);
     let beats = canary.finish();
+    hold.release();
     let host_gaps = spans
         .iter()
         .map(|&(from, to)| host_gap(&beats, from, to))

@@ -479,6 +479,30 @@ describe("Overview review fixes (D15-26 round 2)", () => {
     expect(model.subway.stations[model.subway.currentIndex]!.status).toBe("blocked");
   });
 
+  it("a run waiting for the flow store is Tamma's wait, said in words, never its code or \"switched off\" for a switch it can't read", () => {
+    project();
+    for (const [waitingForFlow, reason, says] of [
+      [{ run: "coding", store: "switch" }, "flow_switch_unreadable", "Tamma can't read whether coding is switched on in its flow store at the moment."],
+      [{ run: "debug", store: "switch" }, "flow_switch_unreadable", "Tamma can't read whether debugging is switched on in its flow store at the moment."],
+      [{ run: "coding" }, "flow_turned_off", "Coding is switched off in Tamma's flow store at the moment."],
+    ] as const) {
+      daemon.state.workflowRuns = {
+        "wf-f": {
+          workflowId: "wf-f", projectId: "p1", definitionId: "adl.feature", issueId: "F-1", source: "local",
+          status: "waiting", currentStageId: "implement", reason, waitingForFlow,
+          stages: { implement: { stageId: "implement", title: "Implement", status: "running" } },
+          updatedAt: Date.now(),
+        },
+      } as unknown as typeof daemon.state.workflowRuns;
+      const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+      const runNode = model.tree!.children.flatMap((e) => e.children).find((n) => n.id === "run:wf-f")!;
+      expect(runNode.status, reason).toBe("in_progress");
+      expect(runNode.reason, reason).toContain(says);
+      expect(runNode.reason, reason).not.toContain(reason);
+      if (waitingForFlow.store === "switch") expect(runNode.reason).not.toContain("switched off");
+    }
+  });
+
   it("uses the live sub-thread overlay, so a thread waiting on your approval shows as waiting", () => {
     project();
     const sub = { id: "s1", workflowId: "", projectId: "p1", agent: "developer", title: "Edit files", status: "running" as const, lines: [] };

@@ -288,6 +288,59 @@ pub fn guard(
     original: Option<&Path>,
     recorded: Option<&RepoState>,
 ) -> Result<Git> {
+    let common_dir = made_with(git, checkout, original, recorded)?;
+    check_grafts(&common_dir)?;
+    let empty = BTreeMap::new();
+    let allowed = recorded.map_or(&empty, |r| &r.settings);
+    let settings = own_settings(git, checkout)?;
+    if settings
+        .iter()
+        .any(|(key, values)| allowed.get(key) != Some(values))
+        || allowed
+            .keys()
+            .any(|key| transport_setting(key) && !settings.contains_key(key))
+    {
+        return Err(GitError::Conflict(
+            "the checkout's protected git settings differ from the approved setup".into(),
+        ));
+    }
+    let filters = filters_off(git, checkout)?;
+    Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
+}
+
+/// A git that only reads objects by id (`ls-tree`, `cat-file`, `rev-parse`, `merge-base`) in a
+/// checkout [`guard`] refuses for its settings or grafts. Its git folders must still be the
+/// ones it was made with. Such reads start no hook, filter or fsmonitor program; what the
+/// settings could still do to them is switched off: a lazy fetch of a missing object, every
+/// transport, grafts, and a `core.worktree` that makes `ls-tree` list another folder.
+/// `no_grafts` is a path where no file is. Never for a command that writes, or that reads the
+/// files on disk through git.
+pub(crate) fn object_reader(
+    git: &Git,
+    checkout: &Path,
+    original: Option<&Path>,
+    recorded: Option<&RepoState>,
+    no_grafts: &Path,
+) -> Result<Git> {
+    made_with(git, checkout, original, recorded)?;
+    let mut work_tree = std::ffi::OsString::from("--work-tree=");
+    work_tree.push(tamma_core::paths::simplified(checkout));
+    Ok(git
+        .with_defaults(SAFE_OPTIONS)
+        .with_defaults([work_tree])
+        .with_env("GIT_GRAFT_FILE", no_grafts)
+        .with_env("GIT_NO_LAZY_FETCH", "1")
+        .with_env("GIT_ALLOW_PROTOCOL", ""))
+}
+
+/// Checks that the checkout's git folders are the ones it was made with, and returns the
+/// common one.
+fn made_with(
+    git: &Git,
+    checkout: &Path,
+    original: Option<&Path>,
+    recorded: Option<&RepoState>,
+) -> Result<PathBuf> {
     let moved =
         || GitError::Conflict("the checkout's git folder is not the one it was made with".into());
     let (git_dir, common_dir) = dirs(git, checkout)?;
@@ -313,23 +366,7 @@ pub fn guard(
             }
         }
     }
-    check_grafts(&common_dir)?;
-    let empty = BTreeMap::new();
-    let allowed = recorded.map_or(&empty, |r| &r.settings);
-    let settings = own_settings(git, checkout)?;
-    if settings
-        .iter()
-        .any(|(key, values)| allowed.get(key) != Some(values))
-        || allowed
-            .keys()
-            .any(|key| transport_setting(key) && !settings.contains_key(key))
-    {
-        return Err(GitError::Conflict(
-            "the checkout's protected git settings differ from the approved setup".into(),
-        ));
-    }
-    let filters = filters_off(git, checkout)?;
-    Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
+    Ok(common_dir)
 }
 
 fn check_grafts(common_dir: &Path) -> Result<()> {

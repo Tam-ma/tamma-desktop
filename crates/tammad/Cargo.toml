@@ -96,6 +96,8 @@ tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-providers = { workspace = true, features = ["test-fixtures"] }
 tamma-workflows = { workspace = true, features = ["test-fixtures"] }
 tamma-brain-client = { workspace = true, features = ["mock"] }
+# Paused clocks for waits measured in minutes (the flow store's retry floor).
+tokio = { workspace = true, features = ["test-util"] }
 ed25519-dalek.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true

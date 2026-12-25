@@ -94,6 +94,17 @@ fn rpc_error(e: BrainClientError) -> RpcError {
     RpcError::new(kind, message).with_data(data)
 }
 
+/// Whether `method`, answered `answer`, signed this computer in to Tamma AI: a session set, a
+/// test seat enrolled, or a browser sign-in whose status says it completed. A sign-in still
+/// pending, polled every second or two, is not one.
+fn signed_in(method: &str, answer: &Value) -> bool {
+    match method {
+        "brain.auth.set_session" | "brain.auth.enroll_test_seat" => true,
+        "brain.login.status" => answer["status"] == "completed",
+        _ => false,
+    }
+}
+
 fn brain_of(state: &ServerState) -> Result<Arc<BrainService>, RpcError> {
     state.brain.clone().ok_or_else(|| {
         RpcError::new(
@@ -251,6 +262,23 @@ pub(crate) async fn dispatch(
             // sign-out in between is caught on the next poll.
             "brain.login.status" | "brain.status" => h.check_account(),
             _ => {}
+        }
+    }
+    // Signed in: work waiting for a debug or coding flow this computer's flow store turned off
+    // may now start its run on Tamma AI, where that store has no say (#1116). Checked off the
+    // async threads; the drive of each run checks again.
+    if r.as_ref().is_ok_and(|answer| signed_in(method, answer)) {
+        // A connection back: the flow store is checked at once too.
+        state.flow_store_connected.notify_one();
+        if let Some(w) = state.workflows.clone() {
+            drop(tokio::task::spawn_blocking(move || {
+                if let Err(e) = w.resume_flow_off_waits() {
+                    tracing::warn!(
+                        code = e.stable_code(),
+                        "work waiting on a turned-off flow was not checked"
+                    );
+                }
+            }));
         }
     }
     let mut value = r.map_err(rpc_error)?;
@@ -725,6 +753,121 @@ fn apply_brain_completion_verdict(run: &mut Value, check: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1116 review: only a sign-in that happened tells the flow store a connection is back,
+    /// through the real `dispatch`: a session set, or a browser sign-in whose status says it
+    /// completed. A sign-in still pending, polled every second or two, does not; nor does a
+    /// call that failed, nor any other method.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_sign_in_that_happened_tells_the_flow_store() {
+        use tamma_brain_client::mock::{MockBrain, SeatLedger};
+        use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
+
+        let ledger = SeatLedger::default();
+        let mock = MockBrain::start_with_ledger(ledger.clone(), "MARKER")
+            .await
+            .unwrap();
+        let auth = MockAuthServer::start(
+            ledger,
+            MockAuthOptions {
+                brain_url: Some(mock.url()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut cfg = crate::DaemonConfig::new(root.clone());
+        cfg.brain.url_override = None;
+        cfg.brain.auth_url_override = Some(auth.url());
+        cfg.brain.login_poll_unit = Duration::from_millis(10);
+        let mut state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_secs(1),
+        );
+        state.brain = Some(Arc::new(
+            BrainService::open(
+                cfg.brain,
+                Arc::new(tamma_brain_client::service::RefusingExecutor),
+            )
+            .unwrap(),
+        ));
+        let state = Arc::new(state);
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("fixture"),
+            pid: Some(std::process::id()),
+            consent_surface: false,
+            user_session: super::super::UserSessionKind::DesktopCapability,
+        };
+        let call = |method: &'static str, params: Value| {
+            let (state, peer) = (state.clone(), peer.clone());
+            async move { dispatch(&state, &peer, method, Some(params)).await }
+        };
+        // Whether the flow store was told since last asked (a permit waits for it).
+        let told = || async {
+            let connected = state.flow_store_connected.notified();
+            tokio::time::timeout(Duration::from_millis(100), connected)
+                .await
+                .is_ok()
+        };
+
+        call("brain.configure", json!({"tamma_ai_enabled": true}))
+            .await
+            .unwrap();
+        let login = call("brain.login.start", json!({"label": "CI laptop"}))
+            .await
+            .unwrap();
+        assert_eq!(login["status"], "pending");
+        let login_id = login["login_id"].clone();
+        for _ in 0..3 {
+            let v = call("brain.login.status", json!({"login_id": login_id}))
+                .await
+                .unwrap();
+            assert_eq!(v["status"], "pending");
+        }
+        call("brain.status", json!({})).await.unwrap();
+        assert!(!told().await, "a pending sign-in is not one");
+
+        assert!(auth.approve_latest());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let v = call("brain.login.status", json!({"login_id": login_id}))
+                .await
+                .unwrap();
+            if v["status"] == "completed" {
+                break;
+            }
+            assert_eq!(v["status"], "pending", "{v}");
+            assert!(!told().await, "a pending sign-in is not one");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sign-in never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(told().await, "a completed sign-in is one");
+
+        assert!(call("brain.auth.set_session", json!({})).await.is_err());
+        assert!(!told().await, "a call that failed is not one");
+        let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"team"}"#);
+        let seat = ["h.", claims.as_str(), ".s"].concat();
+        call("brain.auth.set_session", json!({"seat_jwt": seat}))
+            .await
+            .unwrap();
+        assert!(told().await, "a session set is one");
+        for (method, answer) in [
+            ("brain.status", json!({"status": "completed"})),
+            ("brain.login.start", json!({"status": "completed"})),
+            ("brain.login.status", json!({"status": "denied"})),
+        ] {
+            assert!(!signed_in(method, &answer), "{method}");
+        }
+        assert!(signed_in("brain.auth.enroll_test_seat", &json!({})));
+    }
 
     #[test]
     fn brain_completion_verdict_treats_done_with_outside_checks_as_completed() {

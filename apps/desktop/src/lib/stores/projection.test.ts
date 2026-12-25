@@ -246,6 +246,39 @@ describe("live projection", () => {
     expect(revFx).toContainEqual({ type: "lawh.refresh" });
   });
 
+  it("keeps a run waiting for a flow store flow, by the run it waits to start and whether the store can be read", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const wait = (p: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "implement", gate: "flow_off", ...p })], false, fx);
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    wait({ run: "debug", reason: "flow_turned_off", bookmark_id: "adl.debug" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "debug" });
+    wait({ run: "coding", reason: "flow_store_unreadable" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "unreadable" });
+    wait({ run: "coding", reason: "flow_store_address_unusable" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "address" });
+    wait({ run: "coding", reason: "flow_store_client_unusable" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "client" });
+    // A switch the store wrote that is not a boolean: it can't be read, never "switched off".
+    wait({ run: "coding", reason: "flow_switch_unreadable", bookmark_id: "adl.coding" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "switch" });
+    wait({ run: "debug", reason: "flow_switch_unreadable", bookmark_id: "adl.debug" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "debug", store: "switch" });
+    // A reason this app does not know is not read as "switched off" either.
+    wait({ run: "coding", reason: "flow_something_new" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding", store: "other" });
+    // An event from before the run was named: coding, the run work waits on most.
+    wait({ reason: "flow_turned_off", bookmark_id: "adl.coding" });
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toEqual({ run: "coding" });
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.RESUMED", { workflow_id: "wf-1", project_id: "shop", status: "running", stage_id: "implement", resumed_by: "flow_on" })], false, fx);
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toBeUndefined();
+    // Another wait is not a flow wait.
+    wait({ run: "coding", reason: "flow_turned_off" });
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "implement", gate: "limits", accounts: [] })], false, fx);
+    expect(s.workflowRuns["wf-1"]!.waitingForFlow).toBeUndefined();
+  });
+
   it("shows a run waiting for an account with its local resume time, then clears it on resume", () => {
     const s = live();
     const fx: Effect[] = [];
@@ -814,6 +847,8 @@ describe("live projection", () => {
     "prompts.cannot_save",
     "flows.held_unavailable",
     "flows.held_off",
+    "flows.held_turned_off",
+    "flows.held_too_deep",
     "flows.held_invalid",
     "flows.held_recent",
     "flows.held_expired",

@@ -419,6 +419,22 @@ struct RequestMethodTracker {
     /// The loader whose declared-icons read saw an icon link with a non-http(s) URL, such as a
     /// `data:` icon (the read lists http(s) icons only).
     non_http_icon_loader: Option<String>,
+    /// Icon URLs (without fragment) the backend requested itself for the current document. See
+    /// [`HeadlessTab::check_icons_chrome_skipped`].
+    checked_icon_urls: HashSet<String>,
+    /// Counts the missing icons those requests found, for their request ids.
+    next_icon_check: u64,
+}
+
+/// What one read of the declared-icons observer returned.
+#[derive(Debug, Default)]
+struct IconRead {
+    /// Every http(s) icon the document has declared so far.
+    urls: Vec<String>,
+    /// Those declared when `load` fired or later, the only ones Chrome could request.
+    since_load: Vec<String>,
+    /// Those declared now.
+    live: Vec<String>,
 }
 
 impl RequestMethodTracker {
@@ -428,6 +444,34 @@ impl RequestMethodTracker {
         self.favicon_fetches_in_flight.clear();
         self.favicon_fetch_finished = false;
         self.document_loaded = false;
+        self.checked_icon_urls.clear();
+    }
+
+    /// The icons in `read` that the page declared after `load` and has since replaced or removed,
+    /// and that Chrome has not requested. Chrome requests what is declared when it gets round to
+    /// it, so it may never ask for one that was gone again soon after.
+    ///
+    /// An icon still declared is left to Chrome: it picks one of several sizes, and the others are
+    /// not requested on any run. Only http(s) URLs count, whatever the read returned.
+    fn icons_chrome_skipped(&self, read: &IconRead) -> Vec<String> {
+        let live: HashSet<&str> = read.live.iter().map(|u| strip_fragment(u)).collect();
+        let mut skipped: Vec<String> = Vec::new();
+        for url in read.since_load.iter().map(|u| strip_fragment(u)) {
+            let http = url.starts_with("http://") || url.starts_with("https://");
+            let known = !http
+                || live.contains(url)
+                || self.fetched_icon_urls.contains(url)
+                || self.checked_icon_urls.contains(url)
+                || self
+                    .favicon_fetches_in_flight
+                    .values()
+                    .any(|(u, _)| u == url)
+                || skipped.iter().any(|u| u == url);
+            if !known {
+                skipped.push(url.to_owned());
+            }
+        }
+        skipped
     }
 
     /// Whether Chrome is still expected to request an icon for the current document at
@@ -1161,7 +1205,7 @@ impl HeadlessTab {
     /// world for the top-level frame. When [`Self::observer_installed`] is true, reads the
     /// pre-document observer's accumulated history plus a fresh scan and fails closed if the
     /// observer is missing or reported an internal error.
-    fn eval_declared_icons_isolated(&mut self, timeout: Duration) -> Result<Vec<String>> {
+    fn eval_declared_icons_isolated(&mut self, timeout: Duration) -> Result<IconRead> {
         let frame_id = match self.process.request_methods.top_frame_id.clone() {
             Some(fid) => fid,
             None => {
@@ -1246,12 +1290,136 @@ impl HeadlessTab {
                 CuError::internal("declared icon inspection did not return a JSON array")
             })?
         };
-        Ok(arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect())
+        let strings = |arr: &[Value]| -> Vec<String> {
+            arr.iter()
+                .filter_map(|v| non_empty_url(v.as_str()))
+                .collect()
+        };
+        let list = |key: &str| val[key].as_array().map_or_else(Vec::new, |a| strings(a));
+        Ok(IconRead {
+            urls: strings(arr),
+            since_load: list("since_load"),
+            live: list("live"),
+        })
+    }
+
+    /// Requests each icon the page declared and replaced before Chrome asked for it
+    /// ([`RequestMethodTracker::icons_chrome_skipped`]), and logs a missing one as Chrome does.
+    ///
+    /// Whether Chrome requests such an icon depends on how fast its processes run. Without this, a
+    /// page that declares a missing icon and changes its URL, `<base>` or icon in the same turn
+    /// failed the check on one run and passed it on the next.
+    ///
+    /// This is wider than what Chrome would log on any one run: every such icon is checked, also
+    /// those Chrome would never have got round to requesting.
+    ///
+    /// `max_wait` bounds all the requests together. One without an answer by then is left out, like
+    /// an icon that never answers Chrome.
+    fn check_icons_chrome_skipped(&mut self, max_wait: Duration) {
+        if !self.observer_installed || !self.process.request_methods.document_loaded {
+            return;
+        }
+        let deadline = Instant::now() + max_wait;
+        let loader_id = self.process.request_methods.current_loader_id.clone();
+        let read = match self.eval_declared_icons_isolated(Duration::from_secs(2)) {
+            Ok(read) => read,
+            // Nothing to check, for instance while the document is being replaced. The declared
+            // icons are read again, failing closed, if a `/favicon.ico` 404 has to be judged.
+            Err(e) => {
+                tracing::debug!(error = %e, "could not read the page's icons");
+                return;
+            }
+        };
+        let skipped = self.process.request_methods.icons_chrome_skipped(&read);
+        let Some(frame_id) = self.process.request_methods.top_frame_id.clone() else {
+            return;
+        };
+        if let Some(lid) = loader_id.as_deref() {
+            self.process
+                .request_methods
+                .record_declared_icons(lid, read.urls);
+        }
+        for url in skipped {
+            // This request doesn't pass through `Fetch`, so it would lack the header the origin
+            // asks for, and its refusal says nothing about the icon. That leaves out the static
+            // preview server's own icons (issue #1208).
+            if self.cdp.adds_header(&self.session_id, &url) {
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tracing::warn!("ran out of time checking icons the page replaced");
+                return;
+            }
+            self.process
+                .request_methods
+                .checked_icon_urls
+                .insert(url.clone());
+            let res = self.cdp.send_with_timeout(
+                Some(&self.session_id),
+                "Network.loadNetworkResource",
+                json!({
+                    "frameId": frame_id,
+                    "url": url,
+                    "options": {"disableCache": false, "includeCredentials": true},
+                }),
+                left,
+            );
+            let resource = match res {
+                Ok(res) => res["resource"].clone(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not check an icon the page replaced");
+                    continue;
+                }
+            };
+            if let Some(stream) = resource["stream"].as_str() {
+                let _ = self.cdp.send_with_timeout(
+                    Some(&self.session_id),
+                    "IO.close",
+                    json!({"handle": stream}),
+                    Duration::from_secs(1),
+                );
+            }
+            let status = resource["httpStatusCode"]
+                .as_f64()
+                .map_or(0, |status| status as u16);
+            // What Chrome says of a response, and of a server it can't reach.
+            let (failure, logged_url) = if status >= 400 {
+                (
+                    format!("the server responded with a status of {status}"),
+                    url.clone(),
+                )
+            } else if let Some(error) = resource["netErrorName"]
+                .as_str()
+                .filter(|e| status == 0 && ICON_UNREACHABLE.contains(e))
+            {
+                (error.to_owned(), format!("failed:{error}"))
+            } else {
+                continue;
+            };
+            self.process.request_methods.next_icon_check += 1;
+            let request_id = format!(
+                "tamma-icon-check-{}",
+                self.process.request_methods.next_icon_check
+            );
+            self.network.push(NetworkEntry {
+                method: "GET".to_owned(),
+                url: logged_url,
+                status,
+                status_text: None,
+                resource_type: "other".to_owned(),
+                request_headers: Vec::new(),
+                request_id: Some(request_id.clone()),
+                initiator_type: Some("other".to_owned()),
+                loader_id: loader_id.clone(),
+            });
+            self.console.push(ConsoleEntry {
+                level: "error".to_owned(),
+                text: format!("Failed to load resource: {failure}"),
+                url: Some(url),
+                request_id: Some(request_id),
+            });
+        }
     }
 
     /// Reads declared `<link rel~="icon">` URLs in the isolated world on page load or when a
@@ -1261,11 +1429,11 @@ impl HeadlessTab {
     fn snapshot_declared_icons_now(&mut self) {
         let loader_id = self.process.request_methods.current_loader_id.clone();
         match self.eval_declared_icons_isolated(Duration::from_secs(2)) {
-            Ok(urls) => {
+            Ok(read) => {
                 if let Some(lid) = loader_id {
                     self.process
                         .request_methods
-                        .record_declared_icons(&lid, urls);
+                        .record_declared_icons(&lid, read.urls);
                 }
             }
             Err(_) => {
@@ -1632,6 +1800,10 @@ const FAVICON_FETCH_MAX_WAIT: Duration = Duration::from_secs(5);
 /// a commit later than about 4.5 s, or up to 9.5 s. That document's icon 404 is logged only
 /// later, and the next call sees the committed page.
 const LATE_COMMIT_MAX_WAIT: Duration = Duration::from_secs(3);
+
+/// The errors that say an icon's server can't be reached. Others, such as a request aborted by a
+/// navigation or a machine out of sockets, say nothing about the icon.
+const ICON_UNREACHABLE: &[&str] = &["net::ERR_CONNECTION_REFUSED", "net::ERR_NAME_NOT_RESOLVED"];
 
 /// Icon URLs remembered per tab before the set starts over.
 const MAX_FETCHED_ICON_URLS: usize = 512;
@@ -2258,7 +2430,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 }
             }
             let live = match t.eval_declared_icons_isolated(Duration::from_secs(5)) {
-                Ok(urls) => urls,
+                Ok(read) => read.urls,
                 Err(e) => {
                     t.process
                         .request_methods
@@ -2306,6 +2478,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
 
     fn console(&self, tab: &str) -> Result<Vec<ConsoleEntry>> {
         self.with_tab(tab, |t| {
+            t.drain_cdp();
+            t.check_icons_chrome_skipped(t.favicon_wait.per_request);
             t.drain_cdp();
             Ok(t.console.clone())
         })
