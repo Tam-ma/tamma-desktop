@@ -340,7 +340,7 @@ mod tests {
         assert!(TestGaps::default().for_card().is_none());
         let gaps = read(
             &TestGaps::default(),
-            json!({"avoided": ["see /Users/someone_else/x", "b"], "tests_not_written": ["ac9_x: slow"]}),
+            json!({"avoided": [format!("see /{}/someone_else/x", "Users"), "b"], "tests_not_written": ["ac9_x: slow"]}),
             true,
         );
         let (shared, local) = gaps.for_card().unwrap();

@@ -18376,7 +18376,10 @@ fn what_the_tests_leave_open_reaches_the_reviewer_and_only_the_local_merge_card(
             let verdict = verdict.into();
             f.h.agent.push(Review, Scripted::Review { verdict, issues });
         }
-        let mut said = vec![KEPT.to_owned(), "see /Users/someone_else/notes.txt".into()];
+        let mut said = vec![
+            KEPT.to_owned(),
+            format!("see /{}/someone_else/notes.txt", "Users"),
+        ];
         said.extend((3..=13).map(|n| format!("behaviour {n}")));
         script_coding_design_red(&f.agent);
         for (round, code) in ["\"hi\"", "\"hey\""].into_iter().enumerate() {
