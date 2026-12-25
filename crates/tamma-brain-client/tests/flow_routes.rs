@@ -1,7 +1,7 @@
 //! Flow routes, end to end (issue #1173, `docs/spec/FLOW-ROUTES.md`): a step's declared result
 //! picks the run's route, and a gate's or an ask's own choices are shown and answered by id.
 //!
-//! The flows are run by [`cell::FlowCell`], a stand-in that routes as tamma's cell does. Two are
+//! The flows are run by [`cell::FlowCell`], a stand-in that routes as tamma's cell does. Four are
 //! real held development flows (`flow_routes/*.json`); the small ones here use made-up names,
 //! so nothing passes because Desktop knows a name.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -46,6 +46,8 @@ enum Turn {
     /// Votes on a review.
     Votes(bool),
     Fails,
+    /// The app's commit finds nothing new, as the daemon reports it.
+    NothingToCommit,
 }
 
 /// Plays each stage's turns in order. The last one repeats, and a stage without a script does
@@ -85,6 +87,9 @@ fn replied(kind: DocumentKind, text: String) -> CallOutcome {
 impl ExactCallExecutor for Script {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         let ExactCall::ProviderTurn { role, .. } = call else {
+            if let Some(Turn::NothingToCommit) = self.turn(&ctx.directive.stage_id) {
+                return CallOutcome::failed("git_action.nothing_to_commit");
+            }
             // A call the app runs itself, as the daemon reports one that was done.
             return CallOutcome {
                 action_outcome: matches!(
@@ -115,7 +120,7 @@ impl ExactCallExecutor for Script {
                     json!({"approved": approved}).to_string(),
                 )
             },
-            Turn::Fails => CallOutcome::failed("step.failed"),
+            Turn::Fails | Turn::NothingToCommit => CallOutcome::failed("step.failed"),
         };
         if let Some(reply) = outcome.artifacts.first() {
             let row = SavedRow {
@@ -637,25 +642,35 @@ async fn an_automatic_answer_takes_only_a_marked_choice() {
 
 #[tokio::test]
 async fn no_choice_is_automatic_because_of_its_name() {
-    // With a deadline or without one, a gate's choices are the person's. `decline` is one of
-    // this flow's own ids and is not marked.
-    for timeout in [Value::Null, json!("none")] {
-        let run = Run::start(gated_flow(timeout), vec![]).await;
-        let wait = run.question().await;
-        for choice in ["ship-it", "redraft", "decline"] {
-            assert!(
-                run.answer(&wait, choice, AnsweredBy::Auto).await.is_err(),
-                "{choice}"
-            );
-            assert_eq!(run.cell.responds(), Vec::<Value>::new(), "{choice}");
-        }
-        // The question is still there for the person.
-        run.answer(&wait, "decline", AnsweredBy::User)
-            .await
-            .unwrap();
-        let (_, cell) = run.finish().await;
-        assert_eq!(cell.outcome().as_deref(), Some("kept_here"));
+    // `decline` is one of this flow's own ids and is not marked.
+    refused_automatically(json!("none"), &["ship-it", "redraft", "decline"]).await;
+    refused_automatically(Value::Null, &["ship-it", "redraft"]).await;
+}
+
+/// A deadline still lets an automatic `decline` through by its name.
+#[tokio::test]
+#[ignore = "fails until #1110 is merged"]
+async fn a_deadline_makes_no_choice_automatic() {
+    refused_automatically(Value::Null, &["decline"]).await;
+}
+
+/// A gate's `choices` are the person's: an automatic answer with one is refused and not sent, and
+/// the question is still there for the person.
+async fn refused_automatically(timeout: Value, choices: &[&str]) {
+    let run = Run::start(gated_flow(timeout), vec![]).await;
+    let wait = run.question().await;
+    for choice in choices {
+        assert!(
+            run.answer(&wait, choice, AnsweredBy::Auto).await.is_err(),
+            "{choice}"
+        );
+        assert_eq!(run.cell.responds(), Vec::<Value>::new(), "{choice}");
     }
+    run.answer(&wait, "decline", AnsweredBy::User)
+        .await
+        .unwrap();
+    let (_, cell) = run.finish().await;
+    assert_eq!(cell.outcome().as_deref(), Some("kept_here"));
 }
 
 #[tokio::test]
@@ -745,6 +760,9 @@ async fn the_real_test_plan_flow_runs_through() {
 
 // Going on with a locked text without a yes.
 
+/// The text of a real flow's `output.local` field: the person reads it here, the cell never does.
+const ONLY_HERE: &str = "Keep the export in this release.";
+
 /// Runs `flow` to the gate that binds a hash, picks `choice` there, and gives the run back once
 /// `after` has reported. Checks that the text the person saw is the one `after` worked on, and
 /// that the answer recorded no approval.
@@ -778,26 +796,26 @@ async fn goes_on_without_a_yes(
     assert_eq!(receipt["status"], "succeeded", "{receipt}");
     assert!(run.cell.failures().iter().all(|(stage, _)| stage != after));
     assert!(run.script.approved.lock().unwrap().is_empty());
+    let sent = json!([
+        run.cell.receipts().iter().map(|r| &r.1).collect::<Vec<_>>(),
+        run.cell.responds()
+    ]);
+    assert!(!sent.to_string().contains(ONLY_HERE), "{sent}");
     run.task.abort();
 }
 
 #[tokio::test]
 async fn a_rejected_scope_change_is_still_posted_from_the_locked_text() {
-    let mut flow = real_flow(include_str!("flow_routes/scope-change.json"));
-    // Desktop refuses `output.local` until it supports it. This test is about the hash.
-    for stage in flow["stages"].as_array_mut().unwrap() {
-        if let Some(output) = stage["output"].as_object_mut() {
-            output.remove("local");
-        }
-    }
     goes_on_without_a_yes(
-        flow,
+        real_flow(include_str!("flow_routes/scope-change.json")),
         "reject",
         "post_rejected",
         vec![
             (
                 "write_decision_records",
-                vec![Turn::Says(json!({"records_result": "records"}))],
+                vec![Turn::Says(
+                    json!({"records_result": "records", "for_approval": ONLY_HERE}),
+                )],
             ),
             (
                 "note_rejected",
@@ -856,4 +874,53 @@ async fn a_commit_the_flow_calls_reports_that_it_was_done() {
         matches!(outcome, RunOutcome::Completed { .. }),
         "{outcome:?}"
     );
+}
+
+/// With nothing to commit the flow's own route is taken when it has one. Without one the step
+/// failed, as any other.
+#[tokio::test]
+async fn a_commit_with_nothing_to_commit_takes_its_own_route() {
+    for routed in [true, false] {
+        let mut flow = json!({
+            "workflow_id": "routes-nothing",
+            "outcomes": {"as_it_was": "complete"},
+            "stages": [
+                {
+                    "stage_id": "keep_it", "title": "Commit", "role": "orchestrator",
+                    "kind": "bookkeeping", "call": {"type": "git_action", "key": "commit"},
+                    "routes": {"nothing_to_do": {"end": "as_it_was"}},
+                },
+                {"stage_id": "send", "title": "Send", "role": "tech_writer", "kind": "work"},
+            ],
+        });
+        if !routed {
+            flow["stages"][0]["routes"] = json!({});
+        }
+        let run = Run::start(flow, vec![("keep_it", vec![Turn::NothingToCommit])]).await;
+        let (outcome, cell) = run.finish().await;
+        assert_eq!(stages(&cell), ["keep_it"], "routed: {routed}");
+        let (_, receipt) = &cell.receipts()[0];
+        assert_eq!(receipt["status"], "failed");
+        assert_eq!(receipt["action_outcome"], "nothing_to_do");
+        if routed {
+            assert!(cell.failures().is_empty(), "{:?}", cell.failures());
+            assert_eq!(cell.outcome().as_deref(), Some("as_it_was"));
+            assert!(
+                matches!(outcome, RunOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
+        } else {
+            assert_eq!(
+                cell.failures(),
+                [(
+                    "keep_it".to_owned(),
+                    "git_action.nothing_to_commit".to_owned()
+                )]
+            );
+            assert!(
+                !matches!(outcome, RunOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
 }

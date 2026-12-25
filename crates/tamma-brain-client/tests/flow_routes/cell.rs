@@ -8,6 +8,7 @@
 //! - `CatalogFlowPolicy.Routes.cs`: `Follow`, `FollowGoto`, `RouteHumanResponse`, `KeepsGoing`.
 //! - `CatalogFlowPolicy.Outputs.cs`: `JudgeOutput`.
 //! - `CatalogFlowPolicy.Hashes.cs`: `HashDiffers`, `HashProblem`, `WithLock`, `MatchProblem`.
+//! - `CatalogFlowPolicy.NothingToDo.cs` (tamma `314d8b447`): `TakesNothingToDo`, `NothingToCommit`.
 //! - `BrainCellBridgeService.cs`: `invalid_choice` and `approval_requires_user`.
 //!
 //! Not modelled: a child flow's own run (a `sub_flow` stage counts as completed), the check of
@@ -271,7 +272,7 @@ impl Cell {
             })
             .into_iter()
             .collect();
-        json!({"kind": "execute", "body": {
+        let mut step = json!({"kind": "execute", "body": {
             "step_id": format!("step-{}", self.step_seq),
             "step_seq": self.step_seq,
             "stage_id": stage["stage_id"],
@@ -290,7 +291,11 @@ impl Cell {
             "output": stage["output"],
             "hash": hash,
             "exact_calls": calls,
-        }})
+        }});
+        if takes_nothing_to_do(&stage) {
+            step["body"]["accepts_action_outcomes"] = json!(["nothing_to_do"]);
+        }
+        step
     }
 
     fn wait(&mut self, stage: &Value) -> Value {
@@ -429,6 +434,14 @@ impl Cell {
             if self.locks[matched.unwrap_or_default()].sha256 != sent {
                 return self.take("hash_changed", "hash_changed");
             }
+        }
+        if receipt["action_outcome"] == "nothing_to_do" && takes_nothing_to_do(&stage) {
+            const REASON: &str = "git_action.nothing_to_commit";
+            return if stage["routes"]["nothing_to_do"].is_null() {
+                self.fail_or_retry(REASON)
+            } else {
+                self.take("nothing_to_do", REASON)
+            };
         }
         if status == "failed" {
             return self.fail_or_retry("stage_failed");
@@ -655,6 +668,14 @@ impl Cell {
             Some(_) => !route["else"].is_null() && self.keeps_going(stage, &route["else"]),
         }
     }
+}
+
+/// A stage that is a commit and nothing else may say that there was nothing to commit.
+fn takes_nothing_to_do(stage: &Value) -> bool {
+    let named = |d: &Vec<Value>| d.iter().any(|r| r == "nothing_to_do");
+    stage["call"]["type"] == "git_action"
+        && stage["call"]["key"] == "commit"
+        && !stage["result"].as_array().is_some_and(named)
 }
 
 /// An ask's choices have no labels of their own: the cell reads them off the id.
