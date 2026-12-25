@@ -308,6 +308,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
                 &row,
                 &CloudStep {
                     role: "planner",
+                    review: false,
                     stage_id: "apply",
                     step_seq: 2,
                     run_id: "cell-run-pin",
