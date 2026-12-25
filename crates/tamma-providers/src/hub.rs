@@ -10178,7 +10178,7 @@ impl ProviderHub {
                         && (read_only_review
                             || (!err.outcome_uncertain
                                 && interruption.is_some()
-                                && err.kind.hands_over_mid_work()
+                                && err.hands_over_mid_work()
                                 && spec.required_session.is_none()));
                     if !hands_over {
                         err.outcome_uncertain |= tool_activity;

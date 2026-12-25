@@ -76,6 +76,14 @@ impl ErrorKind {
     }
 }
 
+impl ProviderError {
+    /// [`ErrorKind::hands_over_mid_work`], or Tamma stopped the turn because its tool did not
+    /// ask: the work so far is kept and another account goes on with it.
+    pub fn hands_over_mid_work(&self) -> bool {
+        self.kind.hands_over_mid_work() || self.code == Some(ReasonCode::ClaudeCodeDidNotAsk)
+    }
+}
+
 /// A stable reason the app translates for an error, as its wire code (e.g. `agy_sign_in_unconfirmed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

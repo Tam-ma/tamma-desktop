@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tamma_providers::clock::SystemClock;
-use tamma_providers::driver::{ErrorKind, ProviderError, TurnEvent};
+use tamma_providers::driver::{ErrorKind, ProviderError, ReasonCode, TurnEvent};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::turns::ActiveTurnRegistry;
 use tamma_providers::usage::WindowKind;
@@ -194,6 +194,13 @@ fn a_coding_step_that_ran_out_after_editing_is_finished_by_another_provider() {
         (
             ProviderError::new(ErrorKind::ModelUnavailable, "HTTP 404: model `m` not found"),
             "the account could not use its model",
+        ),
+        (
+            ProviderError::refused(
+                ReasonCode::ClaudeCodeDidNotAsk,
+                "used a tool without asking",
+            ),
+            "Tamma stopped it, because its tool did not ask before a call",
         ),
     ] {
         let rig = rig();

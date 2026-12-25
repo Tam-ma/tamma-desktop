@@ -702,6 +702,17 @@ fn exit_code_line(text: &str) -> Option<i32> {
         .ok()
 }
 
+/// Whether an error result is Claude Code's own refusal, which needs no question: a `deny`
+/// rule, wrong input, a tool it does not have. The error of a call that ran has neither the
+/// tag nor these words.
+fn refused_by_itself(text: &str) -> bool {
+    let text = text.trim_start();
+    let line = text.lines().next().unwrap_or_default().to_ascii_lowercase();
+    text.starts_with("<tool_use_error>")
+        || line.contains("denied access")
+        || (line.contains("permission") && !line.contains("permission denied"))
+}
+
 /// Claude tool_result `content`: a string or an array of `{type: text, text}` blocks.
 fn tool_result_text(content: &Value) -> String {
     match content {
@@ -1087,10 +1098,7 @@ impl Wire for StreamJsonWire {
                         let text = tool_result_text(b.get("content").unwrap_or(&Value::Null));
                         let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         let exit_code = is_error.then(|| exit_code_line(&text)).flatten();
-                        // A call it refuses itself (a `deny` rule, wrong input, no such tool) is
-                        // an error result and needs no question. A command that ran and failed
-                        // has an exit code.
-                        st.ran_unasked |= (!is_error || exit_code.is_some())
+                        st.ran_unasked |= !(is_error && refused_by_itself(&text))
                             && !st.asked_without_id
                             && !st.asked_tools.contains(&id);
                         out.push(Inbound::Event(TurnEvent::ToolCallCompleted {
@@ -1877,7 +1885,7 @@ fn drive_inner(
                 }
             }
         }
-        if st.ran_unasked && !opening.held.is_empty() {
+        if st.ran_unasked && !interrupted && !opening.held.is_empty() {
             peer.process.kill();
             return Err(attach_claude_partial(
                 ran_unasked(),
@@ -2049,7 +2057,6 @@ fn ran_unasked() -> ProviderError {
         ReasonCode::ClaudeCodeDidNotAsk,
         "Claude Code used a tool without asking Tamma, so Tamma stopped the turn",
     )
-    .uncertain()
 }
 
 /// Checks the settings the session really runs with (`get_settings`: the person's, the

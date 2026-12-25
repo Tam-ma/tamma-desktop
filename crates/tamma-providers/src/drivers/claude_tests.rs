@@ -3329,9 +3329,22 @@ fn a_call_that_ran_without_a_question_stops_the_turn() {
     ] {
         let (r, killed) = checked_turn(ran.clone());
         let e = r.unwrap_err();
+            result(
+                "c",
+                None,
+                true,
+                "WebFetch denied access to domain:example.com.",
+            ),
+            result(
+                "d",
+                None,
+                true,
+                "Skill execution blocked by permission rules",
+            ),
         assert_eq!(e.code, Some(ReasonCode::ClaudeCodeDidNotAsk), "{ran:?}");
         assert_eq!(e.kind, ErrorKind::CannotRun);
-        assert!(e.outcome_uncertain && killed, "{ran:?}");
+        // Tamma stopped it: another account can go on with the work.
+        assert!(killed && !e.outcome_uncertain && e.hands_over_mid_work());
     }
 }
 
@@ -3346,6 +3359,17 @@ fn the_bridge_starts_no_turn_on_an_old_or_unknown_claude_code() {
             .unwrap();
         let (peer, _) = mock(move |m| {
             m.emit(json!({"type": "ready", "protocol": BRIDGE_PROTOCOL_VERSION}));
+        // Errors of calls that ran, without an exit code.
+        vec![result("a", None, true, "connect ECONNREFUSED"), end()],
+        vec![
+            result(
+                "a",
+                None,
+                true,
+                "EACCES: permission denied, open '/x'\nPermission to use it has been denied",
+            ),
+            end(),
+        ],
             assert_eq!(m.recv()["type"], "start");
             m.emit(
                 json!({"type": "settings", "settings": settings_answer(|_| {}),
@@ -3499,7 +3523,8 @@ fn a_real_claude_code_asks_whatever_the_persons_rules_allow() {
     ctx.cwd = Some(project.clone());
     ctx.mcp_servers = vec![McpServerSpec::new("demo", "python3").arg(mcp.to_string_lossy())];
     let allow = json!({"permissions": {"allow":
-        ["Bash", "Bash(ls:*)", "Read", "Agent", "Task", "mcp__demo", "mcp__demo__peek"]}});
+        ["Bash", "Bash(ls:*)", "Read", "Agent", "Task", "mcp__demo", "mcp__demo__peek"],
+        "deny": ["Bash(touch:*)"]}});
     let config = PathBuf::from(ctx.env.get("CLAUDE_CONFIG_DIR").unwrap());
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("settings.json"), allow.to_string()).unwrap();
@@ -3510,12 +3535,11 @@ fn a_real_claude_code_asks_whatever_the_persons_rules_allow() {
 
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = asked.clone();
-    let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
-        move |r: &ApprovalRequest| {
-            seen.lock().unwrap().push(r.tool_name.clone());
-            ApprovalDecision::AllowOnce
-        },
-    )));
+    let (sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(move |r: &ApprovalRequest| {
+        seen.lock().unwrap().push(r.tool_name.clone());
+        ApprovalDecision::AllowOnce
+    })));
     let req = TurnRequest::new("wf", "a", "claude-sonnet-5-6", "go");
     let out = ClaudeDriver::new()
         .run_turn_streaming(&ctx, &req, &exec)
@@ -3552,6 +3576,22 @@ for line in sys.stdin:
 fn stand_in_model(stream: std::net::TcpStream, file: &Path) {
     use std::io::{BufRead, Read};
     let mut reader = std::io::BufReader::new(stream);
+    // The three calls it refused itself (a `deny` rule, wrong input, no such tool) needed no
+    // question.
+    let failed: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::ToolCallCompleted {
+                is_error: true,
+                output,
+                ..
+            } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(!project.join("made").exists());
     let mut length = 0;
     let mut first = String::new();
     loop {
@@ -3617,6 +3657,9 @@ fn stand_in_model(stream: std::net::TcpStream, file: &Path) {
         ("application/json", json!({"input_tokens": 1}).to_string())
     } else if q["stream"] == true {
         let events = [
+            json!(["Bash", {"command": "touch made", "description": "make"}]),
+            json!(["Read", {}]),
+            json!(["NoSuchTool", {}]),
             json!({"type": "message_start", "message": message}),
             json!({"type": "content_block_start", "index": 0, "content_block": block}),
             json!({"type": "content_block_delta", "index": 0, "delta": delta}),
