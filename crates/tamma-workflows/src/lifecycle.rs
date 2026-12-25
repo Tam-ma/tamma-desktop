@@ -678,6 +678,20 @@ fn op_annotate(
     Ok(())
 }
 
+/// Whether an earlier reply of lifecycle run `run_id` was sent back for `code`.
+fn sent_back_for(conn: &Connection, run_id: &str, code: &str) -> Result<bool> {
+    let mut rows = conn.prepare(
+        "SELECT violations FROM lifecycle_ops WHERE run_id = ?1 AND violations IS NOT NULL",
+    )?;
+    let all = rows
+        .query_map([run_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(all.iter().any(|raw| {
+        serde_json::from_str::<Vec<Violation>>(raw)
+            .is_ok_and(|found| found.iter().any(|v| v.code == code))
+    }))
+}
+
 /// The largest previous reply a repair turn is shown, in bytes.
 const MAX_PREVIOUS_REPLY: usize = 65_536;
 
@@ -2235,6 +2249,18 @@ impl Workflows {
                 if let Some(b) = &body {
                     let requirements = ctx.requirements.as_ref().and_then(|r| r.body.as_str());
                     let mut problems = Vec::new();
+                    // A line that only shares words with an asked item is asked about once,
+                    // while a repair is left to answer it; then it stands.
+                    let ask_unclear = run.repair_attempt < self.cfg.limits.max_repairs
+                        && !sent_back_for(tx, &run.run_id, crate::asked::UNCLEAR)?;
+                    let asked_problems = |ledger: &crate::asked::Ledger, key, part: &Value| {
+                        let mut found =
+                            crate::asked::document_violations(ledger, key, part, requirements);
+                        if ask_unclear {
+                            found.extend(crate::asked::unclear_violations(ledger, key, part));
+                        }
+                        found
+                    };
                     if spec.document_type == DocumentTypeKey::WorkBrief {
                         if let (Some(doc), Some(plan)) = (requirements, b.get("plan")) {
                             problems.extend(crate::documents::semantic::prefix_violations(
@@ -2246,34 +2272,19 @@ impl Workflows {
                             if let Some(plan) = b.get("plan") {
                                 problems.extend(crate::documents::semantic::prefix_violations(
                                     "plan",
-                                    crate::asked::document_violations(
-                                        &ledger,
-                                        DocumentTypeKey::Plan,
-                                        plan,
-                                        requirements,
-                                    ),
+                                    asked_problems(&ledger, DocumentTypeKey::Plan, plan),
                                 ));
                             }
                             if let Some(test_spec) = b.get("testSpec") {
                                 problems.extend(crate::documents::semantic::prefix_violations(
                                     "testSpec",
-                                    crate::asked::document_violations(
-                                        &ledger,
-                                        DocumentTypeKey::TestSpec,
-                                        test_spec,
-                                        requirements,
-                                    ),
+                                    asked_problems(&ledger, DocumentTypeKey::TestSpec, test_spec),
                                 ));
                             }
                             if let Some(ux) = b.get("ux") {
                                 problems.extend(crate::documents::semantic::prefix_violations(
                                     "ux",
-                                    crate::asked::document_violations(
-                                        &ledger,
-                                        DocumentTypeKey::UxSpec,
-                                        ux,
-                                        requirements,
-                                    ),
+                                    asked_problems(&ledger, DocumentTypeKey::UxSpec, ux),
                                 ));
                             }
                         }
@@ -2286,12 +2297,7 @@ impl Workflows {
                             }
                         }
                         if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
-                            problems.extend(crate::asked::document_violations(
-                                &ledger,
-                                spec.document_type,
-                                b,
-                                requirements,
-                            ));
+                            problems.extend(asked_problems(&ledger, spec.document_type, b));
                         }
                     }
                     if !problems.is_empty() {
@@ -4876,6 +4882,14 @@ pub(crate) fn plain_violation_summary(v: &Violation, document_type: DocumentType
                     .to_owned(),
             }
         }
+        crate::asked::UNCLEAR => {
+            match extract_asked_quote(&v.message, Some("and the person asked for ")) {
+                Some(quote) => format!(
+                    "A line in the draft may leave out something you asked for: \"{quote}\"."
+                ),
+                None => "A line in the draft may leave out something you asked for.".to_owned(),
+            }
+        }
         crate::asked::MISSING => match extract_asked_quote(&v.message, None) {
             Some(quote) => format!("The draft leaves out something you asked for: \"{quote}\"."),
             None => "The draft leaves out something you asked for.".to_owned(),
@@ -5745,6 +5759,17 @@ mod tests {
         assert_eq!(
             plain_violation_summary(&contradicted, DocumentTypeKey::Plan),
             "The draft marks something you asked for as out of scope or unsupported: \"Sort buttons work\"."
+        );
+
+        let unclear = Violation::new(
+            crate::asked::UNCLEAR,
+            String::new(),
+            "the document says \"note (legacy): \\\"not supported\\\"\", and the person asked for ASK-5 (your message m1): \"Sort buttons work\". If that line leaves the item out, deliver the item and remove the line.",
+            true,
+        );
+        assert_eq!(
+            plain_violation_summary(&unclear, DocumentTypeKey::Plan),
+            "A line in the draft may leave out something you asked for: \"Sort buttons work\"."
         );
 
         let exact = Violation::new(

@@ -123,6 +123,12 @@ it("humanizes #690 raw validator messages, PascalCase titles, and raw stage_ids 
             message:
               'the document says "note (legacy): "not supported"", but the person asked for ASK-5 (your message m1): "Sort buttons work". Only the person drops an asked item.',
           },
+          {
+            code: "ASKED.ITEM_UNCLEAR",
+            pointer: "",
+            message:
+              'the document says "sorting (old): "is not supported"", and the person asked for ASK-5 (your message m1): "Sort buttons work". If that line leaves the item out, deliver the item and remove the line.',
+          },
         ],
       },
     },
@@ -131,6 +137,7 @@ it("humanizes #690 raw validator messages, PascalCase titles, and raw stage_ids 
   expect(embeddedAndAnchored.issues).toEqual([
     'The draft does not match the exact wording "data-testid="sort-a-z"" required by AC-1.',
     'The draft marks something you asked for as out of scope or unsupported: "Sort buttons work".',
+    'A line in the draft may leave out something you asked for: "Sort buttons work".',
   ]);
 });
 

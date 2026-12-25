@@ -676,6 +676,8 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             // not in the stored role prompt.
             findings.push_str("An openPoints entry that restates a question already asked is {\"point\": \"the point\", \"restates\": \"the question's id, for example r1q5\", \"description\": \"the point again\"}; any other entry is the point as a string.\n");
             if let Some(items) = inp.asked_items.brief() {
+                // Read by `scope_lines`.
+                findings.push_str("An outOfScope entry that shares words with an asked item, or leaves one out, is {\"description\": \"the line\", \"drops\": [the ids (ASK-n) of the asked items it leaves out]}; \"drops\" is [] when it leaves none out. Any other entry is the line as a string. Tamma asks the person about every item named in \"drops\".\n");
                 findings.push_str(&items);
                 findings.push('\n');
             }
@@ -1596,26 +1598,27 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         }
         *entry = super::assumed::Entry::Unknown(line);
     }
-    let mut document = document_text(
-        &summary,
-        &criteria,
-        &strings(&body["outOfScope"]),
-        &assumptions,
-        inp,
-    );
-    if !person_checks_lines.is_empty() {
-        document.push_str(&format!("\n{PERSON_CHECKS_HEADING}\n\n"));
-        for line in &person_checks_lines {
-            document.push_str(&format!("- {line}\n"));
+    let scope = scope_lines(&body["outOfScope"], &inp.asked_items);
+    let with_scope = |out_of_scope: &[String]| {
+        let mut document = document_text(&summary, &criteria, out_of_scope, &assumptions, inp);
+        if !person_checks_lines.is_empty() {
+            document.push_str(&format!("\n{PERSON_CHECKS_HEADING}\n\n"));
+            for line in &person_checks_lines {
+                document.push_str(&format!("- {line}\n"));
+            }
         }
-    }
-    let document = with_open_points(document, &open);
+        with_open_points(document, &open)
+    };
+    let texts: Vec<String> = scope.iter().map(|l| l.text.clone()).collect();
+    let document = with_scope(&texts);
     // Every asked item has a criterion, and none is put out of scope or called unsupported.
-    // The first time, the document goes back with each one named; still so after that repair,
-    // each is proposed for dropping and only the person decides (see `crate::asked`).
+    // The first time, the document goes back with each one named; one still left out after that
+    // repair is proposed for dropping and only the person decides (see `crate::asked`). A line
+    // that only shares words with an item is asked about that once, and never proposes a drop.
+    // The out of scope list is read entry by entry, so it is not in the text scanned here.
     // The question and answer a decision quotes are the person's words, never what the document
     // says it leaves out: the scan reads each line the engine quoted in only up to the quote.
-    let scanned: String = document
+    let scanned: String = with_scope(&[])
         .lines()
         .map(|l| match l.split_once(RESTS_ON) {
             Some((d, _))
@@ -1629,11 +1632,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let problems = crate::asked::requirements_problems(
-        &inp.asked_items,
-        &scanned,
-        &strings(&body["outOfScope"]),
-    );
+    let problems = crate::asked::requirements_problems(&inp.asked_items, &scanned, &scope);
     if !problems.is_empty() && !sent_back_for(inp, "asked_items", crate::asked::RETRY_NOTE) {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
         out.retry_code = Some("asked_items");
@@ -1642,7 +1641,8 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     }
     let asked_proposals: Vec<(String, String)> = problems
         .iter()
-        .map(|(item, why)| (item.id.clone(), why.clone()))
+        .filter(|p| p.left_out)
+        .map(|p| (p.item.id.clone(), p.says.clone()))
         .collect();
     if document.len() > MAX_DOCUMENT_BYTES {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
@@ -1752,6 +1752,44 @@ fn unmarked(text: &str) -> String {
         RESTS_ON,
         " (Tamma's decision resting on the person's answer to \"",
     )
+}
+
+/// The writer's out of scope list. An entry is a string, or an object that gives the line as
+/// `description` (what every version before 0.1.74 reads) or `point`, and in `drops` the ids
+/// of the asked items it leaves out. `drops` that names only ids nobody asked for, or is not
+/// a list, does not say: the entry then counts as a plain string. An entry with ids and no
+/// line shows the ids.
+fn scope_lines(v: &Value, ledger: &crate::asked::Ledger) -> Vec<crate::asked::ScopeLine> {
+    let entry = |e: &Value| {
+        let drops = e["drops"].as_array().and_then(|named| {
+            let known: Vec<String> = named
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|id| id.trim().to_uppercase())
+                .filter(|id| ledger.items.iter().any(|i| i.id == *id))
+                .collect();
+            (named.is_empty() || !known.is_empty()).then_some(known)
+        });
+        let text = [e, &e["description"], &e["point"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .map(|t| clip(t, 1000))
+            .find(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| {
+                drops
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+        (!text.is_empty()).then_some(crate::asked::ScopeLine { text, drops })
+    };
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(entry)
+        .collect()
 }
 
 /// The writer's open points ([`open_point_entries`]).
@@ -1945,6 +1983,48 @@ mod tests {
                     "r1q5".to_owned()
                 )
             ]
+        );
+    }
+
+    /// Every shape of an out of scope entry. `drops` that names nobody's ask does not say what
+    /// the line drops, so it never passes for "nothing".
+    #[test]
+    fn an_out_of_scope_entry_says_what_it_drops_only_by_a_known_id() {
+        let ledger = crate::asked::build(&[crate::asked::Source {
+            id: "m1".into(),
+            kind: crate::asked::SourceKind::Message,
+            text: "Export the invoices as CSV.".into(),
+        }]);
+        let v = json!([
+            "PDF",
+            {"description": "Excel", "drops": []},
+            {"point": "CSV", "drops": [" ask-1 ", "ASK-9"]},
+            {"description": "Word", "drops": ["ASK-9"]},
+            {"description": "Mail", "drops": "none"},
+            {"drops": ["ASK-1"]},
+            {"drops": []},
+            "",
+        ]);
+        let one = || Some(vec!["ASK-1".to_owned()]);
+        let got: Vec<(String, Option<Vec<String>>)> = scope_lines(&v, &ledger)
+            .into_iter()
+            .map(|l| (l.text, l.drops))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("PDF".to_owned(), None),
+                ("Excel".to_owned(), Some(vec![])),
+                ("CSV".to_owned(), one()),
+                ("Word".to_owned(), None),
+                ("Mail".to_owned(), None),
+                ("ASK-1".to_owned(), one()),
+            ]
+        );
+        // What versions before 0.1.74 read of the shape the writer is told.
+        assert_eq!(
+            strings(&json!([{"description": "Excel", "drops": []}])),
+            ["Excel"]
         );
     }
 

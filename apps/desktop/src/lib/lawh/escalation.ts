@@ -179,6 +179,12 @@ function plainViolationIssue(violation: Record<string, unknown>, stageSubject?: 
       ? `The draft marks something you asked for as out of scope or unsupported: "${quote}".`
       : "The draft marks something you asked for as out of scope or unsupported.";
   }
+  if (code === "ASKED.ITEM_UNCLEAR") {
+    const quote = extractAskedQuote(message, "and the person asked for ");
+    return quote
+      ? `A line in the draft may leave out something you asked for: "${quote}".`
+      : "A line in the draft may leave out something you asked for.";
+  }
   if (code === "ASKED.ITEM_MISSING") {
     const quote = extractAskedQuote(message);
     return quote

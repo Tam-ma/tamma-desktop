@@ -1941,27 +1941,62 @@ fn ask_verdict(
     (items, verdict)
 }
 
+/// The delivered lines that say something is not supported or out of scope in words an asked
+/// item shares, without naming its id: the completion check, which reads the work anyway, is
+/// asked about each one ([`with_left_out_question`]).
+fn maybe_left_out(ledger: Option<&crate::asked::Ledger>, delivered: &str) -> Vec<Value> {
+    ledger
+        .map(|l| crate::asked::delivered_contradictions(l, delivered))
+        .unwrap_or_default()
+        .iter()
+        .filter(|l| !l.by_id)
+        .map(|l| json!({"item": l.item.line(), "line": tamma_core::redact::sanitize(&l.clause, 300)}))
+        .collect()
+}
+
+/// `prompt` with the question about the `lines` ([`maybe_left_out`]) its evidence lists.
+fn with_left_out_question(prompt: String, lines: &[Value]) -> String {
+    if lines.is_empty() {
+        return prompt;
+    }
+    let question = format!(
+        "`maybe_left_out` lists {} delivered line(s), each with an asked item it shares words with. Add `\"left_out\"` to the JSON: a list with one boolean per entry, in order. true when the line says that item, or part of it, is not delivered; false when the line is about something nobody asked for.\n",
+        lines.len()
+    );
+    prompt.replacen("Evidence:\n", &format!("{question}Evidence:\n"), 1)
+}
+
 /// The ask's verdict once the delivered work (a diff's added lines, or a delivered document)
 /// is read for asked items it says are not supported or out of scope: each one found is an
-/// item not done, and the ask fails naming it. (Whether the tests show each exact string is
-/// the `exact_strings` done gate.)
+/// item not done, and the ask fails naming it. A line that only shares words with an item
+/// ([`maybe_left_out`]) passes when the check's own reply says it leaves nothing out:
+/// `answers` is its `left_out`, one boolean for each line. No answer counts as left out.
+/// (Whether the tests show each exact string is the `exact_strings` done gate.)
 fn left_out_verdict(
     ledger: &crate::asked::Ledger,
     delivered: &str,
+    answers: &Value,
     items: &mut Vec<Item>,
     ask: std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
-    let found = crate::asked::delivered_contradictions(ledger, delivered);
+    let mut found = crate::asked::delivered_contradictions(ledger, delivered);
+    let asked = found.iter().filter(|l| !l.by_id).count();
+    let mut answers = answers
+        .as_array()
+        .filter(|a| a.len() == asked)
+        .into_iter()
+        .flatten();
+    found.retain(|l| l.by_id || answers.next() != Some(&Value::Bool(false)));
     if found.is_empty() {
         return ask;
     }
     let lines: Vec<String> = found
         .iter()
-        .map(|(item, said)| {
+        .map(|l| {
             format!(
                 "{} (the delivered work says \"{}\")",
-                item.line(),
-                tamma_core::redact::sanitize(said, 200)
+                l.item.line(),
+                tamma_core::redact::sanitize(&l.clause, 200)
             )
         })
         .collect();
@@ -8519,6 +8554,12 @@ struct CompletionRead {
     // Missing or null: no tasks reported. The plan then judges them: with no plan that
     // passes, and with one each task is unverified.
     tasks: Option<Vec<bool>>,
+    /// The answer for each of `maybe_left_out`.
+    #[serde(default)]
+    left_out: Value,
+    /// In a read recorded before merge: the lines it answered for ([`maybe_left_out`]).
+    #[serde(default)]
+    maybe_left_out: Vec<Value>,
 }
 
 /// What a read judged the change against besides the asked items: the plan and the approved
@@ -9185,9 +9226,15 @@ impl AskInputs {
         if self.replies.as_array().is_some_and(|r| !r.is_empty()) {
             data["implementer_replies"] = self.replies.clone();
         }
+        let maybe = maybe_left_out(self.ledger.as_ref(), &diff);
+        if !maybe.is_empty() {
+            data["maybe_left_out"] = json!(maybe);
+        }
         let data = tamma_core::redact::redact(&data.to_string());
-        request.prompt =
-            format_prompt_with_source_count(PREMERGE_ASK_PROMPT, asked.len(), None, &data);
+        request.prompt = with_left_out_question(
+            format_prompt_with_source_count(PREMERGE_ASK_PROMPT, asked.len(), None, &data),
+            &maybe,
+        );
         #[derive(Deserialize)]
         struct Assessment {
             sources: Vec<Vec<Item>>,
@@ -9195,6 +9242,8 @@ impl AskInputs {
             landing_goal: Option<String>,
             #[serde(default, deserialize_with = "deserialize_opt_bool_vec")]
             tasks: Option<Vec<bool>>,
+            #[serde(default)]
+            left_out: Value,
         }
         enum ParseOutcome {
             NonJsonProse,
@@ -9385,11 +9434,14 @@ impl AskInputs {
                     got_sources,
                 );
                 let mut retry_req = request.clone();
-                retry_req.prompt = format_prompt_with_source_count(
-                    PREMERGE_ASK_PROMPT,
-                    asked.len(),
-                    Some(&correction),
-                    &data,
+                retry_req.prompt = with_left_out_question(
+                    format_prompt_with_source_count(
+                        PREMERGE_ASK_PROMPT,
+                        asked.len(),
+                        Some(&correction),
+                        &data,
+                    ),
+                    &maybe,
                 );
                 match chat.reply(&retry_req).map(|r| parse_reply(r, &retry_req)) {
                     Ok(ParseOutcome::Parsed {
@@ -9420,7 +9472,7 @@ impl AskInputs {
             }
         };
         let verdict = match &self.ledger {
-            Some(l) => left_out_verdict(l, &diff, &mut items, verdict),
+            Some(l) => left_out_verdict(l, &diff, &assessment.left_out, &mut items, verdict),
             None => verdict,
         };
         let open: Vec<String> = items
@@ -9435,7 +9487,7 @@ impl AskInputs {
             (Ok(()), Some(goal), Some(tasks))
                 if tasks.len() == plan_count && tasks.iter().all(|t| *t) =>
             {
-                Some(json!({
+                let mut read = json!({
                     "head": self.head,
                     "guard_version": CANNOT_CHECK_HERE_GUARD_VERSION,
                     "asked": self.sources,
@@ -9446,7 +9498,12 @@ impl AskInputs {
                     "landing_goal": goal,
                     "sources": groups,
                     "tasks": tasks,
-                }))
+                });
+                if !maybe.is_empty() {
+                    read["maybe_left_out"] = json!(maybe);
+                    read["left_out"] = assessment.left_out;
+                }
+                Some(read)
             }
             _ => None,
         };
@@ -10798,12 +10855,17 @@ impl Workflows {
                 };
                 if cheap_checks_ok && original_request(wf).is_some() {
                     let body = serde_json::to_string(&doc.envelope.body).unwrap_or_default();
-                    let data = json!({
+                    let text = crate::asked::body_text(&doc.envelope.body);
+                    let maybe = maybe_left_out(ledger.as_ref(), &text);
+                    let mut data = json!({
                         "sources": sources,
                         "deliverable_type": doc.envelope.document_type,
                         "deliverable": tamma_core::redact::truncate_to_budget(&body, 96 * 1024),
                         "landing": summary,
                     });
+                    if !maybe.is_empty() {
+                        data["maybe_left_out"] = json!(maybe);
+                    }
                     let data = tamma_core::redact::redact(&data.to_string());
                     let prompt = format!(
                         concat!(
@@ -10820,6 +10882,8 @@ impl Workflows {
                         ),
                         data
                     );
+                    let prompt = with_left_out_question(prompt, &maybe);
+                    let mut left_out = Value::Null;
                     let completion_req = ChatRequest {
                         message_id: wf.workflow_id.clone(),
                         project_id: project_id_of(wf).to_owned(),
@@ -10842,6 +10906,8 @@ impl Workflows {
                     #[derive(Deserialize)]
                     struct ReadOnlyAssessment {
                         sources: Vec<Vec<Item>>,
+                        #[serde(default)]
+                        left_out: Value,
                     }
                     let local_scope = LocalScope::collect(
                         self.cfg.ports.workspace.as_deref().map(|ws| ws.git()),
@@ -10851,6 +10917,7 @@ impl Workflows {
                     let deliverable_summary = tamma_core::redact::sanitize(&body, 4 * 1024);
                     match read_reply::<ReadOnlyAssessment>(reply) {
                         Ok(a) => {
+                            left_out = a.left_out;
                             let (_, judged_items, judged_ask) = ask_verdict_with_judge(
                                 a.sources,
                                 &asked,
@@ -10872,8 +10939,7 @@ impl Workflows {
                         Err(cause) => ask = Err(not_verified(&cause, &asked)),
                     }
                     if let Some(l) = &ledger {
-                        let text = crate::asked::body_text(&doc.envelope.body);
-                        ask = left_out_verdict(l, &text, &mut items, ask);
+                        ask = left_out_verdict(l, &text, &left_out, &mut items, ask);
                     }
                 } else if original_request(wf).is_none() {
                     ask = Err("No user request was recorded to verify.".into());
@@ -10940,13 +11006,18 @@ impl Workflows {
                         .ok()
                     })
                     .map(|v| crate::visual_verify::format_review_brief(&v));
-                let reused = self.premerge_read_for(
-                    wf,
-                    &base.revision,
-                    &sources,
-                    &plan,
-                    requirements.as_deref().filter(|_| ledger.is_some()),
-                );
+                let maybe = maybe_left_out(ledger.as_ref(), &base.diff);
+                let mut left_out = Value::Null;
+                // Its answers are for the lines it was asked about.
+                let reused = self
+                    .premerge_read_for(
+                        wf,
+                        &base.revision,
+                        &sources,
+                        &plan,
+                        requirements.as_deref().filter(|_| ledger.is_some()),
+                    )
+                    .filter(|read| read.maybe_left_out == maybe);
                 // A reused read is the verdict of the read before merge on this same code. It is
                 // judged on purpose without the evidence only the merge adds (reviews, screen
                 // check, test results, landing, pull request): no turn runs here, so no inputs
@@ -10991,7 +11062,7 @@ impl Workflows {
                         )
                     });
                 }
-                let data = json!({
+                let mut data = json!({
                     "sources": sources,
                     // With asked items as the sources, the approved requirements are context.
                     "approved_requirements": requirements.as_ref().filter(|_| ledger.is_some()),
@@ -11010,12 +11081,18 @@ impl Workflows {
                         "head": p["head_sha"]
                     }))
                 });
+                if !maybe.is_empty() {
+                    data["maybe_left_out"] = json!(maybe);
+                }
                 let data = tamma_core::redact::redact(&data.to_string());
-                let prompt = format_prompt_with_source_count(
-                    CODE_COMPLETION_PROMPT,
-                    asked.len(),
-                    None,
-                    &data,
+                let prompt = with_left_out_question(
+                    format_prompt_with_source_count(
+                        CODE_COMPLETION_PROMPT,
+                        asked.len(),
+                        None,
+                        &data,
+                    ),
+                    &maybe,
                 );
                 let policy = self.person_checkout_policy(wf)?;
                 let completion_req = ChatRequest {
@@ -11140,11 +11217,14 @@ impl Workflows {
                                     got_sources,
                                 );
                                 let mut retry_req = completion_req.clone();
-                                retry_req.prompt = format_prompt_with_source_count(
-                                    CODE_COMPLETION_PROMPT,
-                                    asked.len(),
-                                    Some(&note),
-                                    &data,
+                                retry_req.prompt = with_left_out_question(
+                                    format_prompt_with_source_count(
+                                        CODE_COMPLETION_PROMPT,
+                                        asked.len(),
+                                        Some(&note),
+                                        &data,
+                                    ),
+                                    &maybe,
                                 );
                                 match read_reply::<CompletionRead>(
                                     self.cfg.ports.chat.reply(&retry_req),
@@ -11176,6 +11256,7 @@ impl Workflows {
                         }
                     }
                     Ok(a) => {
+                        left_out = a.left_out;
                         landed = match a.landing_goal.as_str() {
                             "pr_open" => {
                                 summary = match base.pr_number {
@@ -11267,10 +11348,11 @@ impl Workflows {
                         }
                     }
                 }
-                // Delivered work that says an asked item is not supported or out of scope
-                // fails, whatever the reply said.
+                // Delivered work that names an asked item as not supported or out of scope
+                // fails, whatever the reply said; so does a line that shares its words, unless
+                // the reply says it is about something else.
                 if let Some(l) = &ledger {
-                    ask = left_out_verdict(l, &base.diff, &mut items, ask);
+                    ask = left_out_verdict(l, &base.diff, &left_out, &mut items, ask);
                 }
             }
 
