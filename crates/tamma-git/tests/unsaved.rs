@@ -442,3 +442,70 @@ fn an_answer_names_only_the_first_ignored_files() {
         (tamma_git::MAX_NAMED, ".env")
     );
 }
+
+/// A rebase that was given up, or that squashed, leaves copies of the branch's commits in the
+/// checkout's own record. They hold nothing the branch doesn't.
+#[test]
+fn copies_a_rebase_left_do_not_count() {
+    for squash in [false, true] {
+        let fx = Fx::new();
+        let ws = fx.workspace(None);
+        let rec = fx.create(&ws);
+        let at = &rec.worktree_path;
+        for name in ["a", "b"] {
+            write(at, &format!("{name}.txt"), &format!("{name}\n"));
+            commit(at, name);
+        }
+        // Something new to rebase onto.
+        write(&fx.repo, "other.txt", "other\n");
+        commit(&fx.repo, "other");
+        let todo = if squash {
+            "sed -i.bak '2s/^pick/squash/'"
+        } else {
+            "sed -i.bak '1a\\\nexec false\n'"
+        };
+        let out = Command::new("git")
+            .current_dir(at)
+            .args(["rebase", "-q", "-i", "main"])
+            .env("GIT_SEQUENCE_EDITOR", todo)
+            .env("GIT_EDITOR", "true")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), squash, "{out:?}");
+        if !squash {
+            git(at, &["rebase", "--abort"]);
+        }
+        let record = git(at, &["reflog", "show", "--format=%H", "HEAD"]);
+        let copied = record
+            .lines()
+            .any(|oid| git(at, &["for-each-ref", "--contains", oid]).is_empty());
+        assert!(copied, "the rebase left a copy");
+        let seen = ws.unsaved(&rec);
+        assert_eq!(
+            (seen.files, seen.loose_commits),
+            (0, 0),
+            "{squash}: {seen:?}"
+        );
+
+        // A change that is nowhere else still counts beside them.
+        git(at, &["switch", "-q", "--detach"]);
+        write(at, "loose.txt", "loose\n");
+        commit(at, "loose");
+        git(at, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert_eq!(ws.unsaved(&rec).loose_commits, 1, "{squash}");
+    }
+}
+
+/// The files the system leaves go right before the checkout does, never when it stays.
+#[test]
+fn a_refused_removal_takes_nothing() {
+    let fx = Fx::new();
+    let ws = fx.workspace(None);
+    let rec = fx.create(&ws);
+    let seen = ws.unsaved(&rec);
+    write(&rec.worktree_path, ".DS_Store", "x");
+    write(&rec.worktree_path, "draft.txt", "draft\n");
+    ws.remove_seen(&rec.worktree_id, &seen, None).unwrap_err();
+    ws.remove_checkout_only(&rec.worktree_id).unwrap_err();
+    assert!(rec.worktree_path.join(".DS_Store").exists());
+}

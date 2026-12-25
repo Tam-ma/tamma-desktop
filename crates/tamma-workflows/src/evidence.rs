@@ -671,24 +671,21 @@ impl Workflows {
         false
     }
 
-    /// Every run this database knows to be finished: it is over and can't go on from where it
-    /// is, and nothing works for it. A run that isn't listed may still be running or can go on
-    /// (or isn't a workflow at all), so callers must treat it as active.
-    pub fn finished_run_ids(&self) -> std::collections::HashSet<String> {
-        self.read(|c| Ok(self.finished_ids(c))).unwrap_or_default()
+    /// The runs this database knows to have ended. A run that isn't listed may still be
+    /// running (or isn't a workflow at all), so callers must treat it as active.
+    pub fn ended_runs(&self) -> EndedRuns {
+        self.read(|c| Ok(self.ended_in(c))).unwrap_or_default()
     }
 
-    /// The finished runs in `c` (see [`Self::finished_run_ids`]); empty when they can't be
-    /// read, so nothing a run owns is treated as finished.
-    pub(crate) fn finished_ids(&self, c: &Connection) -> std::collections::HashSet<String> {
-        let read = || -> rusqlite::Result<std::collections::HashSet<String>> {
-            let mut stmt = c.prepare(&format!(
-                "SELECT workflow_id FROM workflows WHERE {OVER}
-                 UNION SELECT run_id FROM dev_runs WHERE phase = 'done'
-                 EXCEPT SELECT workflow_id FROM workflows WHERE NOT ({OVER})
-                 EXCEPT SELECT run_id FROM dev_runs WHERE phase <> 'done'
-                 EXCEPT SELECT work_workflow_id FROM dev_runs WHERE phase <> 'done'"
-            ))?;
+    /// The ended runs in `c` (see [`Self::ended_runs`]); empty when they can't be read, so
+    /// nothing a run owns is treated as over.
+    pub(crate) fn ended_in(&self, c: &Connection) -> EndedRuns {
+        let open_coding_runs = || -> rusqlite::Result<std::collections::HashSet<String>> {
+            let mut stmt = c.prepare(
+                "SELECT run_id FROM dev_runs WHERE phase <> 'done'
+                 UNION SELECT work_workflow_id FROM dev_runs
+                    WHERE phase <> 'done' AND work_workflow_id IS NOT NULL",
+            )?;
             let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
             ids.collect()
         };
@@ -700,13 +697,28 @@ impl Workflows {
             let paths = stmt.query_map([], |r| r.get::<_, String>(0))?;
             paths.collect()
         };
-        let (Ok(mut ids), Ok(in_use)) = (read(), in_use()) else {
-            return Default::default();
+        let can_go_on = || -> rusqlite::Result<Vec<String>> {
+            let mut stmt = c.prepare(&format!(
+                "SELECT workflow_id FROM workflows WHERE NOT ({OVER})"
+            ))?;
+            let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            ids.collect()
         };
+        let ended = ended_ids(c);
+        let mut runs = EndedRuns {
+            ended,
+            ..Default::default()
+        };
+        let (Ok(open), Ok(in_use), Ok(can_go_on)) = (open_coding_runs(), in_use(), can_go_on())
+        else {
+            return runs;
+        };
+        let mut ids: std::collections::HashSet<String> =
+            runs.ended.difference(&open).cloned().collect();
         // An unfinished coding run can work in the working copy of a run that is over.
         if let (false, Some(ws)) = (in_use.is_empty(), self.cfg.ports.workspace.as_ref()) {
             let Ok(copies) = ws.list(None) else {
-                return Default::default();
+                return runs;
             };
             for rec in copies {
                 if in_use.iter().any(|p| Path::new(p) == rec.worktree_path) {
@@ -717,7 +729,12 @@ impl Workflows {
         if !self.nothing_driving() {
             ids.retain(|id| !self.is_driving_run(c, id));
         }
-        ids
+        runs.can_go_on = can_go_on
+            .into_iter()
+            .filter(|id| ids.contains(id))
+            .collect();
+        runs.at_rest = ids;
+        runs
     }
 
     fn nothing_driving(&self) -> bool {
@@ -796,6 +813,20 @@ impl Workflows {
     }
 }
 
+/// The runs that ended, by what may still happen to them (see [`Workflows::ended_runs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndedRuns {
+    /// Every run in a terminal status, and coding runs that are done: their temporary files,
+    /// logs and caches can go.
+    pub ended: std::collections::HashSet<String>,
+    /// Those nothing works for right now, a coding run they started included: only their
+    /// working copies can go, and only what is unsaved keeps one.
+    pub at_rest: std::collections::HashSet<String>,
+    /// Those of `at_rest` that didn't finish: they failed, or their last check left them open.
+    /// They can go on, so only the person clears their working copies.
+    pub can_go_on: std::collections::HashSet<String>,
+}
+
 /// A stored workflow is over and can't go on from where it is: not one that failed (it can be
 /// resumed), and not one its last check left open or ready for the person to merge.
 pub(crate) const OVER: &str =
@@ -803,8 +834,7 @@ pub(crate) const OVER: &str =
      AND COALESCE(json_extract(outputs, '$.completion_check.verdict'), '')
          NOT IN ('not_finished', 'ready_to_merge')";
 
-/// The runs in `c` that ended, also those that can go on: their temporary files can go, their
-/// work can't (see [`Workflows::finished_run_ids`]).
+/// The runs in `c` that ended, also those that can go on ([`EndedRuns::ended`]).
 fn ended_ids(c: &Connection) -> std::collections::HashSet<String> {
     let read = || -> rusqlite::Result<std::collections::HashSet<String>> {
         let mut ids = std::collections::HashSet::new();

@@ -1556,11 +1556,8 @@ impl Workspace {
             .iter()
             .any(|e| same_path(&e.path, &rec.worktree_path));
         if registered {
-            if keep.branch && !opts.force {
-                crate::unsaved::remove_junk(&self.git, &rec.worktree_path)?;
-            }
             if !opts.force {
-                if let Some(dirt) = self.dirt(&rec.worktree_path)? {
+                if let Some(dirt) = self.dirt_but(&rec.worktree_path, keep.branch)? {
                     return Err(GitError::Dirty {
                         path: rec.worktree_path.clone(),
                         nested: matches!(dirt, Dirt::Nested(_)),
@@ -1592,6 +1589,9 @@ impl Workspace {
                 .args(["worktree", "unlock", "--end-of-options"])
                 .arg(&rec.worktree_path)
                 .run_allow_fail();
+            if keep.branch && !opts.force {
+                crate::unsaved::remove_junk(&self.git, &rec.worktree_path)?;
+            }
             let mut cmd = self.git.cmd(repo_dir).args(["worktree", "remove"]);
             if opts.force {
                 cmd = cmd.arg("--force");
@@ -2057,6 +2057,11 @@ impl Workspace {
 
     /// What makes [`Workspace::is_dirty`] true, for a message that can name it.
     pub fn dirt(&self, worktree: &Path) -> Result<Option<Dirt>> {
+        self.dirt_but(worktree, false)
+    }
+
+    /// Like [`Self::dirt`]; with `junk_is_fine`, not for the files the system leaves in a folder.
+    fn dirt_but(&self, worktree: &Path, junk_is_fine: bool) -> Result<Option<Dirt>> {
         let out = self
             .git
             .cmd(worktree)
@@ -2071,6 +2076,9 @@ impl Workspace {
             let Some(rest) = entry.strip_prefix(b"?? ") else {
                 return Ok(Some(Dirt::Own));
             };
+            if junk_is_fine && crate::unsaved::is_junk(&rel_path(rest)) {
+                continue;
+            }
             let rel = String::from_utf8_lossy(rest);
             let is_managed_link = linked.iter().any(|e| e == rel.as_ref())
                 && std::fs::symlink_metadata(worktree.join(rel.as_ref()))

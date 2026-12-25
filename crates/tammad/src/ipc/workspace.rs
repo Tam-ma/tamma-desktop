@@ -486,7 +486,7 @@ async fn remove(state: &Arc<ServerState>, p: RemoveParams) -> Result<Value, RpcE
         } => Err(RpcError::new(
             ErrorCode::Conflict,
             if unsaved.unreadable {
-                "this working copy can't be read, so nobody can say what would be lost; nothing was removed"
+                "this working copy can't be read, so nobody can say what would be lost; nothing was removed. Look at its folder first, then remove it yourself with `git worktree remove --force`"
             } else {
                 "this working copy may hold unsaved work; nothing was removed. To remove it anyway, call again with `force` and `seen` set to this answer's token"
             },

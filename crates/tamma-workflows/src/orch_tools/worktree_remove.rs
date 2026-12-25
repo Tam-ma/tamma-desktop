@@ -300,7 +300,7 @@ impl Workflows {
         if unsaved.unreadable {
             return refused(
                 RefusalCode::Conflict,
-                "Tamma can't read this working copy, so it can't say what would be lost; nothing was removed. Look at its folder before you remove anything.".into(),
+                "Tamma can't read this working copy, so it can't say what would be lost; nothing was removed. The person looks at its folder first, then removes it with `git worktree remove --force`.".into(),
             );
         }
         // Without `force`, only the person's own yes takes work with it.
@@ -468,7 +468,7 @@ fn stays(target: &Target, unsaved: &Unsaved, owner: Owner) -> String {
     }
     text.push_str(match (target, owner) {
         (Target::Managed(_), Owner::FinishedRun) if unsaved.unreadable => {
-            " Look at its folder before you remove anything."
+            " Look at its folder first, then remove it yourself with `git worktree remove --force`. Its branch stays."
         }
         (Target::Managed(_), Owner::FinishedRun) if first => {
             " Save or delete that first; then you can remove it in Settings → Storage → Worktrees. Its branch and its checkpoints stay."

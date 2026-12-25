@@ -1134,19 +1134,16 @@ impl Workflows {
         })
     }
 
-    /// Runs `f` with the finished runs while holding this service's database, so no run can
+    /// Runs `f` with the ended runs while holding this service's database, so no run can
     /// start, resume or finish until `f` returns: whatever `f` deletes for a finished run can't
     /// race the run coming back (a failed run can be resumed). Keep `f` short, and never call
     /// back into this service from it.
-    pub fn with_finished_runs<T>(
-        &self,
-        f: impl FnOnce(&std::collections::HashSet<String>) -> T,
-    ) -> T {
+    pub fn with_ended_runs<T>(&self, f: impl FnOnce(&crate::EndedRuns) -> T) -> T {
         let conn = lock(&self.store.conn);
-        f(&self.finished_ids(&conn))
+        f(&self.ended_in(&conn))
     }
 
-    /// Runs `f` while holding this service's database, like [`Self::with_finished_runs`].
+    /// Runs `f` while holding this service's database, like [`Self::with_ended_runs`].
     pub(crate) fn with_runs_held<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         f(&lock(&self.store.conn))
     }
@@ -1846,7 +1843,7 @@ mod tests {
     }
 
     #[test]
-    fn finished_runs_are_read_with_the_database_held() {
+    fn ended_runs_are_read_with_the_database_held() {
         let (_dir, wf) = open_test_workflows();
         insert_workflow(&wf, "wf-done", "completed");
         insert_workflow(&wf, "wf-failed", "failed");
@@ -1876,15 +1873,20 @@ mod tests {
             "",
             None,
         );
-        let seen = wf.with_finished_runs(|runs| {
+        let seen = wf.with_ended_runs(|runs| {
             // No run can start, resume or finish while the caller looks.
             assert!(wf.store.conn.try_lock().is_err());
             runs.clone()
         });
-        // A failed run can go on from where it stopped.
-        let want: std::collections::HashSet<String> = ["wf-done".to_owned()].into();
+        let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        let want = crate::EndedRuns {
+            ended: set(&["wf-done", "wf-failed", "wf-open", "wf-merge", "wf-parent"]),
+            // Something still works for the one whose coding run is open.
+            at_rest: set(&["wf-done", "wf-failed", "wf-open", "wf-merge"]),
+            can_go_on: set(&["wf-failed", "wf-open", "wf-merge"]),
+        };
         assert_eq!(seen, want);
-        assert_eq!(wf.finished_run_ids(), want);
+        assert_eq!(wf.ended_runs(), want);
         // Released afterwards.
         assert!(wf.store.conn.try_lock().is_ok());
     }

@@ -152,7 +152,7 @@ impl Workspace {
     }
 }
 
-fn is_junk(rel: &Path) -> bool {
+pub(crate) fn is_junk(rel: &Path) -> bool {
     rel.file_name()
         .is_some_and(|n| JUNK.iter().any(|junk| n == *junk))
 }
@@ -395,17 +395,14 @@ fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> 
         // A record can name a commit git has cleaned up since.
         let lost = git
             .cmd(checkout)
-            .args([
-                "rev-list",
-                "--count",
-                "--ignore-missing",
-                "--stdin",
-                "--not",
-            ])
+            .args(["rev-list", "--ignore-missing", "--stdin", "--not"])
             .args(any_ref)
             .stdin(commits.join("\n").into_bytes())
-            .run()?;
-        let lost = number(&lost.text())?;
+            .run()?
+            .text();
+        let lost: BTreeSet<&str> = lost.lines().collect();
+        let on_branch = saved_again(git, checkout, &lost, kept.iter().chain(&tips));
+        let lost = (lost.len() - on_branch) as u64;
         found.loose_commits += lost;
         found.commits += lost;
         for oid in &here {
@@ -418,6 +415,63 @@ fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> 
     }
     found.state = hex::encode(state.finalize());
     Ok(found)
+}
+
+/// Commits compared with the branch, at most: with more, all of them count as lost.
+const MAX_COMPARED: usize = 50;
+
+/// How many of `lost` hold nothing the branch, now or before, doesn't: a rebase that was given
+/// up or that squashed leaves such copies behind. One that can't be compared isn't counted here.
+fn saved_again<'a>(
+    git: &Git,
+    checkout: &Path,
+    lost: &BTreeSet<&str>,
+    branch: impl Iterator<Item = &'a String>,
+) -> usize {
+    if lost.is_empty() || lost.len() > MAX_COMPARED {
+        return 0;
+    }
+    let lines = |args: &[&str], more: &[&str]| -> Vec<String> {
+        let out = git.cmd(checkout).args(args).args(more).run_allow_fail();
+        out.ok()
+            .filter(|out| out.success())
+            .map(|out| out.text().lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    // The ends of what the branch holds and held: the other commits are behind them.
+    let held: BTreeSet<&str> = branch.map(String::as_str).collect();
+    let held: Vec<&str> = held.into_iter().collect();
+    let ends = lines(&["merge-base", "--independent"], &held);
+    if ends.is_empty() || ends.len() > MAX_COMPARED {
+        return 0;
+    }
+    let ends: Vec<&str> = ends.iter().map(String::as_str).collect();
+    let trees: BTreeSet<String> = lines(&["log", "--format=%T", "--max-count=2000"], &ends)
+        .into_iter()
+        .collect();
+    let mut saved = BTreeSet::new();
+    for commit in lost {
+        // The same files as a commit of the branch, or the same change.
+        let same_files = lines(&["log", "--no-walk", "--format=%T"], &[*commit])
+            .first()
+            .is_some_and(|tree| trees.contains(tree));
+        if same_files {
+            saved.insert((*commit).to_owned());
+        }
+    }
+    for end in &ends {
+        for commit in lost {
+            if saved.contains(*commit) {
+                continue;
+            }
+            for line in lines(&["cherry"], &[*end, *commit]) {
+                if let Some(same) = line.strip_prefix("- ").filter(|c| lost.contains(c)) {
+                    saved.insert(same.to_owned());
+                }
+            }
+        }
+    }
+    saved.len()
 }
 
 /// Commits reachable from `tips` and from none of `not`.

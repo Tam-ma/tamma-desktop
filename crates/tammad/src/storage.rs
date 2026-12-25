@@ -24,7 +24,7 @@
 //! Another store plugs in by implementing [`Section`] and calling [`Storage::register`]: the
 //! page and the CLI render any section from its rows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,6 +34,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tamma_core::{act_events, EventType, NewEvent};
 use tamma_store::AppendRequest;
+use tamma_workflows::EndedRuns;
 
 pub(crate) mod caches;
 pub(crate) mod disk;
@@ -198,6 +199,9 @@ pub(crate) struct ClearPlan {
     /// The worktree's state the preview showed: a changed one needs a new preview.
     #[serde(skip)]
     pub state: Option<String>,
+    /// What else the person should know first (`run_unfinished`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
     pub bytes: u64,
     pub files: u64,
 }
@@ -355,6 +359,8 @@ pub(crate) enum ClearError {
     PreviewExpired(String),
     /// The worktree can't be read, so nobody can say what would go with it.
     Unreadable(String),
+    /// The worktree holds unsaved work, which Tamma never clears.
+    Unsaved(String),
     Failed(String),
 }
 
@@ -365,6 +371,7 @@ impl ClearError {
             ClearError::NotClearable(_) => "STORAGE.NOT_CLEARABLE",
             ClearError::Active(_) => "STORAGE.ACTIVE",
             ClearError::PreviewExpired(_) => "STORAGE.PREVIEW_EXPIRED",
+            ClearError::Unsaved(_) => "STORAGE.UNSAVED",
             ClearError::Unreadable(_) => "STORAGE.UNREADABLE",
             ClearError::Failed(_) => "STORAGE.CLEAR_FAILED",
         }
@@ -377,6 +384,7 @@ impl ClearError {
             | ClearError::Active(m)
             | ClearError::PreviewExpired(m)
             | ClearError::Unreadable(m)
+            | ClearError::Unsaved(m)
             | ClearError::Failed(m) => m,
         }
     }
@@ -410,13 +418,13 @@ pub(crate) trait Clearing: Send + Sync {
 /// agent can launch, until the item being cleared is gone.
 #[derive(Debug)]
 pub(crate) struct Held<'a> {
-    pub finished_runs: &'a HashSet<String>,
+    pub runs: &'a EndedRuns,
     /// No provider or agent process runs, and none started within [`LAUNCH_SETTLE`].
     pub agents_idle: bool,
 }
 
 /// Runs a closure with a set read under a lock that keeps the set from changing.
-pub(crate) type HoldFn = Arc<dyn Fn(&mut dyn FnMut(&HashSet<String>)) + Send + Sync>;
+pub(crate) type HoldFn = Arc<dyn Fn(&mut dyn FnMut(&EndedRuns)) + Send + Sync>;
 
 /// The barriers each item of a clear is removed inside: the workflows database (no run
 /// starts, resumes or finishes) and the launch hold (no agent starts).
@@ -437,7 +445,7 @@ impl Default for Gates {
     /// Nothing finished; agents from a registry of its own.
     fn default() -> Self {
         Gates {
-            hold_runs: Arc::new(|f| f(&HashSet::new())),
+            hold_runs: Arc::new(|f| f(&EndedRuns::default())),
             agents: tamma_core::agent_pids::AgentPidRegistry::new(),
             launch_settle: LAUNCH_SETTLE,
         }
@@ -455,7 +463,7 @@ impl Gates {
             let launches = self.agents.hold_launches();
             out = f.take().map(|f| {
                 f(&Held {
-                    finished_runs: runs,
+                    runs,
                     agents_idle: launches.idle(self.launch_settle),
                 })
             });
@@ -552,8 +560,8 @@ impl Storage {
         // can be cleared.
         let gates = Gates {
             hold_runs: Arc::new(move |f| match &w {
-                Some(w) => w.with_finished_runs(|runs| f(runs)),
-                None => f(&HashSet::new()),
+                Some(w) => w.with_ended_runs(|runs| f(runs)),
+                None => f(&EndedRuns::default()),
             }),
             agents: agent_pids.clone(),
             launch_settle: LAUNCH_SETTLE,
@@ -562,10 +570,10 @@ impl Storage {
             root: state.state_root.path().to_path_buf(),
             store: state.store.clone(),
             workspace: state.workspace.clone(),
-            finished: Arc::new(move || {
+            runs: Arc::new(move || {
                 workflows
                     .as_ref()
-                    .map(|w| w.finished_run_ids())
+                    .map(|w| w.ended_runs())
                     .unwrap_or_default()
             }),
             agents_busy: Arc::new(move || !agent_pids.snapshot().is_empty()),

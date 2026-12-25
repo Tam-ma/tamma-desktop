@@ -143,7 +143,7 @@ fn a_finished_runs_copy_with_nothing_unsaved_goes_and_its_branch_stays() {
 }
 
 #[test]
-fn force_with_changed_files_asks() {
+fn changed_files_keep_the_copy() {
     let fx = fixture();
     let rec = fx.copy("wf-done", Some("completed"));
     std::fs::write(rec.worktree_path.join("README.md"), "changed\n").unwrap();
@@ -155,7 +155,7 @@ fn force_with_changed_files_asks() {
 }
 
 #[test]
-fn force_with_new_files_asks() {
+fn new_files_keep_the_copy() {
     let fx = fixture();
     let rec = fx.copy("wf-done", Some("completed"));
     for name in ["a.txt", "b.txt"] {
@@ -169,7 +169,7 @@ fn force_with_new_files_asks() {
 }
 
 #[test]
-fn commits_on_no_other_branch_ask() {
+fn commits_on_no_other_branch_keep_the_copy() {
     let fx = fixture();
     let rec = fx.copy("wf-done", Some("completed"));
     commit(&rec.worktree_path);
@@ -252,7 +252,7 @@ fn a_run_ended_by_quitting_asks_for_its_unsaved_work() {
 }
 
 #[test]
-fn a_copy_that_cannot_be_read_asks() {
+fn a_copy_that_cannot_be_read_stays() {
     let fx = fixture();
     let rec = fx.copy("wf-done", Some("completed"));
     std::fs::write(rec.worktree_path.join(".git"), "gitdir: /nowhere\n").unwrap();

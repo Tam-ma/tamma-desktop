@@ -27,15 +27,16 @@ use std::sync::Arc;
 use serde_json::json;
 use tamma_store::Store;
 
+use tamma_workflows::EndedRuns;
+
 use super::walk::{self, Cancelled, Usage};
 use super::{
     not_clearable, ClearAct, ClearError, ClearPlan, Clearing, Freed, Gates, Held, Row, Section,
     SectionReport, SectionStatus,
 };
 
-/// The finished runs (see `Workflows::finished_run_ids`). One not listed counts as still
-/// going.
-pub(crate) type FinishedRuns = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
+/// The ended runs (see `Workflows::ended_runs`). One not listed counts as still going.
+pub(crate) type ReadRuns = Arc<dyn Fn() -> EndedRuns + Send + Sync>;
 /// Whether any provider, agent or runner process Tamma started is alive.
 pub(crate) type AgentsBusy = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -45,7 +46,7 @@ pub(crate) struct Locations {
     pub root: PathBuf,
     pub store: Store,
     pub workspace: Option<Arc<tamma_git::Workspace>>,
-    pub finished: FinishedRuns,
+    pub runs: ReadRuns,
     pub agents_busy: AgentsBusy,
     /// Tracked projects' folders, whose rebuildable caches may be cleared.
     pub projects: super::caches::ProjectFolders,
@@ -308,28 +309,26 @@ fn project_name(common_dir: &Path) -> String {
 
 // ── worktrees ──────────────────────────────────────────────────────────────────────────────
 
-/// Run worktrees, per project. A finished run's worktree may be cleared; an active run's is
-/// kept.
+/// Run worktrees, per project. Once its run ended a worktree may be cleared, unless it holds
+/// unsaved work; an active run's is kept.
 #[derive(Debug)]
 struct Worktrees(Arc<Locations>);
 
 const CLEAR_WORKTREE: &str = "storage.clear.worktree";
 
+/// The run ended without finishing: it failed, or its last check left it open.
+const RUN_UNFINISHED: &str = "run_unfinished";
+
 impl Worktrees {
-    fn row(
-        &self,
-        rec: &tamma_git::WorktreeRecord,
-        finished: &HashSet<String>,
-        usage: Usage,
-    ) -> Row {
+    fn row(&self, rec: &tamma_git::WorktreeRecord, runs: &EndedRuns, usage: Usage) -> Row {
         let mut row = Row::new(format!("worktree:{}", rec.worktree_id), "worktree", usage)
             .at(&rec.worktree_path)
             .grouped(project_name(&rec.repo_common_dir))
             .labelled(rec.branch.as_deref().map_or(rec.workflow_id.as_str(), |b| {
                 b.trim_start_matches("refs/heads/")
             }));
-        if finished.contains(&rec.workflow_id) {
-            row = row.noted("run_finished").clearable(CLEAR_WORKTREE);
+        if let Some(note) = ended_note(runs, &rec.workflow_id) {
+            row = row.noted(note).clearable(CLEAR_WORKTREE);
         } else {
             row = row.noted("run_active").durable();
         }
@@ -348,11 +347,11 @@ impl Section for Worktrees {
             r.status = SectionStatus::Unavailable;
             return Ok(r);
         }
-        let finished = (self.0.finished)();
+        let runs = (self.0.runs)();
         let mut rows = Vec::new();
         for rec in self.0.worktree_records().values() {
             let usage = walk::usage(&rec.worktree_path, cancel)?;
-            rows.push(self.row(rec, &finished, usage));
+            rows.push(self.row(rec, &runs, usage));
         }
         // Projects together, then by branch.
         rows.sort_by(|a, b| (&a.group, &a.label).cmp(&(&b.group, &b.label)));
@@ -364,8 +363,17 @@ impl Section for Worktrees {
     }
 }
 
-/// What `rec`'s checkout holds that is only there, refused when it can't be read: then nobody
-/// can say what would go with it.
+/// What a worktree's row says about its run, when that ended.
+fn ended_note(runs: &EndedRuns, run: &str) -> Option<&'static str> {
+    if runs.can_go_on.contains(run) {
+        Some(RUN_UNFINISHED)
+    } else {
+        runs.at_rest.contains(run).then_some("run_finished")
+    }
+}
+
+/// What goes with `rec`'s checkout when it is cleared: only what Git ignores. Refused when it
+/// holds unsaved work, and when it can't be read (then nobody can say what would go).
 fn unsaved(
     ws: &tamma_git::Workspace,
     rec: &tamma_git::WorktreeRecord,
@@ -373,7 +381,18 @@ fn unsaved(
     let unsaved = ws.unsaved(rec);
     if unsaved.unreadable {
         return Err(ClearError::Unreadable(format!(
-            "Tamma can't read this working copy, so it can't say what would be lost. Look at its folder first: {}",
+            "Tamma can't read this working copy, so it can't say what would be lost. Look at its folder first, then remove it yourself with `git worktree remove --force`: {}",
+            rec.worktree_path.display()
+        )));
+    }
+    if unsaved.files > 0 || unsaved.repositories > 0 || unsaved.loose_commits > 0 {
+        let what = if unsaved.files > 0 || unsaved.repositories > 0 {
+            "This working copy has unsaved work"
+        } else {
+            "A commit in this working copy is on no branch or checkpoint"
+        };
+        return Err(ClearError::Unsaved(format!(
+            "{what}, so it stays. Commit or copy what you need in its folder, or discard it there, then clear it again: {}",
             rec.worktree_path.display()
         )));
     }
@@ -382,7 +401,8 @@ fn unsaved(
 
 impl Clearing for Worktrees {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
-        let (ws, rec) = self.finished(row, &(self.0.finished)())?;
+        let runs = (self.0.runs)();
+        let (ws, rec) = self.ended(row, &runs)?;
         let unsaved = unsaved(ws, &rec)?;
         let usage = walk::usage(&rec.worktree_path, &AtomicBool::new(false)).unwrap_or_default();
         Ok(ClearPlan {
@@ -395,6 +415,7 @@ impl Clearing for Worktrees {
             ignored: unsaved.named_ignored(),
             ignored_total: unsaved.ignored.len(),
             state: unsaved.token().map(str::to_owned),
+            note: ended_note(&runs, &rec.workflow_id).filter(|n| *n == RUN_UNFINISHED),
             bytes: usage.bytes,
             files: usage.files,
         })
@@ -402,8 +423,8 @@ impl Clearing for Worktrees {
 
     fn clear(&self, plan: &ClearPlan, gates: &Gates, act: &ClearAct) -> Result<Freed, ClearError> {
         gates.hold(|held| {
-            // Checked again with no run able to start or resume: the run must still be finished.
-            let (ws, rec) = self.finished(&plan.row, held.finished_runs)?;
+            // Checked again with no run able to start or resume: the run must still be over.
+            let (ws, rec) = self.ended(&plan.row, held.runs)?;
             // The person agreed to lose what the preview showed, not what changed since.
             let now = unsaved(ws, &rec)?;
             if now.token() != plan.state.as_deref() {
@@ -417,21 +438,7 @@ impl Clearing for Worktrees {
             // Only the checkout goes. One with uncommitted changes, or whose commit no branch or
             // checkpoint holds, is refused; the run branch and every checkpoint are kept, so no
             // commit and no undo point is lost.
-            // So is one with work Git doesn't show as a change: the preview names only what Git
-            // ignores.
-            let removed = if now.files > 0 || now.repositories > 0 || now.loose_commits > 0 {
-                let what = if now.files > 0 || now.repositories > 0 {
-                    "The worktree holds unsaved work"
-                } else {
-                    "A commit of the worktree is on no branch or checkpoint"
-                };
-                Err(tamma_git::GitError::Conflict(format!(
-                    "{what}. Checkout kept at {}.",
-                    rec.worktree_path.display()
-                )))
-            } else {
-                ws.remove_checkout_only(&rec.worktree_id)
-            };
+            let removed = ws.remove_checkout_only(&rec.worktree_id);
             let path = &rec.worktree_path;
             match removed {
                 Ok(_) => {
@@ -453,11 +460,11 @@ impl Clearing for Worktrees {
 }
 
 impl Worktrees {
-    /// The worktree a row names, only when its run is in `finished`.
-    fn finished(
+    /// The worktree a row names, only when its run ended and nothing works for it.
+    fn ended(
         &self,
         row: &str,
-        finished: &HashSet<String>,
+        runs: &EndedRuns,
     ) -> Result<(&Arc<tamma_git::Workspace>, tamma_git::WorktreeRecord), ClearError> {
         let id = row
             .strip_prefix("worktree:")
@@ -472,7 +479,7 @@ impl Worktrees {
             .worktree_records()
             .remove(id)
             .ok_or_else(|| ClearError::Unknown(format!("no worktree `{id}`")))?;
-        if !finished.contains(&rec.workflow_id) {
+        if ended_note(runs, &rec.workflow_id).is_none() {
             return Err(ClearError::Active(format!(
                 "worktree `{id}` belongs to a run that is still active; it is kept"
             )));
@@ -509,7 +516,7 @@ impl Rule {
     /// (per item) for the clear.
     fn may_go(&self, now: &Held<'_>) -> bool {
         match self {
-            Rule::Run(id) => now.finished_runs.contains(id),
+            Rule::Run(id) => now.runs.ended.contains(id),
             Rule::AgentsIdle => now.agents_idle,
             Rule::Always | Rule::Truncate => true,
             Rule::Kept => false,
@@ -829,9 +836,9 @@ impl Section for Folders {
 impl Clearing for Folders {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
         let r = self.find(row)?;
-        let runs = (self.loc.finished)();
+        let runs = (self.loc.runs)();
         let now = Held {
-            finished_runs: &runs,
+            runs: &runs,
             agents_idle: !(self.loc.agents_busy)(),
         };
         let paths: Vec<PathBuf> = (r.entries)(&self.loc)
@@ -850,6 +857,7 @@ impl Clearing for Folders {
             ignored: Vec::new(),
             ignored_total: 0,
             state: None,
+            note: None,
             bytes: usage.bytes,
             files: usage.files,
         })
@@ -988,6 +996,7 @@ impl Clearing for ProviderTools {
             ignored: Vec::new(),
             ignored_total: 0,
             state: None,
+            note: None,
             bytes: usage.bytes,
             files: usage.files,
         })

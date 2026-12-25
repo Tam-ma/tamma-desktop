@@ -1177,6 +1177,9 @@ pub async fn storage(ctx: &Ctx, args: &StorageArgs, json_mode: bool) -> Result<O
                 for p in array(&plan, "paths") {
                     eprintln!("  {}", format::clean(p.as_str().unwrap_or("")));
                 }
+                if plan["note"] == "run_unfinished" {
+                    eprintln!("This run didn't finish. Its branch stays.");
+                }
                 let ignored: Vec<String> = array(&plan, "ignored")
                     .iter()
                     .filter_map(|p| p.as_str().map(format::clean))
