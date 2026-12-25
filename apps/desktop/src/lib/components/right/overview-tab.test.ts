@@ -11,6 +11,7 @@ import type { StoredEvent, SubThread } from "../../ipc/types";
 import { applyStoredEvents, subThreadWaitsOnApproval } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
 import { isRightTabEnabled, LAYOUT_STORAGE_KEY, resolveRightTab, ui } from "../../stores/ui.svelte";
+import ProjectRow from "../nav/ProjectRow.svelte";
 import PreferencesView from "../prefs/PreferencesView.svelte";
 import RightPane from "./RightPane.svelte";
 import {
@@ -1262,6 +1263,52 @@ describe("Overview: a run waiting on its own coding run (benchmark s1, run wf-01
       stage: "waiting_on_person", station: "waiting_on_person", story: "waiting_on_person", epic: "waiting_on_person",
     });
     expect(projectStatus()).toBe("waiting_decision");
+  });
+
+  it("an older daemon's timed cloud retry (bookmarked, no waiting_on) reads the same everywhere", () => {
+    replay([
+      RUN_STARTED_1175,
+      STAGE_STARTED_IMPLEMENT_8116,
+      runWaiting({ gate: "cloud_backoff", bookmark_id: "bm-cloud-backoff", retry_after_ms: 1_766_500_000_000 }),
+      stageSub({ status: "running" }),
+    ]);
+    expect(shown(model())).toEqual(working);
+    expect(projectStatus()).toBe("running");
+  });
+
+  // tammad says `running` on the stage's sub-thread for every flow wait (`sub_thread_wait_status`).
+  it.each([
+    ["flow_turned_off", "running"],
+    ["flow_store_unreadable", "running"],
+    ["flow_switch_unreadable", "running"],
+    // Only a restart of Tamma ends these two, and an unknown one may be like them.
+    ["flow_store_address_unusable", "waiting_decision"],
+    ["flow_store_client_unusable", "waiting_decision"],
+    ["flow_something_new", "waiting_decision"],
+  ])("a flow wait for %s reads the same in the project, the sidebar and the Overview: %s", (reason, project) => {
+    const yours = project === "waiting_decision";
+    const wait = runWaiting({ gate: "flow_off", run: "coding", bookmark_id: "adl.coding", reason, message: "Why it waits." });
+    // The sub-thread's status comes after the wait, or (a replay that starts there) before it.
+    for (const events of [[wait, stageSub({ status: "running" })], [stageSub({ status: "running" }), wait], [wait]]) {
+      replay([RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, ...events]);
+      const m = shown(model());
+      expect({ ...m, reason: undefined }).toEqual({ ...(yours ? waitingOnYou : working), reason: undefined });
+      expect(m.reason).toBeTruthy();
+      expect(m.reason).not.toContain(reason);
+      expect(projectStatus()).toBe(project);
+      expect(daemon.state.subThreads.find((t) => t.id === `${WF}:implement`)?.status).toBe(yours ? "waiting" : "running");
+      render(ProjectRow, { props: { project: daemon.state.projects.find((p) => p.id === "default")! } });
+      const row = screen.getByTestId("project-row-default");
+      expect(row.innerHTML).toContain(yours ? "Waiting on decision" : "Running");
+      cleanup();
+    }
+    // It goes on: nothing of the wait is left.
+    applyStoredEvents(daemon.state, [
+      ev("WORKFLOW.RUN.RESUMED", { workflow_id: WF, project_id: "default", status: "running", stage_id: "implement", resumed_by: "flow_on" }),
+      stageSub({ status: "running" }),
+    ], false, []);
+    expect(shown(model())).toEqual(working);
+    expect(projectStatus()).toBe("running");
   });
 
   it("a real wait on the person still shows waiting on you (seqs 6636, 6637)", () => {

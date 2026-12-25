@@ -26,7 +26,7 @@ import { canonicalRoleOf, roleNameKey, type RoleId } from "../settings/roles";
 import type { DaemonState } from "../stores/reducer";
 import type { PendingApproval } from "../usage/provider-setup";
 import type { ParsedLink } from "./status-answer";
-import { waitingRunWorksOn } from "../stores/projection";
+import { flowWaitsOnPerson, waitingRunWorksOn } from "../stores/projection";
 import { isStatusAnswerRun } from "../workflows/status-answer-run";
 
 export { isStatusAnswerRun, STATUS_ANSWER_DEFINITIONS } from "../workflows/status-answer-run";
@@ -371,7 +371,8 @@ function runStatusToWorkStatus(run: WorkflowRunState, subs: readonly SubThread[]
   if (run.status === "failed" || run.status === "rejected" || run.status === "cancelled" || run.codingStalled) {
     return "blocked";
   }
-  if (run.status === "escalated") return "waiting_on_person";
+  // A flow wait only a restart ends is yours, though tammad says `running` on its stage.
+  if (run.status === "escalated" || flowWaitsOnPerson(run)) return "waiting_on_person";
   // When the current stage has no live sub-thread (the run names no stage, or the stage's
   // sub-thread ended), the run's own flags say it: a waiting run waits on you unless it works on.
   if (stageWaitsOnPerson(run, subs) ?? (run.status === "waiting" && !waitingRunWorksOn(run))) {
