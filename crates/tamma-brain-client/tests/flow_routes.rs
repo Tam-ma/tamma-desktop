@@ -14,9 +14,8 @@ use serde_json::{json, Value};
 use tamma_brain_client::client::RemoteWorkflowBrain;
 use tamma_brain_client::device::DeviceIdentity;
 use tamma_brain_client::driver::{
-    ApprovedWaitBinding, Artifact, CallOutcome, ExactCallExecutor, HumanAnswer, HumanWaits,
-    PendingHuman, RemoteRunDriver, RetryPolicy, RunOutcome, SavedRow, StepContext,
-    WaitPlanEvidence,
+    Artifact, CallOutcome, ExactCallExecutor, HumanAnswer, HumanWaits, PendingHuman,
+    RemoteRunDriver, RetryPolicy, RunOutcome, SavedRow, StepContext, WaitPlanEvidence,
 };
 use tamma_brain_client::fill::LocalStageOutput;
 use tamma_brain_client::protocol::{
@@ -51,14 +50,13 @@ enum Turn {
 }
 
 /// Plays each stage's turns in order. The last one repeats, and a stage without a script does
-/// its work (or approves, on a review). It keeps each reply, the hash locks and the approvals,
-/// as the daemon does.
+/// its work (or approves, on a review). It keeps each reply and the hash
+/// locks, as the daemon does.
 #[derive(Default)]
 struct Script {
     turns: Mutex<BTreeMap<String, VecDeque<Turn>>>,
     saved: Mutex<Vec<(SavedRow, String)>>,
     locks: Mutex<BTreeMap<String, SavedRow>>,
-    approved: Mutex<Vec<ApprovedWaitBinding>>,
 }
 
 impl Script {
@@ -176,17 +174,12 @@ impl ExactCallExecutor for Script {
             invalid: false,
         })
     }
-
-    fn on_wait_approved(&self, _run_id: &str, binding: &ApprovedWaitBinding) {
-        self.approved.lock().unwrap().push(binding.clone());
-    }
 }
 
 /// A run of one flow against the stand-in.
 struct Run {
     cell: FlowCell,
     waits: HumanWaits,
-    script: Arc<Script>,
     task: tokio::task::JoinHandle<RunOutcome>,
     _home: tempfile::TempDir,
 }
@@ -246,7 +239,6 @@ impl Run {
         Self {
             cell,
             waits,
-            script,
             task,
             _home: home,
         }
