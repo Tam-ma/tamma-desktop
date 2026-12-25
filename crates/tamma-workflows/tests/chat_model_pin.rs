@@ -380,7 +380,8 @@ fn probe_r4_stale_cancel_poisons_next_turn_on_same_key() {
     );
 }
 
-/// The chat's private-folder flag reaches the driver; a chat without it gets no folder.
+/// The chat's private-folder flag reaches the driver, for that chat only. Each turn runs in a
+/// folder of its own, flag or not, and it is gone afterwards.
 #[test]
 fn a_private_folder_request_reaches_the_driver_as_one() {
     let (factory, chat) = chat();
@@ -396,8 +397,11 @@ fn a_private_folder_request_reaches_the_driver_as_one() {
         .collect();
     assert_eq!(flags, [false, true]);
     let cwd = account.cwd_seen();
-    assert_eq!(cwd[0], None);
-    assert!(cwd[1].as_deref().is_some_and(|c| !c.exists()));
+    assert_eq!(cwd.len(), 2);
+    assert!(cwd
+        .iter()
+        .all(|c| c.as_deref().is_some_and(|c| !c.exists())));
+    assert_ne!(cwd[0], cwd[1]);
 }
 
 // ---- review r5 probes ----
