@@ -62,11 +62,15 @@
     {#if standing.namedIn.length}<p class="break-all text-faint" dir="auto">{i18n.t("gitPrograms.namedIn", { files: names(standing.namedIn) })}</p>{/if}
     {#if standing.files.length}<p class="break-all text-faint" dir="auto" data-testid="git-programs-files">{i18n.t("gitPrograms.files", { files: names(standing.files) })}</p>{/if}
     {#if open}
-      {#each standing.elsewhere as other (other.file)}<p class="break-all text-warn" dir="auto" data-testid="git-programs-elsewhere">{i18n.t("gitPrograms.elsewhere", { file: names([other.file]), versions: names(other.versions) })}</p>{/each}
+      {#each standing.elsewhere as other (other.file)}
+        <p class="break-all text-warn" dir="auto" data-testid="git-programs-elsewhere">{i18n.t("gitPrograms.elsewhere", { file: names([other.file]), versions: names(other.versions) })}</p>
+      {/each}
     {/if}
     {#if open && standing.programs.some((p) => p.when === "files")}<p class="text-muted">{i18n.t("gitPrograms.filterHint")}</p>{/if}
     {#if open && !standing.answerable}
-      {#each cannotUse as reason (reason)}<p class="break-all text-warn" dir="auto" data-testid="git-programs-cannot-use">{reason}</p>{/each}
+      {#each cannotUse as reason (reason)}
+        <p class="break-all text-warn" dir="auto" data-testid="git-programs-cannot-use">{reason}</p>
+      {/each}
     {/if}
     {#if standing.state === "used"}<p class="text-muted">{i18n.t("gitPrograms.state.used")}</p>
     {:else if standing.state === "stopped"}<p class="text-muted">{i18n.t("gitPrograms.state.stopped")}</p>{/if}
