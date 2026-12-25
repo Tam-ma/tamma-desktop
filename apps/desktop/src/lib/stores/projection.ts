@@ -369,7 +369,7 @@ export function providerHealthText(v: unknown): string | null {
     const what =
       issue === "out" && resetsAt !== null
         ? i18n.t("providerHealth.chat.outUntil", { account, time: formatResetTime(resetsAt) })
-        : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable" || code === "claude_code_outdated" || code === "claude_code_managed")
+        : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable" || code === "claude_code_outdated" || code === "claude_code_managed" || code === "claude_code_no_answer" || code === "claude_code_did_not_ask")
           ? i18n.t(`providerHealth.chat.${code}`, { account })
           : i18n.t(`providerHealth.chat.${issue}`, { account });
     if (fallback) {

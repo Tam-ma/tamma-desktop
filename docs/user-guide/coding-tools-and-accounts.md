@@ -40,6 +40,9 @@ Every tool call Claude Code makes in Tamma goes through your approval level. You
 - A `CLAUDE.md` or an import that leads out of the project or to a secret file is left out, and the thread names it.
 - Starting a skill always needs your approval in chat, and workflow steps run without skills.
 - A skill that runs commands while it loads doesn't load in Tamma. The agent can still read the skill's file and ask to run its commands.
+- A message that starts with `/` is read as text: it doesn't run a Claude Code command. Ask for a skill by name instead.
+- Tamma checks Claude Code before each turn. If it doesn't answer within a minute, the next account in your list takes the turn. Update Claude Code, and rebuild the SDK bridge if the account uses it.
+- If Claude Code uses a tool without asking Tamma, Tamma stops the turn and gives the account no more work until it is checked again.
 - If your organization manages Claude Code with hooks or its own list of allowed permissions, Tamma can't use it, and the next account takes the turn.
 
 ## Switch an account during work

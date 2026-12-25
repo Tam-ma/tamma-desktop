@@ -74,12 +74,19 @@ function startFrame(extra: Record<string, unknown> = {}): string {
   });
 }
 
-function session(sdk: SdkModule, opts: { approvalTimeoutMs?: number; interruptGraceMs?: number } = {}) {
+function session(
+  sdk: SdkModule,
+  opts: {
+    approvalTimeoutMs?: number;
+    interruptGraceMs?: number;
+    versionOf?: (binary: string) => Promise<string | null>;
+  } = {},
+) {
   const lines = new AsyncQueue<string>();
   const out: OutboundFrame[] = [];
   const done = runBridge(
     { lines, write: (f) => out.push(f) },
-    { loadSdk: async () => ({ sdk, version: "0.0.0-test" }), ...opts },
+    { loadSdk: async () => ({ sdk, version: "0.0.0-test", claudeVersion: "9.8.7" }), ...opts },
   );
   const waitFor = async <T extends OutboundFrame["type"]>(type: T): Promise<Extract<OutboundFrame, { type: T }>> => {
     for (let i = 0; i < 400; i += 1) {
@@ -168,10 +175,11 @@ describe("protocol", () => {
 });
 
 describe("runBridge", () => {
-  it("never ends a message with a text that mentions a path", () => {
+  it("never ends a message with a text that mentions a path or starts with a slash", () => {
     const texts = (text: string) => userMessage(text).message.content.map((b) => b.text);
     expect(texts("go")).toEqual(["go"]);
-    expect(texts("see @.env")).toEqual(["see @.env", MESSAGE_END]);
+    expect(texts("see a/b")).toEqual(["see a/b"]);
+    for (const text of ["see @.env", "/review", " /help"]) expect(texts(text)).toEqual([text, MESSAGE_END]);
   });
 
   it("streams SDK messages and maps start onto SDK options", async () => {
@@ -419,6 +427,24 @@ describe("runBridge", () => {
       t.s.lines.close();
       await t.s.done;
     }
+  });
+
+  it("names the version of the Claude Code it runs before the prompt goes", async () => {
+    const start = async (claudeBinary: string | null, versionOf: (b: string) => Promise<string | null>) => {
+      const { sdk } = mockSdk(async function* (_args, prompts) {
+        await prompts.next();
+        yield result("ok");
+      });
+      const s = session(sdk, { versionOf });
+      s.lines.push(startFrame({ settings: "{}", claudeBinary }));
+      const { claudeVersion } = await s.waitFor("settings");
+      s.lines.close();
+      await s.done;
+      return claudeVersion;
+    };
+    expect(await start("/opt/claude", async (b) => (b === "/opt/claude" ? "2.3.4" : null))).toBe("2.3.4");
+    expect(await start(null, async () => "2.3.4")).toBe("9.8.7");
+    expect(await start("/opt/claude", async () => Promise.reject(new Error("no")))).toBeNull();
   });
 
   it("fails closed when an approval times out", async () => {

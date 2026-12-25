@@ -30,7 +30,7 @@
   });
 
   const STATES = new Set(["sign_in", "unreachable", "model_unavailable", "budget", "off", "near"]);
-  const CODES = new Set(["billing_past_due", "subscription_unusable", "claude_code_outdated", "claude_code_managed"]);
+  const CODES = new Set(["billing_past_due", "subscription_unusable", "claude_code_outdated", "claude_code_managed", "claude_code_no_answer", "claude_code_did_not_ask"]);
 
   function why(a: ProviderStatusEntry): string {
     if (a.detail) return a.detail;

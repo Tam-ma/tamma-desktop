@@ -104,8 +104,9 @@ export type InboundFrame = StartFrame | UserFrame | ApprovalFrame | InterruptFra
 
 export type OutboundFrame =
   | { readonly type: "ready"; readonly protocol: number; readonly sdkVersion: string | null }
-  /** The settings the session really runs with; `null` when the SDK cannot say. */
-  | { readonly type: "settings"; readonly settings: unknown }
+  /** The settings the session really runs with, and the version of its Claude Code; `null`
+   * when they cannot be told. */
+  | { readonly type: "settings"; readonly settings: unknown; readonly claudeVersion: string | null }
   | { readonly type: "sdk_message"; readonly message: unknown }
   | {
       readonly type: "approval_request";

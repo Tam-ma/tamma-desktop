@@ -3,6 +3,8 @@
  * structurally so the package typechecks and tests without the SDK installed
  * (it is an optional peer dependency).
  */
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 
 /** An SDK message (`system`, `assistant`, `user`, `stream_event`, `result`, …). */
 export interface SdkMessage {
@@ -92,11 +94,37 @@ export function asSdkModule(mod: unknown): SdkModule {
   throw new Error(`${SDK_PACKAGE} does not export query()`);
 }
 
+/** The version a Claude Code program says it is (`2.1.300 (Claude Code)`). */
+export function versionOf(binary: string): Promise<string | null> {
+  // The SDK runs a script with node, too.
+  const [file, args] = /\.[cm]?js$/i.test(binary) ? [process.execPath, [binary]] : [binary, []];
+  return new Promise((resolve) => {
+    execFile(file, [...args, "--version"], { timeout: 30_000, windowsHide: true }, (error, stdout) => {
+      resolve(error ? null : (/^\s*(\d+\.\d+\.\d+\S*)/.exec(stdout)?.[1] ?? null));
+    });
+  });
+}
+
+/** The version of the Claude Code the installed SDK brings with it. */
+async function bundledVersion(specifier: string): Promise<string | null> {
+  try {
+    const manifest = new URL("package.json", import.meta.resolve(specifier));
+    const version: unknown = JSON.parse(await readFile(manifest, "utf8")).claudeCodeVersion;
+    return typeof version === "string" ? version : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Loads the official SDK at runtime. The specifier is a variable so the
  * compiler never needs the SDK's types or presence.
  */
-export async function loadInstalledSdk(): Promise<{ sdk: SdkModule; version: string | null }> {
+export async function loadInstalledSdk(): Promise<{
+  sdk: SdkModule;
+  version: string | null;
+  claudeVersion: string | null;
+}> {
   const specifier: string = SDK_PACKAGE;
   let mod: unknown;
   try {
@@ -113,5 +141,5 @@ export async function loadInstalledSdk(): Promise<{ sdk: SdkModule; version: str
   } catch {
     version = null;
   }
-  return { sdk: asSdkModule(mod), version };
+  return { sdk: asSdkModule(mod), version, claudeVersion: await bundledVersion(specifier) };
 }

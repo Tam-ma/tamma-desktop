@@ -102,6 +102,12 @@ pub enum ReasonCode {
     /// A setting on this computer keeps Claude Code from asking Tamma first
     /// ([`ErrorKind::CannotRun`]).
     ClaudeCodeManaged,
+    /// Claude Code (or its SDK bridge) did not say which settings it runs with
+    /// ([`ErrorKind::CannotRun`]).
+    ClaudeCodeNoAnswer,
+    /// Claude Code used a tool without asking Tamma: the turn was stopped
+    /// ([`ErrorKind::CannotRun`]).
+    ClaudeCodeDidNotAsk,
     /// The tool was not started because of an entry in its own files. The next account takes the turn; this one is not set aside.
     OwnToolSettings,
     /// A code from a newer build.
@@ -120,6 +126,8 @@ impl ReasonCode {
             ReasonCode::SignInExpired => "sign_in_expired",
             ReasonCode::ClaudeCodeOutdated => "claude_code_outdated",
             ReasonCode::ClaudeCodeManaged => "claude_code_managed",
+            ReasonCode::ClaudeCodeNoAnswer => "claude_code_no_answer",
+            ReasonCode::ClaudeCodeDidNotAsk => "claude_code_did_not_ask",
             ReasonCode::OwnToolSettings => "own_tool_settings",
             ReasonCode::Other => "other",
         }
@@ -2445,7 +2453,7 @@ impl TurnExecutionContext {
         self.hooks_off.swap(false, Ordering::Relaxed)
     }
 
-    /// Files the project's instructions lead to that the tool would have loaded without asking:
+    /// Files the project's instructions lead to that do not load by themselves:
     /// left out of the turn.
     pub fn note_files_left_out(&self, names: &[String]) {
         if let Ok(mut left_out) = self.left_out.lock() {

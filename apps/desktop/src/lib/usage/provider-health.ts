@@ -23,7 +23,7 @@ export interface HealthRow {
 }
 
 /** Codes of an account that can't run for a known reason: named, not just "can't run". */
-export const NAMED_CODES: ReadonlySet<string> = new Set(["billing_past_due", "subscription_unusable", "claude_code_outdated", "claude_code_managed"]);
+export const NAMED_CODES: ReadonlySet<string> = new Set(["billing_past_due", "subscription_unusable", "claude_code_outdated", "claude_code_managed", "claude_code_no_answer", "claude_code_did_not_ask"]);
 
 /** Kinds that need the person's attention: what the status bar counts. */
 export const ISSUE_KINDS: ReadonlySet<HealthKind> = new Set(["out", "sign_in", "unreachable", "cannot_run", "tools_hidden"]);

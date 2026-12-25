@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { loadInstalledSdk, SDK_PACKAGE } from "../src/sdk.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadInstalledSdk, SDK_PACKAGE, versionOf } from "../src/sdk.js";
 
 afterEach(() => {
   vi.doUnmock(SDK_PACKAGE);
@@ -32,4 +35,21 @@ it("leaves the version unknown when package metadata omits a version", async () 
   vi.doMock(SDK_PACKAGE, () => ({ query: () => [] }));
   vi.doMock(SDK_PACKAGE + "/package.json", () => ({ default: {} }));
   expect((await loadInstalledSdk()).version).toBeNull();
+});
+
+it("reads a Claude Code program's own version", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-version-"));
+  try {
+    const says = async (name: string, script: string) => {
+      const file = join(dir, name);
+      writeFileSync(file, script);
+      return versionOf(file);
+    };
+    expect(await says("a.cjs", 'console.log("2.1.300 (Claude Code)")')).toBe("2.1.300");
+    expect(await says("b.cjs", 'console.log("hello")')).toBeNull();
+    expect(await says("c.cjs", 'console.log("2.1.300"); process.exit(1)')).toBeNull();
+    expect(await versionOf(join(dir, "none"))).toBeNull();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -307,6 +307,15 @@ struct Inner {
     /// them signed in clears the entry. The only source of [`ProviderHub::known_signed_in`],
     /// read by the Roles append, which never runs a vendor's CLI itself.
     seen_signed_in: BTreeMap<String, (u64, String)>,
+    /// What this process last had to say about an account's hooks and left-out files. Only
+    /// [`ProviderHub::notice_posted`] marks it as told, so a restart before that says it again.
+    account_notes: BTreeMap<String, AccountNotes>,
+}
+
+#[derive(Debug, Default)]
+struct AccountNotes {
+    hooks_off: bool,
+    left_out: Vec<String>,
 }
 
 /// Credential supplied at registration or replacement. Secret values are never echoed.
@@ -928,6 +937,8 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "claude_code_managed" => {
             "has a Claude Code setting that keeps Tamma from being asked first"
         }
+        "claude_code_no_answer" => "didn't answer Tamma's check",
+        "claude_code_did_not_ask" => "used a tool without asking Tamma",
         "own_tool_settings" => "was not started",
         crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
             "couldn't confirm it was using its own sign-in"
@@ -4895,6 +4906,7 @@ impl ProviderHub {
                 catalog_locks: BTreeMap::new(),
                 observed_cli_auth: BTreeMap::new(),
                 seen_signed_in: BTreeMap::new(),
+                account_notes: BTreeMap::new(),
             }),
             layout,
             state_path,
@@ -5500,8 +5512,9 @@ impl ProviderHub {
         let Some(inst) = inner.state.registry.live(id).ok().cloned() else {
             return;
         };
-        let usage = inner.state.usage_mut(&inst);
-        if std::mem::replace(&mut usage.hooks_off_told, true) {
+        let told = inner.state.usage_mut(&inst).hooks_off_told;
+        let notes = inner.account_notes.entry(inst.instance_id.fold_key());
+        if told || std::mem::replace(&mut notes.or_default().hooks_off, true) {
             return;
         }
         self.emit(vec![ProviderEvent::new(
@@ -5517,12 +5530,16 @@ impl ProviderHub {
         let Some(inst) = inner.state.registry.live(id).ok().cloned() else {
             return;
         };
-        let usage = inner.state.usage_mut(&inst);
         let files: Vec<String> = files.into_iter().take(64).collect();
-        if files.is_empty() || usage.left_out_told == files {
+        if files.is_empty() || inner.state.usage_mut(&inst).left_out_told == files {
             return;
         }
-        usage.left_out_told.clone_from(&files);
+        let notes = inner.account_notes.entry(inst.instance_id.fold_key());
+        let notes = notes.or_default();
+        if notes.left_out == files {
+            return;
+        }
+        notes.left_out.clone_from(&files);
         let more = files.len().saturating_sub(NAMED);
         self.emit(vec![ProviderEvent::new(
             ev::ACCOUNT_FILES_LEFT_OUT,
@@ -5530,6 +5547,39 @@ impl ProviderHub {
                 "more": more}),
         )
         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
+    }
+
+    /// Whether the person was told that this account's hooks don't run.
+    pub fn hooks_off_told(&self, id: &str) -> bool {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id).ok();
+        inst.and_then(|i| inner.state.usage.get(&i.instance_id.fold_key()))
+            .is_some_and(|u| u.hooks_off_told)
+    }
+
+    /// The person has been told, in the chat, that this account's hooks don't run (`files`
+    /// `None`) or that `files` were left out: it is not said again.
+    pub fn notice_posted(&self, id: &str, files: Option<&[String]>) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let Some(inst) = inner.state.registry.live(id).ok().cloned() else {
+            return;
+        };
+        let key = inst.instance_id.fold_key();
+        // The notice names the first few of them.
+        let left_out = files.and_then(|named| {
+            let all = &inner.account_notes.get(&key)?.left_out;
+            all.starts_with(named).then(|| all.clone())
+        });
+        let usage = inner.state.usage_mut(&inst);
+        match (files, left_out) {
+            (None, _) => usage.hooks_off_told = true,
+            (Some(_), Some(all)) => usage.left_out_told = all,
+            (Some(_), None) => return,
+        }
+        if let Err(e) = self.save(inner) {
+            tracing::warn!(error = %e, "could not save what an account's notice said");
+        }
     }
 
     /// Records what a completed attempt showed about Tamma's own tools on its account, and

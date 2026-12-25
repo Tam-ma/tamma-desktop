@@ -545,21 +545,30 @@ fn run_with_recheck(
         let (retry_notices, batch) =
             collect_wakeup(&mut tracker, &mut waiting, signal, recheck_due);
         for notice in retry_notices {
-            post(&mut tracker, &wf, &notice);
+            post(&mut tracker, &hub, &wf, &notice);
         }
         for s in batch {
             if let Some(notice) = decide(&mut tracker, &hub, &wf, s) {
-                post(&mut tracker, &wf, &notice);
+                post(&mut tracker, &hub, &wf, &notice);
             }
         }
     }
 }
 
 /// Posts `notice` and records it only once it is in the chat.
-fn post(tracker: &mut Tracker, wf: &Workflows, notice: &ProviderNotice) {
+fn post(tracker: &mut Tracker, hub: &ProviderHub, wf: &Workflows, notice: &ProviderNotice) {
     let now = now_ms();
+    let mut posted = || {
+        tracker.record_posted(notice, now);
+        let id = &notice.account().account_id;
+        match notice {
+            ProviderNotice::HooksOff { .. } => hub.notice_posted(id, None),
+            ProviderNotice::FilesLeftOut { files, .. } => hub.notice_posted(id, Some(files)),
+            _ => {}
+        }
+    };
     match wf.post_provider_notice(notice) {
-        Ok(Some(_)) => tracker.record_posted(notice, now),
+        Ok(Some(_)) => posted(),
         // The chat already says this (the store's own dedupe): the person knows.
         Ok(None)
             if wf
@@ -568,7 +577,7 @@ fn post(tracker: &mut Tracker, wf: &Workflows, notice: &ProviderNotice) {
                 .flatten()
                 == Some(notice.state()) =>
         {
-            tracker.record_posted(notice, now);
+            posted();
         }
         // Nobody has chatted yet: say it once they have.
         Ok(None) => tracker.not_posted(notice),
@@ -1374,5 +1383,49 @@ mod tests {
 
         drop(tx);
         handle.join().unwrap();
+    }
+
+    /// Hooks are said once they are in the chat, not once they were seen: a restart before the
+    /// first chat says them again.
+    #[test]
+    fn a_notice_counts_as_told_only_once_it_is_in_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+        let mut providers = crate::DaemonConfig::new(root).providers;
+        providers.ambient = tamma_providers::AmbientEnv::Fixed(Vec::new());
+        providers.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+        providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+        let hub = Arc::new(
+            ProviderHub::open(
+                providers,
+                tamma_providers::events::null_sink(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        let account = json!({"instance_id": "claude-msd", "driver": "claude",
+            "account_home": "isolated", "models": ["m"]});
+        hub.register(serde_json::from_value(account).unwrap())
+            .unwrap();
+        let wf = Workflows::open(
+            tamma_workflows::WorkflowsConfig::new(
+                dir.path().into(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        let notice = ProviderNotice::HooksOff {
+            account: named("claude-msd"),
+        };
+        let mut tracker = Tracker::default();
+        post(&mut tracker, &hub, &wf, &notice);
+        assert!(!hub.hooks_off_told("claude-msd"), "there is no chat yet");
+        assert_eq!(tracker.take_unposted_notices(), vec![notice.clone()]);
+        // The message is stored whether or not a model answers it.
+        let _ = wf.orc_chat(json!({"text": "hello", "project_id": "p"}), "local:test");
+        post(&mut tracker, &hub, &wf, &notice);
+        assert!(hub.hooks_off_told("claude-msd"));
+        assert!(tracker.take_unposted_notices().is_empty());
     }
 }

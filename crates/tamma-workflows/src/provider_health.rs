@@ -165,6 +165,12 @@ impl ProviderNotice {
                         Some("claude_code_outdated") => {
                             format!("{name} needs a newer Claude Code")
                         }
+                        Some("claude_code_no_answer") => format!(
+                            "{name} can't run: Claude Code didn't answer Tamma's check. Update Claude Code, and rebuild the SDK bridge if the account uses it"
+                        ),
+                        Some("claude_code_did_not_ask") => format!(
+                            "{name} used a tool without asking Tamma, so I stopped the turn. Update Claude Code, then check the account again"
+                        ),
                         _ => format!("{name} can't run with the installed tool"),
                     },
                     // Told above.
@@ -502,6 +508,8 @@ mod tests {
         for (code, words) in [
             ("claude_code_outdated", "needs a newer Claude Code"),
             ("claude_code_managed", "a setting on this computer"),
+            ("claude_code_no_answer", "rebuild the SDK bridge"),
+            ("claude_code_did_not_ask", "without asking Tamma"),
         ] {
             let ProviderNotice::Issue(mut h) = issue(HealthIssue::CannotRun, None, None) else {
                 unreachable!()

@@ -95,6 +95,10 @@ pub fn account_state_words(entry: &serde_json::Value) -> String {
         ("cannot_run", Some("claude_code_managed")) => {
             "a setting on this computer keeps Tamma from being asked first".to_owned()
         }
+        ("cannot_run", Some("claude_code_no_answer")) => "update Claude Code".to_owned(),
+        ("cannot_run", Some("claude_code_did_not_ask")) => {
+            "used a tool without asking Tamma".to_owned()
+        }
         ("cannot_run", _) => "can't run".to_owned(),
         ("sign_in", _) => "needs sign-in".to_owned(),
         ("unreachable", _) => "not responding".to_owned(),

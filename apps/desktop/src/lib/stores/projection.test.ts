@@ -840,6 +840,8 @@ describe("live projection", () => {
     expect(providerHealthText({ event: "files_left_out", account: claude, files: ["*"], more: 0 })).toMatch(/couldn't check where all of them lead/);
     expect(providerHealthText({ event: "files_left_out", account: claude, files: ["CLAUDE.md"], more: 3 })).toMatch(/CLAUDE\.md and 3 more\. They/);
     expect(providerHealthText({ event: "cannot_run", code: "claude_code_outdated", account: claude, fallback: kimi })).toBe("claude-msd needs a newer Claude Code; I'll use kimi-code meanwhile.");
+    expect(providerHealthText({ event: "cannot_run", code: "claude_code_no_answer", account: claude, fallback: kimi })).toMatch(/rebuild the SDK bridge if the account uses it; I'll use kimi-code meanwhile\.$/);
+    expect(providerHealthText({ event: "cannot_run", code: "claude_code_did_not_ask", account: claude, fallback: kimi })).toMatch(/^claude-msd used a tool without asking Tamma/);
     expect(providerHealthText({ event: "cannot_run", code: "claude_code_managed", account: claude, fallback: kimi })).toMatch(/keeps Claude Code from asking Tamma first; I'll use kimi-code meanwhile\.$/);
   });
 

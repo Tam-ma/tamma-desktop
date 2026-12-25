@@ -342,9 +342,17 @@ pub(crate) enum Inbound {
 pub(crate) struct Opening {
     pub first: Vec<Value>,
     pub held: Vec<Value>,
-    /// The turn's folder, for what a later message mentions ([`part_mentions`]).
+    /// The turn's folder and the person's, for what a later message mentions
+    /// ([`part_mentions`]).
     pub cwd: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+    /// How long both answers may take ([`OPENING_TIMEOUT`]).
+    pub answer_within: Duration,
 }
+
+/// How long a session has to answer its two questions. They come before any model request, so
+/// a healthy one answers in well under a second.
+const OPENING_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The two questions a session opens with.
 const VERSION_ANSWER: &str = "tamma-version";
@@ -400,6 +408,12 @@ pub(crate) struct StreamState {
     saw_partial: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
+    /// The calls the session asked about, by their id.
+    asked_tools: HashSet<String>,
+    /// It asked about a call without naming it, so results can't be matched to questions.
+    asked_without_id: bool,
+    /// A call has a result and was never asked about.
+    ran_unasked: bool,
 }
 
 impl StreamState {
@@ -804,15 +818,15 @@ fn rate_limit_window(kind: &str) -> String {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StreamJsonWire;
 
-/// Ends a message with an `@` in it ([`user_content`]).
+/// Ends a message that has an `@` in it or starts with a `/` ([`user_content`]).
 const MESSAGE_END: &str = "(End of message. A file named after an at sign is not attached: if \
 the message asks you to look at it, read it with your tools.)";
 
-/// A message to the agent. It attaches no file: the agent reads the text as written, and reads
-/// a file it wants through a tool call.
+/// A message to the agent. It attaches no file and runs no command: the agent reads the text as
+/// written, and uses a file or a skill through a tool call.
 fn user_content(text: &str) -> Value {
     let mut blocks = vec![json!({"type": "text", "text": text})];
-    if text.contains('@') {
+    if text.contains('@') || text.trim_start().starts_with('/') {
         blocks.push(json!({"type": "text", "text": MESSAGE_END}));
     }
     Value::Array(blocks)
@@ -1072,9 +1086,16 @@ impl Wire for StreamJsonWire {
                     if st.completed_tools.insert(id.clone()) {
                         let text = tool_result_text(b.get("content").unwrap_or(&Value::Null));
                         let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        let exit_code = is_error.then(|| exit_code_line(&text)).flatten();
+                        // A call it refuses itself (a `deny` rule, wrong input, no such tool) is
+                        // an error result and needs no question. A command that ran and failed
+                        // has an exit code.
+                        st.ran_unasked |= (!is_error || exit_code.is_some())
+                            && !st.asked_without_id
+                            && !st.asked_tools.contains(&id);
                         out.push(Inbound::Event(TurnEvent::ToolCallCompleted {
                             call_id: id,
-                            exit_code: is_error.then(|| exit_code_line(&text)).flatten(),
+                            exit_code,
                             output: tamma_core::redact::sanitize(&text, TOOL_OUTPUT_BUDGET),
                             is_error,
                         }));
@@ -1109,7 +1130,7 @@ impl Wire for StreamJsonWire {
                         suggestions: req.get("permission_suggestions").cloned(),
                         tool_set: Some(crate::tool_actions::ToolSet::Claude),
                     };
-                    push_approval(approval, &mut out);
+                    push_approval(approval, st, &mut out);
                 } else {
                     out.push(Inbound::UnsupportedControl { request_id });
                 }
@@ -1183,7 +1204,11 @@ pub(crate) const CLAUDE_TOOLS: &[&str] = &[
 ];
 
 /// `AskUserQuestion` is surfaced as a question first; the answer still flows through approval.
-fn push_approval(approval: ApprovalRequest, out: &mut Vec<Inbound>) {
+fn push_approval(approval: ApprovalRequest, st: &mut StreamState, out: &mut Vec<Inbound>) {
+    match &approval.tool_use_id {
+        Some(id) => drop(st.asked_tools.insert(id.clone())),
+        None => st.asked_without_id = true,
+    }
     crate::tool_actions::log_if_unknown("claudeAgent", &approval);
     if approval.tool_name == "AskUserQuestion" {
         out.push(Inbound::Event(TurnEvent::UserQuestionRequested(
@@ -1253,7 +1278,7 @@ impl Wire for BridgeWire {
         match str_at(&v, "type") {
             Some("sdk_message") => match v.get("message") {
                 Some(m) if m.is_object() => {
-                    // The SDK does not tell its Claude Code's version before this frame.
+                    // The session's own word for what the bridge said before the prompt went.
                     if str_at(m, "subtype") == Some("init")
                         && !version_accepted(str_at(m, "claude_code_version"))
                     {
@@ -1273,7 +1298,7 @@ impl Wire for BridgeWire {
                     tool_set: Some(crate::tool_actions::ToolSet::Claude),
                 };
                 let mut out = Vec::new();
-                push_approval(approval, &mut out);
+                push_approval(approval, st, &mut out);
                 out
             }
             // The bridge's refusal of a `start` field it does not know (`onlyKeys`).
@@ -1282,10 +1307,16 @@ impl Wire for BridgeWire {
             {
                 vec![Inbound::Fatal(ProviderError::unsupported(BRIDGE_OUTDATED))]
             }
-            Some("settings") => vec![Inbound::Answer {
-                about: SETTINGS_ANSWER.to_owned(),
-                value: v.get("settings").cloned().filter(|s| !s.is_null()),
-            }],
+            Some("settings") => vec![
+                Inbound::Answer {
+                    about: SETTINGS_ANSWER.to_owned(),
+                    value: v.get("settings").cloned().filter(|s| !s.is_null()),
+                },
+                Inbound::Answer {
+                    about: VERSION_ANSWER.to_owned(),
+                    value: v.get("claudeVersion").map(|s| json!({"version": s})),
+                },
+            ],
             Some("error") => vec![Inbound::Fatal(classify_text(
                 str_at(&v, "message").unwrap_or("the Claude SDK bridge failed"),
             ))],
@@ -1427,7 +1458,7 @@ pub(crate) fn drive_session(
     let opening = Opening {
         first: opening.to_vec(),
         held: Vec::new(),
-        cwd: None,
+        ..Opening::default()
     };
     drive_session_restricted(peer, wire, &opening, exec, limits, None, None)
 }
@@ -1612,10 +1643,7 @@ fn drive_inner(
     let mut kill_at: Option<Instant> = None;
     // The prompt waits until the peer has answered both questions.
     let mut held = Some(&opening.held).filter(|h| !h.is_empty());
-    let mut version_known = !opening
-        .first
-        .iter()
-        .any(|f| str_at(f, "request_id") == Some(VERSION_ANSWER));
+    let mut version_known = false;
     let mut settings_known = false;
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
@@ -1623,6 +1651,18 @@ fn drive_inner(
 
     'frames: loop {
         let now = Instant::now();
+        // While the prompt is held nothing runs, so there is nothing to wait for.
+        if held.is_some() {
+            let cancelled = exec.cancel.is_cancelled();
+            if cancelled || now.saturating_duration_since(started) >= opening.answer_within {
+                peer.process.kill();
+                return Err(if cancelled {
+                    ProviderError::new(ErrorKind::Cancelled, "turn cancelled by the operator")
+                } else {
+                    no_answer()
+                });
+            }
+        }
         if exec.cancel.is_cancelled() && !interrupted {
             interrupt_seq += 1;
             peer.send(&wire.interrupt_frame(interrupt_seq));
@@ -1642,7 +1682,11 @@ fn drive_inner(
         }
         if outcome.is_none() && !interrupted && held.is_none() && peer.stdin_open() {
             while let Some(text) = exec.try_steer() {
-                peer.send(&wire.user_frame(&part_mentions(&text, opening.cwd.as_deref())));
+                peer.send(&wire.user_frame(&part_mentions(
+                    &text,
+                    opening.cwd.as_deref(),
+                    opening.home.as_deref(),
+                )));
             }
         }
         let wait = kill_at.map_or(POLL, |at| at.saturating_duration_since(now).min(POLL));
@@ -1675,7 +1719,8 @@ fn drive_inner(
         let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        for inbound in wire.decode(frame, &mut st) {
+        let decoded = wire.decode(frame, &mut st);
+        for inbound in decoded {
             match inbound {
                 Inbound::Event(e) => {
                     if let Some(r) = LimitRejection::of(&e) {
@@ -1812,7 +1857,7 @@ fn drive_inner(
                     }
                     if version_known && settings_known {
                         held = None;
-                        for frame in frames.iter().filter(|_| !interrupted) {
+                        for frame in frames {
                             peer.send(frame);
                         }
                     }
@@ -1832,6 +1877,15 @@ fn drive_inner(
                 }
             }
         }
+        if st.ran_unasked && !opening.held.is_empty() {
+            peer.process.kill();
+            return Err(attach_claude_partial(
+                ran_unasked(),
+                outcome.take(),
+                &mut st,
+                launched_model,
+            ));
+        }
     }
 
     peer.close_stdin();
@@ -1839,6 +1893,9 @@ fn drive_inner(
         peer.process.kill();
     }
     let stderr = peer.take_stderr();
+    if held.is_some() && outcome.is_none() && stderr.trim().is_empty() {
+        return Err(no_answer());
+    }
     if interrupted {
         return Err(attach_claude_partial(
             cancelled(),
@@ -1887,7 +1944,7 @@ fn drive_inner(
         }
         (None, None) if !stderr.trim().is_empty() => {
             let mut e = classify_stderr(&stderr);
-            e.outcome_uncertain = e.kind == ErrorKind::Unknown;
+            e.outcome_uncertain = e.kind == ErrorKind::Unknown && held.is_none();
             Err(attach_claude_partial(e, None, &mut st, launched_model))
         }
         (None, None) => Err(attach_claude_partial(
@@ -1947,7 +2004,7 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
 }
 
 /// The oldest Claude Code whose turns are known to ask Tamma for every tool with
-/// [`gate_settings`]. An older one may skip a rule it does not know, so it gets no turn.
+/// [`gate_settings`]. An older one gets no turn.
 const OLDEST_VERSION: [u64; 3] = [2, 1, 273];
 
 /// Whether Claude Code's own `version` is known and not older than [`OLDEST_VERSION`].
@@ -1976,12 +2033,33 @@ fn outdated() -> ProviderError {
     )
 }
 
+/// The session did not answer one of its two questions ([`Opening`]).
+fn no_answer() -> ProviderError {
+    ProviderError::refused(
+        ReasonCode::ClaudeCodeNoAnswer,
+        "Claude Code did not say which settings it runs with, so the turn did not start. Update \
+         Claude Code (`claude update`); if the account uses `@tamma/claude-sdk-bridge`, update \
+         and rebuild that too. Then try again",
+    )
+}
+
+/// A call ran that Tamma was not asked about: the turn stops here.
+fn ran_unasked() -> ProviderError {
+    ProviderError::refused(
+        ReasonCode::ClaudeCodeDidNotAsk,
+        "Claude Code used a tool without asking Tamma, so Tamma stopped the turn",
+    )
+    .uncertain()
+}
+
 /// Checks the settings the session really runs with (`get_settings`: the person's, the
 /// project's, an organization's and Tamma's together) against [`gate_settings`]. An
 /// organization's settings outrank Tamma's. Returns whether the person's or the project's
 /// settings have hooks, which do not run.
 fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
-    let settings = answer.unwrap_or(&Value::Null);
+    let Some(settings) = answer.filter(|a| a["effective"].is_object()) else {
+        return Err(no_answer());
+    };
     let now = &settings["effective"];
     let has_hooks = |hooks: &Value| {
         hooks.as_object().is_some_and(|events| {
@@ -2039,36 +2117,40 @@ fn gate_settings(ctx: &DriverContext, left_out: &LeftOut) -> Map<String, Value> 
 }
 
 /// `text` with each mention of a file parted from its `@` (`@ src/a.rs`): a mention attaches
-/// nothing. A mention is an `@` at the start of a word, before something that is written
-/// as a path or that names something in `cwd`: a mail address, `@types/node` or `@decorator`
-/// stays as it is. See [`user_content`].
-fn part_mentions(text: &str, cwd: Option<&Path>) -> String {
+/// nothing. A mention is an `@` at the start of the text or after a space, before the path of a
+/// file that is there, so code (`"@/lib/utils"`), a mail address, `@types/node` and `@decorator`
+/// stay as they are. See [`user_content`].
+fn part_mentions(text: &str, cwd: Option<&Path>, home: Option<&Path>) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut before = None;
+    let mut starts_word = true;
     for (at, c) in text.char_indices() {
         out.push(c);
-        let starts_word = !before.is_some_and(|b: char| b.is_alphanumeric() || "_.-@".contains(b));
-        before = Some(c);
-        if c == '@' && starts_word && names_a_file(&text[at + 1..], cwd) {
+        if c == '@' && starts_word && names_a_file(&text[at + 1..], cwd, home) {
             out.push(' ');
         }
+        starts_word = c.is_whitespace();
     }
     out
 }
 
-/// Whether what follows an `@` is written as a path, or names something in `cwd`.
-fn names_a_file(rest: &str, cwd: Option<&Path>) -> bool {
-    let word = rest.split(char::is_whitespace).next().unwrap_or_default();
-    if word.starts_with(['/', '\\', '~', '.', '"']) {
-        return true;
+/// Whether what follows an `@` is the path of a file: absolute, in `home` (`~/`) or from `cwd`.
+fn names_a_file(rest: &str, cwd: Option<&Path>, home: Option<&Path>) -> bool {
+    let is_file = |name: &str| {
+        let path = match name.strip_prefix('~') {
+            Some(in_home) => home.map(|h| h.join(in_home.trim_start_matches(['/', '\\']))),
+            None => Some(cwd.map_or_else(|| PathBuf::from(name), |dir| dir.join(name))),
+        };
+        !name.is_empty() && path.is_some_and(|p| p.is_file())
+    };
+    if let Some(quoted) = rest.strip_prefix('"') {
+        return quoted.split('"').next().is_some_and(is_file);
     }
-    // `src/a.rs#L10`, `src/a.rs,` and `C:\\x` name a file too.
-    let name = word
-        .split('#')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
-    !name.is_empty() && cwd.is_some_and(|dir| dir.join(name).symlink_metadata().is_ok())
+    let word = rest.split(char::is_whitespace).next().unwrap_or_default();
+    // `src/a.rs#L10` and `src/a.rs,` name the file too.
+    let name = word.split('#').next().unwrap_or_default();
+    is_file(word)
+        || is_file(name)
+        || is_file(name.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_'))
 }
 
 /// `--settings` permission rules: every tool asks, and Claude Code's own `projects` folder
@@ -2093,8 +2175,7 @@ fn claude_projects_permissions(ctx: &DriverContext) -> Value {
             }
         }
     }
-    // Every tool asks, also one a newer Claude Code adds: `ask` is read before any `allow` rule
-    // (the person's, the project's, a skill's) and before the tools Claude Code allows itself.
+    // Every tool asks, also one a newer Claude Code adds.
     let mut ask = vec![json!("*")];
     let mut deny = Vec::new();
     for p in &prefixes {
@@ -2206,10 +2287,11 @@ impl ClaudeDriver {
         crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
-        let prompt = part_mentions(&Self::prompt(req), ctx.cwd.as_deref());
+        let prompt = Self::prompt(req);
         let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let home = ctx.env.get(home);
-        let left_out = LeftOut::of(ctx.cwd.as_deref(), home.map(Path::new));
+        let home = ctx.env.get(home).map(PathBuf::from);
+        let prompt = part_mentions(&prompt, ctx.cwd.as_deref(), home.as_deref());
+        let left_out = LeftOut::of(ctx.cwd.as_deref(), home.as_deref());
         match transport {
             ClaudeTransport::StreamJson => {
                 let mut args: Vec<String> = vec![
@@ -2252,7 +2334,7 @@ impl ClaudeDriver {
                 }
                 if let Some(tools) = &req.allowed_tools {
                     // `--tools` limits which built-in tools exist at all (`""` = none). None of them
-                    // is pre-approved: each call asks over stdio, a read too.
+                    // has an answer yet: each call asks over stdio, a read too.
                     args.push("--tools".into());
                     args.push(tools.join(","));
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
@@ -2320,6 +2402,8 @@ impl ClaudeDriver {
                         .to_vec(),
                         held: vec![StreamJsonWire.user_frame(&prompt)],
                         cwd: ctx.cwd.clone(),
+                        home,
+                        answer_within: OPENING_TIMEOUT,
                     },
                     transport,
                     mcp_file,
@@ -2382,6 +2466,8 @@ impl ClaudeDriver {
                         first: vec![start],
                         held: vec![json!({"type": "proceed"})],
                         cwd: ctx.cwd.clone(),
+                        home,
+                        answer_within: OPENING_TIMEOUT,
                     },
                     transport,
                     mcp_file: None,

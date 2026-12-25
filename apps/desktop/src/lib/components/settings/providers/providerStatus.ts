@@ -88,6 +88,10 @@ export function cannotRunReason(code: string | null | undefined): string {
       return i18n.t("provider.cannotRun.claude_code_outdated");
     case "claude_code_managed":
       return i18n.t("provider.cannotRun.claude_code_managed");
+    case "claude_code_no_answer":
+      return i18n.t("provider.cannotRun.claude_code_no_answer");
+    case "claude_code_did_not_ask":
+      return i18n.t("provider.cannotRun.claude_code_did_not_ask");
     default:
       return i18n.t("provider.cannotRun.other");
   }

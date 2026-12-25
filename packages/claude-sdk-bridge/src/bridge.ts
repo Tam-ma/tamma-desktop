@@ -7,7 +7,15 @@ import {
   parseInbound,
 } from "./protocol.js";
 import { AsyncQueue } from "./queue.js";
-import type { CanUseTool, PermissionResult, SdkModule, SdkOptions, SdkQuery, SdkUserMessage } from "./sdk.js";
+import {
+  type CanUseTool,
+  type PermissionResult,
+  type SdkModule,
+  type SdkOptions,
+  type SdkQuery,
+  type SdkUserMessage,
+  versionOf,
+} from "./sdk.js";
 
 /** Default bound on how long a tool approval may wait before it is denied. */
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
@@ -23,7 +31,9 @@ export interface BridgeIo {
 }
 
 export interface BridgeOptions {
-  readonly loadSdk: () => Promise<{ sdk: SdkModule; version: string | null }>;
+  readonly loadSdk: () => Promise<{ sdk: SdkModule; version: string | null; claudeVersion?: string | null }>;
+  /** The version of the Claude Code at this path (`null`: it does not say). */
+  readonly versionOf?: (binary: string) => Promise<string | null>;
   readonly approvalTimeoutMs?: number;
   readonly interruptGraceMs?: number;
 }
@@ -34,14 +44,14 @@ export function errorText(e: unknown): string {
   return raw.length > ERROR_BUDGET ? `${raw.slice(0, ERROR_BUDGET)}…` : raw;
 }
 
-/** Ends a message with an `@` in it. */
+/** Ends a message that has an `@` in it or starts with a `/`. */
 export const MESSAGE_END =
   "(End of message. A file named after an at sign is not attached: if the message asks you to look at it, read it with your tools.)";
 
-/** A message attaches no file: the agent reads the text as written, and reads a file it wants
- * through a tool call. */
+/** A message attaches no file and runs no command: the agent reads the text as written, and
+ * uses a file or a skill through a tool call. */
 export function userMessage(text: string): SdkUserMessage {
-  const blocks = text.includes("@") ? [text, MESSAGE_END] : [text];
+  const blocks = text.includes("@") || text.trimStart().startsWith("/") ? [text, MESSAGE_END] : [text];
   return {
     type: "user",
     message: { role: "user", content: blocks.map((t) => ({ type: "text", text: t })) },
@@ -117,7 +127,7 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     failed = true;
   };
 
-  let loaded: { sdk: SdkModule; version: string | null };
+  let loaded: { sdk: SdkModule; version: string | null; claudeVersion?: string | null };
   try {
     loaded = await options.loadSdk();
   } catch (e) {
@@ -203,13 +213,20 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
 
   if (held) {
     void (async () => {
-      let settings: unknown = null;
-      try {
-        settings = (await query.getSettings?.()) ?? null;
-      } catch {
-        // The driver refuses a session that cannot say.
-      }
-      io.write({ type: "settings", settings });
+      // The driver refuses a session that cannot say (`null`).
+      const ask = async <T>(question: () => Promise<T> | undefined): Promise<T | null> => {
+        try {
+          return (await question()) ?? null;
+        } catch {
+          return null;
+        }
+      };
+      const binary = start.claudeBinary;
+      const [settings, claudeVersion] = await Promise.all([
+        ask(() => query.getSettings?.()),
+        binary === null ? (loaded.claudeVersion ?? null) : ask(() => (options.versionOf ?? versionOf)(binary)),
+      ]);
+      io.write({ type: "settings", settings, claudeVersion });
     })();
   }
 

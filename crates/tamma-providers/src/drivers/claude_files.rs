@@ -48,7 +48,9 @@ impl LeftOut {
             };
         };
         let mut search = Search::new(&cwd, home);
-        let checked = search.instructions().and_then(|files| search.read(files));
+        let checked = search
+            .instructions(WALK_ENTRIES)
+            .and_then(|files| search.read(files));
         let mut globs = search.globs(given);
         let mut names: Vec<String> = search.names.into_iter().collect();
         if checked.is_none() || globs.iter().map(String::len).sum::<usize>() > MOST_GLOBS {
@@ -96,7 +98,7 @@ impl Search {
 
     /// The project's instruction files, and its `.claude` and rules folders where they are
     /// links.
-    fn instructions(&self) -> Option<BTreeSet<PathBuf>> {
+    fn instructions(&self, most: usize) -> Option<BTreeSet<PathBuf>> {
         let above = self.cwd.ancestors().skip(1);
         let mut found: BTreeSet<PathBuf> = above
             .take_while(|dir| dir.starts_with(&self.top))
@@ -108,7 +110,7 @@ impl Search {
             )
             .filter(|path| path.symlink_metadata().is_ok())
             .collect();
-        let (walked, all) = walk(&self.cwd);
+        let (walked, all) = walk(&self.cwd, most);
         found.extend(walked);
         match git_lists(&self.cwd) {
             Some(listed) => found.extend(listed),
@@ -206,7 +208,7 @@ fn is_instructions(path: &Path) -> bool {
 
 /// The instruction files in `root`, ignored ones too, without following a link; and whether
 /// that is all of them. Installed packages are not looked through.
-fn walk(root: &Path) -> (Vec<PathBuf>, bool) {
+fn walk(root: &Path, most: usize) -> (Vec<PathBuf>, bool) {
     let started = Instant::now();
     let mut found = Vec::new();
     let mut folders = VecDeque::from([root.to_path_buf()]);
@@ -214,7 +216,7 @@ fn walk(root: &Path) -> (Vec<PathBuf>, bool) {
     while let Some(folder) = folders.pop_front() {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             seen += 1;
-            if seen > WALK_ENTRIES || started.elapsed() > WALK_TIME {
+            if seen > most || started.elapsed() > WALK_TIME {
                 return (found, false);
             }
             let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
@@ -482,6 +484,20 @@ mod tests {
             assert!(out.globs.contains(&format!("{}/**", path_glob(project))));
             assert!(out.globs.iter().map(String::len).sum::<usize>() < 2 * MOST_GLOBS);
         }
+    }
+
+    #[test]
+    fn without_an_answer_from_git_the_folder_itself_is_checked() {
+        let p = place();
+        write(p.project.join("CLAUDE.md"), "@../outside/a.md\n").unwrap();
+        write(p.outside.join("a.md"), "x").unwrap();
+        // Not a repository git can read.
+        write(p.project.join(".git"), "gitdir: nowhere\n").unwrap();
+        assert!(git_lists(&p.project).is_none());
+        let search = Search::new(&p.project, None);
+        assert!(search.instructions(WALK_ENTRIES).is_some());
+        assert!(search.instructions(1).is_none(), "neither saw everything");
+        assert_eq!(left_out(&p.project).names.len(), 1);
     }
 
     #[test]

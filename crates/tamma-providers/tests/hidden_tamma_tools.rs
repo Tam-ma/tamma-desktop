@@ -26,7 +26,7 @@ fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
 }
 
 struct Rig {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     factory: Arc<ScriptedFactory>,
     hub: Arc<ProviderHub>,
     events: Arc<Mutex<Vec<(String, Value)>>>,
@@ -35,7 +35,23 @@ struct Rig {
 /// One account `a` on `driver`, with Tamma's MCP server injected into every session when
 /// `with_tamma`.
 fn rig(driver: &str, with_tamma: bool) -> Rig {
-    let dir = tempfile::tempdir().unwrap();
+    let rig = open(tempfile::tempdir().unwrap(), with_tamma);
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "a", "driver": driver, "account": "work",
+            "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"},
+            "entries": [{"instance_id": "a", "model": "m"}],
+        }})))
+        .unwrap();
+    rig
+}
+
+fn open(dir: tempfile::TempDir, with_tamma: bool) -> Rig {
     let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
     let seen = events.clone();
     let sink: EventSink = Arc::new(move |e| {
@@ -62,18 +78,8 @@ fn rig(driver: &str, with_tamma: bool) -> Rig {
         )
         .unwrap(),
     );
-    hub.register(spec(json!({
-        "instance_id": "a", "driver": driver, "account": "work",
-        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
-    })))
-    .unwrap();
-    hub.set_chain(spec(json!({"chain": {
-        "id": "coding", "scope": {"role": "coder"},
-        "entries": [{"instance_id": "a", "model": "m"}],
-    }})))
-    .unwrap();
     Rig {
-        _dir: dir,
+        dir,
         factory,
         hub,
         events,
@@ -98,6 +104,13 @@ fn inventory(tamma_status: Option<&str>, tamma_tools: usize) -> TurnEvent {
 }
 
 impl Rig {
+    /// Tamma stops and starts again on the same accounts.
+    fn reopened(self) -> Rig {
+        let Rig { dir, hub, .. } = self;
+        drop(hub);
+        open(dir, true)
+    }
+
     fn streamed_turn(&self, events: Vec<TurnEvent>) -> Result<Value, String> {
         self.streamed_turn_with(events, json!({}))
     }
@@ -186,6 +199,36 @@ fn hooks_that_do_not_run_are_told_once_per_account_and_change_nothing_else() {
     turn(true);
     turn(true);
     assert_eq!(told(), [json!("a")]);
+    // Tamma restarts before there is a chat to post it in: it is said again, until it is posted.
+    let rig = rig.reopened();
+    let turn = |rig: &Rig| {
+        let exec = TurnExecutionContext::default();
+        exec.note_hooks_off();
+        exec.note_files_left_out(&["CLAUDE.md".to_owned()]);
+        rig.hub
+            .run_turn_streaming(
+                spec(json!({"workflow_id": "wf", "role": "coder", "input": "work"})),
+                &exec,
+            )
+            .unwrap();
+        let count = |t: &str| {
+            rig.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(e, _)| e == t)
+                .count()
+        };
+        (
+            count(ev::ACCOUNT_HOOKS_OFF),
+            count(ev::ACCOUNT_FILES_LEFT_OUT),
+        )
+    };
+    assert_eq!(turn(&rig), (1, 1));
+    rig.hub.notice_posted("a", None);
+    rig.hub.notice_posted("a", Some(&["CLAUDE.md".to_owned()]));
+    let rig = rig.reopened();
+    assert_eq!(turn(&rig), (0, 0));
     assert_eq!(rig.issue(), None, "the account keeps its work");
 }
 
