@@ -26,6 +26,17 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .text()
 }
 
+fn turn_call() -> ExactCall {
+    ExactCall::ProviderTurn {
+        role: Role::Implementer,
+        tier: ModelTier::Balanced,
+        allowed_tools: vec!["read".into()],
+        max_turns: None,
+        timeout_ms: None,
+        skill: None,
+    }
+}
+
 fn commit_call() -> ExactCall {
     ExactCall::GitAction {
         action_key: "commit".into(),
@@ -37,6 +48,7 @@ fn commit_call() -> ExactCall {
 /// A test the project already had.
 const TEST_FILE: &str = "app.test.js";
 const BASE_TEST: &str = "test('adds', () => { assert.equal(add(1, 2), 3); });\n";
+const WEAKENED_TEST: &str = "test('adds', () => {});\n";
 
 impl Run {
     async fn new() -> Self {
@@ -72,10 +84,22 @@ impl Run {
     /// Runs a step that makes `calls`, up to and including its `commit`, on a new executor, as
     /// after a restart: nothing an earlier one held in memory is left.
     fn step(&self, step_seq: u32, calls: Vec<ExactCall>) -> CallOutcome {
-        tokio::task::block_in_place(|| self.step_blocking(step_seq, calls))
+        tokio::task::block_in_place(|| self.step_blocking(step_seq, calls, None))
     }
 
-    fn step_blocking(&self, step_seq: u32, calls: Vec<ExactCall>) -> CallOutcome {
+    /// The commit of a stage with a model's turn and `after: [commit]`. The turn itself is not
+    /// run: what it did is what the test left in the worktree.
+    fn commit_after_turn(&self, step_seq: u32) -> CallOutcome {
+        let calls = vec![turn_call(), commit_call()];
+        tokio::task::block_in_place(|| self.step_blocking(step_seq, calls, Some(1)))
+    }
+
+    fn step_blocking(
+        &self,
+        step_seq: u32,
+        calls: Vec<ExactCall>,
+        after_calls: Option<u32>,
+    ) -> CallOutcome {
         let exec = DaemonExecutor::new(
             Some(self.w.hub.clone()),
             Some(self.repo.clone()),
@@ -87,6 +111,7 @@ impl Run {
         let mut directive = lone_step("save_it");
         directive.step_seq = step_seq;
         directive.exact_calls = calls;
+        directive.after_calls = after_calls;
         let cancel = CancellationToken::new();
         let ctx = StepContext {
             run_id: "run-commit",
@@ -151,7 +176,7 @@ impl Run {
         meanwhile: impl FnOnce(),
     ) -> (CallOutcome, serde_json::Value) {
         std::thread::scope(|s| {
-            let step = s.spawn(|| self.step_blocking(step_seq, vec![commit_call()]));
+            let step = s.spawn(|| self.step_blocking(step_seq, vec![commit_call()], None));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let card = loop {
                 let inbox = self
@@ -348,15 +373,7 @@ async fn a_restart_before_the_branch_moved_puts_the_same_commit_on_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_after_a_models_turn_is_unchanged() {
     let run = Run::new().await;
-    let turn = ExactCall::ProviderTurn {
-        role: Role::Implementer,
-        tier: ModelTier::Balanced,
-        allowed_tools: vec!["read".into()],
-        max_turns: None,
-        timeout_ms: None,
-        skill: None,
-    };
-    let out = run.step(4, vec![turn, commit_call()]);
+    let out = run.step(4, vec![turn_call(), commit_call()]);
     assert_eq!(out.status, CallStatus::Succeeded, "{:?}", out.note);
     assert_eq!(out.action_outcome, None);
     run.assert_no_commit();
@@ -739,7 +756,7 @@ async fn a_weakened_test_is_never_what_the_step_commits() {
     for agent_commits in [false, true] {
         let run = Run::new().await;
         std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
-        std::fs::write(run.wt.join(TEST_FILE), "test('adds', () => {});\n").unwrap();
+        std::fs::write(run.wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
         if agent_commits {
             run.agent_commits("own work");
         }
@@ -760,4 +777,208 @@ async fn a_weakened_test_is_never_what_the_step_commits() {
         assert_eq!(show(TEST_FILE), BASE_TEST.trim_end());
         assert_eq!(show("notes.md"), "after");
     }
+}
+
+/// A flow's `after: [commit]` on a stage with a model's turn. The turn is the step's work, and it
+/// may change no file (a plan, a report): then there is no commit and the step does not fail. What
+/// it did change is committed on the branch, never with a weakened test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_with_a_commit_after_it_succeeds_with_and_without_changes() {
+    let run = Run::new().await;
+    let out = run.commit_after_turn(4);
+    assert_eq!(
+        (out.status, out.note.as_deref()),
+        (CallStatus::Succeeded, None)
+    );
+    assert_eq!(out.action_outcome, None, "no word of a commit");
+    run.assert_no_commit();
+
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    let out = run.commit_after_turn(5);
+    assert_eq!(out.action_outcome, Some(ActionOutcome::Done), "{out:?}");
+    assert_eq!(run.commits(), "1");
+    assert_eq!(git(&run.wt, &["show", "HEAD:notes.md"]), "after");
+
+    // The next turn changes nothing on top of that.
+    let out = run.commit_after_turn(6);
+    assert_eq!(
+        (out.status, out.action_outcome),
+        (CallStatus::Succeeded, None)
+    );
+    assert_eq!(run.commits(), "1");
+
+    for agent_commits in [false, true] {
+        let run = Run::new().await;
+        std::fs::write(run.wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+        if agent_commits {
+            run.agent_commits("own work");
+        }
+        let before = run.head();
+        let out = run.commit_after_turn(4);
+        assert_eq!(
+            (out.status, out.note.as_deref()),
+            (CallStatus::NeedsRevision, Some(EXISTING_TESTS_EDITED)),
+            "agent commits: {agent_commits}"
+        );
+        assert_eq!(out.action_outcome, None);
+        assert_eq!(run.head(), before);
+    }
+
+    // Lost work is no "nothing changed", also after a turn.
+    git(&run.wt, &["reset", "-q", "--hard", &run.base]);
+    let out = run.commit_after_turn(7);
+    assert_eq!(out.note.as_deref(), Some("git_action.commit_lost"));
+}
+
+/// An agent that amends the commit the run started from takes it off the branch. That is lost
+/// work, with and without a commit of Tamma's, and before anybody is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_that_lost_its_base_is_never_done() {
+    for tamma_committed in [false, true] {
+        let mut run = Run::new().await;
+        if tamma_committed {
+            std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+            assert_eq!(run.commit(4).action_outcome, Some(ActionOutcome::Done));
+            git(&run.wt, &["reset", "-q", "--soft", &run.base]);
+        }
+        std::fs::write(run.wt.join("new.md"), "new\n").unwrap();
+        git(&run.wt, &["add", "-A"]);
+        git(&run.wt, &["commit", "-q", "--amend", "-m", "base, amended"]);
+        let amended = run.head();
+        run.asks();
+        run.row.params["person"] = json!(false);
+
+        let out = run.commit(5);
+
+        assert_eq!(
+            (out.status, out.note.as_deref()),
+            (CallStatus::Failed, Some("git_action.commit_lost")),
+            "Tamma committed: {tamma_committed}"
+        );
+        assert_eq!(out.action_outcome, None);
+        assert_eq!(run.head(), amended);
+    }
+}
+
+/// The restart paths ask nothing and check no test again. A test weakened in between is in neither
+/// the commit they report nor on the branch, and the next step refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_never_takes_in_a_test_weakened_since() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    assert_eq!(run.commit(4).action_outcome, Some(ActionOutcome::Done));
+    let made = run.head();
+    std::fs::write(run.wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    assert_eq!(run.commit(4).action_outcome, Some(ActionOutcome::Done));
+    assert_eq!(run.head(), made);
+    assert_eq!(
+        git(&run.wt, &["show", &format!("HEAD:{TEST_FILE}")]),
+        BASE_TEST.trim_end()
+    );
+    let next = run.commit(5);
+    assert_eq!(next.note.as_deref(), Some(EXISTING_TESTS_EDITED));
+    assert_eq!(run.head(), made);
+
+    // Stopped before the branch moved: the worktree is not what was sealed any more.
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    run.w
+        .wf
+        .cloud_commit(&run.row, "commit-run-commit-4")
+        .unwrap();
+    std::fs::write(run.wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+    let out = run.commit(4);
+    assert_eq!(out.note.as_deref(), Some("git_action.failed"));
+    assert_eq!(out.action_outcome, None);
+    run.assert_no_commit();
+}
+
+/// A test that is gone, or has another name, is as edited as one with other content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_or_renamed_test_is_never_committed() {
+    for renamed in [false, true] {
+        for agent_commits in [false, true] {
+            let what = format!("renamed: {renamed}, agent commits: {agent_commits}");
+            let run = Run::new().await;
+            let test = run.wt.join(TEST_FILE);
+            if renamed {
+                std::fs::rename(&test, run.wt.join("other.test.js")).unwrap();
+            } else {
+                std::fs::remove_file(&test).unwrap();
+            }
+            if agent_commits {
+                run.agent_commits("own work");
+            }
+            let before = run.head();
+
+            let out = run.commit(4);
+
+            assert_eq!(
+                (out.status, out.note.as_deref()),
+                (CallStatus::NeedsRevision, Some(EXISTING_TESTS_EDITED)),
+                "{what}"
+            );
+            assert_eq!(out.action_outcome, None, "{what}");
+            assert_eq!(run.head(), before, "{what}");
+        }
+    }
+}
+
+/// Something still writes between the check of the tests and the commit: the commit takes only
+/// the tree that was checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_that_changed_after_its_tests_were_checked_is_not_committed() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+    let tamma_workflows::cloud_tests::TestGuard::Unchanged {
+        tree: Some(checked),
+        ..
+    } = run.w.wf.guard_cloud_tests(&run.row)
+    else {
+        panic!("the tests are as they were");
+    };
+    std::fs::write(run.wt.join(TEST_FILE), WEAKENED_TEST).unwrap();
+
+    let out = run.w.wf.cloud_commit_step(
+        &run.row,
+        "commit-run-commit-4",
+        Some(&run.base),
+        Some(&checked),
+    );
+
+    let refused = out.unwrap_err();
+    assert!(
+        refused.message.contains("changed after its checks"),
+        "{refused:?}"
+    );
+    run.assert_no_commit();
+}
+
+/// `core.autocrlf=true`, as Git for Windows sets it: files have CRLF on disk and LF in a commit.
+/// Tamma's snapshot is staged by the same git with the same settings, so an agent's own commit
+/// is the whole work and gets no second one on top.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agents_commit_with_autocrlf_is_the_tree_tamma_sees() {
+    let run = Run::new().await;
+    git(&run.repo, &["config", "core.autocrlf", "true"]);
+    let crlf = |file: &str, text: &str| {
+        std::fs::write(run.wt.join(file), text.replace('\n', "\r\n")).unwrap();
+    };
+    crlf("notes.md", "after\nmore\n");
+    crlf("new.md", "new\nfile\n");
+    crlf(TEST_FILE, BASE_TEST);
+    let own = run.agent_commits("own work");
+    // The same bytes written again: git's record of the file times no longer says "unchanged".
+    crlf("notes.md", "after\nmore\n");
+
+    let out = run.commit(4);
+
+    assert_eq!(out.action_outcome, Some(ActionOutcome::Done), "{out:?}");
+    assert_eq!(run.head(), own, "no commit on top of the agent's");
+    assert_eq!(run.commits(), "1");
+    assert_eq!(git(&run.wt, &["show", "HEAD:notes.md"]), "after\nmore");
+    assert_eq!(
+        std::fs::read_to_string(run.wt.join("notes.md")).unwrap(),
+        "after\r\nmore\r\n"
+    );
 }
