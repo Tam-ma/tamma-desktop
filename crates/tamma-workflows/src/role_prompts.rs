@@ -135,9 +135,7 @@ every test green and leaving the red tests untouched.\n\
 and verify config or environment changes are documented with safe defaults. Once the project's \
 full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not \
 run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) \
-for manual loopback smoke checks, or reorganize already-passing test helpers. Keep your final \
-`document` summary compact (~1–2 KiB bullet summary of design choices and changed files; Tamma reads \
-the git diff and test output directly).\n\
+for manual loopback smoke checks, or reorganize already-passing test helpers.\n\
 \n\
 Verify via the project's test suite, linter, and fast in-process checks. Do not leave background \
 servers running or spend turns probing external/browser MCP tools — Tamma runs automated visual \

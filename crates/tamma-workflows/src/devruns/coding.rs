@@ -3581,8 +3581,9 @@ impl State {
             self.single_session,
             self.direct_fix_reason.is_some(),
         );
+        b.push_str(&self.report_rules());
         if !checks.is_empty() {
-            b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Keep each `evidence` value to one concise sentence (~1 line naming the exact command, file, or test result; for n/a, the brief reason) rather than multi-sentence prose. A receipt without evidence is sent back.\n\n");
+            b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Keep each `evidence` value to one short line, at most about 15 words: the test file and test name, or the command and its result (for n/a, the reason). Do not explain the change there. Report every item: one without evidence is sent back.\n\n");
             if checks.iter().any(|id| na_needs_check(id)) {
                 b.push_str(NA_RULE);
                 b.push_str("\n\n");
@@ -3623,11 +3624,33 @@ impl State {
         b
     }
 
+    /// What the final reply holds. The checks' evidence is only hashed and a one-session run's
+    /// `document` is read by the person alone, so both are short. The answers to a review's
+    /// findings go in `notes`, the one place they are read from.
+    fn report_rules(&self) -> String {
+        let mut r = String::new();
+        if self.stage == SESSION {
+            r.push_str("Keep the final reply short: it is written after the work is done. `document`: at most 6 short lines: decisions the diff does not show and why, and known limits. Tamma and the reviewer read the diff and the test output themselves, so list no files, tests, commands or results there. ");
+            r.push_str(if self.direct_fix_reason.is_some() {
+                "`notes`: one short line for each finding, `<id> - fixed: <how>` or `<id> - out of scope: <why>`, then only what the next attempt must know. "
+            } else {
+                "`notes`: only what the next attempt must know. "
+            });
+        }
+        if writes_tests(&self.stage) {
+            r.push_str(AVOIDED_RULE);
+        }
+        if r.is_empty() {
+            return r;
+        }
+        format!("## Report\n\n{}\n\n", r.trim_end())
+    }
+
     fn goal(&self) -> String {
         match self.stage.as_str() {
             SESSION if self.direct_fix_reason.is_some() => format!("This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, add or change tests as needed to cover the findings without breaking existing tests, refactor for clarity, and check docs/config. {REGRESSION_RULE} Report tests_passed from the full run."),
             SESSION => {
-                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write lean, fast, in-process tests matching the project's existing test style covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces (test modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev servers such as `wrangler dev` or `vite` inside unit tests), leaving existing passing test assertions unchanged (add new test cases for new or changed behaviour rather than modifying existing tests, since Tamma runs your test diff on top of the unmodified base code to verify red and editing an existing test causes `old_test_broke`). Give every test a plain static string literal title: never `${...}` template interpolation, a loop variable or a computed title, and never an unnamed test, since Tamma tells new tests from old ones by their titles and refuses red when it cannot name a failing test. Run them to confirm each new test except a planned guard fails for missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); tests must not read git history (such as `git show`), the network, or files outside the project — verify existing behaviour by running it; do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); keep existing UI forms and controls unchanged unless the request asks to modify them (never add unrequested extra inputs to existing forms), and place helper text or dynamic hints outside `<label>` (linked via `aria-describedby`), never nested inside `<label>`; (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Verify via the project's test suite, linter, and fast in-process checks; once the full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks, leave background servers running, probe external/browser MCP tools (Tamma runs automated visual browser verification right after implement), or reorganize already-passing test helpers. Keep your final `document` field compact (~1–2 KiB: short bullet summary of design choices, changed files, and verification outcome; Tamma reads the git diff and test output directly). Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
+                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write lean, fast, in-process tests matching the project's existing test style covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces (test modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev servers such as `wrangler dev` or `vite` inside unit tests), leaving existing passing test assertions unchanged (add new test cases for new or changed behaviour rather than modifying existing tests, since Tamma runs your test diff on top of the unmodified base code to verify red and editing an existing test causes `old_test_broke`). Give every test a plain static string literal title: never `${...}` template interpolation, a loop variable or a computed title, and never an unnamed test, since Tamma tells new tests from old ones by their titles and refuses red when it cannot name a failing test. Run them to confirm each new test except a planned guard fails for missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); tests must not read git history (such as `git show`), the network, or files outside the project — verify existing behaviour by running it; do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); keep existing UI forms and controls unchanged unless the request asks to modify them (never add unrequested extra inputs to existing forms), and place helper text or dynamic hints outside `<label>` (linked via `aria-describedby`), never nested inside `<label>`; (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Verify via the project's test suite, linter, and fast in-process checks; once the full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks, leave background servers running, probe external/browser MCP tools (Tamma runs automated visual browser verification right after implement), or reorganize already-passing test helpers. Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
@@ -3667,6 +3690,15 @@ impl State {
 
 /// What a direct fix is told of its regression tests: write them, and leave the proof to Tamma.
 const REGRESSION_RULE: &str = "For each finding that changes behaviour, add a regression test that fails without the fix and passes with it, with a plain static title. Do not prove the failing half yourself (no copy, checkout or run of the old code), whatever other guidance says: after this step Tamma runs the new tests on the reviewed revision and on your fix, with a short time limit. A new test that passes on the reviewed revision comes back to you once, by name. Tamma reports what it saw, also when it could not run that check and the tests are not proven: say nothing yourself about whether they are proven.";
+
+/// The stages whose turn chooses its tests' data and setup.
+pub fn writes_tests(stage: &str) -> bool {
+    matches!(stage, SESSION | RED | GREEN)
+}
+
+/// Tests written around a known behaviour hide it (#1234): the turn says so, the reviewer checks
+/// the behaviour and the person reads the line on the merge card.
+const AVOIDED_RULE: &str = "`avoided`: did you pick a test's date, size, order or setup so that a behaviour you know of would not get in its way (for example a small file, because the code refuses large ones)? Then one line for each: the behaviour, and which tests avoid it. The reviewer checks that behaviour against the request. It is not for untested cases, nor for a behaviour a test does check. Never drop it to be short; leave it out only when there is none.";
 
 /// Findings as `id (severity, category)`, comma-separated (ids and closed values only).
 fn describe<'a>(issues: impl Iterator<Item = &'a ReviewIssue>) -> String {
@@ -6486,22 +6518,55 @@ mod tests {
     fn session_goal_and_builtin_tdd_prompt_keep_document_compact_and_avoid_soak_loops() {
         let goal = State::initial_session(&[], 0).goal();
         assert!(
-            goal.contains("compact (~1–2 KiB") && goal.contains("repeated multi-iteration test soak loops"),
-            "SESSION goal should keep final document compact and avoid redundant soak loops: {goal}"
+            goal.contains("repeated multi-iteration test soak loops"),
+            "SESSION goal should avoid redundant soak loops: {goal}"
         );
         assert!(
-            crate::role_prompts::IMPLEMENT_TDD_PROMPT.contains("compact (~1–2 KiB")
-                && crate::role_prompts::IMPLEMENT_TDD_PROMPT
-                    .contains("repeated multi-iteration test soak loops"),
-            "IMPLEMENT_TDD_PROMPT should keep final document compact and avoid redundant soak loops"
+            crate::role_prompts::IMPLEMENT_TDD_PROMPT
+                .contains("repeated multi-iteration test soak loops"),
+            "IMPLEMENT_TDD_PROMPT should avoid redundant soak loops"
         );
+        // The brief alone says how long the document is: two limits read as neither.
+        let brief = State::initial_session(&[], 0).brief();
+        assert!(
+            brief.contains("`document`: at most 6 short lines"),
+            "{brief}"
+        );
+        for text in [goal.as_str(), crate::role_prompts::IMPLEMENT_TDD_PROMPT] {
+            assert!(!text.contains("KiB"), "{text}");
+        }
+    }
+
+    /// The answers to a review's findings are read from `notes` alone in a one-session run
+    /// (`coding_revision_replies`), so the fix turn is told to put them there.
+    #[test]
+    fn a_fix_turn_answers_each_finding_in_notes_and_no_turn_drops_what_its_tests_avoid() {
+        let mut fix = State::initial_session(&[], 0);
+        assert!(!fix.brief().contains("<id> - fixed"));
+        fix.direct_fix_reason = Some(SENDBACK_DIFF_REVIEW.into());
+        let brief = fix.brief();
+        assert!(
+            brief.contains("`notes`: one short line for each finding, `<id> - fixed: <how>`"),
+            "{brief}"
+        );
+        for id in required_checks_for_mode(SESSION, true, true) {
+            assert!(brief.contains(&format!("- `{id}`:")), "{id} is still asked");
+        }
+        for (stage, asked) in [(SESSION, true), (RED, true), (GREEN, true), (VERIFY, false)] {
+            fix.stage = stage.into();
+            assert_eq!(
+                fix.brief().contains("Never drop it to be short"),
+                asked,
+                "{stage}"
+            );
+        }
     }
 
     #[test]
     fn coding_brief_requests_concise_checklist_evidence_and_batched_edits() {
         let brief = State::initial_session(&[], 0).brief();
         assert!(
-            brief.contains("one concise sentence"),
+            brief.contains("one short line, at most about 15 words"),
             "brief should ask for one-line checklist evidence: {brief}"
         );
         assert!(

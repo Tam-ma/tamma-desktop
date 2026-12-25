@@ -18351,3 +18351,58 @@ fn a_stage_waiting_for_its_prompt_runs_no_test_baseline_before_it() {
     let run = run_of(&wf, "coding");
     assert_eq!(run["summary"]["tests_written"], 2, "{run}");
 }
+
+/// #1234: a test written around a known behaviour hides it. The turn's one line about it reaches
+/// the reviewer, who is asked to check the behaviour, and the person's merge card.
+#[test]
+fn what_the_tests_avoid_reaches_the_reviewer_and_the_merge_card() {
+    const AVOIDED: &str = "names over 80 characters are cut; greets_long uses a short name";
+    for reported in [true, false] {
+        let f = fx();
+        let wf = open_completable(&f);
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        script_coding_design_red(&f.agent);
+        let mut green = json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)});
+        if reported {
+            green["avoided"] = json!([AVOIDED, "none", "see /Users/someone_else/notes.txt"]);
+        }
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            green,
+            &[(
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            )],
+        );
+        script_coding_rest(&f.agent, 0);
+        f.runner.push(0, PASS4);
+        f.runner.push(101, RED2);
+        f.runner.push(0, PASS4);
+
+        let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+        let task = common::pending_task(&wf, &work);
+        assert_eq!(task["action_key"], "effect:forge.pr.merge", "{task}");
+        let summary = task["summary"].as_str().unwrap();
+        let review =
+            f.h.agent
+                .calls()
+                .iter()
+                .map(|call| format!("{call:?}"))
+                .filter(|call| call.contains("What the implementer reported"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        assert!(!review.is_empty(), "the reviewer read the report");
+        assert_eq!(summary.contains(AVOIDED), reported, "{summary}");
+        assert_eq!(review.contains(AVOIDED), reported, "{review}");
+        assert_eq!(
+            review.contains("Check each one against the person's request"),
+            reported,
+            "{review}"
+        );
+        // The card may leave this computer.
+        assert!(!summary.contains("someone_else"), "{summary}");
+        assert!(!summary.contains("none"), "{summary}");
+    }
+}

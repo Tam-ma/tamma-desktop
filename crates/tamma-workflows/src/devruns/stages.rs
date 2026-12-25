@@ -642,7 +642,17 @@ fn fence(tag: &str, text: &str) -> String {
 
 /// The reply contract of a stage (the JSON object the model returns).
 fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
-    let common = "\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"the stage's document as markdown (kept on this computer)\", \"notes\": \"anything the next attempt should know\", \"missing_tool\": {\"tool\": \"only with status blocked: the program this step needs that is not installed\", \"why\": \"why it could not be installed in this folder\"}";
+    let document = if kind == Kind::Coding && stage == coding::SESSION {
+        "a short summary as markdown (see Report)"
+    } else {
+        "the stage's document as markdown (kept on this computer)"
+    };
+    let avoided = if kind == Kind::Coding && coding::writes_tests(stage) {
+        "\"avoided\": [\"only when a test's data or setup stays clear of a known behaviour: which behaviour, and which tests avoid it\"], "
+    } else {
+        ""
+    };
+    let missing = "\"missing_tool\": {\"tool\": \"only with status blocked: the program this step needs that is not installed\", \"why\": \"why it could not be installed in this folder\"}";
     let extra = match (kind, stage) {
         (Kind::Debug, debug::INTAKE) => ", \"environment\": \"local\" | \"target_runtime\" | \"staging\" | \"prod\", \"verdict\": \"ready\" | \"clarify\", \"questions\": [{\"text\": \"...\", \"options\": [\"...\"]}]",
         (Kind::Debug, debug::GATHER) => ", \"evidence\": \"enough\" | \"thin\", \"checks\": [{\"check\": \"logs\", \"status\": \"done\" | \"failed\" | \"unavailable\" | \"not_applicable\", \"commands\": [\"the commands you ran\"]}]",
@@ -654,9 +664,9 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW) => ", \"review_approved\": true | false",
         (Kind::Debug, debug::FIX) => ", \"repro_passed\": true | false, \"instrumentation\": \"removed\" | \"kept\", \"checks\": [{\"check\": \"error_handling\", \"status\": \"done\" | \"not_applicable\", \"commands\": [\"...\"]}]",
         (Kind::Debug, debug::VERIFY) => ", \"repro_passed\": true | false, \"matches_root_cause\": true | false, \"masking\": [\"catch_all\" | \"disabled_feature\" | \"skipped_test\" | \"weakened_test\" | \"symptom_suppressed\"], \"checks\": [{\"check\": \"repro\", \"status\": \"done\" | \"failed\", \"commands\": [\"...\"]}]",
-        (Kind::Coding, coding::SESSION) if direct_fix => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
-        (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
-        (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
+        (Kind::Coding, coding::SESSION) if direct_fix => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"one short line: the test file and test name, or the command and its result (for n/a: the reason)\"}]",
+        (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"one short line: the test file and test name, or the command and its result (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"one short line: the test file and test name, or the command and its result (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"assertion_decisions\": [{\"id\": \"A1\", \"approved\": true | false, \"requirement\": \"AC-5 or quoted requirement line\", \"reason\": \"why this specific original assertion change is required and preserves all other checks\"}] (required for every item listed under Changed or removed original assertions), \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"review_issues\": [{\"id\": \"a short stable id (letters, digits, _ or -)\", \"severity\": \"blocking\" | \"major\" | \"minor\" | \"nit\", \"category\": \"acceptance\" | \"plan\" | \"regression\" | \"security\" | \"edge_case\" | \"test\" | \"maintainability\" | \"style\" | \"documentation\" | \"performance\" | \"other\", \"assessment\": {\"impact\": \"data_loss\" | \"wrong_results\" | \"broken_feature\" | \"degraded\" | \"cosmetic\" | \"internal\", \"probability\": \"common\" | \"specific_inputs\" | \"rare\" | \"theoretical\", \"severity\": \"critical\" | \"major\" | \"minor\" | \"trivial\", \"workaround\": true | false, \"detectable\": true | false, \"reversible\": true | false, \"by_design\": true | false, \"impact_reason\": \"...\", \"probability_reason\": \"...\", \"severity_reason\": \"...\"}}], \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
@@ -665,7 +675,7 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         _ => "",
     };
-    format!("{{{common}{extra}}}")
+    format!("{{\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"{document}\", \"notes\": \"anything the next attempt should know\", {avoided}{missing}{extra}}}")
 }
 
 /// How the field rules a role prompt keeps after its reply example carry into this stage's
@@ -1207,6 +1217,27 @@ pub fn evidence_ref(text: &str) -> String {
     }
 }
 
+/// The behaviours a turn says its tests stay clear of (#1234), added to the run's earlier ones:
+/// one line each, a few at most. A reply without them, or with one line of text, is read too.
+fn note_avoided(kept: &mut Vec<String>, said: &Value) {
+    const MOST: usize = 10;
+    const MAX_CHARS: usize = 300;
+    let lines = match said {
+        Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),
+        Value::String(one) => vec![one.as_str()],
+        _ => Vec::new(),
+    };
+    for line in lines {
+        let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let none = words.trim_end_matches('.').eq_ignore_ascii_case("none")
+            || words.eq_ignore_ascii_case("n/a");
+        let line: String = words.chars().take(MAX_CHARS).collect();
+        if !line.is_empty() && !none && !kept.contains(&line) && kept.len() < MOST {
+            kept.push(line);
+        }
+    }
+}
+
 fn status_of(v: &Value) -> Status {
     match v["status"].as_str().map(str::trim) {
         Some("blocked") => Status::Blocked,
@@ -1238,6 +1269,9 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         );
     }
     out.facts.notes = s(&v, "notes").map(|n| n.chars().take(coding::MAX_NOTES_CHARS).collect());
+    if kind == Kind::Coding && coding::writes_tests(stage) {
+        note_avoided(&mut out.facts.avoided, &v["avoided"]);
+    }
     if let Some(doc) = s(&v, "document") {
         out.documents.push((doc_kind(kind, stage), doc));
     }
@@ -2598,6 +2632,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_a_turn_s_tests_avoid_is_kept_and_a_reply_without_it_still_reads() {
+        let read = |stage: &str, avoided: Value, facts: &Facts| {
+            let mut reply = serde_json::json!({"status": "succeeded", "notes": "n"});
+            if !avoided.is_null() {
+                reply["avoided"] = avoided;
+            }
+            let p = read_reply(Kind::Coding, stage, 0, &reply.to_string(), facts);
+            assert_eq!(p.receipt.status, Status::Succeeded);
+            p.facts
+        };
+        let none = Facts::default();
+        // A reply of an earlier version, and facts saved by one.
+        assert!(read(coding::SESSION, Value::Null, &none).avoided.is_empty());
+        let old: Facts = serde_json::from_str("{}").unwrap();
+        assert!(old.avoided.is_empty());
+
+        let first = read(
+            coding::SESSION,
+            serde_json::json!(["past dates are skipped;\n t1 uses  next year", "None.", 3]),
+            &none,
+        );
+        assert_eq!(first.avoided, ["past dates are skipped; t1 uses next year"]);
+        // A later turn adds to them, repeats nothing, and one that says nothing keeps them.
+        let again = read(
+            coding::SESSION,
+            serde_json::json!(["past dates are skipped; t1 uses next year", "a second"]),
+            &first,
+        );
+        assert_eq!(again.avoided.len(), 2);
+        assert_eq!(read(coding::SESSION, Value::Null, &again).avoided.len(), 2);
+        let one = read(coding::GREEN, serde_json::json!("just text"), &none);
+        assert_eq!(one.avoided, ["just text"]);
+        // A stage that writes no tests has none to report, and is not asked.
+        let other = read(coding::VERIFY, serde_json::json!(["x"]), &none);
+        assert!(other.avoided.is_empty());
+        for (stage, asked) in [
+            (coding::SESSION, true),
+            (coding::RED, true),
+            (coding::GREEN, true),
+            (coding::VERIFY, false),
+        ] {
+            let contract = reply_contract(Kind::Coding, stage, false);
+            assert_eq!(contract.contains("\"avoided\""), asked, "{stage}");
+        }
+        let many: Vec<String> = (0..50)
+            .map(|n| format!("{n} {}", "x".repeat(900)))
+            .collect();
+        let kept = read(coding::RED, serde_json::json!(many), &none).avoided;
+        assert!(kept.len() == 10 && kept.iter().all(|l| l.chars().count() <= 300));
     }
 
     #[test]
