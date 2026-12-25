@@ -610,6 +610,13 @@ fn a_question_asks_git_for_its_settings_once() {
         assert_eq!(decision, ApprovalDecision::AllowOnce, "{command}");
         git_spawn_args()[before..].to_vec()
     };
+    // Where git keeps the person's and the system's settings is asked once per process, by the
+    // first turn in the background, or by the first question when that has not ended yet.
+    let places = |args: &Vec<String>| {
+        args.iter()
+            .any(|w| w == "--show-origin" || w == "GIT_CONFIG_SYSTEM" || w == "GIT_CONFIG_GLOBAL")
+    };
+    let mut asked_places = Vec::new();
     let mut wrong = Vec::new();
     for (i, command) in [
         // The model is asked, then memory answers.
@@ -622,7 +629,8 @@ fn a_question_asks_git_for_its_settings_once() {
     .into_iter()
     .enumerate()
     {
-        let started = counted(i, command);
+        let (asked, started): (Vec<_>, Vec<_>) = counted(i, command).into_iter().partition(places);
+        asked_places.extend(asked);
         let settings = started.iter().filter(|a| a.iter().any(|w| w == "config"));
         let settings = settings.count();
         // Once for the ask and once for the recheck at dispatch.
@@ -631,6 +639,8 @@ fn a_question_asks_git_for_its_settings_once() {
         }
     }
     assert!(wrong.is_empty(), "(command, settings, all): {wrong:?}");
+    let once: std::collections::BTreeSet<_> = asked_places.iter().collect();
+    assert_eq!(once.len(), asked_places.len(), "{asked_places:?}");
     // A filter the settings name: which files choose it is asked of git, once per decision too.
     git(&g.run.root_path(), &["config", "filter.own.clean", "./own"]);
     let started = counted(9, "git status --short && git diff --stat");
