@@ -356,6 +356,13 @@ pub struct TurnTrace {
     /// questions), when it waited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_wait_ms: Option<u64>,
+    /// How a turn that did not complete ended (`failed`, as the turn's result says); left out
+    /// for a completed turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The error kind a turn that did not complete ended with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<crate::driver::ErrorKind>,
 }
 
 /// Facts about one finished turn, before pricing.
@@ -387,6 +394,35 @@ pub struct TurnFacts {
     /// The turn was one model request, so its prompt size is that request's prompt size (and a
     /// context tier can be applied exactly).
     pub single_request: bool,
+    /// How the reported numbers relate to a resumed native session.
+    pub session_totals: SessionTotals,
+}
+
+/// How a turn's reported numbers relate to a resumed native session. Claude reports
+/// session-wide totals (`total_cost_usd`, `modelUsage`); the hub turns them into the turn's
+/// share against the session's previous totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTotals {
+    /// The numbers are the turn's own: a new session, or a provider that reports per turn.
+    TurnOwn,
+    /// A resumed session's numbers less its previous totals. The reported cost is the
+    /// turn's; per-model entries carry token shares and are not priced on their own. With
+    /// `includes_unsettled`, the share also holds the spend of an earlier turn on the session
+    /// that never settled ([`cost_note::INCLUDES_INTERRUPTED_TURN`]).
+    Delta { includes_unsettled: bool },
+    /// A resumed session whose previous totals are unknown: its numbers span earlier turns, so
+    /// none was kept as the turn's. The turn is estimated with
+    /// [`cost_note::SESSION_BASELINE_UNKNOWN`] and has no cost.
+    BaselineUnknown,
+    /// A resumed session with known previous totals whose result reported no
+    /// `total_cost_usd`: its numbers span earlier turns, so none was kept as the turn's. Its
+    /// spend is in the session's next total, which goes to the turn that reports it
+    /// ([`cost_note::SESSION_TOTAL_NOT_REPORTED`]).
+    TotalNotReported,
+    /// The turn asked to resume one session and the result names another (a fork or a reset),
+    /// which may carry history: its reported total is never charged as exact. Its tokens are
+    /// priced per model as an estimate with [`cost_note::SESSION_CHANGED`].
+    SessionChanged,
 }
 
 impl TurnUsageRecord {
@@ -596,6 +632,18 @@ pub mod cost_note {
     /// Per-model reported entries disagreed with the provider-reported turn total; the turn's
     /// authoritative cost is the provider-reported total and entries are shown as reported.
     pub const SPLIT_MISMATCH: &str = "split_mismatch";
+    /// The turn resumed a session whose previous totals are unknown, so the session-wide numbers
+    /// it reported could not be split into this turn's share: its tokens and cost are unknown.
+    pub const SESSION_BASELINE_UNKNOWN: &str = "session_baseline_unknown";
+    /// The turn resumed one session and the result named another, so its reported total may
+    /// carry history: the cost is its tokens priced per model, an estimate.
+    pub const SESSION_CHANGED: &str = "session_changed";
+    /// The turn resumed a session with known previous totals but reported no session total:
+    /// its cost and tokens are unknown here, and its spend goes to the session's next turn.
+    pub const SESSION_TOTAL_NOT_REPORTED: &str = "session_total_not_reported";
+    /// The turn's share of its session includes the spend of an earlier turn on the session
+    /// that was interrupted or failed before reporting a total.
+    pub const INCLUDES_INTERRUPTED_TURN: &str = "includes_interrupted_turn";
 }
 
 fn push_unique(notes: &mut Vec<String>, note: &str) {
@@ -685,7 +733,19 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
     let mut priced_entries: Vec<PricedModelUsage> = Vec::new();
     let mut all_entries_provider_reported = false;
 
-    let (resolved, mut cost, mut basis, prices) = if !f.model_usage.is_empty() {
+    if f.session_totals == SessionTotals::SessionChanged {
+        push_unique(&mut notes, cost_note::SESSION_CHANGED);
+    }
+    let session_delta = matches!(f.session_totals, SessionTotals::Delta { .. });
+    let unsplit_note = match f.session_totals {
+        SessionTotals::BaselineUnknown => Some(cost_note::SESSION_BASELINE_UNKNOWN),
+        SessionTotals::TotalNotReported => Some(cost_note::SESSION_TOTAL_NOT_REPORTED),
+        _ => None,
+    };
+    let (resolved, mut cost, mut basis, prices) = if let Some(note) = unsplit_note {
+        push_unique(&mut notes, note);
+        (None, None, CostBasis::Estimated, UnitPrices::default())
+    } else if !f.model_usage.is_empty() {
         let mut sum_input = 0u64;
         let mut sum_output = 0u64;
         let mut sum_cache_read = 0u64;
@@ -712,7 +772,11 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
             // Keep channel availability strictly per message/model entry; never mark a channel
             // reported on one model just because another model or top-level field reported it.
             let entry_tokens = TurnTokens::from_usage(&entry.usage, entry.reported);
-            let res = pricing.resolve(&entry.model);
+            // A resumed session's share has its cost on the turn: a model's tokens are not
+            // priced into a split that could disagree with it.
+            let res = (!session_delta)
+                .then(|| pricing.resolve(&entry.model))
+                .flatten();
             let mut model_priced_cost: Option<Micros> = None;
             if let Some(ref res) = res {
                 let mut entry_notes = Vec::new();
@@ -932,6 +996,14 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
             basis = CostBasis::ListPrice;
         }
     }
+    // The share is still exact: the note says whose spend it holds, not that it is estimated.
+    if f.session_totals
+        == (SessionTotals::Delta {
+            includes_unsettled: true,
+        })
+    {
+        push_unique(&mut notes, cost_note::INCLUDES_INTERRUPTED_TURN);
+    }
 
     let token_breakdown = if !priced_entries.is_empty() {
         Some(TokenBreakdown::PerModel)
@@ -1075,6 +1147,18 @@ pub struct Totals {
     /// $0.00 total from a bucket where no turn had a known cost (`0` -> render `"unknown"`).
     #[serde(default)]
     pub cost_known_turns: u64,
+    /// Turns that resumed a session whose previous totals were lost: their cost and tokens are
+    /// unknown, so the cost of a bucket that holds one is incomplete.
+    #[serde(default)]
+    pub session_baseline_unknown_turns: u64,
+    /// Turns whose cost includes the spend of an earlier, interrupted turn of their session
+    /// (which may have belonged to another run).
+    #[serde(default)]
+    pub includes_interrupted_turns: u64,
+    /// Turns that resumed a session and were answered under another one: their cost is an
+    /// estimate from their tokens.
+    #[serde(default)]
+    pub session_changed_turns: u64,
     /// Those models' ids (sorted, at most 32), so the table can be filled in.
     #[serde(default)]
     pub unpriced_models: Vec<String>,
@@ -1120,6 +1204,16 @@ impl Totals {
         }
         if r.has_incomplete_pricing() {
             self.incomplete_pricing_turns += 1;
+        }
+        let noted = |note: &str| r.cost_notes.iter().any(|n| n == note);
+        if noted(cost_note::SESSION_BASELINE_UNKNOWN) {
+            self.session_baseline_unknown_turns += 1;
+        }
+        if noted(cost_note::INCLUDES_INTERRUPTED_TURN) {
+            self.includes_interrupted_turns += 1;
+        }
+        if noted(cost_note::SESSION_CHANGED) {
+            self.session_changed_turns += 1;
         }
         if r.cost_notes.iter().any(|n| n == cost_note::PRICE_UNKNOWN) {
             self.price_unknown_turns += 1;
@@ -1192,6 +1286,13 @@ impl Totals {
         }
         if first_for_model_in_turn {
             self.turns += 1;
+            let noted = |note: &str| r.cost_notes.iter().any(|n| n == note);
+            if noted(cost_note::INCLUDES_INTERRUPTED_TURN) {
+                self.includes_interrupted_turns += 1;
+            }
+            if noted(cost_note::SESSION_CHANGED) {
+                self.session_changed_turns += 1;
+            }
         }
         if first_known_cost_for_model_in_turn {
             self.cost_known_turns += 1;
@@ -1206,6 +1307,17 @@ impl Totals {
                 }
             }
             CostSource::ModelPriced => {
+                if first_for_model_in_turn {
+                    match r.cost_basis {
+                        CostBasis::ListPrice => self.list_price_turns += 1,
+                        CostBasis::Estimated => self.estimated_turns += 1,
+                        CostBasis::NotReported => self.not_reported_turns += 1,
+                    }
+                }
+            }
+            // A resumed Claude turn's token shares carry no cost of their own: the cost is the
+            // provider-reported share on the turn, so they are not unpriced models.
+            CostSource::Unpriced if r.trace.cost_source == Some(CostSource::ProviderReported) => {
                 if first_for_model_in_turn {
                     match r.cost_basis {
                         CostBasis::ListPrice => self.list_price_turns += 1,
@@ -1382,6 +1494,7 @@ mod tests {
             duration_ms: Some(1_000),
             provider_reported_cost_micros: None,
             single_request: false,
+            session_totals: SessionTotals::TurnOwn,
         }
     }
 

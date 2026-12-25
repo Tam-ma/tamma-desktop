@@ -177,6 +177,7 @@ fn turn_outcome(model: &str, output: Value) -> TurnOutcome {
         model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
+        session_report: None,
         single_request: false,
         tool_activity: false,
     }

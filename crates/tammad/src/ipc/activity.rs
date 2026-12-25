@@ -3024,6 +3024,7 @@ mod tests {
                 duration_ms: Some(10),
                 provider_reported_cost_micros: None,
                 single_request: true,
+                session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
             },
         ))
     }

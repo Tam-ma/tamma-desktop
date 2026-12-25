@@ -2530,6 +2530,7 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                     model_usage: Vec::new(),
                     usage_reported: None,
                     usage_from_session_log: false,
+                    session_report: None,
                     single_request: false,
                     tool_activity: false,
                 });
@@ -2557,6 +2558,7 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                     model_usage: Vec::new(),
                     usage_reported: None,
                     usage_from_session_log: false,
+                    session_report: None,
                     single_request: false,
                     tool_activity: false,
                 });
@@ -2724,6 +2726,7 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                 model_usage: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
+                session_report: None,
                 single_request: false,
                 tool_activity: false,
             })

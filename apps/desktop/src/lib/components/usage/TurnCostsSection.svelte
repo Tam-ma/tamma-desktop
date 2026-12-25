@@ -10,8 +10,8 @@
   import type { MessageKey } from "../../i18n/catalog.en";
   import { daemon } from "../../stores/daemon.svelte";
   import { usage } from "../../stores/usage.svelte";
-  import { fmtCost, fmtTokens } from "../../usage/model";
-  import { reportedTokens, roleLabel, type TotalsDimension, type TotalsResult, type TurnTotals } from "../../usage/turn-costs";
+  import { fmtTokens } from "../../usage/model";
+  import { fmtTotalsCost, reportedTokens, roleLabel, type TotalsDimension, type TotalsResult, type TurnTotals } from "../../usage/turn-costs";
 
   let { since = null }: { since?: number | null } = $props();
 
@@ -61,17 +61,6 @@
     return key;
   }
   const unreported = (r: TurnTotals) => r.inputNotReported + r.outputNotReported;
-  const isAllUnpriced = (r: TurnTotals) => r.turns > 0 && r.costKnownTurns === 0;
-  const fmtTurnCost = (r: TurnTotals, withEstTilde: boolean) => {
-    const hasUnknownTurn = r.turns > 0 && r.costKnownTurns < r.turns;
-    const incomplete = r.incompletePricingTurns > 0 || r.priceUnknownTurns > 0 || hasUnknownTurn;
-    const base = fmtCost(r.costUsd, {
-      hasKnownCost: !isAllUnpriced(r),
-      incompletePricing: incomplete,
-      hasRecords: r.turns > 0,
-    });
-    return withEstTilde && !incomplete && !isAllUnpriced(r) && r.estimatedTurns > 0 ? `${base} ~` : base;
-  };
 </script>
 
 <section class="rounded-xl border border-line bg-surface-2" aria-label={i18n.t("turnCosts.title")} data-testid="turn-costs">
@@ -79,7 +68,7 @@
     <h3 class="text-[13px] font-semibold">{i18n.t("turnCosts.title")}</h3>
     {#if result}
       <span class="text-2xs text-faint tabular-nums" data-testid="turn-costs-total">
-        {fmtTokens(reportedTokens(result.total))} · {fmtTurnCost(result.total, false)}
+        {fmtTokens(reportedTokens(result.total))} · {fmtTotalsCost(result.total, false)}
       </span>
     {/if}
   </div>
@@ -120,12 +109,21 @@
               <td class="px-2 py-1.5 text-right tabular-nums">{r.turns.toLocaleString()}</td>
               <td class="px-2 py-1.5 text-right tabular-nums">{fmtTokens(reportedTokens(r))}</td>
               <td class="px-2 py-1.5 text-right tabular-nums">{unreported(r) ? unreported(r).toLocaleString() : "—"}</td>
-              <td class="px-3 py-1.5 text-right tabular-nums">{fmtTurnCost(r, true)}</td>
+              <td class="px-3 py-1.5 text-right tabular-nums">{fmtTotalsCost(r, true)}</td>
             </tr>
           {/each}
         </tbody>
       </table>
     </div>
+    {#if result.total.sessionBaselineUnknownTurns > 0}
+      <p class="px-3 pt-1 text-2xs text-warn" data-testid="turn-costs-session-unknown">{i18n.t("runCost.sessionUnknown")}</p>
+    {/if}
+    {#if result.total.includesInterruptedTurns > 0}
+      <p class="px-3 pt-1 text-2xs text-faint" data-testid="turn-costs-includes-interrupted">{i18n.t("runCost.includesInterrupted")}</p>
+    {/if}
+    {#if result.total.sessionChangedTurns > 0}
+      <p class="px-3 pt-1 text-2xs text-faint" data-testid="turn-costs-session-changed">{i18n.t("runCost.sessionChanged")}</p>
+    {/if}
     {#if result.total.unpricedModels.length > 0}
       <p class="px-3 pt-1 text-2xs text-warn" data-testid="turn-costs-unpriced">{i18n.t("turnCosts.unpriced", { models: result.total.unpricedModels.join(", ") })}</p>
     {/if}

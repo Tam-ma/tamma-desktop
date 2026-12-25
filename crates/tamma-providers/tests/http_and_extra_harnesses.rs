@@ -3020,6 +3020,7 @@ fn opencode_and_pi_do_not_promote_one_priced_step_when_another_step_lacks_cost()
             duration_ms: Some(1_000),
             provider_reported_cost_micros: oc_out.reported_cost_micros,
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     // $0.10 (100_000) reported Sonnet + $0.005 (5_000) Haiku + $0.0015 (1_500) unpriced Sonnet step = 106_500.
@@ -3077,6 +3078,7 @@ fn opencode_and_pi_do_not_promote_one_priced_step_when_another_step_lacks_cost()
             duration_ms: Some(1_000),
             provider_reported_cost_micros: pi_out.reported_cost_micros,
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     // Keeps $0.10 reported primary and marks turn incomplete for the unpriced helper.
@@ -3170,6 +3172,7 @@ fn http_tool_loop_preserves_round_charge_and_prices_uncovered_round() {
             duration_ms: Some(1_000),
             provider_reported_cost_micros: out.reported_cost_micros,
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     // Round 1 ($0.10 reported) + Round 2 ($0.015 from 1,000 Sonnet output tokens) = $0.115.
@@ -3263,6 +3266,7 @@ fn opencode_and_pi_preserve_modelless_reported_cost_under_unknown() {
             duration_ms: Some(1_000),
             provider_reported_cost_micros: oc_out.reported_cost_micros,
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     // $0.10 under `"unknown"` (`ProviderReported`) + $0.005 Haiku (`ModelPriced`) = $0.105.
@@ -3327,6 +3331,7 @@ fn opencode_and_pi_preserve_modelless_reported_cost_under_unknown() {
             duration_ms: Some(1_000),
             provider_reported_cost_micros: pi_out.reported_cost_micros,
             single_request: false,
+            session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
         },
     );
     assert_eq!(pi_rec.equivalent_cost_micros, Some(105_000));
@@ -3434,6 +3439,7 @@ fn opencode_modelless_second_message_does_not_inherit_first_message_model() {
                 duration_ms: Some(1_000),
                 provider_reported_cost_micros: out.reported_cost_micros,
                 single_request: false,
+                session_totals: tamma_providers::turn_usage::SessionTotals::TurnOwn,
             },
         );
         let unk = rec

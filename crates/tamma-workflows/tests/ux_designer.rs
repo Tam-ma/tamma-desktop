@@ -587,6 +587,7 @@ fn scripted_turn(output: String) -> TurnOutcome {
         model_usage: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,
+        session_report: None,
         single_request: true,
         tool_activity: false,
     }

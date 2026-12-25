@@ -1708,6 +1708,7 @@ async fn stream_turn(
             model_usage: Vec::new(),
             usage_reported: acc.reported.any().then_some(acc.reported),
             usage_from_session_log: false,
+            session_report: None,
             single_request: true,
             tool_activity: false,
         });
@@ -1779,6 +1780,7 @@ async fn stream_turn(
         model_usage: Vec::new(),
         usage_reported: Some(acc.reported),
         usage_from_session_log: false,
+        session_report: None,
         // One HTTP completion; the tool loop counts its own.
         single_request: true,
         tool_activity: false,
@@ -2110,6 +2112,7 @@ impl HttpApiDriver {
                 model_usage: mu,
                 usage_reported: reported.any().then_some(reported),
                 usage_from_session_log: false,
+                session_report: None,
                 single_request: false,
                 tool_activity,
             })

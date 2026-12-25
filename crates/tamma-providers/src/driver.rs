@@ -1137,6 +1137,22 @@ pub fn reconcile_model_usage(base: &mut Vec<ModelTokenUsage>, overlay: &[ModelTo
     *base = out;
 }
 
+/// A session's running totals as its tool last reported them (see
+/// [`TurnOutcome::session_report`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReport {
+    /// The session's total cost so far (micro-USD), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<i64>,
+    /// Each model's tokens and cost so far, one entry per model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelTokenUsage>,
+    /// How many results of the turn reported totals (several when a steer queued during the
+    /// turn ran as a follow-up in the same process).
+    #[serde(default)]
+    pub results: u32,
+}
+
 /// A completed turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnOutcome {
@@ -1183,6 +1199,12 @@ pub struct TurnOutcome {
     /// Where the counts came from when not the turn itself (e.g. the tool's session log).
     #[serde(default)]
     pub usage_from_session_log: bool,
+    /// What the session as a whole had reported by the end of the turn, for a tool whose
+    /// numbers span the session (Claude: the last `result`'s `total_cost_usd` and raw
+    /// `modelUsage`, which are cumulative across a process's results and a resumed session's
+    /// turns). Kept apart from the per-turn `model_usage`, which sums several results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_report: Option<SessionReport>,
     /// The turn was exactly one model request (its prompt size is known per request).
     #[serde(default)]
     pub single_request: bool,
@@ -3180,6 +3202,7 @@ mod streaming_tests {
                 model_usage: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
+                session_report: None,
                 single_request: false,
                 tool_activity: false,
             })

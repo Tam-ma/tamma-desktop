@@ -1770,6 +1770,7 @@ fn drive(
                     model_usage: fin.model_usage,
                     usage_reported: fin.usage_reported,
                     usage_from_session_log: false,
+                    session_report: None,
                     single_request: false,
                     tool_activity: false,
                 });
@@ -1935,6 +1936,7 @@ fn drive(
                 model_usage: fin.model_usage,
                 usage_reported: fin.usage_reported,
                 usage_from_session_log: false,
+                session_report: None,
                 single_request: false,
                 tool_activity: false,
             })
