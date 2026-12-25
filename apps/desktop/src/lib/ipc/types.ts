@@ -718,7 +718,13 @@ export interface LawhDecision {
   /** A test command card whose commands could not be loaded (after retries): the person may retry or type one. */
   testCommandLoadFailed?: boolean;
   /** A clarification task's open questions, each answered in its own field. */
-  questions?: { id: string; text: string; impact: string | null }[];
+  questions?: {
+    id: string;
+    text: string;
+    impact: string | null;
+    /** Behaviour nobody decided: what was built, the other reading, and a case they differ in. */
+    readings?: { built: string; other: string; when: string; builtResult: string; otherResult: string; avoided: string[] };
+  }[];
 }
 
 // -- Policy (D6-2) -------------------------------------------------------------

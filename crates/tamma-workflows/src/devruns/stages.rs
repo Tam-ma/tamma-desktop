@@ -648,9 +648,9 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         "the stage's document as markdown (kept on this computer)"
     };
     let gaps = if kind == Kind::Coding && coding::writes_tests(stage) {
-        "\"avoided\": [\"a known behaviour a test's data or setup stays clear of, and which tests avoid it\"] (`[]` when there is none), \"tests_not_written\": [\"a planned test that is still missing, by name, and why\"] (`[]` when all are written), "
+        format!("\"avoided\": [\"a known behaviour a test's data or setup stays clear of, and which tests avoid it\"] (`[]` when there is none), \"tests_not_written\": [\"a planned test that is still missing, by name, and why\"] (`[]` when all are written), {}", crate::undecided::REPORT_SHAPE)
     } else {
-        ""
+        String::new()
     };
     // A one-session fix has one rule for its notes, in the brief's Report part.
     let notes = if kind == Kind::Coding && stage == coding::SESSION && direct_fix {
@@ -968,6 +968,12 @@ pub fn prompt(
                 fence("tamma-test-gaps", &said)
             ));
         }
+        if let Some(said) = f.undecided.for_turn() {
+            context.push_str(&format!(
+                "\n### Behaviour earlier turns said nobody decided\nCheck each point against the code as it is when you are done. In your reply, `undecided` replaces this list: for a point that still holds give only its id, as {{\"id\": \"b1\"}}, and leave out one the code no longer has. A point the person has answered since is settled: build what they said.\n{}\n",
+                fence("tamma-undecided", &said)
+            ));
+        }
     }
     if let Some(n) = &f.notes {
         context.push_str(&format!(
@@ -1263,7 +1269,13 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
     }
     out.facts.notes = s(&v, "notes").map(|n| n.chars().take(coding::MAX_NOTES_CHARS).collect());
     if kind == Kind::Coding && coding::writes_tests(stage) {
-        out.facts.test_gaps.read(&v, r.status == Status::Succeeded);
+        let finished = r.status == Status::Succeeded;
+        out.facts.test_gaps.read(&v, finished);
+        out.facts.undecided.read(
+            &v,
+            finished,
+            &super::test_gaps::TestGaps::avoided_places(&v),
+        );
     }
     if let Some(doc) = s(&v, "document") {
         out.documents.push((doc_kind(kind, stage), doc));
@@ -2624,6 +2636,44 @@ mod tests {
                     assert!(sourced, "{workflow} {stage} needs {need:?} with no source");
                 }
             }
+        }
+    }
+
+    /// #1267: the turns that write code report the behaviour nobody decided, and the next one is
+    /// given what they said to check. A reply without the field, as older ones are, still works.
+    #[test]
+    fn a_turn_reports_behaviour_nobody_decided_and_the_next_one_checks_it() {
+        let read = |stage: &str, reply: Value, facts: &Facts| {
+            read_reply(Kind::Coding, stage, 0, &reply.to_string(), facts).facts
+        };
+        let none: Facts = serde_json::from_str("{}").unwrap();
+        let said = serde_json::json!({"status": "succeeded", "avoided": ["None", "past dates"], "undecided": [
+            {"undecided": "Meetings in the past", "built": "refused", "other": "accepted",
+             "example": {"when": "yesterday", "built": "error", "other": "saved"}, "avoided": [2]}
+        ]});
+        let first = read(coding::SESSION, said.clone(), &none);
+        assert_eq!(first.undecided.points.len(), 1);
+        assert_eq!(first.undecided.points[0].avoided, ["past dates"]);
+        assert!(read(coding::VERIFY, said, &none).undecided.is_empty());
+        let older = serde_json::json!({"status": "succeeded"});
+        assert_eq!(
+            read(coding::GREEN, older, &first).undecided,
+            first.undecided
+        );
+        for (stage, asked) in [
+            (coding::SESSION, true),
+            (coding::RED, true),
+            (coding::GREEN, true),
+            (coding::VERIFY, false),
+            (coding::SELF_REVIEW, false),
+        ] {
+            let inp = PromptInputs {
+                facts: first.clone(),
+                ..PromptInputs::default()
+            };
+            let text = prompt(Kind::Coding, stage, None, "brief", &inp);
+            assert_eq!(text.contains("\"undecided\": ["), asked, "{stage}");
+            assert_eq!(text.contains("[b1] Meetings in the past"), asked, "{stage}");
         }
     }
 

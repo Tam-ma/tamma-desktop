@@ -542,8 +542,11 @@ fn review_title(output: &AgentOutput) -> String {
 
 fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) -> Result<Value> {
     let not_json_reply = output.body.is_none().then(|| bounded_reply(&output.raw));
+    let mut body = output.body.clone();
+    let undecided = body.as_mut().and_then(crate::undecided::take);
     let stored = json!({
-        "body": output.body,
+        "body": body,
+        "undecided": undecided,
         "raw_len": output.raw.len(),
         "provider": output.provider,
         "account_label": output.account_label,
@@ -2131,6 +2134,11 @@ impl Workflows {
             .then(|| self.take_design_stop(&ctx.workflow_id))
             .flatten();
         let escalated = self.tx(|tx| {
+            // The points of a diff review's reply, also of one sent back for its shape: the
+            // repaired reply need not repeat them.
+            if user_code_review_spec(spec) && !output["undecided"].is_null() {
+                crate::undecided::keep_reply(tx, &run.run_id, &output["undecided"])?;
+            }
             // A stop reply ("the inputs are not enough" / "a person has to decide") is a
             // question for the person, not an invalid document: no repair round.
             if let Some(evidence) = design_stop

@@ -216,6 +216,22 @@ pub(crate) fn facts_of_work(conn: &Connection, work_id: &str) -> Result<Vec<Fact
     Ok(facts)
 }
 
+/// The local facts of the last coding run a work run started, a hand-off's and a Tamma AI
+/// cycle's own included.
+pub(crate) fn last_coding_facts(conn: &Connection, work_id: &str) -> Result<Option<Facts>> {
+    Ok(conn
+        .query_row(
+            "SELECT d.facts FROM dev_run_data d
+             JOIN dev_runs r ON r.run_id = d.run_id
+             WHERE r.work_workflow_id = ?1 AND r.kind = 'coding'
+             ORDER BY r.started_at_ms DESC, r.rowid DESC LIMIT 1",
+            [work_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| facts_from_json(&raw)))
+}
+
 /// The run a work run's stage started for one attempt (`work_stage` names the stage and the
 /// attempt), if it started one: a retry after a crash reuses it instead of starting another.
 pub(crate) fn for_work_stage(
@@ -553,6 +569,9 @@ pub struct Facts {
     /// What the turns say the run's tests leave open, from the earlier runs on this work too.
     #[serde(default, skip_serializing_if = "super::test_gaps::TestGaps::is_empty")]
     pub test_gaps: super::test_gaps::TestGaps,
+    /// The behaviour the turns say nobody decided, from the earlier runs on this work too.
+    #[serde(default, skip_serializing_if = "crate::undecided::Undecided::is_empty")]
+    pub undecided: crate::undecided::Undecided,
     /// What the run's earlier rounds showed: a self-review that sends the fix back starts a new
     /// round, with a `reviewed_revision` and a `regression_proof` of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { DaemonStore } from "./daemon.svelte";
 import { applyStoredEvents } from "./projection";
-import { initialDaemonState } from "./reducer";
+import { initialDaemonState, type Effect } from "./reducer";
 
 // Shepherd review of #836: a command card shows the paths the command acts on. Desktop's own
 // inbox read carries that text in `subject.local_summary` / `subject.local_command`; the task's
@@ -81,4 +81,35 @@ it("projects subject.command and command_truncated from LAWH.DECISION.PUBLISHED 
   const projected = state.decisions.find((x) => x.id === "task-cmd");
   expect(projected?.command).toBe(`${sharedCmd}…`);
   expect(projected?.commandTruncated).toBe(19);
+});
+
+it("reads a delivery approval's undecided behaviour from the inbox as soon as the card is there", () => {
+  const publish = (subject: Record<string, unknown>) => {
+    const effects: Effect[] = [];
+    applyStoredEvents(initialDaemonState(), [
+      {
+        seq: "1",
+        event_id: "e1",
+        type: "LAWH.DECISION.PUBLISHED",
+        schema_version: 1,
+        recorded_at: "2026-12-16T00:00:00Z",
+        correlation_id: "wf-1",
+        tags: [],
+        payload: {
+          decisionId: "task-deliver",
+          projectId: "gridcalc",
+          title: "Deliver the change as it was built?",
+          summary: "One behaviour is not decided.",
+          source: "task",
+          taskKind: "action",
+          workflowId: "wf-1",
+          subject: { kind: "action", id: "s1", action_key: "document-type:review", ...subject },
+          options: [{ id: "accept", label: "Accept", recommended: true, votes: 0 }],
+        },
+      },
+    ], false, effects);
+    return effects.filter((e) => e.type === "tasks.refreshEscalations");
+  };
+  expect(publish({ undecided: ["p1"] })).toEqual([{ type: "tasks.refreshEscalations", workflowIds: ["wf-1"] }]);
+  expect(publish({})).toEqual([]);
 });

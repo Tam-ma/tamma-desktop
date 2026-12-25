@@ -42,6 +42,7 @@
   import TamStamp from "../primitives/TamStamp.svelte";
   import RunCostLine from "./RunCostLine.svelte";
   import RunTimingPanel from "./RunTimingPanel.svelte";
+  import UndecidedPoints from "../review/UndecidedPoints.svelte";
   import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
 
   let {
@@ -257,6 +258,7 @@
         </p>
       {/if}
 
+      <UndecidedPoints workflowId={completion.workflowId} />
       <RunCostLine runId={completion.workflowId} />
       <RunTimingPanel runId={completion.workflowId} />
 

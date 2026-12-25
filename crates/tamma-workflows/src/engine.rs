@@ -6197,6 +6197,8 @@ impl Workflows {
                         {
                             ctx.add_input(InputKind::StageResult, &format!("{src}:{head}"), text);
                         }
+                        let round = output["review_round"].as_u64().unwrap_or(0);
+                        ctx.brief_extra.push(self.undecided_brief(wf, round)?);
                         if let Some(text) = re_review_history(output) {
                             let id = output["pending_review_id"]
                                 .as_str()
@@ -6721,6 +6723,9 @@ impl Workflows {
         // never ends on the reviewer's word alone.
         let review_budget_from = wf.outputs[src]["review_budget_from"].as_u64().unwrap_or(0);
         let review_rounds = round.saturating_sub(review_budget_from);
+        // What the review says of behaviour nobody decided is kept whatever its verdict is.
+        let review_run = crate::lifecycle::run_id(&wf.workflow_id, run_stage_id, wf.generation);
+        self.undecided_reviewed(wf, &wf.outputs[src], &review_run, round)?;
         // The review result fork (#204) first, while fix rounds remain: fix (another round),
         // decline (go on: only for a review with no blocking issue), or ask a person. Its rule
         // is the deterministic one (changes are needed unless the review approves with no
@@ -6997,13 +7002,26 @@ impl Workflows {
                     }
                 }
             } else {
-                return Ok(Step::Done {
-                    capture: None,
-                    output: settled_accept.map(
-                        |settlement| json!({"settled_reviews": {document_id.clone(): settlement}}),
-                    ),
-                    document_id: Some(document_id),
-                });
+                // The review passed: before anything is delivered, the person decides the
+                // behaviour nobody decided. Another reading is a fix round of its own.
+                match self.undecided_hold(wf, stage_id, round)? {
+                    crate::undecided::Asked::Wait(step) => return Ok(step),
+                    crate::undecided::Asked::Go => {
+                        return Ok(Step::Done {
+                            capture: None,
+                            output: settled_accept.map(
+                                |settlement| json!({"settled_reviews": {document_id.clone(): settlement}}),
+                            ),
+                            document_id: Some(document_id),
+                        });
+                    }
+                    crate::undecided::Asked::Change(chosen) => {
+                        review = chosen;
+                        next_settle_rounds = Some(0);
+                        next_budget_from = Some(round + 1);
+                        sendback_reason = crate::devruns::coding::SENDBACK_PERSON_REVISION;
+                    }
+                }
             }
         }
         let index = wf
@@ -9813,12 +9831,90 @@ impl Workflows {
             }
             obj
         });
-        let gate = self.action_gate_inner(
+        self.wait_cloud_answer(
             wf,
             &stage_id,
             action,
+            level,
             title,
             summary.map(|card| card.shared),
+            subject,
+            force_human,
+            cancelled,
+        )
+    }
+
+    /// Asks the person whether to deliver a reviewed change that still holds behaviour nobody
+    /// decided ([`Self::undecided_delivery`]), whatever the dial says. Only the person answers
+    /// it ([`crate::undecided::check_answer`]); with no person to ask, nothing is delivered. A
+    /// yes keeps every point as it was built.
+    pub fn ask_undecided_delivery(
+        &self,
+        wf: &WorkflowRow,
+        open: &crate::undecided::OpenDelivery,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        if wf.params.get("person").and_then(Value::as_bool) == Some(false) {
+            return Ok(false);
+        }
+        let running = self.read(|c| {
+            let current = load_workflow(c, &wf.workflow_id)?;
+            Ok(current.status == "running" && current.generation == wf.generation)
+        })?;
+        if cancelled() || !running {
+            return Ok(false);
+        }
+        let action = "document-type:review";
+        let stage_id = new_id();
+        let subject = json!({
+            "kind": "action",
+            "id": stage_id,
+            "action_key": action,
+            crate::undecided::GATE: open.ids,
+            crate::tasks::LOCAL_SUMMARY: open.local,
+        });
+        let answer = self.wait_cloud_answer(
+            wf,
+            &stage_id,
+            action,
+            None,
+            &open.title,
+            Some(&open.shared),
+            Some(subject),
+            true,
+            cancelled,
+        )?;
+        if !answer.allows() {
+            return Ok(false);
+        }
+        self.undecided_delivered(wf, &open.ids)?;
+        Ok(true)
+    }
+
+    /// Opens a cloud step's approval, when its action needs one, and waits for the answer.
+    #[allow(clippy::too_many_arguments)]
+    fn wait_cloud_answer(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action: &str,
+        level: Option<u8>,
+        title: &str,
+        summary: Option<&str>,
+        subject: Option<Value>,
+        force_human: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CloudAnswer> {
+        let decide = |c: &Connection| match level {
+            None => crate::policy::decide(c, action),
+            Some(level) => crate::policy::decide_at_level(c, action, level),
+        };
+        let gate = self.action_gate_inner(
+            wf,
+            stage_id,
+            action,
+            title,
+            summary,
             subject,
             force_human,
             None,
@@ -14187,9 +14283,10 @@ impl Workflows {
             let unchecked = merge
                 .then(|| crate::visual_verify::unfinished_note(wf))
                 .flatten();
-            let gaps = implement
-                .filter(|_| merge)
-                .and_then(|o| self.stage_test_gaps(o).for_card());
+            let gaps = implement.filter(|_| merge).and_then(|o| {
+                let asked = self.undecided_asked_lines(&wf.workflow_id);
+                self.stage_test_gaps(o).without_avoided(&asked).for_card()
+            });
             let opening = match &unchecked {
                 Some(note) => format!("{MERGE_SUMMARY} {note}"),
                 None => MERGE_SUMMARY.to_owned(),

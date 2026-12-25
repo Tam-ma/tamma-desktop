@@ -3641,6 +3641,8 @@ impl State {
         }
         if writes_tests(&self.stage) {
             r.push_str(TEST_GAPS_RULE);
+            r.push(' ');
+            r.push_str(crate::undecided::REPORT_RULE);
         }
         if r.is_empty() {
             return r;
