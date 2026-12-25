@@ -32,7 +32,8 @@ those words, so its answer settles it. Runs on Tamma AI keep the server's own li
   question. The id was right, but the point was a recommendation, which is asked anyway, so the
   rule would have settled nothing. One link in 12 calls does not show that it is safe.
 - Telling the assessment that an answered question is settled did more: it stopped repeating
-  answered questions, which three of the four points in the original 0.1.70 run did.
+  answered questions, which three of the four points in the original 0.1.70 run did. The prompt had
+  the removed rule's text in it then, and was not measured again without it.
 - A step that gains from a link should not be the only one to vouch for it. The writer ends its
   own send-back by linking.
 - A severity is not an answer. The first version of this change let a low rating stand in for the
