@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use tamma_brain_client::driver::is_wire_id;
 use tamma_brain_client::protocol::{
     ActiveRun as WireActiveRun, ActiveRunsRequest, ActiveWait, AnsweredBy, AwaitHumanDirective,
     Decision, DocumentKind, DocumentSummary, ErrorCode, HumanWaitKind, NextStepRequest,
@@ -395,6 +396,66 @@ pub(crate) fn wire_answered_by(by: Option<&str>) -> AnsweredBy {
     }
 }
 
+/// An id or code as the log may show it: anything that is not one is only said to be invalid.
+fn logged(value: Option<&str>) -> &str {
+    match value {
+        None => "none",
+        Some(v) if is_wire_id(v) => v,
+        Some(_) => "invalid",
+    }
+}
+
+/// Records what an `ask` step's receipt says as it is sent: ids and codes only.
+fn log_ask(run_id: &str, req: &NextStepRequest) {
+    let Some(r) = &req.receipt.requirements else {
+        return;
+    };
+    let ids: Vec<&str> = r
+        .questions
+        .iter()
+        .flatten()
+        .map(|q| logged(q.id.as_deref()))
+        .collect();
+    tracing::info!(
+        run_id = logged(Some(run_id)),
+        step_seq = req.step_seq,
+        question_ids = %ids.join(","),
+        settled_by = match r.settled_by {
+            Some(SettledBy::Answers) => stages::SETTLED_BY_ANSWERS,
+            Some(SettledBy::LeftToTamma) => stages::SETTLED_LEFT_TO_TAMMA,
+            None => "none",
+        },
+        "requirements ask receipt sent"
+    );
+}
+
+/// Records the approval wait the server answered with: ids and codes only.
+fn log_approval(run_id: &str, decision: &Decision) {
+    let Decision::AwaitHuman(w) = decision else {
+        return;
+    };
+    if w.kind != HumanWaitKind::PlanDecision {
+        return;
+    }
+    tracing::info!(
+        run_id = logged(Some(run_id)),
+        wait_id = logged(Some(&w.wait_id)),
+        assumed = match w.assumed {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "none",
+        },
+        assumption_reason = logged(w.assumption_reason.as_deref()),
+        "requirements approval wait received"
+    );
+}
+
+/// [`advance`] for an answer that may bring the approval wait.
+fn arrived(run_id: &str, r: NextStepResponse) -> Advance {
+    log_approval(run_id, &r.decision);
+    advance(r)
+}
+
 fn advance(r: NextStepResponse) -> Advance {
     Advance {
         token: r.run_token,
@@ -450,6 +511,7 @@ impl RequirementsBackend for BrainRequirements {
 
     fn next_step(
         &self,
+        run_id: &str,
         token: &str,
         step_seq: u32,
         stage_id: &str,
@@ -462,8 +524,11 @@ impl RequirementsBackend for BrainRequirements {
             stage_id: stage_id.to_owned(),
             receipt: wire_receipt(receipt),
         };
+        if stage_id == tamma_workflows::requirements::policy::ASK {
+            log_ask(run_id, &req);
+        }
         match self.block(self.service.requirements_next_step(&req)) {
-            Ok(r) => Ok(advance(r)),
+            Ok(r) => Ok(arrived(run_id, r)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
                 token: token.to_owned(),
                 decision: ReqDecision::Halt {
@@ -491,7 +556,7 @@ impl RequirementsBackend for BrainRequirements {
             self.service
                 .requirements_respond(run_id, token, wait_id, choice, by),
         ) {
-            Ok(r) => Ok(advance(r)),
+            Ok(r) => Ok(arrived(run_id, r)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
                 token: token.to_owned(),
                 decision: ReqDecision::Halt {
@@ -505,9 +570,9 @@ impl RequirementsBackend for BrainRequirements {
         }
     }
 
-    fn resume(&self, token: &str) -> Result<Advance> {
+    fn resume(&self, run_id: &str, token: &str) -> Result<Advance> {
         self.block(self.service.requirements_resume(token))
-            .map(advance)
+            .map(|r| arrived(run_id, r))
             .map_err(remote_error)
     }
 
@@ -572,7 +637,7 @@ impl RequirementsBackend for BrainRequirements {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn a_server_error_keeps_its_code_and_never_its_text() {
@@ -638,6 +703,97 @@ mod tests {
             let v = serde_json::to_value(wire_receipt(&r)).unwrap();
             assert_eq!(v["requirements"], sent, "{word:?}");
         }
+    }
+
+    /// What a real run is checked by: the ids and codes sent and received, and no text. A
+    /// value that is not an id (a question's words where its id belongs) is never shown.
+    #[test]
+    fn the_log_records_asks_and_approval_waits_without_their_text() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        // The app's own writer: what it redacts is as it is in the log file.
+        let to = crate::logging::RedactingMakeWriter::new(
+            buf.clone(),
+            tamma_core::redact::DEFAULT_LOG_BUDGET,
+        );
+        const RUN: &str = "0192f0c1-7b6e-7c3a-9d1e-5a4b3c2d1e0f";
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(to)
+            .finish();
+        let question = |id: &str| ReqQuestion {
+            id: id.into(),
+            text: "Are past meetings excluded?".into(),
+            options: vec!["Yes, hide them".into()],
+        };
+        let ask = |questions, word: Option<&str>| NextStepRequest {
+            run_token: "secret-token".into(),
+            step_seq: 5,
+            stage_id: "ask".into(),
+            receipt: wire_receipt(&ReqReceipt {
+                questions,
+                settled_by: word.map(str::to_owned),
+                ..ReqReceipt::succeeded()
+            }),
+        };
+        let wait = |id: &str, assumed: Value, reason: Value| -> Decision {
+            serde_json::from_value(json!({"kind": "await_human", "body": {
+                "wait_id": id, "step_seq": 6, "stage_id": "approve", "kind": "plan_decision",
+                "question": "Approve hiding the past meetings?",
+                "options": [{"id": "approve", "label": "Approve the list"}],
+                "assumed": assumed, "assumption_reason": reason, "expires_at_ms": 0}}))
+            .unwrap()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            log_ask(RUN, &ask(vec![question("r1q1"), question("r1q2")], None));
+            log_ask(RUN, &ask(vec![], Some("answers")));
+            log_ask(
+                RUN,
+                &ask(vec![question("Are past meetings excluded?")], None),
+            );
+            log_approval(RUN, &wait("w1", json!(true), json!("left_to_tamma")));
+            log_approval(
+                RUN,
+                &wait("w2", json!(null), json!("The past meetings stay")),
+            );
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        for private in ["past", "hide", "Approve", "secret-token"] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["fields"].clone())
+            .collect();
+        let ask = |ids: &str, by: &str| {
+            json!({"message": "requirements ask receipt sent", "run_id": RUN, "step_seq": 5,
+                "question_ids": ids, "settled_by": by})
+        };
+        let wait = |id: &str, assumed: &str, reason: &str| {
+            json!({"message": "requirements approval wait received", "run_id": RUN,
+                "wait_id": id, "assumed": assumed, "assumption_reason": reason})
+        };
+        assert_eq!(
+            lines,
+            [
+                ask("r1q1,r1q2", "none"),
+                ask("", "answers"),
+                ask("invalid", "none"),
+                wait("w1", "true", "left_to_tamma"),
+                wait("w2", "none", "invalid"),
+            ]
+        );
     }
 
     /// The backend follows the gateway's latest reply.

@@ -383,7 +383,7 @@ fn asking_for_changes_invalidates_the_old_requirements_approval() {
         ..ReqReceipt::succeeded()
     };
     let draft = backend
-        .next_step(&initial, 1, policy::ASSESS, &proceed, 0)
+        .next_step("run", &initial, 1, policy::ASSESS, &proceed, 0)
         .unwrap();
     let document = |byte: &str| DocRef {
         sha256: byte.repeat(64),
@@ -394,7 +394,14 @@ fn asking_for_changes_invalidates_the_old_requirements_approval() {
         ..ReqReceipt::succeeded()
     };
     let first = backend
-        .next_step(&draft.token, 2, policy::WRITE, &write(document("a")), 0)
+        .next_step(
+            "run",
+            &draft.token,
+            2,
+            policy::WRITE,
+            &write(document("a")),
+            0,
+        )
         .unwrap();
     let ReqDecision::Await(first_wait) = first.decision else {
         panic!("missing first approval")
@@ -411,6 +418,7 @@ fn asking_for_changes_invalidates_the_old_requirements_approval() {
         .unwrap();
     let reassess = backend
         .next_step(
+            "run",
             &change.token,
             3,
             policy::INCORPORATE,
@@ -419,10 +427,17 @@ fn asking_for_changes_invalidates_the_old_requirements_approval() {
         )
         .unwrap();
     let rewrite = backend
-        .next_step(&reassess.token, 4, policy::ASSESS, &proceed, 0)
+        .next_step("run", &reassess.token, 4, policy::ASSESS, &proceed, 0)
         .unwrap();
     let second = backend
-        .next_step(&rewrite.token, 5, policy::WRITE, &write(document("b")), 0)
+        .next_step(
+            "run",
+            &rewrite.token,
+            5,
+            policy::WRITE,
+            &write(document("b")),
+            0,
+        )
         .unwrap();
     let ReqDecision::Await(second_wait) = &second.decision else {
         panic!("missing second approval")

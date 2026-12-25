@@ -294,8 +294,10 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     /// `local` or `brain`.
     fn engine(&self) -> &'static str;
     fn start(&self, run_id: &str, ctx: &RunContext, now_ms: i64) -> Result<Advance>;
+    /// `run_id` names the run in the log only.
     fn next_step(
         &self,
+        run_id: &str,
         token: &str,
         step_seq: u32,
         stage_id: &str,
@@ -318,7 +320,7 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     }
     /// Where the run of a step whose answer was lost is now, by the step's own token (the Brain
     /// backend only). A run that has ended answers with its ending.
-    fn resume(&self, _token: &str) -> Result<Advance> {
+    fn resume(&self, _run_id: &str, _token: &str) -> Result<Advance> {
         Err(crate::WorkflowError::internal(
             "this engine keeps no answers to ask for again",
         ))
@@ -372,6 +374,7 @@ impl RequirementsBackend for LocalBackend {
 
     fn next_step(
         &self,
+        _run_id: &str,
         token: &str,
         step_seq: u32,
         stage_id: &str,

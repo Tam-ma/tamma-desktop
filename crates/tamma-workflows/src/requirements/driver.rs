@@ -1517,7 +1517,8 @@ impl Workflows {
                         },
                     };
                     receipt_status = Some(receipt.status);
-                    backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
+                    let of = row.remote_run_id.as_deref().unwrap_or(&row.run_id);
+                    backend.next_step(of, &token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {
                     let wait_id = row.wait.as_ref().map(|w| w.wait_id.as_str());
@@ -1638,7 +1639,7 @@ impl Workflows {
             }
             // An ending is the run's answer. Anything else only says that the run went on.
             let token = row.bookmark_token.clone().unwrap_or_default();
-            match backend.resume(&token) {
+            match backend.resume(row.remote_run_id.as_deref().unwrap_or(run_id), &token) {
                 Ok(ended) if ended.decision.is_terminal() => {
                     self.requirements_apply(run_id, ended)?;
                     return Ok(SettledByTrouble::Again);

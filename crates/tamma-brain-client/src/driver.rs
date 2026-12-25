@@ -1035,7 +1035,7 @@ type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const DEFAULT_EVENT_POLL: Duration = Duration::from_secs(15);
 
 /// Wire ids (`wait_id`, option ids, stage ids, codes): 1-128 of `A-Z a-z 0-9 - _ . :`.
-pub(crate) fn is_wire_id(s: &str) -> bool {
+pub fn is_wire_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= limits::MAX_ID_CHARS
         && s.bytes()

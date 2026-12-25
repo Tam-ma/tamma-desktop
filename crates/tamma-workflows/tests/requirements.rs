@@ -339,7 +339,7 @@ impl RequirementsBackend for FakeBrain {
         self.settles_ask.load(Ordering::SeqCst) && !self.header_off.load(Ordering::SeqCst)
     }
 
-    fn resume(&self, token: &str) -> Result<Advance> {
+    fn resume(&self, _run_id: &str, token: &str) -> Result<Advance> {
         self.record(json!({"resume": token}))?;
         let state = self.state(token);
         if state.is_terminal() {
@@ -350,6 +350,7 @@ impl RequirementsBackend for FakeBrain {
 
     fn next_step(
         &self,
+        _run_id: &str,
         token: &str,
         step_seq: u32,
         stage_id: &str,
@@ -5544,13 +5545,14 @@ fn expired_remote_requirements_persists_local_engine_on_reopen() {
         }
         fn next_step(
             &self,
+            run_id: &str,
             t: &str,
             seq: u32,
             s: &str,
             r: &tamma_workflows::requirements::ReqReceipt,
             n: i64,
         ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.next_step(t, seq, s, r, n)
+            self.0.next_step(run_id, t, seq, s, r, n)
         }
         fn cancel(
             &self,
@@ -8277,13 +8279,15 @@ fn workflow_not_available_halts_requirements_without_local_fallback_or_retry() {
         }
         fn next_step(
             &self,
+            run_id: &str,
             token: &str,
             step_seq: u32,
             stage_id: &str,
             receipt: &ReqReceipt,
             now: i64,
         ) -> Result<Advance> {
-            self.fake.next_step(token, step_seq, stage_id, receipt, now)
+            self.fake
+                .next_step(run_id, token, step_seq, stage_id, receipt, now)
         }
         fn respond(
             &self,
