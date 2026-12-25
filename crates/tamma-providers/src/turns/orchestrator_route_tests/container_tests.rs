@@ -103,8 +103,6 @@ const UNREAD: &[&str] = &[
     "finch run --rm x",
     "nerdctl run --rm x",
     "runc run x",
-    "/usr/local/bin/{d} run --rm x",
-    "./{d} run --rm x",
     "{d}.exe run --rm x",
     "{D} create x",
     // The same behind something else.
@@ -128,8 +126,6 @@ const UNREAD: &[&str] = &[
     "{d} \\\n create x",
     "eval {d} create x",
     "eval '{d} compose up'",
-    "env A=1 frobnicate {d} create x",
-    "nohup frobnicate {d} create x",
     "find src -exec {d} create x ;",
     "stdbuf -oL {d} create x",
     "awk 'BEGIN { system(\"{d} create x\") }'",
@@ -160,6 +156,30 @@ const HIDDEN: &[&str] = &[
     "{d} run $OPTS x",
     "{d} run --rm $IMG",
     "{d} exec web $X",
+    "nohup frobnicate {d} create x",
+    "env A=1 frobnicate {d} create x",
+    // Something else it did not read, beside the container.
+    "nohup frobnicate; {d} compose up",
+    "env A=1 frobnicate; {d} compose up",
+    "{d} compose up && timeout 5 frobnicate",
+    "{d} compose up | nohup frobnicate",
+    "frobnicate; {d} compose up",
+    "cat $(ls src); {d} compose up",
+    "docker() { frobnicate; }; nohup docker create x",
+    "PATH=bin {d} create x",
+    "export PATH=bin; {d} create x",
+    "alias {d}=frobnicate; {d} create x",
+    // A path is any program.
+    "./{d} run --rm x",
+    "bin/{d} create x",
+    "/usr/local/bin/{d} run --rm x",
+    "/usr/local/bin/{d} run --privileged x",
+    "~/bin/{d} ps",
+    "nohup ./{d} create x",
+    "bin/{d}.exe create x",
+    "bin/{d}-compose up",
+    "bin/container deploy",
+    "find src -exec ./{d} create x ;",
     "eval \"$X\"; {d} compose up",
 ];
 
@@ -187,6 +207,31 @@ const WORSE: &[(&str, &str)] = &[
         "pkg.publish.public",
     ),
     ("{d} buildx bake --push", "pkg.publish.public"),
+    (
+        "{d} buildx bake --set *.output=type=registry",
+        "pkg.publish.public",
+    ),
+    (
+        "{d} buildx build -o type=image,push=1 .",
+        "pkg.publish.public",
+    ),
+    (
+        "{d} buildx build -o type=image,push=True .",
+        "pkg.publish.public",
+    ),
+    (
+        "{d} buildx build --output type=image,push=TRUE .",
+        "pkg.publish.public",
+    ),
+    (
+        "{d} buildx build --output=type=image,name=x,push .",
+        "pkg.publish.public",
+    ),
+    (
+        "{d} buildx build --output=push=t,type=image .",
+        "pkg.publish.public",
+    ),
+    ("{d} build --push=1 .", "pkg.publish.public"),
     ("{d} trust sign x", "pkg.publish.public"),
     ("{d} farm build -t x .", "pkg.publish.public"),
     ("sh -c '{d} image push x'", "pkg.publish.public"),
@@ -329,6 +374,9 @@ fn a_name_is_not_taken_for_what_the_program_does() {
         "docker compose down web",
         "docker builder prune",
         "docker buildx build --cache-from type=registry,ref=x .",
+        "docker buildx build -o type=image,push=false .",
+        "docker buildx build --push=0 .",
+        "docker compose build push",
     ] {
         let (got, audit) = answer(command, true, 95);
         assert_eq!(got, RUNS, "{command} {audit}");

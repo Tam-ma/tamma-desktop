@@ -20,9 +20,10 @@ The card has its own words for both cases.
   loops are taken off there, so a quoted word in `grep docker` is never mistaken for a command.
 - A part's reason `rule` doesn't always mean a matrix rule settled it: a part the reader could not
   take apart (`shell.opaque`) can carry it too. Check the action as well.
-
 - A mark that sets a level has to go on before the highest part decides the call, or the call keeps
   the lower level.
+- A call can hold more than the container. Something else Tamma did not read beside it asks the
+  person at every dial.
 
 ## Keep doing
 - List what is known to be read, and let everything else ask.
