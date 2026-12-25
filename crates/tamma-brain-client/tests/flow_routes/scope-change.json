@@ -1,0 +1,1373 @@
+{
+ "source": "Tam-ma/flows brain/scope-change/1.1.0.json at 4c46dfc0dd2b3d5fc0cba7646f41dbca69e82a4a: tamma:catalogSpec without its texts (brief, acceptance_checks, human_approval_question)",
+ "spec": {
+  "workflow_id": "scope-change",
+  "max_steps": 500,
+  "loops": {
+   "repost": {},
+   "retries": {
+    "max": 2
+   }
+  },
+  "outcomes": {
+   "stopped_by_person": "escalate"
+  },
+  "hashes": [
+   "decision"
+  ],
+  "stages": [
+   {
+    "stage_id": "state_request",
+    "title": "State the scope change",
+    "role": "product_owner",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob",
+     "git_read",
+     "tracker_read",
+     "forge_read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "state_request",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "state_request",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "retry": "retry",
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "gather_repo_facts",
+    "title": "Gather the repository facts",
+    "role": "researcher",
+    "kind": "work",
+    "sub_flow": {
+     "workflow_id": "gather-repo-facts",
+     "version": "1.0.0",
+     "inputs": {
+      "focus": "the modules, interfaces and tests the scope change touches"
+     },
+     "reads_stages": [
+      "state_request"
+     ]
+    },
+    "routes": {
+     "completed": "next",
+     "escalated": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "gather_repo_facts",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "gather_repo_facts",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "halted": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "gather_repo_facts",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "gather_repo_facts",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "gather_repo_facts",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "gather_repo_facts",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "depth_limit": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "assess_design",
+    "title": "Assess the design impact",
+    "role": "architect",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob",
+     "git_read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "gather_repo_facts"
+    ],
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "assess_design",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "assess_design",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "retry": "retry",
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "assess_schedule",
+    "title": "Assess effort and schedule",
+    "role": "developer",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "grep",
+     "glob",
+     "git_read",
+     "tracker_read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "gather_repo_facts",
+     "assess_design"
+    ],
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "assess_schedule",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "assess_schedule",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "retry": "retry",
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "verify_evidence",
+    "title": "Verify every citation",
+    "role": "researcher",
+    "kind": "work",
+    "sub_flow": {
+     "workflow_id": "verify-citations",
+     "version": "1.0.0",
+     "inputs": {
+      "evidence": "state_request, gather_repo_facts, assess_design, assess_schedule"
+     },
+     "reads_stages": [
+      "state_request",
+      "gather_repo_facts",
+      "assess_design",
+      "assess_schedule"
+     ]
+    },
+    "routes": {
+     "completed": "next",
+     "escalated": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "verify_evidence",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "verify_evidence",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "halted": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "verify_evidence",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "verify_evidence",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "verify_evidence",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "verify_evidence",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "depth_limit": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "write_and_review",
+    "title": "Write and review the impact document",
+    "role": "tech_writer",
+    "kind": "work",
+    "sub_flow": {
+     "workflow_id": "write-and-review-brief",
+     "version": "1.0.0",
+     "inputs": {
+      "document": "Scope change impact",
+      "sections": "Request; Baseline; Design impact; Effort and schedule; Risks; Options: accept, reject or defer, with what each means",
+      "checks": "every option states its effect on the milestone date and its risks; the document recommends nothing it does not support"
+     },
+     "reads_stages": [
+      "state_request",
+      "verify_evidence",
+      "assess_design",
+      "assess_schedule"
+     ]
+    },
+    "routes": {
+     "completed": "next",
+     "escalated": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "write_and_review",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "write_and_review",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "halted": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "write_and_review",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "write_and_review",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "write_and_review",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "write_and_review",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "depth_limit": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "write_decision_records",
+    "title": "Write the decision records",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "write_and_review"
+    ],
+    "result": [
+     "records",
+     "no_issue"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "write_decision_records",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "write_decision_records",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "records": "next",
+     "no_issue": "next"
+    },
+    "output": {
+     "report": {
+      "records_result": {
+       "enum": [
+        "records",
+        "no_issue"
+       ]
+      }
+     },
+     "result_from": "records_result",
+     "local": {
+      "for_approval": {
+       "max_chars": 700
+      }
+     }
+    },
+    "hash": {
+     "lock": "decision"
+    }
+   },
+   {
+    "stage_id": "decide",
+    "title": "Decide the scope change",
+    "role": "product_owner",
+    "kind": "gate",
+    "human_approval_action": "orc.answer.scope",
+    "max_retries": 0,
+    "choices": {
+     "accept": "Accept the change",
+     "reject": "Reject the change",
+     "defer": "Decide later"
+    },
+    "routes": {
+     "accept": "next",
+     "reject": {
+      "goto": "note_rejected"
+     },
+     "defer": {
+      "goto": "report"
+     }
+    },
+    "timeout": "none",
+    "binds": "decision",
+    "reads_stages": [
+     "write_decision_records"
+    ]
+   },
+   {
+    "stage_id": "note_accepted",
+    "title": "Keep the acceptance",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "write_decision_records"
+    ],
+    "result": [
+     "issue",
+     "no_issue"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "note_accepted",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "note_accepted",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "issue": "next",
+     "no_issue": {
+      "goto": "report"
+     }
+    },
+    "output": {
+     "report": {
+      "record_to": {
+       "enum": [
+        "issue",
+        "no_issue"
+       ]
+      }
+     },
+     "result_from": "record_to"
+    }
+   },
+   {
+    "stage_id": "post_accepted",
+    "title": "Record the acceptance",
+    "role": "orchestrator",
+    "kind": "bookkeeping",
+    "recommended_tier": "fast",
+    "proof_kind": "action_done",
+    "max_retries": 0,
+    "reads_stages": [
+     "write_decision_records"
+    ],
+    "call": {
+     "type": "tracker_action",
+     "key": "tracker.issue.comment",
+     "params": {
+      "items": {
+       "from": "write_decision_records.accepted"
+      }
+     }
+    },
+    "routes": {
+     "pass": {
+      "goto": "verify_record"
+     },
+     "failed": {
+      "goto": "verify_record"
+     },
+     "denied": {
+      "goto": "verify_record"
+     },
+     "blocked": {
+      "goto": "report"
+     }
+    },
+    "hash": {
+     "match": "decision"
+    }
+   },
+   {
+    "stage_id": "note_rejected",
+    "title": "Keep the rejection",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "write_decision_records"
+    ],
+    "result": [
+     "issue",
+     "no_issue"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "note_rejected",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "note_rejected",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "issue": "next",
+     "no_issue": {
+      "goto": "report"
+     }
+    },
+    "output": {
+     "report": {
+      "record_to": {
+       "enum": [
+        "issue",
+        "no_issue"
+       ]
+      }
+     },
+     "result_from": "record_to"
+    }
+   },
+   {
+    "stage_id": "post_rejected",
+    "title": "Record the rejection",
+    "role": "orchestrator",
+    "kind": "bookkeeping",
+    "recommended_tier": "fast",
+    "proof_kind": "action_done",
+    "max_retries": 0,
+    "reads_stages": [
+     "write_decision_records"
+    ],
+    "call": {
+     "type": "tracker_action",
+     "key": "tracker.issue.comment",
+     "params": {
+      "items": {
+       "from": "write_decision_records.rejected"
+      }
+     }
+    },
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "goto": "verify_record"
+     },
+     "denied": {
+      "goto": "verify_record"
+     },
+     "blocked": {
+      "goto": "report"
+     }
+    },
+    "hash": {
+     "match": "decision"
+    }
+   },
+   {
+    "stage_id": "verify_record",
+    "title": "Read the record back",
+    "role": "orchestrator",
+    "kind": "work",
+    "allowed_tools": [
+     "read",
+     "tracker_read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "write_decision_records"
+    ],
+    "result": [
+     "recorded",
+     "not_recorded",
+     "not_sent",
+     "unknown"
+    ],
+    "routes": {
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "verify_record",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "verify_record",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "denied": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "retry": "retry",
+        "stop": {
+         "end": "stopped_by_person"
+        }
+       }
+      }
+     },
+     "recorded": "next",
+     "not_recorded": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "repost": {
+         "goto": "decide",
+         "loop": "repost"
+        },
+        "leave": "next"
+       }
+      }
+     },
+     "not_sent": "next",
+     "unknown": {
+      "ask": {
+       "timeout": "none",
+       "choices": {
+        "check_again": "retry",
+        "leave": {
+         "goto": "report"
+        }
+       }
+      }
+     }
+    },
+    "output": {
+     "report": {
+      "verify_result": {
+       "enum": [
+        "recorded",
+        "not_recorded",
+        "not_sent",
+        "unknown"
+       ]
+      }
+     },
+     "result_from": "verify_result"
+    }
+   },
+   {
+    "stage_id": "write_team_message",
+    "title": "Write the team message",
+    "role": "tech_writer",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "write_and_review",
+     "note_accepted",
+     "note_rejected",
+     "verify_record"
+    ],
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "write_team_message",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "write_team_message",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "report": {
+             "goto": "report"
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "report": {
+            "goto": "report"
+           },
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "report",
+    "title": "Report what was done and what is left",
+    "role": "tech_writer",
+    "kind": "work",
+    "allowed_tools": [
+     "read"
+    ],
+    "recommended_tier": "balanced",
+    "proof_kind": "document",
+    "max_retries": 2,
+    "reads_stages": [
+     "state_request",
+     "write_and_review",
+     "note_accepted",
+     "note_rejected",
+     "post_accepted",
+     "post_rejected",
+     "verify_record",
+     "write_team_message"
+    ],
+    "routes": {
+     "pass": "next",
+     "failed": {
+      "ask": {
+       "answers": "orchestrator",
+       "timeout": "none",
+       "choices": {
+        "retry": {
+         "goto": "report",
+         "loop": "retries",
+         "else": {
+          "ask": {
+           "timeout": "none",
+           "choices": {
+            "retry": {
+             "goto": "report",
+             "loop": "retries",
+             "reset": [
+              "retries"
+             ]
+            },
+            "abort": {
+             "end": "stopped_by_person"
+            }
+           }
+          }
+         }
+        },
+        "ask_person": {
+         "ask": {
+          "timeout": "none",
+          "choices": {
+           "retry": "retry",
+           "stop": {
+            "end": "stopped_by_person"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  ]
+ }
+}
