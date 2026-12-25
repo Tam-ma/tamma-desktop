@@ -984,9 +984,12 @@ impl Workflows {
             // A review to answer (the implementer after request_changes) or the reviewer's own
             // earlier review (a re-review checks it first).
             let last_review = kept.iter().rev().position(KeptStep::is_review);
-            let last_change = kept.iter().rev().position(|s| {
-                matches!(s.role.as_str(), "implementer" | "repairer") && !s.is_review()
-            });
+            // Flow files name the role that changes the project `developer`.
+            let changes = |role: &str| matches!(role, "implementer" | "repairer" | "developer");
+            let last_change = kept
+                .iter()
+                .rev()
+                .position(|s| changes(&s.role) && !s.is_review());
             let review = last_review.map(|i| &kept[kept.len() - 1 - i]);
             match (step.role, review) {
                 (role, Some(r)) if step.review || role == "reviewer" => {
@@ -1003,11 +1006,13 @@ impl Workflows {
                         &inputs::fenced("tamma-review", &r.text, MAX_TEXT),
                     );
                 }
-                ("implementer" | "repairer", Some(r))
-                    if last_change.is_none_or(|c| last_review.is_some_and(|rv| rv < c)) =>
+                (role, Some(r))
+                    if changes(role)
+                        && last_change.is_none_or(|c| last_review.is_some_and(|rv| rv < c)) =>
                 {
                     available.insert(InputKind::ReviewHistory);
-                    if wants(InputKind::ReviewHistory) {
+                    // A `developer` step may also only read: then it answers no review.
+                    if wants(InputKind::ReviewHistory) || (role == "developer" && step.mutating) {
                         set.add(InputKind::ReviewHistory, &id_of(r));
                         section(
                             &mut out,

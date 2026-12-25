@@ -275,7 +275,13 @@ fn a_review_of_any_role_is_the_review_and_a_report_is_not_told_it_is_its_own() {
         }
         (h, wf, row)
     };
-    for by in ["tester", "implementer", "reviewer"] {
+    for by in [
+        "tester",
+        "pentester",
+        "developer",
+        "implementer",
+        "reviewer",
+    ] {
         let (h, wf, row) = kept(by);
         let text = wf
             .cloud_turn_inputs(&row, &step("implementer", "fix", 4))
@@ -290,13 +296,28 @@ fn a_review_of_any_role_is_the_review_and_a_report_is_not_told_it_is_its_own() {
             .iter()
             .any(|k| k == "review_history"));
 
-        let mut again = step("tester", "judge", 5);
-        again.review = true;
-        let text = wf.cloud_turn_inputs(&row, &again).unwrap();
+        // In a flow file the change is a `developer` step's. One that only reads answers nothing.
+        let mut change = step("developer", "fix", 4);
+        change.mutating = true;
+        let text = wf.cloud_turn_inputs(&row, &change).unwrap();
         assert!(
-            text.contains(OWN) && text.contains("issue A open"),
+            text.contains("The review this change answers") && text.contains("issue A open"),
             "{by}: {text}"
         );
+        let text = wf
+            .cloud_turn_inputs(&row, &step("developer", "explain", 4))
+            .unwrap();
+        assert!(!text.contains("issue A open"), "{by}: {text}");
+
+        for role in ["tester", "pentester", "developer"] {
+            let mut again = step(role, "judge", 5);
+            again.review = true;
+            let text = wf.cloud_turn_inputs(&row, &again).unwrap();
+            assert!(
+                text.contains(OWN) && text.contains("issue A open"),
+                "{by}, then {role}: {text}"
+            );
+        }
 
         let mut report = step("reviewer", "size_up", 6);
         report.review = false;

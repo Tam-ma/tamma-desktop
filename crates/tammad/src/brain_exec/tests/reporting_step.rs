@@ -253,6 +253,46 @@ async fn every_declared_review_and_a_silent_reviewer_step_still_need_their_verdi
     }
 }
 
+/// Flow files let other roles vote on a change too. Their vote gives and takes the approval as a
+/// reviewer's does, also a `developer`'s, whose other turns start a new change and clear it; and
+/// the change after it, or the next vote, gets their review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vote_of_any_role_is_the_review_and_starts_no_change() {
+    for role in [Role::Pentester, Role::Developer, Role::Tester] {
+        let w = world().await;
+        let exec = w.executor("#1181");
+        let mut vote = read_only_step("judge", role, None);
+        vote.review_vote = Some(true);
+        for (body, approved) in [
+            (json!({"verdict": "approve", "issues": []}), true),
+            (
+                json!({"verdict": "request_changes", "issues": [
+                    {"id": "x1", "severity": "blocking", "description": "OPEN-ISSUE"}]}),
+                false,
+            ),
+        ] {
+            set_delivery(&exec, !approved);
+            let (out, prompt) = run(&w, &exec, &vote, &body.to_string());
+            assert_eq!(out.status, CallStatus::Succeeded, "{role:?}: {out:?}");
+            assert_eq!(out.review_approved, Some(approved), "{role:?}");
+            assert!(prompt.contains(VERDICT_PROMPT), "{role:?}: {prompt}");
+            // Still verified: the vote changed nothing.
+            assert_eq!(delivery(&exec), (true, approved), "{role:?}");
+            assert!(exec.delivery.lock().unwrap().authors.is_empty(), "{role:?}");
+        }
+
+        let (_, prompt) = run(&w, &exec, &vote, r#"{"verdict": "comment"}"#);
+        assert!(
+            prompt.contains("Your previous review"),
+            "{role:?}: {prompt}"
+        );
+        assert!(prompt.contains("OPEN-ISSUE"), "{role:?}: {prompt}");
+        let next = read_only_step("next", Role::Implementer, None);
+        let (_, prompt) = run(&w, &exec, &next, "done");
+        assert!(prompt.contains("OPEN-ISSUE"), "{role:?}: {prompt}");
+    }
+}
+
 /// What a turn saves says whether its step was a review, and a later change or a re-review gets the
 /// review, never the newer report. The same in a child run, which starts with a copy of the report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
