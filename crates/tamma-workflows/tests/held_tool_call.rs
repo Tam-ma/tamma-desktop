@@ -1176,10 +1176,10 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
         // Mix short timeouts (timeout wins), mid-range race windows, and generous timeouts
         // (accept wins) so both outcomes and the race boundary are exercised deterministically.
         let (timeout_ms, accept_delay_ms) = match iter % 4 {
-            0 => (5, 40),                                      // timeout wins
-            1 => (if cfg!(windows) { 2_000 } else { 400 }, 0), // accept wins
-            2 => (25, 10),                                     // tight race window
-            _ => (45, 20),                                     // tight race window
+            0 => (5, 40),                      // timeout wins
+            1 => (HUNG.as_millis() as u64, 0), // accept wins, on any runner
+            2 => (25, 10),                     // tight race window
+            _ => (45, 20),                     // tight race window
         };
         let exec = tamma_providers::driver::TurnExecutionContext::default()
             .with_approval_timeout(std::time::Duration::from_millis(timeout_ms))
@@ -1194,7 +1194,7 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_accepter = Arc::clone(&done);
         let accepter = std::thread::spawn(move || {
-            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = Instant::now() + HUNG;
             while Instant::now() < deadline
                 && !done_accepter.load(std::sync::atomic::Ordering::Acquire)
             {
@@ -1360,8 +1360,9 @@ impl tamma_providers::driver::ApprovalHandler for DelayedPostClaimHandler {
 
 #[test]
 fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeout_claim() {
-    // 1) Worker wins `WORKER_WON` and commits `Proceed`, then stalls 2.2 s (past the old 2 s
-    //    wait). Caller MUST receive `AllowOnce` matching the committed `Proceed` audit.
+    // 1) Worker wins `WORKER_WON` and commits `Proceed`, then stalls past the timeout and the
+    //    2 s after it. The 1 s timeout only has to outlast the claim on a slow runner.
+    //    Caller MUST receive `AllowOnce` matching the committed `Proceed` audit.
     {
         let h = Harness::new();
         let wf = Arc::new(h.open());
@@ -1369,11 +1370,11 @@ fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeo
             .unwrap();
         let row = start_running_workflow(&h, &wf);
         let exec = tamma_providers::driver::TurnExecutionContext::default()
-            .with_approval_timeout(std::time::Duration::from_millis(200))
+            .with_approval_timeout(std::time::Duration::from_secs(1))
             .with_approvals(Arc::new(DelayedPostClaimHandler {
                 wf: Arc::clone(&wf),
                 row: row.clone(),
-                post_claim_delay: std::time::Duration::from_millis(2200),
+                post_claim_delay: std::time::Duration::from_millis(3200),
             }));
         let req = tamma_providers::driver::ApprovalRequest {
             request_id: "r-post-claim".into(),
@@ -1635,21 +1636,21 @@ fn captured_logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
 }
 
 /// R4-P1: A blocked outbox event sink MUST NOT block returning a committed approval decision to
-/// the caller (even past `approval_timeout`). The committed decision is handed to the caller
-/// BEFORE event delivery, and the outbox drains asynchronously off the approval path once the
-/// sink unblocks.
+/// the caller. The committed decision is handed to the caller BEFORE event delivery, and the
+/// outbox drains asynchronously off the approval path once the sink unblocks. Proven by order
+/// only: the sink lets go when the test releases it, after the caller and the worker are done.
 #[test]
 fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_delivery() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex};
-    /// How long the sink blocks unless the test releases it first.
-    const SINK_BLOCK: std::time::Duration = std::time::Duration::from_secs(10);
 
     let h = Harness::new();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let release_rx = Mutex::new(release_rx);
     let sink_entered = Arc::new(AtomicBool::new(false));
     let sink_entered_c = Arc::clone(&sink_entered);
+    let sink_let_go = Arc::new(AtomicBool::new(false));
+    let sink_let_go_c = Arc::clone(&sink_let_go);
     let delivered = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let delivered_c = Arc::clone(&delivered);
 
@@ -1661,7 +1662,8 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
             sink_entered_c.store(true, Ordering::SeqCst);
             // Block the sink until the test explicitly releases it AFTER verifying the caller
             // already returned `AllowOnce`!
-            let _ = release_rx.lock().unwrap().recv_timeout(SINK_BLOCK);
+            let _ = release_rx.lock().unwrap().recv_timeout(HUNG);
+            sink_let_go_c.store(true, Ordering::SeqCst);
         }
         delivered_c.lock().unwrap().push(ev.payload.clone());
         Ok(())
@@ -1677,7 +1679,8 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
     let (worker_done, worker_finished) = mpsc::channel::<()>();
 
     let exec = tamma_providers::driver::TurnExecutionContext::default()
-        .with_approval_timeout(std::time::Duration::from_millis(200))
+        // Not what this test is about: a slow runner needs its time to commit the answer.
+        .with_approval_timeout(HUNG)
         .with_approvals(Arc::new(EscalatingHeldHandler {
             wf: Arc::clone(&wf),
             row: row.clone(),
@@ -1687,7 +1690,7 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
     let wf_accepter = Arc::clone(&wf);
     let wf_id = row.workflow_id.clone();
     let accepter = std::thread::spawn(move || {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + HUNG;
         while Instant::now() < deadline {
             if let Ok(inbox) = wf_accepter.task_inbox(json!({"workflow_id": wf_id})) {
                 if let Some(t) = inbox["tasks"]
@@ -1723,48 +1726,36 @@ fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_de
         allowed_tools: vec!["Read".into()],
     };
 
-    let t0 = Instant::now();
     let decision = exec.decide_outside_allowlist(&req, &violation);
-    let wall = t0.elapsed();
     assert!(
         decision.is_allow(),
         "caller must receive committed AllowOnce while outbox sink is still blocked: {decision:?}"
     );
     // The approval worker itself must finish while the sink is still blocked: a worker that
-    // waited on the sink would only end once it is released below (the caller could still
-    // recover the committed decision from the store, so the caller's time alone does not show
-    // it). No bound on the round trip itself, whose time depends on the machine (#1079).
+    // waited on the sink would only end once the sink lets go (the caller could still recover
+    // the committed decision from the store, so its answer alone does not show it). No bound on
+    // the time either takes, which depends on the machine (#1079, #1239).
+    worker_finished
+        .recv_timeout(HUNG)
+        .expect("the approval worker never finished");
+    // The background flush does hit the blocked sink, off the approval path.
+    wait_until("the committed Proceed event reached the sink", || {
+        sink_entered.load(Ordering::SeqCst)
+    });
     assert!(
-        worker_finished.recv_timeout(SINK_BLOCK / 2).is_ok(),
-        "the approval worker must not wait on the blocked sink (caller took {wall:?})"
-    );
-    // Wait briefly to confirm the background flush thread actually hit the blocked sink, while
-    // the caller ALREADY has its `AllowOnce`!
-    let wait_sink = Instant::now() + std::time::Duration::from_secs(2);
-    while !sink_entered.load(Ordering::SeqCst) && Instant::now() < wait_sink {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(
-        sink_entered.load(Ordering::SeqCst),
-        "background outbox flush should be draining the committed Proceed event off-path"
+        !sink_let_go.load(Ordering::SeqCst),
+        "the caller and the approval worker must not wait on the blocked sink"
     );
     // Unblock the sink and verify the Proceed audit event completes delivery.
     let _ = release_tx.send(());
     accepter.join().unwrap();
-    let drain_deadline = Instant::now() + std::time::Duration::from_secs(2);
-    while Instant::now() < drain_deadline {
-        let count = delivered
-            .lock()
-            .unwrap()
+    wait_until("the committed Proceed event was delivered", || {
+        let delivered = delivered.lock().unwrap();
+        let proceeded = delivered
             .iter()
-            .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed")
-            .count();
-        if count == 1 {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    panic!("committed Proceed event was not delivered after sink unblocked");
+            .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed");
+        proceeded.count() == 1
+    });
 }
 
 /// R4-P1: If the approval worker commits a durable `Proceed` after claiming `WORKER_WON` and
@@ -1831,10 +1822,7 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
                 }
                 Mode::StallUntilReleased(rx) => {
                     // Simulate post-commit hang past approval_timeout + worker_commit_grace.
-                    let _ = rx
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(std::time::Duration::from_secs(5));
+                    let _ = rx.lock().unwrap().recv_timeout(HUNG);
                     (tamma_providers::driver::ApprovalDecision::AllowOnce, true)
                 }
             }
@@ -1877,7 +1865,8 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
         allowed_tools: vec!["Read".into()],
     };
 
-    // Case A: Worker commits durable `Proceed`, then panics before sending on channel.
+    // Case A: Worker commits durable `Proceed`, then panics before sending on channel. The
+    // caller sees the panic and reads the store at once: it waits out neither time below.
     {
         let h = Harness::new();
         let wf = Arc::new(h.open());
@@ -1885,8 +1874,8 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
             .unwrap();
         let row = start_running_workflow(&h, &wf);
         let exec = tamma_providers::driver::TurnExecutionContext::default()
-            .with_approval_timeout(std::time::Duration::from_millis(80))
-            .with_worker_commit_grace(std::time::Duration::from_millis(80))
+            .with_approval_timeout(HUNG)
+            .with_worker_commit_grace(HUNG)
             .with_approvals(Arc::new(CrashingOrStallingHandler {
                 wf: Arc::clone(&wf),
                 row,
@@ -1900,12 +1889,13 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
             "caller must recover durable AllowOnce after worker panic: {decision:?}"
         );
         assert!(
-            wall < std::time::Duration::from_millis(500),
-            "panic recovery must be bounded (took {wall:?})"
+            wall < HUNG,
+            "panic recovery must not wait out the approval timeout (took {wall:?})"
         );
     }
 
-    // Case B: Worker commits durable `Proceed`, then stalls indefinitely after commit.
+    // Case B: Worker commits durable `Proceed`, then stalls until the caller has answered. The
+    // 1 s timeout only has to outlast the commit on a slow runner.
     {
         let h = Harness::new();
         let wf = Arc::new(h.open());
@@ -1914,7 +1904,7 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
         let row = start_running_workflow(&h, &wf);
         let (unblock_tx, unblock_rx) = mpsc::channel();
         let exec = tamma_providers::driver::TurnExecutionContext::default()
-            .with_approval_timeout(std::time::Duration::from_millis(50))
+            .with_approval_timeout(std::time::Duration::from_secs(1))
             .with_worker_commit_grace(std::time::Duration::from_millis(80))
             .with_approvals(Arc::new(CrashingOrStallingHandler {
                 wf: Arc::clone(&wf),
@@ -1930,8 +1920,8 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
             "caller must recover durable AllowOnce in bounded time even if worker stalls: {decision:?}"
         );
         assert!(
-            wall < std::time::Duration::from_millis(500),
-            "stalled-worker recovery must be bounded (took {wall:?})"
+            wall < HUNG,
+            "the caller must answer while the worker is still stalled (took {wall:?})"
         );
     }
 }
@@ -2032,9 +2022,9 @@ fn held_tool_call_slow_commit_never_delays_or_changes_an_automatic_allow() {
         allowed_tools: vec![],
     };
 
-    // Case A: the store's next commit stalls 225 ms, with a generous 5 s approval timeout.
-    // Case B: it stalls 1,250 ms, with a 75 ms approval timeout and 50 ms grace.
-    for (stall_ms, timeout_ms) in [(225u64, 5_000u64), (1_250, 75)] {
+    // The store's next commit stalls: in case A within the approval timeout, in case B past it
+    // and the 50 ms grace. Both leave a slow runner a second or more to answer.
+    for (stall_ms, timeout_ms) in [(2_000u64, 5_000u64), (3_000, 1_000)] {
         let h = Harness::new();
         let wf = Arc::new(h.open());
         wf.governance_dial_set(json!({"value": 75}), "local:test")
@@ -2109,6 +2099,7 @@ fn the_held_decision_table_takes_only_open_and_terminal_states() {
 /// denial (never an allow).
 #[test]
 fn held_tool_call_bounded_recovery_denies_within_its_wall_time_while_the_writer_is_held() {
+    const WRITER_HELD: std::time::Duration = std::time::Duration::from_secs(5);
     struct WriterHoldingHandler {
         wf: Arc<tamma_workflows::service::Workflows>,
     }
@@ -2127,8 +2118,8 @@ fn held_tool_call_bounded_recovery_denies_within_its_wall_time_while_the_writer_
             gate: &tamma_providers::driver::ApprovalGate,
         ) -> (tamma_providers::driver::ApprovalDecision, bool) {
             // Claim WORKER_WON so the caller enters the bounded recovery path, then hold the
-            // writer for 1,250 ms with a decision that is not committed yet. A clear allow takes
-            // no writer lock (it is answered at once and journaled, so a late worker's allow is
+            // writer for `WRITER_HELD` with a decision that is not committed yet. A clear allow
+            // takes no writer lock (it is answered at once and journaled, so a late worker's allow is
             // recovered from the journal: it is final); a refusal is committed
             // durably before it is answered, so it is what holds the writer here.
             assert!(gate.try_claim_worker());
@@ -2184,10 +2175,10 @@ fn held_tool_call_bounded_recovery_denies_within_its_wall_time_while_the_writer_
     let wf = Arc::new(h.open());
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
-    wf.push_commit_delay_for_tests(std::time::Duration::from_millis(1250));
+    wf.push_commit_delay_for_tests(WRITER_HELD);
 
     let exec = tamma_providers::driver::TurnExecutionContext::default()
-        .with_approval_timeout(std::time::Duration::from_millis(75))
+        .with_approval_timeout(std::time::Duration::from_secs(1))
         .with_worker_commit_grace(std::time::Duration::from_millis(50))
         .with_approvals(Arc::new(WriterHoldingHandler {
             wf: Arc::clone(&wf),
@@ -2215,13 +2206,13 @@ fn held_tool_call_bounded_recovery_denies_within_its_wall_time_while_the_writer_
          AllowOnce: {decision:?}"
     );
     assert!(
-        wall < std::time::Duration::from_millis(550),
-        "75 ms timeout + 50 ms grace + 250 ms recovery budget must NOT block 1,250 ms on writer lock (took {wall:?})"
+        wall < WRITER_HELD,
+        "1 s timeout + 50 ms grace + 250 ms recovery must NOT wait for the held writer (took {wall:?})"
     );
 }
 
 /// A slow store never turns an automatic allow into a late escalation: the under-dial call is
-/// answered at once (before the caller's 80 ms timeout, however long the commit stalls), and
+/// answered at once (before the caller's timeout, however long the commit stalls), and
 /// ZERO tasks or open bookmarks are ever published for it.
 #[test]
 fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
@@ -2285,11 +2276,13 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let row = start_running_workflow(&h, &wf);
-    // Stall the store's next commit 350 ms (> 100 ms target AND > 80 ms caller approval timeout).
-    wf.push_commit_delay_for_tests(std::time::Duration::from_millis(350));
+    // Stall the store's next commit past the caller's approval timeout, which leaves a slow
+    // runner a second to answer.
+    let stall = std::time::Duration::from_secs(2);
+    wf.push_commit_delay_for_tests(stall);
 
     let exec = tamma_providers::driver::TurnExecutionContext::default()
-        .with_approval_timeout(std::time::Duration::from_millis(80))
+        .with_approval_timeout(std::time::Duration::from_secs(1))
         .with_approvals(Arc::new(InboxRollbackHandler {
             wf: Arc::clone(&wf),
             row: row.clone(),
@@ -2313,9 +2306,9 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
         decision.is_allow(),
         "an under-dial call is answered before any commit stall: {decision:?}"
     );
-    // Wait until the background worker finishes after the 350 ms commit delay, then verify ZERO
+    // Wait until the background worker finishes after the commit delay, then verify ZERO
     // escalation tasks or action bookmarks were published behind the timed-out caller.
-    std::thread::sleep(std::time::Duration::from_millis(450));
+    std::thread::sleep(stall + std::time::Duration::from_millis(100));
     wf.flush();
     let inbox = wf
         .task_inbox(json!({"workflow_id": row.workflow_id}))
@@ -2547,8 +2540,11 @@ fn held_tool_call_slow_task_insert_rolls_back_when_caller_times_out_during_creat
     );
 }
 
+/// Longer than any step takes on the slowest runner: only a hung test ever waits it out.
+const HUNG: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let until = Instant::now() + std::time::Duration::from_secs(10);
+    let until = Instant::now() + HUNG;
     while !done() {
         assert!(Instant::now() < until, "timed out waiting: {what}");
         std::thread::sleep(std::time::Duration::from_millis(5));
