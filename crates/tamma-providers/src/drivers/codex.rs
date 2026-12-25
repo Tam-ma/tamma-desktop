@@ -1763,12 +1763,29 @@ impl CodexDriver {
         }
     }
 
-    fn acquire(&self, ctx: &DriverContext, cancel: &TurnControl) -> Result<Acquire, ProviderError> {
-        // Also before a pooled process is reused: a quiet check may have started it without
-        // sealing (#246), and a turn must not run on it before the folder is sealed.
-        ProviderError::seal_before_launch(&ctx.agent_pids)?;
-        let launch = Self::app_server_launch(ctx);
+    /// The process for a turn and its place in the pool. A `quiet` one only answers questions about
+    /// the account: Tamma did not look at Codex's own files before it, so it starts outside the
+    /// project and no turn ever gets it.
+    fn place(ctx: &DriverContext, quiet: bool) -> (RpcLaunch, String) {
+        let mut launch = Self::app_server_launch(ctx);
+        if quiet {
+            launch.cwd = ctx.profile_root.clone();
+        }
         let slot = pool_slot(&ctx.instance, &launch);
+        let slot = if quiet { format!("quiet {slot}") } else { slot };
+        (launch, slot)
+    }
+
+    fn acquire(
+        &self,
+        ctx: &DriverContext,
+        quiet: bool,
+        cancel: &TurnControl,
+    ) -> Result<Acquire, ProviderError> {
+        // Also before a pooled process is reused: a turn must not run before the folder is
+        // sealed (#246).
+        ProviderError::seal_before_launch(&ctx.agent_pids)?;
+        let (launch, slot) = Self::place(ctx, quiet);
         if let Some(conn) = self.pool.take(&slot, self.limits.idle_ttl) {
             return Ok(Acquire::Ready(conn));
         }
@@ -1822,7 +1839,7 @@ impl CodexDriver {
             ));
         }
         let cancel = TurnControl::new();
-        let mut conn = match self.acquire(ctx, &cancel)? {
+        let mut conn = match self.acquire(ctx, true, &cancel)? {
             Acquire::Ready(c) => c,
             Acquire::NoAppServer(_) => {
                 return Err(ProviderError::unsupported(
@@ -1838,14 +1855,13 @@ impl CodexDriver {
             Err(e) => Err(call_error(method, e, &mut conn)),
         };
         if result.is_ok() && conn.alive() {
-            self.release(ctx, conn);
+            self.release(ctx, true, conn);
         }
         result
     }
 
-    fn release(&self, ctx: &DriverContext, conn: RpcConn) {
-        let slot = pool_slot(&ctx.instance, &Self::app_server_launch(ctx));
-        self.pool.put(slot, conn);
+    fn release(&self, ctx: &DriverContext, quiet: bool, conn: RpcConn) {
+        self.pool.put(Self::place(ctx, quiet).1, conn);
     }
 
     #[cfg(test)]
@@ -2385,7 +2401,7 @@ impl CodexDriver {
         for attempt in 0..2 {
             // Before any process, also a pooled one; again once the thread is loaded.
             codex_refuse::check(ctx, &self.machine, false)?;
-            let mut conn = match self.acquire(ctx, &exec.cancel)? {
+            let mut conn = match self.acquire(ctx, false, &exec.cancel)? {
                 Acquire::Ready(c) => c,
                 Acquire::NoAppServer(_)
                     if transport == CodexTransport::Auto
@@ -2402,7 +2418,7 @@ impl CodexDriver {
             self.refuse_own_settings(ctx, &mut conn)?;
             let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
             if reusable {
-                self.release(ctx, conn);
+                self.release(ctx, false, conn);
             }
             let zero_activity_stall = !reusable
                 && matches!(
@@ -3029,7 +3045,7 @@ impl ProviderDriver for CodexDriver {
         }
         codex_refuse::check(ctx, &self.machine, false)?;
         let cancel = TurnControl::new();
-        let mut conn = match self.acquire(ctx, &cancel)? {
+        let mut conn = match self.acquire(ctx, false, &cancel)? {
             Acquire::Ready(c) => c,
             Acquire::NoAppServer(e) => return Err(e),
         };
@@ -3043,6 +3059,8 @@ impl ProviderDriver for CodexDriver {
             )
             .map_err(|e| call_error("thread/resume", e, &mut conn));
         let result = resumed.and_then(|_| {
+            // Codex has read its files now.
+            self.refuse_own_settings(ctx, &mut conn)?;
             match conn.call(
                 "thread/rollback",
                 json!({"threadId": thread_id, "numTurns": turns}),

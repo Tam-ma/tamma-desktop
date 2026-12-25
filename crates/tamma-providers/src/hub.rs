@@ -844,6 +844,12 @@ fn own_settings_refused(err: &ProviderError) -> bool {
     err.code == Some(crate::driver::ReasonCode::OwnToolSettings)
 }
 
+/// Beside the account's own key in a turn's excluded set: why it is there
+/// ([`own_settings_refused`]).
+fn own_settings_key(inst: &ProviderInstance) -> String {
+    entry_key(inst, "\u{0}own_tool_settings")
+}
+
 /// Says in a stopped turn's per-account list why a tool was not started ([`own_settings_refused`]):
 /// which file, and what the person can do. Returns those words.
 fn tell_own_settings(accounts: &mut [Value], attempts: &[Value]) -> Option<String> {
@@ -1501,6 +1507,13 @@ struct StateOracle<'a> {
 }
 
 impl Oracle for StateOracle<'_> {
+    fn not_started(&self, inst: &ProviderInstance) -> Option<String> {
+        self.excluded.contains(&own_settings_key(inst)).then(|| {
+            crate::driver::ReasonCode::OwnToolSettings
+                .as_str()
+                .to_owned()
+        })
+    }
     fn enforces_restrictions(&self, inst: &ProviderInstance) -> bool {
         self.unenforcing
             .is_none_or(|u| !u.contains(&inst.instance_id.fold_key()))
@@ -2330,6 +2343,11 @@ fn exclusion_label(e: &Exclusion) -> String {
         Exclusion::AuthRequired => "auth_required".into(),
         Exclusion::UnknownDriver => "unknown_driver".into(),
         Exclusion::ModelNotServed => "model_not_served".into(),
+        Exclusion::CannotRun { code }
+            if code == crate::driver::ReasonCode::OwnToolSettings.as_str() =>
+        {
+            "not started because of its own files".into()
+        }
         Exclusion::CannotRun { .. } => "cannot_run".into(),
         Exclusion::ContextTooSmall {
             needed_tokens,
@@ -10794,6 +10812,7 @@ impl ProviderHub {
                 // (or once the entry is gone) the next turn runs on it again.
                 ErrorKind::Unsupported if own_settings_refused(err) => {
                     budget_excluded.insert(inst.instance_id.fold_key());
+                    budget_excluded.insert(own_settings_key(&inst));
                     true
                 }
                 ErrorKind::BudgetExceeded => {

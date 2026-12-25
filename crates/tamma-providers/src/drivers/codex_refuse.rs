@@ -289,19 +289,15 @@ fn check_folder(dir: &Path, whose: &str, hooks: &mut Hooks) -> Result<toml::Tabl
     rules.extend(files_in(dir, whose, "policy", "codexpolicy")?);
     for file in rules {
         let text = read(dir, whose, &file)?.unwrap_or_default();
-        if !only_restricts(&text) {
+        let tokens = tokens(&text).ok_or_else(|| unreadable(whose, &file))?;
+        if !only_restricts(&tokens) {
             return Err(found(whose, &file, "a rule that may allow commands"));
         }
     }
     check_hooks_file(dir, whose, hooks)?;
     let config = read_toml(dir, whose, "config.toml")?;
     check_settings(&config, dir, whose, "config.toml", hooks)?;
-    // A profile can have a settings file of its own, and an agent role is one.
-    let mut more = files_in(dir, whose, "agents", "toml")?;
-    if let Some(name) = config.get("profile").and_then(toml::Value::as_str) {
-        more.push(format!("{name}.config.toml"));
-    }
-    for file in more {
+    for file in files_in(dir, whose, "agents", "toml")? {
         check_settings(&read_toml(dir, whose, &file)?, dir, whose, &file, hooks)?;
     }
     // A role can also name its file, which may be anywhere.
@@ -372,6 +368,7 @@ pub(super) fn check(
     let mut hooks = Hooks::default();
     let mut configs = check_machine(machine, &mut hooks)?;
     configs.push(check_folder(&home, PERSON, &mut hooks)?);
+    let mut folders = vec![(machine.to_owned(), MACHINE), (home.clone(), PERSON)];
     let own_markers = configs
         .iter()
         .any(|c| c.contains_key("project_root_markers"));
@@ -384,7 +381,8 @@ pub(super) fn check(
             continue;
         }
         seen.push(real(&dir));
-        check_folder(&dir, PROJECT, &mut hooks)?;
+        configs.push(check_folder(&dir, PROJECT, &mut hooks)?);
+        folders.push((dir, PROJECT));
         let main = folder
             .ancestors()
             .find(|a| a.join(".git").is_file())
@@ -397,6 +395,28 @@ pub(super) fn check(
             let mut config = read_toml(&dir, PROJECT, "config.toml")?;
             config.retain(|k, _| k == "hooks");
             check_settings(&config, &dir, PROJECT, "config.toml", &mut hooks)?;
+        }
+    }
+    // A chosen profile can have a settings file of its own. Codex takes it from the person's folder,
+    // whichever file names it; older versions may differ, so every folder counts.
+    for name in configs
+        .iter()
+        .filter_map(|c| c.get("profile").and_then(toml::Value::as_str))
+        // Codex takes no other name for a file.
+        .filter(|n| {
+            n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+        })
+    {
+        let file = format!("{name}.config.toml");
+        for (dir, whose) in &folders {
+            check_settings(
+                &read_toml(dir, whose, &file)?,
+                dir,
+                whose,
+                &file,
+                &mut hooks,
+            )?;
         }
     }
     hooks.check(unasked)
@@ -428,10 +448,7 @@ fn project_folders(cwd: &Path, all: bool) -> Vec<PathBuf> {
 
 /// Whether a rule file can only restrict: every rule names a `forbidden` or `prompt` (network:
 /// `deny`) decision in plain text, and nothing in the file could make a rule in another way.
-fn only_restricts(text: &str) -> bool {
-    let Some(tokens) = tokens(text) else {
-        return false;
-    };
+fn only_restricts(tokens: &[Token]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         match &tokens[i] {
@@ -499,22 +516,35 @@ enum Token {
     Sign(char),
 }
 
-/// The words, texts and signs of a rule file, comments left out. `None` when a text does not end
-/// or uses an escape.
+/// The words, texts and signs of a rule file, comments left out. `None` for whatever could make
+/// Codex split the file in another way: a text over several lines, two texts with nothing between
+/// them, a text with a prefix (`r"…"`), an unusual escape, or a line that goes on after a `\`.
 fn tokens(text: &str) -> Option<Vec<Token>> {
     let mut out = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '#' => while chars.next_if(|c| *c != '\n').is_some() {},
+            '#' => while chars.next_if(|c| !['\n', '\r'].contains(c)).is_some() {},
             '"' | '\'' => {
                 let mut value = String::new();
                 loop {
                     match chars.next()? {
-                        '\\' | '\n' => return None,
+                        // Codex itself writes these for what the person approved.
+                        '\\' => value.push(match chars.next()? {
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            same @ ('"' | '\'' | '\\') => same,
+                            _ => return None,
+                        }),
+                        '\n' | '\r' => return None,
                         q if q == c => break,
                         other => value.push(other),
                     }
+                }
+                // Three quotes start a text over several lines.
+                if matches!(chars.peek(), Some('"' | '\'')) {
+                    return None;
                 }
                 out.push(Token::Text(value));
             }
@@ -523,8 +553,13 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
                 while let Some(n) = chars.next_if(|n| n.is_alphanumeric() || *n == '_') {
                     word.push(n);
                 }
+                if matches!(chars.peek(), Some('"' | '\'')) {
+                    return None;
+                }
                 out.push(Token::Word(word));
             }
+            '\\' => return None,
+            '\r' if chars.peek() != Some(&'\n') => return None,
             c if c.is_whitespace() => {}
             c => out.push(Token::Sign(c)),
         }
@@ -536,6 +571,11 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
 mod tests {
     use super::*;
 
+    /// `None`: Tamma does not understand the file.
+    fn restricts(text: &str) -> Option<bool> {
+        tokens(text).map(|t| only_restricts(&t))
+    }
+
     #[test]
     fn only_plain_restricting_rules_pass_as_such() {
         for text in [
@@ -545,8 +585,10 @@ mod tests {
             "prefix_rule(\n  pattern = [\"git\", [\"push\", \"tag\"]],\n  decision = 'prompt',\n)\n",
             "network_rule(host=\"a.b\", protocol=\"https\", decision=\"deny\")",
             "host_executable(name=\"git\", paths=[\"/usr/bin/git\"])",
+            "prefix_rule(pattern=[\"a\\\"b\\\\\"], decision=\"forbidden\")",
+            "prefix_rule(pattern=[\"\", 'a'],\r\n  decision=\"forbidden\") # x\r\n",
         ] {
-            assert!(only_restricts(text), "{text}");
+            assert_eq!(restricts(text), Some(true), "{text}");
         }
         for text in [
             "prefix_rule(pattern=[\"rm\"], decision=\"allow\")",
@@ -563,9 +605,31 @@ mod tests {
             "def f():\n  pass\n",
             "load(\"x\", \"y\")",
             "prefix_rule(pattern=[\"rm\"], decision=\"forbidden\"",
-            "prefix_rule(pattern=[\"a\\\"b\"], decision=\"forbidden\")",
+            // As Codex writes what the person approved.
+            "prefix_rule(pattern=[\"sh\", \"-c\", \"echo \\\"a\\\\b\\\"\\n\"], decision=\"allow\")",
+            "# x\nprefix_rule(pattern=[\"rm\"], decision=\"allow\")",
         ] {
-            assert!(!only_restricts(text), "{text}");
+            assert_eq!(restricts(text), Some(false), "{text}");
+        }
+        // Each could hide a rule in what looks like a text or a comment.
+        let rule = "prefix_rule(pattern=[\"rm\"], decision=\"allow\")";
+        for text in [
+            format!("x = \"\"\"a\" \"\"\"; {rule} #\""),
+            format!("x = '''\"'''; {rule} #\""),
+            format!("x = \"\"\"\n{rule}\n\"\"\""),
+            format!("x = \"a\"\"b\"; {rule}"),
+            format!("x = \"a\"'b'; {rule}"),
+            format!("x = r\"a\\\"; {rule}"),
+            format!("x = b\"a\"; {rule}"),
+            format!("x = f\"{{y}}\"; {rule}"),
+            format!("x = \"a\\x41\"; {rule}"),
+            format!("x = \"a\\\nb\"; {rule}"),
+            format!("x = \"a\rb\"; {rule}"),
+            format!("# a\r{rule}"),
+            "prefix_rule\\\n(pattern=[\"rm\"])".to_owned(),
+            "prefix_rule(pattern=[\"rm\"], decision=\"forbidden".to_owned(),
+        ] {
+            assert_eq!(restricts(&text), None, "{text}");
         }
     }
 

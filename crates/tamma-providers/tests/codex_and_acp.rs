@@ -995,7 +995,13 @@ fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
             &["your Codex config.toml", "approves tools"],
         ),
         (".codex/agents/a.toml", APPROVE, &["your Codex agents/a.toml", "approves tools"]),
+        (
+            "ws/.codex/config.toml",
+            "profile = \"other\"",
+            &["your Codex other.config.toml", "approves tools"],
+        ),
         // Not understood.
+        (".codex/rules/a.rules", "x = \"\"\"tamma-marker\"\"\"", &["can't read or understand your Codex rules/a.rules"]),
         (".codex/config.toml", "tamma-marker = ", &["can't read or understand your Codex config.toml"]),
         ("ws/.codex/hooks.json", "tamma-marker", &["can't read or understand this project's Codex hooks.json"]),
     ];
@@ -1004,6 +1010,7 @@ fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
             let f = own_codex(json!({"transport": transport}));
             put(&f, file, text);
             put(&f, ".codex-role.toml", APPROVE);
+            put(&f, ".codex/other.config.toml", APPROVE);
             // The person's and the project's hooks count once approved.
             if names[1..] == ["a hook"] {
                 approve_hook(&f, file);
@@ -1219,6 +1226,24 @@ fn an_entry_added_while_codex_loads_ends_the_turn_before_it_starts() {
     drop(driver);
     launcher.join();
 
+    // The same for a rollback, which loads the thread too.
+    let f = own_codex(json!({}));
+    put(&f, ".codex/rules/default.rules", "");
+    let rules = f.root.join(".codex/rules/default.rules");
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        let resume = a.expect("thread/resume");
+        std::fs::write(&rules, ALLOW).unwrap();
+        a.reply(&resume, json!({"thread": {"id": "th-1"}, "model": "m"}));
+        assert!(a.rx.recv_timeout(WAIT).is_err());
+    })]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    let e = driver.rollback_session(&f.ctx, "th-1", 1).unwrap_err();
+    assert_refused(&e, &f, &["your Codex rules/default.rules"]);
+    assert_eq!((launcher.kills() > 0, driver.idle_sessions()), (true, 0));
+    drop(driver);
+    launcher.join();
+
     let f = own_codex(json!({"transport": "exec"}));
     put(&f, ".codex/rules/default.rules", "");
     let rules = f.root.join(".codex/rules/default.rules");
@@ -1232,6 +1257,61 @@ fn an_entry_added_while_codex_loads_ends_the_turn_before_it_starts() {
     assert!(launcher.kills() > 0);
     drop(driver);
     launcher.join();
+}
+
+/// Limits and models are still read while Codex's own files stop turns, but from a process outside
+/// the project that no turn gets.
+#[test]
+fn a_process_that_only_reads_limits_and_models_never_runs_a_turn() {
+    let f = own_codex(json!({}));
+    let rules = put(&f, "ws/.codex/rules/a.rules", ALLOW);
+    let launcher = MockLauncher::with(vec![
+        script(|a| {
+            codex_handshake(&a);
+            for _ in 0..2 {
+                let req = a.expect("model/list");
+                a.reply(&req, json!({"data": [{"id": "m"}]}));
+            }
+            assert!(a.rx.recv_timeout(WAIT).is_err());
+        }),
+        script(|a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-1", "tu-1");
+            codex_complete(&a, "th-1", "tu-1");
+            a.wait_eof();
+        }),
+    ]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    assert_eq!(driver.discover_models(&f.ctx).unwrap(), ["m"]);
+    driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    std::fs::remove_file(rules).unwrap();
+    driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+    // Nor the other way round.
+    driver.discover_models(&f.ctx).unwrap();
+    let launches = launcher.launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0].cwd, f.ctx.profile_root);
+    assert_eq!(Some(&launches[1].cwd), f.ctx.cwd.as_ref());
+    // Also for a turn without a folder, which starts in the same place.
+    let mut f = own_codex(json!({}));
+    f.ctx.cwd = None;
+    let launcher = MockLauncher::with(vec![
+        script(|a| {
+            codex_handshake(&a);
+            let req = a.expect("model/list");
+            a.reply(&req, json!({"data": [{"id": "m"}]}));
+            assert!(a.rx.recv_timeout(WAIT).is_err());
+        }),
+        script(|a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-1", "tu-1");
+            codex_complete(&a, "th-1", "tu-1");
+        }),
+    ]);
+    let other = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    other.discover_models(&f.ctx).unwrap();
+    other.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+    assert_eq!(launcher.launches().len(), 2);
 }
 
 #[test]
