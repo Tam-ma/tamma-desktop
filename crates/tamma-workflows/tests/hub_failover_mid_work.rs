@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tamma_providers::clock::SystemClock;
-use tamma_providers::driver::{ErrorKind, ProviderError, TurnEvent};
+use tamma_providers::driver::{ErrorKind, ProviderError, ReasonCode, TurnEvent};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::turns::ActiveTurnRegistry;
 use tamma_providers::usage::WindowKind;
@@ -195,6 +195,13 @@ fn a_coding_step_that_ran_out_after_editing_is_finished_by_another_provider() {
             ProviderError::new(ErrorKind::ModelUnavailable, "HTTP 404: model `m` not found"),
             "the account could not use its model",
         ),
+        (
+            ProviderError::refused(
+                ReasonCode::ClaudeCodeDidNotAsk,
+                "used a tool without asking",
+            ),
+            "Tamma stopped it, because its tool did not ask before a call",
+        ),
     ] {
         let rig = rig();
         let (_dir, root) = checkout();
@@ -218,6 +225,47 @@ fn a_coding_step_that_ran_out_after_editing_is_finished_by_another_provider() {
             assert!(prompt.contains(text), "missing {text:?} in:\n{prompt}");
         }
         // `b` continues from `a`'s edits, which are still in the worktree.
+        assert_eq!(
+            std::fs::read_to_string(root.join("lib.rs")).unwrap(),
+            "fn a() { b() }\n"
+        );
+    }
+}
+
+/// With no other account left the step says so with each account's reason, and is not run again
+/// by itself; one that is out of usage is waited for. The work so far stays.
+#[test]
+fn a_stopped_step_keeps_its_edits_when_no_account_is_left() {
+    for (last, reason, says) in [
+        (
+            ProviderError::refused(
+                ReasonCode::ClaudeCodeDidNotAsk,
+                "used a tool without asking",
+            ),
+            tamma_workflows::ports::NO_ACCOUNT,
+            "used a tool without asking Tamma",
+        ),
+        (
+            ProviderError::quota("five_hour", WindowKind::Session, Some(4_102_444_800_000)),
+            tamma_workflows::ports::WAITING_FOR_LIMITS,
+            "",
+        ),
+    ] {
+        let rig = rig();
+        let (_dir, root) = checkout();
+        let stopped = ProviderError::refused(
+            ReasonCode::ClaudeCodeDidNotAsk,
+            "used a tool without asking",
+        );
+        a_edits_then_stops(&rig, &root, Vec::new(), stopped);
+        rig.factory.account("b").fail_next_turn(last);
+
+        let e = rig.agent.turn(&coding_step(&root)).unwrap_err();
+
+        assert_eq!(rig.factory.account("b").counters().turns, 1);
+        assert_eq!(e.reason.as_deref(), Some(reason), "{e:?}");
+        assert!(!e.outcome_unknown && !e.retryable, "{e:?}");
+        assert!(e.message.contains(says), "{}", e.message);
         assert_eq!(
             std::fs::read_to_string(root.join("lib.rs")).unwrap(),
             "fn a() { b() }\n"

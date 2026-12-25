@@ -571,6 +571,8 @@ pub enum DaemonOp {
     #[serde(alias = "provider_quota_probe")]
     QuotaProbe {
         instance_id: String,
+        #[serde(default)]
+        person: bool,
     },
     /// Try again: is this out-of-usage account back? (One quiet read, or one small request.)
     #[serde(alias = "provider_limits_try_again")]
@@ -3149,8 +3151,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "instance_id", opt_id("instance_id", instance_id)?);
             "provider.quota.snapshot"
         }
-        DaemonOp::QuotaProbe { instance_id } => {
+        DaemonOp::QuotaProbe {
+            instance_id,
+            person,
+        } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            if *person {
+                m.insert("person".into(), json!(true));
+            }
             "provider.quota.probe"
         }
         DaemonOp::LimitsTryAgain { instance_id } => {
@@ -6568,6 +6576,15 @@ mod tests {
         let empty_title =
             op(json!({"op": "brain_run_start", "workflow_id": "w", "title": "  "})).unwrap();
         assert!(plan(&empty_title).is_err());
+    }
+
+    #[test]
+    fn a_check_says_when_the_person_asked_for_it() {
+        for person in [true, false] {
+            let raw = json!({"op": "quota_probe", "instance_id": "a", "person": person});
+            let (_, params) = plan(&op(raw).unwrap()).unwrap();
+            assert_eq!(params.get("person").is_some(), person);
+        }
     }
 
     #[test]

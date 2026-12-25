@@ -257,7 +257,7 @@ enum Owner {
 impl Owner {
     fn free(&self, now: &Held<'_>) -> bool {
         match self {
-            Owner::Run(id) => now.finished_runs.contains(id),
+            Owner::Run(id) => now.runs.ended.contains(id),
             Owner::AgentsIdle => now.agents_idle,
         }
     }
@@ -721,9 +721,9 @@ fn discover(loc: &Locations, cancel: &AtomicBool) -> Result<Vec<Entry>, Cancelle
 pub(crate) struct BuildCaches(pub(crate) Arc<Locations>);
 
 impl BuildCaches {
-    /// Finished runs and whether agents are idle, read now (outside the gates).
-    fn now(&self) -> (HashSet<String>, bool) {
-        ((self.0.finished)(), !(self.0.agents_busy)())
+    /// Ended runs and whether agents are idle, read now (outside the gates).
+    fn now(&self) -> (tamma_workflows::EndedRuns, bool) {
+        ((self.0.runs)(), !(self.0.agents_busy)())
     }
 
     fn category(row: &str) -> Result<Category, ClearError> {
@@ -739,9 +739,9 @@ impl Section for BuildCaches {
 
     fn measure(&self, cancel: &AtomicBool) -> Result<SectionReport, Cancelled> {
         let entries = discover(&self.0, cancel)?;
-        let (finished, idle) = self.now();
+        let (runs, idle) = self.now();
         let held = Held {
-            finished_runs: &finished,
+            runs: &runs,
             agents_idle: idle,
         };
         let mut rows = Vec::with_capacity(Category::ALL.len());
@@ -793,9 +793,9 @@ impl Clearing for BuildCaches {
             .into_iter()
             .filter(|e| e.category == category)
             .collect();
-        let (finished, idle) = self.now();
+        let (runs, idle) = self.now();
         let now = Held {
-            finished_runs: &finished,
+            runs: &runs,
             agents_idle: idle,
         };
         let free: Vec<PathBuf> = entries
@@ -815,6 +815,10 @@ impl Clearing for BuildCaches {
             action: category.action(),
             // Local only: shown on the confirm step, never in an event.
             paths: free.iter().map(|p| p.display().to_string()).collect(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            state: None,
+            note: None,
             bytes: usage.bytes,
             files: usage.files,
         })

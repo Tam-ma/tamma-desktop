@@ -7,10 +7,16 @@ import {
   parseInbound,
 } from "./protocol.js";
 import { AsyncQueue } from "./queue.js";
-import type { CanUseTool, PermissionResult, SdkModule, SdkOptions, SdkQuery, SdkUserMessage } from "./sdk.js";
+import {
+  type CanUseTool,
+  type PermissionResult,
+  type SdkModule,
+  type SdkOptions,
+  type SdkQuery,
+  type SdkUserMessage,
+  versionOf,
+} from "./sdk.js";
 
-/** Default bound on how long a tool approval may wait before it is denied. */
-export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
 /** Grace between a cooperative interrupt and a hard abort. */
 export const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
 const ERROR_BUDGET = 2_048;
@@ -23,7 +29,10 @@ export interface BridgeIo {
 }
 
 export interface BridgeOptions {
-  readonly loadSdk: () => Promise<{ sdk: SdkModule; version: string | null }>;
+  readonly loadSdk: () => Promise<{ sdk: SdkModule; version: string | null; claudeVersion?: string | null }>;
+  /** The version of the Claude Code at this path (`null`: it does not say). */
+  readonly versionOf?: (binary: string) => Promise<string | null>;
+  /** Denies a tool approval left open this long. Without it the driver decides how long. */
   readonly approvalTimeoutMs?: number;
   readonly interruptGraceMs?: number;
 }
@@ -34,10 +43,17 @@ export function errorText(e: unknown): string {
   return raw.length > ERROR_BUDGET ? `${raw.slice(0, ERROR_BUDGET)}…` : raw;
 }
 
-function userMessage(text: string): SdkUserMessage {
+/** Ends a message that has an `@` in it or starts with a `/`. */
+export const MESSAGE_END =
+  "(End of message. A file named after an at sign is not attached: if the message asks you to look at it, read it with your tools.)";
+
+/** A message attaches no file and runs no command: the agent reads the text as written, and
+ * uses a file or a skill through a tool call. */
+export function userMessage(text: string): SdkUserMessage {
+  const blocks = text.includes("@") || text.trimStart().startsWith("/") ? [text, MESSAGE_END] : [text];
   return {
     type: "user",
-    message: { role: "user", content: [{ type: "text", text }] },
+    message: { role: "user", content: blocks.map((t) => ({ type: "text", text: t })) },
     parent_tool_use_id: null,
     session_id: "",
   };
@@ -48,7 +64,7 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
   const mcpServers = Object.fromEntries(
     Object.entries(start.mcpServers).map(([name, s]) => [
       name,
-      { type: "stdio" as const, command: s.command, args: [...s.args], env: { ...s.env } },
+      { type: "stdio" as const, command: s.command, args: [...s.args], env: { ...s.env }, ...(s.timeout === undefined ? {} : { timeout: s.timeout }) },
     ]),
   );
   return {
@@ -72,6 +88,9 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
     ...(start.allowedTools === null && !start.ownSettingsOnly
       ? {}
       : { settingSources: [], strictMcpConfig: true, permissionMode: "default" as const }),
+    ...(start.settings === null
+      ? {}
+      : { extraArgs: { settings: start.settings }, allowedTools: [], permissionMode: "default" as const }),
     ...(start.maxTurns === null ? {} : { maxTurns: start.maxTurns }),
   };
 }
@@ -90,7 +109,7 @@ export function withoutSandboxEscape(input: Record<string, unknown>): Record<str
 interface Pending {
   readonly input: Record<string, unknown>;
   readonly resolve: (r: PermissionResult) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
+  readonly timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /**
@@ -98,7 +117,7 @@ interface Pending {
  * (0 after a clean `done`, 1 after a fatal error).
  */
 export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<number> {
-  const approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+  const { approvalTimeoutMs } = options;
   const interruptGraceMs = options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
   const lines = io.lines[Symbol.asyncIterator]();
   let failed = false;
@@ -107,7 +126,7 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     failed = true;
   };
 
-  let loaded: { sdk: SdkModule; version: string | null };
+  let loaded: { sdk: SdkModule; version: string | null; claudeVersion?: string | null };
   try {
     loaded = await options.loadSdk();
   } catch (e) {
@@ -131,7 +150,9 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
   }
 
   const prompt = new AsyncQueue<SdkUserMessage>();
-  prompt.push(userMessage(start.prompt));
+  // With `settings` the prompt waits until the driver has seen what the session runs with.
+  let held = start.settings !== null;
+  if (!held) prompt.push(userMessage(start.prompt));
   const abortController = new AbortController();
   const pending = new Map<string, Pending>();
   let nextRequest = 0;
@@ -150,20 +171,15 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     for (const id of [...pending.keys()]) settle(id, { behavior: "deny", message });
   };
 
-  const allowlist = start.allowedTools;
   const canUseTool: CanUseTool = (toolName, input, context) =>
     new Promise<PermissionResult>((resolve) => {
-      // Restricted turn: a tool outside the allowlist is denied here, never forwarded.
-      if (allowlist !== null && !allowlist.includes(toolName)) {
-        resolve({ behavior: "deny", message: "the tool is not in this turn's allowlist" });
-        return;
-      }
+      // Tamma refuses a tool outside a restricted turn's list: it must hear of every call.
       nextRequest += 1;
       const requestId = `a${nextRequest}`;
-      const timer = setTimeout(
-        () => settle(requestId, { behavior: "deny", message: "approval timed out" }),
-        approvalTimeoutMs,
-      );
+      const timer =
+        approvalTimeoutMs === undefined
+          ? undefined
+          : setTimeout(() => settle(requestId, { behavior: "deny", message: "approval timed out" }), approvalTimeoutMs);
       pending.set(requestId, { input, resolve, timer });
       context.signal.addEventListener(
         "abort",
@@ -187,6 +203,25 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     fail(errorText(e));
     io.write({ type: "done" });
     return 1;
+  }
+
+  if (held) {
+    void (async () => {
+      // The driver refuses a session that cannot say (`null`).
+      const ask = async <T>(question: () => Promise<T> | undefined): Promise<T | null> => {
+        try {
+          return (await question()) ?? null;
+        } catch {
+          return null;
+        }
+      };
+      const binary = start.claudeBinary;
+      const [settings, claudeVersion] = await Promise.all([
+        ask(() => query.getSettings?.()),
+        binary === null ? (loaded.claudeVersion ?? null) : ask(() => (options.versionOf ?? versionOf)(binary)),
+      ]);
+      io.write({ type: "settings", settings, claudeVersion });
+    })();
   }
 
   const interrupt = async (): Promise<void> => {
@@ -231,7 +266,11 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
         const frame = parseInbound(next.value);
         switch (frame.type) {
           case "user":
-            if (!resultSeen && !interrupted) prompt.push(userMessage(frame.text));
+            if (!held && !resultSeen && !interrupted) prompt.push(userMessage(frame.text));
+            break;
+          case "proceed":
+            if (held && !interrupted) prompt.push(userMessage(start.prompt));
+            held = false;
             break;
           case "approval":
             applyApproval(frame);

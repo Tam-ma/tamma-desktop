@@ -29,9 +29,10 @@ use serde_json::{json, Map, Value};
 use crate::driver::{
     ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
     HealthReport, ModelOption, ModelOptionChoice, ModelOptionKind, Protocol, ProviderDriver,
-    ProviderError, TokenUsage, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest,
-    UserQuestionRequest,
+    ProviderError, ReasonCode, TokenUsage, TurnEvent, TurnExecutionContext, TurnOutcome,
+    TurnRequest, UserQuestionRequest,
 };
+use crate::drivers::claude_files::LeftOut;
 use crate::drivers::harness::{
     classify_stderr, classify_text, claude_limit_notice_error, claude_result_after_with_models,
     claude_usage, claude_usage_reported, is_claude_limit_notice, normalize_claude_model,
@@ -325,8 +326,37 @@ pub(crate) enum Inbound {
     Result(Value),
     /// A bare JSON result without a `type` (single-shot `--output-format json` fallback).
     Legacy(Value),
+    /// The answer to one of the questions a session opens with ([`Opening`]); `None` when the
+    /// peer could not answer.
+    Answer {
+        about: String,
+        value: Option<Value>,
+    },
     Fatal(ProviderError),
 }
+
+/// How a session opens: `first` is written at once, `held` (the prompt) only once the peer's
+/// answer shows that every tool call will ask Tamma ([`gate_confirmed`]). With nothing held
+/// the session is not checked.
+#[derive(Debug, Default)]
+pub(crate) struct Opening {
+    pub first: Vec<Value>,
+    pub held: Vec<Value>,
+    /// The turn's folder and the person's, for what a later message mentions
+    /// ([`part_mentions`]).
+    pub cwd: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+    /// How long both answers may take ([`OPENING_TIMEOUT`]).
+    pub answer_within: Duration,
+}
+
+/// How long a session has to answer its two questions. They come before any model request, so
+/// a healthy one answers in well under a second.
+const OPENING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The two questions a session opens with.
+const VERSION_ANSWER: &str = "tamma-version";
+const SETTINGS_ANSWER: &str = "tamma-settings";
 
 /// Active Anthropic `stream_event` message state tracked per `parent_tool_use_id` (with `None`
 /// for the top-level stream) so interleaved subagent streams never clobber each other's dedupe key
@@ -378,9 +408,44 @@ pub(crate) struct StreamState {
     saw_partial: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
+    /// The calls the session asked about, by their id.
+    asked_tools: HashSet<String>,
+    /// The tools of questions that named no call: each covers one call of that tool.
+    asked_unnamed: Vec<String>,
+    /// The calls without a result yet, by their id: the tool and its input.
+    open_calls: std::collections::HashMap<String, (String, Value)>,
+    /// The calls that have a result and were never asked about. A tool never announced is `None`.
+    unasked: Vec<Option<(String, Value)>>,
 }
 
 impl StreamState {
+    /// Whether one of the questions without an id was about a call of `tool`; it covers only one.
+    fn asked_unnamed(&mut self, tool: Option<&str>) -> bool {
+        let at = self
+            .asked_unnamed
+            .iter()
+            .position(|asked| tool.is_none_or(|t| t == asked));
+        at.map(|i| self.asked_unnamed.swap_remove(i)).is_some()
+    }
+
+    /// Whether every call Tamma was not asked about, finished or not, surely stayed in `root`.
+    fn unasked_stayed_in(&self, root: Option<&Path>) -> bool {
+        let open = self
+            .open_calls
+            .iter()
+            .filter(|(id, _)| !self.asked_tools.contains(*id))
+            .map(|(_, call)| Some(call));
+        self.unasked
+            .iter()
+            .map(Option::as_ref)
+            .chain(open)
+            .all(|call| {
+                root.zip(call).is_some_and(|(root, (tool, input))| {
+                    crate::outside_effects::stays_in(root, tool, input)
+                })
+            })
+    }
+
     fn observe_model(&mut self, model: &str, is_primary: bool) {
         if is_primary {
             match &self.primary_model {
@@ -666,6 +731,24 @@ fn exit_code_line(text: &str) -> Option<i32> {
         .ok()
 }
 
+/// Whether an error result is Claude Code's own refusal, which needs no question. `raw` is its
+/// `tool_use_result`: there, the text of an added server's tool is repeated in full.
+fn refused_by_itself(tool: Option<&str>, text: &str, raw: Option<&Value>) -> bool {
+    const TAG: &str = "<tool_use_error>";
+    let text = text.trim_start();
+    let tagged = text.starts_with(TAG);
+    if tool.is_none_or(|t| t.starts_with("mcp__")) {
+        return tagged
+            && raw
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.contains(TAG));
+    }
+    let line = text.lines().next().unwrap_or_default().to_ascii_lowercase();
+    tagged
+        || line.contains("denied access")
+        || (line.contains("permission") && !line.contains("permission denied"))
+}
+
 /// Claude tool_result `content`: a string or an array of `{type: text, text}` blocks.
 fn tool_result_text(content: &Value) -> String {
     match content {
@@ -782,12 +865,26 @@ fn rate_limit_window(kind: &str) -> String {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StreamJsonWire;
 
+/// Ends a message that has an `@` in it or starts with a `/` ([`user_content`]).
+const MESSAGE_END: &str = "(End of message. A file named after an at sign is not attached: if \
+the message asks you to look at it, read it with your tools.)";
+
+/// A message to the agent. It attaches no file and runs no command: the agent reads the text as
+/// written, and uses a file or a skill through a tool call.
+fn user_content(text: &str) -> Value {
+    let mut blocks = vec![json!({"type": "text", "text": text})];
+    if text.contains('@') || text.trim_start().starts_with('/') {
+        blocks.push(json!({"type": "text", "text": MESSAGE_END}));
+    }
+    Value::Array(blocks)
+}
+
 impl Wire for StreamJsonWire {
     fn user_frame(&self, text: &str) -> Value {
         json!({
             "type": "user",
             "session_id": "",
-            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            "message": {"role": "user", "content": user_content(text)},
             "parent_tool_use_id": null,
         })
     }
@@ -1009,6 +1106,9 @@ impl Wire for StreamJsonWire {
                         Some("tool_use") => {
                             let id = str_at(&b, "id").unwrap_or_default().to_owned();
                             if st.started_tools.insert(id.clone()) {
+                                let name = str_at(&b, "name").unwrap_or_default().to_owned();
+                                let input = b.get("input").cloned().unwrap_or(Value::Null);
+                                st.open_calls.insert(id.clone(), (name, input));
                                 out.push(Inbound::Event(TurnEvent::ToolCallStarted {
                                     call_id: id,
                                     name: str_at(&b, "name").unwrap_or_default().into(),
@@ -1036,9 +1136,19 @@ impl Wire for StreamJsonWire {
                     if st.completed_tools.insert(id.clone()) {
                         let text = tool_result_text(b.get("content").unwrap_or(&Value::Null));
                         let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        let exit_code = is_error.then(|| exit_code_line(&text)).flatten();
+                        let call = st.open_calls.remove(&id);
+                        let tool = call.as_ref().map(|(tool, _)| tool.as_str());
+                        let asked = st.asked_tools.contains(&id) || st.asked_unnamed(tool);
+                        if !asked
+                            && !(is_error
+                                && refused_by_itself(tool, &text, v.get("tool_use_result")))
+                        {
+                            st.unasked.push(call);
+                        }
                         out.push(Inbound::Event(TurnEvent::ToolCallCompleted {
                             call_id: id,
-                            exit_code: is_error.then(|| exit_code_line(&text)).flatten(),
+                            exit_code,
                             output: tamma_core::redact::sanitize(&text, TOOL_OUTPUT_BUDGET),
                             is_error,
                         }));
@@ -1073,9 +1183,20 @@ impl Wire for StreamJsonWire {
                         suggestions: req.get("permission_suggestions").cloned(),
                         tool_set: Some(crate::tool_actions::ToolSet::Claude),
                     };
-                    push_approval(approval, &mut out);
+                    push_approval(approval, st, &mut out);
                 } else {
                     out.push(Inbound::UnsupportedControl { request_id });
+                }
+            }
+            "control_response" => {
+                let reply = v.get("response").unwrap_or(&Value::Null);
+                if let Some(about) = str_at(reply, "request_id") {
+                    out.push(Inbound::Answer {
+                        about: about.to_owned(),
+                        value: (str_at(reply, "subtype") == Some("success"))
+                            .then(|| reply.get("response").cloned())
+                            .flatten(),
+                    });
                 }
             }
             _ => {}
@@ -1107,6 +1228,7 @@ pub(crate) const CLAUDE_TOOLS: &[&str] = &[
     "KillShell",
     "LS",
     "LSP",
+    "ListAgents",
     "ListMcpResourcesTool",
     "Monitor",
     "MultiEdit",
@@ -1115,6 +1237,7 @@ pub(crate) const CLAUDE_TOOLS: &[&str] = &[
     "Read",
     "ReadMcpResourceTool",
     "RemoteTrigger",
+    "ReportFindings",
     "ScheduleWakeup",
     "SendMessage",
     "Skill",
@@ -1134,7 +1257,11 @@ pub(crate) const CLAUDE_TOOLS: &[&str] = &[
 ];
 
 /// `AskUserQuestion` is surfaced as a question first; the answer still flows through approval.
-fn push_approval(approval: ApprovalRequest, out: &mut Vec<Inbound>) {
+fn push_approval(approval: ApprovalRequest, st: &mut StreamState, out: &mut Vec<Inbound>) {
+    match &approval.tool_use_id {
+        Some(id) => drop(st.asked_tools.insert(id.clone())),
+        None => st.asked_unnamed.push(approval.tool_name.clone()),
+    }
     crate::tool_actions::log_if_unknown("claudeAgent", &approval);
     if approval.tool_name == "AskUserQuestion" {
         out.push(Inbound::Event(TurnEvent::UserQuestionRequested(
@@ -1203,7 +1330,15 @@ impl Wire for BridgeWire {
     fn decode(&self, v: Value, st: &mut StreamState) -> Vec<Inbound> {
         match str_at(&v, "type") {
             Some("sdk_message") => match v.get("message") {
-                Some(m) if m.is_object() => StreamJsonWire.decode(m.clone(), st),
+                Some(m) if m.is_object() => {
+                    // The session's own word for what the bridge said before the prompt went.
+                    if str_at(m, "subtype") == Some("init")
+                        && !version_accepted(str_at(m, "claude_code_version"))
+                    {
+                        return vec![Inbound::Fatal(outdated())];
+                    }
+                    StreamJsonWire.decode(m.clone(), st)
+                }
                 _ => Vec::new(),
             },
             Some("approval_request") => {
@@ -1216,7 +1351,7 @@ impl Wire for BridgeWire {
                     tool_set: Some(crate::tool_actions::ToolSet::Claude),
                 };
                 let mut out = Vec::new();
-                push_approval(approval, &mut out);
+                push_approval(approval, st, &mut out);
                 out
             }
             // The bridge's refusal of a `start` field it does not know (`onlyKeys`).
@@ -1225,6 +1360,16 @@ impl Wire for BridgeWire {
             {
                 vec![Inbound::Fatal(ProviderError::unsupported(BRIDGE_OUTDATED))]
             }
+            Some("settings") => vec![
+                Inbound::Answer {
+                    about: SETTINGS_ANSWER.to_owned(),
+                    value: v.get("settings").cloned().filter(|s| !s.is_null()),
+                },
+                Inbound::Answer {
+                    about: VERSION_ANSWER.to_owned(),
+                    value: v.get("claudeVersion").map(|s| json!({"version": s})),
+                },
+            ],
             Some("error") => vec![Inbound::Fatal(classify_text(
                 str_at(&v, "message").unwrap_or("the Claude SDK bridge failed"),
             ))],
@@ -1363,7 +1508,12 @@ pub(crate) fn drive_session(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
 ) -> Result<TurnOutcome, ProviderError> {
-    drive_session_restricted(peer, wire, opening, exec, limits, None, None)
+    let opening = Opening {
+        first: opening.to_vec(),
+        held: Vec::new(),
+        ..Opening::default()
+    };
+    drive_session_restricted(peer, wire, &opening, exec, limits, None, None)
 }
 
 /// [`drive_session`] with a tool allowlist: approval requests for any tool outside
@@ -1371,7 +1521,7 @@ pub(crate) fn drive_session(
 pub(crate) fn drive_session_restricted(
     mut peer: Peer,
     wire: &dyn Wire,
-    opening: &[Value],
+    opening: &Opening,
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
@@ -1512,14 +1662,14 @@ fn attach_claude_partial(
 fn drive_inner(
     peer: &mut Peer,
     wire: &dyn Wire,
-    opening: &[Value],
+    opening: &Opening,
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
     launched_model: Option<&str>,
 ) -> Result<TurnOutcome, ProviderError> {
     let started = Instant::now();
-    for frame in opening {
+    for frame in &opening.first {
         if !peer.send(frame) {
             peer.process.kill();
             let stderr = peer.take_stderr();
@@ -1544,12 +1694,28 @@ fn drive_inner(
     // When a cancelled peer is killed: `cancel_grace` after the interrupt for it to answer,
     // then, once it has answered, `exit_grace` after the answer for it to close stdout.
     let mut kill_at: Option<Instant> = None;
+    // The prompt waits until the peer has answered both questions.
+    let mut held = Some(&opening.held).filter(|h| !h.is_empty());
+    let mut version_known = false;
+    let mut settings_known = false;
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
     let mut rejection: Option<LimitRejection> = None;
 
     'frames: loop {
         let now = Instant::now();
+        // While the prompt is held nothing runs, so there is nothing to wait for.
+        if held.is_some() {
+            let cancelled = exec.cancel.is_cancelled();
+            if cancelled || now.saturating_duration_since(started) >= opening.answer_within {
+                peer.process.kill();
+                return Err(if cancelled {
+                    ProviderError::new(ErrorKind::Cancelled, "turn cancelled by the operator")
+                } else {
+                    no_answer()
+                });
+            }
+        }
         if exec.cancel.is_cancelled() && !interrupted {
             interrupt_seq += 1;
             peer.send(&wire.interrupt_frame(interrupt_seq));
@@ -1558,7 +1724,7 @@ fn drive_inner(
             // further result is coming, so the peer has `cancel_grace` to close stdout.
             kill_at = Some(now + limits.cancel_grace);
         }
-        if exec.working_time(now, started) >= limits.turn_timeout {
+        if exec.turn_time(started) >= limits.turn_timeout {
             peer.process.kill();
             return Err(attach_claude_partial(
                 ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
@@ -1567,9 +1733,13 @@ fn drive_inner(
                 launched_model,
             ));
         }
-        if outcome.is_none() && !interrupted && peer.stdin_open() {
+        if outcome.is_none() && !interrupted && held.is_none() && peer.stdin_open() {
             while let Some(text) = exec.try_steer() {
-                peer.send(&wire.user_frame(&text));
+                peer.send(&wire.user_frame(&part_mentions(
+                    &text,
+                    opening.cwd.as_deref(),
+                    opening.home.as_deref(),
+                )));
             }
         }
         let wait = kill_at.map_or(POLL, |at| at.saturating_duration_since(now).min(POLL));
@@ -1602,7 +1772,8 @@ fn drive_inner(
         let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        for inbound in wire.decode(frame, &mut st) {
+        let decoded = wire.decode(frame, &mut st);
+        for inbound in decoded {
             match inbound {
                 Inbound::Event(e) => {
                     if let Some(r) = LimitRejection::of(&e) {
@@ -1715,6 +1886,35 @@ fn drive_inner(
                     }
                 }
                 Inbound::Legacy(v) => legacy = Some(v),
+                Inbound::Answer { about, value } => {
+                    let Some(frames) = held else { continue };
+                    let checked = match about.as_str() {
+                        VERSION_ANSWER => {
+                            version_known =
+                                version_accepted(value.as_ref().and_then(|v| str_at(v, "version")));
+                            version_known.then_some(()).ok_or_else(outdated)
+                        }
+                        SETTINGS_ANSWER => gate_confirmed(value.as_ref()).map(|hooks| {
+                            settings_known = true;
+                            if hooks {
+                                exec.note_hooks_off();
+                            }
+                        }),
+                        _ => continue,
+                    };
+                    if let Err(e) = checked {
+                        // The prompt was not sent, and will not be.
+                        outcome = Some(Err(e));
+                        peer.close_stdin();
+                        break 'frames;
+                    }
+                    if version_known && settings_known {
+                        held = None;
+                        for frame in frames {
+                            peer.send(frame);
+                        }
+                    }
+                }
                 Inbound::Fatal(e) => {
                     // Stop reading: a later frame (a v1 bridge's own `error` after an
                     // incompatible `ready`, or an `approval_request`) must neither replace this
@@ -1730,6 +1930,17 @@ fn drive_inner(
                 }
             }
         }
+        if !st.unasked.is_empty() && !interrupted && !opening.held.is_empty() {
+            peer.process.kill();
+            let mut stop = ran_unasked();
+            stop.outcome_uncertain = !st.unasked_stayed_in(opening.cwd.as_deref());
+            return Err(attach_claude_partial(
+                stop,
+                outcome.take(),
+                &mut st,
+                launched_model,
+            ));
+        }
     }
 
     peer.close_stdin();
@@ -1737,6 +1948,9 @@ fn drive_inner(
         peer.process.kill();
     }
     let stderr = peer.take_stderr();
+    if held.is_some() && outcome.is_none() && stderr.trim().is_empty() {
+        return Err(no_answer());
+    }
     if interrupted {
         return Err(attach_claude_partial(
             cancelled(),
@@ -1785,7 +1999,7 @@ fn drive_inner(
         }
         (None, None) if !stderr.trim().is_empty() => {
             let mut e = classify_stderr(&stderr);
-            e.outcome_uncertain = e.kind == ErrorKind::Unknown;
+            e.outcome_uncertain = e.kind == ErrorKind::Unknown && held.is_none();
             Err(attach_claude_partial(e, None, &mut st, launched_model))
         }
         (None, None) => Err(attach_claude_partial(
@@ -1828,9 +2042,11 @@ impl Default for ClaudeDriver {
 pub(crate) struct Launch {
     pub program: String,
     pub args: Vec<String>,
-    pub opening: Vec<Value>,
+    pub opening: Opening,
     pub transport: ClaudeTransport,
     pub mcp_file: Option<McpConfigFile>,
+    /// See [`LeftOut::names`].
+    pub left_out: Vec<String>,
 }
 
 fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String> {
@@ -1842,17 +2058,166 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
         .map(str::to_owned)
 }
 
-/// `--settings` permission rules that prevent Claude Code's built-in file tools from silently
-/// bypassing Tamma's `can_use_tool` gate inside `~/.claude*/projects/**` (and any configured
-/// absolute `CLAUDE_CONFIG_DIR/projects/**`).
+/// The oldest Claude Code whose turns are known to ask Tamma for every tool with
+/// [`gate_settings`]. An older one gets no turn.
+const OLDEST_VERSION: [u64; 3] = [2, 1, 273];
+
+/// Whether Claude Code's own `version` is known and not older than [`OLDEST_VERSION`].
+fn version_accepted(version: Option<&str>) -> bool {
+    let mut parts = version
+        .unwrap_or_default()
+        .split(['-', '+', ' '])
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse::<u64>);
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(Ok(a)), Some(Ok(b)), Some(Ok(c))) if [a, b, c] >= OLDEST_VERSION
+    )
+}
+
+fn outdated() -> ProviderError {
+    let [a, b, c] = OLDEST_VERSION;
+    ProviderError::refused(
+        ReasonCode::ClaudeCodeOutdated,
+        format!(
+            "this version of Tamma needs Claude Code {a}.{b}.{c} or newer. Update Claude Code \
+             (`claude update`), then try again"
+        ),
+    )
+}
+
+/// The session did not answer one of its two questions ([`Opening`]).
+fn no_answer() -> ProviderError {
+    ProviderError::refused(
+        ReasonCode::ClaudeCodeNoAnswer,
+        "Claude Code did not say which settings it runs with, so the turn did not start. Update \
+         Claude Code (`claude update`); if the account uses `@tamma/claude-sdk-bridge`, update \
+         and rebuild that too. Then try again",
+    )
+}
+
+/// A call ran that Tamma was not asked about: the turn stops here.
+fn ran_unasked() -> ProviderError {
+    ProviderError::refused(
+        ReasonCode::ClaudeCodeDidNotAsk,
+        "Claude Code used a tool without asking Tamma, so Tamma stopped the turn",
+    )
+}
+
+/// Checks the settings the session really runs with (`get_settings`: the person's, the
+/// project's, an organization's and Tamma's together) against [`gate_settings`]. An
+/// organization's settings outrank Tamma's. Returns whether the person's or the project's
+/// settings have hooks, which do not run.
+fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
+    let Some(settings) = answer.filter(|a| a["effective"].is_object()) else {
+        return Err(no_answer());
+    };
+    let now = &settings["effective"];
+    let has_hooks = |hooks: &Value| {
+        hooks.as_object().is_some_and(|events| {
+            events
+                .values()
+                .any(|e| e.as_array().is_some_and(|a| !a.is_empty()))
+        })
+    };
+    let sources = settings["sources"].as_array();
+    let from = |s: &Value, name: &str| str_at(s, "source") == Some(name);
+    let asks = now["permissions"]["ask"]
+        .as_array()
+        .is_some_and(|rules| rules.iter().any(|r| r == "*"));
+    // Tamma cannot turn an organization's hooks off.
+    let foreign_hooks = sources
+        .into_iter()
+        .flatten()
+        .any(|s| from(s, "policySettings") && has_hooks(&s["settings"]["hooks"]));
+    if !asks
+        || foreign_hooks
+        || sources.is_none()
+        || now["disableAllHooks"] != true
+        || now["sandbox"]["autoAllowBashIfSandboxed"] != false
+        || !matches!(
+            now["allowManagedPermissionRulesOnly"],
+            Value::Null | Value::Bool(false)
+        )
+    {
+        return Err(ProviderError::refused(
+            ReasonCode::ClaudeCodeManaged,
+            "a Claude Code setting on this computer, usually one from an organization, keeps \
+             Claude Code from asking Tamma before every action, so the turn did not start. Use \
+             another account or tool, or ask whoever manages this computer",
+        ));
+    }
+    Ok(sources.into_iter().flatten().any(|s| {
+        ["userSettings", "projectSettings", "localSettings"]
+            .iter()
+            .any(|name| from(s, name))
+            && has_hooks(&s["settings"]["hooks"])
+    }))
+}
+
+/// The settings every turn starts with, on top of the person's own: each tool call asks Tamma,
+/// and nothing else answers in its place. The person's `deny` rules still count.
+fn gate_settings(ctx: &DriverContext, left_out: &LeftOut) -> Map<String, Value> {
+    let mut settings = Map::new();
+    // Tamma decides every call, so no hook does.
+    settings.insert("disableAllHooks".into(), Value::Bool(true));
+    // A command asks in Claude Code's own sandbox too.
+    settings.insert("sandbox".into(), json!({"autoAllowBashIfSandboxed": false}));
+    settings.insert("permissions".into(), claude_projects_permissions(ctx));
+    settings.insert("claudeMdExcludes".into(), json!(left_out.globs));
+    settings
+}
+
+/// `text` with each mention of a file parted from its `@` (`@ src/a.rs`): a mention attaches
+/// nothing. A mention is an `@` at the start of the text or after a space, before the path of a
+/// file that is there, so code (`"@/lib/utils"`), a mail address, `@types/node` and `@decorator`
+/// stay as they are. See [`user_content`].
+fn part_mentions(text: &str, cwd: Option<&Path>, home: Option<&Path>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut starts_word = true;
+    for (at, c) in text.char_indices() {
+        out.push(c);
+        if c == '@' && starts_word && names_a_file(&text[at + 1..], cwd, home) {
+            out.push(' ');
+        }
+        starts_word = c.is_whitespace();
+    }
+    out
+}
+
+/// Whether what follows an `@` is the path of a file: absolute, in `home` (`~/`) or from `cwd`.
+fn names_a_file(rest: &str, cwd: Option<&Path>, home: Option<&Path>) -> bool {
+    let is_file = |name: &str| {
+        let path = match name.strip_prefix('~') {
+            Some(in_home) => home.map(|h| h.join(in_home.trim_start_matches(['/', '\\']))),
+            None => Some(cwd.map_or_else(|| PathBuf::from(name), |dir| dir.join(name))),
+        };
+        !name.is_empty() && path.is_some_and(|p| p.is_file())
+    };
+    if let Some(quoted) = rest.strip_prefix('"') {
+        return quoted.split('"').next().is_some_and(is_file);
+    }
+    let word = rest.split(char::is_whitespace).next().unwrap_or_default();
+    // `src/a.rs#L10` and `src/a.rs,` name the file too.
+    let name = word.split('#').next().unwrap_or_default();
+    is_file(word)
+        || is_file(name)
+        || is_file(name.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_'))
+}
+
+/// `--settings` permission rules: every tool asks, and Claude Code's own `projects` folder
+/// (`~/.claude*/projects/**` and any configured absolute `CLAUDE_CONFIG_DIR/projects/**`) stays
+/// closed to its built-in file tools.
 ///
 /// Claude Code's file permission matcher evaluates only `Read(...)` (covering `Read`, `Grep`, and
 /// `Glob`) and `Edit(...)` (covering `Edit`, `Write`, and `NotebookEdit`), in strict precedence
-/// order `deny` -> `ask` -> built-in auto-allow / `allow` (`--allowedTools`):
+/// order `deny` -> `ask` -> built-in auto-allow / `allow`:
 /// - `deny`: hard-blocks all edits/writes under `projects/**` via `Edit(...)`, plus direct reads
 ///   of `.jsonl` session transcripts and `memory/` files via `Read(...)`.
 /// - `ask`: forces `Read` (and `Grep`/`Glob`) under `projects/**` to invoke `can_use_tool` over
-///   stdio before Claude Code's default-mode / `CLAUDE_CONFIG_DIR` auto-allow or `--allowedTools`,
+///   stdio before Claude Code's default-mode / `CLAUDE_CONFIG_DIR` auto-allow,
 ///   so Tamma's gate can allow ONLY the active turn's own `tool-results/` read-only while refusing
 ///   everything else at level 101.
 fn claude_projects_permissions(ctx: &DriverContext) -> Value {
@@ -1864,7 +2229,8 @@ fn claude_projects_permissions(ctx: &DriverContext) -> Value {
             }
         }
     }
-    let mut ask = Vec::new();
+    // Every tool asks, also one a newer Claude Code adds.
+    let mut ask = vec![json!("*")];
     let mut deny = Vec::new();
     for p in &prefixes {
         ask.push(Value::String(format!("Read({p}/**)")));
@@ -1976,6 +2342,10 @@ impl ClaudeDriver {
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
         let prompt = Self::prompt(req);
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = ctx.env.get(home).map(PathBuf::from);
+        let prompt = part_mentions(&prompt, ctx.cwd.as_deref(), home.as_deref());
+        let left_out = LeftOut::of(ctx.cwd.as_deref(), home.as_deref());
         match transport {
             ClaudeTransport::StreamJson => {
                 let mut args: Vec<String> = vec![
@@ -1994,7 +2364,7 @@ impl ClaudeDriver {
                 if let Some(model) = model {
                     args.push(format!("--model={model}"));
                 }
-                let mut settings = Map::new();
+                let mut settings = gate_settings(ctx, &left_out);
                 if let Some(options) = &req.options {
                     if let Some(level) = options.reasoning_effort.as_deref() {
                         args.push(format!("--effort={}", safe_token("effort", level)?));
@@ -2005,13 +2375,6 @@ impl ClaudeDriver {
                         settings.insert("fastMode".into(), Value::Bool(fast));
                     }
                 }
-                let shared_folder =
-                    ctx.instance.account_home != crate::registry::AccountHome::Isolated;
-                if shared_folder {
-                    // The person's own Claude folder: their hooks must not run on Tamma's turns.
-                    settings.insert("disableAllHooks".into(), Value::Bool(true));
-                }
-                settings.insert("permissions".into(), claude_projects_permissions(ctx));
                 args.push("--settings".into());
                 args.push(Value::Object(settings).to_string());
                 if let Some(id) = resume {
@@ -2024,38 +2387,21 @@ impl ClaudeDriver {
                     args.push(format!("--max-turns={n}"));
                 }
                 if let Some(tools) = &req.allowed_tools {
-                    // `--tools` limits which built-in tools exist at all (`""` = none);
-                    // `--allowedTools` pre-approves exactly those. Anything else (e.g. an MCP
-                    // tool) still asks over stdio and is denied by the session gate.
-                    let list = tools.join(",");
+                    // `--tools` limits which built-in tools exist at all (`""` = none). None of them
+                    // has an answer yet: each call asks over stdio, a read too.
                     args.push("--tools".into());
-                    args.push(list.clone());
-                    // Mutating tools always go through the local argument approval handler.
-                    // Never pre-approve even read-only tools when there is no explicit project
-                    // working directory, because `spawn_peer` falls back to `ctx.profile_root`.
-                    let read_only = if ctx.cwd.is_some() && !req.private_folder {
-                        tools
-                            .iter()
-                            .filter(|name| {
-                                matches!(name.as_str(), "Read" | "read" | "Grep" | "Glob")
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    if !read_only.is_empty() {
-                        args.push("--allowedTools".into());
-                        args.push(read_only.join(","));
-                    }
+                    args.push(tools.join(","));
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
                     if !own_mcp_only {
                         args.push("--strict-mcp-config".into());
                     }
                     // Keep host permission rules out of restricted turns while retaining CLI login.
+                    let read_only = tools
+                        .iter()
+                        .all(|name| matches!(name.as_str(), "Read" | "read" | "Grep" | "Glob"));
                     let sources = if ctx.cwd.is_some()
                         && !req.private_folder
-                        && read_only.len() == tools.len()
+                        && read_only
                         && ctx.instance.account_home == crate::registry::AccountHome::Isolated
                     {
                         "--setting-sources=user"
@@ -2072,11 +2418,9 @@ impl ClaudeDriver {
                     // loaded (Claude Code waits for each to connect, up to 30 s, before the turn).
                     args.push("--strict-mcp-config".into());
                 }
-                if req.allowed_tools.is_some() || shared_folder || req.private_folder {
-                    // A person's own `defaultMode` (e.g. `bypassPermissions`) must not skip
-                    // Tamma's approval.
-                    args.push("--permission-mode=default".into());
-                }
+                // A person's own `defaultMode` must not skip Tamma's approval, nor refuse for it
+                // (`dontAsk`).
+                args.push("--permission-mode=default".into());
                 if req.no_native_agents {
                     // An Orchestrator turn's sub-agents run on threads of their own: Claude Code
                     // starts none. Defense in depth alongside `NATIVE_AGENT_REFUSAL` on stdio.
@@ -2100,9 +2444,24 @@ impl ClaudeDriver {
                 Ok(Launch {
                     program: Self::claude_program(&ctx.instance),
                     args,
-                    opening: vec![StreamJsonWire.user_frame(&prompt)],
+                    opening: Opening {
+                        first: [
+                            (VERSION_ANSWER, "get_binary_version"),
+                            (SETTINGS_ANSWER, "get_settings"),
+                        ]
+                        .map(|(id, subtype)| {
+                            json!({"type": "control_request", "request_id": id,
+                                "request": {"subtype": subtype}})
+                        })
+                        .to_vec(),
+                        held: vec![StreamJsonWire.user_frame(&prompt)],
+                        cwd: ctx.cwd.clone(),
+                        home,
+                        answer_within: OPENING_TIMEOUT,
+                    },
                     transport,
                     mcp_file,
+                    left_out: left_out.names,
                 })
             }
             ClaudeTransport::AgentSdk => {
@@ -2135,15 +2494,13 @@ impl ClaudeDriver {
                     "claudeBinary": claude_binary,
                     "includePartialMessages": true,
                 });
+                // On every turn: a bridge that does not know it refuses the turn.
+                start["settings"] = json!(Value::Object(gate_settings(ctx, &left_out)).to_string());
                 // Sent only on restricted turns: an older bridge rejects the unknown fields
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
                     start["allowedTools"] = json!(tools);
-                    if ((ctx.cwd.is_none() || req.private_folder) && !tools.is_empty())
-                        || tools
-                            .iter()
-                            .any(|t| !matches!(t.as_str(), "Read" | "read" | "Grep" | "Glob"))
-                    {
+                    if !tools.is_empty() {
                         // Older bridges reject unknown start fields, before launching a turn.
                         start["requireToolApproval"] = json!(true);
                     }
@@ -2159,9 +2516,16 @@ impl ClaudeDriver {
                 Ok(Launch {
                     program,
                     args,
-                    opening: vec![start],
+                    opening: Opening {
+                        first: vec![start],
+                        held: vec![json!({"type": "proceed"})],
+                        cwd: ctx.cwd.clone(),
+                        home,
+                        answer_within: OPENING_TIMEOUT,
+                    },
                     transport,
                     mcp_file: None,
+                    left_out: left_out.names,
                 })
             }
         }
@@ -2339,8 +2703,8 @@ impl ProviderDriver for ClaudeDriver {
         c.native_fork = true;
         c.handoff_injection = true;
         c.cancellation = true;
-        // `--tools` / `--allowedTools` / `--max-turns` (stream-json) and the SDK's
-        // `tools` / `allowedTools` / `maxTurns` (bridge), plus the session approval gate.
+        // `--tools` / `--max-turns` (stream-json) and the SDK's
+        // `tools` / `maxTurns` (bridge), plus the session approval gate.
         c.enforces_tool_allowlist = true;
         c.enforces_max_turns = true;
         match ClaudeTransport::from_config(&ctx.instance.config) {
@@ -2386,6 +2750,30 @@ impl ProviderDriver for ClaudeDriver {
     /// The probe starts `claude -p`, which can count against the plan.
     fn probe_runs_model(&self) -> bool {
         true
+    }
+
+    fn installed_tool(&self, ctx: &DriverContext) -> Option<String> {
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        let mut files = vec![crate::detect::resolve_executable_in_env(
+            &Self::claude_program(&ctx.instance),
+            &env,
+            cfg!(windows),
+        )?];
+        files.extend(absolute_config_path(&ctx.instance, "bridge_command").map(Into::into));
+        files
+            .iter()
+            .map(|file| {
+                // An update replaces the file, or points its link at another one.
+                let file = tamma_core::paths::canonicalize(file).ok()?;
+                let meta = std::fs::metadata(&file).ok()?;
+                Some(format!(
+                    "{file:?} {} {:?}",
+                    meta.len(),
+                    meta.modified().ok()?
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|f| f.join("\n"))
     }
 
     /// Ask the CLI for the same subscription windows as its usage view. No user frame.
@@ -2551,6 +2939,7 @@ impl ProviderDriver for ClaudeDriver {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
+        exec.note_files_left_out(&launch.left_out);
         let mut extra_env_owned: Vec<(&str, String)> = Vec::new();
         if let Some(g) = launcher_guard.as_ref() {
             if let Some(script) = g.script_path().to_str() {

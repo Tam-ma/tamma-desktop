@@ -53,7 +53,9 @@ use crate::hub::{ProviderHub, TurnSpec};
 pub const MAX_BUFFERED_EVENTS: usize = 10_000;
 /// Concurrently running streaming turns per daemon.
 pub const MAX_RUNNING_TURNS: usize = 16;
-/// Live-turn slots beyond [`MAX_RUNNING_TURNS`] only the person's messages to the Orchestrator
+/// Live turns in all, those that wait for a person too: each keeps its process.
+pub const MAX_LIVE_TURNS: usize = 64;
+/// Live-turn slots beyond [`MAX_RUNNING_TURNS`] and [`MAX_LIVE_TURNS`] only the person's messages to the Orchestrator
 /// may take ([`crate::hub::is_person_chat_key`]).
 pub const ORCHESTRATOR_RESERVE: usize = 2;
 /// Finished turns kept in memory for hot `events` / `status` reads.
@@ -64,8 +66,12 @@ const MAX_FINISHED_TURNS: usize = 64;
 pub const MAX_EVENTS_WAIT: Duration = Duration::from_secs(30);
 /// Largest page.
 pub const MAX_EVENTS_PAGE: usize = 1_000;
-/// Default bound on a pending interactive approval.
-pub const DEFAULT_INTERACTIVE_APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// A question to a person waits until they answer it, cancel the turn or quit, unless the
+/// caller asks for a bound (`approval_timeout_ms`).
+pub const DEFAULT_INTERACTIVE_APPROVAL_TIMEOUT: Duration = NO_TIMEOUT;
+
+/// A question to a person that waits until they answer, cancel or quit.
+pub const NO_TIMEOUT: Duration = Duration::MAX;
 /// Longest steering message.
 pub const MAX_STEER_BYTES: usize = 64 * 1024;
 const APPROVAL_POLL: Duration = Duration::from_millis(25);
@@ -302,7 +308,8 @@ type JudgeSlot = Arc<Mutex<Option<Arc<crate::orchestrator_judge::Attached>>>>;
 struct PendingApproval {
     request: ApprovalRequest,
     requested_at_ms: i64,
-    expires_at_ms: i64,
+    /// `None`: it waits until the person answers, cancels or quits.
+    expires_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<ApprovalHint>,
     /// What a project check in this call runs that changed since it was pinned (#244).
@@ -661,9 +668,10 @@ struct LiveTurn {
     /// A daemon-owned stage or delegated thread turn: its credential may also ask the
     /// Orchestrator and use the designer's tools.
     ask_eligible: bool,
-    /// This turn's approval bound and person-wait clock, for a call it makes through `tamma`
+    /// This turn's approval bound, for a call it makes through `tamma`
     /// ([`ActiveTurnRegistry::decide_proxied_tool`]). `None` for a turn that cannot ask.
-    proxied_approvals: Option<(Duration, Arc<crate::driver::PersonWaitClock>)>,
+    proxied_approvals: Option<Duration>,
+    person_wait: Arc<crate::driver::PersonWaitClock>,
     /// SHA-256 hex digest of the `TAMMA_AGENT_TOKEN` injected on this turn's `tamma` MCP server.
     agent_token_hash: Option<String>,
     workflow_id: String,
@@ -2107,8 +2115,11 @@ impl LiveTurn {
                     PendingApproval {
                         request: req.clone(),
                         requested_at_ms: now,
-                        expires_at_ms: now
-                            .saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
+                        expires_at_ms: (timeout != NO_TIMEOUT).then(|| {
+                            now.saturating_add(
+                                i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX),
+                            )
+                        }),
                         hint: review.hint,
                         check_changes: checks.changes.clone(),
                         confirmed_checks: checks.confirmed,
@@ -2629,7 +2640,8 @@ impl ApprovalHandler for RegistryApprovals {
             // The turn already finished (or the slot was consumed): fail closed.
             return ApprovalDecision::deny("the turn is no longer running");
         };
-        let deadline = Instant::now() + self.timeout;
+        // No deadline ([`NO_TIMEOUT`]): the person answers, cancels or quits.
+        let deadline = self.clock.now().checked_add(self.timeout);
         let wait = self.clock.begin();
         let (decision, cause) = loop {
             match rx.recv_timeout(APPROVAL_POLL) {
@@ -2648,11 +2660,11 @@ impl ApprovalHandler for RegistryApprovals {
                     "cancelled",
                 );
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|at| self.clock.now() >= at) {
                 break (ApprovalDecision::deny("approval timed out"), "timeout");
             }
         };
-        if cause == "operator" {
+        if matches!(cause, "operator" | "cancelled") {
             wait.answered();
         } else {
             drop(wait);
@@ -2990,6 +3002,13 @@ impl ActiveTurnRegistry {
             .map(|t| turn_identity(&t))
     }
 
+    /// The clock of a running turn's waits for a person.
+    pub fn person_wait(&self, turn_id: &str) -> Option<Arc<crate::driver::PersonWaitClock>> {
+        let turn = self.lock().get(turn_id).cloned()?;
+        let running = turn.lock().status == LiveTurnStatus::Running;
+        running.then(|| turn.person_wait.clone())
+    }
+
     /// Decides a tool call a running turn makes through its `tamma` MCP server
     /// (`tamma_mcp_call`), as if the harness had asked for it: `req.tool_name` is the call's
     /// own identity (`mcp__<server>__<tool>`). The same approvals decide it as any harness
@@ -3020,7 +3039,7 @@ impl ActiveTurnRegistry {
         let _held =
             tool_info.map(|info| crate::approvals::hold_proxied_tool_info(&req.request_id, info));
         let turn = self.authenticated_turn(turn_id, turn_token)?;
-        let Some((timeout, clock)) = turn.proxied_approvals.clone() else {
+        let Some(timeout) = turn.proxied_approvals else {
             return Some(ApprovalDecision::deny(
                 "this turn cannot ask for approval, so it cannot call an added MCP server",
             ));
@@ -3031,9 +3050,9 @@ impl ActiveTurnRegistry {
         };
         sink.on_event(TurnEvent::ApprovalRequested(req.clone()));
         let approvals = RegistryApprovals {
+            clock: turn.person_wait.clone(),
             turn,
             timeout,
-            clock,
         };
         Some(approvals.decide(req))
     }
@@ -3317,17 +3336,29 @@ impl ActiveTurnRegistry {
         }
         // The person's own messages to the Orchestrator keep a reserve: background agents,
         // wake-ups and step agents filling every slot never leave the person unanswered.
-        let limit = if spec.role.as_deref() == Some(crate::hub::ORCHESTRATOR_ROLE)
+        let reserve = if spec.role.as_deref() == Some(crate::hub::ORCHESTRATOR_ROLE)
             && crate::hub::is_person_chat_key(&spec.workflow_id)
         {
-            MAX_RUNNING_TURNS + ORCHESTRATOR_RESERVE
+            ORCHESTRATOR_RESERVE
         } else {
-            MAX_RUNNING_TURNS
+            0
         };
-        if running.len() >= limit {
+        // One that waits for a person does nothing meanwhile: it takes no one's slot.
+        let busy = running.iter().filter(|t| !t.person_wait.waiting());
+        if busy.count() >= MAX_RUNNING_TURNS + reserve {
             return Err(HubError::new(
                 tamma_core::ErrorCode::Overloaded,
                 "too many live provider turns",
+            ));
+        }
+        if running.len() >= MAX_LIVE_TURNS + reserve {
+            return Err(HubError::new(
+                tamma_core::ErrorCode::Overloaded,
+                format!(
+                    "{} agents are open already and most of them wait for an answer. Answer or \
+                     stop one, then try again",
+                    running.len()
+                ),
             ));
         }
         let control = thread_execution
@@ -3376,7 +3407,8 @@ impl ActiveTurnRegistry {
             turn_id: turn_id.clone(),
             turn_token,
             ask_eligible,
-            proxied_approvals: interactive.then(|| (timeout, clock.clone())),
+            proxied_approvals: interactive.then_some(timeout),
+            person_wait: clock.clone(),
             agent_token_hash,
             workflow_id: spec.workflow_id.clone(),
             project_id,
@@ -3445,7 +3477,12 @@ impl ActiveTurnRegistry {
             .with_inherited_env_slot(inherited_env_slot)
             .with_cli_slot(cli_slot)
             // The registry's own bound fires first so the resolution is recorded.
-            .with_approval_timeout(timeout + Duration::from_secs(2));
+            .with_approval_timeout(if timeout == NO_TIMEOUT {
+                crate::driver::DEFAULT_APPROVAL_TIMEOUT
+            } else {
+                timeout + Duration::from_secs(2)
+            })
+            .with_person_attending(interactive && timeout == NO_TIMEOUT);
         if interactive {
             exec = exec.with_approvals(Arc::new(RegistryApprovals {
                 turn: turn.clone(),
@@ -3475,7 +3512,8 @@ impl ActiveTurnRegistry {
         turn.push(json!({
             "type": "turn_started", "turn_id": turn_id, "workflow_id": spec.workflow_id,
             "interactive": interactive,
-            "approval_timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            "approval_timeout_ms": (timeout != NO_TIMEOUT)
+                .then(|| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
         }));
         Ok((turn, exec))
     }
@@ -4538,6 +4576,160 @@ mod tests {
                 && event.event["cause"] == "secret_check"
                 && event.event["code"] == "secret_staged"
         }));
+    }
+
+    /// A card waits for the person past every limit there is (5 minutes for a card, 10 for a
+    /// decision, 30 for a turn and the 2 hours once left out of it), whichever way the call
+    /// asks; then "yes" runs it, and "no" or a cancelled turn refuses it.
+    #[test]
+    fn a_card_waits_for_the_person_however_long_they_take() {
+        const MIN: Duration = Duration::from_secs(60);
+        #[derive(Debug, Clone, Copy)]
+        enum Way {
+            Harness,
+            Allowlist,
+            AddedServer,
+        }
+        for way in [Way::Harness, Way::Allowlist, Way::AddedServer] {
+            for answer in [
+                Some(ApprovalChoice::AllowOnce),
+                Some(ApprovalChoice::Deny),
+                None,
+            ] {
+                let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+                let start: TurnStartSpec =
+                    serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+                let (turn, exec) = registry
+                    .register(
+                        Arc::new(tamma_decide::RulesEngine),
+                        &start.turn_spec(),
+                        None,
+                        true,
+                        start.approval_timeout(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let exec = Arc::new(exec);
+                let started = exec.now();
+                let call = {
+                    let (registry, turn, exec) = (registry.clone(), turn.clone(), exec.clone());
+                    std::thread::spawn(move || {
+                        let mut req: ApprovalRequest =
+                            serde_json::from_value(json!({"tool_name":"Write","request_id":"1"}))
+                                .unwrap();
+                        match way {
+                            Way::Harness => ask(&exec, &req),
+                            Way::Allowlist => {
+                                exec.sink
+                                    .on_event(TurnEvent::ApprovalRequested(req.clone()));
+                                let allowed = ["Write".to_owned()];
+                                crate::tool_allowlist::decide(&exec, Some(&allowed), None, &req)
+                            }
+                            Way::AddedServer => {
+                                req.tool_name = "mcp__notes__add".into();
+                                let token = turn.turn_token.clone().unwrap();
+                                registry
+                                    .decide_proxied_tool(&turn.turn_id, &token, &req)
+                                    .unwrap()
+                            }
+                        }
+                    })
+                };
+                let give_up = Instant::now() + Duration::from_secs(10);
+                while !exec.person_wait().waiting() {
+                    assert!(Instant::now() < give_up, "{way:?}: no card");
+                    std::thread::yield_now();
+                }
+                assert_eq!(turn.lock().pending["1"].0.expires_at_ms, None);
+                for by in [6 * MIN, 5 * MIN, 30 * MIN, 125 * MIN, 5_000 * MIN] {
+                    exec.person_wait().advance(by);
+                    // Two looks at the clock, on both sides.
+                    std::thread::sleep(Duration::from_millis(220));
+                    assert!(!call.is_finished(), "{way:?}: ended after {by:?} more");
+                    assert!(turn.lock().pending.contains_key("1"), "{way:?}");
+                }
+                assert!(
+                    exec.turn_time(started) < MIN,
+                    "the turn's own time stands still"
+                );
+                match answer {
+                    Some(choice) => {
+                        registry
+                            .respond(&turn.turn_id, "1", choice, None, "desktop")
+                            .unwrap();
+                    }
+                    None => turn.control.cancel(),
+                }
+                let decision = call.join().unwrap();
+                assert_eq!(
+                    decision.is_allow(),
+                    answer == Some(ApprovalChoice::AllowOnce),
+                    "{way:?}/{answer:?}: {decision:?}"
+                );
+                assert!(!exec.person_wait().waiting());
+                assert!(exec.turn_time(started) < MIN, "{way:?}/{answer:?}");
+            }
+        }
+    }
+
+    /// Turns that wait for a person keep nobody else from starting.
+    #[test]
+    fn a_waiting_card_takes_no_turn_slot() {
+        let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+        let start = |i: usize| {
+            let spec: TurnStartSpec =
+                serde_json::from_value(json!({"workflow_id": format!("w{i}"), "input":"test"}))
+                    .unwrap();
+            registry.register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec.turn_spec(),
+                None,
+                true,
+                spec.approval_timeout(),
+                None,
+                None,
+            )
+        };
+        let running: Vec<_> = (0..MAX_RUNNING_TURNS).map(|i| start(i).unwrap()).collect();
+        assert!(
+            start(MAX_RUNNING_TURNS).is_err_and(|e| e.code == tamma_core::ErrorCode::Overloaded)
+        );
+        let req: ApprovalRequest =
+            serde_json::from_value(json!({"tool_name":"Write","request_id":"1"})).unwrap();
+        // A call Tamma still decides by itself is no wait for a person.
+        running[0]
+            .1
+            .sink
+            .on_event(TurnEvent::ApprovalRequested(req));
+        assert!(start(MAX_RUNNING_TURNS).is_err());
+        let clocks: Vec<_> = running
+            .iter()
+            .map(|(turn, ..)| registry.person_wait(&turn.turn_id).unwrap())
+            .collect();
+        let _wait = clocks[0].begin();
+        let next = start(MAX_RUNNING_TURNS).unwrap();
+        assert!(start(MAX_RUNNING_TURNS + 1).is_err());
+        // Waiting turns keep their processes: there is an end to them too.
+        let _waits: Vec<_> = clocks.iter().map(|c| c.begin()).collect();
+        let next_clock = registry.person_wait(&next.0.turn_id).unwrap();
+        let _next = next_clock.begin();
+        let more: Vec<_> = (MAX_RUNNING_TURNS + 1..MAX_LIVE_TURNS)
+            .map(|i| {
+                let turn = start(i).unwrap();
+                let clock = registry.person_wait(&turn.0.turn_id).unwrap();
+                std::mem::forget(clock.begin());
+                turn
+            })
+            .collect();
+        assert_eq!(running.len() + 1 + more.len(), MAX_LIVE_TURNS);
+        let full = start(MAX_LIVE_TURNS).err().unwrap();
+        assert_eq!(full.code, tamma_core::ErrorCode::Overloaded);
+        assert!(
+            full.message.contains("wait for an answer"),
+            "{}",
+            full.message
+        );
     }
 
     #[test]

@@ -53,7 +53,7 @@ it("refreshes limits for the verified registry account, then reports a refused v
   });
   const button = screen.getByTestId("provider-recheck-btn");
   await fireEvent.click(button);
-  expect(refresh).toHaveBeenCalledExactlyOnceWith("work");
+  expect(refresh).toHaveBeenCalledExactlyOnceWith("work", true);
   request.mockRejectedValueOnce(new Error("Verification refused"));
   await fireEvent.click(button);
   expect(await screen.findByRole("alert")).toHaveTextContent("Verification refused");

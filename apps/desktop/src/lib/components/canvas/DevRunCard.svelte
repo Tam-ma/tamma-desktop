@@ -56,10 +56,12 @@
   const weaker = $derived(active && run.lastErrorCode === "weaker_model_only");
   /** The step's prompt fits no available model's context window: no wait makes it fit. */
   const tooBig = $derived(active && run.lastErrorCode === "context_too_small");
+  /** No account can run the step and none waits on a reset: the detail says why for each. */
+  const noAccount = $derived(active && run.lastErrorCode === "provider_turn.no_ready_provider");
   /** The last turn's outcome is unknown and it may have changed the workspace, only a weaker
-   * model was left, or the prompt fits no window: Tamma holds the step until the person runs it
+   * model was left, the prompt fits no window, or no account can run it: Tamma holds the step until the person runs it
    * again. It never retries alone. */
-  const held = $derived(weaker || tooBig || (active && run.lastErrorCode === "DEVRUN.AGENT.RECONCILE_REQUIRED"));
+  const held = $derived(weaker || tooBig || noAccount || (active && run.lastErrorCode === "DEVRUN.AGENT.RECONCILE_REQUIRED"));
   let section = $state<HTMLElement | null>(null);
 
   let answers = $state<Record<string, string>>({});
@@ -215,9 +217,9 @@
   </div>
   {#if held}
     <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="group" aria-labelledby="{uid}-held" data-testid="devrun-held">
-      <p id="{uid}-held" class="font-medium">{i18n.t(weaker ? "devruns.weaker.title" : tooBig ? "devruns.contextTooSmall.title" : "devruns.held.title")}</p>
-      <p class="mt-1 text-muted">{i18n.t(weaker ? "devruns.weaker.body" : tooBig ? "devruns.contextTooSmall.body" : "devruns.held.body")}</p>
-      {#if tooBig && run.lastError}<p class="mt-1 text-2xs text-faint break-words" data-testid="devrun-held-detail">{run.lastError}</p>{/if}
+      <p id="{uid}-held" class="font-medium">{i18n.t(weaker ? "devruns.weaker.title" : tooBig ? "devruns.contextTooSmall.title" : noAccount ? "devruns.noAccount.title" : "devruns.held.title")}</p>
+      <p class="mt-1 text-muted">{i18n.t(weaker ? "devruns.weaker.body" : tooBig ? "devruns.contextTooSmall.body" : noAccount ? "devruns.noAccount.body" : "devruns.held.body")}</p>
+      {#if (tooBig || noAccount) && run.lastError}<p class="mt-1 text-2xs text-faint break-words whitespace-pre-line" data-testid="devrun-held-detail">{run.lastError}</p>{/if}
       <button type="button" class="btn btn-sm mt-1.5" disabled={sending !== null} onclick={() => void runAgain()} data-testid="devrun-run-again">{i18n.t("devruns.held.runAgain")}</button>
     </div>
   {:else if run.lastError && active}

@@ -397,8 +397,8 @@ async fn send_message(ctx: &Ctx, args: &ChatArgs) -> Result<Outcome, CliError> {
 
     // The Orchestrator's turn may stop on a tool call only the person can allow. Desktop shows
     // that card at once; this call would wait for the whole turn, so the person could never
-    // answer it until the approval timed out (Tabby i22t: 5 minutes, then denied). So: return
-    // as soon as a new approval waits in this project, and let the turn go on.
+    // answer it (Tabby i22t). So: return as soon as a new approval waits in this project, and
+    // let the turn go on.
     let waiting = async {
         let Ok(mut poll) = ctx.session().await else {
             return std::future::pending().await;

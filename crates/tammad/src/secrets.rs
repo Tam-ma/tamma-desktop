@@ -41,9 +41,9 @@ use targets::{Destination, Target};
 pub const REF_PREFIX: &str = "secret-ref:";
 /// Safety net: an unused ref or delivery file is gone after an hour.
 pub const MAX_LIFETIME: Duration = Duration::from_secs(60 * 60);
-const DEFAULT_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long a timed-out wait still waits for an answer that is already being saved.
 const ANSWER_GRACE: Duration = Duration::from_secs(120);
+/// The longest wait an agent can name. Without one, the card waits for the person's answer.
 const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 /// Keychain key of the fingerprint key (HMAC key and rolling base only).
 const FINGERPRINTS_KEY: &str = "guard.fingerprints";
@@ -700,18 +700,21 @@ impl SecretRequests {
     }
 
     async fn wait(&self, id: &str, owner: &str, timeout_ms: Option<u64>) -> Result<Value> {
-        let limit = timeout_ms
-            .map(Duration::from_millis)
-            .unwrap_or(DEFAULT_WAIT)
-            .clamp(Duration::from_secs(1), MAX_WAIT);
-        let deadline = tokio::time::Instant::now() + limit;
+        let deadline = timeout_ms.map(|ms| {
+            let limit = Duration::from_millis(ms).clamp(Duration::from_secs(1), MAX_WAIT);
+            tokio::time::Instant::now() + limit
+        });
         let mut rx = self.changed.subscribe();
         loop {
             rx.borrow_and_update();
             if let Some(result) = self.result(id, owner)? {
                 return Ok(result);
             }
-            match tokio::time::timeout_at(deadline, rx.changed()).await {
+            let changed = match deadline {
+                Some(at) => tokio::time::timeout_at(at, rx.changed()).await,
+                None => Ok(rx.changed().await),
+            };
+            match changed {
                 Ok(Ok(())) => continue,
                 _ => {
                     self.close(id, Status::TimedOut);

@@ -364,12 +364,12 @@ export function providerHealthText(v: unknown): string | null {
   const resetsAt = num(h, "resetsAt");
   const event = str(h, "event");
   const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string => {
-    // An account its own tool refused for billing says so, not just "can't run".
+    // An account that can't run for a known reason says so, not just "can't run".
     const code = str(h, "code");
     const what =
       issue === "out" && resetsAt !== null
         ? i18n.t("providerHealth.chat.outUntil", { account, time: formatResetTime(resetsAt) })
-        : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable")
+        : issue === "cannot_run" && (code === "billing_past_due" || code === "subscription_unusable" || code === "claude_code_outdated" || code === "claude_code_managed" || code === "claude_code_no_answer" || code === "claude_code_did_not_ask")
           ? i18n.t(`providerHealth.chat.${code}`, { account })
           : i18n.t(`providerHealth.chat.${issue}`, { account });
     if (fallback) {
@@ -387,6 +387,14 @@ export function providerHealthText(v: unknown): string | null {
     // Tamma keeps using the account: no fallback, just what to check.
     case "tools_hidden":
       return i18n.t("providerHealth.chat.tools_hidden", { account });
+    case "hooks_off":
+      return i18n.t("providerHealth.chat.hooks_off", { account });
+    case "files_left_out": {
+      if (Array.isArray(h["files"]) && h["files"].includes("*")) return i18n.t("providerHealth.chat.files_left_out_all");
+      const files = Array.isArray(h["files"]) ? h["files"].filter((f): f is string => typeof f === "string").join(", ") : "";
+      const more = typeof h["more"] === "number" ? h["more"] : 0;
+      return i18n.t(more > 0 ? "providerHealth.chat.files_left_out_more" : "providerHealth.chat.files_left_out", { files, more: String(more) });
+    }
     case "tools_back":
       return i18n.t("providerHealth.chat.toolsBack", { account });
     case "back":
@@ -1545,7 +1553,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const details = flowLabel ? [flowLabel] : [];
       const labels: Record<string, string> = {
         // A held built-in tool call has no start proposal: it waits for the person's OK.
-        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? i18n.t("chat.start.ready") : i18n.t("chat.tool.needsOk"),
+        "ORC.TOOL.APPROVAL_REQUIRED": proposalId
+          ? i18n.t("chat.start.ready")
+          // A yes in chat can't remove it: Tamma says what is unsaved and where to remove it.
+          : p["tool"] === "worktree.remove" ? i18n.t("chat.tool.copyStays") : i18n.t("chat.tool.needsOk"),
         "ORC.TOOL.DENIED": "Action blocked by your settings",
         "ORC.TOOL.FAILED": "Tamma could not complete the action",
       };

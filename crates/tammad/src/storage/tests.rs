@@ -11,6 +11,7 @@ use serde_json::Value;
 use tamma_core::agent_pids::AgentPidRegistry;
 use tamma_core::Seq;
 use tamma_store::{EventQuery, Retention, Store};
+use tamma_workflows::EndedRuns;
 
 use super::*;
 
@@ -46,7 +47,21 @@ struct Fixture {
 /// A hold that reads `ids` under its lock, as the workflows and threads services do.
 fn hold(ids: &Ids) -> HoldFn {
     let ids = ids.clone();
-    Arc::new(move |f: &mut dyn FnMut(&HashSet<String>)| f(&ids.lock().unwrap()))
+    Arc::new(move |f: &mut dyn FnMut(&EndedRuns)| f(&ended(&ids.lock().unwrap())))
+}
+
+/// What the workflows service says of these runs: one named `…-failed` or `…-open` can go on,
+/// and something still works for one named `…-busy`.
+fn ended(ids: &HashSet<String>) -> EndedRuns {
+    let named = |ends: &[&str]| -> HashSet<String> {
+        let ids = ids.iter().filter(|id| ends.iter().any(|e| id.ends_with(e)));
+        ids.cloned().collect()
+    };
+    EndedRuns {
+        ended: ids.clone(),
+        at_rest: ids.difference(&named(&["-busy"])).cloned().collect(),
+        can_go_on: named(&["-failed", "-open"]),
+    }
 }
 
 impl Fixture {
@@ -75,7 +90,7 @@ impl Fixture {
             root: self.root.clone(),
             store: self.store.clone(),
             workspace: self.workspace.clone(),
-            finished: Arc::new(move || finished.lock().unwrap().clone()),
+            runs: Arc::new(move || ended(&finished.lock().unwrap())),
             agents_busy: Arc::new(move || !agents.snapshot().is_empty()),
             projects: Arc::new(move || projects.lock().unwrap().clone()),
             package_caches: Arc::new(move || packages.lock().unwrap().clone()),
@@ -923,11 +938,11 @@ fn changing_on(fx: &Fixture, n: u64, change: impl Fn() + Send + Sync + 'static) 
     let calls = AtomicU64::new(0);
     let finished = fx.finished.clone();
     Gates {
-        hold_runs: Arc::new(move |f: &mut dyn FnMut(&HashSet<String>)| {
+        hold_runs: Arc::new(move |f: &mut dyn FnMut(&EndedRuns)| {
             if calls.fetch_add(1, Ordering::SeqCst) == n {
                 change();
             }
-            f(&finished.lock().unwrap())
+            f(&ended(&finished.lock().unwrap()))
         }),
         agents: fx.agents.clone(),
         launch_settle: Duration::ZERO,
@@ -1209,14 +1224,13 @@ fn an_active_runs_worktree_is_kept_and_a_finished_ones_can_go() {
     }
     assert_kept(&[&setup_live, &scratch_live]);
 
-    // A finished one with uncommitted changes is refused by the workspace and kept.
+    // A finished one with uncommitted changes is kept, and the refusal says where it is.
     let dirty_id = format!("worktree:{}", dirty.worktree_id);
-    assert_eq!(
-        clear(&storage, &fx.store, "worktrees", &dirty_id, PERSON)
-            .unwrap_err()
-            .code(),
-        "STORAGE.CLEAR_FAILED"
-    );
+    let err = storage.plan("worktrees", &dirty_id).unwrap_err();
+    assert_eq!(err.code(), "STORAGE.UNSAVED");
+    assert!(err
+        .message()
+        .contains(&dirty.worktree_path.display().to_string()));
     assert!(dirty.worktree_path.join("unsaved.txt").exists());
 
     // A finished, clean one goes, and only it.
@@ -1225,15 +1239,14 @@ fn an_active_runs_worktree_is_kept_and_a_finished_ones_can_go() {
     assert!(!done.worktree_path.exists());
     assert!(live.worktree_path.exists());
     let events = fx.cleared_events();
-    assert_eq!(events.len(), 4);
-    assert_eq!(events[2]["items_failed"], 1);
-    assert_eq!(events[3]["action"], "storage.clear.worktree");
-    assert_eq!(events[3]["kind"], "worktree");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2]["action"], "storage.clear.worktree");
+    assert_eq!(events[2]["kind"], "worktree");
     for e in &events {
         assert!(!e.to_string().contains(&done.worktree_id), "{e}");
     }
-    // The checkouts it acted on: the dirty one refused, the clean one removed, each named by
-    // its path (relative to Tamma's folder when inside it) with what it freed.
+    // The checkout it acted on, named by its path (relative to Tamma's folder when inside it)
+    // with what it freed.
     let shown = |p: &Path| tamma_core::act_events::shown_path(&p.to_string_lossy(), Some(&fx.root));
     let worktree_acts: Vec<(Value, Value, bool)> = fx
         .acts()
@@ -1249,10 +1262,7 @@ fn an_active_runs_worktree_is_kept_and_a_finished_ones_can_go() {
         .collect();
     assert_eq!(
         worktree_acts,
-        vec![
-            (json!(shown(&dirty.worktree_path)), json!("failed"), false),
-            (json!(shown(&done.worktree_path)), json!("ok"), true),
-        ]
+        vec![(json!(shown(&done.worktree_path)), json!("ok"), true),]
     );
 }
 
@@ -1302,6 +1312,40 @@ fn clearing_a_worktree_keeps_its_branch_and_checkpoints() {
     assert!(tip.success(), "the run branch `{branch}` must survive");
     assert_eq!(tip.text(), commit);
     assert_eq!(ws.checkpoints(&rec.worktree_id).len(), 1);
+}
+
+/// A local `.env` is no change to Git, yet it goes with the checkout: the preview names it, and
+/// one that came later needs a new preview.
+#[test]
+fn a_worktree_preview_names_the_ignored_files_that_go_too() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join(".git/info/exclude"), ".env*\n").unwrap();
+    let rec = worktree(&fx, &repo, "wf-env");
+    fx.finish("wf-env");
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    assert!(storage.plan("worktrees", &id).unwrap().ignored.is_empty());
+
+    std::fs::write(rec.worktree_path.join(".env"), "KEY=\n").unwrap();
+    let plan = storage.plan("worktrees", &id).unwrap();
+    assert_eq!(plan.ignored, [".env"]);
+
+    std::fs::write(rec.worktree_path.join(".env.local"), "KEY=\n").unwrap();
+    let go =
+        |token: &str| storage.clear_and_record(&fx.store, "worktrees", &id, token, PERSON, |_| {});
+    assert_eq!(
+        go(&plan.token).unwrap_err().code(),
+        "STORAGE.PREVIEW_EXPIRED"
+    );
+    assert!(rec.worktree_path.exists());
+
+    let plan = storage.plan("worktrees", &id).unwrap();
+    assert_eq!(plan.ignored, [".env", ".env.local"]);
+    go(&plan.token).unwrap();
+    assert!(!rec.worktree_path.exists());
+    // What an event says names no file.
+    assert!(!json!(fx.cleared_events()).to_string().contains(".env"));
 }
 
 /// A worktree removal that fails after the checkout went (here the registry can't be saved
@@ -1376,7 +1420,7 @@ fn a_commit_only_the_checkout_holds_keeps_the_checkout() {
     let id = format!("worktree:{}", rec.worktree_id);
 
     let err = clear(&storage, &fx.store, "worktrees", &id, PERSON).unwrap_err();
-    assert_eq!(err.code(), "STORAGE.CLEAR_FAILED");
+    assert_eq!(err.code(), "STORAGE.UNSAVED");
     assert!(
         err.message().contains("on no branch or checkpoint"),
         "{err:?}"
@@ -1419,3 +1463,186 @@ fn a_deleted_projects_checkpoints_are_listed_without_a_size() {
 
 #[path = "caches_tests.rs"]
 mod caches_tests;
+
+/// Nothing in a preview may stay unnamed: a worktree that can't be read gets none, and one that
+/// can't be read any more keeps what it holds.
+#[test]
+fn a_worktree_that_cannot_be_read_is_kept() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join(".git/info/exclude"), ".env\nnode_modules\n").unwrap();
+    std::fs::write(repo.join("package.json"), "{}\n").unwrap();
+    let rec = worktree(&fx, &repo, "wf-odd");
+    fx.finish("wf-odd");
+    let at = &rec.worktree_path;
+    std::fs::write(at.join(".env"), "KEY=\n").unwrap();
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    let plan = storage.plan("worktrees", &id).unwrap();
+
+    let ws = fx.workspace.clone().unwrap();
+    let own = ws
+        .git()
+        .cmd(at)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .run()
+        .unwrap()
+        .text();
+    std::fs::write(Path::new(&own).join("index"), "broken").unwrap();
+    let go = storage.clear_and_record(&fx.store, "worktrees", &id, &plan.token, PERSON, |_| {});
+    for err in [go.unwrap_err(), storage.plan("worktrees", &id).unwrap_err()] {
+        assert_eq!(err.code(), "STORAGE.UNREADABLE");
+        assert!(err.message().contains(&at.display().to_string()));
+    }
+    assert!(at.join(".env").exists());
+}
+
+/// The preview named `.env`; what is in it changed since.
+#[test]
+fn an_edit_after_the_preview_needs_a_new_one() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join(".git/info/exclude"), "*.log\n.env\n").unwrap();
+    let rec = worktree(&fx, &repo, "wf-edit");
+    fx.finish("wf-edit");
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    std::fs::write(rec.worktree_path.join(".env"), "KEY=\n").unwrap();
+    for n in 0..120 {
+        std::fs::write(rec.worktree_path.join(format!("{n}.log")), "x").unwrap();
+    }
+    let plan = storage.plan("worktrees", &id).unwrap();
+    assert_eq!((plan.ignored.len(), plan.ignored_total), (100, 121));
+    std::fs::write(rec.worktree_path.join(".env"), "KEY=longer\n").unwrap();
+    let go = storage.clear_and_record(&fx.store, "worktrees", &id, &plan.token, PERSON, |_| {});
+    assert_eq!(go.unwrap_err().code(), "STORAGE.PREVIEW_EXPIRED");
+    assert!(rec.worktree_path.join(".env").exists());
+}
+
+/// Git shows no change in a file it was told to skip, and doesn't look into build output.
+#[test]
+fn unsaved_work_git_does_not_show_keeps_the_worktree() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join("kept.txt"), "one\n").unwrap();
+    let ws = fx.workspace.clone().unwrap();
+    let git = |at: &Path, args: &[&str]| ws.git().cmd(at).args(args).run().unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "kept"]);
+    let rec = worktree(&fx, &repo, "wf-skip");
+    fx.finish("wf-skip");
+    let at = &rec.worktree_path;
+    git(at, &["update-index", "--assume-unchanged", "kept.txt"]);
+    std::fs::write(at.join("kept.txt"), "two\n").unwrap();
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    let err = clear(&storage, &fx.store, "worktrees", &id, PERSON).unwrap_err();
+    assert_eq!(err.code(), "STORAGE.UNSAVED");
+    assert_eq!(
+        std::fs::read_to_string(at.join("kept.txt")).unwrap(),
+        "two\n"
+    );
+}
+
+/// A run that failed, or that its last check left open, holds nothing back once its working
+/// copy has nothing unsaved: the person clears it, and its branch stays.
+#[test]
+fn an_ended_runs_clean_copy_can_go_although_it_did_not_finish() {
+    for run in ["wf-failed", "wf-open"] {
+        let mut fx = Fixture::new();
+        let repo = with_repo(&mut fx);
+        let rec = worktree(&fx, &repo, run);
+        fx.finish(run);
+        let storage = fx.storage();
+        let id = format!("worktree:{}", rec.worktree_id);
+        let report = measure(&storage);
+        let shown = row(&report, "worktrees", &id);
+        assert_eq!(shown.note, Some("run_unfinished"));
+        assert_eq!(shown.clear_action, Some("storage.clear.worktree"));
+        assert_eq!(
+            storage.plan("worktrees", &id).unwrap().note,
+            Some("run_unfinished")
+        );
+        clear(&storage, &fx.store, "worktrees", &id, PERSON).unwrap();
+        assert!(!rec.worktree_path.exists());
+        let ws = fx.workspace.clone().unwrap();
+        ws.git()
+            .cmd(&repo)
+            .args(["rev-parse", "--verify", rec.branch.as_deref().unwrap()])
+            .run()
+            .unwrap();
+    }
+}
+
+#[test]
+fn an_ended_runs_copy_with_unsaved_work_stays() {
+    for run in ["wf-failed", "wf-open"] {
+        let mut fx = Fixture::new();
+        let repo = with_repo(&mut fx);
+        let rec = worktree(&fx, &repo, run);
+        std::fs::write(rec.worktree_path.join("draft.txt"), "draft\n").unwrap();
+        fx.finish(run);
+        let id = format!("worktree:{}", rec.worktree_id);
+        let err = fx.storage().plan("worktrees", &id).unwrap_err();
+        assert_eq!(err.code(), "STORAGE.UNSAVED");
+        assert!(err.message().contains("has unsaved work, so it stays"));
+        assert!(err
+            .message()
+            .contains(&rec.worktree_path.display().to_string()));
+        assert!(rec.worktree_path.join("draft.txt").exists());
+    }
+}
+
+/// `wf-live` runs, waits or was stopped by quitting; a coding run still works for `wf-busy`.
+#[test]
+fn a_copy_something_still_works_in_stays() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    let copies = [
+        worktree(&fx, &repo, "wf-live"),
+        worktree(&fx, &repo, "wf-busy"),
+    ];
+    fx.finish("wf-busy");
+    let storage = fx.storage();
+    for rec in copies {
+        let id = format!("worktree:{}", rec.worktree_id);
+        let report = measure(&storage);
+        assert_eq!(row(&report, "worktrees", &id).note, Some("run_active"));
+        let err = storage.plan("worktrees", &id).unwrap_err();
+        assert_eq!(err.code(), "STORAGE.ACTIVE");
+        assert!(rec.worktree_path.exists());
+    }
+}
+
+/// Logs, scratch files and evidence hold no work: they can go once the run ended, however.
+#[test]
+fn a_failed_runs_logs_and_scratch_files_can_go() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    let rec = worktree(&fx, &repo, "wf-failed");
+    fx.finish("wf-failed");
+    let kept = [
+        (
+            "logs",
+            "setup_logs",
+            format!("worktrees/setup-logs/{}.log", rec.worktree_id),
+        ),
+        (
+            "scratch",
+            "worktree_scratch",
+            format!("worktrees/scratch/{}/x", rec.worktree_id),
+        ),
+        (
+            "evidence",
+            "run_evidence",
+            "workflows/runs/wf-failed/evidence/e".into(),
+        ),
+    ];
+    let storage = fx.storage();
+    for (section, row, rel) in kept {
+        let at = fx.write(&rel, 1);
+        clear(&storage, &fx.store, section, row, PERSON).unwrap();
+        assert!(!at.exists(), "{rel}");
+    }
+    assert!(rec.worktree_path.exists());
+}

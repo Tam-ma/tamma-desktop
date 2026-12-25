@@ -34,6 +34,16 @@ pub enum ProviderNotice {
     /// Tamma's tools reach the account's model again, after it was reported hiding them
     /// ([`HealthIssue::ToolsHidden`]). Reported as the state `back`, like [`Self::Back`].
     ToolsVisible { account: NamedAccount },
+    /// The person's or the project's settings for the account's tool have hooks, and those do
+    /// not run in Tamma. Told once per account.
+    HooksOff { account: NamedAccount },
+    /// Files the project's instructions lead to, out of the project or to secrets, were left
+    /// out of the account's turn: `files` by name, and `more` that are not named.
+    FilesLeftOut {
+        account: NamedAccount,
+        files: Vec<String>,
+        more: u64,
+    },
     /// Tamma moved work from one account to another (`reason`: `preemptive` or `error`).
     Switched {
         from: NamedAccount,
@@ -67,9 +77,10 @@ impl ProviderNotice {
     pub fn account(&self) -> &NamedAccount {
         match self {
             ProviderNotice::Issue(h) => &h.account,
-            ProviderNotice::Back { account, .. } | ProviderNotice::ToolsVisible { account } => {
-                account
-            }
+            ProviderNotice::Back { account, .. }
+            | ProviderNotice::ToolsVisible { account }
+            | ProviderNotice::HooksOff { account }
+            | ProviderNotice::FilesLeftOut { account, .. } => account,
             ProviderNotice::Switched { from, .. }
             | ProviderNotice::RestrictionsSkipped { from, .. } => from,
         }
@@ -81,6 +92,10 @@ impl ProviderNotice {
         match self {
             ProviderNotice::Issue(h) => h.issue.map_or("ok", HealthIssue::as_str).to_owned(),
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => "back".to_owned(),
+            ProviderNotice::HooksOff { .. } => "hooks_off".to_owned(),
+            ProviderNotice::FilesLeftOut { files, more, .. } => {
+                format!("files_left_out:{more}:{}", files.join(":"))
+            }
             ProviderNotice::Switched { to, reason, .. } => {
                 format!("switched:{reason}:{}", to.account_id.to_ascii_lowercase())
             }
@@ -101,6 +116,25 @@ impl ProviderNotice {
     /// The message, in English (the Desktop shows `providerHealth` in the person's language).
     pub fn text(&self) -> String {
         match self {
+            // The provider crate's `ALL_INSTRUCTIONS`.
+            ProviderNotice::FilesLeftOut { files, .. } if files.iter().any(|f| f == "*") => {
+                "The project's instructions for Claude (CLAUDE.md files and rules) were left out: Tamma couldn't check where all of them lead. The agent can still read them itself.".to_owned()
+            }
+            ProviderNotice::FilesLeftOut { files, more, .. } => {
+                let more = if *more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Left out of the project's instructions for Claude: {}{more}. They lead out of the project or to a secret file, so they don't load by themselves. The agent can still ask to read them.",
+                    files.join(", ")
+                )
+            }
+            ProviderNotice::HooksOff { account } => format!(
+                "Your Claude Code or project settings have hooks. They don't run in Tamma, on {} or any other Claude account, so that Tamma decides every tool call. Your deny rules still count. Hooks run as before when you use Claude Code yourself.",
+                account.display_name()
+            ),
             ProviderNotice::Issue(h) if h.issue == Some(HealthIssue::ToolsHidden) => format!(
                 "{}'s own plugins or settings are hiding Tamma's tools from the model, so its turns run without them. Tamma doesn't change that tool's own config: check its plugins and tool settings (for OpenCode, its global config folder), and the next turn will pick the tools up.",
                 h.account.display_name()
@@ -125,6 +159,18 @@ impl ProviderNotice {
                         Some("subscription_unusable") => {
                             format!("{name} can't use its subscription")
                         }
+                        Some("claude_code_managed") => format!(
+                            "{name} can't run: a setting on this computer keeps Claude Code from asking Tamma first"
+                        ),
+                        Some("claude_code_outdated") => {
+                            format!("{name} needs a newer Claude Code")
+                        }
+                        Some("claude_code_no_answer") => format!(
+                            "{name} can't run: Claude Code didn't answer Tamma's check. Update Claude Code, and rebuild the SDK bridge if the account uses it"
+                        ),
+                        Some("claude_code_did_not_ask") => format!(
+                            "{name} used a tool without asking Tamma, so I stopped the turn. Update Claude Code, then check the account again"
+                        ),
                         _ => format!("{name} can't run with the installed tool"),
                     },
                     // Told above.
@@ -201,6 +247,16 @@ impl ProviderNotice {
             } => json!({"event": "back", "account": account, "switchedBack": switched_back}),
             ProviderNotice::ToolsVisible { account } => {
                 json!({"event": "tools_back", "account": account})
+            }
+            ProviderNotice::FilesLeftOut {
+                account,
+                files,
+                more,
+            } => {
+                json!({"event": "files_left_out", "account": account, "files": files, "more": more})
+            }
+            ProviderNotice::HooksOff { account } => {
+                json!({"event": "hooks_off", "account": account})
             }
             ProviderNotice::Switched { from, to, reason } => {
                 json!({"event": "switched", "account": from, "to": to, "reason": reason})
@@ -415,6 +471,53 @@ mod tests {
             .text(),
             "kimi-code is nearly used up, so I moved work to claude-msd."
         );
+    }
+
+    #[test]
+    fn files_left_out_are_named() {
+        let notice = |more| ProviderNotice::FilesLeftOut {
+            account: named("claude-msd", "claude", "claude-msd"),
+            files: vec!["CLAUDE.md".into(), ".env".into()],
+            more,
+        };
+        assert!(notice(0)
+            .text()
+            .contains("for Claude: CLAUDE.md, .env. They"));
+        assert!(notice(2).text().contains(".env and 2 more. They"));
+        assert_eq!(notice(0).payload()["files"], json!(["CLAUDE.md", ".env"]));
+        assert_ne!(notice(0).state(), notice(2).state());
+        let all = ProviderNotice::FilesLeftOut {
+            account: named("claude-msd", "claude", "claude-msd"),
+            files: vec!["*".into()],
+            more: 0,
+        };
+        assert!(all.text().contains("couldn't check"));
+    }
+
+    #[test]
+    fn hooks_and_a_claude_code_that_cannot_ask_are_told_plainly() {
+        let n = ProviderNotice::HooksOff {
+            account: named("claude-msd", "claude", "claude-msd"),
+        };
+        assert_eq!(n.state(), "hooks_off");
+        assert_eq!(n.payload()["event"], "hooks_off");
+        let text = n.text();
+        assert!(
+            text.contains("They don't run in Tamma") && text.contains("deny rules still count")
+        );
+        for (code, words) in [
+            ("claude_code_outdated", "needs a newer Claude Code"),
+            ("claude_code_managed", "a setting on this computer"),
+            ("claude_code_no_answer", "rebuild the SDK bridge"),
+            ("claude_code_did_not_ask", "without asking Tamma"),
+        ] {
+            let ProviderNotice::Issue(mut h) = issue(HealthIssue::CannotRun, None, None) else {
+                unreachable!()
+            };
+            h.code = Some(code.into());
+            let text = ProviderNotice::Issue(h).text();
+            assert!(text.contains(words), "{code}");
+        }
     }
 
     #[test]

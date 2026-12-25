@@ -193,6 +193,15 @@ struct LocalServerSetParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ProbeParams {
+    instance_id: String,
+    /// The person pressed the check; without it, it runs by itself.
+    #[serde(default)]
+    person: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InstanceParams {
     instance_id: String,
     #[serde(default)]
@@ -545,7 +554,12 @@ fn call(
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())
         }
         "provider.quota.probe" => {
-            let res = hub.probe(&params::<InstanceParams>(raw)?.instance_id);
+            let p: ProbeParams = params(raw)?;
+            let res = if p.person {
+                hub.probe_for_person(&p.instance_id)
+            } else {
+                hub.probe(&p.instance_id)
+            };
             if res.is_ok() {
                 super::usage::refresh_widget_snapshot_file(state);
             }

@@ -1797,7 +1797,7 @@ impl AcpDriver {
                     return (Err(attach_acp_partial(cancelled(), &st)), false);
                 }
             }
-            if exec.working_time(now, started) >= self.limits.turn_timeout {
+            if exec.turn_time(started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
                     Err(attach_acp_partial(
@@ -1980,7 +1980,7 @@ impl AcpDriver {
                         // the context it already has instead of returning an empty reply.
                         if self.kind == DriverKind::Antigravity
                             && !exec.cancel.is_cancelled()
-                            && exec.working_time(Instant::now(), started) < self.limits.turn_timeout
+                            && exec.turn_time(started) < self.limits.turn_timeout
                             && st.output.trim().is_empty()
                             && st.tool_failed_after_denial
                             && st.denial_continuations < MAX_DENIAL_CONTINUATIONS

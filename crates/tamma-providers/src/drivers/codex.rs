@@ -45,7 +45,7 @@ use crate::drivers::harness::{
     HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
-use crate::mcp_config::{merge_servers, validate_servers};
+use crate::mcp_config::{merge_servers, validate_servers, TOOL_TIMEOUT};
 use crate::registry::ProviderInstance;
 
 /// Longest single JSON-RPC frame accepted from a peer.
@@ -915,7 +915,8 @@ pub fn codex_mcp_config(servers: &[McpServerSpec]) -> Map<String, Value> {
     for s in servers {
         config.insert(
             format!("mcp_servers.{}", s.name),
-            json!({"command": s.command, "args": s.args, "env": s.env}),
+            json!({"command": s.command, "args": s.args, "env": s.env,
+                "tool_timeout_sec": TOOL_TIMEOUT.as_secs()}),
         );
     }
     config
@@ -1463,13 +1464,14 @@ impl CodexTurn {
 }
 
 /// Collects a blocking `item/tool/requestUserInput` answer: the next steering message answers
-/// every question; no answer within the approval bound (or cancellation) answers nothing.
+/// every question. A cancel, or no answer within the approval bound on a turn no person
+/// attends, answers nothing.
 fn await_question_answer(params: &Value, exec: &TurnExecutionContext) -> Value {
-    let deadline = Instant::now() + exec.approval_timeout;
+    let deadline = (!exec.person_attends).then(|| exec.now() + exec.approval_timeout);
     // The person's time to answer is left out of the turn's time limit once answered.
     let wait = exec.person_wait().begin();
     let answer = loop {
-        if exec.cancel.is_cancelled() || Instant::now() >= deadline {
+        if exec.cancel.is_cancelled() || deadline.is_some_and(|at| exec.now() >= at) {
             break None;
         }
         if let Some(text) = exec.try_steer() {
@@ -1477,7 +1479,7 @@ fn await_question_answer(params: &Value, exec: &TurnExecutionContext) -> Value {
         }
         std::thread::sleep(POLL);
     };
-    if answer.is_some() {
+    if answer.is_some() || exec.cancel.is_cancelled() {
         wait.answered();
     } else {
         drop(wait);
@@ -2251,7 +2253,7 @@ impl CodexDriver {
             }
             if !st.saw_activity
                 && !self.limits.first_activity_timeout.is_zero()
-                && exec.working_time(now, turn_started) >= self.limits.first_activity_timeout
+                && exec.turn_time(turn_started) >= self.limits.first_activity_timeout
             {
                 conn.kill();
                 return (
@@ -2265,7 +2267,7 @@ impl CodexDriver {
                     false,
                 );
             }
-            if exec.working_time(now, started) >= self.limits.turn_timeout {
+            if exec.turn_time(started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
                     Err(attach_codex_partial(
@@ -2516,6 +2518,11 @@ impl CodexDriver {
                 s.name,
                 Value::from(s.args.clone())
             ));
+            a.push(format!(
+                "--config=mcp_servers.{}.tool_timeout_sec={}",
+                s.name,
+                TOOL_TIMEOUT.as_secs()
+            ));
             if !s.env.is_empty() {
                 let pairs = s
                     .env
@@ -2619,7 +2626,7 @@ impl CodexDriver {
                     &launched,
                 ));
             }
-            if exec.working_time(Instant::now(), started) >= self.limits.turn_timeout {
+            if exec.turn_time(started) >= self.limits.turn_timeout {
                 conn.kill();
                 return Err(attach_exec_partial(
                     ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
@@ -3405,3 +3412,35 @@ mod shared_folder_tests {
 
 #[cfg(test)]
 mod notification_tests;
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    /// A question waits for a person as long as they take. On a turn no person attends it
+    /// ends with the approval bound.
+    #[test]
+    fn a_question_waits_for_the_person_however_long_they_take() {
+        let params = json!({"questions": [{"id": "which"}]});
+        for attends in [true, false] {
+            let mut exec = TurnExecutionContext::default().with_person_attending(attends);
+            let answer = exec.steer_channel();
+            let exec = Arc::new(exec);
+            let asked = {
+                let (exec, params) = (exec.clone(), params.clone());
+                std::thread::spawn(move || await_question_answer(&params, &exec))
+            };
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while !exec.person_wait().waiting() {
+                assert!(Instant::now() < give_up, "no question");
+                std::thread::yield_now();
+            }
+            exec.person_wait().advance(Duration::from_secs(72 * 3600));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(asked.is_finished(), !attends);
+            let _ = answer.send("sqlite".into());
+            let got = asked.join().unwrap();
+            assert_eq!(got.to_string().contains("sqlite"), attends, "{got}");
+        }
+    }
+}

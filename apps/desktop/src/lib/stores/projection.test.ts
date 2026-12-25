@@ -835,6 +835,14 @@ describe("live projection", () => {
     expect(hidden).toMatch(/^kimi-code's own plugins or settings are hiding Tamma's tools from the model/);
     expect(hidden).toMatch(/Tamma doesn't change that tool's own config/);
     expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
+    expect(providerHealthText({ event: "hooks_off", account: claude })).toMatch(/^Your Claude Code or project settings have hooks\. They don't run in Tamma, on claude-msd/);
+    expect(providerHealthText({ event: "files_left_out", account: claude, files: ["CLAUDE.md", ".env"], more: 0 })).toMatch(/for Claude: CLAUDE\.md, \.env\. They lead out/);
+    expect(providerHealthText({ event: "files_left_out", account: claude, files: ["*"], more: 0 })).toMatch(/couldn't check where all of them lead/);
+    expect(providerHealthText({ event: "files_left_out", account: claude, files: ["CLAUDE.md"], more: 3 })).toMatch(/CLAUDE\.md and 3 more\. They/);
+    expect(providerHealthText({ event: "cannot_run", code: "claude_code_outdated", account: claude, fallback: kimi })).toBe("claude-msd needs a newer Claude Code; I'll use kimi-code meanwhile.");
+    expect(providerHealthText({ event: "cannot_run", code: "claude_code_no_answer", account: claude, fallback: kimi })).toMatch(/rebuild the SDK bridge if the account uses it; I'll use kimi-code meanwhile\.$/);
+    expect(providerHealthText({ event: "cannot_run", code: "claude_code_did_not_ask", account: claude, fallback: kimi })).toMatch(/^claude-msd used a tool without asking Tamma/);
+    expect(providerHealthText({ event: "cannot_run", code: "claude_code_managed", account: claude, fallback: kimi })).toMatch(/keeps Claude Code from asking Tamma first; I'll use kimi-code meanwhile\.$/);
   });
 
   it.each([

@@ -170,7 +170,7 @@ export type DaemonOp =
       group_by?: ("run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week")[];
     }
   | { op: "usage_widget"; refresh?: boolean }
-    | { op: "quota_probe"; instance_id: string }
+    | { op: "quota_probe"; instance_id: string; person?: boolean }
   | { op: "limits_try_again"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
   // Wave 13D provider setup / official sign-in / streaming turns & BYOK account management.

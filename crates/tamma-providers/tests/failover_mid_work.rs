@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
 use tamma_providers::driver::{
-    CollectingSink, ErrorKind, ProviderError, TurnEvent, TurnExecutionContext,
+    CollectingSink, ErrorKind, ProviderError, ReasonCode, TurnEvent, TurnExecutionContext,
 };
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::hub::TurnSpec;
@@ -244,6 +244,14 @@ fn model_gone_cli() -> ProviderError {
     e
 }
 
+/// Tamma stopped the turn: its tool ran a call without asking.
+fn did_not_ask() -> ProviderError {
+    ProviderError::refused(
+        ReasonCode::ClaudeCodeDidNotAsk,
+        "used a tool without asking",
+    )
+}
+
 /// An HTTP 404 naming the requested model, as the HTTP drivers normalize it.
 fn model_gone_404() -> ProviderError {
     ProviderError::new(
@@ -287,10 +295,11 @@ fn assert_continues(prompt: &str, progress: Progress, why: &str) {
 type ErrorCase = (&'static str, fn() -> ProviderError, &'static str);
 
 /// The whole matrix: same provider and another provider; before any tool, after reads only,
-/// after edits; out of usage, a model the CLI says is gone, and an HTTP 404 for the model.
+/// after edits; out of usage, a model the CLI says is gone, an HTTP 404 for the model, and a
+/// turn Tamma stopped because its tool did not ask.
 #[test]
 fn every_stop_hands_the_task_to_the_next_account_which_finishes_it() {
-    let errors: [ErrorCase; 3] = [
+    let errors: [ErrorCase; 4] = [
         ("quota", out_of_usage, "the account ran out of usage"),
         (
             "model-cli",
@@ -301,6 +310,11 @@ fn every_stop_hands_the_task_to_the_next_account_which_finishes_it() {
             "model-404",
             model_gone_404,
             "the account could not use its model",
+        ),
+        (
+            "did-not-ask",
+            did_not_ask,
+            "Tamma stopped it, because its tool did not ask before a call",
         ),
     ];
     for b_driver in ["claude", "codex"] {
@@ -394,7 +408,7 @@ fn an_attempt_that_reached_outside_the_worktree_is_never_handed_over() {
         ("git push", None),
     ];
     for (command, output) in outside {
-        for error in [out_of_usage(), model_gone_cli()] {
+        for error in [out_of_usage(), model_gone_cli(), did_not_ask()] {
             let rig = Rig::new("codex");
             let (_dir, root) = checkout();
             let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
@@ -709,4 +723,30 @@ fn a_scheduled_switch_with_no_context_injects_nothing() {
         "{:?}",
         requests[0].handoff.as_ref().map(|h| h.render())
     );
+}
+
+/// A turn whose tool may have acted outside the project unasked goes to the person, whether it
+/// worked or reviewed; and its account gets no more work.
+#[test]
+fn an_unasked_call_that_may_have_left_the_project_waits_for_the_person() {
+    for role in ["developer", "reviewer"] {
+        let rig = Rig::new("claude");
+        let (_dir, root) = checkout();
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let steps = calls(Progress::Reads, &root);
+        a_stops_after(&rig, &exec, &root, steps, did_not_ask().uncertain());
+        let turn = |wf: &str| {
+            let mut turn: TurnSpec = spec(json!({
+                "workflow_id": wf, "project_id": "project", "role": role, "input": "Go on.",
+            }));
+            turn.cwd = Some(root.clone());
+            turn
+        };
+        let r = rig.hub.run_turn_streaming(turn("wf"), &exec).unwrap();
+        assert_eq!(r["status"], "failed", "{role}: {r}");
+        assert_eq!(r["reconcile_required"], true, "{role}: {r}");
+        assert_eq!(rig.turns("b"), 0, "{role}");
+        let r = rig.hub.run_turn_streaming(turn("wf-2"), &exec).unwrap();
+        assert_eq!(r["selected"]["instance_id"], "b", "{role}: {r}");
+    }
 }

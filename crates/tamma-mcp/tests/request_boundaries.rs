@@ -105,6 +105,22 @@ fn timed_tools_set_the_control_plane_deadline_from_the_operation() {
         ),
         ("tamma_providers_models", json!({"refresh":false}), 30000),
         ("tamma_providers_models", json!({"refresh":true}), 120000),
+        // A card waits for the person: no deadline but the one the agent names.
+        (
+            "tamma_request_secret",
+            json!({"label":"l","reason":"r"}),
+            tamma_mcp::MCP_CALL_TIMEOUT_MS,
+        ),
+        (
+            "tamma_store_secret",
+            json!({"secret_ref":"secret-ref:x","target":"keychain","name":"N"}),
+            tamma_mcp::MCP_CALL_TIMEOUT_MS,
+        ),
+        (
+            "tamma_request_secret",
+            json!({"label":"l","reason":"r","timeout_ms":5000}),
+            15000,
+        ),
     ] {
         assert_eq!(
             invoke(&mut s, name, args)["isError"],

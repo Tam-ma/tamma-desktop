@@ -15,10 +15,10 @@ import { readFileSync } from "node:fs";
 const PROTOCOL = "2025-06-18";
 const MAX_LINE = 4 * 1024 * 1024;
 const START_TIMEOUT_MS = 30_000;
-// Tamma's `tamma_mcp_call` may wait up to 16 minutes (the person's approval, starting the
-// added server and the tool itself: `MCP_CALL_TIMEOUT_MS` in Tamma); wait a little longer so
-// its own answer, a timeout included, arrives.
-const CALL_TIMEOUT_MS = 16 * 60_000 + 15_000;
+// Tamma's `tamma_mcp_call` may wait for the person's approval, which has no deadline
+// (`MCP_CALL_TIMEOUT_MS` in Tamma); wait a little longer so its own answer, a timeout
+// included, arrives.
+const CALL_TIMEOUT_MS = 24 * 24 * 60 * 60_000 + 15_000;
 const MAX_TOOLS = 512;
 const NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 

@@ -531,6 +531,10 @@ pub struct UsageState {
     /// paid, so one turn tries the account again.
     #[serde(skip)]
     pub cannot_run_since_ms: Option<i64>,
+    /// The program that ran when `cannot_run` was set
+    /// ([`crate::driver::ProviderDriver::installed_tool`]).
+    #[serde(skip)]
+    pub cannot_run_tool: Option<String>,
     /// The account's harness hides Tamma's own MCP tools from the model (its own plugin or
     /// config), as its last completed turns showed ([`crate::mcp_visibility`]). Cleared by a
     /// turn that sees them.
@@ -539,6 +543,12 @@ pub struct UsageState {
         skip_serializing_if = "crate::mcp_visibility::ToolsHidden::is_empty"
     )]
     pub tools_hidden: crate::mcp_visibility::ToolsHidden,
+    /// The person was told that their tool's hooks do not run in Tamma.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hooks_off_told: bool,
+    /// The files the person was last told were left out of a turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out_told: Vec<String>,
     /// `Some(false)` once a probe reported unsupported.
     #[serde(default)]
     pub probe_supported: Option<bool>,
@@ -605,6 +615,34 @@ impl UsageState {
     pub fn set_cannot_run(&mut self, code: Option<String>, now: i64) {
         self.cannot_run_since_ms = code.as_ref().map(|_| now);
         self.cannot_run = code;
+        self.cannot_run_tool = None;
+    }
+
+    /// Sets the account aside for `code`, its tool being `tool`. A refusal of its approvals
+    /// stays over another one, which could clear by itself.
+    pub fn refuse(&mut self, code: String, tool: Option<String>, now: i64) {
+        let approvals = |code: &str| crate::driver::is_approvals_refusal(code);
+        if self.cannot_run.as_deref().is_some_and(approvals)
+            && !approvals(&code)
+            && self.stays_set_aside(tool.as_deref())
+        {
+            return;
+        }
+        self.set_cannot_run(Some(code), now);
+        self.cannot_run_tool = tool;
+    }
+
+    /// Whether a quiet check that found the tool working leaves the account set aside
+    /// (`tool`: the program installed now).
+    pub fn stays_set_aside(&self, tool: Option<&str>) -> bool {
+        self.cannot_run.as_deref().is_some_and(|code| {
+            crate::driver::is_billing_refusal(code)
+                || (crate::driver::is_approvals_refusal(code)
+                    && match (self.cannot_run_tool.as_deref(), tool) {
+                        (Some(then), Some(now)) => then == now,
+                        _ => true,
+                    })
+        })
     }
 
     pub fn new(credential_generation: u64) -> Self {
