@@ -3040,7 +3040,11 @@ impl Workflows {
                     return json!({"tool": tool.name, "status": "failed", "reason": e.message, "code": e.stable_code()});
                 }
             }
-            return self.orc_builtin_tool(orc_id, project, tool, call);
+            let r = self.orc_builtin_tool(orc_id, project, tool, call);
+            if starts_work(tool.name) && r["result"]["workflow_id"].is_string() {
+                self.work_started(&gate);
+            }
+            return r;
         }
         if let Some(spec) = crate::orch_tools::orch_tool(&call.tool) {
             return self.orc_orch_tool(orc_id, project, spec, call);
@@ -3435,6 +3439,11 @@ impl Workflows {
                 args["wait"] = json!(false);
                 self.own_row("schedules", "schedule_id", &args, project)
                     .and_then(|()| self.schedule_run_now(args, &principal))
+                    .inspect(|fired| {
+                        if fired["workflow_id"].is_string() {
+                            self.work_started(&gate);
+                        }
+                    })
             }
             _ => Err(WorkflowError::invalid("unsupported tool")),
         };
@@ -3450,6 +3459,13 @@ impl Workflows {
                 done
             }
             Err(e) => json!({"tool": name, "status": "failed", "reason": e.message}),
+        }
+    }
+
+    /// Notes that a turn started work in its own transactions, after they are done.
+    fn work_started(&self, gate: &person_first::StartGate<'_>) {
+        if let Err(e) = self.tx(|tx| gate.started(tx)) {
+            tracing::warn!(error = %e, "could not note that work was started");
         }
     }
 
@@ -3662,6 +3678,18 @@ impl Workflows {
                      WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal' AND state='approving'",
                     [id, project],
                 )?;
+                // A card for what the person asked for: approved, that work started. A wake-up's
+                // card (it names its wake-up) is no message of theirs.
+                let asked_for: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM orc_messages WHERE message_id = ?1 AND causation_id IS NULL",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(seq) = asked_for {
+                    person_first::overtake(tx, project, seq)?;
+                }
                 if changed == 1 {
                     ev("ORC.TOOL.COMPLETED", json!({"projectId": project, "tool": "workflow.start", "proposalId": id, "flowTitle": playbook, "workflowId": result["workflow_id"]}))
                         .tag("projectId", project)
@@ -4267,6 +4295,15 @@ impl Workflows {
                 "UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1",
                 [w.message_id],
             )?;
+            if result["result"]["workflow_id"].is_string() {
+                person_first::StartGate {
+                    project,
+                    message_id: w.message_id,
+                    wake: false,
+                    failed_run: None,
+                }
+                .started(tx)?;
+            }
             let reply_id = if posted {
                 new_id()
             } else {

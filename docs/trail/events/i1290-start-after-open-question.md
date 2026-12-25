@@ -18,6 +18,11 @@ The start, the resume and the card now check for an open question or card in the
 transaction (`crates/tamma-workflows/src/orc/person_first.rs`). One wake-up at a time reads about
 a work, and a failed Tamma AI run always asks before it goes on or moves to a local flow.
 
+The review of the first version found two gaps, both on the person's own messages. A run they
+were asked about held later starts for good when the work went on as a new run, because nothing
+links the two. Work started on a later message of theirs ends that hold now. And a message
+written before the question could still start something new, not only resume.
+
 ## What we learned
 
 - Every rule about asking was in the turn's own rules. Nothing outside the turn knew that

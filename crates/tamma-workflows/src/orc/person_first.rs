@@ -10,8 +10,11 @@
 //! - a wake-up that asked the person starts nothing afterwards, and no turn that asked them
 //!   resumes a run afterwards. A turn on the person's own message may still start what they
 //!   asked for beside a question of its own ("please confirm the checks"), unless a run they
-//!   were asked about is still stopped: which of the two they mean is not clear then,
-//! - words written before a question about a run was asked don't continue that run.
+//!   were asked about is still stopped: which of the two they mean is not clear then. That ends
+//!   once a turn on a later message of theirs started or resumed work ([`StartGate::started`]):
+//!   what they want next was clear then,
+//! - words written before a question about a run was asked don't continue that run, and start
+//!   nothing while it is still stopped.
 //!
 //! Which work a question is about goes by ids, never by its text: the run a wake-up was
 //! recorded for, followed back to the first run of the work ([`work_of`]). A question about a
@@ -42,6 +45,7 @@ const UNCLEAR: &str = "The person has an open question or a card in this project
 const ASKED_THIS_TURN: &str = "You asked the person a question in this turn, so nothing started. Do not try again: end your turn and wait for their answer.";
 const STILL_STOPPED: &str = "You asked the person a question in this turn, and a run they were asked about is still stopped, so nothing started. Do not try again: end your turn and wait for their answer.";
 const MOVED_ON: &str = "This run is no longer stopped, or its work was already started again, so nothing started. Do not try again: end your turn.";
+const START_WRITTEN_BEFORE: &str = "The person wrote this message before they were asked about a run that is still stopped, so it does not answer that question, and nothing started. Do not try again: tell the person that nothing started and that you wait for their answer, then end your turn.";
 const WRITTEN_BEFORE: &str = "The person wrote this message before they were asked about this run, so it does not answer that question, and nothing started. Do not try again: end your turn.";
 
 /// How many runs back the start of a work is looked for.
@@ -108,6 +112,8 @@ struct Question {
     work: Option<String>,
     /// The person wrote after it, with it in view.
     replied: bool,
+    /// Work was started for them since, on a message they wrote with it in view.
+    overtaken: bool,
 }
 
 fn questions(conn: &Connection, project: &str) -> Result<Vec<Question>> {
@@ -119,7 +125,8 @@ fn questions(conn: &Connection, project: &str) -> Result<Vec<Question>> {
                        WHERE m.project_id = q.project_id AND m.channel = 'chat'
                          AND m.kind = 'user' AND m.seq > q.seq
                          AND COALESCE(json_extract(m.body, '$.person'), 1) = 1
-                         AND COALESCE(json_extract(m.body, '$.seen_seq'), m.seq) >= q.seq)
+                         AND COALESCE(json_extract(m.body, '$.seen_seq'), m.seq) >= q.seq),
+                json_extract(q.body, '$.overtaken') IS NOT NULL
          FROM orc_messages q
          LEFT JOIN orc_messages t ON t.message_id = q.causation_id AND t.channel = 'trigger'
          WHERE q.project_id = ?1 AND q.channel = 'chat' AND q.kind = 'orc'
@@ -132,16 +139,18 @@ fn questions(conn: &Connection, project: &str) -> Result<Vec<Question>> {
                 r.get::<_, i64>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, bool>(2)?,
+                r.get::<_, bool>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(seq, run, replied)| {
+        .map(|(seq, run, replied, overtaken)| {
             Ok(Question {
                 seq,
                 work: run.as_deref().map(|run| work_of(conn, run)).transpose()?,
                 run,
                 replied,
+                overtaken,
             })
         })
         .collect()
@@ -245,6 +254,41 @@ fn moved_on(conn: &Connection, run: &str) -> Result<bool> {
         )?)
 }
 
+/// Whether a run the person was asked about, with a question `counts` takes, is still stopped
+/// and nothing was started for them since. "Leave it stopped" leaves it stopped.
+fn still_stopped(
+    conn: &Connection,
+    project: &str,
+    counts: impl Fn(&Question) -> bool,
+) -> Result<bool> {
+    for q in questions(conn, project)? {
+        if q.overtaken || !counts(&q) {
+            continue;
+        }
+        if let Some(run) = &q.run {
+            if !moved_on(conn, run)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Work was started for the person with everything up to `seen` in view: the questions about
+/// stopped runs up to there no longer hold a start on their own messages. Wake-ups are held as
+/// before.
+pub(crate) fn overtake(conn: &Connection, project: &str, seen: i64) -> Result<()> {
+    for q in questions(conn, project)? {
+        if q.run.is_some() && !q.overtaken && q.seq <= seen {
+            conn.execute(
+                "UPDATE orc_messages SET body = json_set(body, '$.overtaken', 1) WHERE seq = ?1",
+                [q.seq],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl StartGate<'_> {
     /// Refuses the start (or the card that proposes it), or the resume of `resumes`, while the
     /// person comes first. Runs in the transaction that starts, proposes or resumes.
@@ -260,20 +304,20 @@ impl StartGate<'_> {
             if self.wake || resumes.is_some() {
                 return Err(refused(ASKED_THIS_TURN));
             }
-            // "Leave it stopped" leaves it stopped: only the work going on ends this.
-            for run in questions(conn, self.project)?
-                .into_iter()
-                .filter_map(|q| q.run)
-            {
-                if !moved_on(conn, &run)? {
-                    return Err(refused(STILL_STOPPED));
-                }
+            if still_stopped(conn, self.project, |_| true)? {
+                return Err(refused(STILL_STOPPED));
             }
         }
         if !self.wake {
             return match resumes {
                 Some(run) => self.check_written(conn, run),
-                None => Ok(()),
+                None => {
+                    let seen = self.seen(conn)?;
+                    if still_stopped(conn, self.project, |q| q.seq > seen)? {
+                        return Err(refused(START_WRITTEN_BEFORE));
+                    }
+                    Ok(())
+                }
             };
         }
         if let Some(run) = self.failed_run {
@@ -297,9 +341,18 @@ impl StartGate<'_> {
         }
     }
 
-    /// Refuses to continue `run` for words written before the person was asked about it.
-    fn check_written(&self, conn: &Connection, run: &str) -> Result<()> {
-        let seen: i64 = conn
+    /// The turn started or resumed work (never a card alone: it waits). On the person's own
+    /// message that ends what [`STILL_STOPPED`] holds ([`overtake`]).
+    pub(crate) fn started(&self, conn: &Connection) -> Result<()> {
+        if self.wake {
+            return Ok(());
+        }
+        overtake(conn, self.project, self.seen(conn)?)
+    }
+
+    /// The last thing in the chat the person could see when they wrote the message.
+    fn seen(&self, conn: &Connection) -> Result<i64> {
+        Ok(conn
             .query_row(
                 "SELECT COALESCE(json_extract(body, '$.seen_seq'), seq) FROM orc_messages
                  WHERE message_id = ?1",
@@ -307,7 +360,12 @@ impl StartGate<'_> {
                 |r| r.get(0),
             )
             .optional()?
-            .unwrap_or(i64::MAX);
+            .unwrap_or(i64::MAX))
+    }
+
+    /// Refuses to continue `run` for words written before the person was asked about it.
+    fn check_written(&self, conn: &Connection, run: &str) -> Result<()> {
+        let seen = self.seen(conn)?;
         let work = work_of(conn, run)?;
         if questions(conn, self.project)?
             .iter()

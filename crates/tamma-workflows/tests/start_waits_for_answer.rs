@@ -23,6 +23,8 @@ const ORC: &str = "orc:proj:orc-test";
 const PERSON: &str = "local:test";
 
 type Then = Box<dyn FnOnce() + Send>;
+/// One way the person sets work going.
+type Way = fn(&Setup);
 
 /// Answers as scripted, and runs what the test set while the next answer is written.
 #[derive(Default)]
@@ -132,6 +134,10 @@ fn start_on_card() -> ToolCall {
         "workflow.start",
         json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-1", "test_command": ["true"]}),
     )
+}
+
+fn run_schedule() -> ToolCall {
+    call("schedule.run_now", json!({"schedule_id": "nightly"}))
 }
 
 fn resume(run: &str) -> ToolCall {
@@ -386,6 +392,82 @@ fn a_no_holds_a_start_beside_another_question() {
     assert_eq!((s.runs(), s.resumes()), (1, 0));
 }
 
+/// That hold ends once a turn on a later message of the person started or resumed work, on
+/// whatever way: a new run isn't chained to the failed one, which stays failed for good. A
+/// wake-up is held as before.
+#[test]
+fn a_hold_ends_once_a_later_message_started_work() {
+    let ways: [(&str, Way); 5] = [
+        ("yes, as a new run", |s| {
+            let out = s.person("Yes, start it again.", vec![start()]);
+            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+        }),
+        ("leave it, then a new request", |s| {
+            s.person("Leave it stopped for now.", vec![]);
+            let out = s.person("Add a booking list", vec![start()]);
+            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+        }),
+        ("another run goes on", |s| {
+            let other = s.failed_run();
+            let out = s.person("Continue the other one.", vec![resume(&other)]);
+            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+        }),
+        ("a card, approved", |s| {
+            let out = s.person("Add a booking list", vec![start_on_card()]);
+            let card = out["tool_results"][0]["proposal_id"].as_str().unwrap();
+            // The card alone starts nothing, so the hold stands.
+            let held = s.person("What is left to do?", vec![ask(), start()]);
+            refused(&held, 1, "still stopped");
+            s.wf.orc_approve_start(json!({"project_id": "proj", "proposal_id": card}), PERSON)
+                .unwrap();
+        }),
+        ("a schedule", |s| {
+            s.wf.schedule_create(
+                json!({"schedule_id": "nightly", "project_id": "proj",
+                    "definition_id": "adl.triage", "input": {"brief": "Triage."},
+                    "trigger": {"kind": "cron", "expr": "0 3 * * *"}}),
+                PERSON,
+            )
+            .unwrap();
+            let out = s.person("Run the nightly check now.", vec![run_schedule()]);
+            assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+        }),
+    ];
+    for (way, go) in ways {
+        let s = setup();
+        let run = s.failed_run();
+        s.wake(&s.wakes(&run)[0], vec![ask()]);
+        go(&s);
+        let before = s.runs();
+        let out = s.person("Add an export", vec![ask(), start()]);
+        assert_eq!(
+            out["tool_results"][1]["status"], "completed",
+            "{way}: {out}"
+        );
+        assert_eq!(s.runs(), before + 1, "{way}");
+        let out = s.wake(&s.watch_wake("watch-1"), vec![resume(&run)]);
+        refused(&out, 0, "about this work");
+        // A new question about a stopped run holds again.
+        let next = s.failed_run();
+        s.wake(&s.wakes(&next)[0], vec![ask()]);
+        let out = s.person("What is left to do?", vec![ask(), start()]);
+        refused(&out, 1, "still stopped");
+    }
+}
+
+/// A wake-up's own start is no answer of the person's: the hold stands.
+#[test]
+fn a_start_of_a_wake_up_does_not_end_the_hold() {
+    let s = setup();
+    let run = s.failed_run();
+    s.wake(&s.wakes(&run)[0], vec![ask()]);
+    s.person("Leave it stopped for now.", vec![]);
+    let out = s.wake(&s.watch_wake("watch-1"), vec![start()]);
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let out = s.person("What is left to do?", vec![ask(), start()]);
+    refused(&out, 1, "still stopped");
+}
+
 /// A second failure of the same work joins the first: no turn of its own once the person was
 /// asked, also after a restart.
 #[test]
@@ -467,19 +549,35 @@ fn a_yes_in_chat_continues_the_work() {
     assert_eq!(s.resumes(), 1);
 }
 
-/// Words written before the question was asked don't answer it.
+/// Words written before the question was asked don't answer it: they continue nothing and start
+/// nothing, by any tool. What the person writes next does.
 #[test]
 fn a_message_written_before_the_question_does_not_answer_it() {
-    let s = setup();
-    let run = s.failed_run();
-    let (wf, chat, wake) = (s.wf.clone(), s.h.chat.clone(), s.wakes(&run)[0].clone());
-    *s.chat.then.lock().unwrap() = Some(Box::new(move || {
-        chat.push(says(vec![ask()]));
-        wf.orc_wake("proj", &wake).unwrap();
-    }));
-    let out = s.person("How is it going?", vec![resume(&run)]);
-    refused(&out, 0, "before they were asked");
-    assert_eq!(s.resumes(), 0);
+    let acts: [fn(&str) -> ToolCall; 5] = [
+        resume,
+        |_| start(),
+        |_| start_on_card(),
+        |_| call("issue.work", json!({"issue": "#1"})),
+        |_| run_schedule(),
+    ];
+    for act in acts {
+        let s = setup();
+        let run = s.failed_run();
+        let (wf, chat, wake) = (s.wf.clone(), s.h.chat.clone(), s.wakes(&run)[0].clone());
+        *s.chat.then.lock().unwrap() = Some(Box::new(move || {
+            chat.push(says(vec![ask()]));
+            wf.orc_wake("proj", &wake).unwrap();
+        }));
+        let out = s.person("How is it going?", vec![act(&run)]);
+        refused(&out, 0, "before they were asked");
+        assert_eq!(
+            (s.runs(), s.resumes(), s.cards("recorded")),
+            (1, 0, 0),
+            "{out}"
+        );
+        let out = s.person("Start it again, please.", vec![start()]);
+        assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    }
 }
 
 /// Two runs of different work: a question about one doesn't hold up the other, and neither

@@ -3072,6 +3072,7 @@ impl Workflows {
             // run starts no work.
             if let Some(gate) = gate.filter(|_| !p.dry_run.unwrap_or(false)) {
                 gate.check(tx, None)?;
+                gate.started(tx)?;
             }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
@@ -3745,6 +3746,7 @@ impl Workflows {
             let wf = load_workflow(tx, &p.workflow_id)?;
             if let Some(gate) = gate {
                 gate.check(tx, Some(&wf.workflow_id))?;
+                gate.started(tx)?;
             }
             if let Some(context) = p.context.clone() {
                 let previous = Self::read_supplied_context(wf.outputs.get("supplied_context"));
