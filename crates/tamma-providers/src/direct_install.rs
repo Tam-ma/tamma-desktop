@@ -208,13 +208,17 @@ pub fn parse_agy_manifest(body: &[u8], os: &str, arch: &str) -> Option<AgyReleas
 }
 
 /// Parses `{"version": "X.Y.Z"}` from npm's `@openai/codex/latest` endpoint and enforces a
-/// minimum known-good semver floor (`>= 0.150.0`).
+/// minimum known-good semver floor (`>= 0.150.0`). One newer than Tamma starts is answered with
+/// the newest it does.
 pub fn parse_codex_npm_latest(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let version = value.as_object()?.get("version")?.as_str()?;
     let parsed = parse_semver(version)?;
     if parsed < CODEX_MIN_VERSION {
         return None;
+    }
+    if crate::drivers::codex_refuse::is_newer(parsed.0, parsed.1) {
+        return Some(crate::drivers::codex_refuse::newest_release());
     }
     Some(version.to_owned())
 }
@@ -1040,6 +1044,17 @@ mod tests {
             Some("0.177.0")
         );
         assert_eq!(parse_codex_npm_latest(br#"{"version":"0.149.9"}"#), None);
+        for (latest, installed) in [
+            ("0.180.3", "0.180.3"),
+            ("0.181.0", "0.180.0"),
+            ("1.0.0", "0.180.0"),
+        ] {
+            let body = format!(r#"{{"version":"{latest}"}}"#);
+            assert_eq!(
+                parse_codex_npm_latest(body.as_bytes()).as_deref(),
+                Some(installed)
+            );
+        }
 
         let h1 = "0".repeat(64);
         let h2 = "f".repeat(64);
@@ -1055,6 +1070,17 @@ mod tests {
             Some(h2.as_str())
         );
         assert_eq!(parse_sha256sums(&text, "missing.tar.gz"), None);
+    }
+
+    /// The commands a person can run instead get the same version.
+    #[test]
+    fn the_codex_install_commands_name_the_newest_version_tamma_starts() {
+        use crate::cli_install::{recipe, Platform};
+        for platform in [Platform::Windows, Platform::Macos, Platform::Linux] {
+            let command = recipe(&DriverKind::Codex, platform).unwrap().documented;
+            let release = crate::drivers::codex_refuse::newest_release();
+            assert!(command.contains(&format!("elease {release}")), "{command}");
+        }
     }
 
     #[test]

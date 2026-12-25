@@ -31,7 +31,7 @@ for line in sys.stdin:
         continue
     method = message.get("method")
     if method == "initialize":
-        result = {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}
+        result = {"protocolVersion": 1, "userAgent": "tamma_desktop/0.180.0", "agentCapabilities": {}, "authMethods": []}
     elif method == "model/list":
         result = {"data": [{"id": "gpt-5-codex"}]}
     else:

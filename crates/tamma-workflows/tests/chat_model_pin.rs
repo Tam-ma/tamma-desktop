@@ -628,3 +628,47 @@ fn a_reply_that_tamma_quit_says_so() {
     let e = chat.reply(&request(None)).unwrap_err();
     assert_eq!(e.data.unwrap()["daemon_stopping"], true);
 }
+
+/// A tool that was not started for its own files: a reply a person reads comes with the words
+/// that say so, never in its text. In the chat's own order that is once, as the chat then stays
+/// on the other model; with a chosen account it is every time. A reply the program reads has no
+/// words at all.
+#[test]
+fn only_a_reply_for_a_person_says_why_a_tool_was_not_started() {
+    let refused = || {
+        ProviderError::new(
+            tamma_providers::driver::ErrorKind::Unsupported,
+            "Tamma did not start Codex: your Codex hooks.json has a hook.",
+        )
+        .with_code(tamma_providers::driver::ReasonCode::OwnToolSettings)
+    };
+    let why = "Tamma did not start Codex: your Codex hooks.json has a hook.";
+    let moved = format!("{why} Continuing on Tool (second) m.");
+    let switched = format!(
+        "Your chosen account Tool (first) was not started; switched to Tool (second) m instead. {why}"
+    );
+    let chosen = Some(ModelPin {
+        instance_id: "first".into(),
+        model: "m".into(),
+    });
+    for (pin, words) in [
+        (None, [Some(&moved), None]),
+        (chosen, [Some(&switched), Some(&switched)]),
+    ] {
+        let (factory, chat) = chat();
+        let req = request(pin);
+        for said in words {
+            factory.account("first").fail_next_turn(refused());
+            let (reply, notice) = chat.reply_to_person(&req).unwrap();
+            assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
+            assert_eq!(reply.text, "[second:m] done: hello");
+            assert_eq!(notice.as_ref(), said);
+        }
+        // What the program reads.
+        let (factory, chat) = self::chat();
+        factory.account("first").fail_next_turn(refused());
+        let reply = chat.reply(&req).unwrap();
+        assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
+        assert_eq!(reply.text, "[second:m] done: hello");
+    }
+}

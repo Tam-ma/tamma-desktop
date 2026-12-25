@@ -839,8 +839,47 @@ fn pin_exclusion(err: &HubError) -> String {
         .to_owned()
 }
 
+/// The account's tool was not started because of an entry in its own files.
+fn own_settings_refused(err: &ProviderError) -> bool {
+    err.code == Some(crate::driver::ReasonCode::OwnToolSettings)
+}
+
+/// Beside the account's own key in a turn's excluded set: why it is there
+/// ([`own_settings_refused`]).
+fn own_settings_key(inst: &ProviderInstance) -> String {
+    entry_key(inst, "\u{0}own_tool_settings")
+}
+
+/// The account's tool was not started in this turn ([`own_settings_refused`]).
+fn own_settings_exclusion(x: &Exclusion) -> bool {
+    matches!(x, Exclusion::CannotRun { code }
+        if code == crate::driver::ReasonCode::OwnToolSettings.as_str())
+}
+
+/// Says in a stopped turn's per-account list why a tool was not started ([`own_settings_refused`]):
+/// which file, and what the person can do. Returns those words.
+fn tell_own_settings(accounts: &mut [Value], attempts: &[Value]) -> Option<String> {
+    let mut told = None;
+    for a in attempts
+        .iter()
+        .filter(|a| a["error"]["code"] == crate::driver::ReasonCode::OwnToolSettings.as_str())
+    {
+        let why = &a["error"]["message"];
+        told = told.or_else(|| why.as_str().map(str::to_owned));
+        if let Some(entry) = accounts
+            .iter_mut()
+            .find(|x| x["account_id"] == a["instance_id"])
+        {
+            entry["state"] = json!("cannot_run");
+            entry["code"] = a["error"]["code"].clone();
+            entry["detail"] = why.clone();
+        }
+    }
+    told
+}
+
 fn pin_error_reason(err: &ProviderError) -> String {
-    if err.kind == ErrorKind::CannotRun {
+    if err.kind == ErrorKind::CannotRun || own_settings_refused(err) {
         return err
             .code
             .map_or("cannot_run", crate::driver::ReasonCode::as_str)
@@ -885,6 +924,7 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
         "model_unavailable" => "cannot use that model",
+        "own_tool_settings" => "was not started",
         crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
             "couldn't confirm it was using its own sign-in"
         }
@@ -926,6 +966,45 @@ fn quota_fallback_note(inner: &Inner, fallback: &Value, now: i64) -> String {
         ),
         None => format!("{from} is out of usage; continuing on {to}."),
     }
+}
+
+/// "Tamma did not start Codex: your Codex hooks.json has a hook, …. Continuing on Claude (work)
+/// sonnet." Said on every turn another model took because a tool was not started for its own
+/// files ([`own_settings_refused`]); each reason once. `None` when that did not happen.
+fn own_settings_note(
+    inner: &Inner,
+    attempts: &[Value],
+    pin_note: Option<&str>,
+    to: &Selection,
+) -> Option<String> {
+    let mut reasons: Vec<&str> = Vec::new();
+    for a in attempts
+        .iter()
+        .filter(|a| a["error"]["code"] == crate::driver::ReasonCode::OwnToolSettings.as_str())
+    {
+        let why = crate::drivers::codex_refuse::reason_only(
+            a["error"]["message"].as_str().unwrap_or_default(),
+        );
+        if !why.is_empty() && !reasons.contains(&why) {
+            reasons.push(why);
+        }
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    let why = reasons.join(" ");
+    Some(match pin_note {
+        // It already says who answers.
+        Some(note) => format!("{note} {why}"),
+        None => {
+            let on = format!(
+                "{} {}",
+                account_note_label(inner, &to.instance_id),
+                to.model
+            );
+            format!("{why} Continuing on {}.", on.trim_end())
+        }
+    })
 }
 
 /// "Your chosen account is out of quota; switched to Codex (personal) gpt-5 instead." Written
@@ -1473,6 +1552,13 @@ struct StateOracle<'a> {
 }
 
 impl Oracle for StateOracle<'_> {
+    fn not_started(&self, inst: &ProviderInstance) -> Option<String> {
+        self.excluded.contains(&own_settings_key(inst)).then(|| {
+            crate::driver::ReasonCode::OwnToolSettings
+                .as_str()
+                .to_owned()
+        })
+    }
     fn enforces_restrictions(&self, inst: &ProviderInstance) -> bool {
         self.unenforcing
             .is_none_or(|u| !u.contains(&inst.instance_id.fold_key()))
@@ -1879,8 +1965,12 @@ fn fallback_reason(decisions: &[CandidateDecision], position: usize) -> Option<S
         .filter(|d| d.position < position && !d.eligible)
         .max_by_key(|d| d.position)
         .and_then(|d| d.exclusions.first())
-        .and_then(|x| serde_json::to_value(x).ok())
-        .and_then(|v| v["reason"].as_str().map(str::to_owned))
+        .and_then(|x| match x {
+            Exclusion::CannotRun { code } if own_settings_exclusion(x) => Some(code.clone()),
+            _ => serde_json::to_value(x)
+                .ok()
+                .and_then(|v| v["reason"].as_str().map(str::to_owned)),
+        })
 }
 
 /// Accounts routing passed over because of their limits, with the reason (metadata only).
@@ -2302,6 +2392,7 @@ fn exclusion_label(e: &Exclusion) -> String {
         Exclusion::AuthRequired => "auth_required".into(),
         Exclusion::UnknownDriver => "unknown_driver".into(),
         Exclusion::ModelNotServed => "model_not_served".into(),
+        x if own_settings_exclusion(x) => "not started because of its own files".into(),
         Exclusion::CannotRun { .. } => "cannot_run".into(),
         Exclusion::ContextTooSmall {
             needed_tokens,
@@ -2477,8 +2568,13 @@ fn suspension(
             _ => format!("All candidates in chain `{chain_id}` are unavailable."),
         }
     };
+    let any =
+        |test: fn(&Exclusion) -> bool| decisions.iter().any(|d| d.exclusions.iter().any(test));
     let action = if reason == CONTEXT_TOO_SMALL {
         ""
+    } else if any(own_settings_exclusion) && !any(|x| matches!(x, Exclusion::BudgetDenied { .. })) {
+        // Beside "not started because of its own files", the budget would sound like the reason.
+        " Redeem a reset credit, add or re-authenticate an account, or switch manually."
     } else {
         " Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually."
     };
@@ -4045,7 +4141,8 @@ impl HubState {
     /// entry per account: `{account_id, provider, name, state, code?, resets_at_ms?}`.
     /// `provider` is the product ("Claude"), so the chat can list accounts per provider;
     /// `state` is `out`, `cannot_run` (with `code`, e.g. `billing_past_due`), `sign_in`,
-    /// `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`. Empty when
+    /// `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`
+    /// ([`tell_own_settings`] adds `detail`). Empty when
     /// the turn stopped for a question to the person (an offer, a weaker model, a prompt too
     /// big), which says so itself.
     fn unavailable_accounts(&self, e: &Episode, now: i64) -> Vec<Value> {
@@ -9268,7 +9365,16 @@ impl ProviderHub {
                         o.insert("attempts".into(), json!(attempts));
                         // No account can run the turn: every one of them and why, so the person
                         // hears it in the chat at once ([`HubState::unavailable_accounts`]).
-                        let accounts = inner.state.unavailable_accounts(&e, now);
+                        let mut accounts = inner.state.unavailable_accounts(&e, now);
+                        if let Some(why) = tell_own_settings(&mut accounts, &attempts) {
+                            let detail = o["suspension"]["detail"].as_str().unwrap_or_default();
+                            let detail = json!(format!("{why} {detail}"));
+                            // The question about a weaker model has the same text.
+                            if o.contains_key("error") {
+                                o["error"]["message"] = detail.clone();
+                            }
+                            o["suspension"]["detail"] = detail;
+                        }
                         let mut quota = inner.state.episode_quota_notice(&e, now);
                         if !accounts.is_empty() {
                             if let Some(q) = quota.as_mut() {
@@ -9928,6 +10034,7 @@ impl ProviderHub {
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "completed"}));
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
+                        let mut own_pin_note = None;
                         if let Some(mut fallback) = pin_fallback.take() {
                             fallback["note"] = json!(pin_fallback_note(
                                 inner,
@@ -9935,10 +10042,25 @@ impl ProviderHub {
                                 &dispatch.selection.instance_id,
                                 &dispatch.selection.model
                             ));
+                            if fallback["reason"]
+                                == crate::driver::ReasonCode::OwnToolSettings.as_str()
+                            {
+                                own_pin_note = fallback["note"].as_str().map(str::to_owned);
+                            }
                             o.insert("pin_fallback".into(), fallback);
                         } else if let Some(mut fallback) = quota_fallback.take() {
+                            // The account it moved to may have been passed over too.
+                            fallback["to"] = json!(dispatch.selection.instance_id);
                             fallback["note"] = json!(quota_fallback_note(inner, &fallback, now));
                             o.insert("quota_fallback".into(), fallback);
+                        }
+                        if let Some(note) = own_settings_note(
+                            inner,
+                            &attempts,
+                            own_pin_note.as_deref(),
+                            &dispatch.selection,
+                        ) {
+                            o.insert("own_settings_note".into(), json!(note));
                         }
                     }
                     return Ok(v);
@@ -10016,13 +10138,26 @@ impl ProviderHub {
                         return Ok(failed);
                     }
                     if spec.strict_pin {
-                        return Ok(json!({
+                        let mut failed = json!({
                             "workflow_id": spec.workflow_id,
                             "status": "failed",
                             "error": err,
                             "selected": dispatch.selection,
                             "attempts": attempts,
-                        }));
+                        });
+                        if own_settings_refused(&err) {
+                            let inst = &dispatch.ctx.instance;
+                            let mut accounts = [json!({
+                                "account_id": inst.instance_id,
+                                "provider": inst.driver.product_name(),
+                                "name": named_account(inst).display_name(),
+                            })];
+                            tell_own_settings(&mut accounts, &attempts);
+                            failed["accounts_text"] =
+                                json!(crate::health::accounts_lines(&accounts));
+                            failed["accounts"] = json!(accounts);
+                        }
+                        return Ok(failed);
                     }
                     // The pinned account failed mid-turn: the retry follows the configured
                     // order (settle_failure already recorded the block and the exclusion).
@@ -10737,6 +10872,13 @@ impl ProviderHub {
                         ),
                         now,
                     );
+                    true
+                }
+                // Only this turn moves on: the account itself is fine, and in another project
+                // (or once the entry is gone) the next turn runs on it again.
+                ErrorKind::Unsupported if own_settings_refused(err) => {
+                    budget_excluded.insert(inst.instance_id.fold_key());
+                    budget_excluded.insert(own_settings_key(&inst));
                     true
                 }
                 ErrorKind::BudgetExceeded => {

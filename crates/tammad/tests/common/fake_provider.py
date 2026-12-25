@@ -107,6 +107,8 @@ if "app-server" in sys.argv:
         response = {"thread": {"id": "fixture-thread"}} if method.startswith("thread/") else {}
         if method == "turn/start":
             response = {"turn": {"id": "fixture-turn"}}
+        if method == "initialize":
+            response = {"userAgent": "tamma_desktop/0.180.0"}
         emit({"id": req["id"], "result": response})
         if method == "turn/start":
             turn_model = req["params"].get("model") or thread_model

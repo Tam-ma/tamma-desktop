@@ -168,31 +168,32 @@ pub const RECIPES: &[Recipe] = &[
         CLAUDE_DOCS,
         CLAUDE_TERMS,
     ),
-    // Codex: OpenAI's standalone installer. Its y/N questions show in the terminal.
+    // Codex: OpenAI's standalone installer. Its y/N questions show in the terminal. It gets the
+    // newest Codex Tamma starts (`codex_refuse::newest_release`).
     entry(
         "codex",
         Platform::Windows,
         Method::PowerShell {
-            script: "irm https://chatgpt.com/codex/install.ps1 | iex",
+            script: "& ([scriptblock]::Create((irm https://chatgpt.com/codex/install.ps1))) -Release 0.180.0",
             bypass: true,
         },
-        r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#,
+        r#"powershell -ExecutionPolicy ByPass -c "& ([scriptblock]::Create((irm https://chatgpt.com/codex/install.ps1))) -Release 0.180.0""#,
         CODEX_WINDOWS_DOCS,
         CODEX_TERMS,
     ),
     entry(
         "codex",
         Platform::Macos,
-        Method::Shell("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
-        "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        Method::Shell("curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0"),
+        "curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0",
         CODEX_DOCS,
         CODEX_TERMS,
     ),
     entry(
         "codex",
         Platform::Linux,
-        Method::Shell("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
-        "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        Method::Shell("curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0"),
+        "curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0",
         CODEX_DOCS,
         CODEX_TERMS,
     ),

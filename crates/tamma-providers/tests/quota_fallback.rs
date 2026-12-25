@@ -2500,3 +2500,171 @@ fn a_second_account_of_the_same_tool_answers_the_chat_after_a_refusal() {
     assert_eq!(rig.turns("a"), 1);
     assert_eq!(rig.turns("b"), 1);
 }
+
+/// The tool was not started because of its own files, as the Codex driver refuses it.
+fn own_settings() -> ProviderError {
+    ProviderError::new(
+        ErrorKind::Unsupported,
+        "Tamma did not start Codex: your Codex hooks.json has a hook.",
+    )
+    .with_code(tamma_providers::driver::ReasonCode::OwnToolSettings)
+}
+
+/// A tool Tamma does not start because of its own files gives the turn to the next model. The
+/// account is neither signed out nor set aside: the next turn asks it again.
+#[test]
+fn a_tool_that_was_not_started_gives_the_turn_to_the_next_model() {
+    let rig = Rig::new();
+    for wf in ["wf-brief", "wf-plan"] {
+        rig.factory.account("a").fail_next_turn(own_settings());
+        let r = rig.agent_turn(wf);
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+        let a = &rig.hub.quota_snapshot(Some("a")).unwrap()["accounts"][0];
+        assert!(a["unavailable"].is_null(), "{a}");
+        assert!(
+            a["status"] != "cannot_run" && a["status"] != "auth_required",
+            "{a}"
+        );
+    }
+    assert_eq!(rig.turns("a"), 2, "asked again on the next turn");
+    // Once the entry is gone, a new run starts on it again.
+    let r = rig.agent_turn("wf-new");
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+}
+
+/// With no other model, the person hears which file it is, in the chat and for an agent.
+#[test]
+fn with_no_next_model_the_turn_says_which_file_stops_the_tool() {
+    let rig = Rig::new();
+    let resets = T0 + 2 * HOUR;
+    rig.factory.account("a").fail_next_turn(own_settings());
+    rig.factory.account("b").fail_next_turn(weekly_out(resets));
+    let r = rig.auto_chat_turn();
+    assert_eq!(r["status"], "suspended", "{r}");
+    let a = listed(&r, "a");
+    assert_eq!(
+        (&a["state"], &a["code"], &a["detail"]),
+        (
+            &json!("cannot_run"),
+            &json!("own_tool_settings"),
+            &json!(own_settings().message)
+        ),
+        "{r}"
+    );
+    for text in [&r["accounts_text"], &r["suspension"]["detail"]] {
+        assert!(
+            text.as_str().unwrap().contains("your Codex hooks.json"),
+            "{r}"
+        );
+        // It is no question of money.
+        assert!(!text.as_str().unwrap().contains("budget"), "{r}");
+    }
+    assert_eq!(listed(&r, "b")["resets_at_ms"], json!(resets), "{r}");
+
+    // Only a weak model is left: the question about it says so too.
+    let rig = rig_with_opencode_default();
+    rig.factory.account("a").fail_next_turn(own_settings());
+    let r = rig.agent_turn("wf-weak");
+    assert_eq!(r["suspension"]["reason"], "weaker_model_only", "{r}");
+    for text in [&r["error"]["message"], &r["suspension"]["detail"]] {
+        assert!(
+            text.as_str().unwrap().starts_with(&own_settings().message),
+            "{r}"
+        );
+        assert!(!text.as_str().unwrap().contains("budget"), "{r}");
+    }
+
+    // A turn that may only run on this account.
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(own_settings());
+    let mut pinned: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-pinned", "role": "coder", "input": "work",
+        "model": {"instance_id": "a", "model": "m"},
+    }));
+    pinned.strict_pin = true;
+    let r = rig.hub.run_turn(pinned).unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["error"]["message"], own_settings().message, "{r}");
+    assert_eq!(listed(&r, "a")["detail"], own_settings().message, "{r}");
+    assert_eq!(rig.turns("b"), 0, "{r}");
+}
+
+/// The words of a turn another model took say which file kept the tool from starting and who
+/// answers, once. The chat then stays on that model, with no words, as after a move for usage.
+#[test]
+fn a_turn_another_model_took_says_which_file_and_who_continues() {
+    let refused = || {
+        let mut e = own_settings();
+        e.message = "Tamma did not start Codex: your Codex hooks.json has a hook, and Tamma can't leave that out of its turns yet. A full fix is coming. Until then, remove the entry or use another tool.".into();
+        e
+    };
+    let why = "Tamma did not start Codex: your Codex hooks.json has a hook, and Tamma can't leave that out of its turns yet.";
+    let rig = Rig::new();
+    let chat = |rig: &Rig, key: &str| {
+        let turn = json!({
+            "workflow_id": key, "role": "orchestrator", "input": "hello",
+            "quota_switch": "automatic",
+        });
+        rig.hub.run_turn(spec(turn)).unwrap()
+    };
+    let on_b = format!("{why} Continuing on Tool (b@example.com) m.");
+    // Two chats, and an agent's turn: each move is said.
+    for key in ["orc-one", "orc-two", "agent"] {
+        rig.factory.account("a").fail_next_turn(refused());
+        let turn = || match key {
+            "agent" => rig.agent_turn("wf-brief"),
+            _ => chat(&rig, key),
+        };
+        let r = turn();
+        assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+        assert_eq!(r["own_settings_note"], on_b, "{r}");
+        assert!(r.get("quota_fallback").is_none(), "{r}");
+        // A run's timing table shows it with the step.
+        let recorded = rig.of(tamma_providers::events::TURN_USAGE_RECORDED);
+        let last = recorded.last().unwrap();
+        assert_eq!(last["fallback_reason"], "own_tool_settings", "{last}");
+        let r = turn();
+        assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+        assert_eq!(r["attempts"].as_array().unwrap().len(), 1, "{r}");
+        assert!(r.get("own_settings_note").is_none(), "{r}");
+    }
+
+    // One account is out of usage and the next is not started: both are said, each names the
+    // account that answers. Two accounts with the same file say it once.
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "c", "driver": "claude", "account": "c@example.com",
+            "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "chat", "scope": {"role": "orchestrator"}, "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "b", "model": "m"},
+                {"instance_id": "c", "model": "m"},
+            ],
+        }})))
+        .unwrap();
+    for id in ["a", "b"] {
+        rig.factory.account(id).fail_next_turn(refused());
+    }
+    let r = chat(&rig, "orc-one");
+    let on_c = format!("{why} Continuing on Tool (c@example.com) m.");
+    assert_eq!(r["own_settings_note"], on_c, "{r}");
+    rig.factory
+        .account("a")
+        .fail_next_turn(weekly_out(T0 + 2 * HOUR));
+    rig.factory.account("b").fail_next_turn(refused());
+    let r = chat(&rig, "orc-two");
+    assert_eq!(r["own_settings_note"], on_c, "{r}");
+    assert!(
+        r["quota_fallback"]["note"]
+            .as_str()
+            .unwrap()
+            .ends_with("; continuing on Tool (c@example.com)."),
+        "{r}"
+    );
+}

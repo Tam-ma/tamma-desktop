@@ -225,6 +225,8 @@ export interface ProviderStatusEntry {
   state: string;
   /** Why a `cannot_run` account can't run (`billing_past_due`, `subscription_unusable`, …). */
   code: string | null;
+  /** Why, in the daemon's own words, when it says more than `state` (which file to correct). */
+  detail?: string | null;
   resetsAt: number | null;
 }
 
