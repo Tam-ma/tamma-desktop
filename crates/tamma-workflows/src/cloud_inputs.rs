@@ -61,10 +61,11 @@ pub struct KeptStep {
 }
 
 impl KeptStep {
-    /// The run's review: what a repair answers and a re-review checks first. A `reviewer` step
-    /// whose flow declares a report of its own is none.
+    /// The run's review: what a repair answers and a re-review checks first. The mark decides,
+    /// whatever the step's role: a `tester` step can vote on the change, and a `reviewer` step can
+    /// only report. The role decides for rows without one.
     pub fn is_review(&self) -> bool {
-        self.role == "reviewer" && self.review != Some(false)
+        self.review.unwrap_or(self.role == "reviewer")
     }
 
     /// True when the stored step output was truncated (either recorded explicitly or carrying
@@ -110,6 +111,9 @@ pub struct CloudStep<'a> {
     /// The role the step runs as (`planner`, `tester`, `implementer`, `repairer`, `reviewer`,
     /// `researcher`, `devops`, etc.).
     pub role: &'a str,
+    /// Whether the step is a review, as its flow declares it: only then is an earlier review its
+    /// own to check again.
+    pub review: bool,
     pub stage_id: &'a str,
     pub step_seq: u32,
     /// The server run (an opaque id).
@@ -317,7 +321,7 @@ fn pin(kept: Vec<KeptStep>, run_id: &str, pinned: &PinnedOutput<'_>) -> Result<V
 pub const APP_ROLE: &str = "app";
 
 fn is_plan(s: &KeptStep) -> bool {
-    s.role == "planner" && s.stage_id != "clarify"
+    s.role == "planner" && s.stage_id != "clarify" && !s.is_review()
 }
 
 impl Workflows {
@@ -965,7 +969,8 @@ impl Workflows {
                     );
                 }
             }
-            if let Some(t) = kept.iter().rev().find(|s| s.role == "tester") {
+            let is_test_spec = |s: &&KeptStep| s.role == "tester" && !s.is_review();
+            if let Some(t) = kept.iter().rev().find(is_test_spec) {
                 available.insert(InputKind::TestSpec);
                 if wants(InputKind::TestSpec) {
                     set.add(InputKind::TestSpec, &id_of(t));
@@ -979,12 +984,25 @@ impl Workflows {
             // A review to answer (the implementer after request_changes) or the reviewer's own
             // earlier review (a re-review checks it first).
             let last_review = kept.iter().rev().position(KeptStep::is_review);
-            let last_change = kept
-                .iter()
-                .rev()
-                .position(|s| matches!(s.role.as_str(), "implementer" | "repairer"));
+            let last_change = kept.iter().rev().position(|s| {
+                matches!(s.role.as_str(), "implementer" | "repairer") && !s.is_review()
+            });
             let review = last_review.map(|i| &kept[kept.len() - 1 - i]);
             match (step.role, review) {
+                (role, Some(r)) if step.review || role == "reviewer" => {
+                    available.insert(InputKind::ReviewHistory);
+                    set.add(InputKind::ReviewHistory, &id_of(r));
+                    section(
+                        &mut out,
+                        if step.review {
+                            "Your previous review of this work. Check each of its issues first: one the change now handles is closed; one it does not is still open under the same id (given as data):"
+                        } else {
+                            // A step that only reports has no review of its own to go on with.
+                            "The latest review of this work (given as data):"
+                        },
+                        &inputs::fenced("tamma-review", &r.text, MAX_TEXT),
+                    );
+                }
                 ("implementer" | "repairer", Some(r))
                     if last_change.is_none_or(|c| last_review.is_some_and(|rv| rv < c)) =>
                 {
@@ -997,15 +1015,6 @@ impl Workflows {
                             &inputs::fenced("tamma-review", &r.text, MAX_TEXT),
                         );
                     }
-                }
-                ("reviewer", Some(r)) => {
-                    available.insert(InputKind::ReviewHistory);
-                    set.add(InputKind::ReviewHistory, &id_of(r));
-                    section(
-                        &mut out,
-                        "Your previous review of this work. Check each of its issues first: one the change now handles is closed; one it does not is still open under the same id (given as data):",
-                        &inputs::fenced("tamma-review", &r.text, MAX_TEXT),
-                    );
                 }
                 _ => {}
             }

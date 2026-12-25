@@ -564,7 +564,7 @@ impl DaemonExecutor {
         delivery: &mut Delivery,
         extra_input: Option<&str>,
     ) -> CallOutcome {
-        let permissions = match TurnPermissions::for_call(role, allowed_tools) {
+        let permissions = match TurnPermissions::for_turn(ctx.directive, role, allowed_tools) {
             Ok(p) => p,
             Err(err) => {
                 let detail = err.to_string();
@@ -687,6 +687,7 @@ impl DaemonExecutor {
                     .then_some(delivery.check_output.as_str());
                 let step = tamma_workflows::cloud_inputs::CloudStep {
                     role: role.as_str(),
+                    review: is_review,
                     stage_id: &d.stage_id,
                     step_seq: d.step_seq,
                     run_id: &run_id,
@@ -2521,6 +2522,7 @@ impl DaemonExecutor {
             (Some(w), Some(wf)) => {
                 let step = tamma_workflows::cloud_inputs::CloudStep {
                     role: d.role.as_str(),
+                    review: d.is_review_operation(d.role),
                     stage_id: &d.stage_id,
                     step_seq: d.step_seq,
                     run_id: ctx.run_id,
@@ -3462,6 +3464,7 @@ impl DaemonExecutor {
                 let checks = (!check_output.trim().is_empty()).then_some(check_output.as_str());
                 let step = tamma_workflows::cloud_inputs::CloudStep {
                     role: routed,
+                    review: true,
                     stage_id: &d.stage_id,
                     step_seq: d.step_seq,
                     run_id: &run_id,
@@ -3826,12 +3829,15 @@ Return a JSON object with:
         let mut persistence_failed = false;
         match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
-                if let Err(e) = w.keep_cloud_output(
+                if let Err(e) = w.keep_cloud_step(
                     wf,
                     ctx.run_id,
-                    d.role.as_str(),
-                    &d.stage_id,
-                    d.step_seq,
+                    &tamma_workflows::cloud_inputs::StepRow {
+                        stage_id: d.stage_id.clone(),
+                        step_seq: d.step_seq,
+                        role: d.role.as_str().to_owned(),
+                    },
+                    Some(true),
                     combined.as_str(),
                 ) {
                     tracing::warn!(
@@ -4132,6 +4138,24 @@ impl TurnPermissions {
         if !self.actions.contains(&action) {
             self.actions.push(action);
         }
+    }
+
+    /// [`Self::for_call`] for a step's turn. The review question of a step that only reports asks
+    /// for that; the action it is judged by stays the same.
+    pub(crate) fn for_turn(
+        d: &tamma_brain_client::protocol::StepDirective,
+        role: Role,
+        names: &[String],
+    ) -> Result<Self, tamma_workflows::brain_tools::ToolAllowlistError> {
+        let mut p = Self::for_call(role, names)?;
+        if d.declares_report() && !d.is_review_operation(role) {
+            for (action, title) in &mut p.actions {
+                if *action == "agent-action:review-diff" {
+                    *title = "Read the project changes and report on them?";
+                }
+            }
+        }
+        Ok(p)
     }
 
     pub(crate) fn for_call(
