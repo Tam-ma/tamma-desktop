@@ -39,13 +39,13 @@ pub(crate) fn reason_only(message: &str) -> &str {
 
 fn found(whose: &str, file: &str, kind: &str) -> ProviderError {
     refuse(format!(
-        "Tamma did not start Codex: {whose} {file} has {kind}, and Tamma can't keep that from allowing calls yet.{WHAT_TO_DO} Until then, remove the entry or use another tool."
+        "Tamma did not start Codex: {whose} {file} has {kind}, and Tamma can't leave that out of its turns yet.{WHAT_TO_DO} Until then, remove the entry or use another tool."
     ))
 }
 
 fn unreadable(whose: &str, file: &str) -> ProviderError {
     refuse(format!(
-        "Tamma did not start Codex: it can't read or understand {whose} {file}, so it can't tell what that allows.{WHAT_TO_DO} Until then, correct the file or use another tool."
+        "Tamma did not start Codex: it can't read or understand {whose} {file}.{WHAT_TO_DO} Until then, correct the file or use another tool."
     ))
 }
 

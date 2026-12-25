@@ -2596,10 +2596,10 @@ fn with_no_next_model_the_turn_says_which_file_stops_the_tool() {
 fn a_turn_another_model_took_says_which_file_and_who_continues() {
     let refused = || {
         let mut e = own_settings();
-        e.message = "Tamma did not start Codex: your Codex hooks.json has a hook, and Tamma can't keep that from allowing calls yet. A full fix is coming. Until then, remove the entry or use another tool.".into();
+        e.message = "Tamma did not start Codex: your Codex hooks.json has a hook, and Tamma can't leave that out of its turns yet. A full fix is coming. Until then, remove the entry or use another tool.".into();
         e
     };
-    let why = "Tamma did not start Codex: your Codex hooks.json has a hook, and Tamma can't keep that from allowing calls yet.";
+    let why = "Tamma did not start Codex: your Codex hooks.json has a hook, and Tamma can't leave that out of its turns yet.";
     let rig = Rig::new();
     let chat = |rig: &Rig, key: &str| {
         let turn = json!({
@@ -2620,6 +2620,10 @@ fn a_turn_another_model_took_says_which_file_and_who_continues() {
         assert_eq!(r["selected"]["instance_id"], "b", "{r}");
         assert_eq!(r["own_settings_note"], on_b, "{r}");
         assert!(r.get("quota_fallback").is_none(), "{r}");
+        // A run's timing table shows it with the step.
+        let recorded = rig.of(tamma_providers::events::TURN_USAGE_RECORDED);
+        let last = recorded.last().unwrap();
+        assert_eq!(last["fallback_reason"], "own_tool_settings", "{last}");
         let r = turn();
         assert_eq!(r["selected"]["instance_id"], "b", "{r}");
         assert_eq!(r["attempts"].as_array().unwrap().len(), 1, "{r}");

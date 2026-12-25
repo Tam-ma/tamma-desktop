@@ -1965,8 +1965,12 @@ fn fallback_reason(decisions: &[CandidateDecision], position: usize) -> Option<S
         .filter(|d| d.position < position && !d.eligible)
         .max_by_key(|d| d.position)
         .and_then(|d| d.exclusions.first())
-        .and_then(|x| serde_json::to_value(x).ok())
-        .and_then(|v| v["reason"].as_str().map(str::to_owned))
+        .and_then(|x| match x {
+            Exclusion::CannotRun { code } if own_settings_exclusion(x) => Some(code.clone()),
+            _ => serde_json::to_value(x)
+                .ok()
+                .and_then(|v| v["reason"].as_str().map(str::to_owned)),
+        })
 }
 
 /// Accounts routing passed over because of their limits, with the reason (metadata only).

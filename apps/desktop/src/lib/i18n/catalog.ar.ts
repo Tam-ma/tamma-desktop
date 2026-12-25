@@ -1722,6 +1722,7 @@ export const ar: Record<MessageKey, string> = {
   "runTiming.resumed": "مستأنَفة",
   "runTiming.newSession": "جديدة",
   "runTiming.fellBack": "انتقل إلى بديل:",
+  "runTiming.ownToolSettings": "لم تُشغَّل الأداة بسبب ملفاتها الخاصة",
   "runTiming.noFallback": "لا",
   "runTiming.tokenKinds": "داخل / قراءة مخبأ / كتابة مخبأ / خارج",
   "runTiming.repairOf": "إصلاح لـ:",

@@ -8,16 +8,11 @@ Open **Settings → Providers → Accounts**. Tamma can check locally installed 
 
 For each tool, you can see whether it is installed, whether sign-in is needed, and whether it is ready to use. Use **Check setup** or **Refresh** to update the status.
 
-## Codex with its own rules, hooks or approvals
+## Codex with its own settings
 
-In Tamma, calls are approved by Tamma. For now it does not start Codex when one of these is in your Codex folder (`~/.codex`), in the project's `.codex` folder or in this computer's Codex settings:
+Codex can keep its own saved rules, approved hooks and similar settings. For now, Tamma does not start Codex when it finds one, or when it can't read a Codex settings file.
 
-- a rule that allows commands. Codex saves one itself when you choose not to be asked again: look in `~/.codex/rules/default.rules`;
-- a hook you approved in Codex. A hook you never approved is fine with Codex 0.129 or later, which skips it;
-- a setting that approves tools by itself;
-- in the project's settings, anything that starts a program.
-
-The work goes to the next model for the role, and the chat says which file it was and which model continues. With no other model, Tamma says which file it is: remove the entry, or use another tool. Rules that only forbid or ask are fine. Codex plugins are off in Tamma's turns.
+The work goes to the next model for the role, and the chat says which file it was and which model continues. With no other model, Tamma says which file it is: remove the entry, or use another tool. Codex plugins are off in Tamma's turns.
 
 A full fix is coming: Codex will then run in Tamma without these entries, and you can keep them.
 
