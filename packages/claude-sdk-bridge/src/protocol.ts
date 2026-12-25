@@ -52,6 +52,11 @@ export interface StartFrame {
   /** An older bridge must reject turns that require local argument checks. */
   readonly requireToolApproval: boolean;
   /**
+   * The turn runs in a private folder: load no user, project or local settings and no other
+   * MCP servers, and start in the prompting mode. An older bridge must reject it.
+   */
+  readonly ownSettingsOnly: boolean;
+  /**
    * Tool allowlist (`[]` = no tools). `null` = unrestricted. Only sent on restricted turns;
    * when present it becomes the SDK's `tools` (available built-ins), `allowedTools`
    * (pre-approved) and a hard `canUseTool` gate.
@@ -173,6 +178,7 @@ function parseStart(o: Json): StartFrame {
     "includePartialMessages",
     "allowedTools",
     "requireToolApproval",
+    "ownSettingsOnly",
     "maxTurns",
   ]);
   const protocol = o["protocol"];
@@ -181,6 +187,9 @@ function parseStart(o: Json): StartFrame {
   }
   if (o["requireToolApproval"] !== undefined && o["requireToolApproval"] !== true) {
     throw new ProtocolError("requireToolApproval must be true when supplied");
+  }
+  if (o["ownSettingsOnly"] !== undefined && o["ownSettingsOnly"] !== true) {
+    throw new ProtocolError("ownSettingsOnly must be true when supplied");
   }
   const forkSession = o["forkSession"] ?? false;
   const partial = o["includePartialMessages"] ?? true;
@@ -203,6 +212,7 @@ function parseStart(o: Json): StartFrame {
     claudeBinary: str(o, "claudeBinary", { optional: true, nullable: true }) ?? null,
     includePartialMessages: partial,
     requireToolApproval: o["requireToolApproval"] === true,
+    ownSettingsOnly: o["ownSettingsOnly"] === true,
     allowedTools: parseAllowedTools(o["allowedTools"]),
     maxTurns: parseMaxTurns(o["maxTurns"]),
   };

@@ -687,6 +687,11 @@ pub struct TurnRequest {
     /// connect before the turn starts.
     #[serde(default)]
     pub own_mcp_only: bool,
+    /// [`DriverContext::cwd`] is a private folder made for this attempt, not a project: nothing
+    /// is approved ahead because it is there, no session is resumed or kept, and a harness with
+    /// settings of its own loads none of the person's ([`crate::hub::TurnSpec::private_folder`]).
+    #[serde(default)]
+    pub private_folder: bool,
 }
 
 impl TurnRequest {
@@ -712,6 +717,7 @@ impl TurnRequest {
             options: None,
             no_native_agents: false,
             own_mcp_only: false,
+            private_folder: false,
         }
     }
 

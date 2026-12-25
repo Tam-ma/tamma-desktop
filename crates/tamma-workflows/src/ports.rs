@@ -89,7 +89,24 @@ pub fn without_accounts(message: &str) -> &str {
         .map_or(message, |(head, _)| head)
 }
 
+/// Marks (in [`PortError::data`]) an AI turn that could not start: nothing ran.
+const NOT_STARTED: &str = "not_started";
+/// Marks (in [`PortError::data`]) an AI turn that ended because Tamma is quitting.
+const STOPPING: &str = "daemon_stopping";
+
 impl PortError {
+    /// The AI turn could not start, so no model ever saw the request: Tamma, the account or
+    /// its tool refused it (this does not say which). Not set when an account is what is
+    /// missing ([`QUOTA_EXHAUSTED`], [`PROVIDERS_UNAVAILABLE`]).
+    pub fn never_started(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d[NOT_STARTED] == true)
+    }
+
+    /// The turn ended because Tamma is quitting: its step is left for the restart.
+    pub fn daemon_stopping(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d[STOPPING] == true)
+    }
+
     /// No account can run the step and none waits on a reset: every one of them and why
     /// (`accounts`: the hub's per-account list). Nothing retries it by itself.
     pub fn no_account(accounts: &[Value]) -> Self {
@@ -3165,6 +3182,10 @@ pub struct ChatRequest {
     /// is a member's own, so it may not be answered by someone else.
     #[serde(default)]
     pub strict_pin: bool,
+    /// The turn only answers its prompt: it runs in a private folder of its own
+    /// ([`tamma_providers::hub::TurnSpec::private_folder`]). Used only with no `cwd`.
+    #[serde(default)]
+    pub private_folder: bool,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -3311,6 +3332,7 @@ impl ChatModel for HubChat {
 
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         self.reply_with_cancel(req, None)
+            .map_err(|e| self.mark_stopping(e))
     }
 
     fn reply_cancellable(
@@ -3319,6 +3341,7 @@ impl ChatModel for HubChat {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ChatReply, PortError> {
         self.reply_with_cancel(req, Some(cancel))
+            .map_err(|e| self.mark_stopping(e))
     }
 }
 
@@ -3345,6 +3368,19 @@ impl Drop for LiveTurnGuard {
 }
 
 impl HubChat {
+    /// `e` marked ([`PortError::daemon_stopping`]) when Tamma is quitting.
+    fn mark_stopping(&self, mut e: PortError) -> PortError {
+        if self.turns.is_stopping() {
+            match e.data.as_mut().and_then(Value::as_object_mut) {
+                Some(data) => {
+                    data.insert(STOPPING.into(), json!(true));
+                }
+                None => e.data = Some(json!({STOPPING: true})),
+            }
+        }
+        e
+    }
+
     /// The provider turn that answers `req`.
     fn turn_spec(&self, req: &ChatRequest) -> tamma_providers::hub::TurnSpec {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
@@ -3367,6 +3403,7 @@ impl HubChat {
         spec.model = self.pin_for(req, &spec.workflow_id);
         spec.options = req.options.clone();
         spec.strict_pin = req.strict_pin;
+        spec.private_folder = req.private_folder;
         // The chat moves on its own to the next ranked account that has usage left, and the
         // reply opens with why ("… is out until …; continuing on …"); with none left it stops
         // with the reason. It never stops to offer a switch.
@@ -3433,6 +3470,7 @@ impl HubChat {
                     .as_ref()
                     .and_then(|d| d["reason"].as_str())
                     .map(str::to_owned),
+                data: refused_before_start(&e).then(|| json!({NOT_STARTED: true})),
                 ..PortError::retryable(e.message)
             })?;
         if v["status"] != "completed" {
@@ -3534,6 +3572,7 @@ impl ChatJudge {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
         let reply = self.chat.reply(&req);
         // One turn on a key of its own: the hub keeps nothing for the key once it ends.
@@ -3544,6 +3583,15 @@ impl ChatJudge {
             text: reply.text,
         })
     }
+}
+
+/// The hub refused the turn before it reached a provider: the request itself (a bad write
+/// root, a folder outside the project, tool limits no account can keep) or its busy key. Other
+/// hub errors can also come after a turn ran, so they are not called "not started".
+fn refused_before_start(e: &tamma_providers::HubError) -> bool {
+    e.code == tamma_core::ErrorCode::InvalidParams
+        || e.data.as_ref().and_then(|d| d["reason"].as_str())
+            == Some(tamma_providers::hub::ROUTE_BUSY)
 }
 
 /// Why a chat turn that did not complete (`v`: the hub's turn view) gave no reply.
@@ -3621,6 +3669,9 @@ fn incomplete_reply(v: &Value) -> PortError {
     }
     PortError {
         reason: v["status"].as_str().map(str::to_owned),
+        // `unsupported` is a driver's refusal before any effect (its sandbox is missing, its
+        // tool is too old, the account rejects the model), so this turn never ran.
+        data: (v["error"]["kind"] == "unsupported").then(|| json!({NOT_STARTED: true})),
         ..PortError::retryable("The provider did not complete the reply.")
     }
 }
@@ -3808,6 +3859,7 @@ mod tests {
             }),
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
         let reply = chat.reply(&req).unwrap();
         assert_eq!(reply.models.resolved.as_deref(), Some("pinned"));
