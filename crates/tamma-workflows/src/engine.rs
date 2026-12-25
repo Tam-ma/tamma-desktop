@@ -1165,6 +1165,9 @@ fn workflow_work_state(
     }
 }
 
+/// What the merge question says first.
+const MERGE_SUMMARY: &str = "This adds the reviewed commit to the project’s base branch.";
+
 pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> {
     conn.query_row(
         &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
@@ -11356,7 +11359,7 @@ impl Workflows {
         let default_summary = match action_key {
             "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
             "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
-            "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
+            "effect:forge.pr.merge" => MERGE_SUMMARY,
             "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
             "agent-action:design-ux" => "This allows a design brief to be prepared from the project’s existing styles.",
             "agent-action:visual-verify" => "This opens the app in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.",
@@ -13711,7 +13714,7 @@ impl Workflows {
         self.run_effect_for(wf, stage_id, action_key, implement, previous)
     }
 
-    fn run_effect_for(
+    pub(crate) fn run_effect_for(
         &self,
         wf: &WorkflowRow,
         stage_id: &str,
@@ -13778,7 +13781,22 @@ impl Workflows {
                 "effect:forge.pr.merge" => format!("Merge the reviewed change into {base}?"),
                 _ => "Apply the reviewed change?".to_owned(),
             };
-            if let Some(step) = self.action_gate(wf, stage_id, action_key, &title)? {
+            // The merge question names what the visual check left unchecked (#1233).
+            let summary = (action_key == "effect:forge.pr.merge")
+                .then(|| crate::visual_verify::unfinished_note(wf))
+                .flatten()
+                .map(|note| format!("{MERGE_SUMMARY} {note}"));
+            if let Some(step) = self.action_gate_inner(
+                wf,
+                stage_id,
+                action_key,
+                &title,
+                summary.as_deref(),
+                None,
+                false,
+                None,
+                None,
+            )? {
                 return Ok(step);
             }
         }

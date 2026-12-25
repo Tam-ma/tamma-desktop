@@ -18,6 +18,10 @@
 //! skips cleanly with `"Screen checks skipped: <reason>"` (never counted as a pass, never
 //! blocking completion).
 
+mod merge_card;
+pub(crate) use merge_card::unfinished_note;
+use merge_card::FlowStop;
+
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -699,6 +703,10 @@ pub struct VisualVerifyResult {
     /// result is reported as unverified rather than passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_skipped_reason: Option<String>,
+    /// Stable code of `flow_skipped_reason` ([`merge_card::FlowStop`]), which the merge question
+    /// says in plain words. Absent on results stored before codes existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_skipped_code: Option<String>,
 }
 
 impl VisualVerifyResult {
@@ -728,6 +736,7 @@ impl VisualVerifyResult {
             flow_summary: None,
             flow_no_flow: false,
             flow_skipped_reason: None,
+            flow_skipped_code: None,
         }
     }
 
@@ -7009,30 +7018,44 @@ impl Workflows {
                 result.flow_summary = Some(format!(
                     "Skipped interactive flow: isolated preview worktree failed ({reason})."
                 ));
+                result.flow_skipped_code = Some(FlowStop::NoPreviewCopy.code().to_owned());
             }
         } else if !result.skipped && !allow_interactive_flow && !flow_context.is_empty() {
             let skip_reason = if let Some(reason) = preview_worktree_skip_reason {
-                Some(reason)
+                Some((FlowStop::NoPreviewCopy, reason))
             } else if !has_preview_command
                 && has_preview_url
                 && (!asked.trim().is_empty() || !design.is_empty())
             {
                 if !allow_external_flow {
-                    Some("external preview_url without allow_interactive_flow".to_owned())
+                    Some((
+                        FlowStop::NotAllowed,
+                        "external preview_url without allow_interactive_flow".to_owned(),
+                    ))
                 } else if !is_loopback_url(&target_url) && !allow_remote_interactions {
-                    Some("remote preview_url without allow_remote_interactions".to_owned())
+                    Some((
+                        FlowStop::NotAllowed,
+                        "remote preview_url without allow_remote_interactions".to_owned(),
+                    ))
                 } else {
-                    Some("interactive flow disabled for preview target".to_owned())
+                    Some((
+                        FlowStop::NotAllowed,
+                        "interactive flow disabled for preview target".to_owned(),
+                    ))
                 }
             } else if !has_preview_command
                 && !has_preview_url
                 && (!asked.trim().is_empty() || !design.is_empty())
             {
-                Some("static page preview: interactive flow not run".to_owned())
+                Some((
+                    FlowStop::NotRun,
+                    "static page preview: interactive flow not run".to_owned(),
+                ))
             } else {
                 None
             };
-            if let Some(reason) = skip_reason {
+            if let Some((stop, reason)) = skip_reason {
+                result.flow_skipped_code = Some(stop.code().to_owned());
                 result.flow_skipped_reason = Some(reason.clone());
                 if result.flow_summary.is_none() {
                     result.flow_summary = Some(format!("Skipped interactive flow: {reason}."));
@@ -7463,6 +7486,7 @@ impl Workflows {
         let mut flow_no_flow = false;
         let mut flow_inconclusive = false;
         let mut flow_skipped_reason: Option<String> = None;
+        let mut flow_stop: Option<FlowStop> = None;
         if let Some(ctx_text) = interactive_flow_context.filter(|s| !s.trim().is_empty()) {
             let mut flow_state = InteractiveFlowState {
                 governed_actions: &mut governed_actions,
@@ -7494,6 +7518,7 @@ impl Workflows {
             flow_no_flow = outcome.no_flow;
             flow_inconclusive = outcome.inconclusive;
             flow_skipped_reason = outcome.inconclusive_reason;
+            flow_stop = outcome.stop;
         }
 
         deduplicate_findings(&mut findings);
@@ -7554,6 +7579,9 @@ impl Workflows {
             .count();
         let summary = if passed {
             "App screens passed visual checks.".to_owned()
+        } else if flow_stop == Some(FlowStop::NotStarted) && !has_blocking {
+            "App screen checks completed; the interactive UI flow check did not start because of a fault in Tamma (not done)."
+                .to_owned()
         } else if flow_inconclusive && !has_blocking {
             "App screen checks completed; interactive UI flow check did not finish (not done)."
                 .to_owned()
@@ -7589,6 +7617,7 @@ impl Workflows {
             flow_summary,
             flow_no_flow,
             flow_skipped_reason,
+            flow_skipped_code: flow_stop.map(|s| s.code().to_owned()),
         })
     }
 
@@ -7665,7 +7694,7 @@ impl Workflows {
             Passed,
             NoFlow,
             Failed,
-            Inconclusive(String),
+            Inconclusive(FlowStop, String),
         }
 
         let mut history: Vec<Value> = Vec::new();
@@ -7679,6 +7708,7 @@ impl Workflows {
             let now = std::time::Instant::now();
             if now >= deadline {
                 verdict = Some(FlowVerdict::Inconclusive(
+                    FlowStop::TimedOut,
                     "interactive flow check exceeded time limit".to_owned(),
                 ));
                 break;
@@ -7727,6 +7757,7 @@ impl Workflows {
                     .min(per_turn_timeout);
                 if turn_budget.is_zero() {
                     verdict = Some(FlowVerdict::Inconclusive(
+                        FlowStop::TimedOut,
                         "interactive flow check exceeded time limit".to_owned(),
                     ));
                     break None;
@@ -7739,10 +7770,19 @@ impl Workflows {
                             retried_turn = true;
                             continue;
                         }
-                        verdict = Some(FlowVerdict::Inconclusive(format!(
-                            "flow planner chat error: {}",
-                            scrub_text(&err.message)
-                        )));
+                        let stop = FlowStop::of_error(&err);
+                        if stop == FlowStop::NotStarted {
+                            tracing::error!(
+                                code = stop.code(),
+                                workflow_id = %wf.workflow_id,
+                                stage_id,
+                                "Tamma could not start the visual check's click-through"
+                            );
+                        }
+                        verdict = Some(FlowVerdict::Inconclusive(
+                            stop,
+                            format!("flow planner chat error: {}", scrub_text(&err.message)),
+                        ));
                         break None;
                     }
                     ChatTimeoutResult::TimedOut => {
@@ -7754,7 +7794,7 @@ impl Workflows {
                                 turn_budget.as_secs().max(1)
                             )
                         };
-                        verdict = Some(FlowVerdict::Inconclusive(msg));
+                        verdict = Some(FlowVerdict::Inconclusive(FlowStop::TimedOut, msg));
                         break None;
                     }
                 };
@@ -7767,6 +7807,7 @@ impl Workflows {
                         continue;
                     }
                     verdict = Some(FlowVerdict::Inconclusive(
+                        FlowStop::Unclear,
                         "flow planner returned tool calls instead of JSON actions".to_owned(),
                     ));
                     break None;
@@ -7782,6 +7823,7 @@ impl Workflows {
                     continue;
                 }
                 verdict = Some(FlowVerdict::Inconclusive(
+                    FlowStop::Unclear,
                     "flow planner reply was not valid JSON flow instructions".to_owned(),
                 ));
                 break None;
@@ -7832,7 +7874,7 @@ impl Workflows {
                         verdict = Some(FlowVerdict::NoFlow);
                     } else {
                         verdict = Some(FlowVerdict::Inconclusive(
-                            "flow planner returned no_flow after browser actions were already attempted"
+                            FlowStop::Unclear, "flow planner returned no_flow after browser actions were already attempted"
                                 .to_owned(),
                         ));
                     }
@@ -7843,13 +7885,14 @@ impl Workflows {
                         }
                         Some(true) => {
                             verdict = Some(FlowVerdict::Inconclusive(
-                                "flow planner reported passed without executing any successful interactive browser actions (click/type/select)"
+                                FlowStop::Unclear, "flow planner reported passed without executing any successful interactive browser actions (click/type/select)"
                                     .to_owned(),
                             ));
                         }
                         Some(false) => unreachable!(),
                         None => {
                             verdict = Some(FlowVerdict::Inconclusive(
+                                FlowStop::Unclear,
                                 "flow planner returned done:true without a passed verdict"
                                     .to_owned(),
                             ));
@@ -7861,12 +7904,14 @@ impl Workflows {
 
             if parsed.actions.is_empty() {
                 verdict = Some(FlowVerdict::Inconclusive(
+                    FlowStop::Unclear,
                     "flow planner returned done:false with no actions".to_owned(),
                 ));
                 break;
             }
             if total_actions_attempted >= MAX_FLOW_TOTAL_ACTIONS {
                 verdict = Some(FlowVerdict::Inconclusive(
+                    FlowStop::OutOfSteps,
                     "action budget exhausted before flow completed".to_owned(),
                 ));
                 break;
@@ -7886,6 +7931,7 @@ impl Workflows {
                 }
                 if std::time::Instant::now() >= deadline {
                     verdict = Some(FlowVerdict::Inconclusive(
+                        FlowStop::TimedOut,
                         "interactive flow check exceeded time limit".to_owned(),
                     ));
                     break;
@@ -8059,10 +8105,14 @@ impl Workflows {
         let final_verdict = verdict.unwrap_or_else(|| {
             if total_actions_attempted >= MAX_FLOW_TOTAL_ACTIONS {
                 FlowVerdict::Inconclusive(
+                    FlowStop::OutOfSteps,
                     "action budget exhausted before flow completed".to_owned(),
                 )
             } else {
-                FlowVerdict::Inconclusive("turn budget exhausted before flow completed".to_owned())
+                FlowVerdict::Inconclusive(
+                    FlowStop::OutOfSteps,
+                    "turn budget exhausted before flow completed".to_owned(),
+                )
             }
         });
 
@@ -8083,7 +8133,7 @@ impl Workflows {
                 }
             }
             FlowVerdict::Failed => {}
-            FlowVerdict::Inconclusive(reason) => {
+            FlowVerdict::Inconclusive(stop, reason) => {
                 // An unfinished/inconclusive check is NOT a product defect finding: report it as
                 // not done (warning, non-blocking) so the person is never asked to "Accept
                 // blocking screen check findings?" for an incomplete flow planner reply.
@@ -8103,6 +8153,7 @@ impl Workflows {
                     no_flow: false,
                     inconclusive: true,
                     inconclusive_reason: Some(format!("inconclusive: {reason}")),
+                    stop: Some(stop),
                 });
             }
         }
@@ -8111,6 +8162,7 @@ impl Workflows {
             no_flow,
             inconclusive: false,
             inconclusive_reason: None,
+            stop: None,
         })
     }
 }
@@ -8120,6 +8172,8 @@ struct FlowCheckOutcome {
     no_flow: bool,
     inconclusive: bool,
     inconclusive_reason: Option<String>,
+    /// Why the check did not finish; set exactly when `inconclusive` is.
+    stop: Option<FlowStop>,
 }
 
 enum ChatTimeoutResult {
@@ -8808,6 +8862,9 @@ pub(crate) fn emit_visual_verify_event(
     if let Some(reason) = result.effective_flow_skip_reason() {
         payload["flow_skipped_reason"] = Value::String(reason.to_owned());
     }
+    if let Some(code) = &result.flow_skipped_code {
+        payload["flow_skipped_code"] = Value::String(code.clone());
+    }
     if let Some(by) = &result.accepted_by {
         payload["accepted_by"] = Value::String(by.clone());
     }
@@ -8858,6 +8915,7 @@ fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
         flow_summary: None,
         flow_no_flow: false,
         flow_skipped_reason: None,
+        flow_skipped_code: None,
     }
 }
 
@@ -14929,6 +14987,7 @@ mod rev580r6 {
                 .any(|x| x.severity == "warning" && x.message.contains("timed out")),
             "{findings:?}"
         );
+        assert_eq!(outcome.stop, Some(FlowStop::TimedOut));
         assert!(outcome
             .summary
             .as_deref()

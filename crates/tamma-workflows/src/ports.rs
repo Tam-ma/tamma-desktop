@@ -89,7 +89,16 @@ pub fn without_accounts(message: &str) -> &str {
         .map_or(message, |(head, _)| head)
 }
 
+/// Marks (in [`PortError::data`]) an AI turn that Tamma refused or could not start: nothing ran.
+const NOT_STARTED: &str = "not_started";
+
 impl PortError {
+    /// Tamma refused the AI turn or could not start it, so no model ever saw the request. Not
+    /// set when an account is what is missing ([`QUOTA_EXHAUSTED`], [`PROVIDERS_UNAVAILABLE`]).
+    pub fn never_started(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d[NOT_STARTED] == true)
+    }
+
     /// No account can run the step and none waits on a reset: every one of them and why
     /// (`accounts`: the hub's per-account list). Nothing retries it by itself.
     pub fn no_account(accounts: &[Value]) -> Self {
@@ -3427,6 +3436,7 @@ impl HubChat {
                     .as_ref()
                     .and_then(|d| d["reason"].as_str())
                     .map(str::to_owned),
+                data: refused_before_start(&e).then(|| json!({NOT_STARTED: true})),
                 ..PortError::retryable(e.message)
             })?;
         if v["status"] != "completed" {
@@ -3540,6 +3550,15 @@ impl ChatJudge {
     }
 }
 
+/// The hub refused the turn before it reached a provider: the request itself (a bad write
+/// root, a folder outside the project, tool limits no account can keep) or its busy key. Other
+/// hub errors can also come after a turn ran, so they are not called "not started".
+fn refused_before_start(e: &tamma_providers::HubError) -> bool {
+    e.code == tamma_core::ErrorCode::InvalidParams
+        || e.data.as_ref().and_then(|d| d["reason"].as_str())
+            == Some(tamma_providers::hub::ROUTE_BUSY)
+}
+
 /// Why a chat turn that did not complete (`v`: the hub's turn view) gave no reply.
 fn incomplete_reply(v: &Value) -> PortError {
     // Out of usage: the real reason, the reset time and the account it may switch to.
@@ -3615,6 +3634,9 @@ fn incomplete_reply(v: &Value) -> PortError {
     }
     PortError {
         reason: v["status"].as_str().map(str::to_owned),
+        // `unsupported` is a driver's refusal before any effect (its sandbox is missing, an
+        // option it cannot keep), so this turn never ran.
+        data: (v["error"]["kind"] == "unsupported").then(|| json!({NOT_STARTED: true})),
         ..PortError::retryable("The provider did not complete the reply.")
     }
 }
