@@ -647,10 +647,16 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
     } else {
         "the stage's document as markdown (kept on this computer)"
     };
-    let avoided = if kind == Kind::Coding && coding::writes_tests(stage) {
-        "\"avoided\": [\"only when a test's data or setup stays clear of a known behaviour: which behaviour, and which tests avoid it\"], "
+    let gaps = if kind == Kind::Coding && coding::writes_tests(stage) {
+        "\"avoided\": [\"a known behaviour a test's data or setup stays clear of, and which tests avoid it\"] (`[]` when there is none), \"tests_not_written\": [\"a planned test that is still missing, by name, and why\"] (`[]` when all are written), "
     } else {
         ""
+    };
+    // A one-session fix has one rule for its notes, in the brief's Report part.
+    let notes = if kind == Kind::Coding && stage == coding::SESSION && direct_fix {
+        "your answer to each finding, then what the next attempt must know (see Report)"
+    } else {
+        "anything the next attempt should know"
     };
     let missing = "\"missing_tool\": {\"tool\": \"only with status blocked: the program this step needs that is not installed\", \"why\": \"why it could not be installed in this folder\"}";
     let extra = match (kind, stage) {
@@ -675,7 +681,7 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         _ => "",
     };
-    format!("{{\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"{document}\", \"notes\": \"anything the next attempt should know\", {avoided}{missing}{extra}}}")
+    format!("{{\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"{document}\", \"notes\": \"{notes}\", {gaps}{missing}{extra}}}")
 }
 
 /// How the field rules a role prompt keeps after its reply example carry into this stage's
@@ -955,6 +961,14 @@ pub fn prompt(
     if let Some((label, diff)) = &inp.diff {
         context.push_str(&format!("\n### {label}\n{}\n", fence("tamma-diff", diff)));
     }
+    if kind == Kind::Coding && coding::writes_tests(stage) {
+        if let Some(said) = f.test_gaps.for_turn() {
+            context.push_str(&format!(
+                "\n### What earlier turns said the tests leave open\nCheck each line against the tests as they are when you are done. In your reply, `avoided` and `tests_not_written` replace these lists: repeat a line that still holds, and leave out one that no longer does.\n{}\n",
+                fence("tamma-test-gaps", &said)
+            ));
+        }
+    }
     if let Some(n) = &f.notes {
         context.push_str(&format!(
             "\n### Notes from the last attempt\n{}\n",
@@ -1217,27 +1231,6 @@ pub fn evidence_ref(text: &str) -> String {
     }
 }
 
-/// The behaviours a turn says its tests stay clear of (#1234), added to the run's earlier ones:
-/// one line each, a few at most. A reply without them, or with one line of text, is read too.
-fn note_avoided(kept: &mut Vec<String>, said: &Value) {
-    const MOST: usize = 10;
-    const MAX_CHARS: usize = 300;
-    let lines = match said {
-        Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),
-        Value::String(one) => vec![one.as_str()],
-        _ => Vec::new(),
-    };
-    for line in lines {
-        let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        let none = words.trim_end_matches('.').eq_ignore_ascii_case("none")
-            || words.eq_ignore_ascii_case("n/a");
-        let line: String = words.chars().take(MAX_CHARS).collect();
-        if !line.is_empty() && !none && !kept.contains(&line) && kept.len() < MOST {
-            kept.push(line);
-        }
-    }
-}
-
 fn status_of(v: &Value) -> Status {
     match v["status"].as_str().map(str::trim) {
         Some("blocked") => Status::Blocked,
@@ -1270,7 +1263,7 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
     }
     out.facts.notes = s(&v, "notes").map(|n| n.chars().take(coding::MAX_NOTES_CHARS).collect());
     if kind == Kind::Coding && coding::writes_tests(stage) {
-        note_avoided(&mut out.facts.avoided, &v["avoided"]);
+        out.facts.test_gaps.read(&v, r.status == Status::Succeeded);
     }
     if let Some(doc) = s(&v, "document") {
         out.documents.push((doc_kind(kind, stage), doc));
@@ -2634,56 +2627,77 @@ mod tests {
         }
     }
 
+    /// #1234: the turns that write tests are asked what the tests leave open, are given what the
+    /// earlier turns said, and only a finished one replaces it.
     #[test]
-    fn what_a_turn_s_tests_avoid_is_kept_and_a_reply_without_it_still_reads() {
-        let read = |stage: &str, avoided: Value, facts: &Facts| {
-            let mut reply = serde_json::json!({"status": "succeeded", "notes": "n"});
-            if !avoided.is_null() {
-                reply["avoided"] = avoided;
-            }
-            let p = read_reply(Kind::Coding, stage, 0, &reply.to_string(), facts);
-            assert_eq!(p.receipt.status, Status::Succeeded);
-            p.facts
+    fn a_turn_that_writes_tests_checks_what_the_earlier_ones_said_they_leave_open() {
+        let read = |stage: &str, reply: Value, facts: &Facts| {
+            read_reply(Kind::Coding, stage, 0, &reply.to_string(), facts).facts
         };
-        let none = Facts::default();
-        // A reply of an earlier version, and facts saved by one.
-        assert!(read(coding::SESSION, Value::Null, &none).avoided.is_empty());
-        let old: Facts = serde_json::from_str("{}").unwrap();
-        assert!(old.avoided.is_empty());
-
-        let first = read(
-            coding::SESSION,
-            serde_json::json!(["past dates are skipped;\n t1 uses  next year", "None.", 3]),
-            &none,
+        // Facts saved by an earlier version.
+        let none: Facts = serde_json::from_str("{}").unwrap();
+        assert!(none.test_gaps.is_empty());
+        let said = serde_json::json!({"status": "succeeded", "avoided": ["past dates are skipped"], "tests_not_written": ["ac9_x: slow"]});
+        let first = read(coding::SESSION, said.clone(), &none);
+        assert_eq!(first.test_gaps.avoided.count(), 1);
+        assert_eq!(first.test_gaps.not_written.count(), 1);
+        let retire = |status: &str| serde_json::json!({"status": status, "avoided": [], "tests_not_written": []});
+        assert!(read(coding::GREEN, retire("succeeded"), &first)
+            .test_gaps
+            .is_empty());
+        assert_eq!(
+            read(coding::GREEN, retire("failed"), &first).test_gaps,
+            first.test_gaps
         );
-        assert_eq!(first.avoided, ["past dates are skipped; t1 uses next year"]);
-        // A later turn adds to them, repeats nothing, and one that says nothing keeps them.
-        let again = read(
-            coding::SESSION,
-            serde_json::json!(["past dates are skipped; t1 uses next year", "a second"]),
-            &first,
-        );
-        assert_eq!(again.avoided.len(), 2);
-        assert_eq!(read(coding::SESSION, Value::Null, &again).avoided.len(), 2);
-        let one = read(coding::GREEN, serde_json::json!("just text"), &none);
-        assert_eq!(one.avoided, ["just text"]);
         // A stage that writes no tests has none to report, and is not asked.
-        let other = read(coding::VERIFY, serde_json::json!(["x"]), &none);
-        assert!(other.avoided.is_empty());
+        assert!(read(coding::VERIFY, said, &none).test_gaps.is_empty());
         for (stage, asked) in [
             (coding::SESSION, true),
             (coding::RED, true),
             (coding::GREEN, true),
             (coding::VERIFY, false),
+            (coding::SELF_REVIEW, false),
         ] {
             let contract = reply_contract(Kind::Coding, stage, false);
             assert_eq!(contract.contains("\"avoided\""), asked, "{stage}");
+            assert_eq!(contract.contains("\"tests_not_written\""), asked, "{stage}");
+            let inp = PromptInputs {
+                facts: first.clone(),
+                ..PromptInputs::default()
+            };
+            let text = prompt(Kind::Coding, stage, None, "brief", &inp);
+            assert_eq!(text.contains("- past dates are skipped"), asked, "{stage}");
+            assert_eq!(text.contains("- ac9_x: slow"), asked, "{stage}");
         }
-        let many: Vec<String> = (0..50)
-            .map(|n| format!("{n} {}", "x".repeat(900)))
-            .collect();
-        let kept = read(coding::RED, serde_json::json!(many), &none).avoided;
-        assert!(kept.len() == 10 && kept.iter().all(|l| l.chars().count() <= 300));
+    }
+
+    /// A one-session fix answers the findings in `notes`: the reply object and the brief say so
+    /// alike. Another turn's notes are for the next attempt.
+    #[test]
+    fn a_fix_turn_has_one_rule_for_its_notes() {
+        let fix = reply_contract(Kind::Coding, coding::SESSION, true);
+        assert!(fix.contains("your answer to each finding"), "{fix}");
+        assert!(!fix.contains("anything the next attempt"), "{fix}");
+        let first = reply_contract(Kind::Coding, coding::SESSION, false);
+        assert!(first.contains("anything the next attempt"), "{first}");
+    }
+
+    /// One short word of evidence is kept as it is and never sends the turn back: the length
+    /// check reads what is sent, a hash.
+    #[test]
+    fn a_check_with_one_word_of_evidence_is_no_gap() {
+        for id in coding::required_checks(coding::GREEN) {
+            for (evidence, gap) in [("passed", false), ("", true)] {
+                let checks: Vec<Value> = coding::required_checks(coding::GREEN)
+                    .iter()
+                    .map(|c| serde_json::json!({"id": c, "status": "done", "evidence": if c == id { evidence } else { "tests/a.rs a" }}))
+                    .collect();
+                let raw = serde_json::json!({"status": "succeeded", "checks": checks}).to_string();
+                let p = read_reply(Kind::Coding, coding::GREEN, 0, &raw, &Facts::default());
+                let gaps = coding::evidence_gaps(coding::GREEN, p.receipt.coding.as_ref());
+                assert_eq!(gaps.contains(&(*id).to_owned()), gap, "{id} {evidence:?}");
+            }
+        }
     }
 
     #[test]

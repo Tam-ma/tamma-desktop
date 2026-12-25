@@ -1535,8 +1535,19 @@ impl Workflows {
     /// The run this attempt already started is still found, and a hand-off inside a run
     /// already going (`parent_run_id`) is part of that run: both go on.
     pub fn devrun_start(&self, start: &DevStart) -> Result<String> {
+        self.devrun_start_after(start, None)
+    }
+
+    /// Starts a run on a worktree that holds the tests of `before`, an earlier run on the same
+    /// work: what that run said its tests leave open is this one's to check.
+    pub(crate) fn devrun_start_after(
+        &self,
+        start: &DevStart,
+        before: Option<&str>,
+    ) -> Result<String> {
         let backend = self.dev_backend_for_new(start.kind);
-        self.devrun_start_with(start, backend)
+        self.devrun_start_inner(start, backend, None, before)
+            .map(|(id, _)| id)
     }
 
     /// A `desktop-coding` child that an issue cycle on Tamma AI spawned: Desktop drives it
@@ -1588,6 +1599,7 @@ impl Workflows {
             &start,
             backend,
             Some((&init, child.brief, child.brain_role)),
+            None,
         )?;
         if stopped()
             || lock(&self.live_children)
@@ -1669,9 +1681,16 @@ impl Workflows {
         }
     }
 
-    fn devrun_start_with(&self, start: &DevStart, backend: Arc<dyn DevBackend>) -> Result<String> {
-        self.devrun_start_inner(start, backend, None)
-            .map(|(id, _)| id)
+    /// What a coding run's turns say its tests leave open. The words stay in the run's own
+    /// data: a work run's output is read by the Orchestrator and by paired devices.
+    pub(crate) fn said_test_gaps(&self, run_id: &str) -> super::test_gaps::TestGaps {
+        match self.read(|c| store::data(c, run_id)) {
+            Ok(data) => data.facts.test_gaps,
+            Err(e) => {
+                tracing::warn!(run_id, error = %e, "what the tests leave open could not be read");
+                super::test_gaps::TestGaps::default()
+            }
+        }
     }
 
     /// Records a run, or finds the one this attempt already started (`false`). A spawned
@@ -1681,6 +1700,7 @@ impl Workflows {
         start: &DevStart,
         backend: Arc<dyn DevBackend>,
         spawned: Option<(&ChildInit, String, Option<String>)>,
+        before: Option<&str>,
     ) -> Result<(String, bool)> {
         let kind = start.kind;
         let run_id = format!("{}{}", kind.prefix(), new_id());
@@ -1721,6 +1741,7 @@ impl Workflows {
                 .filter(|s| !s.is_empty())
         });
         let mut facts = Facts {
+            test_gaps: before.map(|id| self.said_test_gaps(id)).unwrap_or_default(),
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
             single_session,
@@ -5191,6 +5212,22 @@ impl Workflows {
         // The newest document of each earlier stage this stage reads (see
         // `stages::stage_documents`), and the change itself for the stages that review it.
         let wanted = stages::stage_documents(kind, &stage);
+        // A one-session turn's document is short and names no files: the red step it falls back
+        // to is told which of its files are still here.
+        let session_files = facts
+            .reads_stages
+            .iter()
+            .any(|st| st == coding::SESSION)
+            .then(|| {
+                run_changes_from_base(
+                    Some(git.as_ref()?),
+                    &root,
+                    facts.base_oid.as_deref()?,
+                    &facts.dirty_before,
+                )
+            })
+            .flatten()
+            .unwrap_or_default();
         let (documents, patch) = self.read(|c| {
             let all = store::docs(c, &row.run_id)?;
             let mut out = Vec::new();
@@ -5240,6 +5277,12 @@ impl Workflows {
                         available.insert(InputKind::StageResult);
                         set.add(InputKind::StageResult, &format!("{st}:{seq}"));
                         out.push((label, body));
+                        if st == coding::SESSION && !session_files.is_empty() {
+                            out.push((
+                                format!("The files the earlier stage `{st}` left changed (tests included)"),
+                                session_files.join("\n"),
+                            ));
+                        }
                     }
                     None => out.push((
                         label,

@@ -3585,7 +3585,7 @@ impl State {
         );
         b.push_str(&self.report_rules());
         if !checks.is_empty() {
-            b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Keep each `evidence` value to one short line, at most about 15 words: the test file and test name, or the command and its result (for n/a, the reason). Do not explain the change there. Report every item: one without evidence is sent back.\n\n");
+            b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Keep each `evidence` value to one short line, at most about 15 words: the test file and test name, or the command and its result, not just `passed` (for n/a, the reason). Do not explain the change there. Report every item: one without evidence is sent back.\n\n");
             if checks.iter().any(|id| na_needs_check(id)) {
                 b.push_str(NA_RULE);
                 b.push_str("\n\n");
@@ -3636,11 +3636,11 @@ impl State {
             r.push_str(if self.direct_fix_reason.is_some() {
                 "`notes`: one short line for each finding, `<id> - fixed: <how>` or `<id> - out of scope: <why>`, then only what the next attempt must know. "
             } else {
-                "`notes`: each planned test you did not write, by name and why, then only what the next attempt must know. "
+                "`notes`: only what the next attempt must know. "
             });
         }
         if writes_tests(&self.stage) {
-            r.push_str(AVOIDED_RULE);
+            r.push_str(TEST_GAPS_RULE);
         }
         if r.is_empty() {
             return r;
@@ -3698,9 +3698,9 @@ pub fn writes_tests(stage: &str) -> bool {
     matches!(stage, SESSION | RED | GREEN)
 }
 
-/// Tests written around a known behaviour hide it (#1234): the turn says so, the reviewer checks
-/// the behaviour and the person reads the line on the merge card.
-const AVOIDED_RULE: &str = "`avoided`: did you pick a test's date, size, order or setup so that a behaviour you know of would not get in its way (for example a small file, because the code refuses large ones)? Then one line for each: the behaviour, and which tests avoid it. The reviewer checks that behaviour against the request. It is not for untested cases, nor for a behaviour a test does check. Never drop it to be short; leave it out only when there is none.";
+/// Tests written around a known behaviour hide it (#1234), and so does a planned test that is
+/// missing: the turn says so and the reviewer judges it (see [`super::test_gaps`]).
+const TEST_GAPS_RULE: &str = "`avoided`: did you pick a test's date, size, order or setup so that a behaviour you know of would not get in its way (for example a small file, because the code refuses large ones)? Then one line for each: the behaviour, and which tests avoid it. The reviewer checks that behaviour against the request. It is not for untested cases, nor for a behaviour a test does check. Never drop it to be short; give `[]` when there is none. `tests_not_written`: write every test the plan names. One that is missing all the same is a gap the reviewer judges, and no reason given here excuses it: name it and say why it is missing. Give `[]` when all are written.";
 
 /// Findings as `id (severity, category)`, comma-separated (ids and closed values only).
 fn describe<'a>(issues: impl Iterator<Item = &'a ReviewIssue>) -> String {
@@ -5014,8 +5014,9 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("`n/a` only when it emits none"), "{line}");
-        // A planned test that was not written is said, not dropped to be short.
-        assert!(b.contains("each planned test you did not write, by name and why"));
+        // A planned test that was not written is a gap to judge, not one a line here excuses.
+        assert!(b.contains("write every test the plan names"));
+        assert!(b.contains("a gap the reviewer judges, and no reason given here excuses it"));
     }
 
     #[test]

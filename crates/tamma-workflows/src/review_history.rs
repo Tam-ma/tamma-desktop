@@ -366,9 +366,14 @@ pub(crate) fn addressed_comments(review: &Value, summary: &Value) -> Vec<Value> 
         .filter_map(|issue| {
             let id = issue["id"].as_str()?;
             let reply = summary.lines().find_map(|line| {
+                // The line may be a list item at any depth, and the id marked as code.
+                let line = line.trim_start();
+                let line = ["- ", "* "]
+                    .iter()
+                    .find_map(|m| line.strip_prefix(m))
+                    .unwrap_or(line);
                 let (key, text) = line.split_once(" - ")?;
-                // The line may be a list item, and the id marked as code.
-                let key = key.trim().trim_start_matches(['-', '*']).trim();
+                let key = key.trim();
                 (key.trim_matches('`') == id && !text.trim().is_empty()).then_some(text.trim())
             })?;
             Some(comment_reply(issue, id, reply))

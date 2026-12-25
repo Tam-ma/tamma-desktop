@@ -550,10 +550,9 @@ pub struct Facts {
     /// What Tamma saw of a direct fix's new tests on that revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regression_proof: Option<super::regression_proof::RegressionProof>,
-    /// Known behaviours the run's tests stay clear of, in the turns' own words, one line each.
-    /// Local: the reviewer and the merge card read them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub avoided: Vec<String>,
+    /// What the turns say the run's tests leave open, from the earlier runs on this work too.
+    #[serde(default, skip_serializing_if = "super::test_gaps::TestGaps::is_empty")]
+    pub test_gaps: super::test_gaps::TestGaps,
     /// What the run's earlier rounds showed: a self-review that sends the fix back starts a new
     /// round, with a `reviewed_revision` and a `regression_proof` of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
