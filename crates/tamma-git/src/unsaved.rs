@@ -1,0 +1,322 @@
+//! What removing a checkout would take with it: changed and new files, commits that are nowhere
+//! else, and files git ignores (a local `.env`) that no build makes again.
+//!
+//! Everything here only reads. Whatever can't be read counts as unsaved.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::error::{GitError, Result};
+use crate::nested;
+use crate::registry::WorktreeRecord;
+use crate::repo_lock::RepoIdentity;
+use crate::runner::{rel_path, split_nul, Git};
+use crate::worktrees::same_path;
+use crate::Workspace;
+
+/// Folders looked through for secret files and repositories inside build output, at most. A
+/// checkout with more counts as one that can't be read.
+const MAX_ENTRIES: usize = 500_000;
+
+/// What a checkout holds that is not kept anywhere else.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unsaved {
+    /// Files with uncommitted changes, and new files git doesn't track.
+    pub files: u64,
+    /// Commits on no other branch and on no remote. The checkout's own branch keeps them.
+    pub commits: u64,
+    /// Of the commits checked out here, those no branch, tag or checkpoint holds: they go with
+    /// the checkout.
+    pub loose_commits: u64,
+    /// Repositories inside the checkout: their own commits go with it.
+    pub repositories: u64,
+    /// Files and folders git ignores that no build makes again, relative to the checkout.
+    pub ignored: Vec<PathBuf>,
+    /// The checkout could not be read, so nobody can say what it holds.
+    pub unreadable: bool,
+    /// Names this state: a checkout that changed since has another one.
+    state: String,
+}
+
+impl Unsaved {
+    /// Nothing in the checkout is only there.
+    pub fn is_none(&self) -> bool {
+        self.files == 0
+            && self.commits == 0
+            && self.loose_commits == 0
+            && self.repositories == 0
+            && self.ignored.is_empty()
+            && !self.unreadable
+    }
+
+    fn unreadable() -> Unsaved {
+        Unsaved {
+            unreadable: true,
+            ..Unsaved::default()
+        }
+    }
+
+    /// Refuses a removal decided on `self` when the checkout holds `now`, unless nothing is
+    /// unsaved or nothing changed.
+    pub(crate) fn check(&self, now: &Unsaved) -> Result<()> {
+        if now.is_none() || self == now {
+            Ok(())
+        } else {
+            Err(GitError::ChangedSince)
+        }
+    }
+}
+
+impl Workspace {
+    /// What removing `rec`'s checkout would take with it.
+    pub fn unsaved(&self, rec: &WorktreeRecord) -> Unsaved {
+        let linked = self.linked_dep_entries_for(&rec.worktree_path);
+        read(
+            self.git(),
+            &rec.worktree_path,
+            rec.branch.as_deref(),
+            &linked,
+        )
+        .unwrap_or_else(|_| Unsaved::unreadable())
+    }
+
+    /// What removing the checkout at `path`, which Tamma does not manage, would take with it.
+    pub fn unsaved_at(&self, path: &Path) -> Unsaved {
+        read(self.git(), path, None, &[]).unwrap_or_else(|_| Unsaved::unreadable())
+    }
+
+    /// The managed worktree whose checkout is exactly `path`.
+    pub fn managed_at(&self, path: &Path) -> Option<WorktreeRecord> {
+        self.list(None)
+            .ok()?
+            .into_iter()
+            .find(|rec| same_path(&rec.worktree_path, path))
+    }
+
+    /// Whether `path` is a checkout linked to `repo` (`git worktree add`), not the main one.
+    pub fn is_linked_worktree(&self, repo: &Path, path: &Path) -> Result<bool> {
+        let entries = self.git_worktrees(repo)?;
+        Ok(entries.iter().skip(1).any(|e| same_path(&e.path, path)))
+    }
+
+    /// Removes a checkout of `repo` that Tamma does not manage, decided on `seen`. Its branch
+    /// stays. Refused with [`GitError::ChangedSince`] when it holds something else by now.
+    pub fn remove_unmanaged(&self, repo: &Path, path: &Path, seen: &Unsaved) -> Result<()> {
+        let identity = RepoIdentity::discover(self.git(), repo)?;
+        let _guard = self.locks().lock(&identity);
+        if !self.is_linked_worktree(repo, path)? {
+            return Err(GitError::NotFound(format!("worktree {}", path.display())));
+        }
+        self.run_before_seen_check();
+        seen.check(&self.unsaved_at(path))?;
+        let mut cmd = self.git().cmd(repo).args(["worktree", "remove"]);
+        if !seen.is_none() {
+            cmd = cmd.arg("--force");
+        }
+        cmd.arg("--end-of-options").arg(path).run()?;
+        Ok(())
+    }
+}
+
+fn read(git: &Git, checkout: &Path, branch: Option<&str>, linked: &[String]) -> Result<Unsaved> {
+    let mut found = Unsaved::default();
+    let mut state = Sha256::new();
+    let is_link = |rel: &Path| {
+        std::fs::symlink_metadata(checkout.join(rel)).is_ok_and(|m| m.file_type().is_symlink())
+    };
+    let status = git
+        .cmd(checkout)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--no-renames",
+        ])
+        .run()?
+        .stdout;
+    state.update(&status);
+    let mut builds = BTreeSet::new();
+    for entry in split_nul(&status) {
+        let (Some(kind), Some(raw)) = (entry.get(..3), entry.get(3..)) else {
+            return Err(GitError::Conflict("unexpected git output".into()));
+        };
+        let rel = rel_path(raw.strip_suffix(b"/").unwrap_or(raw));
+        // Tamma's own link to the dependencies of the original checkout.
+        if matches!(kind, b"?? " | b"!! ")
+            && linked.iter().any(|l| Path::new(l) == rel)
+            && is_link(&rel)
+        {
+            continue;
+        }
+        if kind != b"!! " {
+            found.files += 1;
+        } else if tamma_secrets::guard::is_secret_file(&rel.to_string_lossy()) {
+            found.ignored.push(rel);
+        } else if let Some(build) = build_folder(checkout, &rel) {
+            builds.insert(build);
+        } else {
+            found.ignored.push(rel);
+        }
+    }
+    let mut left = MAX_ENTRIES;
+    for build in builds {
+        look_inside(checkout, &build, &mut left, &mut found)?;
+    }
+    // Secret files first: a message names only the first few.
+    found.ignored.sort_by_key(|rel| {
+        let secret = tamma_secrets::guard::is_secret_file(&rel.to_string_lossy());
+        (!secret, rel.clone())
+    });
+    found.ignored.dedup();
+
+    // Files git was told not to look at: `git status` never shows their changes.
+    let listed = git
+        .cmd(checkout)
+        .args(["ls-files", "-v", "-z"])
+        .run()?
+        .stdout;
+    for entry in split_nul(&listed) {
+        let (Some(tag), Some(raw)) = (entry.first(), entry.get(2..)) else {
+            continue;
+        };
+        if (tag.is_ascii_lowercase() || *tag == b'S')
+            && std::fs::symlink_metadata(checkout.join(rel_path(raw))).is_ok()
+        {
+            found.files += 1;
+        }
+    }
+    found.repositories += nested::checked_out(git, checkout, None)?.len() as u64;
+
+    let head = git
+        .cmd(checkout)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .run()?
+        .text();
+    let on = git
+        .cmd(checkout)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .run_allow_fail()?;
+    let mut own: BTreeSet<String> = branch.map(str::to_owned).into_iter().collect();
+    if on.success() {
+        own.insert(on.text());
+    }
+    let mut tips = vec![head];
+    for branch in &own {
+        let tip = git
+            .cmd(checkout)
+            .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+            .arg(branch)
+            .run_allow_fail()?;
+        if tip.success() {
+            tips.push(tip.text());
+        }
+    }
+    let elsewhere = own
+        .iter()
+        .map(|b| format!("--exclude={}", b.trim_start_matches("refs/heads/")))
+        .chain(["--branches".into(), "--remotes".into()]);
+    found.commits = count(git, checkout, &tips, elsewhere)?;
+    // Refs of this checkout alone (`refs/bisect`, `refs/worktree`) go with it.
+    let any_ref = [
+        "--exclude=refs/bisect/*",
+        "--exclude=refs/worktree/*",
+        "--exclude=refs/rewritten/*",
+        "--glob=refs/*",
+    ];
+    found.loose_commits = count(git, checkout, &tips[..1], any_ref.map(String::from))?;
+
+    for tip in &tips {
+        state.update(tip.as_bytes());
+    }
+    found.state = hex::encode(state.finalize());
+    Ok(found)
+}
+
+/// Commits reachable from `tips` and from none of `not`.
+fn count(
+    git: &Git,
+    checkout: &Path,
+    tips: &[String],
+    not: impl IntoIterator<Item = String>,
+) -> Result<u64> {
+    let out = git
+        .cmd(checkout)
+        .args(["rev-list", "--count"])
+        .args(tips)
+        .arg("--not")
+        .args(not)
+        .arg("--")
+        .run()?;
+    out.text()
+        .parse()
+        .map_err(|_| GitError::Conflict("unexpected git output".into()))
+}
+
+/// The build or dependency folder `rel` is, or is in: one the project's tools make again.
+fn build_folder(checkout: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut at = PathBuf::new();
+    for part in rel.components() {
+        let parent = checkout.join(&at);
+        at.push(part);
+        if is_build_folder(&parent, &part.as_os_str().to_string_lossy()) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Whether `name` in `parent` is a build or dependency folder, by its name and the file beside
+/// or in it that says which tool made it.
+fn is_build_folder(parent: &Path, name: &str) -> bool {
+    let path = parent.join(name);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let beside = |file: &str| parent.join(file).is_file();
+    let inside = |file: &str| path.join(file).is_file();
+    match name {
+        "target" => beside("Cargo.toml") && (inside("CACHEDIR.TAG") || inside(".rustc_info.json")),
+        "node_modules" | ".next" | "dist" | "build" | ".svelte-kit" | ".turbo" => {
+            beside("package.json")
+        }
+        "__pycache__" => true,
+        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => inside("CACHEDIR.TAG"),
+        ".venv" | "venv" => inside("pyvenv.cfg"),
+        _ => false,
+    }
+}
+
+/// Looks through a build folder for what no build makes again: a secret file, or a repository
+/// (`git worktree add dist pages`). Installed packages are not looked through: what is in them
+/// came with them.
+fn look_inside(checkout: &Path, rel: &Path, left: &mut usize, found: &mut Unsaved) -> Result<()> {
+    let packages = |dir: &Path| {
+        dir.file_name()
+            .is_some_and(|n| n == "node_modules" || n == ".venv" || n == "venv")
+    };
+    let mut stack = vec![rel.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(checkout.join(&dir))? {
+            let entry = entry?;
+            *left = left
+                .checked_sub(1)
+                .ok_or_else(|| GitError::Conflict("too many files to look at".into()))?;
+            let name = entry.file_name();
+            let at = dir.join(&name);
+            if name == ".git" {
+                found.repositories += 1;
+            } else if entry.file_type()?.is_dir() {
+                if !packages(&dir) {
+                    stack.push(at);
+                }
+            } else if tamma_secrets::guard::is_secret_file(&name.to_string_lossy()) {
+                found.ignored.push(at);
+            }
+        }
+    }
+    Ok(())
+}

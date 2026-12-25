@@ -323,6 +323,13 @@
                           <li class="text-muted">{i18n.t("storage.confirm.more", { count: count(plan.paths.length - SHOWN_PATHS) })}</li>
                         {/if}
                       </ul>
+                      {#if plan.ignored.length > 0}
+                        <p class="text-fg" data-testid="storage-confirm-ignored">
+                          {i18n.t("storage.confirm.ignored")}
+                          <bdi class="font-mono text-2xs" dir="ltr">{plan.ignored.slice(0, SHOWN_PATHS).join(", ")}</bdi>
+                          {#if plan.ignored.length > SHOWN_PATHS}{i18n.t("storage.confirm.more", { count: count(plan.ignored.length - SHOWN_PATHS) })}{/if}
+                        </p>
+                      {/if}
                       <div class="flex justify-end gap-2">
                         <button type="button" class="btn btn-sm btn-ghost" disabled={pending.busy === "clearing"} data-testid="storage-confirm-cancel" onclick={() => (pending = null)}>
                           {i18n.t("common.cancel")}

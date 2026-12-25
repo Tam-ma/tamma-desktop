@@ -2715,6 +2715,7 @@ export const en = {
   "storage.confirm.title": "Clear {what}?",
   "storage.confirm.body": "This frees about {size} ({files} files) by removing:",
   "storage.confirm.more": "and {count} more",
+  "storage.confirm.ignored": "Files that Git ignores are deleted too:",
   "storage.confirm.go": "Clear {size}",
   "storage.confirm.nothing": "Nothing here can be cleared right now. Anything still in use, or belonging to a run that hasn't finished, is kept.",
   "storage.cleared": "Freed {size}.",

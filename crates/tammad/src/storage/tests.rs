@@ -1304,6 +1304,40 @@ fn clearing_a_worktree_keeps_its_branch_and_checkpoints() {
     assert_eq!(ws.checkpoints(&rec.worktree_id).len(), 1);
 }
 
+/// A local `.env` is no change to Git, yet it goes with the checkout: the preview names it, and
+/// one that came later needs a new preview.
+#[test]
+fn a_worktree_preview_names_the_ignored_files_that_go_too() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join(".git/info/exclude"), ".env*\n").unwrap();
+    let rec = worktree(&fx, &repo, "wf-env");
+    fx.finish("wf-env");
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    assert!(storage.plan("worktrees", &id).unwrap().ignored.is_empty());
+
+    std::fs::write(rec.worktree_path.join(".env"), "KEY=\n").unwrap();
+    let plan = storage.plan("worktrees", &id).unwrap();
+    assert_eq!(plan.ignored, [".env"]);
+
+    std::fs::write(rec.worktree_path.join(".env.local"), "KEY=\n").unwrap();
+    let go =
+        |token: &str| storage.clear_and_record(&fx.store, "worktrees", &id, token, PERSON, |_| {});
+    assert_eq!(
+        go(&plan.token).unwrap_err().code(),
+        "STORAGE.PREVIEW_EXPIRED"
+    );
+    assert!(rec.worktree_path.exists());
+
+    let plan = storage.plan("worktrees", &id).unwrap();
+    assert_eq!(plan.ignored, [".env", ".env.local"]);
+    go(&plan.token).unwrap();
+    assert!(!rec.worktree_path.exists());
+    // What an event says names no file.
+    assert!(!json!(fx.cleared_events()).to_string().contains(".env"));
+}
+
 /// A worktree removal that fails after the checkout went (here the registry can't be saved
 /// afterwards) still counts what it freed, in the summary and in the item's act.
 #[cfg(unix)]

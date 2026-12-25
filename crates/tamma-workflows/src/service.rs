@@ -1146,6 +1146,11 @@ impl Workflows {
         f(&crate::evidence::finished_ids(&conn))
     }
 
+    /// Runs `f` while holding this service's database, like [`Self::with_finished_runs`].
+    pub(crate) fn with_runs_held<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        f(&lock(&self.store.conn))
+    }
+
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.store.read(f)
     }

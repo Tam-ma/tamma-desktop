@@ -3487,7 +3487,7 @@ impl Workflows {
                     json!({"tool": spec.name, "status": "completed", "action_key": v["action_id"], "result": v["result"]})
                 }
                 Some("needs_you") => {
-                    json!({"tool": spec.name, "status": "approval_required", "code": v["code"], "action_key": v["action_id"], "reason": v["message"], "decision_id": v["decision_id"]})
+                    json!({"tool": spec.name, "status": "approval_required", "code": v["code"], "action_key": v["action_id"], "reason": v["message"], "event_reason": v["event_message"], "decision_id": v["decision_id"]})
                 }
                 Some("refused") => {
                     json!({"tool": spec.name, "status": "refused", "code": v["code"], "action_key": v["action_id"], "reason": v["reason"], "detail": v["detail"]})
@@ -4698,7 +4698,9 @@ impl Workflows {
                     } else {
                         r["flow_title"].clone()
                     };
-                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"], "code":r["code"], "dryRun":r["dry_run"]}))
+                    // A question that names files stays in the chat.
+                    let reason = if r["event_reason"].is_null() { &r["reason"] } else { &r["event_reason"] };
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": reason, "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"], "code":r["code"], "dryRun":r["dry_run"]}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)
                         .emit(tx)

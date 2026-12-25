@@ -219,6 +219,8 @@ pub enum ReasonCode {
     ReadOnlySummary,
     /// A project's Tamma aimed a change outside its own project's repositories.
     OutsideProject,
+    /// The working copy to remove belongs to a run that is not finished.
+    RunNotFinished,
     /// A shell part whose program, or program and subcommand, the built-in command map does not
     /// know. It asks at every dial value and counts as a failure; the fix is a map entry.
     #[serde(rename = "ACTION.MISSING")]
@@ -272,6 +274,7 @@ impl ReasonCode {
             Self::OutsideProject => {
                 "outside-project: changes go through the other project's own thread"
             }
+            Self::RunNotFinished => "a run that is not finished still uses this working copy",
             Self::ActionMissing => "ACTION.MISSING: no command-map entry for this program",
             Self::RememberedDecision => "answered from a decision remembered for this project",
             Self::BudgetRule => "answered by rule 'budget': the project's monthly Juice budget",

@@ -815,6 +815,7 @@ impl Clearing for BuildCaches {
             action: category.action(),
             // Local only: shown on the confirm step, never in an event.
             paths: free.iter().map(|p| p.display().to_string()).collect(),
+            ignored: Vec::new(),
             bytes: usage.bytes,
             files: usage.files,
         })

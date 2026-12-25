@@ -355,3 +355,16 @@ it("stops asking once the page is closed", async () => {
   await vi.advanceTimersByTimeAsync(10_000);
   expect(vi.mocked(daemon.request)).toHaveBeenCalledTimes(2);
 });
+
+it("a clear names the files that Git ignores before it happens", async () => {
+  serve((op) => {
+    if (op.op === "storage_report") return { report: report(), measuring: false };
+    if (op.op === "storage_clear_preview") return { token: "p-3", paths: ["/state/wt/a"], ignored: [".env", 7], bytes: MIB, files: 3 };
+    throw new Error(`unexpected ${op.op}`);
+  });
+  render(StoragePanel);
+  const row = await screen.findByTestId("storage-row-logs/old_logs");
+  await fireEvent.click(within(row).getByTestId("storage-clear"));
+  const line = await within(row).findByTestId("storage-confirm-ignored");
+  expect(line).toHaveTextContent("Files that Git ignores are deleted too: .env");
+});

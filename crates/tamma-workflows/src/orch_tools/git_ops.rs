@@ -240,7 +240,7 @@ pub fn worktree_remove_schema() -> Value {
             ),
             (
                 "force",
-                bool_prop("Force removal even when dirty (default: false)."),
+                bool_prop("Take unsaved files with it once that is allowed (default: false). It never skips the question."),
             ),
         ],
         &[],
@@ -843,73 +843,6 @@ pub fn run_worktree_list(
         "total": total,
         "limit": page.limit,
         "next_cursor": next_cursor,
-    }))
-}
-
-pub fn run_worktree_remove(
-    wf: &Workflows,
-    project_root: Option<&Path>,
-    tool: &str,
-    action_id: &str,
-    decision_id: &str,
-    args: WorktreeRemoveArgs,
-) -> std::result::Result<Value, Value> {
-    let force = args.force.unwrap_or(false);
-    if let Some(wt_id) = args
-        .worktree_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(ws) = wf.config().ports.workspace.as_ref() {
-            let outcome = ws
-                .remove(
-                    wt_id,
-                    &tamma_git::RemoveOptions {
-                        force,
-                        expected_generation: None,
-                    },
-                )
-                .map_err(|e| {
-                    refused_response(
-                        tool,
-                        action_id,
-                        decision_id,
-                        RefusalCode::Conflict,
-                        e.to_string(),
-                        None,
-                    )
-                })?;
-            return Ok(json!({
-                "worktree_id": wt_id,
-                "removed": true,
-                "outcome": format!("{outcome:?}"),
-            }));
-        }
-        return Err(refused_response(
-            tool,
-            action_id,
-            decision_id,
-            RefusalCode::UpstreamUnavailable,
-            "managed workspace service is not attached",
-            None,
-        ));
-    }
-    let repo = require_repo(project_root, None, tool, action_id, decision_id)?;
-    let rel = args.path.as_deref().unwrap_or("");
-    let target = resolve_safe_relative_path(&repo, rel)
-        .map_err(|(c, m)| refused_response(tool, action_id, decision_id, c, m, None))?;
-    let target_s = target.to_string_lossy().into_owned();
-    let mut argv = vec!["worktree", "remove"];
-    if force {
-        argv.push("--force");
-    }
-    argv.push(&target_s);
-    run_git(&repo, "worktree.remove.clean", &argv)
-        .map_err(|(c, m)| refused_response(tool, action_id, decision_id, c, m, None))?;
-    Ok(json!({
-        "path": rel,
-        "removed": true,
     }))
 }
 

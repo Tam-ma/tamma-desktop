@@ -572,22 +572,35 @@ impl Workflows {
     /// Driver ids in `self.driving` that may still be using `workflow_id`'s temp/scratch folder:
     /// the workflow, its asked-item reads, completion/outside-judge turns, and any child devrun.
     fn driver_ids_for_run(&self, workflow_id: &str) -> Vec<String> {
-        let mut ids = vec![
+        self.read(|c| Ok(Self::driver_ids(c, workflow_id)))
+            .unwrap_or_else(|_| Self::own_driver_ids(workflow_id))
+    }
+
+    fn own_driver_ids(workflow_id: &str) -> Vec<String> {
+        vec![
             workflow_id.to_owned(),
             crate::completion::review_ask_key(workflow_id),
             crate::completion::premerge_ask_key(workflow_id),
             crate::completion::completion_ask_key(workflow_id),
-        ];
-        if let Ok(children) = self.read(|c| {
+        ]
+    }
+
+    fn driver_ids(c: &Connection, workflow_id: &str) -> Vec<String> {
+        let mut ids = Self::own_driver_ids(workflow_id);
+        let children = || -> rusqlite::Result<Vec<String>> {
             let mut stmt = c.prepare("SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1")?;
-            let rows = stmt
-                .query_map([workflow_id], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        }) {
-            ids.extend(children);
-        }
+            let rows = stmt.query_map([workflow_id], |r| r.get::<_, String>(0))?;
+            rows.collect()
+        };
+        ids.extend(children().unwrap_or_default());
         ids
+    }
+
+    /// Whether something here still works for `workflow_id`, asked while holding `c`.
+    pub(crate) fn is_driving_run(&self, c: &Connection, workflow_id: &str) -> bool {
+        let watched = Self::driver_ids(c, workflow_id);
+        let driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
+        Self::active_driver_for_watched(&driving, &watched).is_some()
     }
 
     fn active_driver_for_watched(

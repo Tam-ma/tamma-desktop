@@ -2716,6 +2716,7 @@ export const ar: Record<MessageKey, string> = {
   "storage.confirm.title": "مسح {what}؟",
   "storage.confirm.body": "سيُحرِّر هذا نحو {size} ‏({files} ملفًا) بإزالة:",
   "storage.confirm.more": "و{count} غيرها",
+  "storage.confirm.ignored": "تُحذف أيضًا الملفات التي يتجاهلها Git:",
   "storage.confirm.go": "مسح {size}",
   "storage.confirm.nothing": "لا شيء هنا يمكن مسحه الآن. يُحفظ كل ما لا يزال قيد الاستخدام أو يخص تشغيلًا لم ينتهِ بعد.",
   "storage.cleared": "تحرّر {size}.",

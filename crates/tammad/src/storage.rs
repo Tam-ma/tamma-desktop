@@ -183,6 +183,10 @@ pub(crate) struct ClearPlan {
     pub action: &'static str,
     /// The paths that will be removed (local only: never in an event).
     pub paths: Vec<String>,
+    /// What Git ignores in a worktree that no build makes again (a local `.env`): it goes too
+    /// (local only: never in an event).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
     pub bytes: u64,
     pub files: u64,
 }

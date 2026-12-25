@@ -364,9 +364,18 @@ impl Section for Worktrees {
     }
 }
 
+/// What goes with `rec`'s checkout although Git never showed it as a change.
+fn ignored(ws: &tamma_git::Workspace, rec: &tamma_git::WorktreeRecord) -> Vec<String> {
+    ws.unsaved(rec)
+        .ignored
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
 impl Clearing for Worktrees {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
-        let (_, rec) = self.finished(row, &(self.0.finished)())?;
+        let (ws, rec) = self.finished(row, &(self.0.finished)())?;
         let usage = walk::usage(&rec.worktree_path, &AtomicBool::new(false)).unwrap_or_default();
         Ok(ClearPlan {
             token: String::new(),
@@ -375,6 +384,7 @@ impl Clearing for Worktrees {
             kind: "worktree",
             action: CLEAR_WORKTREE,
             paths: vec![rec.worktree_path.display().to_string()],
+            ignored: ignored(ws, &rec),
             bytes: usage.bytes,
             files: usage.files,
         })
@@ -384,6 +394,12 @@ impl Clearing for Worktrees {
         gates.hold(|held| {
             // Checked again with no run able to start or resume: the run must still be finished.
             let (ws, rec) = self.finished(&plan.row, held.finished_runs)?;
+            // The person agreed to lose the ignored files the preview named, not newer ones.
+            if ignored(ws, &rec).iter().any(|f| !plan.ignored.contains(f)) {
+                return Err(ClearError::PreviewExpired(
+                    "the worktree holds new files that Git ignores; preview it again".into(),
+                ));
+            }
             let mut freed = Freed::default();
             let usage =
                 walk::usage(&rec.worktree_path, &AtomicBool::new(false)).unwrap_or_default();
@@ -806,6 +822,7 @@ impl Clearing for Folders {
             kind: r.kind,
             action: self.action,
             paths: paths.iter().map(|p| p.display().to_string()).collect(),
+            ignored: Vec::new(),
             bytes: usage.bytes,
             files: usage.files,
         })
@@ -941,6 +958,7 @@ impl Clearing for ProviderTools {
             kind: "provider_cache",
             action: CLEAR_PROVIDER_CACHE,
             paths: dirs.iter().map(|p| p.display().to_string()).collect(),
+            ignored: Vec::new(),
             bytes: usage.bytes,
             files: usage.files,
         })
