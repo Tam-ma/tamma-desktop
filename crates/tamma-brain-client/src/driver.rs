@@ -34,8 +34,8 @@ use crate::client::RemoteWorkflowBrain;
 use crate::device::sha256_hex;
 use crate::error::{BrainClientError, BrainResult};
 use crate::fill::{
-    extract_fill_string, extract_questions_from, fill_json_params, render_fill_template,
-    LocalStageOutput, MAX_FILLED_BRIEF_CHARS, MAX_FILLED_PARAM_CHARS, MAX_FILLED_QUESTION_CHARS,
+    extract_fill_string, extract_questions_from, fill_json_params, fill_question,
+    render_fill_template, LocalStageOutput, MAX_FILLED_BRIEF_CHARS, MAX_FILLED_PARAM_CHARS,
 };
 use crate::protocol::{
     event_kind, is_delivery_action, limits, ActionOutcome, AfterCallStatus, AnsweredBy,
@@ -334,6 +334,60 @@ pub enum SeatReviewOutcome {
 /// log `ctx.directive` content.
 pub trait ExactCallExecutor: Send + Sync + 'static {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
+
+    /// Runs `call` (a provider turn that already ran for this step) once more, only to correct
+    /// `previous_reply`: `ctx`'s brief says what was wrong with it. The step's work is done, so
+    /// the turn must be unable to repeat it: it gets no tool that can change anything. `None`
+    /// when this executor cannot correct the call's reply without repeating its work.
+    ///
+    /// By default the turn runs with no tools at all.
+    fn correct_reply(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        _previous_reply: &str,
+    ) -> Option<CallOutcome> {
+        let mut call = call.clone();
+        let ExactCall::ProviderTurn {
+            allowed_tools,
+            skill,
+            ..
+        } = &mut call
+        else {
+            return None;
+        };
+        allowed_tools.clear();
+        *skill = None;
+        Some(self.execute(ctx, &call))
+    }
+
+    /// The hash of a saved output as a receipt of `run_id` may carry it. `sha256` is the output's
+    /// own hash, which never leaves this computer: this one is of it under a random key that is
+    /// kept here with the run. Equal for equal `sha256` within a run, also after a restart. `None`
+    /// when there is no such key: a step that needs the hash fails then.
+    fn sent_hash(&self, _run_id: &str, _sha256: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether `held`, a hash the cell sent back in `run_id`, is of the output whose own hash is
+    /// `own`. Besides [`Self::sent_hash`] that is `own` itself: a run from before that hash sent it.
+    fn is_held_hash(&self, run_id: &str, own: &str, held: &str) -> bool {
+        held == own || self.sent_hash(run_id, own).as_deref() == Some(held)
+    }
+
+    /// The step at `stage_id` does not run, because its flow declares an output that cannot work.
+    /// The person is told that the flow is at fault, not their project.
+    fn on_output_refused(
+        &self,
+        _run_id: &str,
+        _stage_id: &str,
+        _why: &crate::step_output::Refused,
+    ) {
+    }
+
+    /// Drops the output saved as `row` in `run_id`, and every copy of it: it did not fit what its
+    /// step declares, so no later step may read it.
+    fn drop_step_output(&self, _run_id: &str, _row: &SavedRow) {}
 
     /// Executes one seat of an Engine 10 multi-seat review step (`StepDirective.seats`) with
     /// strict cross-provider author exclusion: no seat may use a provider that produced the
@@ -3020,12 +3074,7 @@ impl RemoteRunDriver {
                         .await
                         .map(Some);
                 };
-                match render_fill_template(
-                    tmpl,
-                    &run_inputs,
-                    &mut lookup_stage,
-                    MAX_FILLED_QUESTION_CHARS,
-                ) {
+                match fill_question(tmpl, &run_inputs, &mut lookup_stage) {
                     Ok(filled) => {
                         let redacted = tamma_core::redact::redact_known_tokens(&filled);
                         if redacted.chars().count() > limits::MAX_QUESTION_CHARS {
@@ -3056,7 +3105,7 @@ impl RemoteRunDriver {
             }
             if let Some(qspec) = wait.questions_from.as_ref() {
                 match extract_questions_from(qspec, &mut lookup_stage) {
-                    Ok(qs) if !qs.is_empty() => {
+                    Ok(qs) => {
                         let rendered = qs
                             .into_iter()
                             .map(|q| format!("- {}", tamma_core::redact::redact_known_tokens(&q)))
@@ -3064,7 +3113,6 @@ impl RemoteRunDriver {
                             .join("\n");
                         local_questions_note = Some(rendered);
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         return self
                             .send_answer_not_shown(

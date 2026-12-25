@@ -447,6 +447,35 @@ async fn plan_hash_binding_grants_once_when_unchanged_and_reasks_when_plan_chang
     );
 }
 
+/// An approval that was open while Tamma updated names the plan's own hash. It still can be given
+/// for that plan, and for no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_from_before_the_hash_key_is_of_its_own_plan_only() {
+    let w = world().await;
+    let exec = w.executor("#50");
+    let wf_row = exec.workflow.as_ref().expect("workflow row").clone();
+    let plan = "the plan as it was shown";
+    let own = tamma_workflows::requirements::stages::sha256_hex(plan.as_bytes());
+    let mut wait = make_wait(HumanWaitKind::PlanDecision, "confirm", None, None);
+    wait.binds = Some(tamma_brain_client::protocol::WaitBinds::Structured {
+        name: "draft".into(),
+        sha256: own.clone(),
+    });
+    let evidence_of = |text: &str| {
+        w.wf.keep_cloud_output(&wf_row, "run-old-bind", "planner", "draft", 1, text)
+            .unwrap();
+        exec.wait_plan_evidence("run-old-bind", &wait)
+            .expect("evidence")
+    };
+
+    let unchanged = evidence_of(plan);
+    assert!(!unchanged.invalid);
+    assert_eq!((unchanged.body.as_str(), unchanged.sha256), (plan, own));
+
+    let changed = evidence_of("another plan");
+    assert!(changed.invalid && changed.body.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn structured_binds_verifies_cell_sha256_and_for_each_targets_reads_untruncated_stage() {
     let w = world().await;
@@ -470,7 +499,9 @@ async fn structured_binds_verifies_cell_sha256_and_for_each_targets_reads_untrun
     let mut matching_wait = make_wait(HumanWaitKind::PlanDecision, "confirm", None, None);
     matching_wait.binds = Some(tamma_brain_client::protocol::WaitBinds::Structured {
         name: "draft".into(),
-        sha256: draft_sha.clone(),
+        sha256: wf
+            .sent_hash(&wf_row.workflow_id, "run-struct-bind", &draft_sha)
+            .unwrap(),
     });
     let ev_ok = exec
         .wait_plan_evidence("run-struct-bind", &matching_wait)

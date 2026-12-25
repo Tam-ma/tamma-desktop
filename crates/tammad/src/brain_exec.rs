@@ -562,7 +562,7 @@ impl DaemonExecutor {
         allowed_tools: &[String],
         max_turns: Option<u16>,
         delivery: &mut Delivery,
-        extra_input: Option<&str>,
+        extra: TurnExtra<'_>,
     ) -> CallOutcome {
         let permissions = match TurnPermissions::for_turn(ctx.directive, role, allowed_tools) {
             Ok(p) => p,
@@ -658,9 +658,9 @@ impl DaemonExecutor {
             input.push_str("\n\n");
             input.push_str(note);
         }
-        if let Some(extra) = extra_input {
+        if let Some(text) = extra.input {
             input.push_str("\n\n");
-            input.push_str(extra);
+            input.push_str(text);
         }
         // The change under work, read before an implementing step starts a new one: a review
         // operation reviews it and the repairer repairs it.
@@ -1150,10 +1150,28 @@ Return a JSON object with:
                     let verdict = review_details
                         .as_ref()
                         .map(|d| d.as_ref().map(|(approved, _)| *approved));
-                    let open_issues = review_details
+                    // The reply without the fields its flow keeps on this computer: what the
+                    // plan, the open findings and the run's last result are read from, as the
+                    // chat and events show those.
+                    let shown = tamma_brain_client::step_output::without_local(
+                        d,
+                        &String::from_utf8_lossy(&output),
+                    )
+                    .map(Zeroizing::new);
+                    let mut open_issues = review_details
                         .flatten()
                         .map(|(_, open)| open)
                         .unwrap_or_default();
+                    if let Some(shown) = &shown {
+                        let told = reviewer_verdict_details(shown.as_bytes())
+                            .map(|(_, open)| open)
+                            .unwrap_or_default();
+                        for issue in &mut open_issues {
+                            if !told.contains(issue) {
+                                issue["text"] = json!(LOCAL_FINDING);
+                            }
+                        }
+                    }
                     // A step that only reports neither gives nor clears an approval (one that
                     // may write already cleared it, before its turn).
                     if is_review || !d.declares_report() {
@@ -1173,14 +1191,26 @@ Return a JSON object with:
                         let scratch_for_step = w
                             .run_scratch_dir(&wf.workflow_id)
                             .unwrap_or_else(|| cwd.clone());
-                        let text_to_keep = match self.maybe_materialize_step_result(
-                            &raw_text,
-                            !permissions.write && !matrix_mutates_tree,
-                            &scratch_for_step,
-                            Some(&cwd),
-                            &d.stage_id,
-                            d.step_seq,
-                        ) {
+                        // An empty `summary` the step declares goes to the driver as it is, which
+                        // asks for a corrected reply or fails the step's output.
+                        let empty_summary =
+                            tamma_brain_client::step_output::declared_summary_is_empty(
+                                d, &raw_text,
+                            );
+                        let materialized = if empty_summary {
+                            Ok(None)
+                        } else {
+                            self.maybe_materialize_step_result(
+                                &raw_text,
+                                !permissions.write
+                                    && !matrix_mutates_tree
+                                    && !extra.names_worktree_files,
+                                &scratch_for_step,
+                                Some(&cwd),
+                                d,
+                            )
+                        };
+                        let text_to_keep = match materialized {
                             Ok(Some(normalized)) => normalized,
                             Ok(None) => raw_text.into_owned(),
                             Err(err) => {
@@ -1224,11 +1254,13 @@ Return a JSON object with:
                         } else if role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
                             // ask check reads them with the change.
-                            if let Err(e) = w.record_ask_replies(wf, &text_to_keep) {
+                            let told = shown.as_ref().map_or(text_to_keep.as_str(), |s| s.as_str());
+                            if let Err(e) = w.record_ask_replies(wf, told) {
                                 tracing::warn!(error = %e, "could not keep the repair's replies to the ask check");
                             }
                         } else if plans {
-                            let tasks = serde_json::from_slice::<Value>(&output)
+                            let plan = shown.as_ref().map_or(&output[..], |s| s.as_bytes());
+                            let tasks = serde_json::from_slice::<Value>(plan)
                                 .ok()
                                 .and_then(|v| v["tasks"].as_array().cloned())
                                 .map(|arr| {
@@ -1288,7 +1320,10 @@ Return a JSON object with:
                                 ctx.run_id,
                                 &d.stage_id,
                                 d.step_seq,
-                                &String::from_utf8_lossy(&output),
+                                &match shown {
+                                    Some(_) => LOCAL_RESULT.into(),
+                                    None => String::from_utf8_lossy(&output),
+                                },
                             ) {
                                 tracing::warn!(error = %e, "could not persist cloud step result");
                             }
@@ -2725,10 +2760,16 @@ impl ExactCallExecutor for DaemonExecutor {
                 )
                 .ok()??,
         };
+        let sha_differs = |own: &str| {
+            expected_sha.is_some_and(|held| {
+                !w.is_held_hash(&wf.workflow_id, run_id, own, held)
+                    .unwrap_or(false)
+            })
+        };
         let truncated = step.is_truncated();
         if truncated {
             let eff_sha = step.effective_sha256();
-            let sha_mismatch = expected_sha.is_some_and(|exp| exp != eff_sha);
+            let sha_mismatch = sha_differs(&eff_sha);
             if step.text.trim().is_empty() || sha_mismatch {
                 return Some(tamma_brain_client::WaitPlanEvidence {
                     stage_id: step.stage_id.clone(),
@@ -2747,7 +2788,7 @@ impl ExactCallExecutor for DaemonExecutor {
             });
         }
         match step.verified_untruncated_sha256() {
-            Some(sha256) if expected_sha.is_some_and(|exp| exp != sha256) => {
+            Some(sha256) if sha_differs(&sha256) => {
                 // Cell locked a different SHA-256 in `binds.sha256` than our live local output:
                 // fail closed so approval never binds to mismatched content.
                 Some(tamma_brain_client::WaitPlanEvidence {
@@ -2924,6 +2965,47 @@ impl ExactCallExecutor for DaemonExecutor {
         tamma_brain_client::LocalStageOutput::Present(step.text)
     }
 
+    fn sent_hash(&self, run_id: &str, sha256: &str) -> Option<String> {
+        let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
+        w.sent_hash(&wf.workflow_id, run_id, sha256)
+            .inspect_err(|e| tracing::warn!(error = %e, "could not hash a saved output to send"))
+            .ok()
+    }
+
+    fn is_held_hash(&self, run_id: &str, own: &str, held: &str) -> bool {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return false;
+        };
+        w.is_held_hash(&wf.workflow_id, run_id, own, held)
+            .inspect_err(|e| tracing::warn!(error = %e, "could not check a hash the server holds"))
+            .unwrap_or(false)
+    }
+
+    fn on_output_refused(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        why: &tamma_brain_client::step_output::Refused,
+    ) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        if let Err(e) =
+            w.note_cloud_flow_fault(wf, run_id, stage_id, why.field.as_deref(), why.reason)
+        {
+            tracing::warn!(error = %e, stage = %stage_id, "could not tell the person of a flow's fault");
+        }
+    }
+
+    fn drop_step_output(&self, run_id: &str, row: &tamma_brain_client::SavedRow) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        if let Err(e) = w.drop_cloud_output(wf, run_id, &step_row(row)) {
+            tracing::warn!(error = %e, stage = %row.stage_id, "could not drop a step's invalid output");
+        }
+    }
+
     fn local_stage_output(
         &self,
         run_id: &str,
@@ -3032,7 +3114,7 @@ impl ExactCallExecutor for DaemonExecutor {
         call: &ExactCall,
         target: &tamma_brain_client::ForEachTarget<'_>,
     ) -> CallOutcome {
-        self.execute_inner(ctx, call, Some(target))
+        self.execute_inner(ctx, call, Some(target), None)
     }
 
     fn execute_seat_review(
@@ -3057,7 +3139,46 @@ impl ExactCallExecutor for DaemonExecutor {
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
     // through that role's ranking on this computer (Settings → AI accounts → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
-        self.execute_inner(ctx, call, None)
+        self.execute_inner(ctx, call, None, None)
+    }
+
+    /// The turn keeps the step's own harness read tools (`read`, `grep`, `glob`) and nothing
+    /// else, so it cannot edit, run or send anything again; the worktree floor holds it to
+    /// that. The stages this app runs itself (a triage stage, `sync`) have no reply of a model
+    /// alone to correct.
+    fn correct_reply(
+        &self,
+        ctx: &StepContext<'_>,
+        call: &ExactCall,
+        previous_reply: &str,
+    ) -> Option<CallOutcome> {
+        use tamma_workflows::brain_tools::{lookup_harness_tool, HarnessToolKind};
+        let stage = ctx.directive.stage_id.as_str();
+        if stage == "sync" || tamma_brain_client::is_desktop_triage_stage(stage) {
+            return None;
+        }
+        let mut reading = call.clone();
+        let ExactCall::ProviderTurn {
+            role,
+            allowed_tools,
+            skill,
+            ..
+        } = &mut reading
+        else {
+            return None;
+        };
+        // The reply may name files the step wrote in the worktree, as the first one could.
+        let names_worktree_files = TurnPermissions::for_call(*role, allowed_tools)
+            .is_ok_and(|p| p.write || p.has_non_readonly_matrix_action);
+        allowed_tools.retain(|name| {
+            lookup_harness_tool(name).is_some_and(|t| t.kind == HarnessToolKind::Read)
+        });
+        *skill = None;
+        let correction = Correction {
+            previous_reply,
+            names_worktree_files,
+        };
+        Some(self.execute_inner(ctx, &reading, None, Some(&correction)))
     }
 
     fn prepare_child_inputs(
@@ -3282,9 +3403,9 @@ impl DaemonExecutor {
         read_only: bool,
         scratch_dir: &Path,
         worktree: Option<&Path>,
-        stage_id: &str,
-        attempt: u32,
+        d: &tamma_brain_client::protocol::StepDirective,
     ) -> Result<Option<String>, tamma_workflows::step_result::StepResultError> {
+        let (stage_id, attempt) = (d.stage_id.as_str(), d.step_seq);
         let Ok(obj_val) = tamma_workflows::step_result::extract_json_object(raw_text) else {
             return Ok(None);
         };
@@ -3302,6 +3423,10 @@ impl DaemonExecutor {
             worktree,
             stage_id,
             attempt,
+            keep_extra: d
+                .output
+                .as_ref()
+                .is_some_and(|o| o.get("report").is_some() || o.get("local").is_some()),
         };
         let mut res = tamma_workflows::step_result::parse_and_materialize(raw_text, &ctx)?;
         let serialized = res.serialize_preserving_full(scratch_dir, stage_id, attempt)?;
@@ -3882,6 +4007,7 @@ Return a JSON object with:
         ctx: &StepContext<'_>,
         call: &ExactCall,
         target: Option<&tamma_brain_client::ForEachTarget<'_>>,
+        correction: Option<&Correction<'_>>,
     ) -> CallOutcome {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
@@ -3965,13 +4091,25 @@ Return a JSON object with:
                                 }
                             }
                         }
+                        if let Some(c) = correction {
+                            if !extra.is_empty() {
+                                extra.push_str("\n\n");
+                            }
+                            extra.push_str(&tamma_brain_client::step_output::previous_reply_note(
+                                c.previous_reply,
+                            ));
+                        }
                         self.provider_turn(
                             ctx,
                             *role,
                             allowed_tools,
                             *max_turns,
                             &mut delivery,
-                            (!extra.is_empty()).then_some(extra.as_str()),
+                            TurnExtra {
+                                input: (!extra.is_empty()).then_some(extra.as_str()),
+                                names_worktree_files: correction
+                                    .is_some_and(|c| c.names_worktree_files),
+                            },
                         )
                     }
                 },
@@ -4060,6 +4198,29 @@ Return a JSON object with:
         }
         outcome
     }
+}
+
+/// The run's last result when its step keeps fields on this computer (`output.local`).
+const LOCAL_RESULT: &str = "The last step is done. What it wrote stays with this work on the \
+    computer that ran it, so it is not shown in the chat.";
+/// An open finding whose text its flow keeps on this computer.
+const LOCAL_FINDING: &str = "A finding that stays on the computer that ran the review";
+
+/// What a model turn gets besides its step's directive.
+#[derive(Default, Clone, Copy)]
+struct TurnExtra<'a> {
+    /// Text put after the step's brief.
+    input: Option<&'a str>,
+    /// The turn only corrects the reply of a step that could write: it edits nothing, and its
+    /// reply may still name the files that step left in the worktree.
+    names_worktree_files: bool,
+}
+
+/// A turn that only corrects an earlier turn's reply ([`ExactCallExecutor::correct_reply`]).
+struct Correction<'a> {
+    previous_reply: &'a str,
+    /// The corrected step could change the worktree, so its reply may name files there.
+    names_worktree_files: bool,
 }
 
 /// Translate recognized remote tool names — harness tools (`read`, `edit`, `bash`, ...) and

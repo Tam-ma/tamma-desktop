@@ -866,6 +866,17 @@ async fn a_review_or_a_failed_check_that_sends_the_issue_cycle_back_reaches_the_
 /// app call's later output of the locked stage is never read in place of the locked one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_match_turn_reads_exactly_its_locked_output_and_only_while_it_still_hashes_the_same() {
+    match_turn_reads_its_lock(|exec, run_id, own| exec.sent_hash(run_id, own).unwrap()).await;
+}
+
+/// The same for a lock from before the hash key, which the cell holds as the output's own hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_match_turn_reads_an_output_that_was_locked_before_the_hash_key() {
+    match_turn_reads_its_lock(|_, _, own| own.to_owned()).await;
+}
+
+/// `held` is the hash the cell holds, from the executor, the run and the output's own hash.
+async fn match_turn_reads_its_lock(held: fn(&DaemonExecutor, &str, &str) -> String) {
     let w = world().await;
     let exec = w.executor("#42");
     let cancel = CancellationToken::new();
@@ -911,7 +922,7 @@ async fn a_match_turn_reads_exactly_its_locked_output_and_only_while_it_still_ha
 
     let mut apply = directive_for(2, "apply", Role::Planner, &["read"], &["draft"]);
     apply.hash = Some(json!({"match": "proposal",
-        "sha256": tamma_brain_client::step_output::output_hash(approved)}));
+        "sha256": held(&exec, run_id, &tamma_brain_client::step_output::output_hash(approved))}));
     let seen = Arc::new(Mutex::new(String::new()));
     let seen_c = Arc::clone(&seen);
     w.account.next_turn_from(move |req| {
@@ -950,7 +961,7 @@ async fn a_match_turn_reads_exactly_its_locked_output_and_only_while_it_still_ha
     // A lock that is gone stops the turn too.
     let mut unlocked = apply.clone();
     unlocked.hash = Some(json!({"match": "other",
-        "sha256": tamma_brain_client::step_output::output_hash(approved)}));
+        "sha256": held(&exec, run_id, &tamma_brain_client::step_output::output_hash(approved))}));
     let o = run(&unlocked);
     assert_eq!(
         (o.status, o.note.as_deref()),

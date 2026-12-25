@@ -19,6 +19,8 @@ const SCOPE: &str = "cloud.steps";
 const EVICTED_SCOPE: &str = "cloud.steps.evicted";
 /// Engine 8 hash locks: which stage's saved output each hash name of a run is of.
 const HASH_LOCKS_SCOPE: &str = "cloud.hash_locks";
+/// Each run's random key for the hashes of its saved outputs that leave this computer.
+const HASH_KEYS_SCOPE: &str = "cloud.hash_keys";
 /// The most hash locks kept per Brain run (its newest): another run's locks never evict them.
 const MAX_HASH_LOCKS: usize = 64;
 const CUT_MARKER: &str = "\n…[cut]";
@@ -282,11 +284,29 @@ fn hash_locks(conn: &rusqlite::Connection, workflow_id: &str) -> Result<Vec<Hash
     )
 }
 
+/// The key of each run that has one, by run id, in hex.
+type HashKeys = std::collections::BTreeMap<String, String>;
+
+fn hash_keys(conn: &rusqlite::Connection, workflow_id: &str) -> Result<HashKeys> {
+    // Fails on a list that does not read: a new key would silently change every hash.
+    Ok(inputs::kept_strict(conn, HASH_KEYS_SCOPE, workflow_id)?
+        .transpose()?
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
 /// The pinned output of a `match` step's turn, from `kept` (one read), or why the turn must
-/// not run: the output is not kept whole, or no longer hashes to what the step was given.
+/// not run: the output is not kept whole, or no longer hashes to what the step was given
+/// (`is_held`, [`Workflows::is_held_hash`]).
 /// Every other output of the pinned stage in the run is dropped, so whatever the turn reads of
 /// that stage is exactly the locked output.
-fn pin(kept: Vec<KeptStep>, run_id: &str, pinned: &PinnedOutput<'_>) -> Result<Vec<KeptStep>> {
+fn pin(
+    kept: Vec<KeptStep>,
+    run_id: &str,
+    pinned: &PinnedOutput<'_>,
+    is_held: impl Fn(&str) -> Result<bool>,
+) -> Result<Vec<KeptStep>> {
     let refused = |stable: &str, message: &str| {
         crate::error::WorkflowError::coded(tamma_core::ErrorCode::Conflict, stable, message)
     };
@@ -300,7 +320,7 @@ fn pin(kept: Vec<KeptStep>, run_id: &str, pinned: &PinnedOutput<'_>) -> Result<V
                 "the locked output is not kept whole",
             )
         })?;
-    if now != pinned.sha256 {
+    if !is_held(&now)? {
         return Err(refused(
             inputs::LOCKED_OUTPUT_CHANGED,
             "the locked output changed",
@@ -418,6 +438,84 @@ impl Workflows {
         })
     }
 
+    /// The hash of a saved output as it may leave this computer: HMAC-SHA256 of `sha256`, the
+    /// output's own hash, with a random key of `run_id` that is kept here only. The same output
+    /// has the same hash all through a run, but nobody without the key can try texts against it.
+    /// The key is made at the run's first hash and goes with the run's locks
+    /// ([`Self::drop_hash_locks`]).
+    pub fn sent_hash(&self, workflow_id: &str, run_id: &str, sha256: &str) -> Result<String> {
+        use hmac::Mac;
+        let kept = self.read(|c| hash_keys(c, workflow_id))?.remove(run_id);
+        let key = match kept {
+            Some(key) => key,
+            None => {
+                let mut new = [0_u8; 32];
+                getrandom::getrandom(&mut new).map_err(|e| {
+                    crate::error::WorkflowError::internal(format!("no random key: {e}"))
+                })?;
+                self.tx(|tx| {
+                    let mut keys = hash_keys(tx, workflow_id)?;
+                    // Another call may have made it since the read.
+                    let key = keys
+                        .entry(run_id.to_owned())
+                        .or_insert_with(|| hex::encode(new))
+                        .clone();
+                    inputs::keep(
+                        tx,
+                        HASH_KEYS_SCOPE,
+                        workflow_id,
+                        &serde_json::to_value(&keys)?,
+                    )?;
+                    Ok(key)
+                })?
+            }
+        };
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+            .expect("HMAC takes a key of any length");
+        mac.update(sha256.as_bytes());
+        Ok(hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// Whether `held`, a hash the cell sent back in `run_id`, is of the output whose own hash is
+    /// `own`: every such comparison is this one. A receipt sends [`Self::sent_hash`] only, but a
+    /// run that began before that key existed sent `own` itself, and its cell still holds it.
+    pub fn is_held_hash(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        own: &str,
+        held: &str,
+    ) -> Result<bool> {
+        Ok(held == own || held == self.sent_hash(workflow_id, run_id, own)?)
+    }
+
+    /// Drops the output saved as `row` in `run_id`, with its copies (the run's last result and
+    /// the file of an output too large for the store): what it holds is not what its step
+    /// declares.
+    pub fn drop_cloud_output(&self, wf: &WorkflowRow, run_id: &str, row: &StepRow) -> Result<()> {
+        // Each on its own, so one that fails leaves no other copy behind.
+        let result = self.drop_cloud_result(wf, run_id, &row.stage_id, row.step_seq);
+        let file = match self.run_scratch_dir(&wf.workflow_id) {
+            Some(dir) => crate::step_result::remove_full_json(&dir, &row.stage_id, row.step_seq),
+            None => Ok(()),
+        };
+        self.tx(|tx| {
+            let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let before = steps.len();
+            steps.retain(|s| !row.is(run_id, s));
+            if steps.len() == before {
+                return Ok(());
+            }
+            inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
+        })?;
+        result?;
+        file.map_err(|e| {
+            crate::error::WorkflowError::internal(format!("could not remove a saved result: {e}"))
+        })
+    }
+
     /// Keeps, next to the run's saved outputs, that hash `name` in `run_id` is of the output
     /// saved as `row` (engine 8 `hash.lock`), so a `match` step or a gate's `binds` finds it
     /// after a restart. A later lock of the same name in the same run replaces the earlier one.
@@ -518,10 +616,19 @@ impl Workflows {
         })
     }
 
-    /// Run `run_id` ended: nothing matches its hashes any more, so its locks go and the outputs
-    /// they kept count like any other.
+    /// Run `run_id` ended: nothing matches its hashes any more, so its locks and its hash key go
+    /// and the outputs the locks kept count like any other.
     pub fn drop_hash_locks(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
         self.tx(|tx| {
+            let mut keys = hash_keys(tx, &wf.workflow_id)?;
+            if keys.remove(run_id).is_some() {
+                inputs::keep(
+                    tx,
+                    HASH_KEYS_SCOPE,
+                    &wf.workflow_id,
+                    &serde_json::to_value(&keys)?,
+                )?;
+            }
             let mut locks = hash_locks(tx, &wf.workflow_id)?;
             let before = locks.len();
             locks.retain(|l| l.run_id != run_id);
@@ -823,7 +930,9 @@ impl Workflows {
         let asked = self.request_inputs(wf)?;
         let kept = self.cloud_outputs(&wf.workflow_id)?;
         let kept = match &step.pinned {
-            Some(pinned) => pin(kept, step.run_id, pinned)?,
+            Some(pinned) => pin(kept, step.run_id, pinned, |own| {
+                self.is_held_hash(&wf.workflow_id, step.run_id, own, pinned.sha256)
+            })?,
             None => kept,
         };
         let evicted = if explicit_reads {
@@ -1232,6 +1341,27 @@ mod plan_binding_tests {
             Some(other.clone())
         );
         assert_eq!(w.hash_lock(&wf.workflow_id, "run-1", "plan").unwrap(), None);
+    }
+
+    #[test]
+    fn a_sent_hash_is_the_runs_own_and_never_the_outputs() {
+        let (_dir, w, wf) = test_workflows();
+        let own = crate::requirements::stages::sha256_hex(b"yes");
+        let of = |run: &str| w.sent_hash(&wf.workflow_id, run, &own).unwrap();
+        let first = of("run-1");
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, own);
+        assert_eq!(of("run-1"), first, "equal text compares equal within a run");
+        assert_ne!(of("run-2"), first, "and says nothing in another run");
+        assert_ne!(
+            w.sent_hash(&wf.workflow_id, "run-1", &"b".repeat(64))
+                .unwrap(),
+            first
+        );
+        w.drop_hash_locks(&wf, "run-2").unwrap();
+        assert_eq!(of("run-1"), first, "another run's end changes nothing");
+        w.drop_hash_locks(&wf, "run-1").unwrap();
+        assert_ne!(of("run-1"), first, "the key goes with its run");
     }
 
     #[test]

@@ -8088,6 +8088,47 @@ impl Workflows {
         const TEXT: &str = "Tamma AI paused this work and is waiting for your answer. \
             Its question is below; the work carries on once you answer it. \
             (It is also in Settings \u{2192} Tamma AI \u{2192} Runs waiting on an answer.)";
+        self.note_cloud(wf, run_id, KIND, run_id, TEXT)
+    }
+
+    /// Tells the person, once per step of a run, that its flow declares an output that cannot
+    /// work, so the step did not run. `field` and `why` are the flow's and this app's words, never
+    /// anything a step wrote.
+    pub fn note_cloud_flow_fault(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        stage_id: &str,
+        field: Option<&str>,
+        why: &str,
+    ) -> Result<()> {
+        let what = match field {
+            Some(field) => format!("its output field \u{201c}{field}\u{201d}"),
+            None => "its output".to_owned(),
+        };
+        let text = format!(
+            "Tamma AI could not run the step \u{201c}{stage_id}\u{201d}. The workflow declares {what} \
+             in a way that cannot work: {why}. This is a mistake in the workflow, not in your \
+             project, and nothing was done in this step."
+        );
+        self.note_cloud(
+            wf,
+            run_id,
+            "tamma_ai.flow_fault",
+            &format!("{run_id}:{stage_id}"),
+            &text,
+        )
+    }
+
+    /// Posts `text` as the Orchestrator's chat message of `run_id`, once per `(kind, once_for)`.
+    fn note_cloud(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        kind: &str,
+        once_for: &str,
+        text: &str,
+    ) -> Result<()> {
         let project = if wf.project_id.is_empty() {
             crate::orc::DEFAULT_PROJECT
         } else {
@@ -8096,7 +8137,7 @@ impl Workflows {
         let posted = |c: &Connection| -> Result<bool> {
             Ok(c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2)",
-                params![KIND, run_id],
+                params![kind, once_for],
                 |r| r.get(0),
             )?)
         };
@@ -8117,17 +8158,17 @@ impl Workflows {
                     channel: "chat",
                     direction: "outbound",
                     project_id: project,
-                    kind: KIND,
-                    body: json!({"text": TEXT, "run_id": run_id, "workflow_id": wf.workflow_id}),
-                    correlation_id: Some(run_id),
+                    kind,
+                    body: json!({"text": text, "run_id": run_id, "workflow_id": wf.workflow_id}),
+                    correlation_id: Some(once_for),
                     causation_id: None,
                 },
                 &now,
             )?;
             ev(
                 "ORC.MESSAGE.APPENDED",
-                json!({"projectId": project, "text": TEXT, "author": "orc", "messageId": id,
-                    "kind": KIND, "runId": run_id, "workflowId": wf.workflow_id}),
+                json!({"projectId": project, "text": text, "author": "orc", "messageId": id,
+                    "kind": kind, "runId": run_id, "workflowId": wf.workflow_id}),
             )
             .tag("projectId", project)
             .tag("orcId", &orc_id)
@@ -10632,6 +10673,37 @@ impl Workflows {
                     "text": bounded,
                 }),
             );
+            tx.execute(
+                "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drops `run_id`'s last result when it is of this step.
+    pub(crate) fn drop_cloud_result(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        stage_id: &str,
+        step_seq: u32,
+    ) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let mut outputs = load_workflow(tx, &wf.workflow_id)?.outputs;
+            let Some(run) = outputs
+                .get_mut("cloud_runs")
+                .and_then(|runs| runs.get_mut(run_id))
+                .and_then(Value::as_object_mut)
+                .filter(|run| {
+                    let result = &run.get("result").unwrap_or(&Value::Null);
+                    result["stage_id"] == stage_id && result["step_seq"] == step_seq
+                })
+            else {
+                return Ok(());
+            };
+            run.remove("result");
             tx.execute(
                 "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
                 params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
