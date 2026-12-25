@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use serde_json::{json, Value};
 use tamma_decide::decision::DecisionModule;
@@ -17,6 +18,14 @@ struct Run {
     project: PathBuf,
     worktree: PathBuf,
 }
+
+/// Git's settings here are the test's own, never those of whoever runs it.
+static SETTINGS: LazyLock<tempfile::NamedTempFile> = LazyLock::new(|| {
+    let global = tempfile::NamedTempFile::new().unwrap();
+    std::env::set_var("GIT_CONFIG_GLOBAL", global.path());
+    std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+    global
+});
 
 fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -30,6 +39,7 @@ fn git(dir: &Path, args: &[&str]) {
 
 impl Run {
     fn new() -> Run {
+        LazyLock::force(&SETTINGS);
         let tmp = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let (project, worktree) = (root.join("project"), root.join("wt"));
