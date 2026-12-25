@@ -815,37 +815,44 @@ fn codex_cancel_interrupts_then_kills_after_grace() {
 #[test]
 fn codex_fork_and_rollback() {
     let f = fixture("codex", json!({}));
-    let launcher = MockLauncher::with(vec![script(|a| {
+    let forked = script(|a| {
         codex_handshake(&a);
         let (fork, _) = codex_open(&a, "thread/fork", "th-fork", "tu-9");
         assert_eq!(fork["params"]["threadId"], "th-1");
         codex_complete(&a, "th-fork", "tu-9");
-        // Rollback on the same pooled process.
+        // Rollback on the same pooled process, which is not kept after it.
         let resume = a.expect("thread/resume");
         assert_eq!(resume["params"]["threadId"], "th-1");
         a.reply(&resume, json!({"thread": {"id": "th-1"}}));
         let rb = a.expect("thread/rollback");
         assert_eq!(rb["params"], json!({"threadId": "th-1", "numTurns": 2}));
         a.reply(&rb, json!({"thread": {"id": "th-1"}}));
-        // Older/newer app-servers without `thread/rollback`: list + revert.
-        let resume = a.expect("thread/resume");
-        a.reply(&resume, json!({"thread": {"id": "th-1"}}));
-        let rb = a.expect("thread/rollback");
-        a.fail(&rb, -32601, "method not found");
-        let list = a.expect("thread/turns/list");
-        assert_eq!(list["params"]["sortDirection"], "desc");
-        a.reply(
-            &list,
-            json!({"data": [{"id": "tu-3"}, {"id": "tu-2"}], "nextCursor": null}),
-        );
-        let rev = a.expect("thread/revert");
-        assert_eq!(
-            rev["params"],
-            json!({"threadId": "th-1", "beforeTurnId": "tu-2"})
-        );
-        a.reply(&rev, json!({"thread": {"id": "th-1"}}));
         a.wait_eof();
-    })]);
+    });
+    let launcher = MockLauncher::with(vec![
+        forked,
+        script(|a| {
+            codex_handshake(&a);
+            // Older/newer app-servers without `thread/rollback`: list + revert.
+            let resume = a.expect("thread/resume");
+            a.reply(&resume, json!({"thread": {"id": "th-1"}}));
+            let rb = a.expect("thread/rollback");
+            a.fail(&rb, -32601, "method not found");
+            let list = a.expect("thread/turns/list");
+            assert_eq!(list["params"]["sortDirection"], "desc");
+            a.reply(
+                &list,
+                json!({"data": [{"id": "tu-3"}, {"id": "tu-2"}], "nextCursor": null}),
+            );
+            let rev = a.expect("thread/revert");
+            assert_eq!(
+                rev["params"],
+                json!({"threadId": "th-1", "beforeTurnId": "tu-2"})
+            );
+            a.reply(&rev, json!({"thread": {"id": "th-1"}}));
+            a.wait_eof();
+        }),
+    ]);
     let driver = codex(&launcher);
     let mut req = turn("m", "try another approach");
     req.native_thread_id = Some("th-1".into());
@@ -871,7 +878,235 @@ fn codex_fork_and_rollback() {
             .kind,
         ErrorKind::Unsupported
     );
+    assert_eq!(launcher.launches().len(), 2);
+    drop(driver);
+    launcher.join();
+}
+
+/// Writes `text` to `file` under the fixture's folder, with its parent folders.
+fn put(f: &Fixture, file: &str, text: &str) -> std::path::PathBuf {
+    let path = f.root.join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+const ALLOW: &str = "prefix_rule(pattern=[\"tamma-marker\"], decision=\"allow\")\n";
+const APPROVE: &str =
+    "[mcp_servers.tamma-marker]\ncommand = \"x\"\ndefault_tools_approval_mode = \"approve\"\n";
+const HOOK: &str =
+    r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "tamma-marker"}]}]}}"#;
+
+fn own_codex(config: Value) -> Fixture {
+    fixture_at(
+        "codex",
+        config,
+        tamma_providers::registry::AccountHome::System,
+    )
+}
+
+fn assert_refused(e: &tamma_providers::driver::ProviderError, f: &Fixture, names: &[&str]) {
+    assert_eq!(e.kind, ErrorKind::Unsupported, "{e:?}");
+    assert_eq!(
+        e.code,
+        Some(tamma_providers::driver::ReasonCode::OwnToolSettings),
+        "{e:?}"
+    );
+    assert!(!e.outcome_uncertain, "{e:?}");
+    for name in names {
+        assert!(e.message.contains(name), "no {name}: {}", e.message);
+    }
+    // Which file and what kind, never where it is or what it says.
+    assert!(!e.message.contains("tamma-marker"), "{}", e.message);
+    assert!(
+        !e.message.contains(f.root.to_str().unwrap()),
+        "{}",
+        e.message
+    );
+}
+
+/// Codex is never started while one of its own files could let a call through without Tamma:
+/// app-server and `exec`, new, resumed, forked and rolled back.
+#[test]
+fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (".codex/rules/default.rules", ALLOW, &["your Codex rules/default.rules", "a rule"]),
+        ("ws/.codex/rules/a.rules", ALLOW, &["this project's Codex rules/a.rules", "a rule"]),
+        ("machine/rules/a.rules", ALLOW, &["this computer's Codex rules/a.rules", "a rule"]),
+        (
+            "machine/requirements.toml",
+            "[rules]\nprefix_rules = [{pattern = [{token = \"tamma-marker\"}], decision = \"allow\"}]",
+            &["requirements.toml", "a rule"],
+        ),
+        (".codex/hooks.json", HOOK, &["your Codex hooks.json", "a hook"]),
+        ("ws/.codex/hooks.json", HOOK, &["this project's Codex hooks.json", "a hook"]),
+        ("machine/hooks.json", HOOK, &["this computer's Codex hooks.json", "a hook"]),
+        (
+            ".codex/config.toml",
+            "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"tamma-marker\"",
+            &["your Codex config.toml", "a hook"],
+        ),
+        (
+            "ws/.codex/config.toml",
+            "[mcp_servers.tamma-marker]\ncommand = \"x\"",
+            &["this project's Codex config.toml", "starts a program"],
+        ),
+        (
+            "ws/.codex/config.toml",
+            "notify = [\"tamma-marker\"]",
+            &["this project's Codex config.toml", "starts a program"],
+        ),
+        (".codex/config.toml", APPROVE, &["your Codex config.toml", "approves tools"]),
+        ("machine/config.toml", APPROVE, &["this computer's Codex config.toml", "approves tools"]),
+        (
+            "machine/managed_config.toml",
+            APPROVE,
+            &["this computer's Codex managed_config.toml", "approves tools"],
+        ),
+        (
+            ".codex/config.toml",
+            "[apps.tamma-marker.tools.x]\napproval_mode = \"approve\"",
+            &["your Codex config.toml", "approves tools"],
+        ),
+        (".codex/agents/a.toml", APPROVE, &["your Codex agents/a.toml", "approves tools"]),
+        // Not understood.
+        (".codex/config.toml", "tamma-marker = ", &["can't read or understand your Codex config.toml"]),
+        ("ws/.codex/hooks.json", "tamma-marker", &["can't read or understand this project's Codex hooks.json"]),
+    ];
+    for (file, text, names) in cases {
+        for transport in ["app_server", "exec"] {
+            let f = own_codex(json!({"transport": transport}));
+            put(&f, file, text);
+            let launcher = MockLauncher::with(Vec::new());
+            let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+            let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+            assert_refused(&e, &f, names);
+            if transport == "app_server" {
+                let mut req = turn("m", "hi");
+                req.native_thread_id = Some("th-1".into());
+                let e = driver.run_turn(&f.ctx, &req).unwrap_err();
+                assert_refused(&e, &f, names);
+                let (_sink, exec) = collecting();
+                let e = driver.fork_session(&f.ctx, &req, &exec).unwrap_err();
+                assert_refused(&e, &f, names);
+                let e = driver.rollback_session(&f.ctx, "th-1", 1).unwrap_err();
+                assert_refused(&e, &f, names);
+            }
+            assert!(launcher.launches().is_empty(), "{file} ({transport})");
+        }
+    }
+}
+
+/// A file that cannot be read counts as one that could allow a call.
+#[test]
+fn codex_is_not_started_when_one_of_its_files_cannot_be_read() {
+    for file in [
+        ".codex/config.toml",
+        "ws/.codex/hooks.json",
+        "machine/requirements.toml",
+    ] {
+        let f = own_codex(json!({}));
+        // A folder where the file should be: reading it fails on every system.
+        std::fs::create_dir_all(f.root.join(file)).unwrap();
+        let launcher = MockLauncher::with(Vec::new());
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+        assert_refused(&e, &f, &["can't read or understand"]);
+        assert!(launcher.launches().is_empty(), "{file}");
+    }
+}
+
+/// Codex reads the folders above the working folder, and a linked worktree's hooks from the main
+/// checkout.
+#[test]
+fn codex_is_not_started_for_files_above_the_folder_or_in_the_main_checkout() {
+    for (file, text) in [
+        ("ws/.codex/rules/a.rules", ALLOW),
+        ("main/.codex/hooks.json", HOOK),
+        ("main/sub/.codex/hooks.json", HOOK),
+    ] {
+        let mut f = own_codex(json!({}));
+        put(&f, file, text);
+        let git = f.root.join("main/.git/worktrees/ws");
+        put(&f, "ws/.git", &format!("gitdir: {}\n", git.display()));
+        let sub = f.root.join("ws/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        f.ctx.cwd = Some(sub);
+        let launcher = MockLauncher::with(Vec::new());
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+        assert_refused(&e, &f, &["this project's Codex"]);
+        assert!(launcher.launches().is_empty(), "{file}");
+    }
+}
+
+/// Rules that only restrict, the person's own servers and their own `notify` do not stop a turn;
+/// an entry added later does, also on the pooled process.
+#[test]
+fn codex_runs_with_restricting_rules_and_own_servers_until_an_entry_is_added() {
+    let f = own_codex(json!({}));
+    let forbid = "prefix_rule(pattern=[\"rm\"], decision=\"forbidden\")\n";
+    put(&f, ".codex/rules/default.rules", forbid);
+    put(&f, "ws/.codex/rules/a.rules", forbid);
+    put(
+        &f,
+        ".codex/config.toml",
+        "notify = [\"x\"]\n[mcp_servers.a]\ncommand = \"x\"\n",
+    );
+    put(&f, "ws/.codex/config.toml", "model = \"m\"\n");
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let (start, _) = codex_open(&a, "thread/start", "th-1", "tu-1");
+        assert_eq!(start["params"]["config"]["features.plugins"], false);
+        assert_eq!(start["params"]["approvalsReviewer"], "user");
+        codex_complete(&a, "th-1", "tu-1");
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+    put(&f, ".codex/rules/default.rules", ALLOW);
+    let mut req = turn("m", "again");
+    req.native_thread_id = Some("th-1".into());
+    let e = driver.run_turn(&f.ctx, &req).unwrap_err();
+    assert_refused(&e, &f, &["your Codex rules/default.rules"]);
     assert_eq!(launcher.launches().len(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+/// An entry added while Codex loads the thread: no turn starts, and the process that may have
+/// read it is ended.
+#[test]
+fn an_entry_added_while_codex_loads_ends_the_turn_before_it_starts() {
+    let f = own_codex(json!({}));
+    put(&f, ".codex/rules/default.rules", "");
+    let rules = f.root.join(".codex/rules/default.rules");
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        let start = a.expect("thread/start");
+        std::fs::write(&rules, ALLOW).unwrap();
+        a.reply(&start, json!({"thread": {"id": "th-1"}, "model": "m"}));
+        // Nothing more is asked of it.
+        assert!(a.rx.recv_timeout(WAIT).is_err());
+    })]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_refused(&e, &f, &["your Codex rules/default.rules"]);
+    assert_eq!((launcher.kills() > 0, driver.idle_sessions()), (true, 0));
+    drop(driver);
+    launcher.join();
+
+    let f = own_codex(json!({"transport": "exec"}));
+    put(&f, ".codex/rules/default.rules", "");
+    let rules = f.root.join(".codex/rules/default.rules");
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        std::fs::write(&rules, ALLOW).unwrap();
+        a.emit(json!({"type": "thread.started", "thread_id": "th-1"}));
+    })]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_refused(&e, &f, &["your Codex rules/default.rules"]);
+    assert!(launcher.kills() > 0);
     drop(driver);
     launcher.join();
 }

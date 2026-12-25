@@ -839,8 +839,35 @@ fn pin_exclusion(err: &HubError) -> String {
         .to_owned()
 }
 
+/// The account's tool was not started: its own files could let calls through without Tamma.
+fn own_settings_refused(err: &ProviderError) -> bool {
+    err.code == Some(crate::driver::ReasonCode::OwnToolSettings)
+}
+
+/// Says in a stopped turn's per-account list why a tool was not started ([`own_settings_refused`]):
+/// which file, and what the person can do. Returns those words.
+fn tell_own_settings(accounts: &mut [Value], attempts: &[Value]) -> Option<String> {
+    let mut told = None;
+    for a in attempts
+        .iter()
+        .filter(|a| a["error"]["code"] == crate::driver::ReasonCode::OwnToolSettings.as_str())
+    {
+        let why = &a["error"]["message"];
+        told = told.or_else(|| why.as_str().map(str::to_owned));
+        if let Some(entry) = accounts
+            .iter_mut()
+            .find(|x| x["account_id"] == a["instance_id"])
+        {
+            entry["state"] = json!("cannot_run");
+            entry["code"] = a["error"]["code"].clone();
+            entry["detail"] = why.clone();
+        }
+    }
+    told
+}
+
 fn pin_error_reason(err: &ProviderError) -> String {
-    if err.kind == ErrorKind::CannotRun {
+    if err.kind == ErrorKind::CannotRun || own_settings_refused(err) {
         return err
             .code
             .map_or("cannot_run", crate::driver::ReasonCode::as_str)
@@ -885,6 +912,7 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
         "model_unavailable" => "cannot use that model",
+        "own_tool_settings" => "has rules, hooks or settings Tamma can't control yet",
         crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
             "couldn't confirm it was using its own sign-in"
         }
@@ -4045,7 +4073,8 @@ impl HubState {
     /// entry per account: `{account_id, provider, name, state, code?, resets_at_ms?}`.
     /// `provider` is the product ("Claude"), so the chat can list accounts per provider;
     /// `state` is `out`, `cannot_run` (with `code`, e.g. `billing_past_due`), `sign_in`,
-    /// `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`. Empty when
+    /// `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`
+    /// ([`tell_own_settings`] adds `detail`). Empty when
     /// the turn stopped for a question to the person (an offer, a weaker model, a prompt too
     /// big), which says so itself.
     fn unavailable_accounts(&self, e: &Episode, now: i64) -> Vec<Value> {
@@ -9268,7 +9297,11 @@ impl ProviderHub {
                         o.insert("attempts".into(), json!(attempts));
                         // No account can run the turn: every one of them and why, so the person
                         // hears it in the chat at once ([`HubState::unavailable_accounts`]).
-                        let accounts = inner.state.unavailable_accounts(&e, now);
+                        let mut accounts = inner.state.unavailable_accounts(&e, now);
+                        if let Some(why) = tell_own_settings(&mut accounts, &attempts) {
+                            let detail = o["suspension"]["detail"].as_str().unwrap_or_default();
+                            o["suspension"]["detail"] = json!(format!("{why} {detail}"));
+                        }
                         let mut quota = inner.state.episode_quota_notice(&e, now);
                         if !accounts.is_empty() {
                             if let Some(q) = quota.as_mut() {
@@ -10016,13 +10049,26 @@ impl ProviderHub {
                         return Ok(failed);
                     }
                     if spec.strict_pin {
-                        return Ok(json!({
+                        let mut failed = json!({
                             "workflow_id": spec.workflow_id,
                             "status": "failed",
                             "error": err,
                             "selected": dispatch.selection,
                             "attempts": attempts,
-                        }));
+                        });
+                        if own_settings_refused(&err) {
+                            let inst = &dispatch.ctx.instance;
+                            let mut accounts = [json!({
+                                "account_id": inst.instance_id,
+                                "provider": inst.driver.product_name(),
+                                "name": named_account(inst).display_name(),
+                            })];
+                            tell_own_settings(&mut accounts, &attempts);
+                            failed["accounts_text"] =
+                                json!(crate::health::accounts_lines(&accounts));
+                            failed["accounts"] = json!(accounts);
+                        }
+                        return Ok(failed);
                     }
                     // The pinned account failed mid-turn: the retry follows the configured
                     // order (settle_failure already recorded the block and the exclusion).
@@ -10737,6 +10783,12 @@ impl ProviderHub {
                         ),
                         now,
                     );
+                    true
+                }
+                // Only this turn moves on: the account itself is fine, and in another project
+                // (or once the entry is gone) the next turn runs on it again.
+                ErrorKind::Unsupported if own_settings_refused(err) => {
+                    budget_excluded.insert(inst.instance_id.fold_key());
                     true
                 }
                 ErrorKind::BudgetExceeded => {

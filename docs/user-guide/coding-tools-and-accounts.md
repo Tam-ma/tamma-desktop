@@ -8,6 +8,10 @@ Open **Settings → Providers → Accounts**. Tamma can check locally installed 
 
 For each tool, you can see whether it is installed, whether sign-in is needed, and whether it is ready to use. Use **Check setup** or **Refresh** to update the status.
 
+## Codex with its own rules, hooks or approvals
+
+In Tamma, calls are approved by Tamma. For now it does not start Codex when your Codex folder, the project or this computer has a Codex rule that allows commands, a hook, or a setting that approves tools by itself, or when the project's Codex settings start a program. The work goes to the next model for the role. With no other model, Tamma says which file it is: remove the entry, or use another tool. Rules that only forbid or ask are fine. Codex plugins are off in Tamma's turns.
+
 ## Sign in
 
 Use the tool's official sign-in flow. Some tools open a sign-in page and show a code to confirm.

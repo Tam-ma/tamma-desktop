@@ -2500,3 +2500,78 @@ fn a_second_account_of_the_same_tool_answers_the_chat_after_a_refusal() {
     assert_eq!(rig.turns("a"), 1);
     assert_eq!(rig.turns("b"), 1);
 }
+
+/// The tool was not started because of its own files, as the Codex driver refuses it.
+fn own_settings() -> ProviderError {
+    ProviderError::new(
+        ErrorKind::Unsupported,
+        "Tamma did not start Codex: your Codex hooks.json has a hook.",
+    )
+    .with_code(tamma_providers::driver::ReasonCode::OwnToolSettings)
+}
+
+/// A tool Tamma does not start because of its own files gives the turn to the next model. The
+/// account is neither signed out nor set aside: the next turn asks it again.
+#[test]
+fn a_tool_with_its_own_allow_settings_gives_the_turn_to_the_next_model() {
+    let rig = Rig::new();
+    for wf in ["wf-brief", "wf-plan"] {
+        rig.factory.account("a").fail_next_turn(own_settings());
+        let r = rig.agent_turn(wf);
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+        let a = &rig.hub.quota_snapshot(Some("a")).unwrap()["accounts"][0];
+        assert!(a["unavailable"].is_null(), "{a}");
+        assert!(
+            a["status"] != "cannot_run" && a["status"] != "auth_required",
+            "{a}"
+        );
+    }
+    assert_eq!(rig.turns("a"), 2, "asked again on the next turn");
+    // Once the entry is gone, a new run starts on it again.
+    let r = rig.agent_turn("wf-new");
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+}
+
+/// With no other model, the person hears which file it is, in the chat and for an agent.
+#[test]
+fn with_no_next_model_the_turn_says_which_file_stops_the_tool() {
+    let rig = Rig::new();
+    let resets = T0 + 2 * HOUR;
+    rig.factory.account("a").fail_next_turn(own_settings());
+    rig.factory.account("b").fail_next_turn(weekly_out(resets));
+    let r = rig.auto_chat_turn();
+    assert_eq!(r["status"], "suspended", "{r}");
+    let a = listed(&r, "a");
+    assert_eq!(
+        (&a["state"], &a["code"], &a["detail"]),
+        (
+            &json!("cannot_run"),
+            &json!("own_tool_settings"),
+            &json!(own_settings().message)
+        ),
+        "{r}"
+    );
+    for text in [&r["accounts_text"], &r["suspension"]["detail"]] {
+        assert!(
+            text.as_str().unwrap().contains("your Codex hooks.json"),
+            "{r}"
+        );
+    }
+    assert_eq!(listed(&r, "b")["resets_at_ms"], json!(resets), "{r}");
+
+    // A turn that may only run on this account.
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(own_settings());
+    let r = rig
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-pinned", "role": "coder", "input": "work",
+            "model": {"instance_id": "a", "model": "m"}, "strict_pin": true,
+        })))
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["error"]["message"], own_settings().message, "{r}");
+    assert_eq!(listed(&r, "a")["detail"], own_settings().message, "{r}");
+    assert_eq!(rig.turns("b"), 0, "{r}");
+}
