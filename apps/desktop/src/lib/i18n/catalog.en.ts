@@ -1092,6 +1092,7 @@ export const en = {
   "chat.notStarted.notCalled": "You asked for work, but Tamma never sent the start. Nothing changed and nothing waits for your approval. Tamma was told.",
   "chat.start.ready": "Ready to start",
   "chat.start.superseded": "Superseded by a newer proposal",
+  "chat.tool.copyStays": "Working copy kept",
   "chat.tool.needsOk": "Needs your OK",
   "chat.start.approve": "Approve and start",
   "chat.start.dismiss": "Dismiss",

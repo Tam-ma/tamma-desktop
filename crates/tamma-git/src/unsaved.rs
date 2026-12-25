@@ -51,6 +51,12 @@ impl Unsaved {
             && !self.unreadable
     }
 
+    /// Names what was found, for a caller that comes back to say it saw it. `None` when it
+    /// could not be read: nobody saw what is there.
+    pub fn token(&self) -> Option<&str> {
+        (!self.unreadable && !self.state.is_empty()).then_some(self.state.as_str())
+    }
+
     fn unreadable() -> Unsaved {
         Unsaved {
             unreadable: true,

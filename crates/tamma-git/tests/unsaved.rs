@@ -221,13 +221,13 @@ fn a_change_after_the_decision_stops_the_removal() {
     let seen = ws.unsaved(&rec);
     assert!(seen.is_none());
     *at.lock().unwrap() = Some(rec.worktree_path.clone());
-    let err = ws.remove_seen(&rec.worktree_id, &seen).unwrap_err();
+    let err = ws.remove_seen(&rec.worktree_id, &seen, None).unwrap_err();
     assert!(matches!(err, GitError::ChangedSince), "{err:?}");
     assert!(rec.worktree_path.join(".env").exists());
 
     // Decided again with the file named: it may go.
     let seen = ws.unsaved(&rec);
-    ws.remove_seen(&rec.worktree_id, &seen).unwrap();
+    ws.remove_seen(&rec.worktree_id, &seen, None).unwrap();
     assert!(!rec.worktree_path.exists());
 }
 
@@ -242,7 +242,7 @@ fn a_decided_removal_keeps_the_branch_and_the_checkpoints() {
     write(&rec.worktree_path, "draft.txt", "draft\n");
     let cp = ws.checkpoint_end(&cp.checkpoint_id).unwrap();
     let seen = ws.unsaved(&rec);
-    let out = ws.remove_seen(&rec.worktree_id, &seen).unwrap();
+    let out = ws.remove_seen(&rec.worktree_id, &seen, None).unwrap();
     assert!(!rec.worktree_path.exists());
     assert_eq!(
         out.branch_retained,

@@ -2,8 +2,9 @@
 //!
 //! * A run that is not finished (running, waiting, stopped halfway) keeps its working copy, at
 //!   every level.
-//! * Anything saved nowhere else makes it `worktree.remove.dirty`, and the question names it.
+//! * Anything saved nowhere else makes it `worktree.remove.dirty`, and the answer names it.
 //!   What can't be read counts as unsaved.
+//! * One of another project is refused at every level.
 //! * The branch and the checkpoints always stay.
 //! * It is looked at again right before the removal, with no run able to start: when it changed
 //!   since, nothing is removed and it is rated again.
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
-use tamma_git::{GitError, Unsaved, Workspace, WorktreeRecord};
+use tamma_git::{GitError, RemoveOutcome, Unsaved, Workspace, WorktreeRecord};
 
 use super::git_ops::WorktreeRemoveArgs;
 use super::schema::{coded_error, refused_response, resolve_safe_relative_path, RefusalCode};
@@ -38,6 +39,8 @@ enum Target {
         project: PathBuf,
         path: PathBuf,
     },
+    /// One of another project.
+    OtherProject,
     /// There is nothing to remove.
     Missing(RefusalCode, String),
 }
@@ -51,7 +54,57 @@ enum Owner {
     Unknown,
 }
 
+/// What became of the person's own removal call.
+#[derive(Debug)]
+pub enum PersonRemoval {
+    Removed(RemoveOutcome),
+    /// A run that is not finished uses it: nothing was removed, whoever asks.
+    RunNotFinished,
+    /// Something is only there, or nobody knows whether it is in use: nothing was removed.
+    /// The same call with `force` and `seen` set to [`Unsaved::token`] removes it while it
+    /// still holds exactly this. One that can't be read has no token, so it always stays.
+    Unsaved {
+        unsaved: Unsaved,
+        owner_known: bool,
+    },
+}
+
 impl Workflows {
+    /// The person's own removal of a managed working copy (Tamma Desktop or the command line,
+    /// never an agent or the Orchestrator), by the rules of the tool. `force` counts only with
+    /// `seen`, the token of the answer that named what goes. The branch and the checkpoints
+    /// stay.
+    pub fn worktree_remove_by_person(
+        &self,
+        ws: &Workspace,
+        worktree_id: &str,
+        force: bool,
+        seen: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> tamma_git::Result<PersonRemoval> {
+        let target = Target::Managed(Box::new(ws.get(worktree_id)?));
+        self.with_runs_held(|c| {
+            let Target::Managed(rec) = &target else {
+                return Err(GitError::NotFound(format!("worktree {worktree_id}")));
+            };
+            let owner = self.owner(c, &target);
+            if owner == Owner::ActiveRun {
+                return Ok(PersonRemoval::RunNotFinished);
+            }
+            let unsaved = ws.unsaved(rec);
+            let asks = !unsaved.is_none() || owner == Owner::Unknown;
+            let agreed = force && seen.is_some() && seen == unsaved.token();
+            if asks && !agreed {
+                return Ok(PersonRemoval::Unsaved {
+                    unsaved,
+                    owner_known: owner != Owner::Unknown,
+                });
+            }
+            ws.remove_seen(worktree_id, &unsaved, expected_generation)
+                .map(PersonRemoval::Removed)
+        })
+    }
+
     /// One governed `worktree.remove` call.
     pub(super) fn worktree_remove_call(
         &self,
@@ -93,7 +146,7 @@ impl Workflows {
         };
         if let Some(id) = given(&args.worktree_id) {
             return Ok(match ws.get(&id) {
-                Ok(rec) => Target::Managed(Box::new(rec)),
+                Ok(rec) => self.managed_target(&ws, project_id, rec)?,
                 Err(e) => Target::Missing(RefusalCode::Conflict, e.to_string()),
             });
         }
@@ -109,7 +162,7 @@ impl Workflows {
                 Err((code, reason)) => return Ok(Target::Missing(code, reason)),
             };
         if let Some(rec) = ws.managed_at(&path) {
-            return Ok(Target::Managed(Box::new(rec)));
+            return self.managed_target(&ws, project_id, rec);
         }
         Ok(match ws.is_linked_worktree(&project, &path) {
             Ok(true) => Target::Other { project, path },
@@ -119,6 +172,45 @@ impl Workflows {
             ),
             Err(e) => Target::Missing(RefusalCode::CommandFailed, e.to_string()),
         })
+    }
+
+    fn managed_target(
+        &self,
+        ws: &Workspace,
+        project_id: &str,
+        rec: WorktreeRecord,
+    ) -> Result<Target> {
+        Ok(if self.is_of_project(ws, project_id, &rec)? {
+            Target::Managed(Box::new(rec))
+        } else {
+            Target::OtherProject
+        })
+    }
+
+    /// Whether `rec` is `project_id`'s: its run's, or for a run not stored here, one of a
+    /// repository the project tracks.
+    fn is_of_project(
+        &self,
+        ws: &Workspace,
+        project_id: &str,
+        rec: &WorktreeRecord,
+    ) -> Result<bool> {
+        let of_run = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT project_id FROM workflows WHERE workflow_id = ?1
+                 UNION ALL SELECT project_id FROM dev_runs WHERE run_id = ?1 LIMIT 1",
+                [&rec.workflow_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+        })?;
+        if let Some(of_run) = of_run.filter(|p| !p.is_empty()) {
+            return Ok(of_run == project_id);
+        }
+        Ok(self.project_repos(project_id)?.iter().any(|repo| {
+            ws.list(Some(repo))
+                .is_ok_and(|all| all.iter().any(|r| r.worktree_id == rec.worktree_id))
+        }))
     }
 
     /// Rates the removal by what `target` holds now, and removes it when that is allowed.
@@ -143,26 +235,34 @@ impl Workflows {
             _ => (Unsaved::default(), Owner::FinishedRun),
         };
         let asks = !unsaved.is_none() || owner == Owner::Unknown;
-        let action_id = if asks || owner == Owner::ActiveRun {
+        let refuse = if matches!(target, Target::OtherProject) {
+            Some(ReasonCode::OutsideProject)
+        } else if owner == Owner::ActiveRun {
+            Some(ReasonCode::RunNotFinished)
+        } else {
+            None
+        };
+        let action_id = if asks || refuse.is_some() {
             DIRTY
         } else {
             CLEAN
         };
         let builtin = as_builtin(spec, action_id);
         let (mut req, dial) = self.tool_request(caller.project_id(), &builtin, None)?;
-        if owner == Owner::ActiveRun {
+        if let Some(reason) = refuse {
             req.action.primary = req
                 .action
                 .primary
-                .with_refused(true, Some(DecisionReason::new(ReasonCode::RunNotFinished)));
+                .with_refused(true, Some(DecisionReason::new(reason)));
         }
         let (mut base, decision_id) = match self.govern_tool_call(caller, &builtin, &req, dial)? {
             Governed::Proceed { base, decision_id } => (base, decision_id),
             Governed::Stop(mut answer) => {
                 if answer["status"] == "needs_you" {
-                    // The fixed sentence is what an event may carry; the question names files.
-                    answer["event_message"] = answer["message"].take();
-                    answer["message"] = json!(question(target, &unsaved, owner));
+                    // An event may carry the fixed sentence; the other one names files.
+                    answer["event_message"] =
+                        json!("The working copy stays; only the person can remove it.");
+                    answer["message"] = json!(stays(target, &unsaved, owner));
                 }
                 return Ok(Some(answer));
             }
@@ -224,7 +324,7 @@ impl Workflows {
         let (run, path) = match target {
             Target::Managed(rec) => (rec.workflow_id.as_str(), &rec.worktree_path),
             Target::Other { path, .. } => ("", path),
-            Target::Missing(..) => return Owner::FinishedRun,
+            Target::OtherProject | Target::Missing(..) => return Owner::FinishedRun,
         };
         let path = path.to_string_lossy();
         let read = || -> rusqlite::Result<(Option<bool>, u64, u64)> {
@@ -261,7 +361,7 @@ impl Workflows {
 fn remove(ws: &Workspace, target: &Target, seen: &Unsaved) -> tamma_git::Result<Value> {
     match target {
         Target::Managed(rec) => {
-            let out = ws.remove_seen(&rec.worktree_id, seen)?;
+            let out = ws.remove_seen(&rec.worktree_id, seen, None)?;
             Ok(json!({
                 "worktree_id": out.worktree_id,
                 "removed": true,
@@ -275,18 +375,20 @@ fn remove(ws: &Workspace, target: &Target, seen: &Unsaved) -> tamma_git::Result<
                 "removed": true,
             }))
         }
+        Target::OtherProject => Err(GitError::NotFound("worktree".into())),
         Target::Missing(_, reason) => Err(GitError::NotFound(reason.clone())),
     }
 }
 
-/// What the person is asked: what goes with the working copy, and what stays.
-fn question(target: &Target, unsaved: &Unsaved, owner: Owner) -> String {
+/// Why the working copy stays, what is only there, and where the person removes it. There is no
+/// way to say yes to this in chat, so it asks for none.
+fn stays(target: &Target, unsaved: &Unsaved, owner: Owner) -> String {
     let many = |n: u64, one: &str, more: &str| match n {
         0 => None,
         1 => Some(format!("1 {one}")),
         n => Some(format!("{n} {more}")),
     };
-    let mut lost: Vec<String> = [
+    let mut only_here: Vec<String> = [
         many(
             unsaved.files,
             "file with unsaved changes",
@@ -306,21 +408,24 @@ fn question(target: &Target, unsaved: &Unsaved, owner: Owner) -> String {
     .into_iter()
     .flatten()
     .collect();
+    // Storage removes a working copy only once none of these are left.
+    let first = !only_here.is_empty();
     if !unsaved.ignored.is_empty() {
-        lost.push(format!(
+        only_here.push(format!(
             "what Git ignores there: {}",
             tamma_git::nested::names(&unsaved.ignored)
         ));
     }
-    let mut text = String::from("Remove this working copy?");
+    let mut text = String::from(
+        "This working copy stays. Tamma doesn't remove it at this automation level, and a yes in chat doesn't change that.",
+    );
     if unsaved.unreadable {
         text.push_str(" Tamma can't read it, so it can't say what would be lost.");
     }
-    if !lost.is_empty() {
-        text.push_str(&format!(" This would be lost: {}.", lost.join("; ")));
+    if !only_here.is_empty() {
+        text.push_str(&format!(" Only there: {}.", only_here.join("; ")));
     }
-    let kept = unsaved.commits.saturating_sub(unsaved.loose_commits);
-    match kept {
+    match unsaved.commits.saturating_sub(unsaved.loose_commits) {
         0 => {}
         1 => text.push_str(" 1 commit is only on its own branch."),
         n => text.push_str(&format!(" {n} commits are only on its own branch.")),
@@ -328,9 +433,17 @@ fn question(target: &Target, unsaved: &Unsaved, owner: Owner) -> String {
     if owner == Owner::Unknown {
         text.push_str(" Tamma can't tell whether something still uses it.");
     }
-    text.push_str(match target {
-        Target::Managed(_) => " Its branch and its checkpoints stay.",
-        _ => " Its branch stays.",
+    text.push_str(match (target, owner) {
+        (Target::Managed(_), Owner::FinishedRun) if unsaved.unreadable => {
+            " Look at its folder before you remove anything."
+        }
+        (Target::Managed(_), Owner::FinishedRun) if first => {
+            " Save or delete that first; then you can remove it in Settings → Storage → Worktrees. Its branch and its checkpoints stay."
+        }
+        (Target::Managed(_), Owner::FinishedRun) => {
+            " You can remove it in Settings → Storage → Worktrees. Its branch and its checkpoints stay."
+        }
+        _ => " You can remove it yourself with `git worktree remove`. Its branch stays.",
     });
     text
 }

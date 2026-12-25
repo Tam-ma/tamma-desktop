@@ -41,6 +41,10 @@ fn opened((h, repo): (Harness, PathBuf)) -> Fx {
 impl Fx {
     /// A run's working copy; the run is stored with `status` (`None`: not stored).
     fn copy(&self, run: &str, status: Option<&str>) -> WorktreeRecord {
+        self.copy_of("proj", run, status)
+    }
+
+    fn copy_of(&self, project: &str, run: &str, status: Option<&str>) -> WorktreeRecord {
         if let Some(status) = status {
             let db =
                 rusqlite::Connection::open(self.h.config().dir.join("workflows.sqlite")).unwrap();
@@ -48,9 +52,9 @@ impl Fx {
                 "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
                     project_id, correlation_id, status, stage_index, generation, dry_run, params,
                     graph, accepted, outputs, created_at, updated_at)
-                 VALUES (?1, 'adl.plan', 1, 'I-1', 'proj', ?1, ?2, 0, 0, 0, '{}', '[]', '{}',
+                 VALUES (?1, 'adl.plan', 1, 'I-1', ?3, ?1, ?2, 0, 0, 0, '{}', '[]', '{}',
                     '{}', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')",
-                [run, status],
+                [run, status, project],
             )
             .unwrap();
         }
@@ -111,12 +115,14 @@ fn commit(at: &Path) {
     git(at, &["commit", "-q", "--no-verify", "-m", "work"]);
 }
 
-/// The answer is a question that says `named`, and nothing went.
-fn assert_asks(answer: &Value, at: &Path, named: &str) {
+/// The answer says `named` and where the person removes it, asks for no yes, and nothing went.
+fn assert_stays(answer: &Value, at: &Path, named: &str) {
     assert_eq!(answer["status"], "needs_you", "{answer}");
     assert_eq!(answer["action_id"], "worktree.remove.dirty", "{answer}");
-    let question = answer["message"].as_str().unwrap();
-    assert!(question.contains(named), "{question}");
+    let text = answer["message"].as_str().unwrap();
+    assert!(text.contains(named), "{text}");
+    assert!(text.contains("This working copy stays."), "{text}");
+    assert!(!text.contains("your OK") && !text.contains('?'), "{text}");
     assert!(at.exists(), "nothing was removed");
 }
 
@@ -141,7 +147,7 @@ fn force_with_changed_files_asks() {
     let fx = fixture();
     let rec = fx.copy("wf-done", Some("completed"));
     std::fs::write(rec.worktree_path.join("README.md"), "changed\n").unwrap();
-    assert_asks(
+    assert_stays(
         &fx.forced(&rec),
         &rec.worktree_path,
         "1 file with unsaved changes",
@@ -155,7 +161,7 @@ fn force_with_new_files_asks() {
     for name in ["a.txt", "b.txt"] {
         std::fs::write(rec.worktree_path.join(name), "new\n").unwrap();
     }
-    assert_asks(
+    assert_stays(
         &fx.forced(&rec),
         &rec.worktree_path,
         "2 files with unsaved changes",
@@ -168,7 +174,7 @@ fn commits_on_no_other_branch_ask() {
     let rec = fx.copy("wf-done", Some("completed"));
     commit(&rec.worktree_path);
     for force in [false, true] {
-        assert_asks(
+        assert_stays(
             &fx.tamma(json!({"worktree_id": rec.worktree_id, "force": force})),
             &rec.worktree_path,
             "1 commit is only on its own branch",
@@ -177,12 +183,12 @@ fn commits_on_no_other_branch_ask() {
 }
 
 #[test]
-fn a_local_settings_file_is_named_in_the_question() {
+fn a_local_settings_file_is_named_in_the_answer() {
     let fx = fixture();
     let rec = fx.copy("wf-done", Some("completed"));
     std::fs::write(rec.worktree_path.join(".env"), "KEY=\n").unwrap();
     let answer = fx.tamma(json!({"worktree_id": rec.worktree_id}));
-    assert_asks(&answer, &rec.worktree_path, "\".env\"");
+    assert_stays(&answer, &rec.worktree_path, "\".env\"");
     // The part an event may carry names no file.
     assert!(!answer["event_message"].as_str().unwrap().contains(".env"));
 }
@@ -242,7 +248,7 @@ fn a_run_ended_by_quitting_asks_for_its_unsaved_work() {
     commit(&rec.worktree_path);
     std::fs::write(rec.worktree_path.join("half.txt"), "more\n").unwrap();
     let answer = fx.forced(&rec);
-    assert_asks(&answer, &rec.worktree_path, "1 file with unsaved changes");
+    assert_stays(&answer, &rec.worktree_path, "1 file with unsaved changes");
 }
 
 #[test]
@@ -250,14 +256,75 @@ fn a_copy_that_cannot_be_read_asks() {
     let fx = fixture();
     let rec = fx.copy("wf-done", Some("completed"));
     std::fs::write(rec.worktree_path.join(".git"), "gitdir: /nowhere\n").unwrap();
-    assert_asks(&fx.forced(&rec), &rec.worktree_path, "can't read it");
+    assert_stays(&fx.forced(&rec), &rec.worktree_path, "can't read it");
 }
 
 #[test]
 fn a_copy_of_a_run_tamma_does_not_know_asks() {
     let fx = fixture();
     let rec = fx.copy("wf-unknown", None);
-    assert_asks(&fx.forced(&rec), &rec.worktree_path, "can't tell");
+    assert_stays(&fx.forced(&rec), &rec.worktree_path, "can't tell");
+}
+
+/// Storage removes a working copy once no changed file is left; it doesn't list others.
+#[test]
+fn the_answer_says_where_the_person_removes_it() {
+    let fx = fixture();
+    let rec = fx.copy("wf-done", Some("completed"));
+    let says = |answer: &Value, what: &str| {
+        let text = answer["message"].as_str().unwrap();
+        assert!(text.contains(what), "{text}");
+    };
+    commit(&rec.worktree_path);
+    says(
+        &fx.forced(&rec),
+        " You can remove it in Settings → Storage → Worktrees.",
+    );
+    std::fs::write(rec.worktree_path.join("draft.txt"), "draft\n").unwrap();
+    says(
+        &fx.forced(&rec),
+        "Save or delete that first; then you can remove it in Settings → Storage → Worktrees.",
+    );
+    fx.own_copy();
+    says(
+        &fx.tamma(json!({"path": "copies/mine"})),
+        "with `git worktree remove`",
+    );
+}
+
+#[test]
+fn a_copy_of_another_project_is_refused_at_every_level() {
+    let fx = fixture();
+    let of_run = fx.copy_of("other", "wf-other", Some("completed"));
+    // A run nobody stored, in a repository this project does not track.
+    let elsewhere = fx.h.base.join("elsewhere");
+    git(&fx.h.base, &["clone", "-q", "repo", "elsewhere"]);
+    let unknown =
+        fx.h.workspace
+            .as_ref()
+            .unwrap()
+            .create(&tamma_git::CreateRequest {
+                repo_path: elsewhere,
+                workflow_id: "wf-elsewhere".into(),
+                base_ref: "main".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+    fx.wf
+        .governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    for rec in [of_run, unknown] {
+        let args = json!({"worktree_id": rec.worktree_id, "force": true});
+        for answer in [fx.tamma(args.clone()), fx.person_agrees(args)] {
+            assert_eq!(answer["status"], "denied", "{answer}");
+            assert!(answer["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("outside-project"));
+        }
+        assert!(rec.worktree_path.exists());
+    }
 }
 
 #[test]
@@ -268,8 +335,8 @@ fn by_path_it_is_rated_the_same_way() {
     std::fs::write(at.join(".env"), "KEY=\n").unwrap();
     let args = json!({"path": "copies/mine", "force": true});
     let answer = fx.tamma(args.clone());
-    assert_asks(&answer, &at, "1 file with unsaved changes");
-    assert_asks(&answer, &at, "\".env\"");
+    assert_stays(&answer, &at, "1 file with unsaved changes");
+    assert_stays(&answer, &at, "\".env\"");
 
     let answer = fx.person_agrees(args);
     assert_eq!(answer["status"], "completed", "{answer}");
@@ -305,9 +372,9 @@ fn a_missing_copy_is_no_question() {
     assert_eq!(answer["status"], "refused", "{answer}");
 }
 
-/// The question reaches the chat with its names; the event keeps to the fixed sentence.
+/// The answer reaches the chat with its names; the event keeps to the fixed sentence.
 #[test]
-fn the_question_names_files_in_the_chat_but_not_in_the_event() {
+fn the_answer_names_files_in_the_chat_but_not_in_the_event() {
     let fx = fixture();
     let rec = fx.copy("wf-done", Some("completed"));
     std::fs::write(rec.worktree_path.join(".env"), "KEY=\n").unwrap();
@@ -356,12 +423,12 @@ fn a_change_between_rating_and_removal_is_rated_again() {
     let rec = fx.copy("wf-one", Some("completed"));
     *at.lock().unwrap() = Some(rec.worktree_path.clone());
     let answer = fx.tamma(args(&rec));
-    assert_asks(&answer, &rec.worktree_path, "1 file with unsaved changes");
+    assert_stays(&answer, &rec.worktree_path, "1 file with unsaved changes");
 
     // The person's yes was to a working copy without that file.
     let rec = fx.copy("wf-two", Some("completed"));
     *at.lock().unwrap() = Some(rec.worktree_path.clone());
     let answer = fx.person_agrees(args(&rec));
-    assert_asks(&answer, &rec.worktree_path, "1 file with unsaved changes");
+    assert_stays(&answer, &rec.worktree_path, "1 file with unsaved changes");
     assert!(rec.worktree_path.join("late.txt").exists());
 }

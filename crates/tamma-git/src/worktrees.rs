@@ -1168,10 +1168,15 @@ impl Workspace {
     /// Removes only a checkout, decided on `seen`: the run branch and every checkpoint are kept.
     /// It is looked at again right before, under the repository's lock: when it holds something
     /// else by now, nothing is removed ([`GitError::ChangedSince`]).
-    pub fn remove_seen(&self, worktree_id: &str, seen: &Unsaved) -> Result<RemoveOutcome> {
+    pub fn remove_seen(
+        &self,
+        worktree_id: &str,
+        seen: &Unsaved,
+        expected_generation: Option<u64>,
+    ) -> Result<RemoveOutcome> {
         let opts = RemoveOptions {
             force: !seen.is_none(),
-            expected_generation: None,
+            expected_generation,
         };
         let keep = Keep {
             branch: true,

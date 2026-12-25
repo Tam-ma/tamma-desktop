@@ -69,6 +69,125 @@ async fn event_types(c: &mut Client) -> Vec<String> {
         .collect()
 }
 
+/// The person's own call follows the tool's rules: a run that is not finished keeps its working
+/// copy, and `force` takes unsaved work only after an answer that named it.
+#[tokio::test]
+async fn worktree_remove_names_unsaved_work_before_it_goes() {
+    let home = Home::new();
+    let (_r, repo) = repo();
+    std::fs::write(repo.join(".git/info/exclude"), ".env*\n").unwrap();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let created = c
+        .call(
+            "worktree.create",
+            json!({"repo_path": repo, "workflow_id": "wf-1", "base_ref": "main"}),
+        )
+        .await
+        .unwrap();
+    let wt = &created["worktree"];
+    let id = wt["worktree_id"].as_str().unwrap().to_owned();
+    let branch = wt["branch"].as_str().unwrap().to_owned();
+    let path = PathBuf::from(wt["worktree_path"].as_str().unwrap());
+    std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+    std::fs::write(path.join(".env"), "KEY=\n").unwrap();
+
+    let set = |status: &str| {
+        let db = home.root.path().join("workflows/workflows.sqlite");
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 VALUES ('wf-1', 'adl.plan', 1, 'I-1', 'proj', 'c-1', ?1, 0, 0, 0, '{}', '[]',
+                    '{}', '{}', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')
+                 ON CONFLICT (workflow_id) DO UPDATE SET status = excluded.status",
+                [status],
+            )
+            .unwrap();
+    };
+    async fn refused(c: &mut Client, params: Value) -> Value {
+        let err = c.call("worktree.remove", params).await.unwrap_err();
+        assert_eq!(code(&err), Some(ErrorCode::Conflict));
+        err.rpc().unwrap().data.clone().unwrap()
+    }
+
+    for status in ["waiting", "failed"] {
+        set(status);
+        let data = refused(&mut c, json!({"worktree_id": id, "force": true})).await;
+        assert_eq!(data["code"], "WORKTREE.RUN_NOT_FINISHED", "{status}");
+    }
+    set("completed");
+    let data = refused(&mut c, json!({"worktree_id": id, "force": true})).await;
+    assert_eq!(data["code"], "WORKTREE.UNSAVED");
+    assert_eq!(
+        (&data["files"], &data["ignored"]),
+        (&json!(1), &json!([".env"]))
+    );
+
+    // Something new since: that answer no longer counts.
+    std::fs::write(path.join(".env.local"), "KEY=\n").unwrap();
+    let again = json!({"worktree_id": id, "force": true, "seen": data["token"]});
+    let data = refused(&mut c, again).await;
+    assert_eq!(data["ignored"], json!([".env", ".env.local"]));
+    assert!(path.join("draft.txt").exists());
+
+    // Seen, but without `force`.
+    let seen = data["token"].clone();
+    refused(&mut c, json!({"worktree_id": id, "seen": seen})).await;
+    c.call(
+        "worktree.remove",
+        json!({"worktree_id": id, "force": true, "seen": seen}),
+    )
+    .await
+    .unwrap();
+    assert!(!path.exists());
+    git(&repo, &["rev-parse", "--verify", &branch]);
+
+    // No event names a file.
+    let page = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 128}))
+        .await
+        .unwrap();
+    assert!(!page.to_string().contains(".env"));
+}
+
+/// What can't be read can't be named, so nothing makes the call remove it.
+#[tokio::test]
+async fn worktree_remove_keeps_a_copy_it_cannot_read() {
+    let home = Home::new();
+    let (_r, repo) = repo();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let created = c
+        .call(
+            "worktree.create",
+            json!({"repo_path": repo, "workflow_id": "wf-1", "base_ref": "main"}),
+        )
+        .await
+        .unwrap();
+    let id = &created["worktree"]["worktree_id"];
+    let path = PathBuf::from(created["worktree"]["worktree_path"].as_str().unwrap());
+    std::fs::write(path.join("draft.txt"), "draft\n").unwrap();
+    std::fs::write(path.join(".git"), "gitdir: /nowhere\n").unwrap();
+    for seen in [Value::Null, json!(""), json!("unreadable")] {
+        let err = c
+            .call(
+                "worktree.remove",
+                json!({"worktree_id": id, "force": true, "seen": seen}),
+            )
+            .await
+            .unwrap_err();
+        let data = err.rpc().unwrap().data.clone().unwrap();
+        assert_eq!(
+            (&data["unreadable"], &data["token"]),
+            (&json!(true), &Value::Null)
+        );
+        assert!(path.join("draft.txt").exists());
+    }
+}
+
 #[tokio::test]
 async fn worktree_rpc_lifecycle() {
     let home = Home::new();
@@ -215,10 +334,19 @@ async fn worktree_rpc_lifecycle() {
     let report = c.call("worktree.reconcile", json!({})).await.unwrap();
     assert!(report["report"]["promoted"].as_array().unwrap().is_empty());
 
+    // No run by that id is stored, so nobody knows whether it is in use: the first call only
+    // says so.
+    let refused = c
+        .call("worktree.remove", json!({"worktree_id": id}))
+        .await
+        .unwrap_err();
+    let data = refused.rpc().unwrap().data.clone().unwrap();
+    assert_eq!(data["code"], "WORKTREE.UNSAVED");
+    assert_eq!(data["owner_known"], false);
     let removed = c
         .call(
             "worktree.remove",
-            json!({"worktree_id": id, "expected_generation": 2}),
+            json!({"worktree_id": id, "force": true, "seen": data["token"], "expected_generation": 2}),
         )
         .await
         .unwrap();

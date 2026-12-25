@@ -1147,6 +1147,7 @@ export const ar: Record<MessageKey, string> = {
   "chat.notStarted.notCalled": "طلبت عملًا، لكن Tamma لم يرسل طلب البدء. لم يتغيّر شيء، ولا شيء ينتظر موافقتك. أُبلغ Tamma بذلك.",
   "chat.start.ready": "جاهز للبدء",
   "chat.start.superseded": "استُبدل بطلب أحدث",
+  "chat.tool.copyStays": "أُبقيت نسخة العمل",
   "chat.tool.needsOk": "ينتظر موافقتك",
   "chat.start.approve": "وافق وابدأ",
   "chat.start.dismiss": "تجاهل",

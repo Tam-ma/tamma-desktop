@@ -26,6 +26,8 @@ use crate::error::{Result, WorkflowError};
 use crate::service::Workflows;
 use crate::tools::{BuiltinTool, Governed, ToolCaller};
 
+pub use worktree_remove::PersonRemoval;
+
 pub use schema::{
     coded_error, existing_tool_schema, OrchToolSpec, PageRequest, RefusalCode, ToolGroup,
     ALL_REFUSAL_CODES, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT,
@@ -101,7 +103,7 @@ pub const ORCH_TOOLS: &[OrchToolSpec] = &[
         read_only: false,
         paginated: false,
         step: "Remove Git worktree",
-        description: "Remove a managed or project-relative Git worktree. Its branch and checkpoints stay. Asks when it holds unsaved work; refused while a run still uses it.",
+        description: "Remove a managed or project-relative Git worktree. Its branch and checkpoints stay. It stays when it holds unsaved work and the automation level doesn't allow removing that; the answer says what is there and where the person removes it. Refused while a run still uses it.",
         schema: git_ops::worktree_remove_schema,
     },
     OrchToolSpec {
