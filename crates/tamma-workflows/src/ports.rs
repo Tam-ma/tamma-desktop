@@ -3176,6 +3176,10 @@ pub struct ChatRequest {
     /// is a member's own, so it may not be answered by someone else.
     #[serde(default)]
     pub strict_pin: bool,
+    /// The turn only answers its prompt: it runs in a private folder of its own
+    /// ([`tamma_providers::hub::TurnSpec::private_folder`]). Used only with no `cwd`.
+    #[serde(default)]
+    pub private_folder: bool,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -3393,6 +3397,7 @@ impl HubChat {
         spec.model = self.pin_for(req, &spec.workflow_id);
         spec.options = req.options.clone();
         spec.strict_pin = req.strict_pin;
+        spec.private_folder = req.private_folder;
         // The chat moves on its own to the next ranked account that has usage left, and the
         // reply opens with why ("… is out until …; continuing on …"); with none left it stops
         // with the reason. It never stops to offer a switch.
@@ -3561,6 +3566,7 @@ impl ChatJudge {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
         let reply = self.chat.reply(&req);
         // One turn on a key of its own: the hub keeps nothing for the key once it ends.
@@ -3847,6 +3853,7 @@ mod tests {
             }),
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
         let reply = chat.reply(&req).unwrap();
         assert_eq!(reply.models.resolved.as_deref(), Some("pinned"));

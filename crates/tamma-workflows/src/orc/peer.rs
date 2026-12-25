@@ -1529,6 +1529,7 @@ impl Workflows {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
         let chat_reply = self.cfg.ports.chat.reply(&req);
         self.cfg.ports.chat.forget_turn(&req);

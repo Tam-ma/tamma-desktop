@@ -1215,6 +1215,13 @@ async fn close_act_sink(act_sink: Option<tamma_core::act_own::SinkGuard>) {
 async fn open_sandbox(
     config: &DaemonConfig,
 ) -> Option<Arc<tamma_providers::sandbox::CommandSandbox>> {
+    // Folders turns that name none were given (`own_turn_folder`) and left when Tamma last
+    // stopped mid-turn. Here, under the single-instance lock and before the hub opens, no turn
+    // can hold one.
+    let root = config.state_root.path().to_path_buf();
+    let _ =
+        tokio::task::spawn_blocking(move || tamma_providers::hub::sweep_own_turn_folders(&root))
+            .await;
     let (Some(probe), Some(home)) = (config.sandbox_probe.clone(), config.sandbox_home.clone())
     else {
         return None;
@@ -2421,6 +2428,29 @@ mod tests {
     mod flow_triggers;
     mod prompt_wait;
     mod watchdog;
+
+    /// A daemon that stopped mid-turn left a turn's private folder: the next one clears it at
+    /// startup (`open_sandbox`), before any turn can run, and leaves everything else there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_clears_folders_turns_left_behind() {
+        let dir = tempfile::Builder::new().prefix("dl").tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let folders = root.path().join("turn-scratch");
+        let left = folders.join(format!("turn-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(left.join("nested")).unwrap();
+        std::fs::write(left.join("nested").join("file"), b"x").unwrap();
+        let other = folders.join("keep-me");
+        std::fs::create_dir_all(&other).unwrap();
+        let mut config = DaemonConfig::new(root);
+        config.schedule_tick = None;
+        let daemon = crate::start(config).await.unwrap();
+        assert!(
+            !left.exists(),
+            "the leftover turn folder is cleared at startup"
+        );
+        assert!(other.is_dir(), "only turn folders are touched");
+        daemon.shutdown().await;
+    }
 
     /// `tammad store-smoke` runs the shipped binary with [`DaemonConfig::hermetic`]: none of
     /// the keychain's vaults is chosen, and the start-up keychain check has no Tamma entries to

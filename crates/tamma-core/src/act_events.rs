@@ -73,7 +73,8 @@ pub const STORAGE_CLEARED: &str = "ACT.STORAGE.CLEARED";
 /// Tamma wrote one of its own state files (its provider accounts and rankings, ...) in full,
 /// all or nothing: which file, how many bytes, and whether it was written.
 pub const STATE_WRITTEN: &str = "ACT.STATE.WRITTEN";
-/// Tamma removed one of its own state files: which file, and whether it is gone.
+/// Tamma removed one of its own state files: which file, and whether it is gone. A sweep of
+/// many of its own folders at once is one event with the counts.
 pub const STATE_REMOVED: &str = "ACT.STATE.REMOVED";
 /// Tamma itself asked a web host for something: the host, what for, and how it ended.
 pub const WEB_REQUESTED: &str = "ACT.WEB.REQUESTED";
@@ -1361,7 +1362,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
         STORAGE_CLEARED => &["op", "path", "category", "bytes", "files", "status"],
         STATE_WRITTEN => &["file", "path", "bytes", "status", "actor", "coalesced"],
-        STATE_REMOVED => &["path", "status", "actor", "coalesced"],
+        STATE_REMOVED => &["path", "status", "removed", "kept", "actor", "coalesced"],
         WEB_REQUESTED => &[
             "host",
             "purpose",
