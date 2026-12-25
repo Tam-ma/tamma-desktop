@@ -331,14 +331,16 @@ describe("runBridge", () => {
     });
     const s = session(sdk);
     s.lines.push(startFrame({ allowedTools: ["Read"], maxTurns: 3 }));
-    // Only the allowlisted tool reaches the driver as an approval request.
+    // Tamma hears of every call and refuses one outside the list itself: a refusal it does not
+    // know of looks like a call that never asked.
     const req = await s.waitFor("approval_request");
-    expect(req.toolName).toBe("Read");
-    s.lines.push('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once"}');
+    expect(req.toolName).toBe("Bash");
+    s.lines.push('{"type":"approval","requestId":"a1","behavior":"deny","message":"not in the list"}');
+    s.lines.push('{"type":"approval","requestId":"a2","behavior":"allow","scope":"once"}');
     expect(await s.done).toBe(0);
-    expect(s.out.filter((f) => f.type === "approval_request")).toHaveLength(1);
+    expect(s.out.filter((f) => f.type === "approval_request").map((f) => f.toolName)).toEqual(["Bash", "Read"]);
     expect(decisions).toEqual([
-      { behavior: "deny", message: "the tool is not in this turn's allowlist" },
+      { behavior: "deny", message: "not in the list" },
       { behavior: "allow", updatedInput: { file: "a" } },
     ]);
     expect(calls[0]?.options).toMatchObject({

@@ -6933,6 +6933,7 @@ impl ProviderHub {
             (inst, quiet)
         };
         let account = inst.instance_id.to_string();
+        self.person_checks(&account)?;
         if quiet {
             let v = self.probe_with(&account, true)?;
             // The read turned out to be unsupported: fall through to the next way to check.
@@ -7215,6 +7216,34 @@ impl ProviderHub {
         self.probe_with(id, false)
     }
 
+    /// [`Self::probe`] the person asked for: an account set aside for its approvals is tried
+    /// again on the next turn, which sets it aside again if nothing changed.
+    pub fn probe_for_person(&self, id: &str) -> Result<Value, HubError> {
+        self.person_checks(id)?;
+        self.probe(id)
+    }
+
+    fn person_checks(&self, id: &str) -> Result<(), HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let usage = inner.state.usage_mut(&inst);
+        if !usage
+            .cannot_run
+            .as_deref()
+            .is_some_and(crate::driver::is_approvals_refusal)
+        {
+            return Ok(());
+        }
+        usage.set_cannot_run(None, now);
+        let event = inner
+            .state
+            .account_event(ev::QUOTA_UPDATED, &inst, now, json!({}));
+        drop(inner);
+        self.emit(vec![event]);
+        Ok(())
+    }
+
     /// [`Self::probe`]; `fresh` (Try again) skips any reading the tool cached.
     fn probe_with(&self, id: &str, fresh: bool) -> Result<Value, HubError> {
         let (inst, ctx) = {
@@ -7247,6 +7276,7 @@ impl ProviderHub {
             }
             snap
         });
+        let tool = driver.installed_tool(&ctx);
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;
@@ -7270,15 +7300,13 @@ impl ProviderHub {
         let mut reset = None;
         // The probe got as far as the tool (whatever it answered): the account can run again,
         // e.g. after agy was downgraded. A refusal records its reason below.
-        // An unsupported check never ran the tool, so it says nothing either way. A billing
-        // refusal stays: a usage read can work while the tool still refuses every turn.
+        // An unsupported check never ran the tool, so it says nothing either way. Some refusals
+        // stay: a usage read can work while the tool still refuses every turn.
         if !matches!(&result, Err(e) if matches!(e.kind, ErrorKind::CannotRun | ErrorKind::Unsupported))
             && !inner
                 .state
-                .usage
-                .get(&current.instance_id.fold_key())
-                .and_then(|u| u.cannot_run.as_deref())
-                .is_some_and(crate::driver::is_billing_refusal)
+                .usage_mut(&current)
+                .stays_set_aside(tool.as_deref())
         {
             inner.state.usage_mut(&current).cannot_run = None;
         }
@@ -7315,16 +7343,8 @@ impl ProviderHub {
                     usage.probe_unsupported();
                 }
                 ErrorKind::CannotRun => {
-                    let usage = inner.state.usage_mut(&current);
-                    usage.last_checked_ms = Some(now);
-                    usage.set_cannot_run(
-                        Some(
-                            e.code
-                                .map_or("cannot_run", crate::driver::ReasonCode::as_str)
-                                .to_owned(),
-                        ),
-                        now,
-                    );
+                    inner.state.usage_mut(&current).last_checked_ms = Some(now);
+                    self.set_aside(inner, &current, &e, now);
                 }
                 ErrorKind::AuthExpired => {
                     inner.seen_signed_in.remove(&current.instance_id.fold_key());
@@ -10172,7 +10192,10 @@ impl ProviderHub {
                     // A read-only review hands over even when its outcome is unknown (the
                     // session ended without a result): it had nothing to apply. Never an
                     // attempt that may have changed something outside the worktree.
-                    let read_only_review = is_read_only_review(&spec, exec);
+                    // A review whose tool acted without asking is not known to be read-only.
+                    let read_only_review = is_read_only_review(&spec, exec)
+                        && !(err.code == Some(crate::driver::ReasonCode::ClaudeCodeDidNotAsk)
+                            && err.outcome_uncertain);
                     let hands_over = tool_activity
                         && !reached_outside
                         && (read_only_review
@@ -10928,8 +10951,10 @@ impl ProviderHub {
             // Never resubmit a possibly-applied effect elsewhere before reconciliation; the
             // account that said it is out is still marked out. A read-only review has no
             // effect to apply, so it goes on to the next reviewer below.
-            if err.kind == ErrorKind::QuotaExhausted {
-                record_quota_error(inner, &inst, err, now);
+            match err.kind {
+                ErrorKind::QuotaExhausted => record_quota_error(inner, &inst, err, now),
+                ErrorKind::CannotRun => self.set_aside(inner, &inst, err, now),
+                _ => {}
             }
             false
         } else {
@@ -10963,14 +10988,7 @@ impl ProviderHub {
                 }
                 // Set aside (not signed out): the next account takes the work.
                 ErrorKind::CannotRun => {
-                    inner.state.usage_mut(&inst).set_cannot_run(
-                        Some(
-                            err.code
-                                .map_or("cannot_run", crate::driver::ReasonCode::as_str)
-                                .to_owned(),
-                        ),
-                        now,
-                    );
+                    self.set_aside(inner, &inst, err, now);
                     true
                 }
                 // Only this turn moves on: the account itself is fine, and in another project
@@ -12025,7 +12043,23 @@ impl ProviderHub {
                 == Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE)
     }
 
-    fn note_cannot_run(&self, observed: &ProviderInstance, code: Option<&str>) {
+    fn installed_tool(&self, inst: &ProviderInstance) -> Option<String> {
+        let ctx = self.context_without_secrets(inst).ok()?;
+        self.factory.driver(inst).installed_tool(&ctx)
+    }
+
+    /// Set aside for what its tool answered, with the program that was installed then.
+    fn set_aside(&self, inner: &mut Inner, inst: &ProviderInstance, err: &ProviderError, now: i64) {
+        let tool = self.installed_tool(inst);
+        let code = err
+            .code
+            .map_or("cannot_run", crate::driver::ReasonCode::as_str);
+        let usage = inner.state.usage_mut(inst);
+        usage.set_cannot_run(Some(code.to_owned()), now);
+        usage.cannot_run_tool = tool;
+    }
+
+    fn note_cannot_run(&self, observed: &ProviderInstance, code: Option<&str>, tool: Option<&str>) {
         let now = self.now();
         let mut inner = self.lock();
         let Ok(current) = inner.state.registry.live(observed.instance_id.as_str()) else {
@@ -12037,15 +12071,9 @@ impl ProviderHub {
         let current = current.clone();
         let usage = inner.state.usage_mut(&current);
         let code = code.map(str::to_owned);
-        // A setup check that finds the tool installed says nothing about the account's own
-        // billing: a refusal from its last turn stays until it signs in again.
-        if usage.cannot_run == code
-            || (code.is_none()
-                && usage
-                    .cannot_run
-                    .as_deref()
-                    .is_some_and(crate::driver::is_billing_refusal))
-        {
+        // A setup check that finds the tool installed says nothing about what a turn on it is
+        // refused for.
+        if usage.cannot_run == code || (code.is_none() && usage.stays_set_aside(tool)) {
             return;
         }
         usage.set_cannot_run(code, now);
@@ -12058,7 +12086,8 @@ impl ProviderHub {
 
     /// The person pressed Continue or "check again": every account its own tool refused for
     /// billing ([`crate::driver::is_billing_refusal`]) is tried again on the next turn (they
-    /// may have paid). A new refusal sets it aside again. Returns the accounts lifted.
+    /// may have paid), and so is one whose tool was replaced since. A new refusal sets it
+    /// aside again. Returns the accounts lifted.
     pub fn recheck_refused_accounts(&self) -> Vec<String> {
         let now = self.now();
         let mut inner = self.lock();
@@ -12068,12 +12097,14 @@ impl ProviderHub {
             .list(false)
             .into_iter()
             .filter(|inst| {
-                inner
-                    .state
-                    .usage
-                    .get(&inst.instance_id.fold_key())
-                    .and_then(|u| u.cannot_run.as_deref())
-                    .is_some_and(crate::driver::is_billing_refusal)
+                let Some(usage) = inner.state.usage.get(&inst.instance_id.fold_key()) else {
+                    return false;
+                };
+                usage.cannot_run.as_deref().is_some_and(|code| {
+                    crate::driver::is_billing_refusal(code)
+                        || (crate::driver::is_approvals_refusal(code)
+                            && !usage.stays_set_aside(self.installed_tool(inst).as_deref()))
+                })
             })
             .cloned()
             .collect();
@@ -12254,6 +12285,7 @@ impl ProviderHub {
                     self.note_cannot_run(
                         &inst,
                         result.auth_reason.as_deref().filter(|_| cannot_run),
+                        self.factory.driver(&inst).installed_tool(&ctx).as_deref(),
                     );
                     self.observe_cli_auth(&inst, result.auth_state)?;
                 }
@@ -13919,6 +13951,53 @@ mod own_sign_in_tests {
             assert_eq!(status["auth_reason"], SIGN_IN_UNCONFIRMED_CODE);
             assert_eq!(state(), InstanceState::AuthRequired);
         }
+    }
+
+    /// Finding Claude Code installed does not lift a refusal of a turn on it; another
+    /// installed version does.
+    #[cfg(unix)]
+    #[test]
+    fn detection_lifts_no_refusal_of_the_same_claude_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let claude = temp.path().join("claude");
+        let install = |version: &str| {
+            let script = format!("#!/bin/sh\necho '{version}'\n");
+            tamma_core::spawn_retry::write_executable(&claude, script).unwrap();
+        };
+        install("2.1.300 (Claude Code)");
+        let mut config = HubConfig::new(temp.path().join("state"));
+        config.ambient =
+            AmbientEnv::Fixed(vec![("HOME".into(), temp.path().display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "work", "driver": "claude", "config": {"binary": claude}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        {
+            let mut inner = hub.lock();
+            let inst = inner.state.registry.live("work").unwrap().clone();
+            let refusal = ProviderError::refused(crate::driver::ReasonCode::ClaudeCodeManaged, "x");
+            hub.set_aside(&mut inner, &inst, &refusal, 1);
+        }
+        let set_aside = || {
+            hub.detect(serde_json::from_value(json!({"instance_id": "work"})).unwrap())
+                .unwrap();
+            hub.lock().state.usage["work"].cannot_run.is_some()
+        };
+        assert!(set_aside());
+        assert!(set_aside());
+        install("2.1.301 (Claude Code), newer");
+        assert!(!set_aside());
     }
 
     /// Instructions or skills that lead to sign-ins are left out, and the setup check says so.

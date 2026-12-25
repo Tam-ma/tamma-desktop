@@ -724,3 +724,29 @@ fn a_scheduled_switch_with_no_context_injects_nothing() {
         requests[0].handoff.as_ref().map(|h| h.render())
     );
 }
+
+/// A turn whose tool may have acted outside the project unasked goes to the person, whether it
+/// worked or reviewed; and its account gets no more work.
+#[test]
+fn an_unasked_call_that_may_have_left_the_project_waits_for_the_person() {
+    for role in ["developer", "reviewer"] {
+        let rig = Rig::new("claude");
+        let (_dir, root) = checkout();
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let steps = calls(Progress::Reads, &root);
+        a_stops_after(&rig, &exec, &root, steps, did_not_ask().uncertain());
+        let turn = |wf: &str| {
+            let mut turn: TurnSpec = spec(json!({
+                "workflow_id": wf, "project_id": "project", "role": role, "input": "Go on.",
+            }));
+            turn.cwd = Some(root.clone());
+            turn
+        };
+        let r = rig.hub.run_turn_streaming(turn("wf"), &exec).unwrap();
+        assert_eq!(r["status"], "failed", "{role}: {r}");
+        assert_eq!(r["reconcile_required"], true, "{role}: {r}");
+        assert_eq!(rig.turns("b"), 0, "{role}");
+        let r = rig.hub.run_turn_streaming(turn("wf-2"), &exec).unwrap();
+        assert_eq!(r["selected"]["instance_id"], "b", "{role}: {r}");
+    }
+}

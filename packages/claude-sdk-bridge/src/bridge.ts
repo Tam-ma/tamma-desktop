@@ -171,14 +171,9 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     for (const id of [...pending.keys()]) settle(id, { behavior: "deny", message });
   };
 
-  const allowlist = start.allowedTools;
   const canUseTool: CanUseTool = (toolName, input, context) =>
     new Promise<PermissionResult>((resolve) => {
-      // Restricted turn: a tool outside the allowlist is denied here, never forwarded.
-      if (allowlist !== null && !allowlist.includes(toolName)) {
-        resolve({ behavior: "deny", message: "the tool is not in this turn's allowlist" });
-        return;
-      }
+      // Tamma refuses a tool outside a restricted turn's list: it must hear of every call.
       nextRequest += 1;
       const requestId = `a${nextRequest}`;
       const timer =

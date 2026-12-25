@@ -410,13 +410,42 @@ pub(crate) struct StreamState {
     completed_tools: HashSet<String>,
     /// The calls the session asked about, by their id.
     asked_tools: HashSet<String>,
-    /// It asked about a call without naming it, so results can't be matched to questions.
-    asked_without_id: bool,
-    /// A call has a result and was never asked about.
-    ran_unasked: bool,
+    /// The tools of questions that named no call: each covers one call of that tool.
+    asked_unnamed: Vec<String>,
+    /// The calls without a result yet, by their id: the tool and its input.
+    open_calls: std::collections::HashMap<String, (String, Value)>,
+    /// The calls that have a result and were never asked about. A tool never announced is `None`.
+    unasked: Vec<Option<(String, Value)>>,
 }
 
 impl StreamState {
+    /// Whether one of the questions without an id was about a call of `tool`; it covers only one.
+    fn asked_unnamed(&mut self, tool: Option<&str>) -> bool {
+        let at = self
+            .asked_unnamed
+            .iter()
+            .position(|asked| tool.is_none_or(|t| t == asked));
+        at.map(|i| self.asked_unnamed.swap_remove(i)).is_some()
+    }
+
+    /// Whether every call Tamma was not asked about, finished or not, surely stayed in `root`.
+    fn unasked_stayed_in(&self, root: Option<&Path>) -> bool {
+        let open = self
+            .open_calls
+            .iter()
+            .filter(|(id, _)| !self.asked_tools.contains(*id))
+            .map(|(_, call)| Some(call));
+        self.unasked
+            .iter()
+            .map(Option::as_ref)
+            .chain(open)
+            .all(|call| {
+                root.zip(call).is_some_and(|(root, (tool, input))| {
+                    crate::outside_effects::stays_in(root, tool, input)
+                })
+            })
+    }
+
     fn observe_model(&mut self, model: &str, is_primary: bool) {
         if is_primary {
             match &self.primary_model {
@@ -702,13 +731,20 @@ fn exit_code_line(text: &str) -> Option<i32> {
         .ok()
 }
 
-/// Whether an error result is Claude Code's own refusal, which needs no question: a `deny`
-/// rule, wrong input, a tool it does not have. The error of a call that ran has neither the
-/// tag nor these words.
-fn refused_by_itself(text: &str) -> bool {
+/// Whether an error result is Claude Code's own refusal, which needs no question. `raw` is its
+/// `tool_use_result`: there, the text of an added server's tool is repeated in full.
+fn refused_by_itself(tool: Option<&str>, text: &str, raw: Option<&Value>) -> bool {
+    const TAG: &str = "<tool_use_error>";
     let text = text.trim_start();
+    let tagged = text.starts_with(TAG);
+    if tool.is_none_or(|t| t.starts_with("mcp__")) {
+        return tagged
+            && raw
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.contains(TAG));
+    }
     let line = text.lines().next().unwrap_or_default().to_ascii_lowercase();
-    text.starts_with("<tool_use_error>")
+    tagged
         || line.contains("denied access")
         || (line.contains("permission") && !line.contains("permission denied"))
 }
@@ -1070,6 +1106,9 @@ impl Wire for StreamJsonWire {
                         Some("tool_use") => {
                             let id = str_at(&b, "id").unwrap_or_default().to_owned();
                             if st.started_tools.insert(id.clone()) {
+                                let name = str_at(&b, "name").unwrap_or_default().to_owned();
+                                let input = b.get("input").cloned().unwrap_or(Value::Null);
+                                st.open_calls.insert(id.clone(), (name, input));
                                 out.push(Inbound::Event(TurnEvent::ToolCallStarted {
                                     call_id: id,
                                     name: str_at(&b, "name").unwrap_or_default().into(),
@@ -1098,9 +1137,15 @@ impl Wire for StreamJsonWire {
                         let text = tool_result_text(b.get("content").unwrap_or(&Value::Null));
                         let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         let exit_code = is_error.then(|| exit_code_line(&text)).flatten();
-                        st.ran_unasked |= !(is_error && refused_by_itself(&text))
-                            && !st.asked_without_id
-                            && !st.asked_tools.contains(&id);
+                        let call = st.open_calls.remove(&id);
+                        let tool = call.as_ref().map(|(tool, _)| tool.as_str());
+                        if !st.asked_tools.contains(&id)
+                            && !(is_error
+                                && refused_by_itself(tool, &text, v.get("tool_use_result")))
+                            && !st.asked_unnamed(tool)
+                        {
+                            st.unasked.push(call);
+                        }
                         out.push(Inbound::Event(TurnEvent::ToolCallCompleted {
                             call_id: id,
                             exit_code,
@@ -1215,7 +1260,7 @@ pub(crate) const CLAUDE_TOOLS: &[&str] = &[
 fn push_approval(approval: ApprovalRequest, st: &mut StreamState, out: &mut Vec<Inbound>) {
     match &approval.tool_use_id {
         Some(id) => drop(st.asked_tools.insert(id.clone())),
-        None => st.asked_without_id = true,
+        None => st.asked_unnamed.push(approval.tool_name.clone()),
     }
     crate::tool_actions::log_if_unknown("claudeAgent", &approval);
     if approval.tool_name == "AskUserQuestion" {
@@ -1885,10 +1930,12 @@ fn drive_inner(
                 }
             }
         }
-        if st.ran_unasked && !interrupted && !opening.held.is_empty() {
+        if !st.unasked.is_empty() && !interrupted && !opening.held.is_empty() {
             peer.process.kill();
+            let mut stop = ran_unasked();
+            stop.outcome_uncertain = !st.unasked_stayed_in(opening.cwd.as_deref());
             return Err(attach_claude_partial(
-                ran_unasked(),
+                stop,
                 outcome.take(),
                 &mut st,
                 launched_model,
@@ -2703,6 +2750,30 @@ impl ProviderDriver for ClaudeDriver {
     /// The probe starts `claude -p`, which can count against the plan.
     fn probe_runs_model(&self) -> bool {
         true
+    }
+
+    fn installed_tool(&self, ctx: &DriverContext) -> Option<String> {
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        let mut files = vec![crate::detect::resolve_executable_in_env(
+            &Self::claude_program(&ctx.instance),
+            &env,
+            cfg!(windows),
+        )?];
+        files.extend(absolute_config_path(&ctx.instance, "bridge_command").map(Into::into));
+        files
+            .iter()
+            .map(|file| {
+                // An update replaces the file, or points its link at another one.
+                let file = tamma_core::paths::canonicalize(file).ok()?;
+                let meta = std::fs::metadata(&file).ok()?;
+                Some(format!(
+                    "{file:?} {} {:?}",
+                    meta.len(),
+                    meta.modified().ok()?
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|f| f.join("\n"))
     }
 
     /// Ask the CLI for the same subscription windows as its usage view. No user frame.

@@ -736,6 +736,26 @@ fn stream_json_error_normalization() {
 
     let stderr_only = run_with(Vec::new(), Some("Error: overloaded, try again")).unwrap_err();
     assert_eq!(stderr_only.kind, ErrorKind::RateLimited);
+    // Before the prompt went nothing ran, whatever the session says as it ends.
+    for (held, uncertain) in [(true, false), (false, true)] {
+        let (mut peer, _) = mock(|m| drop(m.recv()));
+        peer.stderr = Some(std::thread::spawn(|| "something odd".to_owned()));
+        let opening = Opening {
+            first: vec![StreamJsonWire.user_frame("go")],
+            held: held
+                .then(|| StreamJsonWire.user_frame("held"))
+                .into_iter()
+                .collect(),
+            answer_within: WAIT,
+            ..Opening::default()
+        };
+        let (_, exec) = collecting();
+        let e =
+            drive_session_restricted(peer, &StreamJsonWire, &opening, &exec, limits(), None, None)
+                .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unknown);
+        assert_eq!(e.outcome_uncertain, uncertain, "held: {held}");
+    }
 
     let silent = run_with(Vec::new(), None).unwrap_err();
     assert!(silent.outcome_uncertain);
@@ -3270,26 +3290,40 @@ fn a_cancel_or_a_message_before_the_session_answers_sends_nothing() {
     assert!(killed, "there is nothing to interrupt");
 }
 
-/// One turn whose peer passes the opening and then emits `frames`.
-fn checked_turn(frames: Vec<Value>) -> (Result<TurnOutcome, ProviderError>, bool) {
-    let (_tmp, ctx) = context(json!({}));
+/// One turn in `cwd` whose peer passes the opening and then emits `frames`; with `cancel`, only
+/// once it is told to stop.
+fn checked_turn_in(
+    cwd: Option<&Path>,
+    frames: Vec<Value>,
+    cancel: bool,
+) -> (Result<TurnOutcome, ProviderError>, bool) {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.cwd = cwd.map(Into::into);
     let launch = ClaudeDriver::new()
         .prepare(&ctx, &TurnRequest::new("wf", "a", "sonnet", "hello"))
         .unwrap();
+    let control = TurnControl::new();
+    let stop = control.clone();
     let (peer, killed) = mock(move |m| {
         m.recv();
         m.recv();
         m.emit(control_answer(VERSION_ANSWER, json!({"version": "99.0.0"})));
         m.emit(control_answer(SETTINGS_ANSWER, settings_answer(|_| {})));
         m.recv();
+        if cancel {
+            stop.cancel();
+            assert_eq!(m.recv()["request"]["subtype"], "interrupt");
+        }
         for frame in frames {
             m.emit(frame);
         }
         m.wait_eof();
     });
-    let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
-        |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
-    )));
+    let exec = TurnExecutionContext::default()
+        .with_control(control)
+        .with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+            ApprovalDecision::AllowOnce
+        })));
     let r = drive_session_restricted(
         peer,
         &StreamJsonWire,
@@ -3302,87 +3336,185 @@ fn checked_turn(frames: Vec<Value>) -> (Result<TurnOutcome, ProviderError>, bool
     (r, killed.load(Ordering::SeqCst))
 }
 
+fn checked_turn(frames: Vec<Value>) -> (Result<TurnOutcome, ProviderError>, bool) {
+    checked_turn_in(None, frames, false)
+}
+
+fn call(id: &str, tool: &str, input: Value) -> Value {
+    json!({"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [
+        {"type": "tool_use", "id": id, "name": tool, "input": input}]}})
+}
+
+fn ask(id: Option<&str>, tool: &str) -> Value {
+    json!({"type": "control_request", "request_id": format!("r-{id:?}-{tool}"), "request": {
+        "subtype": "can_use_tool", "tool_name": tool, "input": {"command": "ls"},
+        "tool_use_id": id}})
+}
+
+fn result(id: &str, is_error: bool, text: &str) -> Value {
+    // An error of a call is repeated beside the message, without Claude Code's own mark.
+    let raw = text
+        .replace("<tool_use_error>", "")
+        .replace("</tool_use_error>", "");
+    json!({"type": "user", "tool_use_result": format!("Error: {raw}"), "message": {"content": [
+        {"type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": text}]}})
+}
+
+/// The session stopped because of a call without a question.
+fn stopped(frames: Vec<Value>, cwd: Option<&Path>) -> ProviderError {
+    let (r, killed) = checked_turn_in(cwd, frames.clone(), false);
+    let e = r.expect_err(&format!("{frames:?}"));
+    assert_eq!(e.code, Some(ReasonCode::ClaudeCodeDidNotAsk), "{frames:?}");
+    assert_eq!(e.kind, ErrorKind::CannotRun);
+    assert!(killed && e.hands_over_mid_work());
+    e
+}
+
+/// A turn the person cancelled stays cancelled, whatever comes in after it.
+#[test]
+fn a_cancelled_turn_is_not_reported_as_one_that_did_not_ask() {
+    let frames = vec![result("a", true, "stopped"), ok_result("late")];
+    let (r, _) = checked_turn_in(None, frames.clone(), true);
+    assert_eq!(r.unwrap_err().kind, ErrorKind::Cancelled);
+    stopped(frames, None);
+}
+
 #[test]
 fn a_call_that_ran_without_a_question_stops_the_turn() {
-    let ask = |id: Option<&str>| {
-        json!({"type": "control_request", "request_id": format!("r-{id:?}"), "request": {
-            "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"},
-            "tool_use_id": id}})
-    };
-    let result = |id: &str, parent: Option<&str>, is_error: bool, text: &str| {
-        json!({"type": "user", "parent_tool_use_id": parent, "message": {"content": [
-            {"type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": text}]}})
-    };
+    let bash = |id| call(id, "Bash", json!({"command": "ls"}));
     let end = || ok_result("done");
     for fine in [
-        vec![ask(Some("a")), result("a", None, false, "x"), end()],
-        // Two at once, answered in either order, and a sub-agent's own call.
+        vec![bash("a"), ask(Some("a"), "Bash"), result("a", false, "x")],
+        // Two at once, answered in either order.
         vec![
-            ask(Some("a")),
-            ask(Some("b")),
-            result("b", None, false, "x"),
-            result("a", None, true, "Exit code 2\nno"),
-            ask(Some("c")),
-            result("c", Some("a"), false, "x"),
-            end(),
+            bash("a"),
+            bash("b"),
+            ask(Some("a"), "Bash"),
+            ask(Some("b"), "Bash"),
+            result("b", false, "x"),
+            result("a", true, "Exit code 2\nno"),
         ],
         // Claude Code refuses these itself: a `deny` rule, wrong input.
         vec![
-            result("a", None, true, "Permission to use Bash has been denied."),
-            result(
-                "c",
-                None,
-                true,
-                "WebFetch denied access to domain:example.com.",
-            ),
-            result(
-                "d",
-                None,
-                true,
-                "Skill execution blocked by permission rules",
-            ),
-            result(
-                "b",
-                None,
-                true,
-                "<tool_use_error>File not found</tool_use_error>",
-            ),
-            end(),
+            bash("a"),
+            result("a", true, "Permission to use Bash has been denied."),
+            bash("b"),
+            result("b", true, "<tool_use_error>File not found</tool_use_error>"),
+            // Not started because the call beside it failed.
+            bash("f"),
+            result("f", true, "<tool_use_error>Cancelled: x</tool_use_error>"),
+            call("c", "WebFetch", json!({})),
+            result("c", true, "WebFetch denied access to domain:example.com."),
+            call("d", "Skill", json!({})),
+            result("d", true, "Skill execution blocked by permission rules"),
+            call("e", "mcp__x__y", json!({})),
+            result("e", true, "<tool_use_error>No such tool</tool_use_error>"),
         ],
-        // A question that names no call can't be matched: no guess is made.
-        vec![ask(None), result("a", None, false, "x"), end()],
+        // A question that names no call is about one call of its tool.
+        vec![bash("a"), ask(None, "Bash"), result("a", false, "x")],
     ] {
-        let (r, _) = checked_turn(fine.clone());
-        assert_eq!(r.unwrap().output, "done", "{fine:?}");
+        let frames: Vec<Value> = fine.into_iter().chain([end()]).collect();
+        let (r, _) = checked_turn(frames.clone());
+        assert_eq!(r.unwrap().output, "done", "{frames:?}");
     }
+    let mut server_text = result("a", true, "<tool_use_error>x</tool_use_error>");
+    server_text["tool_use_result"] = json!("Error: <tool_use_error>x</tool_use_error>");
+    let server = |answer: Value| vec![call("a", "mcp__x__y", json!({})), answer];
     for ran in [
-        vec![result("a", None, false, "x"), end()],
-        vec![result("a", None, true, "Exit code 1"), end()],
+        vec![bash("a"), result("a", false, "x")],
+        vec![bash("a"), result("a", true, "Exit code 1")],
         // Errors of calls that ran, without an exit code.
-        vec![result("a", None, true, "connect ECONNREFUSED"), end()],
+        vec![bash("a"), result("a", true, "connect ECONNREFUSED")],
+        vec![bash("a"), result("a", true, "permission denied: x")],
+        // An added server's own words.
+        server(server_text),
+        server(result("a", true, "Permission to use it has been denied.")),
         vec![
-            result(
-                "a",
-                None,
-                true,
-                "EACCES: permission denied, open '/x'\nPermission to use it has been denied",
-            ),
-            end(),
+            bash("a"),
+            ask(Some("a"), "Bash"),
+            result("a", false, "x"),
+            bash("b"),
+            result("b", false, "x"),
+        ],
+        // The question without an id was about another call.
+        vec![
+            bash("a"),
+            bash("b"),
+            ask(None, "Bash"),
+            result("a", false, "x"),
+            result("b", false, "x"),
         ],
         vec![
-            ask(Some("a")),
-            result("a", None, false, "x"),
-            result("b", Some("a"), false, "x"),
-            end(),
+            call("a", "Write", json!({})),
+            ask(None, "Bash"),
+            result("a", false, "x"),
         ],
     ] {
-        let (r, killed) = checked_turn(ran.clone());
-        let e = r.unwrap_err();
-        assert_eq!(e.code, Some(ReasonCode::ClaudeCodeDidNotAsk), "{ran:?}");
-        assert_eq!(e.kind, ErrorKind::CannotRun);
-        // Tamma stopped it: another account can go on with the work.
-        assert!(killed && !e.outcome_uncertain && e.hands_over_mid_work());
+        stopped(ran.into_iter().chain([end()]).collect(), None);
     }
+}
+
+/// Another account goes on by itself only when the calls surely stayed in the project.
+#[test]
+fn an_unasked_call_hands_over_only_from_inside_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    for file in ["project/a.rs", "b.rs"] {
+        std::fs::write(dir.path().join(file), "x").unwrap();
+    }
+    let write = |id, file: &str| call(id, "Write", json!({"file_path": dir.path().join(file)}));
+    let done = |id| result(id, false, "x");
+    let inside = || vec![write("a", "project/a.rs"), done("a")];
+    let uncertain = |frames: Vec<Value>, cwd| stopped(frames, cwd).outcome_uncertain;
+    assert!(!uncertain(inside(), Some(&root)));
+    assert!(uncertain(inside(), None));
+    for more in [
+        vec![write("b", "b.rs"), done("b")],
+        vec![call("b", "Bash", json!({"command": "ls"})), done("b")],
+        // It may have run: it has no result yet.
+        vec![call("b", "Bash", json!({"command": "ls"}))],
+    ] {
+        // Before the call that stops the turn.
+        let mut frames = more.clone();
+        frames.extend(inside());
+        assert!(uncertain(frames, Some(&root)), "{more:?}");
+    }
+    // One Tamma was asked about is not in question.
+    let mut frames = vec![
+        call("b", "Bash", json!({"command": "ls"})),
+        ask(Some("b"), "Bash"),
+        done("b"),
+    ];
+    frames.extend(inside());
+    assert!(!uncertain(frames, Some(&root)));
+}
+
+/// An update of Claude Code is seen without starting it.
+#[test]
+fn another_installed_claude_code_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let (claude, bridge) = (path("claude"), path("bridge.mjs"));
+    let (_tmp, ctx) = context(json!({"transport": "agent_sdk", "binary": claude,
+        "bridge_command": bridge}));
+    let now = || ClaudeDriver::new().installed_tool(&ctx);
+    std::fs::write(&bridge, "1").unwrap();
+    assert_eq!(now(), None, "none is installed");
+    std::fs::write(&claude, "old").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let first = now();
+    assert!(first.is_some());
+    assert_eq!(first, now());
+    std::fs::write(&claude, "newer").unwrap();
+    let second = now();
+    assert_ne!(first, second);
+    std::fs::write(&bridge, "22").unwrap();
+    assert_ne!(second, now());
 }
 
 #[test]
@@ -3459,6 +3591,7 @@ fn a_message_with_a_path_or_a_leading_slash_never_ends_with_it() {
         " /help",
     ] {
         let sent = blocks(text);
+        assert_eq!(sent.len(), 2, "{text}");
         assert_eq!(sent[0]["text"], text, "the text goes as written");
         let last = sent.last().unwrap()["text"].as_str().unwrap();
         assert!(!last.is_empty() && !last.contains('@'), "{text}: {last}");

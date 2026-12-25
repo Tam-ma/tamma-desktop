@@ -2668,3 +2668,48 @@ fn a_turn_another_model_took_says_which_file_and_who_continues() {
         "{r}"
     );
 }
+
+/// An account whose Claude Code did not ask, or can't be asked, gets no work again by itself:
+/// only another installed version or the person's own check changes that.
+#[test]
+fn an_account_refused_for_its_approvals_waits_for_an_update_or_the_person() {
+    use tamma_providers::driver::ReasonCode;
+    for code in [
+        ReasonCode::ClaudeCodeDidNotAsk,
+        ReasonCode::ClaudeCodeOutdated,
+        ReasonCode::ClaudeCodeManaged,
+        ReasonCode::ClaudeCodeNoAnswer,
+    ] {
+        for way in ["update", "resume after an update", "check", "try again"] {
+            let case = format!("{code:?}/{way}");
+            let rig = Rig::new();
+            let a = rig.factory.account("a");
+            a.set_installed_tool("2.1.300");
+            a.fail_next_turn(ProviderError::refused(code, "x"));
+            a.set_probe(Ok(tamma_providers::usage::UsageSnapshot::new(T0)));
+            assert_eq!(rig.agent_turn("wf-1")["selected"]["instance_id"], "b");
+            // However often it is checked by itself.
+            for _ in 0..3 {
+                rig.hub.probe("a").unwrap();
+                assert!(rig.hub.recheck_refused_accounts().is_empty(), "{case}");
+            }
+            let r = rig.agent_turn("wf-2");
+            assert_eq!(r["selected"]["instance_id"], "b", "{case}: {r}");
+            assert_eq!(rig.turns("a"), 1, "{case}");
+            match way {
+                "update" => {
+                    a.set_installed_tool("2.1.301");
+                    rig.hub.probe("a").unwrap();
+                }
+                "resume after an update" => {
+                    a.set_installed_tool("2.1.301");
+                    assert_eq!(rig.hub.recheck_refused_accounts(), ["a"], "{case}");
+                }
+                "check" => drop(rig.hub.probe_for_person("a").unwrap()),
+                _ => drop(rig.hub.limit_try_again("a").unwrap()),
+            }
+            let r = rig.agent_turn("wf-3");
+            assert_eq!(r["selected"]["instance_id"], "a", "{case}: {r}");
+        }
+    }
+}

@@ -96,20 +96,26 @@ impl Search {
         }
     }
 
-    /// The project's instruction files, and its `.claude` and rules folders where they are
-    /// links.
+    /// The project's instruction files, those of the folders above in its repository too, and
+    /// their `.claude` and rules folders where they are links.
     fn instructions(&self, most: usize) -> Option<BTreeSet<PathBuf>> {
-        let above = self.cwd.ancestors().skip(1);
-        let mut found: BTreeSet<PathBuf> = above
-            .take_while(|dir| dir.starts_with(&self.top))
-            .flat_map(|dir| FILES.iter().map(|file| dir.join(file)))
-            .chain(
-                [".claude", ".claude/rules"]
-                    .iter()
-                    .map(|dir| self.cwd.join(dir)),
-            )
-            .filter(|path| path.symlink_metadata().is_ok())
-            .collect();
+        let folders = self
+            .cwd
+            .ancestors()
+            .take_while(|dir| dir.starts_with(&self.top));
+        let mut found = BTreeSet::new();
+        for dir in folders {
+            let own = FILES.iter().chain(&[".claude", ".claude/rules"]);
+            found.extend(own.map(|file| dir.join(file)));
+            if dir != self.cwd {
+                let (rules, all) = walk(&dir.join(".claude/rules"), most);
+                found.extend(rules);
+                if !all {
+                    return None;
+                }
+            }
+        }
+        found.retain(|path| path.symlink_metadata().is_ok());
         let (walked, all) = walk(&self.cwd, most);
         found.extend(walked);
         match git_lists(&self.cwd) {
@@ -462,6 +468,30 @@ mod tests {
         let out = left_out(&p.project);
         assert_eq!(out.names, [".claude/rules"]);
         assert!(out.globs.contains(&format!("{}/**", path_glob(&rules))));
+    }
+
+    #[test]
+    fn rules_of_the_folders_above_in_the_repository_are_checked() {
+        let p = place();
+        init(&p.project);
+        let rules = p.project.join(".claude/rules");
+        std::fs::create_dir_all(rules.join("more")).unwrap();
+        write(rules.join("more/r.md"), "@../../../../outside/r.md").unwrap();
+        write(p.outside.join("r.md"), "x").unwrap();
+        write(p.project.join(".env"), "x").unwrap();
+        let inner = p.project.join("sub [1]");
+        let left_out = || LeftOut::of(Some(&inner), None);
+        assert_eq!(left_out().names, ["../../../../outside/r.md"]);
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(&rules).unwrap();
+            std::os::unix::fs::symlink(&p.outside, &rules).unwrap();
+            let globs = left_out().globs;
+            assert!(
+                globs.contains(&format!("{}/**", path_glob(&rules))),
+                "{globs:?}"
+            );
+        }
     }
 
     #[test]

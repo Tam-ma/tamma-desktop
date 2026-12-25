@@ -246,3 +246,20 @@ it("discards in-flight tryAgain results and errors started before reset()", asyn
   expect(staleRejectStore.tried).toEqual({});
   expect(staleRejectStore.trying).toEqual({});
 });
+
+it("tells a person's check from one that runs by itself", async () => {
+  const slow = pending<object>();
+  const sent: Array<boolean | undefined> = [];
+  const store = usageStore((op) => {
+    if (op.op !== "quota_probe") return {accounts: [account("work", 1)]};
+    sent.push((op as {person?: boolean}).person);
+    return sent.length === 1 ? slow.promise : {usage: account("work", 2)};
+  });
+  const own = store.checkAll();
+  await vi.waitFor(() => expect(sent).toEqual([undefined]));
+  // Pressed meanwhile: it still gets its own check.
+  const pressed = store.checkAll({manual: true});
+  slow.resolve({usage: account("work", 1)});
+  await Promise.all([own, pressed]);
+  expect(sent).toEqual([undefined, true]);
+});

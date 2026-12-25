@@ -181,13 +181,15 @@ export class UsageStore {
     }
   }
 
-  async checkAccount(id: string): Promise<void> {
+  /** `person`: they pressed a check, so an account set aside is tried again too. */
+  async checkAccount(id: string, person = false): Promise<void> {
     const pending = this.inFlight.get(id);
-    if (pending) return pending;
+    // A check that runs by itself does not stand in for the person's.
+    if (pending) return person ? pending.then(() => this.checkAccount(id, true)) : pending;
     this.checking[id] = true;
     delete this.failures[id];
     const generation = this.generation;
-    const work = this.runProbe(id, generation).finally(() => {
+    const work = this.runProbe(id, generation, person).finally(() => {
       if (generation === this.generation) {
         this.inFlight.delete(id);
         delete this.checking[id];
@@ -197,13 +199,13 @@ export class UsageStore {
     return work;
   }
 
-  private async runProbe(id: string, generation: number): Promise<void> {
+  private async runProbe(id: string, generation: number, person: boolean): Promise<void> {
     if (this.activeProbes < MAX_ACTIVE_PROBES) this.activeProbes++;
     else await new Promise<void>((resolve) => this.waiters.push(resolve));
     const sequence = ++this.sequence;
     try {
       if (generation !== this.generation) return;
-      const result = await this.daemon.request("daemon_call", { op: { op: "quota_probe", instance_id: id } });
+      const result = await this.daemon.request("daemon_call", { op: { op: "quota_probe", instance_id: id, ...(person ? { person } : {}) } });
       if (generation !== this.generation) return;
       const response = result as {usage?: unknown; account?: unknown};
       const [updated] = normalizeQuotaSnapshot({accounts: [response.usage ?? response.account]});
@@ -229,7 +231,7 @@ export class UsageStore {
     await this.refresh({force: true});
     if (generation !== this.generation) return;
     const eligible = this.accounts.filter((a) => a.checkEnabled !== false && (options.manual || a.probeSupported !== false));
-    await Promise.all(eligible.map((a) => this.checkAccount(a.id)));
+    await Promise.all(eligible.map((a) => this.checkAccount(a.id, options.manual)));
   }
 
   /** Read immediately on connection and then every five to ten minutes while connected. */

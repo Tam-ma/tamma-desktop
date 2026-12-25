@@ -63,8 +63,8 @@ export interface StartFrame {
   readonly settings: string | null;
   /**
    * Tool allowlist (`[]` = no tools). `null` = unrestricted. Only sent on restricted turns;
-   * when present it becomes the SDK's `tools` (available built-ins), `allowedTools`
-   * (pre-approved) and a hard `canUseTool` gate.
+   * when present it becomes the SDK's `tools` (available built-ins) and `allowedTools`
+   * (pre-approved). Tamma refuses the others when it is asked about them.
    */
   readonly allowedTools: readonly string[] | null;
   /** Hard agentic turn budget (`>= 1`). `null` = unbounded. */

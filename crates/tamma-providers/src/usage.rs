@@ -531,6 +531,10 @@ pub struct UsageState {
     /// paid, so one turn tries the account again.
     #[serde(skip)]
     pub cannot_run_since_ms: Option<i64>,
+    /// The program that ran when `cannot_run` was set
+    /// ([`crate::driver::ProviderDriver::installed_tool`]).
+    #[serde(skip)]
+    pub cannot_run_tool: Option<String>,
     /// The account's harness hides Tamma's own MCP tools from the model (its own plugin or
     /// config), as its last completed turns showed ([`crate::mcp_visibility`]). Cleared by a
     /// turn that sees them.
@@ -611,6 +615,20 @@ impl UsageState {
     pub fn set_cannot_run(&mut self, code: Option<String>, now: i64) {
         self.cannot_run_since_ms = code.as_ref().map(|_| now);
         self.cannot_run = code;
+        self.cannot_run_tool = None;
+    }
+
+    /// Whether a quiet check that found the tool working leaves the account set aside
+    /// (`tool`: the program installed now).
+    pub fn stays_set_aside(&self, tool: Option<&str>) -> bool {
+        self.cannot_run.as_deref().is_some_and(|code| {
+            crate::driver::is_billing_refusal(code)
+                || (crate::driver::is_approvals_refusal(code)
+                    && match (self.cannot_run_tool.as_deref(), tool) {
+                        (Some(then), Some(now)) => then == now,
+                        _ => true,
+                    })
+        })
     }
 
     pub fn new(credential_generation: u64) -> Self {

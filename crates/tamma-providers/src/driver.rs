@@ -150,6 +150,20 @@ pub fn is_billing_refusal(code: &str) -> bool {
     code == ReasonCode::BillingPastDue.as_str() || code == ReasonCode::SubscriptionUnusable.as_str()
 }
 
+/// Whether a set-aside code is a refusal of Claude Code's own approvals. A quiet usage or setup
+/// check does not lift it: only another installed tool ([`ProviderDriver::installed_tool`]) or
+/// the person's own check does.
+pub fn is_approvals_refusal(code: &str) -> bool {
+    [
+        ReasonCode::ClaudeCodeOutdated,
+        ReasonCode::ClaudeCodeManaged,
+        ReasonCode::ClaudeCodeNoAnswer,
+        ReasonCode::ClaudeCodeDidNotAsk,
+    ]
+    .iter()
+    .any(|c| c.as_str() == code)
+}
+
 /// A normalized driver failure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderError {
@@ -1327,6 +1341,12 @@ pub trait ProviderDriver: Send + Sync + Debug {
     /// answered from a cached reading.
     fn probe_usage_fresh(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
         self.probe_usage(ctx)
+    }
+
+    /// Which program the account runs now: another value after an update. Files are only looked
+    /// at, nothing starts. `None` when the driver does not say.
+    fn installed_tool(&self, _ctx: &DriverContext) -> Option<String> {
+        None
     }
 
     /// True when [`Self::probe_usage`] starts the provider's model (it may spend quota), not
