@@ -77,7 +77,10 @@ fn invalid_git_output_reports_the_missing_repository_path_or_revision_count() {
     tamma_core::spawn_retry::write_executable(
         &binary,
         r#"#!/bin/sh
-if [ "$1" = --version ]; then echo 'git version 2.42.0'; else exec /bin/cat "${0%/*}/stdout"; fi
+if [ "$1" = --version ]; then echo 'git version 2.42.0'; exit 0; fi
+# It has no settings.
+case " $* " in *" config --list "*) exit 0;; esac
+exec /bin/cat "${0%/*}/stdout"
 "#,
     )
     .unwrap();

@@ -3317,6 +3317,13 @@ impl ReadPolicy {
             if programs.other {
                 return true;
             }
+            // These two write the index back when only file times changed.
+            if programs.index_hook
+                && !no_optional_locks
+                && (matches!(sub, "status" | "diff") || !GIT_READS.contains(&sub))
+            {
+                return true;
+            }
             let args: Vec<&str> = rest.collect();
             if in_read_root {
                 if !GIT_READS.contains(&sub) || !same_git_common_dir(root, &eff_cwd) {
@@ -5060,6 +5067,8 @@ struct GitPrograms {
     /// own config. Such git asks; reads (`status`, `diff`, `log`, ...) don't
     /// start these (#320, fourth review H6).
     config_program: bool,
+    /// A hook of the repository's own runs whenever git writes the index ([`index_hook`]).
+    index_hook: bool,
     /// Which of [`READ_PROGRAMS`] a plain read starts here.
     read_programs: [bool; READ_PROGRAMS.len()],
     /// Built-in Git fsmonitor daemon is enabled (`core.fsmonitor = true`). On a read root this
@@ -5785,6 +5794,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: true,
         other: true,
         config_program: true,
+        index_hook: true,
         read_programs: [true; READ_PROGRAMS.len()],
         fsmonitor_enabled: true,
     };
@@ -5799,6 +5809,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: std::env::var_os("GIT_EXTERNAL_DIFF").is_some(),
         other: false,
         config_program,
+        index_hook: index_hook(cwd, &entries),
         read_programs: read_programs(&entries),
         fsmonitor_enabled: false,
     };
@@ -5861,44 +5872,48 @@ fn git_for_windows_default(scope: &[u8], key: &str, value: &str) -> bool {
 /// remote ([`names_program`]). The person's global and system config, and Tamma's own
 /// environment, are theirs. `None` when git can't tell.
 fn repo_config_programs(entries: &[git_config::Entry]) -> Option<bool> {
-    const SECTIONS: &[&[u8]] = &[
-        b"merge",
-        b"gpg",
-        b"credential",
-        b"remote",
-        b"protocol",
-        b"difftool",
-        b"mergetool",
-        b"trailer",
-        b"sendemail",
-        b"uploadpack",
-        b"ssh",
-        b"sequence",
-    ];
-    const CORE: &[&[u8]] = &[
-        b"core.sshcommand",
-        b"core.editor",
-        b"core.askpass",
-        b"core.gitproxy",
-        b"core.alternaterefscommand",
-        b"core.hookspath",
-    ];
-    // `^(merge|gpg|...|sequence)\.|^core\.(sshcommand|...|hookspath)$`
-    let matches = |key: &[u8]| {
-        CORE.contains(&key)
-            || SECTIONS
-                .iter()
-                .any(|s| key.strip_prefix(*s).is_some_and(|r| r.starts_with(b".")))
-    };
     let mut named = false;
-    for e in entries.iter().filter(|e| matches(&e.key)) {
-        let key = std::str::from_utf8(&e.key).ok()?;
-        let value = std::str::from_utf8(&e.value).ok()?;
-        if matches!(&*e.scope, "local" | "worktree") {
-            named |= names_program(key, value.trim());
+    for e in entries
+        .iter()
+        .filter(|e| matches!(&*e.scope, "local" | "worktree"))
+    {
+        let key = String::from_utf8_lossy(&e.key);
+        // Asked with their own rules: attributes choose them.
+        if key.starts_with("diff.") || key.starts_with("filter.") || key == "core.fsmonitor" {
+            continue;
+        }
+        if tamma_git::programs::names_program(&key) {
+            named |= names_program(&key, std::str::from_utf8(&e.value).ok()?.trim());
         }
     }
     Some(named)
+}
+
+/// Whether the repository's own hooks hold one that runs when git writes the index or a ref,
+/// which `git status` and `git diff` do too: `post-index-change`, `reference-transaction`, or
+/// any hook its settings name. The other hooks belong to the command that runs them.
+fn index_hook(cwd: &Path, entries: &[git_config::Entry]) -> bool {
+    const HOOKS: [&str; 2] = ["post-index-change", "reference-transaction"];
+    let own = |e: &git_config::Entry| matches!(&*e.scope, "local" | "worktree");
+    if entries
+        .iter()
+        .any(|e| own(e) && e.key.starts_with(b"hook."))
+    {
+        return true;
+    }
+    let holds = |dir: &Path| HOOKS.iter().any(|h| dir.join(h).exists());
+    match entries.iter().rev().find(|e| e.key == b"core.hookspath") {
+        Some(e) if !own(e) => false,
+        // From the top of the checkout, which is `cwd` or above it.
+        Some(e) => {
+            let dir = String::from_utf8_lossy(&e.value).into_owned();
+            cwd.ancestors().any(|top| holds(&top.join(&dir)))
+        }
+        None => match git_config::hooks_dir(cwd) {
+            Ok(dir) => dir.is_some_and(|d| holds(&d)),
+            Err(()) => git_common_dir(cwd).is_none_or(|d| holds(&d.join("hooks"))),
+        },
+    }
 }
 
 /// A program the repository's own config can name that a plain read starts once a setting
@@ -5963,28 +5978,18 @@ fn read_programs(entries: &[git_config::Entry]) -> [bool; READ_PROGRAMS.len()] {
     })
 }
 
-/// Whether a git setting (key in git's lower case) names a program git may start for a
-/// command that changes the repository or talks to a remote. One broad rule: any key of these
-/// kinds counts, whatever its value, except a credential helper that is a plain name (git runs
-/// its own `git-credential-<name>`) and a protocol setting that is `never`.
+/// Whether the repository's `key`, a setting that names a program
+/// ([`tamma_git::programs::names_program`]), does with this value: any does, except a
+/// credential helper that is a plain name (git runs its own `git-credential-<name>`), a
+/// protocol setting that is `never`, and an empty value.
 fn names_program(key: &str, value: &str) -> bool {
     let section = key.split('.').next().unwrap_or("");
-    let last = key.rsplit('.').next().unwrap_or("");
     match section {
-        "credential" if last == "helper" => {
-            value.starts_with('!') || value.contains(['/', '\\', ' '])
-        }
-        "credential" => false,
-        "protocol" => last == "allow" && !value.eq_ignore_ascii_case("never"),
-        "merge" => last == "driver",
-        "gpg" => last == "program",
-        "remote" => matches!(last, "uploadpack" | "receivepack" | "vcs"),
-        "trailer" => matches!(last, "command" | "cmd"),
-        "uploadpack" => last == "packobjectshook",
-        "ssh" => last == "variant",
-        "sequence" => last == "editor",
-        "difftool" | "mergetool" | "sendemail" | "core" => true,
-        _ => false,
+        "credential" => value.starts_with('!') || value.contains(['/', '\\', ' ']),
+        "protocol" => !value.eq_ignore_ascii_case("never"),
+        // `!command`; the other values say how to update.
+        "submodule" => value.starts_with('!'),
+        _ => !value.is_empty(),
     }
 }
 
@@ -11262,6 +11267,11 @@ mod review_pr320_round4 {
             ("sequence.editor", "sh -c id"),
             ("protocol.ext.allow", "always"),
             ("trailer.x.command", "id"),
+            ("gpg.ssh.defaultKeyCommand", "id"),
+            ("gc.recentObjectsHook", "id"),
+            ("lfs.customtransfer.x.path", "/tmp/agent"),
+            ("submodule.x.update", "!id"),
+            ("core.someNewCommand", "id"),
         ];
         let mutating = [
             "git commit -qm x",
@@ -11280,6 +11290,31 @@ mod review_pr320_round4 {
             repo.asks(75, &mutating);
             repo.runs(75, &reads);
         }
+        // A hook that runs when the index is written: `status` and `diff` do that too.
+        for (key, value) in [("hook.x.command", "id"), ("core.hooksPath", "hooks")] {
+            let repo = Repo::new();
+            git(&repo.root, &["config", key, value]);
+            std::fs::create_dir_all(repo.root.join("hooks")).unwrap();
+            std::fs::write(repo.root.join("hooks/post-index-change"), "id\n").unwrap();
+            repo.asks(
+                75,
+                &["git status", "git diff --stat", "git checkout -b feat"],
+            );
+            repo.runs(75, &["git log --oneline"]);
+        }
+        let repo = Repo::new();
+        let hook = repo.root.join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "id\n").unwrap();
+        repo.asks(
+            75,
+            &["git status", "git diff --stat", "git checkout -b feat"],
+        );
+        std::fs::remove_file(hook).unwrap();
+        repo.runs(
+            75,
+            &["git status", "git diff --stat", "git checkout -b feat"],
+        );
         // A smudge filter that attributes name starts on checkout: every git asks.
         let repo = Repo::new();
         git(&repo.root, &["config", "filter.x.smudge", "sh -c id"]);

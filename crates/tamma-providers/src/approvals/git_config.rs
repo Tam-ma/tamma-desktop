@@ -599,6 +599,22 @@ fn read(cwd: &Path, env: &Env) -> Option<Read> {
     })
 }
 
+/// The `hooks` folder of the repository `cwd` is in (`Ok(None)`: in none). `Err` when that is
+/// git's to say.
+pub(super) fn hooks_dir(cwd: &Path) -> Result<Option<PathBuf>, ()> {
+    let mut r = Reader {
+        home: None,
+        sources: Vec::new(),
+        entries: Vec::new(),
+        exact: true,
+    };
+    let repo = r.discover(cwd)?;
+    if !r.exact {
+        return Err(());
+    }
+    Ok(repo.map(|repo| repo.common.join("hooks")))
+}
+
 struct Repo {
     gitdir: PathBuf,
     common: PathBuf,

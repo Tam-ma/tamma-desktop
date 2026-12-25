@@ -287,6 +287,46 @@ fn kind(key: &str) -> Option<Kind> {
     })
 }
 
+/// Whether setting `key` (section and name in lower case, as git prints them) names a program
+/// git, or Git LFS for it, may start. The one list for Tamma's own git ([`crate::runner`]) and
+/// for the checks of an agent's git; a setting it doesn't know counts when its name is one git
+/// gives to programs.
+pub fn names_program(key: &str) -> bool {
+    let Some((section, rest)) = key.split_once('.') else {
+        return false;
+    };
+    if kind(key).is_some() {
+        return !(section == "filter" && rest.ends_with(".required"));
+    }
+    let name = rest.rsplit('.').next().unwrap_or_default();
+    match section {
+        // Not programs, for all their names: what to do with a signature or a submodule's tools.
+        "advice" | "color" | "receive" | "fsck" | "fetch" | "alias" => false,
+        "difftool" | "mergetool" | "sendemail" | "guitool" | "browser" | "man" => true,
+        "submodule" => name == "update",
+        "pager" => true,
+        "ssh" => name == "variant",
+        _ => [
+            "command",
+            "cmd",
+            "program",
+            "helper",
+            "driver",
+            "editor",
+            "pager",
+            "browser",
+            "hook",
+            "hookspath",
+            "textconv",
+            "askpass",
+            "agent",
+            "exec",
+        ]
+        .iter()
+        .any(|word| name.ends_with(word)),
+    }
+}
+
 /// One setting, in the order git reads them.
 #[derive(Debug, Clone)]
 struct Setting {
@@ -836,6 +876,39 @@ mod tests {
         assert!(started(&["commit"], &signing).is_err());
         let off = [signing[0], signing[1], ("command", "commit.gpgsign\nfalse")];
         assert!(started(&["commit"], &off).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_setting_that_names_a_program_counts() {
+        for key in [
+            "filter.x.clean",
+            "hook.a.command",
+            "gpg.ssh.defaultkeycommand",
+            "gc.recentobjectshook",
+            "lfs.customtransfer.x.path",
+            "new.section.somecommand",
+            "core.newhelper",
+            "submodule.a.update",
+            "browser.x.cmd",
+        ] {
+            assert!(names_program(key), "{key}");
+        }
+        for key in [
+            "core.quotepath",
+            "core.bare",
+            "branch.main.remote",
+            "branch.main.vscode-merge-base",
+            "remote.origin.url",
+            "remote.origin.fetch",
+            "submodule.a.url",
+            "submodule.active",
+            "user.name",
+            "lfs.repositoryformatversion",
+            "filter.lfs.required",
+            "extensions.worktreeconfig",
+        ] {
+            assert!(!names_program(key), "{key}");
+        }
     }
 
     #[test]
