@@ -12874,15 +12874,32 @@ mod ask_reasons {
                 ask(AskReason::AboveDial),
                 "edits {edits}"
             );
-            // Through a link out of the folder: the rules place the path outside (a link
-            // escape), so it is the same outside read, by the same reason.
+            // Through a link out of the folder: stricter than an outside read. The path looks
+            // like one in the folder and isn't, so no dial runs it and no model triages it,
+            // where the real path runs once the dial is high enough.
             #[cfg(unix)]
             {
-                let got = at(&read(chat.join("link").join("notes.md")));
+                let through = read(chat.join("link").join("notes.md"));
+                let got = at(&through);
                 assert_eq!(
                     got,
-                    ask(AskReason::AboveDial),
+                    ask(AskReason::OutsideCheckout),
                     "edits {edits}: Read link {got:?}"
+                );
+                assert_eq!(in_chat.soft_scope_guard(Some(&chat), &through), None);
+                let open = ReadPolicy {
+                    dial: 100,
+                    ..in_chat.clone()
+                };
+                assert_eq!(
+                    open.baseline(Some(&chat), &through),
+                    ask(AskReason::OutsideCheckout),
+                    "edits {edits}: Read link at the highest dial"
+                );
+                assert_eq!(
+                    open.baseline(Some(&chat), &read(project.join("notes.md"))),
+                    Baseline::Run,
+                    "edits {edits}: Read by its real path at the highest dial"
                 );
             }
             // `cat` of it: the same reason by its real path, by `..`, and through a link.

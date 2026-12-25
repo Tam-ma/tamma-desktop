@@ -122,8 +122,15 @@ fn the_chat_reads_its_own_folder_and_its_scratch_but_not_another_projects_folder
         for spelled in spellings {
             let by_cat_spelled = at(format!("cat {spelled}"));
             let by_read_spelled = policy.baseline(Some(&chat), &read(chat.join(&spelled)));
-            // The same file by `..` or through a link: the rules place a link that leaves the
-            // folder by where it lands, so each asks by the real path's reason.
+            // The same file by `..` asks by the real path's reason, and so does `cat` through a
+            // link. `Read` through a link that leaves the folder is named as that escape, which
+            // no dial runs; the access floor holds it too.
+            let through_link = !spelled.starts_with("..");
+            let by_read = if through_link {
+                AskReason::OutsideCheckout
+            } else {
+                by_read
+            };
             assert_eq!(
                 by_cat_spelled,
                 Baseline::Ask(Some(by_cat)),
@@ -133,6 +140,17 @@ fn the_chat_reads_its_own_folder_and_its_scratch_but_not_another_projects_folder
                 by_read_spelled,
                 Baseline::Ask(Some(by_read)),
                 "Read {spelled}: {by_read_spelled:?}"
+            );
+            let open = ReadPolicy {
+                dial: 100,
+                ..policy.clone()
+            };
+            assert!(
+                matches!(
+                    open.baseline(Some(&chat), &read(chat.join(&spelled))),
+                    Baseline::Ask(_)
+                ),
+                "Read {spelled} at the highest dial"
             );
         }
     }
