@@ -344,6 +344,14 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.sandbox.local_server.set" => Some("turn local servers on or off"),
         // A person's check of an out-of-usage account: it may send one small real request.
         "provider.limits.try_again" => Some("check whether an account is available again"),
+        // The person's own check of an account: it lifts what set the account aside.
+        "provider.quota.probe"
+            if raw
+                .and_then(|v| v.get("person"))
+                .is_some_and(|v| !v.is_null() && v != &json!(false)) =>
+        {
+            Some("give a set-aside account work again")
+        }
         // A benchmark run's Jev act thresholds and context mode: never from an agent. (With a
         // turn pick as well, the pick's Desktop-only rule below applies.)
         "orc.chat"
@@ -1233,6 +1241,12 @@ mod tests {
                 "{method} must require a Desktop capability session"
             );
         }
+        let probe = |person: Value| {
+            let raw = json!({"instance_id": "a", "person": person});
+            required_action("provider.quota.probe", Some(&raw)).is_some()
+        };
+        assert!(probe(json!(true)) && probe(json!("true")));
+        assert!(!probe(json!(false)) && !probe(Value::Null));
         for key in GOVERNANCE_CONFIG_KEYS {
             assert!(
                 required_action(

@@ -12055,8 +12055,7 @@ impl ProviderHub {
             .code
             .map_or("cannot_run", crate::driver::ReasonCode::as_str);
         let usage = inner.state.usage_mut(inst);
-        usage.set_cannot_run(Some(code.to_owned()), now);
-        usage.cannot_run_tool = tool;
+        usage.refuse(code.to_owned(), tool, now);
     }
 
     fn note_cannot_run(&self, observed: &ProviderInstance, code: Option<&str>, tool: Option<&str>) {
@@ -12076,7 +12075,10 @@ impl ProviderHub {
         if usage.cannot_run == code || (code.is_none() && usage.stays_set_aside(tool)) {
             return;
         }
-        usage.set_cannot_run(code, now);
+        match code {
+            Some(code) => usage.refuse(code, tool.map(str::to_owned), now),
+            None => usage.set_cannot_run(None, now),
+        }
         let event = inner
             .state
             .account_event(ev::QUOTA_UPDATED, &current, now, json!({}));

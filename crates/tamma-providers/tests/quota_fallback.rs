@@ -2713,3 +2713,21 @@ fn an_account_refused_for_its_approvals_waits_for_an_update_or_the_person() {
         }
     }
 }
+
+/// Another refusal, which can clear by itself, does not take the place of one that cannot.
+#[test]
+fn another_refusal_does_not_bring_an_account_back() {
+    use tamma_providers::driver::ReasonCode;
+    let mut usage = tamma_providers::usage::UsageState::new(1);
+    let did_not_ask = ReasonCode::ClaudeCodeDidNotAsk.as_str();
+    let tool = |v: &str| Some(v.to_owned());
+    usage.refuse(did_not_ask.into(), tool("1"), T0);
+    for other in ["cannot_run", ReasonCode::BillingPastDue.as_str()] {
+        usage.refuse(other.into(), tool("1"), T0 + 1);
+        assert_eq!(usage.cannot_run_at(T0 + 100 * HOUR), Some(did_not_ask));
+        assert!(usage.stays_set_aside(Some("1")) && !usage.stays_set_aside(Some("2")));
+    }
+    // After an update the newer refusal is the one that counts.
+    usage.refuse("cannot_run".into(), tool("2"), T0 + 2);
+    assert_eq!(usage.cannot_run_at(T0 + 2), Some("cannot_run"));
+}
