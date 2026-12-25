@@ -456,7 +456,9 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (RED | SESSION, "edge_cases") => "tests for the edge cases named in the design notes, and for items changed by the same operation conflicting with each other: when one operation changes several items at once, a test where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other)",
         (RED | SESSION, "invalid_input") => "tests for invalid input",
         (RED | SESSION, "failure_paths") => "tests that the error handling works: each expected failure gives the designed result",
-        (RED | SESSION, "logs_traces") => "tests for the logs and traces emitted, where the project tests them (or why not)",
+        // In one session the same turn writes the code and its log lines.
+        (SESSION, "logs_traces") => "tests for the log lines and traces your change emits, also when the project tests none yet (`n/a` only when it emits none)",
+        (RED, "logs_traces") => "tests for the logs and traces emitted, where the project tests them (or why not)",
         (GREEN | SESSION, "red_tests_pass") => "the red tests pass, with the run that shows it",
         (GREEN | SESSION, "design_followed") => "the change follows the design notes: error handling, logging, observability, data",
         (REFACTOR | SESSION, "behaviour_kept") => "behaviour unchanged: the full test run is green after the refactor",
@@ -4996,6 +4998,23 @@ mod tests {
             .into_iter()
             .all(na_needs_check));
         assert!(!na_needs_check("traces") && !na_needs_check("lint"));
+    }
+
+    /// The turn that writes the code and its log lines is not told that a project without log
+    /// tests excuses it: with that wording it skipped them.
+    #[test]
+    fn one_session_asks_for_tests_of_the_log_lines_it_adds() {
+        let b = State::initial(&[], DEFAULT_WAIT_SECS).go(SESSION).brief();
+        let line = b
+            .lines()
+            .find(|l| l.starts_with("- `logs_traces`"))
+            .expect("the check is asked for");
+        assert!(
+            line.contains("also when the project tests none yet"),
+            "{line}"
+        );
+        assert!(line.contains("`n/a` only when it emits none"), "{line}");
+        assert!(!check_text(RED, "logs_traces").is_empty());
     }
 
     #[test]
