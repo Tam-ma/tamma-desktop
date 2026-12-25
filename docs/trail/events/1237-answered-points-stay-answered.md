@@ -44,3 +44,5 @@ those words, so its answer settles it. Runs on Tamma AI keep the server's own li
 
 ## Open
 - A point the assessment rewords every time, naming no question, is still asked each time.
+- The two-step rule is barely proven: in 12 assessment calls on two saved runs, 1 of 37 points
+  named a question (rightly), and that one was a recommendation, which is asked anyway.

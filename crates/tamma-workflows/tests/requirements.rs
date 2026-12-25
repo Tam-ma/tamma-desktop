@@ -1372,7 +1372,10 @@ fn a_follow_up_round_comes_only_when_the_answers_open_a_new_question() {
         json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
         "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}),
     );
-    model.push("assess", vague());
+    model.push(
+        "assess",
+        assessed(&[("Should exports include archived invoices?", "medium", None)]),
+    );
     model.push(
         "ask",
         json!({"phase": "questions", "questions": [{"text": "Who can export?"}]}),
@@ -10774,7 +10777,10 @@ fn a_message_passed_on_with_one_answer_settles_only_that_question() {
         json!({"phase": "resolution", "clarifiedRequirement": "Everyone can export invoices.",
                "remainingAmbiguities": ["Which date range can be exported?"]}),
     );
-    model.push("assess", vague());
+    model.push(
+        "assess",
+        assessed(&[("The export period is not given.", "medium", None)]),
+    );
     model.push(
         "ask",
         json!({"phase": "questions", "questions": [{"text": "For which period may invoices be exported?", "options": ["This month", "Any"]}]}),
@@ -11721,7 +11727,7 @@ fn a_reply_to_the_one_question_a_round_shows_settles_it_beside_a_dropped_repeat(
         json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices.",
                "remainingAmbiguities": ["Which locale?"]}),
     );
-    model.push("assess", vague());
+    model.push("assess", assessed(&[("Which locale?", "medium", None)]));
     model.push(
         "ask",
         json!({"phase": "questions", "questions": [
