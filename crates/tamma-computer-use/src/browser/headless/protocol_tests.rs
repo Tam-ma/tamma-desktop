@@ -655,6 +655,26 @@ fn observer_tab_fixture(
                         json!({"result": {"value": true}})
                     }
                 }
+                "Network.loadNetworkResource" => {
+                    let url = params["url"].as_str().unwrap();
+                    let net_error = |name: &str| json!({"success": false, "netErrorName": name});
+                    let resource = if url.contains("/found") {
+                        json!({"success": true, "httpStatusCode": 200, "stream": "body-1"})
+                    } else if url.contains("/refused") {
+                        net_error("net::ERR_CONNECTION_REFUSED")
+                    } else if url.contains("/no-name") {
+                        net_error("net::ERR_NAME_NOT_RESOLVED")
+                    } else if url.contains("/aborted") {
+                        net_error("net::ERR_ABORTED")
+                    } else {
+                        json!({
+                            "success": false,
+                            "httpStatusCode": 404,
+                            "netErrorName": "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+                        })
+                    };
+                    json!({ "resource": resource })
+                }
                 _ => json!({}),
             };
             peer.send(&json!({"id": request["id"], "result": result}));
@@ -796,4 +816,110 @@ fn declared_icon_history_cap_overflow_marks_loader_unknown_and_fails_closed() {
         drop(backend);
         worker.join().unwrap();
     }
+}
+
+/// A page whose icons read as `read` in a browser that never requests an icon, so what is logged
+/// comes from the backend's own check.
+fn page_that_replaced_icons(
+    read: Value,
+) -> (HeadlessChromiumBackend, std::thread::JoinHandle<Vec<Value>>) {
+    let (backend, worker) = observer_tab_fixture(vec![read; 4]);
+    // No icon request is coming from this browser: don't wait for one.
+    lock(&backend.state)
+        .tabs
+        .get_mut("tab")
+        .unwrap()
+        .favicon_wait
+        .per_request = Duration::from_millis(500);
+    backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+    (backend, worker)
+}
+
+/// As Chrome logs an icon of its own whose server refuses the connection or has no address. An
+/// aborted request (a navigation) says nothing about the icon, and a URL that isn't http(s) is
+/// never requested.
+#[test]
+fn a_replaced_icon_whose_server_cannot_be_reached_is_logged() {
+    let icon = |name: &str| format!("http://127.0.0.1:8080/{name}");
+    let icons = [
+        icon("refused.ico"),
+        icon("no-name.ico"),
+        icon("aborted.ico"),
+        "file:///etc/hosts".to_owned(),
+    ];
+    let (backend, worker) = page_that_replaced_icons(json!({"result": {"value": {
+        "ok": true, "urls": icons, "since_load": icons, "live": [],
+    }}}));
+    let logged = backend
+        .console("tab")
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.text, e.url.unwrap()))
+        .collect::<Vec<_>>();
+    let failed = |error: &str| format!("Failed to load resource: {error}");
+    assert_eq!(
+        logged,
+        [
+            (failed("net::ERR_CONNECTION_REFUSED"), icon("refused.ico")),
+            (failed("net::ERR_NAME_NOT_RESOLVED"), icon("no-name.ico")),
+        ]
+    );
+    drop(backend);
+    let requested = worker
+        .join()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c["method"] == "Network.loadNetworkResource")
+        .count();
+    assert_eq!(requested, 3, "never the file: URL");
+}
+
+#[test]
+fn icons_replaced_before_chrome_asked_for_them_are_checked_once() {
+    let icon = |name: &str| format!("http://127.0.0.1:8080/{name}");
+    let read = json!({"result": {"value": {
+        "ok": true,
+        "urls": [icon("before-load.ico"), icon("missing.ico"), icon("found.ico"), icon("now.ico")],
+        "since_load": [icon("missing.ico#a"), icon("missing.ico"), icon("found.ico"), icon("now.ico")],
+        "live": [icon("now.ico")],
+    }}});
+    let (backend, worker) = page_that_replaced_icons(read);
+    let logged = |entries: Vec<ConsoleEntry>| {
+        entries
+            .into_iter()
+            .map(|e| (e.level, e.url.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let missing = vec![("error".to_owned(), icon("missing.ico"))];
+    assert_eq!(logged(backend.console("tab").unwrap()), missing);
+    assert_eq!(logged(backend.console("tab").unwrap()), missing, "once");
+    let network = backend.network("tab").unwrap();
+    assert_eq!(network.len(), 1, "{network:?}");
+    assert_eq!(
+        (network[0].url.as_str(), network[0].status),
+        (icon("missing.ico").as_str(), 404)
+    );
+    assert_eq!(network[0].loader_id.as_deref(), Some("loader-1"));
+    assert_eq!(
+        network[0].request_id,
+        backend.console("tab").unwrap()[0].request_id,
+        "the console error names its request"
+    );
+    drop(backend);
+    let calls = worker.join().unwrap();
+    let requested = calls
+        .iter()
+        .filter(|c| c["method"] == "Network.loadNetworkResource")
+        .map(|c| c["params"]["url"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requested,
+        [icon("missing.ico"), icon("found.ico")],
+        "not the icon Chrome could never request, nor the one still declared"
+    );
+    let closed = calls.iter().filter(|c| c["method"] == "IO.close").count();
+    assert_eq!(
+        closed, 1,
+        "the body Chrome holds for the found icon is let go"
+    );
 }

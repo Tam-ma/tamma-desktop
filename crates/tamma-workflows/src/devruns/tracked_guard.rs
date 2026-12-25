@@ -518,6 +518,21 @@ pub(crate) fn restore_paths_from_baseline(
                     continue;
                 };
                 if !trusted::is_symlink(&target) && std::fs::write(&target, &bytes).is_ok() {
+                    // A deleted test script is made again without its execute bit.
+                    #[cfg(unix)]
+                    if base_tree
+                        .get(path)
+                        .is_some_and(|(mode, _)| mode == "100755")
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(meta) = std::fs::metadata(&target) {
+                            let mode = meta.permissions().mode() | 0o111;
+                            let _ = std::fs::set_permissions(
+                                &target,
+                                std::fs::Permissions::from_mode(mode),
+                            );
+                        }
+                    }
                     restored.push(path.clone());
                 }
             }
@@ -2053,6 +2068,91 @@ pub(crate) fn find_base_tracked_edits(
             "the record of the files before the run is incomplete, so Tamma cannot tell whether `{}` was changed before the run",
             e.path
         ));
+    }
+    Ok(edits)
+}
+
+/// [`find_base_tracked_edits`] for a Git tree instead of the files on disk: what a commit of
+/// `tree` records of `tracked_paths`. The two can differ: a file taken out of the index and
+/// ignored is still on disk and is missing from the commit.
+pub(crate) fn find_base_tracked_edits_in_tree(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    snapshot: &[(String, Option<String>)],
+    tree: &str,
+    tracked_paths: &[String],
+) -> std::result::Result<Vec<TrackedFileChange>, String> {
+    if tracked_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base_tree = ls_tree_base_entries(git, root, base)?;
+    let now_tree = ls_tree_base_entries(git, root, tree)?;
+    // `(path, base blob, blob in `tree`)` of each file whose content differs.
+    let mut differ: Vec<(&String, String, Option<String>)> = Vec::new();
+    let mut edits = Vec::new();
+    for path in tracked_paths {
+        let (link, blob) = match snapshot.iter().find(|(p, _)| p == path) {
+            Some((_, None)) => continue,
+            // The snapshot's links are compared on disk; their text is no blob.
+            Some((_, Some(s))) if s.starts_with(SYMLINK_SNAPSHOT_PREFIX) => continue,
+            Some((_, Some(oid))) => (false, oid.clone()),
+            None => match base_tree.get(path) {
+                Some((mode, oid)) => (mode == "120000", oid.clone()),
+                None => continue,
+            },
+        };
+        match now_tree.get(path) {
+            Some((mode, oid)) if (mode == "120000") == link => {
+                if *oid == blob {
+                    continue;
+                }
+                if !link {
+                    differ.push((path, blob, Some(oid.clone())));
+                    continue;
+                }
+            }
+            None if !link => {
+                differ.push((path, blob, None));
+                continue;
+            }
+            _ => {}
+        }
+        // A link changed, appeared or went: no text to compare.
+        edits.push(TrackedFileChange {
+            path: path.clone(),
+            base_text: String::new(),
+            now_text: now_tree.contains_key(path).then(String::new),
+            removed_tests: Vec::new(),
+            changed_tests: Vec::new(),
+            shared_changed: true,
+            base_shared: String::new(),
+            now_shared: String::new(),
+            is_helper_or_unparsed: true,
+        });
+    }
+    let mut specs = Vec::new();
+    for (path, base_blob, now_blob) in &differ {
+        specs.push((format!("base:{path}"), base_blob.clone()));
+        if let Some(oid) = now_blob {
+            specs.push((format!("now:{path}"), oid.clone()));
+        }
+    }
+    let blobs = git_batch_read_blobs(git, root, &specs)?;
+    for (path, _, now_blob) in differ {
+        let Some(base_bytes) = blobs.get(&format!("base:{path}")) else {
+            return Err(format!(
+                "baseline blob for tracked test/helper `{path}` could not be read from git"
+            ));
+        };
+        let now_bytes = blobs.get(&format!("now:{path}"));
+        if now_blob.is_some() && now_bytes.is_none() {
+            return Err(format!("the commit's blob of `{path}` could not be read"));
+        }
+        let diff = diff_tracked_file_against_base(path, base_bytes, now_bytes.map(Vec::as_slice));
+        if diff.is_existing_modified() {
+            edits.push(diff);
+        }
     }
     Ok(edits)
 }

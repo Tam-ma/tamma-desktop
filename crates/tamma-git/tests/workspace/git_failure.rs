@@ -182,7 +182,9 @@ fn sync_requires_a_readable_head_before_publishing_the_new_generation() {
     write(&fx.repo, "next", "main change");
     let advanced = commit_all(&fx.repo, "advance");
     write(&fx.base, "mode", "sync\n");
-    let err = ws.sync_branch(&rec.worktree_id).unwrap_err();
+    let err = ws
+        .sync_branch(&rec.worktree_id, tamma_git::LandsOn::LocalBranch)
+        .unwrap_err();
     assert!(matches!(err, GitError::Conflict(reason) if reason.contains("lost HEAD")));
     assert_eq!(git(&rec.worktree_path, &["rev-parse", "HEAD"]), advanced);
     let persisted = fx.workspace().get(&rec.worktree_id).unwrap();

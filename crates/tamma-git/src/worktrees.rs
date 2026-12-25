@@ -971,6 +971,7 @@ impl Workspace {
             requested_base_ref: req.base_ref.clone(),
             resolved_base_ref: resolved_ref,
             resolved_base_oid: resolved_oid.clone(),
+            synced_base_oids: Vec::new(),
             started_from_origin,
             head: None,
             ownership_state: Ownership::Pending,
@@ -1641,6 +1642,29 @@ impl Workspace {
         let git =
             crate::repo_guard::guard(&self.git, &rec.worktree_path, original, recorded.as_ref())?;
         Ok(git.with_defaults(self.no_hooks_option()?))
+    }
+
+    /// The git to compare a managed worktree with its base, and whether it is
+    /// [`Self::guarded_git`]. When that refuses (a protected setting changed since the worktree
+    /// was made, as a first `npm install` with husky does, or there are grafts), it is one that
+    /// may only read objects by id. Fails when the worktree's git folders are not the ones it
+    /// was made with.
+    pub fn comparison_git(&self, rec: &WorktreeRecord) -> Result<(Git, bool)> {
+        let refused = match self.guarded_git(rec) {
+            Ok(git) => return Ok((git, true)),
+            Err(e) => e,
+        };
+        let recorded = self.read(|m| m.repo_states.get(&rec.worktree_id).cloned());
+        let git = crate::repo_guard::object_reader(
+            &self.git,
+            &rec.worktree_path,
+            rec.repo_common_dir.parent(),
+            recorded.as_ref(),
+            &self.empty_hooks_dir()?.join("no-grafts"),
+        )?
+        .with_defaults(self.no_hooks_option()?);
+        tracing::warn!(code = ?refused.code(), "comparing a worktree with its base by object reads only");
+        Ok((git, false))
     }
 
     /// `-c core.hooksPath=<an empty folder Tamma owns>`: no hook runs.

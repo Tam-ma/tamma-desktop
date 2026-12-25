@@ -335,15 +335,18 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
 export type RepoDiscoveryState = { workflowId: string; status: string; failed: boolean };
 
 /**
- * Why a search cannot run: the store has no such flow ("unavailable"), or it did not load
- * ("disabled"). About the computer, so it holds for every project. A search whose flow is still
+ * Why a search cannot run: the store has no such flow ("unavailable"), it did not load
+ * ("disabled"), the store turned it off ("turned_off"), or the flows it starts nest too deep
+ * ("too_deep"). About the computer, so it holds for every project. A search whose flow is still
  * coming is not refused: it is kept ([`DaemonState.repoSearchHeld`]).
  */
-export type RepoSearchOff = "" | "unavailable" | "disabled";
+export type RepoSearchOff = "" | "unavailable" | "disabled" | "turned_off" | "too_deep";
 
 /** The reasons `workflow.shared.run` gives when there is no flow to start. */
 const SEARCH_OFF: Record<string, RepoSearchOff> = {
   flow_unavailable: "unavailable",
+  flow_turned_off: "turned_off",
+  flow_too_deep: "too_deep",
 };
 
 /** The flow Desktop starts to look for a project's repositories. */

@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use tamma_git::repos::FoundRepo;
 use tamma_workflows::engine::StageDef;
 use tamma_workflows::shared_flows::{
-    load, load_dir, outcome, primitive, FlowStamp, FlowVersion, Loaded, OnGone, RecordSummary,
-    RepoRegistry, DISABLED_EVENT, ENGINE_API_VERSION, FOUND_EVENT, REPOS_EVENT,
+    load, load_dir, outcome, primitive, FlowRange, FlowStamp, FlowVersion, Loaded, OnGone,
+    RecordSummary, RepoRegistry, DISABLED_EVENT, ENGINE_API_VERSION, FOUND_EVENT, REPOS_EVENT,
 };
 
 /// One `record_found` call: project, relative folders, gone rule, stamp.
@@ -1126,6 +1126,135 @@ fn a_definitions_folder_holds_one_file_per_version_and_sets_aside_what_does_not_
         .contains("another id"));
 }
 
+/// The sample flows, with the flow store's switch off for `off`.
+fn turned_off(off: &[&str]) -> Loaded {
+    let mut flows = load_dir(&samples());
+    flows.turned_off = off.iter().map(|id| (*id).to_owned()).collect();
+    flows
+}
+
+#[test]
+fn a_run_going_when_its_flow_is_turned_off_finishes_also_after_a_restart() {
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+    let first = start(&wf, "person-request", false);
+    assert_eq!(first["status"], "running", "{first}");
+    wf.set_shared_flows(turned_off(&[SAMPLE]));
+    // Another start is answered with the run already going: it goes on.
+    let again = start(&wf, "project-opened", false);
+    assert_eq!(again["joined"], true, "{again}");
+    assert_eq!(again["workflow_id"], first["workflow_id"]);
+    drop(wf);
+    // After a restart it resumes and ends on the version it started with.
+    let (restarted, registry) = open(&h, &root, false);
+    restarted.set_shared_flows(turned_off(&[SAMPLE]));
+    restarted.recover().unwrap();
+    let id = first["workflow_id"].as_str().unwrap();
+    assert_eq!(common::status(&restarted, id)["status"], "completed");
+    assert_eq!(registry.calls.lock().unwrap().len(), 1);
+    // Once it ended, a start runs nothing and says why.
+    let next = start(&restarted, "person-request", true);
+    assert_eq!(next["skipped"], true, "{next}");
+    assert_eq!(next["reason"], "flow_turned_off");
+    assert_eq!(next["workflow_id"], Value::Null);
+    assert!(h.events_of(DISABLED_EVENT).is_empty());
+}
+
+/// A flow turned off two levels down what a flow starts (`requires.flows`) refuses the start
+/// up front, naming it: no run, no step.
+#[test]
+fn a_flow_turned_off_deep_in_what_a_flow_starts_refuses_its_start_before_any_step() {
+    let h = harness();
+    let (wf, registry) = open(&h, &project(&h), false);
+    let range = FlowRange::try_from("^1.0".to_owned()).unwrap();
+    let mut flows = turned_off(&["sample.leaf"]);
+    let base = flows.flow(SAMPLE).unwrap().clone();
+    let starting = |id: &str, to: Option<&str>| {
+        let mut flow = base.clone();
+        flow.id = id.to_owned();
+        flow.requires.flows = to.map(|to| (to.to_owned(), range)).into_iter().collect();
+        flow
+    };
+    // Made past the load's checks: no step of the sample starts a flow.
+    flows.flows.retain(|f| f.id != SAMPLE);
+    flows.flows.extend([
+        starting(SAMPLE, Some("sample.mid")),
+        starting("sample.mid", Some("sample.leaf")),
+        starting("sample.leaf", None),
+    ]);
+    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request",
+                     "wait": true});
+    let refused = wf
+        .shared_flow_run_in(&flows, ask.clone(), "local:test")
+        .unwrap();
+    assert_eq!(
+        refused,
+        json!({"flow_id": SAMPLE, "skipped": true, "reason": "flow_turned_off",
+               "turned_off": "sample.leaf",
+               "why": "a flow it starts is turned off in the flow store",
+               "workflow_id": null})
+    );
+    let list = wf.workflow_list(json!({})).unwrap();
+    let runs = list["workflows"].as_array().unwrap();
+    assert!(
+        !runs.iter().any(|r| r["definition_id"] == SAMPLE),
+        "{runs:?}"
+    );
+    assert!(registry.calls.lock().unwrap().is_empty());
+    assert!(h.events_of(FOUND_EVENT).is_empty());
+    // On again, the same start runs.
+    flows.turned_off.clear();
+    let ran = wf.shared_flow_run_in(&flows, ask, "local:test").unwrap();
+    assert_eq!(ran["status"], "completed", "{ran}");
+}
+
+/// The sample flows, with the sample starting a chain of flows one level deeper than a run may
+/// start child runs (made past the load's checks).
+fn nesting_too_deep() -> Loaded {
+    let range = FlowRange::try_from("^1.0".to_owned()).unwrap();
+    let mut flows = turned_off(&[]);
+    let base = flows.flow(SAMPLE).unwrap().clone();
+    let depth = usize::from(tamma_core::MAX_WORKFLOW_DEPTH);
+    let ids: Vec<String> = std::iter::once(SAMPLE.to_owned())
+        .chain((1..=depth + 1).map(|n| format!("sample.level{n}")))
+        .collect();
+    flows.flows.retain(|f| f.id != SAMPLE);
+    for (i, id) in ids.iter().enumerate() {
+        let mut flow = base.clone();
+        flow.id = id.clone();
+        flow.requires.flows = ids
+            .get(i + 1)
+            .map(|to| (to.clone(), range))
+            .into_iter()
+            .collect();
+        flows.flows.push(flow);
+    }
+    flows
+}
+
+/// Flows that start each other deeper than a run may start child runs are refused up front
+/// through `workflow.shared.run` (`flow_too_deep`), with no flow named and nothing run.
+#[test]
+fn a_flow_whose_starts_nest_too_deep_refuses_its_start_before_any_step() {
+    let h = harness();
+    let (wf, registry) = open(&h, &project(&h), false);
+    let flows = nesting_too_deep();
+    let depth = usize::from(tamma_core::MAX_WORKFLOW_DEPTH);
+    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request",
+                     "wait": true});
+    let refused = wf.shared_flow_run_in(&flows, ask, "local:test").unwrap();
+    assert_eq!(
+        refused,
+        json!({"flow_id": SAMPLE, "skipped": true, "reason": "flow_too_deep",
+               "turned_off": null,
+               "why": format!("the flows it starts nest deeper than {depth} levels"),
+               "workflow_id": null})
+    );
+    assert!(registry.calls.lock().unwrap().is_empty());
+    assert!(h.events_of(FOUND_EVENT).is_empty());
+}
+
 /// Review of #1124 (M3, round 3 L2): how long a trigger's starts may be kept while the flow
 /// downloads is the flow's (`held_start_max_age_secs`, engine 3, optional, at least 1 s), with
 /// no most of Tamma's: a definition asking for 0, or naming it below engine 3, is refused when
@@ -1280,6 +1409,50 @@ fn a_kept_start_its_flow_does_not_run_says_why_by_how_the_flow_came() {
     assert_eq!(held_lines(&h).last(), Some(&kind(HeldStartEnd::Recent)));
     assert_eq!(held_lines(&h).len(), 4);
     assert_eq!(sample_runs_and_kept(&h), (1, 0));
+}
+
+/// Re-review of #1116 (1): a kept start whose flow comes switched off in the flow store, or
+/// nesting too deep, ends saying so, never that the store no longer offers it. One whose flow
+/// the index lists as switched off while its file still downloads is not kept waiting for it,
+/// and a new start of that flow is refused with its reason, never kept.
+#[test]
+fn a_kept_start_whose_flow_comes_switched_off_or_too_deep_says_so() {
+    use tamma_workflows::prompt_wait::HeldStartEnd;
+    let kind = |end: HeldStartEnd| end.kind().to_owned();
+    let h = harness();
+    let root = project(&h);
+    let (wf, _) = open(&h, &root, false);
+
+    // Its flow comes, switched off.
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(turned_off(&[SAMPLE]));
+    assert_eq!(held_lines(&h), [kind(HeldStartEnd::TurnedOff)]);
+    // The index lists it switched off, its file still downloading: the kept start ends now.
+    let listed_off = Loaded {
+        downloading: [SAMPLE.to_owned()].into(),
+        turned_off: [SAMPLE.to_owned()].into(),
+        ..Default::default()
+    };
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(listed_off);
+    assert_eq!(
+        held_lines(&h),
+        [kind(HeldStartEnd::TurnedOff), kind(HeldStartEnd::TurnedOff)]
+    );
+    let ask = json!({"flow_id": SAMPLE, "project_id": "proj", "trigger": "person-request"});
+    let answer = wf.shared_flow_start(ask, "local:test").unwrap();
+    assert_eq!(answer["reason"], "flow_turned_off", "{answer}");
+    assert_eq!(answer["held"], Value::Null, "{answer}");
+    // The flows it starts come nesting too deep.
+    wf.set_shared_flows(not_fetched());
+    kept_start(&wf, "person-request", "local:test");
+    wf.set_shared_flows(nesting_too_deep());
+    assert_eq!(held_lines(&h).last(), Some(&kind(HeldStartEnd::TooDeep)));
+    assert_eq!(held_lines(&h).len(), 3);
+    assert_eq!(sample_runs_and_kept(&h), (0, 0));
+    assert!(!held_lines(&h).contains(&kind(HeldStartEnd::Unavailable)));
 }
 
 /// How kept start `id` ended, by what a cancel of it answers: its run started, or it is gone
