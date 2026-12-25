@@ -21,8 +21,13 @@ icon, so its 404 was rightly ignored.
 
 The backend now keeps such requests, with the document that sent them, and requests each once when
 the console is read. A missing icon is logged under the replaced document, which `visual_verify`
-already blocks. Chrome's automatic `/favicon.ico` request is left out when the replaced page is
-known to have declared no such icon.
+already blocks. A `/favicon.ico` request is left out unless the replaced page is known to have
+declared it, because Chrome sends that one by itself.
+
+The first version also blocked a `/favicon.ico` of a page that was never read. The review found two
+orders in which that blames a good page that has no icon and redirects at once: the page is replaced
+in the same batch of events as its load (after a click), or between its load and the read (in
+`navigate`). Both are now tests, and both failed with the first version.
 
 The order is made certain by the test server, which answers the icon only once the next page runs,
 and in a scripted browser by the events themselves. No test uses a clock for it.
@@ -33,6 +38,9 @@ and in a scripted browser by the events themselves. No test uses a clock for it.
 - A second request for the same URL in the server's log can belong to the next page. In the CI log
   that was the clue: Chrome doesn't ask again for an icon whose result it has.
 
+- "Unknown, so block" is not always the safe side. Pages that redirect at once are common and are
+  often never read, so here it would have blocked good pages at random.
+
 ## Keep doing
 - Run a new test against the source from before a suspected change. It settles who caused a failure.
 
@@ -40,10 +48,7 @@ and in a scripted browser by the events themselves. No test uses a clock for it.
 - Clearing what is in flight at a navigation without asking who still needs the answer.
 
 ## Open
-- If the replaced page could not be read before it was gone, what it declared is unknown and its
-  missing `/favicon.ico` blocks, as unknown icons do elsewhere. A page without an icon that
-  redirects at once could be blocked that way. It did not happen in 7 runs of the test for it.
-- A page that declares `/favicon.ico` only after it was last read, and leaves before the answer, is
-  taken for one that declares none.
+- A page that declares a missing `/favicon.ico`, was never read (or not since it declared it) and
+  leaves before the answer still passes, as before. An icon at any other URL is caught.
 - An icon Chrome had not requested yet when the page moved on is still not checked.
 - The static preview server's own icons are skipped here too (issue #1208).

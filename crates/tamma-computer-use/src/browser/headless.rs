@@ -507,12 +507,13 @@ impl RequestMethodTracker {
         lost
     }
 
-    /// Whether `icon` is the `/favicon.ico` Chrome asks for by itself, for a document known to
-    /// have declared no such icon. Without a good read of that document it isn't known.
+    /// Whether `icon` is the `/favicon.ico` Chrome asks for by itself, for a document not known to
+    /// have declared it.
+    ///
+    /// A page that is replaced soon after its load is often never read. Taking "unknown" for
+    /// "declared" here would block a good page that has no icon and redirects at once.
     fn is_undeclared_probe(&self, icon: &UnansweredIcon) -> bool {
         is_auto_favicon_ico_url(&icon.url)
-            && self.has_snapshotted_loader(&icon.loader_id)
-            && !self.uncertain_icon_loaders.contains(&icon.loader_id)
             && !self
                 .declared_icons_for(&icon.loader_id)
                 .iter()

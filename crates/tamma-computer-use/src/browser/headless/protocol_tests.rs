@@ -646,9 +646,16 @@ fn observer_tab_fixture(
                 "Runtime.evaluate" => {
                     let expr = params["expression"].as_str().unwrap();
                     if expr == DECLARED_ICONS_READ_JS {
-                        eval_iter.next().unwrap_or_else(
+                        let mut read = eval_iter.next().unwrap_or_else(
                             || json!({"result": {"value": {"ok": true, "urls": []}}}),
-                        )
+                        );
+                        // What the browser does between the read's arrival and its answer.
+                        if let Value::Array(events) = read["events_first"].take() {
+                            for event in events {
+                                peer.send(&event);
+                            }
+                        }
+                        read
                     } else if expr == "window.location.href" {
                         json!({"result": {"value": Value::Null}})
                     } else {
@@ -940,13 +947,8 @@ fn logs_after_an_icon_request(
         None => json!({"exceptionDetails": {"text": "the document is gone"}}),
     };
     let (backend, worker) = page_that_replaced_icons(read);
-    let ask = (
-        "Network.requestWillBeSent",
-        json!({
-            "requestId": "icon", "loaderId": "loader-1", "type": "Other",
-            "initiator": {"type": "other"}, "request": {"method": "GET", "url": asked},
-        }),
-    );
+    let mut ask = icon_asked_by("loader-1");
+    ask.1["request"]["url"] = json!(asked);
     let events = std::iter::once(ask)
         .chain(then)
         .map(|(method, params)| CdpEvent {
@@ -1072,11 +1074,99 @@ fn an_icon_whose_page_was_replaced_before_the_answer_is_logged_for_that_page() {
     }
 }
 
+/// Chrome asks for `/favicon.ico` by itself, so for a page that was never read that URL doesn't
+/// show that the page declared it. Any other URL does.
 #[test]
-fn a_replaced_page_whose_declared_icons_are_unknown_has_its_icon_checked() {
+fn a_replaced_page_that_was_never_read_has_only_a_declared_icon_checked() {
     let (console, _, requested) = logs_after_an_icon_request(None, FAVICON, vec![next_document()]);
-    assert_eq!(requested, [FAVICON]);
+    assert!(requested.is_empty(), "{requested:?}");
+    assert!(console.is_empty(), "{console:?}");
+
+    let other = "http://127.0.0.1:8080/other.ico";
+    let (console, _, requested) = logs_after_an_icon_request(None, other, vec![next_document()]);
+    assert_eq!(requested, [other]);
     assert_eq!(console.len(), 1, "{console:?}");
+}
+
+fn icon_asked_by(loader: &str) -> Event {
+    (
+        "Network.requestWillBeSent",
+        json!({
+            "requestId": "icon", "loaderId": loader, "type": "Other",
+            "initiator": {"type": "other"}, "request": {"method": "GET", "url": FAVICON},
+        }),
+    )
+}
+
+/// After a click, one batch of events can hold the load of a page without an icon, Chrome's
+/// automatic request and the commit of the page it redirects to. The read that the load asks for
+/// then reaches the last page, and the one before is never read.
+#[test]
+fn a_page_without_an_icon_replaced_in_the_batch_of_its_load_is_not_blamed() {
+    let (backend, worker) =
+        page_that_replaced_icons(json!({"result": {"value": {"ok": true, "urls": []}}}));
+    let batch = vec![
+        (
+            "Page.frameNavigated",
+            json!({"frame": {"id": "frame-1", "url": "http://127.0.0.1:8080/b", "loaderId": "loader-b"}}),
+        ),
+        ("Page.loadEventFired", json!({})),
+        icon_asked_by("loader-b"),
+        next_document(),
+    ];
+    let events = batch
+        .into_iter()
+        .map(|(method, params)| CdpEvent {
+            method: method.to_owned(),
+            params,
+            session_id: Some("session".to_owned()),
+        })
+        .collect();
+    {
+        let mut state = lock(&backend.state);
+        let tab = state.tabs.get_mut("tab").unwrap();
+        tab.ingest(events);
+        let tracker = &tab.process.request_methods;
+        assert!(tracker.has_snapshotted_loader("loader-next"));
+        assert!(!tracker.has_snapshotted_loader("loader-b"), "never read");
+        assert_eq!(tracker.unanswered_icons.len(), 1);
+    }
+    let console = backend.console("tab").unwrap();
+    assert!(console.is_empty(), "{console:?}");
+    drop(backend);
+    worker.join().unwrap();
+}
+
+/// In `navigate`, a page without an icon can be replaced between its load and the read, which
+/// then fails.
+#[test]
+fn a_page_without_an_icon_replaced_before_its_read_is_not_blamed() {
+    let events = [icon_asked_by("loader-1"), next_document()].map(
+        |(method, params)| json!({"method": method, "sessionId": "session", "params": params}),
+    );
+    let (backend, worker) = observer_tab_fixture(vec![json!({
+        "events_first": events,
+        "exceptionDetails": {"text": "Cannot find context with specified id"},
+    })]);
+    // No answer and no other request is coming from this browser: don't wait for one.
+    lock(&backend.state)
+        .tabs
+        .get_mut("tab")
+        .unwrap()
+        .favicon_wait
+        .per_request = Duration::from_millis(500);
+    backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+    {
+        let mut state = lock(&backend.state);
+        let tracker = &state.tabs.get_mut("tab").unwrap().process.request_methods;
+        assert!(tracker.is_declared_icons_unknown(Some("loader-1")));
+        assert_eq!(tracker.current_loader_id.as_deref(), Some("loader-next"));
+        assert_eq!(tracker.unanswered_icons.len(), 1);
+    }
+    let console = backend.console("tab").unwrap();
+    assert!(console.is_empty(), "{console:?}");
+    drop(backend);
+    worker.join().unwrap();
 }
 
 /// What must not be asked for again: Chrome's automatic `/favicon.ico` request of a page that

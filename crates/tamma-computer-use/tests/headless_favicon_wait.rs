@@ -777,10 +777,10 @@ fn missing_icons_replaced_in_the_turn_that_declared_them_are_all_logged() {
     backend.close_tab(&tab);
 }
 
-/// A page that declares `/favicon.ico`, which is missing, and moves to `/clean` once Chrome has
-/// asked for it. The icon is answered only once `/clean` runs, so its result always comes too late
-/// for the page that asked.
-fn site_that_moves_on_before_its_icon_is_answered(head: &str) -> Site {
+/// A page that moves to `/clean` once Chrome has asked for its `icon`, which is missing. The icon
+/// is answered only once `/clean` runs, so its result always comes too late for the page that
+/// asked.
+fn site_that_moves_on_before_its_icon_is_answered(head: &str, icon_path: &'static str) -> Site {
     let after = |mut route: Route, path: &'static str| {
         route.after = Some(path);
         route
@@ -791,34 +791,30 @@ fn site_that_moves_on_before_its_icon_is_answered(head: &str) -> Site {
             head,
             "<h1>One</h1><script>addEventListener('load', () => fetch('/icon-asked').then(() => location.replace('/clean')));</script>",
         ),
-        after(icon("/icon-asked"), "/favicon.ico"),
-        after(
-            not_found_after("/favicon.ico", Duration::ZERO),
-            "/clean-runs.js",
-        ),
+        after(icon("/icon-asked"), icon_path),
+        after(not_found_after(icon_path, Duration::ZERO), "/clean-runs.js"),
         page("/clean", "", "<h1>Clean</h1><script src=\"/clean-runs.js\"></script>"),
     ])
 }
 
-/// The `/favicon.ico` console errors after a visit to that site: whether each belongs to the
+/// The console errors about `icon_path` after a visit to that site: whether each belongs to the
 /// page the tab ended on.
-/// Chrome tells of `/clean`'s own request only, which it sends whatever `/` declared.
-fn favicon_errors_after_moving_on(head: &str) -> Option<Vec<bool>> {
+fn icon_errors_after_moving_on(head: &str, icon_path: &'static str) -> Option<Vec<bool>> {
     let (backend, tab, _dir) = browser()?;
-    let site = site_that_moves_on_before_its_icon_is_answered(head);
+    let site = site_that_moves_on_before_its_icon_is_answered(head, icon_path);
     let current = backend.navigate(&tab, &site.url("/")).unwrap().loader_id;
     assert_eq!(pathname(&backend, &tab), "/clean");
     let received = site.received.lock().unwrap().clone();
     let at = |path: &str| received.iter().position(|p| p == path);
     assert!(
-        at("/favicon.ico").unwrap() < at("/clean").unwrap(),
+        at(icon_path).unwrap() < at("/clean").unwrap(),
         "the first page's icon was asked for: {received:?}"
     );
     let console = backend.console(&tab).unwrap();
     let network = backend.network(&tab).unwrap();
     let errors = console
         .iter()
-        .filter(|e| e.url.as_deref() == Some(site.url("/favicon.ico").as_str()))
+        .filter(|e| e.url.as_deref() == Some(site.url(icon_path).as_str()))
         .map(|e| {
             let request = network.iter().find(|n| n.request_id == e.request_id);
             request.unwrap().loader_id == current
@@ -828,17 +824,20 @@ fn favicon_errors_after_moving_on(head: &str) -> Option<Vec<bool>> {
     Some(errors)
 }
 
+/// Not `/favicon.ico`: that one is checked only if the page was read before it moved on, which
+/// nothing here makes certain. The scripted-browser tests cover it.
 #[test]
 fn a_missing_icon_is_logged_when_its_page_moves_on_before_the_answer() {
-    let declared = "<link rel=\"icon\" href=\"/favicon.ico\">";
-    if let Some(errors) = favicon_errors_after_moving_on(declared) {
-        assert_eq!(errors.iter().filter(|current| !**current).count(), 1);
+    let declared = "<link rel=\"icon\" href=\"/declared.ico\">";
+    if let Some(errors) = icon_errors_after_moving_on(declared, "/declared.ico") {
+        assert_eq!(errors, [false], "once, under the page that declared it");
     }
 }
 
+/// `/clean` makes the same request by itself, so only an error of the first page counts.
 #[test]
 fn chromes_own_favicon_request_is_not_logged_when_its_page_moves_on() {
-    if let Some(errors) = favicon_errors_after_moving_on("") {
+    if let Some(errors) = icon_errors_after_moving_on("", "/favicon.ico") {
         assert!(errors.iter().all(|current| *current), "{errors:?}");
     }
 }
