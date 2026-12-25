@@ -51,7 +51,7 @@ async fn run(w: &World, takes_nothing_to_do: bool) -> (Value, WorkflowRow) {
             issue_title: "Check the docs",
             issue_summary: "",
             issue_labels: &[],
-            person: "local:test",
+            person: true,
             client_request_id: None,
             seat_scope: None,
         })
