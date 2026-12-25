@@ -782,6 +782,7 @@ impl Workflows {
             model: pick.and_then(|m| serde_json::from_str(&m).ok()),
             options: None,
             strict_pin: false,
+            private_folder: false,
         })
     }
 

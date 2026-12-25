@@ -165,6 +165,7 @@ fn switching_the_orchestrator_s_model_is_not_refused_while_a_judge_runs() {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
         request.allowed_tools = Some(Vec::new());
         on_chat_key.reply(&request)
@@ -264,6 +265,7 @@ fn a_judge_turn_leaves_no_route_behind() {
         model: None,
         options: None,
         strict_pin: false,
+        private_folder: false,
     };
     chat.reply(&main).unwrap();
     let answered = judge_key();

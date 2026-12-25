@@ -3496,6 +3496,7 @@ impl Workflows {
             workflow_id: Some(turn_key.to_owned()),
             run_id: Some(workflow_id.to_owned()),
             strict_pin: pin.is_some(),
+            private_folder: false,
             model: pin,
             options: None,
         });

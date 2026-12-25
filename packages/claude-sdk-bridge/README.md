@@ -50,6 +50,8 @@ Approvals fail closed. An unanswered request is denied after 10 minutes, on inte
 
 v2 replaced v1's freeform `approval.updatedInput` with `stripDisableSandbox` (#478). A v1 bridge and a v2 driver (or the reverse) fail at the `start`/`ready` handshake, before any tool runs, rather than on the first sandbox-off request.
 
+Two optional `start` fields are sent only when needed, and always as `true`: `requireToolApproval` (every tool asks) and `ownSettingsOnly` (a turn in a private folder: no user, project or local settings, no other MCP servers, prompting mode). A bridge built before a field existed refuses such a turn, and the driver says to update and rebuild the bridge. The bridge is not shipped with the app, so rebuild it from the same Tamma version after an update.
+
 ## Development
 
 ```sh

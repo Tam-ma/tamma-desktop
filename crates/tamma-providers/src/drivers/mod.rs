@@ -44,4 +44,5 @@ pub use harness::{HarnessDriver, HarnessSpec, OfficialDriverFactory};
 pub use http_api::{HttpApi, HttpApiDriver, HttpLimits, OpenAiMode};
 pub use scripted::{
     Counters, InteractiveTurn, RedeemMode, ScriptedAccount, ScriptedDriver, ScriptedFactory,
+    SeenSandbox,
 };
