@@ -945,6 +945,7 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
     assert_ne!(parked.join().unwrap(), ApprovalDecision::AllowOnce);
 }
 
+mod container_tests;
 mod gridcalc_v0154_orchestrator_tests;
 mod gridcalc_v0154_tests;
 mod gridcalc_v0160_tests;

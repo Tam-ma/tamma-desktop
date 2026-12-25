@@ -99,7 +99,12 @@ impl ReaderPolicy {
                         cls.level = elevated.level;
                     }
                 }
-                let force = cls.action_missing().then_some(ReasonCode::ActionMissing);
+                let unread = cls.action_missing()
+                    || tamma_decide::orchestrator::shell::hidden_container(
+                        input,
+                        &cls.part_decisions,
+                    );
+                let force = unread.then_some(ReasonCode::ActionMissing);
                 (cls, force)
             }
             "Read" => (

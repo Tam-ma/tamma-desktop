@@ -168,6 +168,11 @@ impl<'a> Ask<'a> {
     }
 }
 
+/// Whether `ask` runs containers in a way Tamma cannot fully read: no model is asked about it.
+pub(crate) fn unread_container(ask: &Ask<'_>) -> bool {
+    ask.with_shared(tamma_decide::orchestrator::route::unread_container)
+}
+
 /// The desktop's approval policy for one ask, as [`tamma_decide::orchestrator`] asks it.
 #[derive(Debug)]
 pub(crate) struct Port<'a> {
