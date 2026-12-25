@@ -203,9 +203,11 @@ export class UsageStore {
     if (this.activeProbes < MAX_ACTIVE_PROBES) this.activeProbes++;
     else await new Promise<void>((resolve) => this.waiters.push(resolve));
     const sequence = ++this.sequence;
+    // Without the app's session Tamma takes only a quiet check, which still reads the limits.
+    const asks = person && !this.daemon.needsDesktopRestart;
     try {
       if (generation !== this.generation) return;
-      const result = await this.daemon.request("daemon_call", { op: { op: "quota_probe", instance_id: id, ...(person ? { person } : {}) } });
+      const result = await this.daemon.request("daemon_call", { op: { op: "quota_probe", instance_id: id, ...(asks ? { person: true } : {}) } });
       if (generation !== this.generation) return;
       const response = result as {usage?: unknown; account?: unknown};
       const [updated] = normalizeQuotaSnapshot({accounts: [response.usage ?? response.account]});

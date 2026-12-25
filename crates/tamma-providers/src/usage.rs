@@ -618,6 +618,20 @@ impl UsageState {
         self.cannot_run_tool = None;
     }
 
+    /// Sets the account aside for `code`, its tool being `tool`. A refusal of its approvals
+    /// stays over another one, which could clear by itself.
+    pub fn refuse(&mut self, code: String, tool: Option<String>, now: i64) {
+        let approvals = |code: &str| crate::driver::is_approvals_refusal(code);
+        if self.cannot_run.as_deref().is_some_and(approvals)
+            && !approvals(&code)
+            && self.stays_set_aside(tool.as_deref())
+        {
+            return;
+        }
+        self.set_cannot_run(Some(code), now);
+        self.cannot_run_tool = tool;
+    }
+
     /// Whether a quiet check that found the tool working leaves the account set aside
     /// (`tool`: the program installed now).
     pub fn stays_set_aside(&self, tool: Option<&str>) -> bool {

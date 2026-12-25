@@ -1139,10 +1139,10 @@ impl Wire for StreamJsonWire {
                         let exit_code = is_error.then(|| exit_code_line(&text)).flatten();
                         let call = st.open_calls.remove(&id);
                         let tool = call.as_ref().map(|(tool, _)| tool.as_str());
-                        if !st.asked_tools.contains(&id)
+                        let asked = st.asked_tools.contains(&id) || st.asked_unnamed(tool);
+                        if !asked
                             && !(is_error
                                 && refused_by_itself(tool, &text, v.get("tool_use_result")))
-                            && !st.asked_unnamed(tool)
                         {
                             st.unasked.push(call);
                         }

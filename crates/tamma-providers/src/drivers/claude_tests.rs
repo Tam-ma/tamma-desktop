@@ -3444,6 +3444,14 @@ fn a_call_that_ran_without_a_question_stops_the_turn() {
             result("a", false, "x"),
             result("b", false, "x"),
         ],
+        // It was used up by the call it was about, although that one never ran.
+        vec![
+            bash("a"),
+            ask(None, "Bash"),
+            result("a", true, "<tool_use_error>x</tool_use_error>"),
+            bash("b"),
+            result("b", false, "x"),
+        ],
         vec![
             call("a", "Write", json!({})),
             ask(None, "Bash"),

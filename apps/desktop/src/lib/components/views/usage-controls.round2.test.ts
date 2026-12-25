@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, it, vi } from "vitest";
-import { usage } from "../../stores/usage.svelte";
+import type { DaemonStore } from "../../stores/daemon.svelte";
+import { UsageStore, usage } from "../../stores/usage.svelte";
 import { ui } from "../../stores/ui.svelte";
 import UsageLimits from "./UsageLimits.svelte";
 
@@ -51,4 +52,19 @@ it("keeps the limits tab usable when a refresh reports an error", async () => {
   } finally {
     usage.error = null;
   }
+});
+
+it.each([true, false])("the refresh button asks as the person, where the app has its session: %s", async (verified) => {
+  const sent: unknown[] = [];
+  const row = { instance_id: "work", check_enabled: true };
+  const request = async (_command: string, {op}: {op: {op: string}}) => {
+    if (op.op === "quota_probe") sent.push(op);
+    return op.op === "quota_probe" ? { usage: row } : { accounts: [row] };
+  };
+  const store = new UsageStore({ request, state: { accounts: [] }, needsDesktopRestart: !verified } as unknown as DaemonStore, null);
+  vi.spyOn(usage, "checkAll").mockImplementation((options) => store.checkAll(options));
+  usage.loading = false;
+  render(UsageLimits);
+  await fireEvent.click(screen.getByLabelText("Refresh usage and limits"));
+  await vi.waitFor(() => expect(sent).toEqual([{ op: "quota_probe", instance_id: "work", ...(verified ? { person: true } : {}) }]));
 });
