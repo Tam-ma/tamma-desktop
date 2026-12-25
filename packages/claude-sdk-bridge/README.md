@@ -46,7 +46,7 @@ One JSON object per line. The full schema lives in [`src/protocol.ts`](./src/pro
 | bridge → driver | `error` | A fatal failure (client-safe text) |
 | bridge → driver | `done` | The session ended |
 
-Approvals fail closed. An unanswered request is denied after 10 minutes, on interrupt, or when the driver closes stdin. Unknown frames, unknown fields and protocol-version mismatches are rejected.
+Approvals fail closed. An open request waits for the driver's answer; an interrupt, or the driver closing stdin, denies it. Unknown frames, unknown fields and protocol-version mismatches are rejected.
 
 v2 replaced v1's freeform `approval.updatedInput` with `stripDisableSandbox` (#478). A v1 bridge and a v2 driver (or the reverse) fail at the `start`/`ready` handshake, before any tool runs, rather than on the first sandbox-off request.
 

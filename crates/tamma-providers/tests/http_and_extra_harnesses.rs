@@ -2263,6 +2263,48 @@ fn http_turns_reach_an_added_server_through_tamma_and_the_turns_approvals() {
     }
 }
 
+/// Approvals a person answers three days later, by the turn's own clock.
+#[cfg(feature = "test-fixtures")]
+fn answered_days_later(decision: ApprovalDecision) -> TurnExecutionContext {
+    let clock = Arc::new(tamma_providers::driver::PersonWaitClock::default());
+    let asked = clock.clone();
+    TurnExecutionContext::new(Arc::new(CollectingSink::new()))
+        .with_person_wait(clock)
+        .with_approvals(Arc::new(FnApprovals(move |_: &ApprovalRequest| {
+            let wait = asked.begin();
+            asked.advance(Duration::from_secs(72 * 3600));
+            std::thread::sleep(Duration::from_millis(250));
+            wait.answered();
+            decision.clone()
+        })))
+}
+
+/// A direct API turn goes on with the person's answer, however late it comes.
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn an_http_turn_goes_on_with_an_answer_days_later() {
+    for (decision, calls) in [
+        (ApprovalDecision::AllowOnce, 1),
+        (ApprovalDecision::deny("no"), 0),
+    ] {
+        let (first, second) = tool_round(HttpApi::Anthropic);
+        let (base, _rx) = serve(vec![first, second]);
+        let (_t, mut ctx) = mk_ctx("anthropicApi", json!({"base_url": base}), Some(CANARY));
+        ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+        let factory = Arc::new(InProcessTammaFactory::default());
+        let out = http_driver(HttpApi::Anthropic)
+            .with_tool_host(factory.clone())
+            .run_turn_streaming(
+                &ctx,
+                &req("m", "use my notes"),
+                &answered_days_later(decision),
+            )
+            .unwrap();
+        assert_eq!(out.output, "done");
+        assert_eq!(factory.calls.lock().unwrap().len(), calls);
+    }
+}
+
 /// Across multi-round HTTP tool loops (Anthropic, OpenAI Responses, Chat Completions), a model
 /// reported in round 0 is preserved when round 1 omits it, a distinct round-1 model is recorded
 /// in `aux_models` rather than overwriting primary, and missing models stay `None`.

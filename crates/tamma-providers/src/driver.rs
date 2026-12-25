@@ -1871,7 +1871,8 @@ impl TurnControl {
     }
 }
 
-/// Default bound on how long a turn waits for an approval decision before denying.
+/// Default bound on how long a turn waits for an approval decision before denying. The time a
+/// person is being asked is not part of it ([`PersonWaitClock`]).
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Default bounded grace window for receiving a worker's in-memory result after the worker
@@ -1889,17 +1890,18 @@ fn recovery_deadline(grace_deadline: Instant) -> Instant {
     grace_deadline + RECOVERY_READ_WINDOW
 }
 
-/// The most person-wait time one turn's time limit leaves out. A turn's hard wall-clock
-/// ceiling is its time limit plus this (30 min + 2 h with the drivers' defaults), so a turn
-/// that keeps waiting on people still ends.
-pub const MAX_PERSON_WAIT_CREDIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How often a wait for a decision looks at the clock again.
+const DECISION_POLL: Duration = Duration::from_millis(100);
 
 /// The time a turn spent waiting for a person: approvals and questions a person was asked.
 /// Overlapping waits count once. A wait counts while it is open and, once closed, only when
-/// the person answered it (a timed-out or cancelled ask is the turn's own time).
+/// the person ended it, by an answer or a cancel (a timed-out ask is the turn's own time).
 #[derive(Debug, Default)]
 pub struct PersonWaitClock {
     state: Mutex<WaitState>,
+    /// How far tests have moved the clock on.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    moved_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -1919,7 +1921,8 @@ pub struct PersonWait<'a> {
 impl PersonWait<'_> {
     /// The person answered: the wait is credited.
     pub fn answered(self) {
-        self.answered_at(Instant::now());
+        let now = self.clock.now();
+        self.answered_at(now);
     }
 
     fn answered_at(self, at: Instant) {
@@ -1939,9 +1942,31 @@ impl PersonWaitClock {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The time now, by which every wait for a person and every turn limit is measured.
+    pub fn now(&self) -> Instant {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            Instant::now() + Duration::from_millis(self.moved_ms.load(Ordering::SeqCst))
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        Instant::now()
+    }
+
+    /// Moves the clock on by `by`, instead of waiting. Tests only.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn advance(&self, by: Duration) {
+        let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+        self.moved_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Whether a person is being asked now.
+    pub(crate) fn waiting(&self) -> bool {
+        !self.lock().open.is_empty()
+    }
+
     /// Opens a wait for a person, starting now.
     pub fn begin(&self) -> PersonWait<'_> {
-        self.begin_at(Instant::now())
+        self.begin_at(self.now())
     }
 
     fn begin_at(&self, at: Instant) -> PersonWait<'_> {
@@ -2036,6 +2061,8 @@ pub struct TurnExecutionContext {
     steer: Option<Mutex<mpsc::Receiver<String>>>,
     durable_steer: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     pub approval_timeout: Duration,
+    /// A person can answer this turn's questions, however long they take.
+    pub(crate) person_attends: bool,
     /// Bounded grace window after a decision worker claims `WORKER_WON` before recovering the
     /// committed decision from durable storage (never blocks indefinitely).
     pub worker_commit_grace: Duration,
@@ -2317,6 +2344,7 @@ impl TurnExecutionContext {
             steer: None,
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            person_attends: false,
             worker_commit_grace: DEFAULT_WORKER_COMMIT_GRACE,
             person_wait: Arc::default(),
             sandbox: Arc::default(),
@@ -2410,6 +2438,12 @@ impl TurnExecutionContext {
 
     pub fn with_control(mut self, control: TurnControl) -> Self {
         self.cancel = control;
+        self
+    }
+
+    /// See [`Self::person_attends`].
+    pub(crate) fn with_person_attending(mut self, attends: bool) -> Self {
+        self.person_attends = attends;
         self
     }
 
@@ -2563,8 +2597,8 @@ impl TurnExecutionContext {
             let _ = tx.send(handler.decide_judged(&owned));
         });
         let bound = timeout.min(self.approval_timeout);
-        let (decision, may_change) = rx
-            .recv_timeout(bound)
+        let (decision, may_change) = self
+            .await_decision(&rx, self.now(), bound)
             .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
         if decision.is_allow() && may_change {
             self.side_effects_allowed.store(true, Ordering::Relaxed);
@@ -2581,16 +2615,14 @@ impl TurnExecutionContext {
         let Some(handler) = self.approvals.clone() else {
             return DenyAllApprovals.decide(req);
         };
-        let call_deadline = gate_ctx.started_at + self.approval_timeout;
         let (tx, rx) = mpsc::channel();
         let owned = req.clone();
         let owned_ctx = gate_ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(handler.decide_judged_with_gate_ctx(&owned, &owned_ctx));
         });
-        let remaining = call_deadline.saturating_duration_since(Instant::now());
-        let (decision, may_change) = rx
-            .recv_timeout(remaining)
+        let (decision, may_change) = self
+            .await_decision(&rx, gate_ctx.started_at, self.approval_timeout)
             .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
         if decision.is_allow() && may_change {
             self.side_effects_allowed.store(true, Ordering::Relaxed);
@@ -2631,7 +2663,6 @@ impl TurnExecutionContext {
         let Some(handler) = self.approvals.clone() else {
             return ApprovalDecision::deny(violation.denial_message());
         };
-        let call_deadline = gate_ctx.started_at + self.approval_timeout;
         let (tx, rx) = mpsc::channel();
         let worker_handler = Arc::clone(&handler);
         let worker_req = req.clone();
@@ -2682,7 +2713,7 @@ impl TurnExecutionContext {
             };
             let _ = tx.send(res);
         });
-        self.finish_gated_approval(handler, req, gate, rx, handle, call_deadline)
+        self.finish_gated_approval(handler, req, gate, rx, handle, gate_ctx.started_at)
     }
 
     /// Decides an approval request that fell outside the turn's `allowed_tools` allowlist,
@@ -2708,7 +2739,6 @@ impl TurnExecutionContext {
         let Some(handler) = self.approvals.clone() else {
             return ApprovalDecision::deny(violation.denial_message());
         };
-        let call_deadline = gate_ctx.started_at + self.approval_timeout;
         let (tx, rx) = mpsc::channel();
         let worker_handler = Arc::clone(&handler);
         let worker_req = req.clone();
@@ -2724,7 +2754,7 @@ impl TurnExecutionContext {
                 &worker_ctx,
             ));
         });
-        self.finish_gated_approval(handler, req, gate, rx, handle, call_deadline)
+        self.finish_gated_approval(handler, req, gate, rx, handle, gate_ctx.started_at)
     }
 
     fn finish_gated_approval(
@@ -2734,10 +2764,10 @@ impl TurnExecutionContext {
         gate: Arc<ApprovalGate>,
         rx: mpsc::Receiver<(ApprovalDecision, bool)>,
         handle: std::thread::JoinHandle<()>,
-        call_deadline: Instant,
+        started: Instant,
     ) -> ApprovalDecision {
-        let initial_wait = call_deadline.saturating_duration_since(Instant::now());
-        let (decision, may_change) = match rx.recv_timeout(initial_wait) {
+        let first = self.await_decision(&rx, started, self.approval_timeout);
+        let (decision, may_change) = match first {
             Ok(res) => res,
             Err(recv_err) => {
                 if gate.try_claim_timeout() {
@@ -2821,13 +2851,47 @@ impl TurnExecutionContext {
         &self.person_wait
     }
 
-    /// The turn's time since `started`, less the time it waited for a person (at most
-    /// [`MAX_PERSON_WAIT_CREDIT`]): what the turn's time limit counts.
+    /// The time now, by the clock that measures the turn's waits.
+    pub fn now(&self) -> Instant {
+        self.person_wait.now()
+    }
+
+    /// A decision from `rx`, within `bound` of `started`. The time a person is being asked is
+    /// not counted: their answer has no deadline here.
+    fn await_decision<T>(
+        &self,
+        rx: &mpsc::Receiver<T>,
+        started: Instant,
+        bound: Duration,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        loop {
+            let left = bound.saturating_sub(self.turn_time(started));
+            if left.is_zero() && !self.person_wait.waiting() {
+                return match rx.try_recv() {
+                    Ok(decided) => Ok(decided),
+                    Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Err(mpsc::RecvTimeoutError::Disconnected)
+                    }
+                };
+            }
+            let wait = left.clamp(Duration::from_millis(1), DECISION_POLL);
+            match rx.recv_timeout(wait) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                decided => return decided,
+            }
+        }
+    }
+
+    /// [`Self::working_time`] until now.
+    pub fn turn_time(&self, started: Instant) -> Duration {
+        self.working_time(self.now(), started)
+    }
+
+    /// The turn's time since `started`, less the time it waited for a person: what the turn's
+    /// time limit counts.
     pub fn working_time(&self, now: Instant, started: Instant) -> Duration {
-        let credit = self
-            .person_wait
-            .waited_between(Some(started), now)
-            .min(MAX_PERSON_WAIT_CREDIT);
+        let credit = self.person_wait.waited_between(Some(started), now);
         now.saturating_duration_since(started)
             .saturating_sub(credit)
     }
@@ -3094,7 +3158,7 @@ mod streaming_tests {
     }
 
     #[test]
-    fn a_turn_waiting_on_people_still_has_a_wall_clock_ceiling() {
+    fn all_the_time_a_person_is_asked_is_left_out_of_the_turns_limit() {
         let exec = TurnExecutionContext::default();
         let t0 = Instant::now();
         let hours = |h: u64| Duration::from_secs(h * 3600);
@@ -3108,11 +3172,17 @@ mod streaming_tests {
         exec.person_wait()
             .begin_at(t0 + hours(1))
             .answered_at(t0 + hours(4));
-        // 3.5 h waited, at most 2 h left out.
         assert_eq!(
             exec.working_time(t0 + hours(5), t0),
-            hours(5) - MAX_PERSON_WAIT_CREDIT
+            Duration::from_secs(90 * 60)
         );
+        // One still open, days later.
+        let open = exec.person_wait().begin_at(t0 + hours(5));
+        assert_eq!(
+            exec.working_time(t0 + hours(100), t0),
+            Duration::from_secs(90 * 60)
+        );
+        open.answered_at(t0 + hours(100));
     }
 
     /// Tabby v0.1.48 round 2: what an attempt was allowed decides whether its work can be

@@ -17,8 +17,6 @@ import {
   versionOf,
 } from "./sdk.js";
 
-/** Default bound on how long a tool approval may wait before it is denied. */
-export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
 /** Grace between a cooperative interrupt and a hard abort. */
 export const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
 const ERROR_BUDGET = 2_048;
@@ -34,6 +32,7 @@ export interface BridgeOptions {
   readonly loadSdk: () => Promise<{ sdk: SdkModule; version: string | null; claudeVersion?: string | null }>;
   /** The version of the Claude Code at this path (`null`: it does not say). */
   readonly versionOf?: (binary: string) => Promise<string | null>;
+  /** Denies a tool approval left open this long. Without it the driver decides how long. */
   readonly approvalTimeoutMs?: number;
   readonly interruptGraceMs?: number;
 }
@@ -65,7 +64,7 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
   const mcpServers = Object.fromEntries(
     Object.entries(start.mcpServers).map(([name, s]) => [
       name,
-      { type: "stdio" as const, command: s.command, args: [...s.args], env: { ...s.env } },
+      { type: "stdio" as const, command: s.command, args: [...s.args], env: { ...s.env }, ...(s.timeout === undefined ? {} : { timeout: s.timeout }) },
     ]),
   );
   return {
@@ -110,7 +109,7 @@ export function withoutSandboxEscape(input: Record<string, unknown>): Record<str
 interface Pending {
   readonly input: Record<string, unknown>;
   readonly resolve: (r: PermissionResult) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
+  readonly timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /**
@@ -118,7 +117,7 @@ interface Pending {
  * (0 after a clean `done`, 1 after a fatal error).
  */
 export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<number> {
-  const approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+  const { approvalTimeoutMs } = options;
   const interruptGraceMs = options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
   const lines = io.lines[Symbol.asyncIterator]();
   let failed = false;
@@ -182,10 +181,10 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
       }
       nextRequest += 1;
       const requestId = `a${nextRequest}`;
-      const timer = setTimeout(
-        () => settle(requestId, { behavior: "deny", message: "approval timed out" }),
-        approvalTimeoutMs,
-      );
+      const timer =
+        approvalTimeoutMs === undefined
+          ? undefined
+          : setTimeout(() => settle(requestId, { behavior: "deny", message: "approval timed out" }), approvalTimeoutMs);
       pending.set(requestId, { input, resolve, timer });
       context.signal.addEventListener(
         "abort",

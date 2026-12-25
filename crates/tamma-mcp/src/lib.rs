@@ -84,9 +84,10 @@ enum ArgType {
 /// The largest object argument (`tamma_mcp_call`'s `arguments`).
 const MAX_OBJECT_ARG_BYTES: usize = 256 * 1024;
 
-/// How long `tamma_mcp_call` waits: the turn's approval (the person may be asked, up to five
-/// minutes), starting the server, and the tool itself (up to ten minutes).
-pub const MCP_CALL_TIMEOUT_MS: u64 = 16 * 60_000;
+/// How long `tamma_mcp_call` waits: 24 days, about the longest a timer in Node takes. The
+/// person may be asked first, and their answer has no deadline; `tammad` bounds the rest of the
+/// call (starting the server, and the tool itself).
+pub const MCP_CALL_TIMEOUT_MS: u64 = 24 * 24 * 60 * 60_000;
 
 #[derive(Debug, Clone, Copy)]
 struct Arg {

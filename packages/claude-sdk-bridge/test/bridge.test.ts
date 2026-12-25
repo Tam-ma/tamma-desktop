@@ -199,7 +199,7 @@ describe("runBridge", () => {
         forkSession: true,
         cwd: "/work/repo",
         claudeBinary: "/opt/claude/bin/claude",
-        mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" } } },
+        mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" }, timeout: 2_073_600_000 } },
       }),
     );
     expect(await s.done).toBe(0);
@@ -218,7 +218,7 @@ describe("runBridge", () => {
       cwd: "/work/repo",
       pathToClaudeCodeExecutable: "/opt/claude/bin/claude",
       includePartialMessages: true,
-      mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" } } },
+      mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" }, timeout: 2_073_600_000 } },
     });
     expect(options?.abortController).toBeInstanceOf(AbortController);
     s.lines.close();
@@ -445,6 +445,38 @@ describe("runBridge", () => {
     expect(await start("/opt/claude", async (b) => (b === "/opt/claude" ? "2.3.4" : null))).toBe("2.3.4");
     expect(await start(null, async () => "2.3.4")).toBe("9.8.7");
     expect(await start("/opt/claude", async () => Promise.reject(new Error("no")))).toBeNull();
+  });
+
+  it("keeps an approval open for days, until the driver answers", async () => {
+    const decisions: unknown[] = [];
+    const { sdk } = mockSdk(async function* (args) {
+      const { signal } = new AbortController();
+      decisions.push(await args.options.canUseTool("Bash", { command: "ls" }, { signal }));
+      decisions.push(await args.options.canUseTool("Bash", { command: "ls" }, { signal }));
+      yield result("ok");
+    });
+    const s = session(sdk);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      s.lines.push(startFrame());
+      for (const [id, answer] of [
+        ["a1", '"behavior":"allow","scope":"once"'],
+        ["a2", '"behavior":"deny","message":"no"'],
+      ]) {
+        await vi.advanceTimersByTimeAsync(3 * 86_400_000);
+        expect(s.out.at(-1)).toMatchObject({ type: "approval_request", requestId: id });
+        expect(decisions).toHaveLength(id === "a1" ? 0 : 1);
+        s.lines.push(`{"type":"approval","requestId":"${id}",${answer}}`);
+      }
+      expect(await s.done).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(decisions).toEqual([
+      { behavior: "allow", updatedInput: { command: "ls" } },
+      { behavior: "deny", message: "no" },
+    ]);
+    s.lines.close();
   });
 
   it("fails closed when an approval times out", async () => {

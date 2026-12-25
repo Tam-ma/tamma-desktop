@@ -86,6 +86,11 @@ pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
     Ok(())
 }
 
+/// How long a CLI waits for a tool of a server Tamma gives it: 24 days, about the longest a
+/// timer in Node takes. Such a call can wait for a person's answer, which has no deadline;
+/// Tamma bounds everything else in it.
+pub const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 24 * 60 * 60);
+
 /// The `{"mcpServers": {...}}` document understood by Claude Code and the Agent SDK.
 pub fn mcp_servers_json(specs: &[McpServerSpec]) -> Value {
     mcp_servers_json_with_internal_tamma_env(specs, &[])
@@ -110,6 +115,8 @@ fn mcp_servers_json_with_internal_tamma_env(
                 "command": s.command,
                 "args": s.args,
                 "env": env,
+                // Without it Claude Code gives up on a call it hears nothing of for 30 minutes.
+                "timeout": u64::try_from(TOOL_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
             }),
         );
     }
@@ -220,6 +227,8 @@ mod tests {
             assert_eq!(v["mcpServers"]["tamma"]["command"], "tamma");
             assert_eq!(v["mcpServers"]["tamma"]["args"][0], "mcp");
             assert_eq!(v["mcpServers"]["tamma"]["type"], "stdio");
+            // A person's answer inside a call has no deadline.
+            assert_eq!(v["mcpServers"]["tamma"]["timeout"], 24 * 86_400_000_u64);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

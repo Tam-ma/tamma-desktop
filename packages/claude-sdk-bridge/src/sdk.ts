@@ -49,7 +49,7 @@ export interface SdkOptions {
   readonly forkSession?: boolean;
   readonly mcpServers?: Record<
     string,
-    { type: "stdio"; command: string; args: string[]; env: Record<string, string> }
+    { type: "stdio"; command: string; args: string[]; env: Record<string, string>; timeout?: number }
   >;
   readonly cwd?: string;
   readonly pathToClaudeCodeExecutable?: string;

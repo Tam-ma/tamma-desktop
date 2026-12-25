@@ -1679,7 +1679,7 @@ fn drive_inner(
             // further result is coming, so the peer has `cancel_grace` to close stdout.
             kill_at = Some(now + limits.cancel_grace);
         }
-        if exec.working_time(now, started) >= limits.turn_timeout {
+        if exec.turn_time(started) >= limits.turn_timeout {
             peer.process.kill();
             return Err(attach_claude_partial(
                 ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),

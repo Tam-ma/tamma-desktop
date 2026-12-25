@@ -36,6 +36,8 @@ export interface McpStdioServer {
   readonly command: string;
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string>>;
+  /** How long Claude Code waits for one of its tools, in ms. */
+  readonly timeout?: number;
 }
 
 export interface StartFrame {
@@ -165,11 +167,16 @@ function parseMcpServers(v: unknown): Record<string, McpStdioServer> {
     if (!isObject(env) || !Object.values(env).every((e) => typeof e === "string")) {
       throw new ProtocolError(`MCP server \`${name}\` env must map strings to strings`);
     }
+    const timeout = raw["timeout"];
+    if (timeout !== undefined && (typeof timeout !== "number" || !Number.isSafeInteger(timeout) || timeout <= 0)) {
+      throw new ProtocolError(`MCP server \`${name}\` timeout must be a positive integer`);
+    }
     out[name] = {
       type: "stdio",
       command,
       args: args as string[],
       env: env as Record<string, string>,
+      ...(timeout === undefined ? {} : { timeout }),
     };
   }
   return out;

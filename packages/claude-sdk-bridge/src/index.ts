@@ -1,5 +1,4 @@
 export {
-  DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_INTERRUPT_GRACE_MS,
   type BridgeIo,
   type BridgeOptions,

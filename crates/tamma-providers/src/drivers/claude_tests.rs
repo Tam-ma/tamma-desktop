@@ -2049,6 +2049,32 @@ fn a_persons_answer_longer_than_the_turn_limit_does_not_end_the_turn() {
     assert_eq!(err.message, "turn timed out");
 }
 
+/// The person takes longer than the turn's 30 minutes and the 2 hours once left out of them:
+/// the turn goes on when they answer.
+#[test]
+fn a_persons_answer_after_hours_does_not_end_the_turn() {
+    let clock = Arc::new(crate::driver::PersonWaitClock::default());
+    let asked = clock.clone();
+    let (_, exec) = collecting();
+    let exec = exec
+        .with_person_wait(clock)
+        .with_approvals(Arc::new(FnApprovals(move |_: &ApprovalRequest| {
+            let wait = asked.begin();
+            asked.advance(Duration::from_secs(72 * 3600));
+            std::thread::sleep(Duration::from_millis(150));
+            wait.answered();
+            ApprovalDecision::AllowOnce
+        })));
+    let (peer, _) = one_ask_then_done();
+    let wire = StreamJsonWire;
+    let long = SessionLimits {
+        turn_timeout: Duration::from_secs(30 * 60),
+        ..limits()
+    };
+    let out = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, long).unwrap();
+    assert_eq!(out.output, "done");
+}
+
 /// Tamma keeps its own sandbox on for every agent command: a request that asked to turn the
 /// sandbox off and was allowed is answered with the flag removed, on both transports, so
 /// Claude Code's own sandbox (when the person has it on) stays on too. Other requests are
@@ -3304,6 +3330,18 @@ fn a_call_that_ran_without_a_question_stops_the_turn() {
         vec![
             result("a", None, true, "Permission to use Bash has been denied."),
             result(
+                "c",
+                None,
+                true,
+                "WebFetch denied access to domain:example.com.",
+            ),
+            result(
+                "d",
+                None,
+                true,
+                "Skill execution blocked by permission rules",
+            ),
+            result(
                 "b",
                 None,
                 true,
@@ -3320,6 +3358,17 @@ fn a_call_that_ran_without_a_question_stops_the_turn() {
     for ran in [
         vec![result("a", None, false, "x"), end()],
         vec![result("a", None, true, "Exit code 1"), end()],
+        // Errors of calls that ran, without an exit code.
+        vec![result("a", None, true, "connect ECONNREFUSED"), end()],
+        vec![
+            result(
+                "a",
+                None,
+                true,
+                "EACCES: permission denied, open '/x'\nPermission to use it has been denied",
+            ),
+            end(),
+        ],
         vec![
             ask(Some("a")),
             result("a", None, false, "x"),
@@ -3329,18 +3378,6 @@ fn a_call_that_ran_without_a_question_stops_the_turn() {
     ] {
         let (r, killed) = checked_turn(ran.clone());
         let e = r.unwrap_err();
-            result(
-                "c",
-                None,
-                true,
-                "WebFetch denied access to domain:example.com.",
-            ),
-            result(
-                "d",
-                None,
-                true,
-                "Skill execution blocked by permission rules",
-            ),
         assert_eq!(e.code, Some(ReasonCode::ClaudeCodeDidNotAsk), "{ran:?}");
         assert_eq!(e.kind, ErrorKind::CannotRun);
         // Tamma stopped it: another account can go on with the work.
@@ -3359,17 +3396,6 @@ fn the_bridge_starts_no_turn_on_an_old_or_unknown_claude_code() {
             .unwrap();
         let (peer, _) = mock(move |m| {
             m.emit(json!({"type": "ready", "protocol": BRIDGE_PROTOCOL_VERSION}));
-        // Errors of calls that ran, without an exit code.
-        vec![result("a", None, true, "connect ECONNREFUSED"), end()],
-        vec![
-            result(
-                "a",
-                None,
-                true,
-                "EACCES: permission denied, open '/x'\nPermission to use it has been denied",
-            ),
-            end(),
-        ],
             assert_eq!(m.recv()["type"], "start");
             m.emit(
                 json!({"type": "settings", "settings": settings_answer(|_| {}),
@@ -3503,7 +3529,8 @@ fn a_real_claude_code_asks_whatever_the_persons_rules_allow() {
         format!(
             "#!/bin/sh\nexport HOME='{}' ANTHROPIC_BASE_URL=http://127.0.0.1:{port} \\\n  \
              ANTHROPIC_API_KEY=stand-in DISABLE_AUTOUPDATER=1 \\\n  \
-             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexec '{}' \"$@\"\n",
+             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \\\n  \
+             CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=1000 MCP_TOOL_TIMEOUT=1000\nexec '{}' \"$@\"\n",
             dir.display(),
             claude.to_string_lossy(),
         ),
@@ -3549,33 +3576,6 @@ fn a_real_claude_code_asks_whatever_the_persons_rules_allow() {
     asked.sort();
     // The sub-agent asks for its own command too.
     assert_eq!(asked, ["Agent", "Bash", "Bash", "Read", "mcp__demo__peek"]);
-}
-
-/// An MCP server with one tool, `peek`.
-#[cfg(unix)]
-const STAND_IN_MCP: &str = r#"
-import json, sys
-for line in sys.stdin:
-    q = json.loads(line)
-    if "id" not in q:
-        continue
-    r = {}
-    if q["method"] == "initialize":
-        r = {"protocolVersion": q["params"]["protocolVersion"], "capabilities": {"tools": {}},
-             "serverInfo": {"name": "demo", "version": "1"}}
-    elif q["method"] == "tools/list":
-        r = {"tools": [{"name": "peek", "description": "peek", "annotations": {"readOnlyHint": True},
-                        "inputSchema": {"type": "object", "properties": {}}}]}
-    elif q["method"] == "tools/call":
-        r = {"content": [{"type": "text", "text": "ok"}]}
-    print(json.dumps({"jsonrpc": "2.0", "id": q["id"], "result": r}), flush=True)
-"#;
-
-/// Answers one model request: the next tool call of a fixed list, then "done".
-#[cfg(unix)]
-fn stand_in_model(stream: std::net::TcpStream, file: &Path) {
-    use std::io::{BufRead, Read};
-    let mut reader = std::io::BufReader::new(stream);
     // The three calls it refused itself (a `deny` rule, wrong input, no such tool) needed no
     // question.
     let failed: Vec<_> = sink
@@ -3592,6 +3592,34 @@ fn stand_in_model(stream: std::net::TcpStream, file: &Path) {
         .collect();
     assert_eq!(failed.len(), 3, "{failed:?}");
     assert!(!project.join("made").exists());
+}
+
+/// An MCP server with one tool, `peek`.
+#[cfg(unix)]
+const STAND_IN_MCP: &str = r#"
+import json, sys, time
+for line in sys.stdin:
+    q = json.loads(line)
+    if "id" not in q:
+        continue
+    r = {}
+    if q["method"] == "initialize":
+        r = {"protocolVersion": q["params"]["protocolVersion"], "capabilities": {"tools": {}},
+             "serverInfo": {"name": "demo", "version": "1"}}
+    elif q["method"] == "tools/list":
+        r = {"tools": [{"name": "peek", "description": "peek", "annotations": {"readOnlyHint": True},
+                        "inputSchema": {"type": "object", "properties": {}}}]}
+    elif q["method"] == "tools/call":
+        time.sleep(3)  # longer than the time limits set for the program
+        r = {"content": [{"type": "text", "text": "ok"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": q["id"], "result": r}), flush=True)
+"#;
+
+/// Answers one model request: the next tool call of a fixed list, then "done".
+#[cfg(unix)]
+fn stand_in_model(stream: std::net::TcpStream, file: &Path) {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(stream);
     let mut length = 0;
     let mut first = String::new();
     loop {
@@ -3629,6 +3657,9 @@ fn stand_in_model(stream: std::net::TcpStream, file: &Path) {
             json!(["mcp__demo__peek", {}]),
             json!(["Agent", {"description": "d", "prompt": "SUB_AGENT", "subagent_type":
                 "general-purpose", "run_in_background": false}]),
+            json!(["Bash", {"command": "touch made", "description": "make"}]),
+            json!(["Read", {}]),
+            json!(["NoSuchTool", {}]),
         ]
     };
     let done = messages
@@ -3657,9 +3688,6 @@ fn stand_in_model(stream: std::net::TcpStream, file: &Path) {
         ("application/json", json!({"input_tokens": 1}).to_string())
     } else if q["stream"] == true {
         let events = [
-            json!(["Bash", {"command": "touch made", "description": "make"}]),
-            json!(["Read", {}]),
-            json!(["NoSuchTool", {}]),
             json!({"type": "message_start", "message": message}),
             json!({"type": "content_block_start", "index": 0, "content_block": block}),
             json!({"type": "content_block_delta", "index": 0, "delta": delta}),

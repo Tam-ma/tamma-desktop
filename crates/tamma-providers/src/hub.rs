@@ -10111,7 +10111,7 @@ impl ProviderHub {
             if let Some(e) = exec {
                 let waited = e
                     .person_wait()
-                    .waited_between(Some(dispatch.started), std::time::Instant::now());
+                    .waited_between(Some(dispatch.started), e.now());
                 dispatch.person_wait_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
             }
             match result {
