@@ -9300,7 +9300,12 @@ impl ProviderHub {
                         let mut accounts = inner.state.unavailable_accounts(&e, now);
                         if let Some(why) = tell_own_settings(&mut accounts, &attempts) {
                             let detail = o["suspension"]["detail"].as_str().unwrap_or_default();
-                            o["suspension"]["detail"] = json!(format!("{why} {detail}"));
+                            let detail = json!(format!("{why} {detail}"));
+                            // The question about a weaker model has the same text.
+                            if o.contains_key("error") {
+                                o["error"]["message"] = detail.clone();
+                            }
+                            o["suspension"]["detail"] = detail;
                         }
                         let mut quota = inner.state.episode_quota_notice(&e, now);
                         if !accounts.is_empty() {

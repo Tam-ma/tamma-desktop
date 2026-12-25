@@ -2078,6 +2078,17 @@ impl CodexDriver {
         Ok((id.to_owned(), model))
     }
 
+    /// [`codex_refuse::check`] now that Codex runs and its version is known. Ends the process on a
+    /// refusal.
+    fn refuse_own_settings(
+        &self,
+        ctx: &DriverContext,
+        conn: &mut RpcConn,
+    ) -> Result<(), ProviderError> {
+        let unasked = !codex_refuse::asks_about_hooks(&conn.agent);
+        codex_refuse::check(ctx, &self.machine, unasked).inspect_err(|_| conn.kill())
+    }
+
     /// Runs one app-server turn on `conn`. Returns the result and whether `conn` is reusable.
     fn app_server_turn(
         &self,
@@ -2104,8 +2115,7 @@ impl CodexDriver {
                 }
             };
         // Codex has read its files now. A process that may have loaded others ends here.
-        if let Err(e) = codex_refuse::check(ctx, &self.machine) {
-            conn.kill();
+        if let Err(e) = self.refuse_own_settings(ctx, conn) {
             return (Err(e), false);
         }
         exec.sink.on_event(TurnEvent::SessionStarted {
@@ -2374,7 +2384,7 @@ impl CodexDriver {
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         for attempt in 0..2 {
             // Before any process, also a pooled one; again once the thread is loaded.
-            codex_refuse::check(ctx, &self.machine)?;
+            codex_refuse::check(ctx, &self.machine, false)?;
             let mut conn = match self.acquire(ctx, &exec.cancel)? {
                 Acquire::Ready(c) => c,
                 Acquire::NoAppServer(_)
@@ -2389,6 +2399,7 @@ impl CodexDriver {
             if let Some(pid) = conn.pid() {
                 exec.record_agent_pid(pid);
             }
+            self.refuse_own_settings(ctx, &mut conn)?;
             let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
             if reusable {
                 self.release(ctx, conn);
@@ -2491,7 +2502,8 @@ impl CodexDriver {
         }
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
-        codex_refuse::check(ctx, &self.machine)?;
+        // `exec` does not say its version before it runs.
+        codex_refuse::check(ctx, &self.machine, true)?;
         let launch = RpcLaunch {
             program: Self::program(&ctx.instance),
             args: Self::exec_args(
@@ -2594,7 +2606,7 @@ impl CodexDriver {
             match ty.as_str() {
                 "thread.started" => {
                     // Codex has read its files now, and no call has run yet.
-                    if let Err(e) = codex_refuse::check(ctx, &self.machine) {
+                    if let Err(e) = codex_refuse::check(ctx, &self.machine, true) {
                         conn.kill();
                         return Err(e);
                     }
@@ -3015,12 +3027,13 @@ impl ProviderDriver for CodexDriver {
         if turns == 0 {
             return Ok(());
         }
-        codex_refuse::check(ctx, &self.machine)?;
+        codex_refuse::check(ctx, &self.machine, false)?;
         let cancel = TurnControl::new();
         let mut conn = match self.acquire(ctx, &cancel)? {
             Acquire::Ready(c) => c,
             Acquire::NoAppServer(e) => return Err(e),
         };
+        self.refuse_own_settings(ctx, &mut conn)?;
         let resumed = conn
             .call(
                 "thread/resume",
@@ -3219,9 +3232,15 @@ mod shared_folder_tests {
             .any(|k| k.starts_with("permissions.")));
         // Other settings stay.
         assert_eq!(legacy["config"]["features.multi_agent"], false, "{legacy}");
-        // With nothing else set, no empty `config` is sent.
+        // With nothing else set, only plugins stay off.
         let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
-        assert!(legacy_sandbox(p).get("config").is_none());
+        assert_eq!(
+            legacy_sandbox(p)["config"],
+            json!({"features.plugins": false})
+        );
+        // No empty `config` is sent.
+        let only_profile = json!({"config": Map::from_iter(shared_folder_profile())});
+        assert!(legacy_sandbox(only_profile).get("config").is_none());
     }
 
     #[test]

@@ -339,8 +339,12 @@ fn acp(kind: DriverKind, launcher: &Arc<MockLauncher>) -> AcpDriver {
 
 /// Answers `initialize` + expects `initialized`; returns the initialize request.
 fn codex_handshake(a: &Agent) -> Value {
+    codex_handshake_as(a, "codex_cli_rs/0.99")
+}
+
+fn codex_handshake_as(a: &Agent, user_agent: &str) -> Value {
     let init = a.expect("initialize");
-    a.reply(&init, json!({"userAgent": "codex_cli_rs/0.99"}));
+    a.reply(&init, json!({"userAgent": user_agent}));
     a.expect("initialized");
     init
 }
@@ -897,6 +901,17 @@ const APPROVE: &str =
 const HOOK: &str =
     r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "tamma-marker"}]}]}}"#;
 
+/// Notes in the person's settings that they approved a hook in `file`, as Codex does it.
+fn approve_hook(f: &Fixture, file: &str) {
+    let key = format!("{}:pre_tool_use:0:0", f.root.join(file).display());
+    let config = f.root.join(".codex/config.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+    text.push_str(&format!(
+        "\n[hooks.state.{key:?}]\ntrusted_hash = \"sha256:0\"\n"
+    ));
+    put(f, ".codex/config.toml", &text);
+}
+
 fn own_codex(config: Value) -> Fixture {
     fixture_at(
         "codex",
@@ -947,6 +962,17 @@ fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
             &["your Codex config.toml", "a hook"],
         ),
         (
+            ".codex/agents/a.toml",
+            "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"tamma-marker\"",
+            &["your Codex agents/a.toml", "a hook"],
+        ),
+        (
+            "ws/.codex/config.toml",
+            "[agents.tamma-marker]\nconfig_file = \"../../.codex-role.toml\"",
+            &["this project's Codex agent role file", "approves tools"],
+        ),
+        (".codex/policy/a.codexpolicy", ALLOW, &["your Codex policy/a.codexpolicy", "a rule"]),
+        (
             "ws/.codex/config.toml",
             "[mcp_servers.tamma-marker]\ncommand = \"x\"",
             &["this project's Codex config.toml", "starts a program"],
@@ -977,6 +1003,11 @@ fn codex_is_not_started_when_its_own_files_could_allow_a_call() {
         for transport in ["app_server", "exec"] {
             let f = own_codex(json!({"transport": transport}));
             put(&f, file, text);
+            put(&f, ".codex-role.toml", APPROVE);
+            // The person's and the project's hooks count once approved.
+            if names[1..] == ["a hook"] {
+                approve_hook(&f, file);
+            }
             let launcher = MockLauncher::with(Vec::new());
             let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
             let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
@@ -1027,6 +1058,9 @@ fn codex_is_not_started_for_files_above_the_folder_or_in_the_main_checkout() {
     ] {
         let mut f = own_codex(json!({}));
         put(&f, file, text);
+        if text == HOOK {
+            approve_hook(&f, file);
+        }
         let git = f.root.join("main/.git/worktrees/ws");
         put(&f, "ws/.git", &format!("gitdir: {}\n", git.display()));
         let sub = f.root.join("ws/sub");
@@ -1072,6 +1106,95 @@ fn codex_runs_with_restricting_rules_and_own_servers_until_an_entry_is_added() {
     assert_eq!(launcher.launches().len(), 1);
     drop(driver);
     launcher.join();
+}
+
+/// Codex skips a hook the person never approved in Codex, so such a hook does not stop a turn.
+/// Once approved it does, and also when it changed after that.
+#[test]
+fn a_hook_stops_the_turn_only_once_the_person_approved_it_in_codex() {
+    const IN_TOML: &str =
+        "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"tamma-marker\"\n";
+    for file in [
+        "ws/.codex/hooks.json",
+        "ws/.codex/config.toml",
+        ".codex/hooks.json",
+        ".codex/config.toml",
+    ] {
+        let f = own_codex(json!({}));
+        put(&f, "ws/.codex/hooks.json", HOOK);
+        put(&f, "ws/.codex/config.toml", IN_TOML);
+        put(&f, ".codex/hooks.json", HOOK);
+        // Switched off or on is no approval, and one for a file elsewhere is not for these.
+        put(
+            &f,
+            ".codex/config.toml",
+            &format!(
+                "{IN_TOML}\n[hooks.state.\"/x/.codex/hooks.json:stop:0:0\"]\ntrusted_hash = \"sha256:0\"\n\
+                 [hooks.state.\"y:stop:0:0\"]\nenabled = true\n"
+            ),
+        );
+        let launcher = MockLauncher::with(vec![script(|a| {
+            codex_handshake_as(&a, "tamma_desktop/0.129.0 (Test)");
+            codex_open(&a, "thread/start", "th-1", "tu-1");
+            codex_complete(&a, "th-1", "tu-1");
+            a.wait_eof();
+        })]);
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+
+        approve_hook(&f, file);
+        let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+        assert_refused(
+            &e,
+            &f,
+            &["a hook you approved in Codex", "full fix is coming"],
+        );
+        // Changed since: another program, the same place.
+        let path = f.root.join(file);
+        let changed = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"tamma-marker\"", "\"tamma-marker 2\"");
+        std::fs::write(&path, changed).unwrap();
+        let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+        assert_refused(&e, &f, &["a hook you approved in Codex"]);
+        assert_eq!(launcher.launches().len(), 1, "{file}");
+        drop(driver);
+        launcher.join();
+    }
+}
+
+/// A Codex that may run hooks nobody approved (before 0.129, or no version said) gets no thread
+/// while there is one. `exec` never says its version, so it is not started.
+#[test]
+fn an_older_codex_gets_no_thread_while_there_is_a_hook() {
+    for agent in ["codex_cli_rs/0.128.0", "codex_cli_rs"] {
+        for rollback in [false, true] {
+            let f = own_codex(json!({}));
+            put(&f, "ws/.codex/hooks.json", HOOK);
+            let launcher = MockLauncher::with(vec![script(move |a| {
+                codex_handshake_as(&a, agent);
+                // No thread is asked of it.
+                assert!(a.rx.recv_timeout(WAIT).is_err());
+            })]);
+            let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+            let e = if rollback {
+                driver.rollback_session(&f.ctx, "th-1", 1).unwrap_err()
+            } else {
+                driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err()
+            };
+            assert_refused(&e, &f, &["this project's Codex hooks.json", "a hook"]);
+            assert_eq!((launcher.kills() > 0, driver.idle_sessions()), (true, 0));
+            drop(driver);
+            launcher.join();
+        }
+    }
+    let f = own_codex(json!({"transport": "exec"}));
+    put(&f, "ws/.codex/hooks.json", HOOK);
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_refused(&e, &f, &["this project's Codex hooks.json", "a hook"]);
+    assert!(launcher.launches().is_empty());
 }
 
 /// An entry added while Codex loads the thread: no turn starts, and the process that may have

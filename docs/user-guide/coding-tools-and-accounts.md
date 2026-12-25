@@ -10,7 +10,16 @@ For each tool, you can see whether it is installed, whether sign-in is needed, a
 
 ## Codex with its own rules, hooks or approvals
 
-In Tamma, calls are approved by Tamma. For now it does not start Codex when your Codex folder, the project or this computer has a Codex rule that allows commands, a hook, or a setting that approves tools by itself, or when the project's Codex settings start a program. The work goes to the next model for the role. With no other model, Tamma says which file it is: remove the entry, or use another tool. Rules that only forbid or ask are fine. Codex plugins are off in Tamma's turns.
+In Tamma, calls are approved by Tamma. For now it does not start Codex when one of these is in your Codex folder (`~/.codex`), in the project's `.codex` folder or in this computer's Codex settings:
+
+- a rule that allows commands. Codex saves one itself when you choose not to be asked again: look in `~/.codex/rules/default.rules`;
+- a hook you approved in Codex. A hook you never approved is fine with Codex 0.129 or later, which skips it;
+- a setting that approves tools by itself;
+- in the project's settings, anything that starts a program.
+
+The work goes to the next model for the role. With no other model, Tamma says which file it is: remove the entry, or use another tool. Rules that only forbid or ask are fine. Codex plugins are off in Tamma's turns.
+
+A full fix is coming: Codex will then run in Tamma without these entries, and you can keep them.
 
 ## Sign in
 

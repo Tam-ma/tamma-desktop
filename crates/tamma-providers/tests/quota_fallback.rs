@@ -2560,16 +2560,27 @@ fn with_no_next_model_the_turn_says_which_file_stops_the_tool() {
     }
     assert_eq!(listed(&r, "b")["resets_at_ms"], json!(resets), "{r}");
 
+    // Only a weak model is left: the question about it says so too.
+    let rig = rig_with_opencode_default();
+    rig.factory.account("a").fail_next_turn(own_settings());
+    let r = rig.agent_turn("wf-weak");
+    assert_eq!(r["suspension"]["reason"], "weaker_model_only", "{r}");
+    for text in [&r["error"]["message"], &r["suspension"]["detail"]] {
+        assert!(
+            text.as_str().unwrap().starts_with(&own_settings().message),
+            "{r}"
+        );
+    }
+
     // A turn that may only run on this account.
     let rig = Rig::new();
     rig.factory.account("a").fail_next_turn(own_settings());
-    let r = rig
-        .hub
-        .run_turn(spec(json!({
-            "workflow_id": "wf-pinned", "role": "coder", "input": "work",
-            "model": {"instance_id": "a", "model": "m"}, "strict_pin": true,
-        })))
-        .unwrap();
+    let mut pinned: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-pinned", "role": "coder", "input": "work",
+        "model": {"instance_id": "a", "model": "m"},
+    }));
+    pinned.strict_pin = true;
+    let r = rig.hub.run_turn(pinned).unwrap();
     assert_eq!(r["status"], "failed", "{r}");
     assert_eq!(r["error"]["message"], own_settings().message, "{r}");
     assert_eq!(listed(&r, "a")["detail"], own_settings().message, "{r}");

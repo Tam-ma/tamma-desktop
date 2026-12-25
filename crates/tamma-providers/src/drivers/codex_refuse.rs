@@ -5,10 +5,16 @@
 //! [`check`] looks before Codex starts, and again once the thread is loaded, and the turn goes to
 //! the next model instead ([`ReasonCode::OwnToolSettings`]).
 //!
+//! A hook of the person or the project counts only when Codex may run it: since 0.129 Codex keeps
+//! what the person approved in the person's own settings and skips every other hook. Tamma never
+//! writes there.
+//!
 //! Only reads; the message names the file and the kind of entry, never contents or a full path.
 
 use std::io::ErrorKind as IoKind;
 use std::path::{Path, PathBuf};
+
+use serde_json::Value;
 
 use crate::driver::{DriverContext, ErrorKind, ProviderError, ReasonCode};
 
@@ -23,13 +29,13 @@ fn refuse(message: String) -> ProviderError {
 
 fn found(whose: &str, file: &str, kind: &str) -> ProviderError {
     refuse(format!(
-        "Tamma did not start Codex: {whose} {file} has {kind}, and Tamma can't keep that from allowing calls yet. Remove the entry, or use another tool."
+        "Tamma did not start Codex: {whose} {file} has {kind}, and Tamma can't keep that from allowing calls yet. A full fix is coming. Until then, remove the entry or use another tool."
     ))
 }
 
 fn unreadable(whose: &str, file: &str) -> ProviderError {
     refuse(format!(
-        "Tamma did not start Codex: it can't read or understand {whose} {file}, so it can't tell what that allows. Correct the file, or use another tool."
+        "Tamma did not start Codex: it can't read or understand {whose} {file}, so it can't tell what that allows. A full fix is coming. Until then, correct the file or use another tool."
     ))
 }
 
@@ -126,15 +132,97 @@ fn any_setting(table: &toml::Table, test: &dyn Fn(&str, &toml::Value) -> bool) -
     table.iter().any(|(k, v)| test(k, v) || inside(v, test))
 }
 
-/// Refuses for a hook, a setting that approves tools and, in a project, one that starts a program.
-fn check_settings(table: &toml::Table, whose: &str, file: &str) -> Result<(), ProviderError> {
+/// The hooks Codex skips unless the person approved them, and what Codex noted as approved.
+#[derive(Default)]
+struct Hooks {
+    /// Each file with a hook, whose it is and its name.
+    files: Vec<(PathBuf, String, String)>,
+    /// `<file>:<event>:<group>:<number>` of each hook with a note of its approval.
+    approved: Vec<String>,
+}
+
+impl Hooks {
+    /// A hook in `dir/file`. Codex runs the machine's without asking, and an agent role's or a
+    /// profile's is not looked at closer.
+    fn add(&mut self, dir: &Path, whose: &str, file: &str) -> Result<(), ProviderError> {
+        if whose == MACHINE || !["hooks.json", "config.toml"].contains(&file) {
+            return Err(found(whose, file, "a hook"));
+        }
+        self.files
+            .push((dir.join(file), whose.to_owned(), file.to_owned()));
+        Ok(())
+    }
+
+    /// Refuses for a file with any approval noted, also one for a hook that changed since. With
+    /// `unasked`, this Codex may run hooks nobody approved.
+    fn check(&self, unasked: bool) -> Result<(), ProviderError> {
+        for (path, whose, file) in &self.files {
+            let approved = self.approved.iter().any(|key| {
+                key.trim()
+                    .rsplitn(4, ':')
+                    .nth(3)
+                    // Not written as Tamma knows it: it could be for this file.
+                    .is_none_or(|of| real(Path::new(of)) == real(path))
+            });
+            if approved {
+                return Err(found(whose, file, "a hook you approved in Codex"));
+            }
+            if unasked {
+                let kind = "a hook this Codex may run without your approval";
+                return Err(found(whose, file, kind));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the Codex that answered `initialize` with `agent` runs only hooks the person approved:
+/// 0.129 and later. `false` when it does not say which version it is.
+pub(super) fn asks_about_hooks(agent: &Value) -> bool {
+    // `name/1.2.3 (…)` or `name/1.2.3-alpha.4 (…)`.
+    let version = agent["userAgent"].as_str().and_then(|text| {
+        let word = text.split(['/', ' ']).nth(1)?;
+        let (number, early) = word
+            .split_once('-')
+            .map_or((word, false), |(number, _)| (number, true));
+        let mut parts = number.split('.').map(|p| p.parse::<u64>().ok());
+        Some(((parts.next()??, parts.next()??, parts.next()??), !early))
+    });
+    version.is_some_and(|v| v >= ((0, 129, 0), true))
+}
+
+fn real(path: &Path) -> PathBuf {
+    tamma_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Refuses for a setting that approves tools and, in a project, one that starts a program. Hooks
+/// go to `hooks`.
+fn check_settings(
+    table: &toml::Table,
+    dir: &Path,
+    whose: &str,
+    file: &str,
+    hooks: &mut Hooks,
+) -> Result<(), ProviderError> {
     // `state` only says which hooks are on, `managed_dir` where a hook's program is.
     let hook = |k: &str| !["state", "managed_dir", "windows_managed_dir"].contains(&k);
     match table.get("hooks") {
         None => {}
-        Some(toml::Value::Table(hooks)) => {
-            if hooks.iter().any(|(k, v)| hook(k) && is_set(v)) {
-                return Err(found(whose, file, "a hook"));
+        Some(toml::Value::Table(set)) => {
+            if set.iter().any(|(k, v)| hook(k) && is_set(v)) {
+                hooks.add(dir, whose, file)?;
+            }
+            for (key, state) in set
+                .get("state")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flatten()
+            {
+                // `trusted_hash`, and later also `trusted_content_hash`.
+                let noted = |t: &toml::Table| t.keys().any(|k| k.starts_with("trusted"));
+                if state.as_table().is_some_and(noted) {
+                    hooks.approved.push(key.clone());
+                }
             }
         }
         Some(_) => return Err(unreadable(whose, file)),
@@ -168,7 +256,10 @@ fn check_settings(table: &toml::Table, whose: &str, file: &str) -> Result<(), Pr
                 || k.ends_with("node_path"))
                 && is_set(v)
         };
-        if any_setting(table, &program) {
+        // A hook's own command counts as the hook.
+        let mut rest = table.clone();
+        rest.remove("hooks");
+        if any_setting(&rest, &program) {
             return Err(found(whose, file, "a setting that starts a program"));
         }
     }
@@ -176,7 +267,7 @@ fn check_settings(table: &toml::Table, whose: &str, file: &str) -> Result<(), Pr
 }
 
 /// `hooks.json` in `dir`.
-fn check_hooks_file(dir: &Path, whose: &str) -> Result<(), ProviderError> {
+fn check_hooks_file(dir: &Path, whose: &str, hooks: &mut Hooks) -> Result<(), ProviderError> {
     let file = "hooks.json";
     let Some(text) = read(dir, whose, file)? else {
         return Ok(());
@@ -186,39 +277,57 @@ fn check_hooks_file(dir: &Path, whose: &str) -> Result<(), ProviderError> {
         serde_json::from_str(&text).map_err(|_| unreadable(whose, file))?;
     table.remove("description");
     if table.values().any(is_set) {
-        return Err(found(whose, file, "a hook"));
+        hooks.add(dir, whose, file)?;
     }
     Ok(())
 }
 
 /// Every place in one of Codex's folders that could let a call through. Returns its `config.toml`.
-fn check_folder(dir: &Path, whose: &str) -> Result<toml::Table, ProviderError> {
-    for file in files_in(dir, whose, "rules", "rules")? {
+fn check_folder(dir: &Path, whose: &str, hooks: &mut Hooks) -> Result<toml::Table, ProviderError> {
+    let mut rules = files_in(dir, whose, "rules", "rules")?;
+    // Their place in a Codex before 0.75.
+    rules.extend(files_in(dir, whose, "policy", "codexpolicy")?);
+    for file in rules {
         let text = read(dir, whose, &file)?.unwrap_or_default();
         if !only_restricts(&text) {
             return Err(found(whose, &file, "a rule that may allow commands"));
         }
     }
-    check_hooks_file(dir, whose)?;
+    check_hooks_file(dir, whose, hooks)?;
     let config = read_toml(dir, whose, "config.toml")?;
-    check_settings(&config, whose, "config.toml")?;
+    check_settings(&config, dir, whose, "config.toml", hooks)?;
     // A profile can have a settings file of its own, and an agent role is one.
     let mut more = files_in(dir, whose, "agents", "toml")?;
     if let Some(name) = config.get("profile").and_then(toml::Value::as_str) {
         more.push(format!("{name}.config.toml"));
     }
     for file in more {
-        check_settings(&read_toml(dir, whose, &file)?, whose, &file)?;
+        check_settings(&read_toml(dir, whose, &file)?, dir, whose, &file, hooks)?;
+    }
+    // A role can also name its file, which may be anywhere.
+    let roles = config.get("agents").and_then(toml::Value::as_table);
+    for path in roles
+        .into_iter()
+        .flat_map(|t| t.values())
+        .filter_map(|role| role.get("config_file"))
+    {
+        let file = "agent role file";
+        let path = path
+            .as_str()
+            .filter(|p| !p.starts_with('~'))
+            .ok_or_else(|| unreadable(whose, file))?;
+        let role = read_toml(dir, whose, path).map_err(|_| unreadable(whose, file))?;
+        check_settings(&role, dir, whose, file, hooks)?;
     }
     Ok(config)
 }
 
 /// The machine's folder, with the two files only an administrator's settings use.
-fn check_machine(dir: &Path) -> Result<Vec<toml::Table>, ProviderError> {
-    let mut configs = vec![check_folder(dir, MACHINE)?];
+fn check_machine(dir: &Path, hooks: &mut Hooks) -> Result<Vec<toml::Table>, ProviderError> {
+    let mut configs = vec![check_folder(dir, MACHINE, hooks)?];
     for file in ["managed_config.toml", "requirements.toml"] {
         let table = read_toml(dir, MACHINE, file)?;
-        check_settings(&table, MACHINE, file)?;
+        check_settings(&table, dir, MACHINE, file, hooks)?;
         let rules = |k: &str, v: &toml::Value| {
             k == "prefix_rules"
                 && !v.as_array().is_some_and(|rules| {
@@ -251,16 +360,21 @@ fn in_main_checkout(folder: &Path, top: &Path) -> Option<PathBuf> {
 }
 
 /// Refuses when Codex could let a call through in a turn in `cwd`, trusted project or not:
-/// opening a thread there makes Codex trust it.
-pub(super) fn check(ctx: &DriverContext, machine: &Path) -> Result<(), ProviderError> {
+/// opening a thread there makes Codex trust it. `unasked`: this Codex may run a hook nobody
+/// approved ([`asks_about_hooks`]).
+pub(super) fn check(
+    ctx: &DriverContext,
+    machine: &Path,
+    unasked: bool,
+) -> Result<(), ProviderError> {
     let home = codex_home(ctx).ok_or_else(|| unreadable(PERSON, "folder"))?;
     let cwd = ctx.cwd.as_deref().unwrap_or(&ctx.profile_root);
-    let mut configs = check_machine(machine)?;
-    configs.push(check_folder(&home, PERSON)?);
+    let mut hooks = Hooks::default();
+    let mut configs = check_machine(machine, &mut hooks)?;
+    configs.push(check_folder(&home, PERSON, &mut hooks)?);
     let own_markers = configs
         .iter()
         .any(|c| c.contains_key("project_root_markers"));
-    let real = |dir: &Path| tamma_core::paths::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
     // One folder can be reached by two paths, and in the person's home folder `.codex` is the
     // Codex home itself.
     let mut seen = vec![real(&home)];
@@ -270,7 +384,7 @@ pub(super) fn check(ctx: &DriverContext, machine: &Path) -> Result<(), ProviderE
             continue;
         }
         seen.push(real(&dir));
-        check_folder(&dir, PROJECT)?;
+        check_folder(&dir, PROJECT, &mut hooks)?;
         let main = folder
             .ancestors()
             .find(|a| a.join(".git").is_file())
@@ -279,13 +393,13 @@ pub(super) fn check(ctx: &DriverContext, machine: &Path) -> Result<(), ProviderE
             .map(|m| m.join(".codex"))
             .filter(|d| real(d) != seen[0])
         {
-            check_hooks_file(&dir, PROJECT)?;
+            check_hooks_file(&dir, PROJECT, &mut hooks)?;
             let mut config = read_toml(&dir, PROJECT, "config.toml")?;
             config.retain(|k, _| k == "hooks");
-            check_settings(&config, PROJECT, "config.toml")?;
+            check_settings(&config, &dir, PROJECT, "config.toml", &mut hooks)?;
         }
     }
-    Ok(())
+    hooks.check(unasked)
 }
 
 /// The folders whose `.codex` Codex may read for a turn in `cwd`: from `cwd` up to the
@@ -475,7 +589,10 @@ mod tests {
 
     #[test]
     fn settings_that_ask_or_only_name_a_server_pass() {
-        let ok = |text: &str, whose| check_settings(&text.parse().unwrap(), whose, "f").is_ok();
+        let ok = |text: &str, whose| {
+            let table = text.parse().unwrap();
+            check_settings(&table, Path::new("d"), whose, "f", &mut Hooks::default()).is_ok()
+        };
         for text in [
             "",
             "model = \"m\"\napprovals_reviewer = \"auto_review\"",
@@ -508,6 +625,24 @@ mod tests {
             assert!(!ok(text, PROJECT), "{text}");
         }
         assert!(ok("model = \"m\"\n[tools]\nview_image = true", PROJECT));
+    }
+
+    #[test]
+    fn only_a_codex_known_to_skip_unapproved_hooks_counts_as_such() {
+        for (agent, asks) in [
+            ("tamma_desktop/0.129.0 (Mac OS 26.0; arm64) x", true),
+            ("tamma_desktop/0.180.0-alpha.2 (Linux)", true),
+            ("codex_cli_rs/1.0.0", true),
+            ("codex_cli_rs/0.128.9", false),
+            ("codex_cli_rs/0.129.0-alpha.3", false),
+            ("codex_cli_rs/0.129", false),
+            ("codex_cli_rs", false),
+            ("", false),
+        ] {
+            let agent = serde_json::json!({ "userAgent": agent });
+            assert_eq!(asks_about_hooks(&agent), asks, "{agent}");
+        }
+        assert!(!asks_about_hooks(&Value::Null));
     }
 
     #[test]
