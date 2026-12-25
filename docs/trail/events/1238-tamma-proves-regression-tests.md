@@ -9,7 +9,7 @@ agent: claude-code
 ---
 
 ## What happened
-Issue #1227, for 0.1.75. A fix after a review or the person's send-back skips red, so nothing showed that its new tests catch what was reported. The agent proved it by hand, slowly, or only claimed it.
+Issue #1227, for 0.1.76. A fix after a review or the person's send-back skips red, so nothing showed that its new tests catch what was reported. The agent proved it by hand, slowly, or only claimed it.
 - Tamma now runs the new tests twice in one scratch checkout, 30 s at most for each run: with the fix (they must pass), then with everything but the tests put back as reviewed (they must fail).
 - The result is a closed code in `devruns/regression_proof.rs`. Only `proven` and `proven_by_timeout` claim a proof. No other code blocks the run.
 - A new test that passes on the reviewed code goes back to the agent once, by name, without spending an attempt. After that it is recorded and the run goes on.
