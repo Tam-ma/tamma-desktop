@@ -188,7 +188,7 @@ pub fn run_step(
                 triaged.guidance,
             )
         }
-        Err((outcome, why)) => record(outcome, None, why, None),
+        Err((outcome, why)) => record(outcome, None, &why, None),
     }
 }
 
@@ -328,6 +328,6 @@ pub fn run(
                 triaged.guidance,
             )
         }
-        Err((outcome, why)) => record(outcome, None, why, None),
+        Err((outcome, why)) => record(outcome, None, &why, None),
     }
 }

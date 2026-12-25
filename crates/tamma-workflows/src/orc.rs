@@ -1497,6 +1497,66 @@ fn safe_attachment_segment(raw: &str, fallback: &str, max_len: usize) -> String 
     }
 }
 
+/// The folder the chat of `project` runs in when it has no checkout:
+/// `<workflows>/orc-chat/<project>-<hash8>` (`0700`, real folders only, never through a link),
+/// kept across its turns. The name is the project id made safe for a path plus the first 8 hex
+/// digits of its SHA-256, so two ids that read the same once made safe (`a/b`, `a_b`) never
+/// share a folder. Canonical, as the hub takes a turn's folder. `None` when it cannot be made
+/// (`orc-chat` is a link, say): the turn then names no folder, the hub runs it in a new private
+/// folder, and every call it makes asks the person (no checkout to scope it to).
+fn chat_folder(state_dir: &Path, project: &str) -> Option<std::path::PathBuf> {
+    tamma_core::private_dir::ensure_private_dir(
+        state_dir,
+        &["orc-chat", &chat_folder_name(project)],
+    )
+    .and_then(tamma_core::paths::canonicalize)
+    .ok()
+}
+
+/// The name of `project`'s chat folder ([`chat_folder`]).
+fn chat_folder_name(project: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(project.as_bytes()));
+    format!(
+        "{}-{}",
+        safe_attachment_segment(project, "_default", 80),
+        &hash[..8]
+    )
+}
+
+#[cfg(test)]
+mod chat_folder_tests {
+    use super::*;
+
+    #[test]
+    fn two_projects_whose_ids_read_the_same_once_made_safe_get_their_own_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = chat_folder(tmp.path(), "a/b").unwrap();
+        let b = chat_folder(tmp.path(), "a_b").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            chat_folder(tmp.path(), "a/b").unwrap(),
+            a,
+            "the same folder each turn"
+        );
+        assert!(chat_folder_name("a/b").starts_with("a_b-"));
+        assert_eq!(chat_folder_name("a/b").len(), "a_b-".len() + 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_orc_chat_planted_as_a_link_gives_no_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let away = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(away.path(), tmp.path().join("orc-chat")).unwrap();
+        assert_eq!(chat_folder(tmp.path(), "proj"), None);
+        assert!(
+            std::fs::read_dir(away.path()).unwrap().next().is_none(),
+            "nothing made behind it"
+        );
+    }
+}
+
 fn chat_attachments_dir(state_dir: &Path, project: &str) -> std::path::PathBuf {
     let proj = safe_attachment_segment(project, "_default", 96);
     state_dir.join("attachments").join(proj)
@@ -4462,9 +4522,17 @@ impl Workflows {
             .environment_facts_note(workdir.as_ref().and_then(|w| w.path.as_deref()));
         prompt.push_str("\n\n");
         prompt.push_str(&env_note);
+        // A chat with no checkout (a project outside Git, or no workspace) runs in a folder of
+        // its own, the same for every turn, so its session resumes as a chat turn's does. A
+        // turn that names no folder is advisory: it gets a new folder each attempt and resumes
+        // nothing, which would leave a long chat only a capped digest of its early turns.
+        let cwd = workdir
+            .as_ref()
+            .and_then(|w| w.path.clone())
+            .or_else(|| chat_folder(&self.cfg.dir, &project));
         let mut req = ChatRequest {
             approval_policy,
-            cwd: workdir.as_ref().and_then(|w| w.path.clone()),
+            cwd,
             message_id: message_id.clone(),
             project_id: project.clone(),
             prompt,

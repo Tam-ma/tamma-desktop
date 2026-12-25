@@ -2644,6 +2644,7 @@ mod tests {
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
             sandbox_write_roots: Vec::new(),
+            own_folder: false,
         };
         let h = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
         let caps = h.capabilities(&ctx);

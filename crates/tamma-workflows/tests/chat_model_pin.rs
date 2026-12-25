@@ -3,6 +3,8 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::sync::Arc;
 
 use serde_json::json;
@@ -378,7 +380,8 @@ fn probe_r4_stale_cancel_poisons_next_turn_on_same_key() {
     );
 }
 
-/// The chat's private-folder flag reaches the driver; a chat without it gets no folder.
+/// The chat's private-folder flag reaches the driver, for that chat only. Each turn runs in a
+/// folder of its own, flag or not, and it is gone afterwards.
 #[test]
 fn a_private_folder_request_reaches_the_driver_as_one() {
     let (factory, chat) = chat();
@@ -394,8 +397,11 @@ fn a_private_folder_request_reaches_the_driver_as_one() {
         .collect();
     assert_eq!(flags, [false, true]);
     let cwd = account.cwd_seen();
-    assert_eq!(cwd[0], None);
-    assert!(cwd[1].as_deref().is_some_and(|c| !c.exists()));
+    assert_eq!(cwd.len(), 2);
+    assert!(cwd
+        .iter()
+        .all(|c| c.as_deref().is_some_and(|c| !c.exists())));
+    assert_ne!(cwd[0], cwd[1]);
 }
 
 // ---- review r5 probes ----
@@ -575,4 +581,60 @@ fn accounts_refused_for_billing_and_sign_in_are_listed_not_blamed_on_the_connect
         ]
     );
     assert!(e.message.contains("needs sign-in"), "{:?}", e.reason);
+}
+
+#[test]
+fn the_chat_of_a_project_outside_git_resumes_its_session_in_a_folder_of_its_own() {
+    let (factory, chat) = chat();
+    let h = common::Harness::new();
+    let mut cfg = h.config();
+    let state = cfg.dir.clone();
+    cfg.ports.chat = Arc::new(chat);
+    let wf =
+        common::open_after_tutorial(cfg, Arc::new(|_: &tamma_workflows::WorkflowEvent| Ok(())))
+            .unwrap();
+    let account = factory.account("first");
+    for _ in 0..2 {
+        account.next_turn_from(|req| tamma_providers::driver::TurnOutcome {
+            output: "Hello.".into(),
+            native_thread_id: Some(
+                req.native_thread_id
+                    .clone()
+                    .unwrap_or_else(|| "chat-session".into()),
+            ),
+            ..Default::default()
+        });
+    }
+    for text in ["hello", "and again"] {
+        wf.orc_chat(json!({"text": text, "project_id": "proj"}), "local:test")
+            .unwrap();
+    }
+
+    // The chat's own turns (its route), with the folder each ran in.
+    let turns: Vec<_> = account
+        .requests()
+        .into_iter()
+        .zip(account.cwd_seen())
+        .filter(|(req, _)| req.workflow_id == "orc-proj")
+        .collect();
+    assert_eq!(turns.len(), 2, "two chat turns");
+    assert_eq!(turns[0].0.native_thread_id, None);
+    assert_eq!(
+        turns[1].0.native_thread_id.as_deref(),
+        Some("chat-session"),
+        "the second turn resumes the first one's session"
+    );
+    // Both ran in the same private folder of the chat's own, not one made per attempt.
+    let folder = turns[0].1.clone().expect("the chat has a folder");
+    assert!(turns.iter().all(|(_, cwd)| cwd.as_ref() == Some(&folder)));
+    let chats = tamma_core::paths::canonicalize(state.join("orc-chat")).unwrap();
+    assert_eq!(folder.parent(), Some(chats.as_path()), "under orc-chat");
+    let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("proj-"), "named for its project");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 }

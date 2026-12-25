@@ -2,7 +2,8 @@
 //! sizing) set `TurnSpec::private_folder`: the hub gives each attempt an empty folder of its own
 //! with a temp folder in it, for the driver and the sandbox only, and removes it when the
 //! attempt ends. The approval rules still see a turn with no folder, so every ask stays as it
-//! was. Every other turn is unchanged.
+//! was. Other turns with no folder run in such a folder too (`advisory_turn_confinement`), but
+//! without the flag they keep the settings they had.
 //!
 //! The test executable also serves as the sandbox's probe and exec entry points, and sets this
 //! process's environment, so it holds its cases in one `main` (no libtest harness).
@@ -52,7 +53,10 @@ const TESTS: [(&str, fn()); 9] = [
         "the_folder_never_replaces_one_the_turn_names",
         the_folder_never_replaces_one_the_turn_names,
     ),
-    ("other_turns_are_unchanged", other_turns_are_unchanged),
+    (
+        "without_the_flag_settings_are_unchanged",
+        without_the_flag_settings_are_unchanged,
+    ),
     (
         "a_caller_cannot_set_the_flag_over_the_wire",
         a_caller_cannot_set_the_flag_over_the_wire,
@@ -419,7 +423,7 @@ fn every_ask_still_goes_to_the_person_at_every_dial() {
                         .all(|a| a.contains("\"deny\"") && a.contains("not this one")),
                     "dial {dial}: the person's answer is the one it gets: {answers}"
                 );
-                if confined && private {
+                if confined {
                     assert_eq!(
                         std::fs::read_to_string(f.home.join("log.sandbox")).unwrap(),
                         "sample\n",
@@ -601,8 +605,6 @@ fn a_planted_link_in_place_of_the_folder_stops_the_turn() {
     );
     assert_eq!(account.counters().turns, 0, "no driver ran");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
-    // A turn without the flag does not need the folder.
-    assert_eq!(run(&hub, folderless("go"))["status"], "completed");
 }
 
 /// With `TAMMA_SANDBOX_WRITE_ROOTS` set, the turn runs confined to them where the backend can
@@ -684,9 +686,9 @@ fn the_folder_never_replaces_one_the_turn_names() {
     assert!(!f.turn_folders().exists());
 }
 
-/// Without the flag (the judge, a chat with no folder): no folder is made, the driver is told
-/// of none, no sandbox is prepared and a session is resumed, as before.
-fn other_turns_are_unchanged() {
+/// Without the flag (the judge, a chat with no folder), the driver is not told to leave the
+/// person's settings out.
+fn without_the_flag_settings_are_unchanged() {
     let f = Folders::new();
     let sb = sandbox(&f);
     let (account, hub) = scripted(&f);
@@ -694,18 +696,12 @@ fn other_turns_are_unchanged() {
     let mut judge = folderless("go");
     judge.workflow_id = tamma_providers::orchestrator_judge::judge_key();
     judge.allowed_tools = Some(Vec::new());
-    for turn in [folderless("go"), folderless("again"), judge] {
-        account.next_turn_from(|_| spec(json!({"output": "done", "native_thread_id": "s-1"})));
+    for turn in [folderless("go"), judge] {
         assert_eq!(run(&hub, turn)["status"], "completed");
     }
-    assert_eq!(account.cwd_seen(), [None, None, None]);
-    assert!(account.sandbox_seen().iter().all(Option::is_none));
-    let requests = account.requests();
-    assert!(requests.iter().all(|r| !r.private_folder));
-    assert_eq!(requests[1].native_thread_id.as_deref(), Some("s-1"));
-    assert!(!f.turn_folders().exists());
+    assert!(account.requests().iter().all(|r| !r.private_folder));
 
-    // Claude Code itself: none of the flags, in the account's own folder.
+    // Claude Code itself: none of the settings flags.
     #[cfg(unix)]
     {
         let f = Folders::new();
@@ -721,13 +717,10 @@ fn other_turns_are_unchanged() {
         hub.set_sandbox(sandbox(&f));
         assert_eq!(run(&hub, folderless("do:answer"))["status"], "completed");
         let s = started(&f);
-        assert!(s.cwd.starts_with(f.state.join("providers")));
-        assert_eq!(s.prefix, "");
         for flag in [
             "--setting-sources",
             "--strict-mcp-config",
             "--permission-mode",
-            "--no-session-persistence",
         ] {
             assert!(!s.args.iter().any(|a| a.starts_with(flag)), "no {flag}");
         }

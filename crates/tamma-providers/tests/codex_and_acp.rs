@@ -295,6 +295,7 @@ fn fixture_at(
         mcp_servers: vec![McpServerSpec::new("tamma", "tamma").arg("mcp")],
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        own_folder: false,
     };
     Fixture {
         _tmp: tmp,
@@ -941,6 +942,45 @@ fn codex_rate_limit_notifications_capture_windows_and_reset_credits() {
     );
     drop(driver);
     launcher.join();
+}
+
+/// A turn's own folder is removed when the turn ends, so its agent must end with the turn: kept,
+/// it would sit in a removed folder and push out an agent a later turn could use.
+#[test]
+fn an_agent_started_in_a_turns_own_folder_is_not_kept_for_reuse() {
+    for own_folder in [true, false] {
+        let kept = usize::from(!own_folder);
+
+        let mut f = fixture("codex", json!({}));
+        f.ctx.own_folder = own_folder;
+        let launcher = MockLauncher::with(vec![script(|a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-1", "tu-1");
+            codex_complete(&a, "th-1", "tu-1");
+            a.wait_eof();
+        })]);
+        let driver = codex(&launcher);
+        driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+        assert_eq!(driver.idle_sessions(), kept, "codex, own: {own_folder}");
+        drop(driver);
+        launcher.join();
+
+        let mut f = fixture("antigravity", json!({}));
+        f.ctx.own_folder = own_folder;
+        let launcher = MockLauncher::with(vec![script(|a| {
+            acp_handshake(&a, json!({}));
+            let new = a.expect("session/new");
+            a.reply(&new, json!({"sessionId": "s-1"}));
+            let p = a.expect("session/prompt");
+            a.reply(&p, json!({"stopReason": "end_turn"}));
+            a.wait_eof();
+        })]);
+        let driver = acp(DriverKind::Antigravity, &launcher);
+        driver.run_turn(&f.ctx, &turn("", "hi")).unwrap();
+        assert_eq!(driver.idle_sessions(), kept, "acp, own: {own_folder}");
+        drop(driver);
+        launcher.join();
+    }
 }
 
 #[test]

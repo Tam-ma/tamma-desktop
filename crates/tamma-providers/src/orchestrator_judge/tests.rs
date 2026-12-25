@@ -642,9 +642,77 @@ fn no_reply_by_the_deadline_a_failed_turn_or_no_judge_goes_to_the_person() {
         &|| false,
     );
     assert_eq!(record.outcome, JudgeOutcome::Failed);
+    // The ask's record says why the judge could not answer, not only that it failed.
+    assert_eq!(
+        record.reason.as_deref(),
+        Some("the judge turn failed: The account is out of usage.")
+    );
+
+    // A cause naming a home path and a person keeps neither, and stays on one line.
+    let home = tempfile::tempdir().unwrap();
+    let home = tamma_core::paths::canonicalize(home.path()).unwrap();
+    let config = home.join(".claude").join("settings.json");
+    let email = format!("{}@{}", "someone", "example.org");
+    let failing = Arc::new(FakeJudge {
+        seen: Mutex::default(),
+        cancelled: Mutex::default(),
+        reply: Err(format!(
+            "could not read {} for {email}\nsecond\tline",
+            config.display()
+        )),
+        hold: None,
+    });
+    let record = run(
+        Some(&Attached::new(failing, JUDGE_DEADLINE)),
+        &ask,
+        "p",
+        &|| false,
+    );
+    assert_eq!(record.outcome, JudgeOutcome::Failed);
+    let reason = record.reason.unwrap();
+    assert!(
+        reason.starts_with("the judge turn failed: could not read "),
+        "the reason names the failed turn"
+    );
+    assert!(!reason.contains(&*home.to_string_lossy()), "no home folder");
+    assert!(!reason.contains(&email), "no email");
+    assert!(
+        reason.contains(tamma_core::redact::LOCAL_PATH_REDACTED),
+        "the path is redacted"
+    );
+    assert!(
+        reason.contains(tamma_core::redact::EMAIL_REDACTED),
+        "the email is redacted"
+    );
+    assert!(!reason.contains(['\n', '\t']), "one line");
 
     let record = run(None, &ask, "p", &|| false);
     assert_eq!(record.outcome, JudgeOutcome::Unavailable);
+}
+
+/// A failed turn's cause keeps no path, whichever system it comes from and whether or not it is
+/// below a home folder (a temp folder is on Windows, and isn't on Linux).
+#[test]
+fn a_failure_cause_keeps_no_path_below_a_home_folder() {
+    for path in [
+        r"C:\Users\someone\AppData\Local\Temp\proj\settings.json",
+        r"\\?\C:\Users\someone\proj\settings.json",
+        "C:/Users/someone/proj/settings.json",
+        "/Users/someone/Library/Application Support/proj/settings.json",
+        "/home/someone/proj/settings.json",
+        "/srv/data/proj/settings.json",
+    ] {
+        let cause = failure_cause(&format!("could not read {path}: denied"));
+        assert!(
+            cause.contains(tamma_core::redact::LOCAL_PATH_REDACTED),
+            "{cause}"
+        );
+        for part in ["someone", "proj", "settings", "AppData", "Support"] {
+            assert!(!cause.contains(part), "{part}: {cause}");
+        }
+    }
+    let long = failure_cause(&"word ".repeat(200));
+    assert!(long.len() <= JUDGE_FAILURE_BUDGET);
 }
 
 #[test]

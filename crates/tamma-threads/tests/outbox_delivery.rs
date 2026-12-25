@@ -220,6 +220,7 @@ fn unconfigured_provider_reports_an_empty_inventory_and_a_coded_turn_failure() {
         route: "sample".into(),
         start_at: None,
         cwd: None,
+        scratch_dir: None,
         role: "reviewer".into(),
         run_id: None,
         project_id: "project".into(),

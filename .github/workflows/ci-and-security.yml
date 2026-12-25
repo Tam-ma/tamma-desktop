@@ -450,6 +450,8 @@ jobs:
           # The agent's commands through the real launcher under bubblewrap, including local
           # servers and local connections across a turn's commands.
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
+          # The Orchestrator's advisory turns (no folder of their own) confined to the write roots.
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test advisory_turn_confinement
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test private_folder_turns
           # TAM-110: the project checks Tamma runs itself, confined as the agent's commands.
           cargo build -p tammad --bin tammad
@@ -636,6 +638,10 @@ jobs:
       # The agent's commands through the real launcher, and the local test server tickets
       # (`net.listen.local`): only an approved, ticketed run of the exact command listens.
       - run: cargo test --locked -p tamma-providers --test agent_shell_commands
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      # The Orchestrator's advisory turns (no folder of their own) confined to the write roots.
+      - run: cargo test --locked -p tamma-providers --test advisory_turn_confinement
         env:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
       - run: cargo test --locked -p tamma-providers --test private_folder_turns

@@ -1187,7 +1187,7 @@ fn the_switch_preview_carries_what_a_fresh_step_would_be_handed() {
     let fresh = |stage: &str| HandoffStep {
         fresh_session: true,
         stage_id: Some(stage.into()),
-        review: false,
+        ..HandoffStep::default()
     };
 
     // A turn that continues the session is handed the whole lineage.
@@ -2499,4 +2499,216 @@ fn a_second_account_of_the_same_tool_answers_the_chat_after_a_refusal() {
     assert_eq!(r["selected"]["instance_id"], "b", "{r}");
     assert_eq!(rig.turns("a"), 1);
     assert_eq!(rig.turns("b"), 1);
+}
+
+/// A quiet usage read of `a` at `at` with its weekly window `pct` used.
+fn weekly_reading(at: i64, pct: f64) -> tamma_providers::usage::UsageSnapshot {
+    let mut s = tamma_providers::usage::UsageSnapshot::new(at);
+    s.windows = vec![tamma_providers::usage::UsageWindow {
+        id: "weekly".into(),
+        kind: WindowKind::Weekly,
+        label: "weekly".into(),
+        used_percent: pct,
+        resets_at_ms: Some(at + 7 * 24 * HOUR),
+        window_duration_mins: Some(10_080),
+        model_scope: None,
+        group: None,
+        provenance: tamma_providers::usage::Provenance::UpstreamProbe,
+    }];
+    s
+}
+
+/// Five steps of one coder workflow: steps 1–2 on `a`, a weekly stop on `a` at step 3 moves it
+/// to `b` (steps 3–4), and once a quiet usage read after the stop shows `a` has room again
+/// (verified recovery) step 5 is back on `a`. `b` must be billed per request
+/// (`Rig::with("anthropicApi")`): while a sibling subscription of the same company runs with
+/// quota left, work never moves back to `a`. Each step is made by `turn`; the results come
+/// back in order.
+fn five_steps_with_a_switch_back(
+    rig: &Rig,
+    turn: impl Fn(&str) -> tamma_providers::hub::TurnSpec,
+) -> Vec<Value> {
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let mut results = Vec::new();
+    for step in 1..=5 {
+        if step == 3 {
+            rig.factory
+                .account("a")
+                .fail_next_turn(weekly_out(T0 + HOUR));
+        }
+        if step == 5 {
+            // The read must be newer than the stop for it to clear the block.
+            let now = T0 + HOUR + 1;
+            rig.clock.set(now);
+            rig.factory
+                .account("a")
+                .set_probe(Ok(weekly_reading(now, 12.0)));
+            let probed = rig.hub.probe("a").unwrap();
+            assert_eq!(probed["recovered"], true, "a is back after the read");
+            let again = rig.hub.limit_try_again("a").unwrap();
+            assert_eq!(again["status"], "back", "try again on a");
+        }
+        let r = rig
+            .hub
+            .run_turn_streaming(turn(&format!("step {step}")), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "completed", "step {step}");
+        let on = if (3..=4).contains(&step) { "b" } else { "a" };
+        assert_eq!(r["selected"]["instance_id"], on, "step {step}");
+        results.push(r);
+    }
+    results
+}
+
+#[test]
+fn in_its_folder_a_turn_resumes_its_session_and_is_handed_only_the_runs_it_missed() {
+    let rig = Rig::with("anthropicApi");
+    let (_dir, root) = checkout();
+    let r = five_steps_with_a_switch_back(&rig, |input| coder_turn("wf-back", &root, input));
+
+    let a = rig.factory.account("a").requests();
+    let thread = a[1]
+        .native_thread_id
+        .clone()
+        .expect("step 2 resumes step 1's session");
+    assert!(r[1]["handoff"].is_null(), "step 2");
+    assert_eq!(r[2]["handoff"]["strategy"], "full", "step 3");
+    assert_eq!(r[2]["handoff"]["covered_runs"], json!([1, 2]), "step 3");
+    // Back on `a`: its session already has steps 1–2, so it is handed only 3–4.
+    assert_eq!(r[4]["handoff"]["strategy"], "delta", "step 5");
+    assert_eq!(r[4]["handoff"]["covered_runs"], json!([3, 4]), "step 5");
+    assert_eq!(r[4]["native_thread_id"], thread.as_str());
+    let last = a.last().unwrap();
+    assert_eq!(last.native_thread_id.as_deref(), Some(thread.as_str()));
+    let summary = &last.handoff.as_ref().unwrap().summary;
+    assert!(
+        summary.contains("step 3") && summary.contains("step 4") && !summary.contains("step 2"),
+        "step 5 is handed steps 3 and 4 only"
+    );
+}
+
+#[test]
+fn a_turn_with_no_folder_resumes_no_session_and_is_handed_every_run() {
+    let rig = Rig::with("anthropicApi");
+    let r = five_steps_with_a_switch_back(&rig, |input| {
+        spec(json!({"workflow_id": "wf-back", "role": "coder", "input": input}))
+    });
+
+    // It runs in a new folder each attempt, so no session of `a` is ever resumed, and what
+    // that session saw is handed again instead of being lost.
+    let a = rig.factory.account("a").requests();
+    assert!(
+        a.iter().all(|q| q.native_thread_id.is_none()),
+        "a turn resumed a session"
+    );
+    // No turn names a session for its caller to resume either.
+    assert!(r.iter().all(|r| r["native_thread_id"].is_null()));
+    assert_eq!(r[1]["handoff"]["strategy"], "full", "step 2");
+    assert_eq!(r[1]["handoff"]["covered_runs"], json!([1]), "step 2");
+    assert_eq!(r[4]["handoff"]["strategy"], "full", "step 5");
+    assert_eq!(
+        r[4]["handoff"]["covered_runs"],
+        json!([1, 2, 3, 4]),
+        "step 5"
+    );
+    let summary = &a.last().unwrap().handoff.as_ref().unwrap().summary;
+    assert!(
+        (1..=4).all(|s| summary.contains(&format!("step {s}"))),
+        "step 5 is handed steps 1 to 4"
+    );
+}
+
+#[test]
+fn a_turn_in_a_folder_never_resumes_a_session_a_turn_with_no_folder_started() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    rig.hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-mixed", "project_id": "project", "role": "coder", "input": "step 1"})),
+            &exec,
+        )
+        .unwrap();
+    // That session's folder is gone: the next step starts a session and is handed step 1.
+    let r = rig
+        .hub
+        .run_turn_streaming(coder_turn("wf-mixed", &root, "step 2"), &exec)
+        .unwrap();
+    assert_eq!(r["selected"]["instance_id"], "a");
+    assert_eq!(r["handoff"]["strategy"], "full", "the turn");
+    assert_eq!(r["handoff"]["covered_runs"], json!([1]), "the turn");
+    let last = rig.factory.account("a").requests().last().cloned().unwrap();
+    assert_eq!(last.native_thread_id, None);
+    assert!(
+        last.handoff.unwrap().summary.contains("step 1"),
+        "step 2 is handed step 1"
+    );
+}
+
+#[test]
+fn the_switch_preview_of_a_turn_with_no_folder_hands_what_that_turn_is_handed() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    rig.hub
+        .run_turn_streaming(coder_turn("wf-preview", &root, "step 1"), &exec)
+        .unwrap();
+    // A turn in the folder resumes step 1's session and is handed nothing.
+    let in_folder = rig.hub.plan_handoff("wf-preview", "a").unwrap();
+    assert!(in_folder.target_native_thread_id.is_some());
+    assert!(in_folder.covered_runs.is_empty());
+    // A turn with no folder resumes nothing and is handed step 1.
+    let no_folder = rig
+        .hub
+        .plan_handoff_for(
+            "wf-preview",
+            "a",
+            &HandoffStep {
+                folderless: true,
+                ..HandoffStep::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(no_folder.target_native_thread_id, None);
+    assert_eq!(no_folder.covered_runs, vec![1]);
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-preview", "project_id": "project", "role": "coder", "input": "step 2"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["handoff"]["strategy"], "full", "the turn");
+    assert_eq!(
+        r["handoff"]["covered_runs"],
+        json!(no_folder.covered_runs),
+        "the turn"
+    );
+}
+
+#[test]
+fn a_turn_with_no_folder_never_continues_the_session_it_names() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let continuing = |cwd: Option<&std::path::Path>, wf: &str| {
+        let mut s: tamma_providers::hub::TurnSpec = spec(json!({
+            "workflow_id": wf, "project_id": "project", "role": "coder", "input": "go on",
+        }));
+        s.cwd = cwd.map(std::path::Path::to_path_buf);
+        s.resume_session_if_same = Some(("a".into(), "m".into(), "session-7".into()));
+        s
+    };
+    // In its folder, the turn continues the session it names.
+    rig.hub
+        .run_turn_streaming(continuing(Some(&root), "wf-continue-in"), &exec)
+        .unwrap();
+    let last = rig.factory.account("a").requests().last().cloned().unwrap();
+    assert_eq!(last.native_thread_id.as_deref(), Some("session-7"));
+    // With no folder, it runs in a new one and continues nothing.
+    rig.hub
+        .run_turn_streaming(continuing(None, "wf-continue-out"), &exec)
+        .unwrap();
+    let last = rig.factory.account("a").requests().last().cloned().unwrap();
+    assert_eq!(last.native_thread_id, None);
 }

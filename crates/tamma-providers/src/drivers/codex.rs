@@ -1831,7 +1831,13 @@ impl CodexDriver {
         result
     }
 
+    /// Keeps the agent for a later turn. One started in a turn's own folder ends here instead:
+    /// that folder is removed with the turn, so no later turn could use the agent, and it would
+    /// only take the place of one that can be used again.
     fn release(&self, ctx: &DriverContext, conn: RpcConn) {
+        if ctx.own_folder {
+            return;
+        }
         let slot = pool_slot(&ctx.instance, &Self::app_server_launch(ctx));
         self.pool.put(slot, conn);
     }
@@ -3053,6 +3059,7 @@ mod shared_folder_tests {
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
             sandbox_write_roots: Vec::new(),
+            own_folder: false,
         };
         (tmp, ctx)
     }

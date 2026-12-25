@@ -282,7 +282,7 @@ pub fn run(
                 ..record(mapped.outcome, reply.model, "")
             }
         }
-        Err((outcome, why)) => record(outcome, None, why),
+        Err((outcome, why)) => record(outcome, None, &why),
     }
 }
 
@@ -320,6 +320,24 @@ pub fn replay(
     })
 }
 
+/// How much of a failed judge turn's error its record keeps: a redaction safety floor, not a
+/// policy. A provider's error text is not ours, so the record never keeps more than this of it,
+/// even after redaction.
+const JUDGE_FAILURE_BUDGET: usize = 300;
+
+/// A failed judge turn's error as its record keeps it, on one line: an account list, a local or
+/// home path, an email or a secret in it is replaced (it reaches the deny's message and audit),
+/// and so are control characters.
+fn failure_cause(cause: &str) -> String {
+    use tamma_core::redact;
+    // The history sanitizer keeps what follows a home folder (`~/.claude/..`), so that goes here,
+    // before the cut: a path cut short is still replaced whole.
+    let cleaned = redact::sanitize_history_text(cause, usize::MAX);
+    let cleaned = redact::redact_paths_below_home(&cleaned);
+    let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    redact::truncate_to_budget(&line, JUDGE_FAILURE_BUDGET).into_owned()
+}
+
 /// Runs one turn of `attached`'s model on `prompt` on a background thread, on a key of its own
 /// ([`judge_key`]), and waits at most the deadline, or until `cancelled` says the asking turn
 /// ended. `Err` holds the outcome and the engine's reason when no reply came: `Busy`,
@@ -330,14 +348,14 @@ pub(crate) fn model_turn(
     project_id: &str,
     cancelled: &dyn Fn() -> bool,
     started: Instant,
-) -> Result<JudgeReply, (JudgeOutcome, &'static str)> {
+) -> Result<JudgeReply, (JudgeOutcome, std::borrow::Cow<'static, str>)> {
     // A place among the running judge turns, held until the turn itself ends.
     let running = attached.running.clone();
     if running.fetch_add(1, Ordering::SeqCst) >= attached.cap {
         running.fetch_sub(1, Ordering::SeqCst);
         return Err((
             JudgeOutcome::Busy,
-            "too many judge turns are running already",
+            "too many judge turns are running already".into(),
         ));
     }
     let place = Place(running);
@@ -379,13 +397,24 @@ pub(crate) fn model_turn(
         if let Some(why) = gave_up {
             stopped.store(true, Ordering::SeqCst);
             attached.port.cancel(&key);
-            return Err((JudgeOutcome::TimedOut, why));
+            return Err((JudgeOutcome::TimedOut, why.into()));
         }
         match rx.recv_timeout(left.min(POLL)) {
             Ok(Ok(reply)) => return Ok(reply),
-            Ok(Err(_)) => return Err((JudgeOutcome::Failed, "the judge turn failed")),
+            // Why it failed goes with the answer, so whoever reads the ask's record (the
+            // person's card, or the audit of an unattended run's deny) sees the cause, such as
+            // a turn that could not be confined to `TAMMA_SANDBOX_WRITE_ROOTS`.
+            Ok(Err(cause)) => {
+                return Err((
+                    JudgeOutcome::Failed,
+                    format!("the judge turn failed: {}", failure_cause(&cause)).into(),
+                ));
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err((JudgeOutcome::Failed, "the judge turn ended without a reply"));
+                return Err((
+                    JudgeOutcome::Failed,
+                    "the judge turn ended without a reply".into(),
+                ));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }

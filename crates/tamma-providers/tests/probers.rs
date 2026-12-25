@@ -45,6 +45,7 @@ fn mk_ctx(driver: &str, config: Value, bound: Option<&str>) -> (tempfile::TempDi
         mcp_servers: Vec::new(),
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        own_folder: false,
     };
     (tmp, ctx)
 }

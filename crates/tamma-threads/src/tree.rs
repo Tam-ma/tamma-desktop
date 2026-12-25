@@ -1797,11 +1797,21 @@ impl Threads {
 
     fn drive_inner(&self, thread_id: &str) -> Result<()> {
         for _ in 0..256 {
-            let Some(intent) = self.begin_attempt(thread_id)? else {
+            let Some(mut intent) = self.begin_attempt(thread_id)? else {
                 return Ok(());
             };
             if self.faults().hit("drive.before_turn") {
                 return Ok(());
+            }
+            // A `scratch` thread works in a folder of its own, the same one every turn, so its
+            // session resumes there. One that cannot be made fails the turn: it never runs in
+            // the account's profile folder or a new folder each turn.
+            let own_folder = intent
+                .own_folder
+                .then(|| self.thread_folder(&intent.thread_id));
+            if let Some(Ok(dir)) = &own_folder {
+                intent.request.cwd = Some(dir.clone());
+                intent.request.scratch_dir = Some(dir.clone());
             }
             let _orch = intent.orch.as_ref().map(|(project, repo)| {
                 tamma_workflows::orc::workdir::acquire(
@@ -1811,6 +1821,9 @@ impl Threads {
                 )
             });
             let result = (|| {
+                if let Some(Err(e)) = own_folder {
+                    return Err(e);
+                }
                 let Some((ws, id)) = self.cfg.workspace.as_ref().zip(intent.worktree_id.as_ref())
                 else {
                     return self.cfg.providers.turn(&intent.request);
@@ -1836,6 +1849,21 @@ impl Threads {
             }
         }
         Ok(())
+    }
+
+    /// A `scratch` thread's own folder, `<threads root>/scratch/<thread id>` (`0700`, real
+    /// folders only, never through a link), made on its first turn and kept across its turns;
+    /// `cleanup_workspace` removes it when the thread ends. Canonical, as the hub takes a
+    /// turn's folder.
+    fn thread_folder(&self, thread_id: &str) -> Result<PathBuf> {
+        tamma_core::private_dir::ensure_private_dir(&self.cfg.root, &["scratch", thread_id])
+            .and_then(tamma_core::paths::canonicalize)
+            .map_err(|_| {
+                ThreadsError::conflict(
+                    codes::WORKSPACE,
+                    "this thread's own folder could not be made; the turn did not start",
+                )
+            })
     }
 
     fn record_checkpoint(
@@ -2131,13 +2159,16 @@ impl Threads {
                 generation: row.generation,
                 thread_id: row.thread_id.clone(),
                 worktree_id: row.worktree_id.clone(),
+                own_folder: row.workspace_mode == "scratch",
                 request: TurnRequest {
                     cwd: match row.workspace_mode.as_str() {
                         "worktree" => Some(row.worktree_path.as_ref().ok_or_else(|| ThreadsError::invalid("Missing delegated worktree"))?.into()),
                         "orch" => row.worktree_path.as_ref().map(Into::into),
+                        // Set to the thread's own folder when the turn runs (`drive_inner`).
                         "scratch" => None,
                         _ => cwd_now.map(Into::into),
                     },
+                    scratch_dir: None,
                     agent_token,
                     execution,
                     route: row.thread_id.clone(),
@@ -2771,6 +2802,8 @@ struct AttemptIntent {
     /// held for the whole turn, so it is never refreshed under the turn.
     orch: Option<(String, String)>,
     worktree_id: Option<String>,
+    /// A `scratch` thread: its turns run in its own folder (`thread_folder`).
+    own_folder: bool,
     message_id: String,
     attempt_id: String,
     ordinal: i64,

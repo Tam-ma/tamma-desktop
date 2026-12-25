@@ -317,6 +317,7 @@ fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
         mcp_servers: Vec::new(),
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        own_folder: false,
     };
     Fixture {
         _tmp: tmp,

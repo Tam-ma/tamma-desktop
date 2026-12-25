@@ -7700,13 +7700,17 @@ impl Workflows {
             let mut retried_turn = false;
             let parsed = loop {
                 // Advisory turn matching `engine.rs` (`size_fix_round`): `cwd: None`, default
-                // approval policy, per-turn stateless `workflow_id`, and `forget_turn` prevent the
-                // turn from accessing repo files or accumulating unbounded multi-turn session
-                // history while reading untrusted page content. `allowed_tools: None` avoids
-                // failing closed (`restrictions_unenforced`) on drivers without native tool
-                // allowlists (Codex, ACP), and any reply containing tool calls is retried once
-                // before reporting the check as not done. `private_folder`: it runs in an empty
-                // folder of its own.
+                // approval policy, per-turn stateless `workflow_id`, and `forget_turn` keep it out
+                // of the repo's files and stop multi-turn session history piling up while it
+                // reads untrusted page content. On Claude Code the hub runs a turn with no folder
+                // in an empty private folder of its own (`own_turn_folder` in `tamma-providers`
+                // `hub.rs`), under the command sandbox where this computer's sandbox confines
+                // turns (macOS, Linux; `TAMMA_SANDBOX_WRITE_ROOTS` too where the backend holds
+                // them). That confinement, not a tool list, is what keeps it safe. `allowed_tools: None`
+                // avoids failing closed (`restrictions_unenforced`) on drivers without native
+                // tool allowlists (Codex, ACP), and any reply containing tool calls is retried
+                // once before reporting the check as not done. `private_folder`: none of the
+                // person's own settings are loaded either.
                 let call_seq = NEXT_FLOW_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let turn_key = format!("{}:{stage_id}:flow:{turn}:{call_seq:x}", wf.workflow_id);
                 let req = crate::ports::ChatRequest {

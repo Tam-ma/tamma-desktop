@@ -541,6 +541,10 @@ pub struct HandoffStep {
     /// The turn is a review: it never carries the author's conversation.
     #[serde(default)]
     pub review: bool,
+    /// The turn names no folder (as a [`TurnSpec`] with no `cwd`, which every
+    /// `provider.turn.run` is): it resumes no session, so it is handed every run.
+    #[serde(default)]
+    pub folderless: bool,
 }
 
 /// `provider.turn.run` params.
@@ -664,7 +668,9 @@ pub struct TurnSpec {
     /// sizing): each attempt runs in a private folder of its own, removed when it ends, with
     /// none of the person's own settings loaded, and resumes no session. Only the driver and
     /// the sandbox get that folder: the approval rules still see a turn with no folder, so every
-    /// call asks. Ignored when `cwd` is set. Not settable over `provider.turn.run`.
+    /// call asks. Every turn that names no folder runs in one; the flag adds that none of the
+    /// person's settings are loaded. Ignored when `cwd` is set. Not settable over
+    /// `provider.turn.run`.
     #[serde(skip)]
     pub private_folder: bool,
 }
@@ -4693,9 +4699,12 @@ struct Dispatch {
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
     sandbox_candidate: Option<(Arc<crate::sandbox::CommandSandbox>, PathBuf, PathBuf)>,
-    /// The folder of a [`TurnSpec::private_folder`] attempt, removed when the attempt's
-    /// dispatch is dropped.
+    /// The empty folder this attempt runs in when its turn names none ([`own_turn_folder`]),
+    /// removed when the attempt's dispatch is dropped.
     _own_folder: Option<tamma_core::private_dir::PrivateDirGuard>,
+    /// The turn named no folder and runs in a private one ([`own_turn_folder`]): an advisory
+    /// turn, which never gets local servers.
+    folderless: bool,
 }
 
 impl ProviderHub {
@@ -5341,6 +5350,7 @@ impl ProviderHub {
             mcp_servers: self.default_mcp_servers.clone(),
             agent_pids: self.agent_pids.clone(),
             sandbox_write_roots: Vec::new(),
+            own_folder: false,
         })
     }
 
@@ -8887,11 +8897,13 @@ impl ProviderHub {
                 full
             }
         };
+        // The same resume rule as the turn's own plan in `run_turn_inner`.
+        let native_resume = caps.native_resume && !step.folderless;
         Ok(lineage.plan(
             uuid::Uuid::now_v7().to_string(),
             inst.instance_id.as_str(),
             inst.credential_generation,
-            caps.native_resume && caps.handoff_injection,
+            native_resume && caps.handoff_injection,
             self.now(),
         ))
     }
@@ -9424,11 +9436,26 @@ impl ProviderHub {
                             && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
                     })
                     .map(PathBuf::from);
-                // A `private_folder` turn: an empty folder for this attempt with a temp folder
-                // in it, for the driver and the sandbox only (`cwd`, which the approval rules
-                // and Git readings use, stays none). It cannot be made: the turn does not start.
-                let private = spec.private_folder && cwd.is_none();
-                let own_folder = if private {
+                let driver = self.factory.driver(&inst);
+                let caps = driver.capabilities(&ctx);
+                // A turn that names no folder (the Orchestrator's advisory turns: a judge, the
+                // visual check's flow planner, sizing a fix round, a settle vote, a help reply;
+                // and the Orchestrator's chat when its own folder could not be made, which names
+                // only a private temp folder) never runs in the account's profile folder, on any
+                // driver. It runs in a private folder: the temp folder it named, or else an empty
+                // one made for this attempt, with a temp folder in it, and removed when the
+                // attempt ends (always so for a `private_folder` turn). On a driver that wraps its
+                // commands in Tamma's sandbox, where a sandbox confines turns (not Windows), it is
+                // confined like any other turn, `TAMMA_SANDBOX_WRITE_ROOTS` included. It never
+                // resumes a native session, and is handed every earlier run of its work
+                // instead. Only the driver and the sandbox get the folder: `cwd`, which the
+                // approval rules and Git readings use, stays none. A folder that cannot be made
+                // refuses the turn; a turn that then has no sandbox still refuses to start in the
+                // driver when write roots are set.
+                let folderless = cwd.is_none();
+                // Loads none of the person's settings either (`TurnRequest::private_folder`).
+                let private = spec.private_folder && folderless;
+                let own_folder = if folderless && (private || scratch_dir.is_none()) {
                     let made = own_turn_folder(&self.own_turn_folders_root()).and_then(|f| {
                         let temp = f.path().join(OWN_TURN_TEMP);
                         std::fs::create_dir(&temp).ok().map(|()| (f, temp))
@@ -9449,11 +9476,15 @@ impl ProviderHub {
                 let (own_folder, turn_root, scratch_dir) = match own_folder {
                     Some((folder, temp)) => {
                         let root = folder.path().to_path_buf();
-                        ctx.cwd = Some(root.clone());
                         (Some(folder), Some(root), Some(temp))
                     }
+                    None if folderless => (None, scratch_dir.clone(), scratch_dir),
                     None => (None, cwd.clone(), scratch_dir),
                 };
+                if folderless {
+                    ctx.cwd = turn_root.clone();
+                    ctx.own_folder = true;
+                }
                 if let Some(dir) = &scratch_dir {
                     ctx.env = ctx.env.with_scratch_dir(dir);
                 }
@@ -9464,10 +9495,8 @@ impl ProviderHub {
                     );
                     e.record_claude_config_dir(ctx.env.get("CLAUDE_CONFIG_DIR"));
                 }
-                let driver = self.factory.driver(&inst);
-                let caps = driver.capabilities(&ctx);
                 let sandbox_candidate = if caps.supports_command_sandbox {
-                    match (self.sandbox(), &turn_root, &scratch_dir) {
+                    match (self.confining_sandbox(), &turn_root, &scratch_dir) {
                         (Some(sb), Some(run_root), Some(scratch)) => {
                             Some((sb, run_root.clone(), scratch.clone()))
                         }
@@ -9530,10 +9559,11 @@ impl ProviderHub {
                 for run in &carried {
                     lineage.record_run(run.clone(), inst.credential_generation, None);
                 }
-                // A CLI finds a session by its folder, and a private folder is new each
-                // attempt: such a turn is planned with no session to resume, so it is handed
-                // every earlier run of its work.
-                let native_resume = caps.native_resume && !private;
+                // A folderless turn runs in a new folder each attempt (a CLI finds a session by
+                // its folder), so it never resumes one, on any driver: it is planned as a turn
+                // with no session to resume, and is handed every run instead of only the runs a
+                // session it cannot reach has missed.
+                let native_resume = caps.native_resume && !folderless;
                 let mut handoff = lineage.plan(
                     uuid::Uuid::now_v7().to_string(),
                     inst.instance_id.as_str(),
@@ -9592,7 +9622,7 @@ impl ProviderHub {
                         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
                     );
                 }
-                let local_server = self.local_test_server_enabled() && !private;
+                let local_server = self.local_test_server_enabled() && !folderless;
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
                 let launched_model = inst
                     .effective_model(&selection.model)
@@ -9726,6 +9756,7 @@ impl ProviderHub {
                     weak,
                     executed_role,
                     sandbox_candidate,
+                    folderless,
                     _own_folder: own_folder,
                 }
             };
@@ -9747,9 +9778,9 @@ impl ProviderHub {
                                     spawn_id = receipt.spawn_id(),
                                     "turn sandbox verified for dispatch"
                                 );
-                                // A private-folder turn only answers: it runs no servers.
-                                let local_server = self.local_test_server_enabled()
-                                    && !dispatch.request.private_folder;
+                                // An advisory turn runs no servers: it only answers.
+                                let local_server =
+                                    self.local_test_server_enabled() && !dispatch.folderless;
                                 e.sandbox_controller().set_prepared(
                                     crate::sandbox::PreparedTurnSandbox {
                                         sandbox: sb,
@@ -10179,11 +10210,9 @@ impl ProviderHub {
             ordinal: 0,
             instance_id: inst.instance_id.to_string(),
             model: d.selection.model.clone(),
-            // A private-folder turn's session went with its folder: none is kept to resume.
-            native_thread_id: outcome
-                .native_thread_id
-                .clone()
-                .filter(|_| !d.request.private_folder),
+            // A folderless turn's session lives in a folder removed when its attempt ends: no
+            // later turn of the work can resume it, so it is not kept as one to resume.
+            native_thread_id: outcome.native_thread_id.clone().filter(|_| !d.folderless),
             input: if spec.ephemeral {
                 String::new()
             } else {
@@ -10347,10 +10376,8 @@ impl ProviderHub {
             "provider": inst.driver.display_provider(),
             "vendor": inst.driver.vendor(),
             "output": outcome.output,
-            "native_thread_id": outcome
-                .native_thread_id
-                .clone()
-                .filter(|_| !d.request.private_folder),
+            // A folderless turn's session cannot be resumed (its folder is gone): none is named.
+            "native_thread_id": outcome.native_thread_id.clone().filter(|_| !d.folderless),
             "ordinal": ordinal,
             "usage": outcome.usage,
             "handoff": applied,
