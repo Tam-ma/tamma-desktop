@@ -50,6 +50,17 @@ pub const NOT_SUPPORTED_YET: &[Group] = &[
         )],
     },
     Group {
+        support: "a commit receipt's `action_key`: left out on purpose",
+        today:
+            "Only ever sent by a client, and this one names delivery actions only. The cell reads \
+                `nothing_to_do` without it: it records the key of the step it sent.",
+        examples: &[(
+            "receipts",
+            "commit failed nothing_to_do git_action.nothing_to_commit",
+            Loses(&["/action_key"]),
+        )],
+    },
+    Group {
         support: "engine 18, pull request delivery: #1171, and `preview.teardown`: #1218",
         today: "Only ever sent by a client, and this one makes none of these calls: held back \
                 without `pr_delivery` or `preview_teardown`. Its receipts leave out any action key \
