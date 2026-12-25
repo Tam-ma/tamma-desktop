@@ -18,6 +18,9 @@ project outside Git are conversations, so each keeps a folder of its own across 
 rules treat those as run folders, and git commands ask unless the run's folder is the top of its
 own repository. A failed judge turn records its cause, with personal details and paths removed.
 
+PR #1241 shipped the folder first for the planner and fix sizing. Here it covers every turn without
+a folder, with one place in the hub that makes it and a temp folder inside it.
+
 ## What we learned
 
 - The refusal was right and the gap was upstream. One fix in the hub covers every caller.
@@ -29,6 +32,8 @@ own repository. A failed judge turn records its cause, with personal details and
   folder instead of keeping the `..`: write the `..` out in a test.
 - A test that fails on one system may show a fault every system has. Find out why the others pass
   before calling it a platform quirk.
+- A folder per attempt also ends the reuse of agent processes, which are kept by start folder. Such
+  an agent now ends with its turn, so a judge turn on Codex or an ACP agent starts a new process.
 - When a test and a rule disagree about why a call asks, find which answer is stricter and why
   before changing either.
 

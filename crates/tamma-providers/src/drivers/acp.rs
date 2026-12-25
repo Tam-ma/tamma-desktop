@@ -2074,7 +2074,9 @@ impl AcpDriver {
             exec.record_agent_pid(pid);
         }
         let (result, reusable) = self.turn(&mut conn, ctx, req, exec);
-        if reusable {
+        // An agent started in a turn's own folder ends with the turn: the folder is removed, so
+        // no later turn could use the agent.
+        if reusable && !ctx.own_folder {
             self.pool.put(slot, conn);
         }
         result
