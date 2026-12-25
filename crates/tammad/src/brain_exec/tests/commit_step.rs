@@ -126,7 +126,7 @@ impl Run {
         self.step(step_seq, vec![commit_call()])
     }
 
-    fn head(&self) -> String {
+    pub(super) fn head(&self) -> String {
         git(&self.wt, &["rev-parse", "HEAD"])
     }
 
