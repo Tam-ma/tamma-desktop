@@ -291,6 +291,55 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         )
         .unwrap();
     let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    // An engine 8 `match` turn whose locked output changed (WORKFLOW.LOCKED_OUTPUT.CHANGED) or
+    // is not kept (WORKFLOW.LOCKED_OUTPUT.MISSING) is refused while its inputs are built.
+    {
+        use tamma_workflows::cloud_inputs::{CloudStep, PinnedOutput, StepRow};
+        let row = wf.workflow_row(s["workflow_id"].as_str().unwrap()).unwrap();
+        let locked = StepRow {
+            stage_id: "draft".into(),
+            step_seq: 1,
+            role: "planner".into(),
+        };
+        wf.keep_cloud_output(&row, "cell-run-pin", "planner", "draft", 1, "the plan")
+            .unwrap();
+        let turn = |pinned: &StepRow, sha256: &str| {
+            wf.cloud_turn_inputs(
+                &row,
+                &CloudStep {
+                    role: "planner",
+                    stage_id: "apply",
+                    step_seq: 2,
+                    run_id: "cell-run-pin",
+                    live_turn_id: None,
+                    diff: None,
+                    checks: None,
+                    reads_stages: &[],
+                    mutating: false,
+                    pinned: Some(PinnedOutput {
+                        row: pinned,
+                        sha256,
+                    }),
+                },
+            )
+            .unwrap_err()
+            .stable_code()
+            .map(str::to_owned)
+        };
+        let other = tamma_workflows::requirements::stages::sha256_hex(b"another plan");
+        assert_eq!(
+            turn(&locked, &other).as_deref(),
+            Some(tamma_workflows::inputs::LOCKED_OUTPUT_CHANGED)
+        );
+        let gone = StepRow {
+            step_seq: 9,
+            ..locked.clone()
+        };
+        assert_eq!(
+            turn(&gone, &other).as_deref(),
+            Some(tamma_workflows::inputs::LOCKED_OUTPUT_MISSING)
+        );
+    }
     respond(&wf, &t, "reject", json!({"reason": "not now"}));
     h.agent.push_body(K::AmbiguityAssessment, json!({"score": 0.3, "threshold": 0.5, "ambiguities": [{"id": "a1", "kind": "scope", "description": "Which?", "impact": "low"}], "recommendation": "clarify"}));
     let s = wf
@@ -1383,6 +1432,11 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // produced in exercise() and by tests/shared_flows.rs.
                         "WORKFLOW.SHARED_FLOW.START",
                         "WORKFLOW.SHARED_FLOW.DISABLED",
+                        // Closed codes of an engine 8 `match` turn refused while its inputs
+                        // are built (locked output changed or not kept), carried in the
+                        // error, not events; produced in exercise().
+                        "WORKFLOW.LOCKED_OUTPUT.CHANGED",
+                        "WORKFLOW.LOCKED_OUTPUT.MISSING",
                         // Closed codes of a refused cancel of a kept store flow start (it
                         // started already, or is no longer kept), carried in the error;
                         // produced by tests/flow_store.rs.
