@@ -25,6 +25,9 @@ from unless the person chooses it.
 When Tamma AI gives the same wait back after an automatic answer, it is the person's: one chat
 message, never held for the Orchestrator again, across a restart too.
 
+The app's log now records each `ask` receipt sent and each approval wait received: ids and codes
+only, taken from what was sent or received. A value that is not an id is written as "invalid".
+
 ## What we learned
 - A retry must repeat the request, not decide it again. Anything read "right before sending" breaks
   that.
