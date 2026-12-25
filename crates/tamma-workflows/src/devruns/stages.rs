@@ -642,7 +642,23 @@ fn fence(tag: &str, text: &str) -> String {
 
 /// The reply contract of a stage (the JSON object the model returns).
 fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
-    let common = "\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"the stage's document as markdown (kept on this computer)\", \"notes\": \"anything the next attempt should know\", \"missing_tool\": {\"tool\": \"only with status blocked: the program this step needs that is not installed\", \"why\": \"why it could not be installed in this folder\"}";
+    let document = if kind == Kind::Coding && stage == coding::SESSION {
+        "a short summary as markdown (see Report)"
+    } else {
+        "the stage's document as markdown (kept on this computer)"
+    };
+    let gaps = if kind == Kind::Coding && coding::writes_tests(stage) {
+        "\"avoided\": [\"a known behaviour a test's data or setup stays clear of, and which tests avoid it\"] (`[]` when there is none), \"tests_not_written\": [\"a planned test that is still missing, by name, and why\"] (`[]` when all are written), "
+    } else {
+        ""
+    };
+    // A one-session fix has one rule for its notes, in the brief's Report part.
+    let notes = if kind == Kind::Coding && stage == coding::SESSION && direct_fix {
+        "your answer to each finding, then what the next attempt must know (see Report)"
+    } else {
+        "anything the next attempt should know"
+    };
+    let missing = "\"missing_tool\": {\"tool\": \"only with status blocked: the program this step needs that is not installed\", \"why\": \"why it could not be installed in this folder\"}";
     let extra = match (kind, stage) {
         (Kind::Debug, debug::INTAKE) => ", \"environment\": \"local\" | \"target_runtime\" | \"staging\" | \"prod\", \"verdict\": \"ready\" | \"clarify\", \"questions\": [{\"text\": \"...\", \"options\": [\"...\"]}]",
         (Kind::Debug, debug::GATHER) => ", \"evidence\": \"enough\" | \"thin\", \"checks\": [{\"check\": \"logs\", \"status\": \"done\" | \"failed\" | \"unavailable\" | \"not_applicable\", \"commands\": [\"the commands you ran\"]}]",
@@ -654,9 +670,9 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW) => ", \"review_approved\": true | false",
         (Kind::Debug, debug::FIX) => ", \"repro_passed\": true | false, \"instrumentation\": \"removed\" | \"kept\", \"checks\": [{\"check\": \"error_handling\", \"status\": \"done\" | \"not_applicable\", \"commands\": [\"...\"]}]",
         (Kind::Debug, debug::VERIFY) => ", \"repro_passed\": true | false, \"matches_root_cause\": true | false, \"masking\": [\"catch_all\" | \"disabled_feature\" | \"skipped_test\" | \"weakened_test\" | \"symptom_suppressed\"], \"checks\": [{\"check\": \"repro\", \"status\": \"done\" | \"failed\", \"commands\": [\"...\"]}]",
-        (Kind::Coding, coding::SESSION) if direct_fix => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
-        (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
-        (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
+        (Kind::Coding, coding::SESSION) if direct_fix => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"one short line: the test file and test name, or the command and its result (for n/a: the reason)\"}]",
+        (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"one short line: the test file and test name, or the command and its result (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"one short line: the test file and test name, or the command and its result (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"assertion_decisions\": [{\"id\": \"A1\", \"approved\": true | false, \"requirement\": \"AC-5 or quoted requirement line\", \"reason\": \"why this specific original assertion change is required and preserves all other checks\"}] (required for every item listed under Changed or removed original assertions), \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"review_issues\": [{\"id\": \"a short stable id (letters, digits, _ or -)\", \"severity\": \"blocking\" | \"major\" | \"minor\" | \"nit\", \"category\": \"acceptance\" | \"plan\" | \"regression\" | \"security\" | \"edge_case\" | \"test\" | \"maintainability\" | \"style\" | \"documentation\" | \"performance\" | \"other\", \"assessment\": {\"impact\": \"data_loss\" | \"wrong_results\" | \"broken_feature\" | \"degraded\" | \"cosmetic\" | \"internal\", \"probability\": \"common\" | \"specific_inputs\" | \"rare\" | \"theoretical\", \"severity\": \"critical\" | \"major\" | \"minor\" | \"trivial\", \"workaround\": true | false, \"detectable\": true | false, \"reversible\": true | false, \"by_design\": true | false, \"impact_reason\": \"...\", \"probability_reason\": \"...\", \"severity_reason\": \"...\"}}], \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
@@ -665,7 +681,7 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         _ => "",
     };
-    format!("{{{common}{extra}}}")
+    format!("{{\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"{document}\", \"notes\": \"{notes}\", {gaps}{missing}{extra}}}")
 }
 
 /// How the field rules a role prompt keeps after its reply example carry into this stage's
@@ -944,6 +960,14 @@ pub fn prompt(
     }
     if let Some((label, diff)) = &inp.diff {
         context.push_str(&format!("\n### {label}\n{}\n", fence("tamma-diff", diff)));
+    }
+    if kind == Kind::Coding && coding::writes_tests(stage) {
+        if let Some(said) = f.test_gaps.for_turn() {
+            context.push_str(&format!(
+                "\n### What earlier turns said the tests leave open\nCheck each line against the tests as they are when you are done. In your reply, `avoided` and `tests_not_written` replace these lists: repeat a line that still holds, and leave out one that no longer does.\n{}\n",
+                fence("tamma-test-gaps", &said)
+            ));
+        }
     }
     if let Some(n) = &f.notes {
         context.push_str(&format!(
@@ -1238,6 +1262,9 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         );
     }
     out.facts.notes = s(&v, "notes").map(|n| n.chars().take(coding::MAX_NOTES_CHARS).collect());
+    if kind == Kind::Coding && coding::writes_tests(stage) {
+        out.facts.test_gaps.read(&v, r.status == Status::Succeeded);
+    }
     if let Some(doc) = s(&v, "document") {
         out.documents.push((doc_kind(kind, stage), doc));
     }
@@ -2596,6 +2623,79 @@ mod tests {
                         || (*need == I::StageResult && kind == Kind::Coding);
                     assert!(sourced, "{workflow} {stage} needs {need:?} with no source");
                 }
+            }
+        }
+    }
+
+    /// #1234: the turns that write tests are asked what the tests leave open, are given what the
+    /// earlier turns said, and only a finished one replaces it.
+    #[test]
+    fn a_turn_that_writes_tests_checks_what_the_earlier_ones_said_they_leave_open() {
+        let read = |stage: &str, reply: Value, facts: &Facts| {
+            read_reply(Kind::Coding, stage, 0, &reply.to_string(), facts).facts
+        };
+        // Facts saved by an earlier version.
+        let none: Facts = serde_json::from_str("{}").unwrap();
+        assert!(none.test_gaps.is_empty());
+        let said = serde_json::json!({"status": "succeeded", "avoided": ["past dates are skipped"], "tests_not_written": ["ac9_x: slow"]});
+        let first = read(coding::SESSION, said.clone(), &none);
+        assert_eq!(first.test_gaps.avoided.count(), 1);
+        assert_eq!(first.test_gaps.not_written.count(), 1);
+        let retire = |status: &str| serde_json::json!({"status": status, "avoided": [], "tests_not_written": []});
+        assert!(read(coding::GREEN, retire("succeeded"), &first)
+            .test_gaps
+            .is_empty());
+        assert_eq!(
+            read(coding::GREEN, retire("failed"), &first).test_gaps,
+            first.test_gaps
+        );
+        // A stage that writes no tests has none to report, and is not asked.
+        assert!(read(coding::VERIFY, said, &none).test_gaps.is_empty());
+        for (stage, asked) in [
+            (coding::SESSION, true),
+            (coding::RED, true),
+            (coding::GREEN, true),
+            (coding::VERIFY, false),
+            (coding::SELF_REVIEW, false),
+        ] {
+            let contract = reply_contract(Kind::Coding, stage, false);
+            assert_eq!(contract.contains("\"avoided\""), asked, "{stage}");
+            assert_eq!(contract.contains("\"tests_not_written\""), asked, "{stage}");
+            let inp = PromptInputs {
+                facts: first.clone(),
+                ..PromptInputs::default()
+            };
+            let text = prompt(Kind::Coding, stage, None, "brief", &inp);
+            assert_eq!(text.contains("- past dates are skipped"), asked, "{stage}");
+            assert_eq!(text.contains("- ac9_x: slow"), asked, "{stage}");
+        }
+    }
+
+    /// A one-session fix answers the findings in `notes`: the reply object and the brief say so
+    /// alike. Another turn's notes are for the next attempt.
+    #[test]
+    fn a_fix_turn_has_one_rule_for_its_notes() {
+        let fix = reply_contract(Kind::Coding, coding::SESSION, true);
+        assert!(fix.contains("your answer to each finding"), "{fix}");
+        assert!(!fix.contains("anything the next attempt"), "{fix}");
+        let first = reply_contract(Kind::Coding, coding::SESSION, false);
+        assert!(first.contains("anything the next attempt"), "{first}");
+    }
+
+    /// One short word of evidence is kept as it is and never sends the turn back: the length
+    /// check reads what is sent, a hash.
+    #[test]
+    fn a_check_with_one_word_of_evidence_is_no_gap() {
+        for id in coding::required_checks(coding::GREEN) {
+            for (evidence, gap) in [("passed", false), ("", true)] {
+                let checks: Vec<Value> = coding::required_checks(coding::GREEN)
+                    .iter()
+                    .map(|c| serde_json::json!({"id": c, "status": "done", "evidence": if c == id { evidence } else { "tests/a.rs a" }}))
+                    .collect();
+                let raw = serde_json::json!({"status": "succeeded", "checks": checks}).to_string();
+                let p = read_reply(Kind::Coding, coding::GREEN, 0, &raw, &Facts::default());
+                let gaps = coding::evidence_gaps(coding::GREEN, p.receipt.coding.as_ref());
+                assert_eq!(gaps.contains(&(*id).to_owned()), gap, "{id} {evidence:?}");
             }
         }
     }

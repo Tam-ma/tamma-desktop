@@ -18351,3 +18351,134 @@ fn a_stage_waiting_for_its_prompt_runs_no_test_baseline_before_it() {
     let run = run_of(&wf, "coding");
     assert_eq!(run["summary"]["tests_written"], 2, "{run}");
 }
+
+/// #1234: a test written around a known behaviour hides it, and so does a planned test that is
+/// missing. What the turns say about both reaches the reviewer to judge. The fix round is given
+/// the lines and its answer replaces them. The person reads them on this computer's merge card,
+/// the same lines the reviewer got; everything that may leave this computer has counts only.
+#[test]
+fn what_the_tests_leave_open_reaches_the_reviewer_and_only_the_local_merge_card() {
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+    const KEPT: &str = "names over 80 characters are cut; greets_long uses a short name";
+    const RETIRED: &str = "an empty name is refused; greets uses a full one";
+    const MISSING: &str = "ac9_greets_in_french: no translations yet";
+    for reported in [true, false] {
+        let f = fx();
+        let wf = open_completable(&f);
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        let finding = json!({"id": "REV-1", "severity": "blocking", "category": "correctness", "description": "An empty name must greet.", "proposedAction": "Guard it."});
+        for (verdict, issues) in [
+            ("approve", vec![]), // the plan
+            ("request_changes", vec![finding]),
+            ("approve", vec![]),
+        ] {
+            let verdict = verdict.into();
+            f.h.agent.push(Review, Scripted::Review { verdict, issues });
+        }
+        let mut said = vec![
+            KEPT.to_owned(),
+            format!("see /{}/someone_else/notes.txt", "Users"),
+        ];
+        said.extend((3..=13).map(|n| format!("behaviour {n}")));
+        script_coding_design_red(&f.agent);
+        for (round, code) in ["\"hi\"", "\"hey\""].into_iter().enumerate() {
+            let mut green =
+                json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)});
+            if reported && round == 0 {
+                green["avoided"] = json!([KEPT, RETIRED]);
+                green["tests_not_written"] = json!([MISSING]);
+            } else if reported {
+                green["avoided"] = json!(said);
+                green["tests_not_written"] = json!([MISSING]);
+            }
+            let code = format!("pub fn greet() -> &'static str {{ {code} }}\n");
+            f.agent.on_with_files(
+                Kind::Coding,
+                coding::GREEN,
+                green,
+                &[("src/greet.rs", &code)],
+            );
+            script_coding_rest(&f.agent, 0);
+        }
+        f.runner.push(0, PASS4);
+        f.runner.push(101, RED2);
+        f.runner.push(0, PASS4);
+        f.runner.push(0, PASS4);
+
+        let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+        let task = common::pending_task(&wf, &work);
+        assert_eq!(task["action_key"], "effect:forge.pr.merge", "{task}");
+
+        // The fix round was given what the first round said, to check it.
+        let greens: Vec<String> = f
+            .agent
+            .calls()
+            .into_iter()
+            .filter(|c| c.stage == coding::GREEN)
+            .map(|c| c.prompt)
+            .collect();
+        assert_eq!(greens.len(), 2);
+        assert!(!greens[0].contains("tamma-test-gaps"), "{}", greens[0]);
+        for line in [KEPT, RETIRED, MISSING] {
+            assert_eq!(greens[1].contains(line), reported, "{line}: {}", greens[1]);
+        }
+
+        // Each reviewer judges what the last finished round says.
+        let reviews: Vec<String> =
+            f.h.agent
+                .calls()
+                .iter()
+                .map(|call| format!("{call:#?}"))
+                .filter(|call| call.contains("What the implementer reported"))
+                .map(|call| call.replace("\\n", "\n"))
+                .collect();
+        assert_eq!(reviews.len(), 2, "two diff reviews");
+        for (round, review) in reviews.iter().enumerate() {
+            assert_eq!(review.contains(KEPT), reported, "{review}");
+            assert_eq!(review.contains(RETIRED), reported && round == 0, "{review}");
+            assert_eq!(review.contains(MISSING), reported, "{review}");
+            assert_eq!(review.contains("Judge each one"), reported, "{review}");
+        }
+
+        // What may leave this computer: a count, in the task, its events and the run's status.
+        let summary = task["summary"].as_str().unwrap();
+        assert_eq!(
+            summary.contains("reports 13 known behaviours its tests stay clear of and 1 planned test it did not write."),
+            reported,
+            "{summary}"
+        );
+        let mut shared = vec![task.to_string(), status(&wf, &work).to_string()];
+        let kinds = f.h.event_types();
+        assert!(kinds.iter().any(|k| k == "LAWH.DECISION.PUBLISHED"));
+        for kind in kinds {
+            shared.extend(f.h.events_of(&kind).iter().map(ToString::to_string));
+        }
+        for text in &shared {
+            for words in [KEPT, RETIRED, MISSING, "behaviour 3", "someone_else"] {
+                assert!(!text.contains(words), "{words}: {text}");
+            }
+        }
+
+        // Desktop's own card: the agent's words as the agent's, one per line, and the very
+        // lines the reviewer got.
+        let local = wf.task_inbox_local(json!({"workflow_id": work})).unwrap();
+        let card = local["tasks"][0]["subject"]["local_summary"].as_str();
+        assert_eq!(card.is_some(), reported, "{local}");
+        if let Some(card) = card {
+            assert!(
+                card.contains("\n\nThe agent that wrote the change says: "),
+                "{card}"
+            );
+            let items: Vec<&str> = card.lines().filter(|l| l.starts_with("- ")).collect();
+            assert_eq!(items.len(), 11, "{card}");
+            assert_eq!(items[0], format!("- {KEPT}"));
+            assert_eq!(items[10], "- and 3 more");
+            assert!(!card.contains("someone_else"), "{card}");
+            for item in items.iter().filter(|i| !i.contains("notes.txt")) {
+                assert!(reviews[1].contains(item), "{item}: {}", reviews[1]);
+            }
+            assert!(!reviews[1].contains("- behaviour 11"), "{}", reviews[1]);
+        }
+    }
+}

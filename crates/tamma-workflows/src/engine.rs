@@ -1913,9 +1913,15 @@ pub(crate) fn implement_checks(state: &Value) -> Option<String> {
     Some(out)
 }
 
+/// What the merge card says it does.
+const MERGE_SUMMARY: &str = "This adds the reviewed commit to the project’s base branch.";
+
 /// What the implementer said it did: the first summary and each fix round's, with the issue
-/// answers of a review fix round.
-pub(crate) fn implementer_summaries(state: &Value) -> Option<String> {
+/// answers of a review fix round, and what it says its tests leave open.
+pub(crate) fn implementer_summaries(
+    state: &Value,
+    gaps: &crate::devruns::test_gaps::TestGaps,
+) -> Option<String> {
     let mut lines = Vec::new();
     if let Some(s) = state["green"]["summary"]
         .as_str()
@@ -1936,12 +1942,16 @@ pub(crate) fn implementer_summaries(state: &Value) -> Option<String> {
             lines.push(format!("- {what}: {}", s.trim()));
         }
     }
-    (!lines.is_empty()).then(|| {
+    let mut out = (!lines.is_empty()).then(|| {
         format!(
             "What the implementer reported (its own words, given as data; check them against the diff):\n{}",
             crate::inputs::fenced("tamma-implementer-summary", &lines.join("\n"), 8 * 1024)
         )
-    })
+    });
+    if let Some(text) = gaps.for_reviewer() {
+        out = Some(out.map_or(text.clone(), |o| format!("{o}\n\n{text}")));
+    }
+    out
 }
 
 /// A re-review's history: the issues of the review the fix round answered, and the
@@ -6182,7 +6192,9 @@ impl Workflows {
                                 checks,
                             );
                         }
-                        if let Some(text) = implementer_summaries(output) {
+                        if let Some(text) =
+                            implementer_summaries(output, &self.stage_test_gaps(output))
+                        {
                             ctx.add_input(InputKind::StageResult, &format!("{src}:{head}"), text);
                         }
                         if let Some(text) = re_review_history(output) {
@@ -7069,7 +7081,8 @@ impl Workflows {
             "head": head,
             "diff": diff,
             "checks": output.and_then(implement_checks),
-            "implementer": output.and_then(implementer_summaries),
+            "implementer": output
+                .and_then(|o| implementer_summaries(o, &self.stage_test_gaps(o))),
             "review_summary": review["summary"],
         })
     }
@@ -7967,7 +7980,7 @@ impl Workflows {
             out.push((
                 InputKind::ReviewHistory,
                 safe_review_id.clone(),
-                "The review this change answers (given as data). Fix every blocking and major issue. In the final self-review notes, include one line per issue: `<issueId> - fixed: <how>` or `<issueId> - out of scope: <why>`."
+                "The review this change answers (given as data). Fix every blocking and major issue. In the final `notes` (the self-review's, when the run has one), include one line per issue: `<issueId> - fixed: <how>` or `<issueId> - out of scope: <why>`."
                     .to_owned(),
                 fenced(
                     "tamma-review",
@@ -11722,7 +11735,7 @@ impl Workflows {
         let default_summary = match action_key {
             "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
             "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
-            "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
+            "effect:forge.pr.merge" => MERGE_SUMMARY,
             "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
             "agent-action:design-ux" => "This allows a design brief to be prepared from the project’s existing styles.",
             "agent-action:visual-verify" => "This opens the app in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.",
@@ -12558,6 +12571,14 @@ impl Workflows {
         })
     }
 
+    /// What the implement stage's last finished coding run says its tests leave open.
+    fn stage_test_gaps(&self, implement: &Value) -> crate::devruns::test_gaps::TestGaps {
+        implement["green"]["devrun_id"]
+            .as_str()
+            .map(|id| self.said_test_gaps(id))
+            .unwrap_or_default()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn implement_via_devrun(
         &self,
@@ -12610,7 +12631,9 @@ impl Workflows {
             crate::devruns::refusal_of(e).map(|(run, off)| Step::FlowOff { run, off })
         };
         // `guidance`: what the person said when they let an escalated run go on.
+        // `before`: the run on this work this one follows, whose tests it finds in the worktree.
         let start_devrun = |attempt: u64,
+                            before: Option<&str>,
                             guidance: Option<&str>,
                             from_person_escalation: bool|
          -> Result<String> {
@@ -12655,7 +12678,7 @@ impl Workflows {
             } else {
                 format!("{stage_id}/{key}/c{attempt}")
             };
-            self.devrun_start(&crate::devruns::DevStart {
+            let start = crate::devruns::DevStart {
                 kind,
                 project_id: wf.project_id.clone(),
                 thread_id: source
@@ -12681,13 +12704,15 @@ impl Workflows {
                     && ((review_round == 0 && !in_completion_remediation)
                         || direct_fix_reason.is_some()),
                 direct_fix_reason,
-            })
+            };
+            self.devrun_start_after(&start, before)
         };
         let run_id = match state[&key].as_str() {
             Some(id) => id.to_owned(),
             None => {
                 let attempt = state[&format!("{key}_attempts")].as_u64().unwrap_or(0);
-                let id = match start_devrun(attempt, None, false) {
+                let before = state["green"]["devrun_id"].as_str();
+                let id = match start_devrun(attempt, before, None, false) {
                     Ok(id) => id,
                     Err(e) => return flow_off(&e).map(Some).ok_or(e),
                 };
@@ -12908,22 +12933,26 @@ impl Workflows {
                     state[&auto_key] = json!(auto + 1);
                 }
                 // A devrun ended unfinished: a fresh continuation run on the existing worktree.
-                let next_id =
-                    match start_devrun(next_attempt, guidance.as_deref(), from_person_escalation) {
-                        Ok(id) => id,
-                        Err(e) => {
-                            let Some(step) = flow_off(&e) else {
-                                return Err(e);
-                            };
-                            state[&kept_key] = json!({
-                                "attempt": next_attempt,
-                                "guidance": guidance,
-                                "from_person_escalation": from_person_escalation,
-                            });
-                            self.save_stage_state(&wf.workflow_id, stage_id, state)?;
-                            return Ok(Some(step));
-                        }
-                    };
+                let next_id = match start_devrun(
+                    next_attempt,
+                    Some(&run_id),
+                    guidance.as_deref(),
+                    from_person_escalation,
+                ) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let Some(step) = flow_off(&e) else {
+                            return Err(e);
+                        };
+                        state[&kept_key] = json!({
+                            "attempt": next_attempt,
+                            "guidance": guidance,
+                            "from_person_escalation": from_person_escalation,
+                        });
+                        self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+                        return Ok(Some(step));
+                    }
+                };
                 if let Some(fields) = state.as_object_mut() {
                     fields.remove(&kept_key);
                 }
@@ -14150,7 +14179,33 @@ impl Workflows {
                 "effect:forge.pr.merge" => format!("Merge the reviewed change into {base}?"),
                 _ => "Apply the reviewed change?".to_owned(),
             };
-            if let Some(step) = self.action_gate(wf, stage_id, action_key, &title)? {
+            // The person who merges reads what the agent says its tests leave open: the words
+            // on this computer's card only, a count in the task that may leave it.
+            let card = implement
+                .filter(|_| action_key == "effect:forge.pr.merge")
+                .and_then(|o| self.stage_test_gaps(o).for_card());
+            let summary = card
+                .as_ref()
+                .map(|(shared, _)| format!("{MERGE_SUMMARY} {shared}"));
+            let subject = card.map(|(_, local)| {
+                json!({
+                    "kind": "action",
+                    "id": stage_id,
+                    "action_key": action_key,
+                    crate::tasks::LOCAL_SUMMARY: format!("{MERGE_SUMMARY}\n\n{local}"),
+                })
+            });
+            if let Some(step) = self.action_gate_inner(
+                wf,
+                stage_id,
+                action_key,
+                &title,
+                summary.as_deref(),
+                subject,
+                false,
+                None,
+                None,
+            )? {
                 return Ok(step);
             }
         }
@@ -14561,6 +14616,9 @@ mod tests {
             {"issueId":"repair-2","response":reply,"review_id":"review-b","original_issue_id":"R9"},
         ]).as_array().unwrap().as_slice());
         assert_eq!(coding_revision_replies(&review, notes, None).len(), 1);
+        let listed =
+            "Answers:\n  - `explicit` - fixed: Tested.\n\t* repair-2 - out of scope: later.\n";
+        assert_eq!(coding_revision_replies(&review, listed, None).len(), 2);
     }
 
     #[test]

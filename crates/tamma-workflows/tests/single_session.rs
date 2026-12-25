@@ -2285,6 +2285,13 @@ fn session_fallback_to_red_drops_production_changes_and_keeps_tests() {
             RED_TEST,
             "session test file must be preserved for staged RED"
         );
+        // The session's document names no files: Tamma says which of them are still here.
+        let left = turn
+            .prompt
+            .split("The files the earlier stage `tdd` left changed")
+            .nth(1)
+            .expect("the kept files are named");
+        assert!(left.contains("tests/greet_test.rs"), "{left}");
         Ok(json!({
             "status": "succeeded",
             "fail_reason": "assertion",
