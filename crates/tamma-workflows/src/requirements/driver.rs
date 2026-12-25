@@ -888,22 +888,6 @@ const LATE_SCOPE: &str = "requirements.late";
 
 use super::assumed::KeptChange;
 
-/// Takes out what Tamma answered at the run's question wait: Tamma AI gave the wait back for
-/// the person, so none of it stays as an answer or an assumption beside theirs.
-fn take_back_round(data: &mut store::LocalData, row: &RequirementsRunRow) {
-    if row.stage != ASK {
-        return;
-    }
-    data.answers
-        .retain(|r| r.round != row.round || r.by_person() || r.by.is_none());
-    let prefix = format!("r{}q", row.round);
-    data.assumed.retain(|a| {
-        !a.ask_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with(&prefix))
-    });
-}
-
 /// The changes asked for at approval of requirements run `run_id`, oldest first.
 /// A kept list that cannot be read fails here: read as empty, it would lose the person's
 /// changes and be written over by the next.
@@ -918,6 +902,22 @@ fn changes(conn: &Connection, run_id: &str) -> Result<Vec<KeptChange>> {
         Some(Ok(v)) => serde_json::from_value(v).map_err(|_| unreadable()),
         Some(Err(_)) => Err(unreadable()),
     }
+}
+
+/// Takes out what Tamma answered at the run's question wait: Tamma AI gave the wait back for
+/// the person, so none of it stays as an answer or an assumption beside theirs.
+fn take_back_round(data: &mut store::LocalData, row: &RequirementsRunRow) {
+    if row.stage != ASK {
+        return;
+    }
+    data.answers
+        .retain(|r| r.round != row.round || r.by_person() || r.by.is_none());
+    let prefix = format!("r{}q", row.round);
+    data.assumed.retain(|a| {
+        !a.ask_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(&prefix))
+    });
 }
 
 /// The approved document of a work run whose requirements were accepted; `None` when the
