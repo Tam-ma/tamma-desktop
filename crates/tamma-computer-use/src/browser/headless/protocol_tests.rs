@@ -923,3 +923,218 @@ fn icons_replaced_before_chrome_asked_for_them_are_checked_once() {
         "the body Chrome holds for the found icon is let go"
     );
 }
+
+/// A browser event: its method and parameters.
+type Event = (&'static str, Value);
+
+/// The events of a page that declared `declared` (`None`: it could not be read), whose icon
+/// request for `asked` Chrome sent, followed by `then`. Returns what the console and network logs
+/// say afterwards, read twice, and the URLs the backend requested itself.
+fn logs_after_an_icon_request(
+    declared: Option<&[&str]>,
+    asked: &str,
+    then: Vec<Event>,
+) -> (Vec<ConsoleEntry>, Vec<NetworkEntry>, Vec<String>) {
+    let read = match declared {
+        Some(urls) => json!({"result": {"value": {"ok": true, "urls": urls, "live": urls}}}),
+        None => json!({"exceptionDetails": {"text": "the document is gone"}}),
+    };
+    let (backend, worker) = page_that_replaced_icons(read);
+    let ask = (
+        "Network.requestWillBeSent",
+        json!({
+            "requestId": "icon", "loaderId": "loader-1", "type": "Other",
+            "initiator": {"type": "other"}, "request": {"method": "GET", "url": asked},
+        }),
+    );
+    let events = std::iter::once(ask)
+        .chain(then)
+        .map(|(method, params)| CdpEvent {
+            method: method.to_owned(),
+            params,
+            session_id: Some("session".to_owned()),
+        })
+        .collect();
+    lock(&backend.state)
+        .tabs
+        .get_mut("tab")
+        .unwrap()
+        .ingest(events);
+    let first = backend.console("tab").unwrap();
+    let console = backend.console("tab").unwrap();
+    assert_eq!(first.len(), console.len(), "checked once: {console:?}");
+    let network = backend.network("tab").unwrap();
+    drop(backend);
+    let requested = worker
+        .join()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c["method"] == "Network.loadNetworkResource")
+        .map(|c| c["params"]["url"].as_str().unwrap().to_owned())
+        .collect();
+    (console, network, requested)
+}
+
+const FAVICON: &str = "http://127.0.0.1:8080/favicon.ico";
+
+fn next_document() -> Event {
+    (
+        "Page.frameNavigated",
+        json!({"frame": {"id": "frame-1", "url": "http://127.0.0.1:8080/clean", "loaderId": "loader-next"}}),
+    )
+}
+
+fn icon_response(id: &str, loader: &str, status: u16) -> Event {
+    (
+        "Network.responseReceived",
+        json!({
+            "requestId": id, "loaderId": loader, "type": "Other",
+            "response": {"url": FAVICON, "status": status, "statusText": ""},
+        }),
+    )
+}
+
+fn icon_console_error(id: &str) -> Event {
+    (
+        "Log.entryAdded",
+        json!({"entry": {
+            "level": "error", "source": "network", "networkRequestId": id, "url": FAVICON,
+            "text": "Failed to load resource: the server responded with a status of 404 (Not Found)",
+        }}),
+    )
+}
+
+fn icon_canceled() -> Event {
+    (
+        "Network.loadingFailed",
+        json!({"requestId": "icon", "type": "Other", "canceled": true, "errorText": "net::ERR_ABORTED"}),
+    )
+}
+
+fn icon_finished(id: &str) -> Event {
+    ("Network.loadingFinished", json!({"requestId": id}))
+}
+
+/// Chrome reports nothing more about an icon request once another document has replaced the one
+/// that asked. The next document's own request for the same URL, whose 404 is harmless when that
+/// document declares no icon, must not stand in for it.
+#[test]
+fn an_icon_whose_page_was_replaced_before_the_answer_is_logged_for_that_page() {
+    let own_probe = || {
+        let ask = json!({
+            "requestId": "probe", "loaderId": "loader-next", "type": "Other",
+            "initiator": {"type": "other"}, "request": {"method": "GET", "url": FAVICON},
+        });
+        vec![
+            next_document(),
+            ("Network.requestWillBeSent", ask),
+            icon_response("probe", "loader-next", 404),
+            icon_console_error("probe"),
+            icon_finished("probe"),
+        ]
+    };
+    let cases = [
+        ("in flight", vec![next_document()]),
+        (
+            "canceled, then replaced",
+            vec![icon_canceled(), next_document()],
+        ),
+        (
+            "replaced, then canceled",
+            vec![next_document(), icon_canceled()],
+        ),
+        (
+            "answered, but its console error was lost",
+            vec![icon_response("icon", "loader-1", 404), next_document()],
+        ),
+        ("the next page asks for the same icon", own_probe()),
+    ];
+    for (name, then) in cases {
+        let (console, network, requested) =
+            logs_after_an_icon_request(Some(&[FAVICON]), FAVICON, then);
+        assert_eq!(requested, [FAVICON], "{name}");
+        let error = console
+            .iter()
+            .find(|e| {
+                e.request_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("tamma-icon-check-"))
+            })
+            .unwrap_or_else(|| panic!("{name}: {console:?}"));
+        assert_eq!(error.level, "error", "{name}");
+        assert_eq!(error.url.as_deref(), Some(FAVICON), "{name}");
+        let entry = network
+            .iter()
+            .find(|n| n.request_id == error.request_id)
+            .unwrap();
+        assert_eq!(entry.status, 404, "{name}");
+        assert_eq!(entry.loader_id.as_deref(), Some("loader-1"), "{name}");
+    }
+}
+
+#[test]
+fn a_replaced_page_whose_declared_icons_are_unknown_has_its_icon_checked() {
+    let (console, _, requested) = logs_after_an_icon_request(None, FAVICON, vec![next_document()]);
+    assert_eq!(requested, [FAVICON]);
+    assert_eq!(console.len(), 1, "{console:?}");
+}
+
+/// What must not be asked for again: Chrome's automatic `/favicon.ico` request of a page that
+/// declares no icon, an icon whose result is in the logs, and one its own page still waits for.
+#[test]
+fn only_an_unanswered_declared_icon_of_a_replaced_page_is_checked() {
+    let cases: [(&str, &[&str], Vec<Event>, usize); 5] = [
+        ("automatic request", &[], vec![next_document()], 0),
+        (
+            "found before the next page",
+            &[FAVICON],
+            vec![
+                icon_response("icon", "loader-1", 200),
+                icon_finished("icon"),
+                next_document(),
+            ],
+            0,
+        ),
+        (
+            "found after the next page",
+            &[FAVICON],
+            vec![next_document(), icon_response("icon", "loader-1", 200)],
+            0,
+        ),
+        (
+            "Chrome's own console error, after the next page",
+            &[FAVICON],
+            vec![
+                next_document(),
+                icon_response("icon", "loader-1", 404),
+                icon_console_error("icon"),
+            ],
+            1,
+        ),
+        ("canceled, same page", &[FAVICON], vec![icon_canceled()], 0),
+    ];
+    for (name, declared, then, errors) in cases {
+        let (console, _, requested) = logs_after_an_icon_request(Some(declared), FAVICON, then);
+        assert!(requested.is_empty(), "{name}: {requested:?}");
+        assert_eq!(console.len(), errors, "{name}: {console:?}");
+    }
+}
+
+/// A new visit starts with empty logs, so it must not bring up an earlier visit's icons.
+#[test]
+fn a_new_visit_forgets_the_icons_earlier_pages_lost() {
+    let (backend, worker) = page_that_replaced_icons(json!({"result": {"value": {
+        "ok": true, "urls": [FAVICON], "live": [FAVICON],
+    }}}));
+    lock(&backend.state)
+        .tabs
+        .get_mut("tab")
+        .unwrap()
+        .process
+        .request_methods
+        .keep_unanswered("icon".to_owned(), FAVICON.to_owned(), "earlier".to_owned());
+    backend.navigate("tab", "http://127.0.0.1:8080/2").unwrap();
+    assert!(backend.console("tab").unwrap().is_empty());
+    drop(backend);
+    worker.join().unwrap();
+}
