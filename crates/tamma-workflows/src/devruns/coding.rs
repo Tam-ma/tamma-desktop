@@ -3666,7 +3666,7 @@ impl State {
 }
 
 /// What a direct fix is told of its regression tests: write them, and leave the proof to Tamma.
-const REGRESSION_RULE: &str = "For each finding that changes behaviour, add a regression test that fails without the fix and passes with it, with a plain static title. Do not prove the failing half yourself (no copy, checkout or run of the old code), whatever other guidance says: after this step Tamma runs the new tests on the reviewed revision and on your fix, with a short time limit. A new test that passes on the reviewed revision comes back to you once, by name. When Tamma cannot run that check it records the tests as not proven, so do not report them as proven either.";
+const REGRESSION_RULE: &str = "For each finding that changes behaviour, add a regression test that fails without the fix and passes with it, with a plain static title. Do not prove the failing half yourself (no copy, checkout or run of the old code), whatever other guidance says: after this step Tamma runs the new tests on the reviewed revision and on your fix, with a short time limit. A new test that passes on the reviewed revision comes back to you once, by name. Tamma reports what it saw, also when it could not run that check and the tests are not proven: say nothing yourself about whether they are proven.";
 
 /// Findings as `id (severity, category)`, comma-separated (ids and closed values only).
 fn describe<'a>(issues: impl Iterator<Item = &'a ReviewIssue>) -> String {

@@ -215,7 +215,7 @@ fn a_new_test_that_fails_only_on_the_reviewed_code_is_proven() {
     assert!(
         prompts[0].contains("add a regression test that fails without the fix")
             && prompts[0].contains("Do not prove the failing half yourself")
-            && prompts[0].contains("not proven"),
+            && prompts[0].contains("say nothing yourself about whether they are proven"),
         "{}",
         prompts[0]
     );
