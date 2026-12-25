@@ -237,7 +237,10 @@ fn sync_branch_never_merges_a_secret_from_the_base() {
     let head = git(wt, &["rev-parse", "HEAD"]);
     push_secret_to(&fx, &bare);
 
-    let err = fx.ws.sync_branch(&rec.worktree_id).unwrap_err();
+    let err = fx
+        .ws
+        .sync_branch(&rec.worktree_id, tamma_git::LandsOn::LocalBranch)
+        .unwrap_err();
     assert_blocked(&err, "hygiene-check");
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing merged");
     assert!(!wt.join(".env.production").exists());
@@ -597,7 +600,10 @@ fn a_filter_planted_after_the_fork_stops_merge_back_and_sync() {
     );
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing committed");
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
-    assert!(fx.ws.sync_branch(&rec.worktree_id).is_err());
+    assert!(fx
+        .ws
+        .sync_branch(&rec.worktree_id, tamma_git::LandsOn::LocalBranch)
+        .is_err());
     assert!(fx.ws.snapshot(wt).is_err());
     assert!(fx
         .ws

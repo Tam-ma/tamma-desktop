@@ -9971,6 +9971,17 @@ impl Workflows {
             }
             _ => rec.resolved_base_oid.clone(),
         };
+        // A sync that merged nothing recorded only the base: the change is what the run did
+        // since the newest base its parent holds. Never back to an older one.
+        let base_oid = match ws.effective_base_with(&git, &rec) {
+            Ok(synced)
+                if git.is_ancestor(&root, &base_oid, &synced).unwrap_or(false)
+                    && git.is_ancestor(&root, &synced, parent).unwrap_or(false) =>
+            {
+                synced
+            }
+            _ => base_oid,
+        };
         let change = json!({
             "head": head,
             "tree": snap.tree,
@@ -9988,6 +9999,10 @@ impl Workflows {
     /// Materializes any sealed `cloud_commit` onto the worktree branch before merging so
     /// `changed` reflects only whether syncing with the base moved `HEAD`. On a merge conflict
     /// the merge is aborted and the worktree is left clean.
+    ///
+    /// Where the work lands is read now, from what the delivery itself uses: a project can get
+    /// or lose its GitHub account during a run. When it cannot be read, only what was fetched
+    /// comes in, as for a run that lands on the remote.
     pub fn cloud_sync(
         &self,
         wf: &WorkflowRow,
@@ -10013,8 +10028,17 @@ impl Workflows {
                     .map_err(git_err)?;
             }
         }
+        let lands = match self
+            .cfg
+            .ports
+            .forge
+            .try_lands_remotely(&wf.project_id, repo)
+        {
+            Ok(false) => tamma_git::LandsOn::LocalBranch,
+            Ok(true) | Err(_) => tamma_git::LandsOn::Remote,
+        };
         let outcome = ws
-            .sync_branch(&rec.worktree_id)
+            .sync_branch(&rec.worktree_id, lands)
             .map_err(WorkflowError::from_git)?;
         let updated = match &outcome {
             tamma_git::BranchSyncOutcome::Synced {
@@ -10035,6 +10059,21 @@ impl Workflows {
                 self.save_stage_state(&wf.workflow_id, "implement", &next)?;
                 Some(next)
             }
+            // The same commit against a newer base: what the base branch did is no longer part
+            // of the change. With nothing committed yet there is no change to update.
+            tamma_git::BranchSyncOutcome::Synced {
+                base_moved: true,
+                base_oid,
+                ..
+            } => match change {
+                Some(change) => {
+                    let mut next = change.clone();
+                    next["base_oid"] = json!(base_oid);
+                    self.save_stage_state(&wf.workflow_id, "implement", &next)?;
+                    Some(next)
+                }
+                None => None,
+            },
             _ => None,
         };
         Ok((outcome, updated))

@@ -115,7 +115,8 @@ pub struct CallOutcome {
     pub tests_passed: Option<bool>,
     pub lint_passed: Option<bool>,
     pub review_approved: Option<bool>,
-    /// Sync stage: `Some(true)` when syncing moved the branch head, `Some(false)` otherwise.
+    /// Sync stage: `Some(true)` when syncing moved the branch head or the base the run is checked
+    /// against, `Some(false)` otherwise.
     pub changed: Option<bool>,
     /// Short machine reason (e.g. `git_action.requires_approval`), never content.
     pub note: Option<String>,

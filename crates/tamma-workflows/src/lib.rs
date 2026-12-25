@@ -23,6 +23,7 @@ pub mod brain_tools;
 pub mod canonical;
 mod check_pin;
 pub mod cloud_inputs;
+pub mod cloud_tests;
 pub mod completion;
 pub mod db;
 pub mod decision;
