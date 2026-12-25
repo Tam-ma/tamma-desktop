@@ -14674,14 +14674,31 @@ fn perl_option_takes_next_word(opt: char) -> bool {
 
 /// Whether a git line prints or sorts by a commit's signature, which makes git start the
 /// program its settings name for checking one: a `%G…` field (also `%+GS`, `%-G?`), the
-/// `signature` field of a list of refs, or `--show-signature`.
+/// `signature` field of a list of refs, or `--show-signature`. Only the values of `--format`,
+/// `--pretty` and `--sort` count, attached or as the next word: a message, a search pattern or
+/// a date format with the same letters checks nothing. A shortened option (`--form=…`) is in
+/// no form of the command map, so such a line is no plain read either way.
 fn git_checks_signatures(argv: &[String]) -> bool {
-    argv.iter().enumerate().any(|(at, word)| {
-        let sorts = word.starts_with("--sort=") || (at > 0 && argv[at - 1] == "--sort");
-        word == "--show-signature"
-            || git_format_checks_signatures(word)
-            || (sorts && word.contains("signature") && !word.contains("contents:signature"))
-    })
+    let mut words = argv.iter().peekable();
+    while let Some(word) = words.next() {
+        let (name, attached) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (word.as_str(), None),
+        };
+        let value = attached.or_else(|| words.peek().map(|w| w.as_str()));
+        let checks = match name {
+            "--show-signature" => true,
+            "--format" | "--pretty" => value.is_some_and(git_format_checks_signatures),
+            "--sort" => {
+                value.is_some_and(|v| v.contains("signature") && !v.contains("contents:signature"))
+            }
+            _ => false,
+        };
+        if checks {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a git format has a field that checks a signature ([`git_checks_signatures`]).
