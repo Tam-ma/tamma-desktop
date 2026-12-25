@@ -248,6 +248,7 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
         prompt: None,
     };
     let cancel = CancellationToken::new();
@@ -974,6 +975,7 @@ print(json.dumps({
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         };
         let mut delivery = Delivery::default();
@@ -991,7 +993,7 @@ print(json.dumps({
                     &["Read".into(), "Write".into(), "Edit".into(), "Bash".into()],
                     Some(4),
                     &mut delivery,
-                    None,
+                    Default::default(),
                 )
             })
         });

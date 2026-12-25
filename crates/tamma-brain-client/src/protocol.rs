@@ -925,6 +925,11 @@ pub struct StepDirective {
     /// Left out when the stage declares none; redacted in `Debug`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<StagePrompt>,
+    /// The `action_outcome` values the cell takes for this step beyond `done`,
+    /// `needs_approval` and `denied` (Tam-ma/tamma#893). Left out: none. Kept as strings, so a
+    /// name this version does not know is ignored; see [`Self::accepts_action_outcome`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts_action_outcomes: Vec<String>,
 }
 
 /// Engine 13 wire prompt structure on `StepDirective.prompt`.
@@ -1049,6 +1054,13 @@ impl StagePrompt {
 }
 
 impl StepDirective {
+    /// Whether the cell announces on this step that it takes `outcome`.
+    pub fn accepts_action_outcome(&self, outcome: ActionOutcome) -> bool {
+        self.accepts_action_outcomes
+            .iter()
+            .any(|name| name == outcome.as_str())
+    }
+
     /// Whether this directive explicitly requests a review vote (`review_approved`) regardless
     /// of which specialist role runs the turn (D15-2).
     pub fn is_review_vote(&self) -> bool {
@@ -1056,15 +1068,31 @@ impl StepDirective {
     }
 
     /// Whether this directive is a review operation whose turn output must be parsed for a
-    /// verdict: explicit `review_vote` / `output_schema`, multi-seat `seats`, legacy
-    /// `Role::Reviewer`, or a `desktop-triage` review stage.
+    /// verdict. The flow's declaration decides, not the role's name: explicit `review_vote` /
+    /// `output_schema`, multi-seat `seats`, a review-progress field, or a `desktop-triage`
+    /// review stage. A `Role::Reviewer` turn is a review only when its step declares no other
+    /// answer ([`Self::declares_report`]), as steps did before they could declare one.
     pub fn is_review_operation(&self, turn_role: Role) -> bool {
         self.is_review_vote()
             || !self.seats.is_empty()
             || self.output_schema.as_deref() == Some("review_findings")
             || self.expects_review_progress().is_some()
-            || turn_role == Role::Reviewer
+            || (turn_role == Role::Reviewer && !self.declares_report())
             || crate::triage::is_desktop_triage_review_stage(&self.stage_id)
+    }
+
+    /// Whether the step's flow declares what its answer is, other than a review: an
+    /// `output.report` that reads and names at least one field, with no review-progress field, or
+    /// an `output_schema` that is not a review's. `output.local` alone says only what stays on
+    /// this computer, not what the answer is.
+    pub fn declares_report(&self) -> bool {
+        let reports = crate::step_output::OutputContract::of(self)
+            .is_ok_and(|c| c.is_some_and(|c| !c.fields.is_empty()));
+        (reports && self.expects_review_progress().is_none())
+            || self
+                .output_schema
+                .as_deref()
+                .is_some_and(|s| !matches!(s, "" | "review_vote" | "review_findings"))
     }
 
     /// Returns the `StepReceipt.report` key name when `StepDirective.output` declares a
@@ -1603,6 +1631,9 @@ pub enum ActionOutcome {
     NeedsApproval,
     /// Refused; the workflow takes its fallback (not a run failure).
     Denied,
+    /// A `commit` stage found nothing to commit (Tam-ma/tamma#893): never `done`. Sent only for
+    /// a step that announces it ([`StepDirective::accepts_action_outcomes`]).
+    NothingToDo,
 }
 
 impl ActionOutcome {
@@ -1611,6 +1642,7 @@ impl ActionOutcome {
             ActionOutcome::Done => "done",
             ActionOutcome::NeedsApproval => "needs_approval",
             ActionOutcome::Denied => "denied",
+            ActionOutcome::NothingToDo => "nothing_to_do",
         }
     }
 
@@ -1619,6 +1651,7 @@ impl ActionOutcome {
             "done" => Some(ActionOutcome::Done),
             "needs_approval" => Some(ActionOutcome::NeedsApproval),
             "denied" => Some(ActionOutcome::Denied),
+            "nothing_to_do" => Some(ActionOutcome::NothingToDo),
             _ => None,
         }
     }
@@ -2219,6 +2252,8 @@ pub struct NotDeliveredBody {
 }
 
 /// What the client must do next.
+// One is held at a time, and most are the largest variant.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Execute(StepDirective),
@@ -3436,10 +3471,107 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
+    }
+
+    /// The list never makes a step fail to parse, and only a known name in it counts.
+    #[test]
+    fn a_step_names_the_extra_action_outcomes_its_cell_takes() {
+        let step = |accepts: Option<serde_json::Value>| -> StepDirective {
+            let mut d = json!({
+                "step_id": "s", "step_seq": 1, "stage_id": "save_it", "pack_version": "p@1",
+                "workflow_version": "1", "role": "orchestrator", "compiled_brief": "",
+                "acceptance_checks": [], "max_retries": 0, "directive_hash": "h",
+                "expires_at_ms": 0, "watermark_id": "w",
+            });
+            if let Some(names) = accepts {
+                d["accepts_action_outcomes"] = names;
+            }
+            serde_json::from_value(d).unwrap()
+        };
+        for (names, accepted) in [
+            (None, false),
+            (Some(json!([])), false),
+            (Some(json!(["made_up_later"])), false),
+            (Some(json!(["nothing_to_do"])), true),
+            (Some(json!(["made_up_later", "nothing_to_do"])), true),
+        ] {
+            let d = step(names.clone());
+            assert_eq!(
+                d.accepts_action_outcome(ActionOutcome::NothingToDo),
+                accepted,
+                "{names:?}"
+            );
+            // Left out again when empty; an unknown name is kept as it came.
+            let sent = serde_json::to_value(&d).unwrap();
+            assert_eq!(
+                sent.get("accepts_action_outcomes").cloned(),
+                names.filter(|n| n != &json!([]))
+            );
+        }
+    }
+
+    #[test]
+    fn the_flows_declaration_says_what_is_a_review_not_the_roles_name() {
+        let step = |fields: serde_json::Value| -> StepDirective {
+            let mut d = json!({
+                "step_id": "s", "step_seq": 1, "stage_id": "look", "pack_version": "p@1",
+                "workflow_version": "1", "role": "reviewer", "recommended_tier": "fast",
+                "compiled_brief": "", "acceptance_checks": [], "exact_calls": [],
+                "max_retries": 0, "directive_hash": "h", "expires_at_ms": 0,
+                "watermark_id": "w",
+            });
+            for (k, v) in fields.as_object().unwrap() {
+                d[k] = v.clone();
+            }
+            serde_json::from_value(d).unwrap()
+        };
+        let report = json!({"report": {"fit": {"enum": ["fits", "strays"]}}});
+        // Declared a review: one for every role, also with a report beside it.
+        for fields in [
+            json!({"review_vote": true}),
+            json!({"review_vote": true, "output": report}),
+            json!({"output_schema": "review_vote"}),
+            json!({"output_schema": "review_findings", "output": report}),
+            json!({"seats": ["tester", "pentester"]}),
+            json!({"output": {"report": {
+                "round": {"enum": ["approved", "progress", "stuck"]}}}}),
+        ] {
+            let d = step(fields.clone());
+            assert!(d.is_review_operation(Role::Reviewer), "{fields}");
+            assert!(d.is_review_operation(Role::Tester), "{fields}");
+        }
+        // Declares another answer: a report for every role.
+        for fields in [
+            json!({"output": report}),
+            json!({"output_schema": "made_up_list"}),
+        ] {
+            let d = step(fields.clone());
+            assert!(d.declares_report(), "{fields}");
+            assert!(!d.is_review_operation(Role::Reviewer), "{fields}");
+            assert!(!d.is_review_operation(Role::Tester), "{fields}");
+        }
+        // Declares nothing about its answer: the role decides, as before.
+        for fields in [
+            json!({}),
+            json!({"review_vote": false}),
+            json!({"output": {"local": {"text": {"max_chars": 10}}}}),
+            // An empty or malformed report declares none.
+            json!({"output": {"report": {}}}),
+            json!({"output": {"report": null}}),
+            json!({"output": {"report": "yes"}}),
+            json!({"output": {"report": ["fit"]}}),
+            json!({"output": {"report": {"fit": {"enum": []}}}}),
+        ] {
+            let d = step(fields.clone());
+            assert!(!d.declares_report(), "{fields}");
+            assert!(d.is_review_operation(Role::Reviewer), "{fields}");
+            assert!(!d.is_review_operation(Role::Tester), "{fields}");
+        }
     }
 
     #[test]

@@ -56,6 +56,7 @@ fn review_directive(step_seq: u32, with_progress_output: bool) -> StepDirective 
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
         prompt: None,
     }
 }

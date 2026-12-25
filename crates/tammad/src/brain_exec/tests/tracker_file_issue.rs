@@ -45,6 +45,7 @@ fn step(stage_id: &str) -> StepDirective {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
     }
 }
 

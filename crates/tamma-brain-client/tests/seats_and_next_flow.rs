@@ -148,6 +148,7 @@ fn seat_directive(seats: Vec<CanonicalRole>, pass: Option<ReviewPassRule>) -> St
         seats,
         pass,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
         prompt: None,
     }
 }

@@ -62,6 +62,7 @@ fn directive_for(
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
         prompt: None,
     }
 }

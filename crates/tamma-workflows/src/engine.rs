@@ -7927,7 +7927,7 @@ impl Workflows {
             if let Some(s) = kept
                 .iter()
                 .rev()
-                .find(|s| s.role == role && s.stage_id != "clarify")
+                .find(|s| s.role == role && s.stage_id != "clarify" && !s.is_review())
             {
                 out.push((
                     kind,
@@ -7988,7 +7988,7 @@ impl Workflows {
                     ),
                 ));
             }
-        } else if let Some(s) = kept.iter().rev().find(|s| s.role == "reviewer") {
+        } else if let Some(s) = kept.iter().rev().find(|s| s.is_review()) {
             out.push((
                 InputKind::ReviewHistory,
                 format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq),
@@ -9991,8 +9991,9 @@ impl Workflows {
     /// ([`Self::cloud_commit`]) leaves its work in the worktree, so there it is that commit's
     /// parent.
     ///
-    /// A conflict when `head` is not built on it: the branch lost work Tamma committed (a reset,
-    /// a rebase), and that is never "nothing to commit".
+    /// A conflict when `head` is not built on it, or not on the commit the run started from: the
+    /// branch lost work (a reset, a rebase, an amend of the base), and that is never "nothing to
+    /// commit", nor a commit to build on.
     fn known_commit(
         &self,
         wf: &WorkflowRow,
@@ -10007,6 +10008,15 @@ impl Workflows {
                 .get("implement")
                 .cloned())
         })?;
+        let under = |ancestor: &str, commit: &str| {
+            git.is_ancestor(root, ancestor, commit)
+                .map_err(WorkflowError::from_git)
+        };
+        if !under(&rec.resolved_base_oid, head)? {
+            return Err(commit_lost(
+                "The run's branch no longer has the commit it started from.",
+            ));
+        }
         let was_on_branch = saved.as_ref().is_some_and(|s| s["on_branch"] == true);
         let kept = saved
             .as_ref()
@@ -10018,10 +10028,6 @@ impl Workflows {
                 commit: rec.resolved_base_oid.clone(),
                 sealed: None,
             });
-        };
-        let under = |ancestor: &str, commit: &str| {
-            git.is_ancestor(root, ancestor, commit)
-                .map_err(WorkflowError::from_git)
         };
         if under(&kept, head)? {
             return Ok(KnownCommit {
@@ -16065,7 +16071,8 @@ impl CloudAnswer {
     }
 }
 
-/// The stable code of a commit step that found work Tamma committed gone.
+/// The stable code of a commit step whose branch lost a commit it was built on: Tamma's own, or
+/// the one the run started from.
 pub const COMMIT_LOST: &str = "GIT.COMMIT_LOST";
 
 fn commit_lost(message: &str) -> WorkflowError {
