@@ -280,6 +280,12 @@ pub struct ActiveRun {
     pub updated_at_ms: i64,
 }
 
+/// The server refused a receipt because it does not know [`ReqReceipt::settled_by`]; it recorded
+/// nothing.
+pub const SETTLED_BY_REFUSED: &str = "TAMMA_AI.SETTLED_BY_REFUSED";
+/// The server already took another receipt for this step.
+pub const OTHER_RECEIPT_TAKEN: &str = "TAMMA_AI.OTHER_RECEIPT_TAKEN";
+
 /// Where the policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain backend).
 /// Every call is idempotent for the same arguments (retries replay).
 pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
@@ -310,9 +316,16 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     fn available(&self) -> bool {
         true
     }
+    /// Where the run of a step whose answer was lost is now, by the step's own token (the Brain
+    /// backend only). A run that has ended answers with its ending.
+    fn resume(&self, _token: &str) -> Result<Advance> {
+        Err(crate::WorkflowError::internal(
+            "this engine keeps no answers to ask for again",
+        ))
+    }
     /// Whether the server takes [`ReqReceipt::settled_by`] now, and asks again when an `ask`
-    /// step brings neither a question nor that word. Read at every step: one that stops taking
-    /// it is sent none.
+    /// step brings neither a question nor that word. Read once, when the step's receipt is
+    /// built: the kept receipt is sent as it is, whatever this says by then.
     fn settles_ask(&self) -> bool {
         false
     }

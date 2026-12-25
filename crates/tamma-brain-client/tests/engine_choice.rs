@@ -32,8 +32,9 @@ impl ExactCallExecutor for Ok {
 }
 
 fn bearer(tier: &str) -> String {
-    let claims =
-        tamma_brain_client::device::b64e(format!(r#"{{"seat_tier":"{tier}"}}"#).as_bytes());
+    let claims = tamma_brain_client::device::b64e(
+        format!(r#"{{"seat_tier":"{tier}","tid":"t1","sub":"s1"}}"#).as_bytes(),
+    );
     ["h.", claims.as_str(), ".s"].concat()
 }
 
@@ -948,7 +949,22 @@ async fn the_gateways_latest_reply_says_what_it_supports_and_requirements_declar
         .register_device(RegisterParams::default())
         .await
         .unwrap();
-    assert!(s.svc.gateway_supports(SETTLED_BY));
+    assert!(
+        !s.svc.gateway_supports(SETTLED_BY),
+        "a device call says nothing"
+    );
+    // The workflow list is under the same path, and so are its `304` and its `404`.
+    for (gone, status) in [(false, 200), (false, 304), (true, 404)] {
+        s.mock.set_gateway_capabilities(None);
+        let _ = s.svc.requirements_cancel("t").await;
+        assert!(!s.svc.gateway_supports(SETTLED_BY));
+        s.mock.set_catalog_not_found(gone);
+        s.mock
+            .set_gateway_capabilities(Some("other, requirements_settled_by"));
+        let _ = s.svc.workflow_catalog().await;
+        assert_eq!(s.mock.seen().last().unwrap().status, status);
+        assert!(s.svc.gateway_supports(SETTLED_BY), "{status}");
+    }
     assert!(!s.svc.gateway_supports("refusal_tool_hash"));
 
     let ctx = RunContext {

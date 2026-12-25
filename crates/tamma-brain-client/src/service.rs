@@ -357,7 +357,7 @@ pub struct BrainService {
     device: DeviceSlot,
     session: SessionStore,
     http: reqwest::Client,
-    /// What the gateway's latest reply said it supports.
+    /// What the gateway's latest answer said it takes.
     gateway: GatewayCapabilities,
     exec: RwLock<Arc<dyn ExactCallExecutor>>,
     /// Holds the OpenID Connect sign-in service's refresh token (the OS keychain in tammad).
@@ -913,11 +913,17 @@ impl BrainService {
         .noting(self.gateway.clone()))
     }
 
-    /// Whether the gateway supports `capability`, by its latest reply to a workflow request.
-    /// Ask right before sending what depends on it: a gateway can be rolled back at any time.
+    /// Whether the full Brain's gateway takes `capability` from the signed-in seat, by its
+    /// latest answer to a workflow request. Ask once, when a request is first built: a retry
+    /// sends the same request, whatever this says by then.
     pub fn gateway_supports(&self, capability: &str) -> bool {
-        self.brain_url()
-            .is_ok_and(|(url, _)| self.gateway.supports(&url, capability))
+        let Ok((url, _)) = self.brain_url() else {
+            return false;
+        };
+        self.current_session()
+            .ok()
+            .flatten()
+            .is_some_and(|s| self.gateway.supports(&url, &s.seat_jwt, capability))
     }
 
     /// The stored session as a managed bearer for the effective Brain origin: the one refresh

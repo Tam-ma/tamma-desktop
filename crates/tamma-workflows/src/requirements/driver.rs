@@ -882,6 +882,14 @@ const READS_SCOPE: &str = "requirements.reads_stages";
 /// requirements run): the document's own copy is cleared once the writer applies it, but the
 /// change stays part of the request, and its asked items.
 const CHANGES_SCOPE: &str = "requirements.changes";
+/// The step whose `settled_by` the gateway refused: `{"first", "refusedAtMs", "lost"}`, the
+/// receipt as first built and whether its answer was lost (see
+/// [`Workflows::settled_by_trouble`]).
+const SETTLED_BY_SCOPE: &str = "requirements.settled-by";
+/// How long the gateway keeps a step's answer for the same receipt. Counted from the refusal,
+/// which is never before the receipt was first sent.
+const LOST_ANSWER_MS: i64 = 15 * 60 * 1000;
+const LOST_ANSWER_NOTE: &str = "Tamma AI's answer to a requirements step was lost, so Tamma goes on with the requirements on this computer. Your answers are kept.";
 /// How many times a run's approval was answered with its late messages (see
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
@@ -1464,7 +1472,7 @@ impl Workflows {
                     backend.start(&row.run_id, &ctx, now_ms)
                 }
                 phase::STEP => {
-                    let mut receipt: ReqReceipt = match &row.pending_receipt {
+                    let receipt: ReqReceipt = match &row.pending_receipt {
                         Some(sent) => serde_json::from_str(sent)?,
                         None => match self.requirements_run_stage(&row, write_reruns) {
                             Ok(StageRun::Receipt(r)) => r,
@@ -1503,10 +1511,6 @@ impl Workflows {
                             Err(e) => return Err(e),
                         },
                     };
-                    // The server may have stopped taking it since the step ran.
-                    if !backend.settles_ask() {
-                        receipt.settled_by = None;
-                    }
                     receipt_status = Some(receipt.status);
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
@@ -1569,12 +1573,121 @@ impl Workflows {
                     self.stop_work_run(&row, &e)?;
                     return Ok(status::HALTED.into());
                 }
-                Err(e) => {
-                    self.requirements_error(&row, &e)?;
-                    return Ok(row.status);
-                }
+                Err(e) => match self.settled_by_trouble(run_id, backend.as_ref(), &e)? {
+                    SettledByTrouble::Again => {}
+                    SettledByTrouble::Paused => return Ok(row.status),
+                    SettledByTrouble::Other => {
+                        self.requirements_error(&row, &e)?;
+                        return Ok(row.status);
+                    }
+                },
             }
         }
+    }
+
+    /// A step's call failed: what to do when that is about [`ReqReceipt::settled_by`], by the
+    /// gateway's document ("What this gateway takes"). A kept receipt is sent as it was built,
+    /// with one exception: a gateway rolled back since refuses the field and has recorded
+    /// nothing, so the receipt goes once more without it, and stays so. Refused as another
+    /// receipt than the one it took, the first one had arrived and its answer was lost: only
+    /// that one, unchanged, still gets the answer, for [`LOST_ANSWER_MS`]. After that the run
+    /// goes on here, so it never hangs on an answer nobody can get.
+    fn settled_by_trouble(
+        &self,
+        run_id: &str,
+        backend: &dyn RequirementsBackend,
+        e: &WorkflowError,
+    ) -> Result<SettledByTrouble> {
+        let code = e.stable_code().unwrap_or_default();
+        let row = self.read(|c| store::load(c, run_id))?;
+        if row.status != status::ACTIVE || row.phase != phase::STEP {
+            return Ok(SettledByTrouble::Other);
+        }
+        let Some(kept) = self.read(|c| crate::inputs::kept(c, SETTLED_BY_SCOPE, run_id))? else {
+            let Some(first) = row.pending_receipt.clone() else {
+                return Ok(SettledByTrouble::Other);
+            };
+            let mut without: ReqReceipt = serde_json::from_str(&first)?;
+            if code != super::SETTLED_BY_REFUSED || without.settled_by.take().is_none() {
+                return Ok(SettledByTrouble::Other);
+            }
+            let refused = json!({"first": first, "refusedAtMs": self.now_ms(), "lost": false});
+            self.swap_receipt(&row, serde_json::to_string(&without)?, &refused)?;
+            return Ok(SettledByTrouble::Again);
+        };
+        let lost = kept["lost"] == true;
+        let taken = matches!(code, super::OTHER_RECEIPT_TAKEN | "TAMMA_AI.STALE_STEP");
+        // Nothing says the receipt without the field was not taken: it is sent again as it is.
+        if !lost && !taken && code != "TAMMA_AI.UNAUTHORIZED" {
+            return Ok(SettledByTrouble::Other);
+        }
+        let token = row.bookmark_token.clone().unwrap_or_default();
+        let since = kept["refusedAtMs"].as_i64().unwrap_or_default();
+        if self.now_ms().saturating_sub(since) >= LOST_ANSWER_MS {
+            self.requirements_apply(
+                run_id,
+                Advance {
+                    token: token.clone(),
+                    decision: ReqDecision::Halt {
+                        code: "answer_lost".into(),
+                        message: LOST_ANSWER_NOTE.into(),
+                    },
+                    remote_run_id: None,
+                },
+            )?;
+            if let Err(e) = backend.cancel(&token) {
+                tracing::warn!(
+                    run_id,
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not end a run on the server whose answer was lost"
+                );
+            }
+            let now = self.now();
+            self.tx(|tx| {
+                // Unless the person cancelled it meanwhile.
+                if store::load(tx, run_id)?.status == status::ACTIVE {
+                    let _ = thread_note(tx, &row, LOST_ANSWER_NOTE, &now)?;
+                }
+                Ok(())
+            })?;
+            return Ok(SettledByTrouble::Again);
+        }
+        if taken && !lost {
+            let first = kept["first"].as_str().unwrap_or_default().to_owned();
+            let mut kept = kept;
+            kept["lost"] = json!(true);
+            self.swap_receipt(&row, first, &kept)?;
+            match backend.resume(&token) {
+                Ok(ended) if ended.decision.is_terminal() => {
+                    self.requirements_apply(run_id, ended)?;
+                    return Ok(SettledByTrouble::Again);
+                }
+                // The run went on, and its new token came only with the lost answer.
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    run_id,
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "the server could not say where a run is whose answer was lost"
+                ),
+            }
+        }
+        self.requirements_error(&row, e)?;
+        self.pause_work_run(&row, "Tamma AI's answer to a requirements step was lost")?;
+        Ok(SettledByTrouble::Paused)
+    }
+
+    /// Keeps `receipt` as the one to send for `row`'s step, and `kept` beside it, unless the
+    /// run has moved on meanwhile.
+    fn swap_receipt(&self, row: &RequirementsRunRow, receipt: String, kept: &Value) -> Result<()> {
+        self.tx(|tx| {
+            let mut cur = store::load(tx, &row.run_id)?;
+            if cur.status == status::ACTIVE && cur.pending_receipt == row.pending_receipt {
+                cur.pending_receipt = Some(receipt);
+                store::save(tx, &cur)?;
+                crate::inputs::keep(tx, SETTLED_BY_SCOPE, &row.run_id, kept)?;
+            }
+            Ok(())
+        })
     }
 
     /// Counts a step's outcome in the run's trouble with it ([`store::StageTrouble`], kept
@@ -2164,6 +2277,7 @@ impl Workflows {
                 row.remote_run_id = Some(id.clone());
             }
             row.pending_receipt = None;
+            crate::inputs::forget(tx, SETTLED_BY_SCOPE, run_id)?;
             row.last_error = None;
             row.updated_at_ms = now_ms;
             let mut after = WorkAfter::Nothing;
@@ -2201,6 +2315,14 @@ impl Workflows {
                                 }
                             }
                             (phase::STEP, ASSESS) if clarify_or_escalate => Some("no_new_questions"),
+                            // The person's own answers settled every point: nothing is assumed.
+                            // A flow that does not read that word says so on its wait.
+                            (phase::STEP, ASK)
+                                if sent.as_ref().and_then(|s| s.settled_by.as_deref())
+                                    == Some(stages::SETTLED_BY_ANSWERS) =>
+                            {
+                                None
+                            }
                             (phase::STEP, ASK) => Some("no_new_questions"),
                             _ => None,
                         };
@@ -2271,6 +2393,15 @@ impl Workflows {
                         data.questions.retain(|q| {
                             !q.id.starts_with(&prefix) || w.questions.iter().any(|s| s.id == q.id)
                         });
+                        // Tamma AI's own question has no copy here yet: its answer is one of
+                        // the person's like any other.
+                        if w.reason_code.as_deref() == Some("questions_unsettled") {
+                            for q in &w.questions {
+                                if !data.questions.iter().any(|x| x.id == q.id) {
+                                    data.questions.push(q.clone());
+                                }
+                            }
+                        }
                     }
                     overlay_local_wording(&mut w.questions, &data.questions);
                     if w.assumed {
@@ -2331,7 +2462,14 @@ impl Workflows {
                         && approve_decision
                             .as_ref()
                             .is_some_and(is_automated_threshold);
-                    let person_only = w.person_only;
+                    // A wait the Orchestrator may only hand on (Tamma AI's own question, when
+                    // nothing it knows of settles the open point) is the person's at once.
+                    let person_only = w.person_only
+                        || (!w.options.is_empty()
+                            && !w.options.iter().any(|o| {
+                                o.id != policy::CHOICE_ESCALATE
+                                    && super::auto_answer_allowed(&w, &o.id)
+                            }));
                     row.wait = Some(w);
                     if fresh || returned {
                         let note: String = if late {
@@ -4277,6 +4415,16 @@ impl Workflows {
             )
         })
     }
+}
+
+/// What a failed step call was about (see [`Workflows::settled_by_trouble`]).
+enum SettledByTrouble {
+    /// Look at the run again now: another receipt goes, or the run moved.
+    Again,
+    /// The answer is lost for now: the step is tried again by itself in a while.
+    Paused,
+    /// Not about `settled_by`: an ordinary failure.
+    Other,
 }
 
 /// What running the current stage here gave.

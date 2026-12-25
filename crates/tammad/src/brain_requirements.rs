@@ -18,7 +18,8 @@ use tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID;
 use tamma_brain_client::{BrainClientError, BrainService};
 use tamma_workflows::requirements::{
     stages, ActiveRun, Advance, DocRef, ReceiptStatus, ReqDecision, ReqQuestion, ReqReceipt,
-    ReqWait, RequirementsBackend, RunContext, Verdict, WaitChoice,
+    ReqWait, RequirementsBackend, RunContext, Verdict, WaitChoice, OTHER_RECEIPT_TAKEN,
+    SETTLED_BY_REFUSED,
 };
 use tamma_workflows::{Result, WorkflowError};
 
@@ -47,6 +48,33 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
         _ => "Tamma AI could not take this step. Tamma tries again.",
     };
     WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
+}
+
+/// The gateway's words for a step it already took another receipt for. They are contract.
+const OTHER_RECEIPT: &str = "conflict: a different receipt was already submitted for this step";
+
+/// A step's failure, telling apart the two the runtime acts on (see
+/// [`tamma_workflows::requirements::SETTLED_BY_REFUSED`]).
+fn step_error(e: BrainClientError, receipt: &ReqReceipt) -> WorkflowError {
+    let code = match &e {
+        BrainClientError::Api {
+            status: 400,
+            code: Some(ErrorCode::BadRequest),
+            message,
+            ..
+        } if receipt.settled_by.is_some() && message.contains("unknown field `settled_by`") => {
+            SETTLED_BY_REFUSED
+        }
+        BrainClientError::Api {
+            status: 409,
+            code: Some(ErrorCode::Conflict),
+            message,
+            ..
+        } if message == OTHER_RECEIPT => OTHER_RECEIPT_TAKEN,
+        _ => return remote_error(e),
+    };
+    let message = remote_error(e).message;
+    WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, code, message)
 }
 
 /// A cancel's answer that is an end: `complete`, `escalate` or `halt` (this cancel's own, or
@@ -194,8 +222,8 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
             // Incorporate's report only: the server has no rule yet for an assessment's (#1232).
             new_questions: r.new_questions.filter(|_| r.verdict.is_none()),
             cause_unknown: r.cause_unknown,
-            // Set only for a gateway that takes it (`settles_ask`); a word of neither kind is
-            // not sent.
+            // Decided when the receipt was built (`settles_ask`); a word of neither kind is not
+            // sent.
             settled_by: match r.settled_by.as_deref() {
                 Some(stages::SETTLED_BY_ANSWERS) => Some(SettledBy::Answers),
                 Some(stages::SETTLED_LEFT_TO_TAMMA) => Some(SettledBy::LeftToTamma),
@@ -445,7 +473,7 @@ impl RequirementsBackend for BrainRequirements {
                 },
                 remote_run_id: None,
             }),
-            Err(e) => Err(remote_error(e)),
+            Err(e) => Err(step_error(e, receipt)),
         }
     }
 
@@ -475,6 +503,12 @@ impl RequirementsBackend for BrainRequirements {
             }),
             Err(e) => Err(remote_error(e)),
         }
+    }
+
+    fn resume(&self, token: &str) -> Result<Advance> {
+        self.block(self.service.requirements_resume(token))
+            .map(advance)
+            .map_err(remote_error)
     }
 
     fn cancel(&self, token: &str) -> Result<Advance> {
@@ -609,7 +643,7 @@ mod tests {
     /// The backend follows the gateway's latest reply.
     #[tokio::test]
     async fn settled_by_is_on_only_while_the_gateway_lists_it() {
-        let seat = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
+        let seat = "h.eyJzZWF0X3RpZXIiOiJwcm8iLCJ0aWQiOiJ0MSIsInN1YiI6InMxIn0.s";
         let mock = tamma_brain_client::mock::MockBrain::start(seat, "SENTINEL-settles")
             .await
             .unwrap();
@@ -639,12 +673,60 @@ mod tests {
         assert!(!intake.settles_ask());
         for (header, on) in [(Some("requirements_settled_by"), true), (None, false)] {
             mock.set_gateway_capabilities(header);
-            intake
-                .service
-                .register_device(tamma_brain_client::service::RegisterParams::default())
-                .await
-                .unwrap();
+            let _ = intake.service.requirements_cancel("t").await;
             assert_eq!(intake.settles_ask(), on, "{header:?}");
+        }
+    }
+
+    /// The gateway's two answers about `settled_by` get codes of their own, by its exact words;
+    /// anything near them stays an ordinary failure.
+    #[test]
+    fn the_answers_about_settled_by_are_told_apart() {
+        let api = |status, code, message: &str| BrainClientError::Api {
+            status,
+            code: Some(code),
+            message: message.into(),
+            retry_after_ms: None,
+        };
+        let with = ReqReceipt {
+            settled_by: Some("answers".into()),
+            ..ReqReceipt::succeeded()
+        };
+        let without = ReqReceipt::succeeded();
+        let unknown = "receipt: unknown field `settled_by`, expected one of `verdict`";
+        let bad = ErrorCode::BadRequest;
+        for (e, receipt, code) in [
+            (api(400, bad, unknown), &with, SETTLED_BY_REFUSED),
+            (api(400, bad, unknown), &without, "TAMMA_AI.BAD_REQUEST"),
+            (
+                api(400, bad, "unknown field `x`"),
+                &with,
+                "TAMMA_AI.BAD_REQUEST",
+            ),
+            (
+                api(409, ErrorCode::Conflict, OTHER_RECEIPT),
+                &without,
+                OTHER_RECEIPT_TAKEN,
+            ),
+            (
+                api(409, ErrorCode::Conflict, "conflict: run_unreadable"),
+                &without,
+                "TAMMA_AI.CONFLICT",
+            ),
+            (
+                api(409, ErrorCode::StaleStep, "stale"),
+                &without,
+                "TAMMA_AI.STALE_STEP",
+            ),
+            (
+                api(401, ErrorCode::Unauthorized, "expired"),
+                &without,
+                "TAMMA_AI.UNAUTHORIZED",
+            ),
+        ] {
+            let w = step_error(e, receipt);
+            assert_eq!(w.stable_code(), Some(code));
+            assert!(!w.message.contains("settled_by"), "{w}");
         }
     }
 

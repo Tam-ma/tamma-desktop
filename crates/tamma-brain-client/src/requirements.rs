@@ -8,7 +8,7 @@ use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, IssueContext,
-    NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
+    NextStepRequest, NextStepResponse, RespondRequest, ResumeState, RunContext, StartRunRequest,
     StartRunResponse, PROTOCOL_VERSION_V2,
 };
 use crate::service::BrainService;
@@ -47,8 +47,19 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
 }
 
 /// Builds the idempotency key for `POST /v1/workflows/respond`, scoped to `run_id` so two
-/// runs whose waits share a per-run wait id (such as `wait-approve-1`) never collide.
-pub fn respond_client_request_id(run_id: &str, wait_id: &str, choice: &str) -> String {
+/// runs whose waits share a per-run wait id (such as `wait-approve-1`) never collide. An
+/// automatic answer has a key of its own: the server may give its wait back for the person,
+/// whose same choice must not get the automatic answer's reply again.
+pub fn respond_client_request_id(
+    run_id: &str,
+    wait_id: &str,
+    choice: &str,
+    answered_by: Option<AnsweredBy>,
+) -> String {
+    let choice = match answered_by {
+        Some(AnsweredBy::User) => choice.to_owned(),
+        Some(AnsweredBy::Auto) | None => format!("{choice}:auto"),
+    };
     let direct = format!("{run_id}:{wait_id}:{choice}");
     if direct.len() <= 128 {
         return direct;
@@ -129,7 +140,29 @@ impl BrainService {
             answered_by,
             reason_code: None,
             resume_state: None,
-            client_request_id: Some(respond_client_request_id(run_id, wait_id, choice)),
+            client_request_id: Some(respond_client_request_id(
+                run_id,
+                wait_id,
+                choice,
+                answered_by,
+            )),
+        };
+        self.check_can_continue(Some(run_token))?;
+        self.client()?.respond(&req).await
+    }
+
+    /// `POST /v1/workflows/respond` with a `resume_state`: asks where the run of a step whose
+    /// answer was lost is now. A run that has ended answers with its ending.
+    pub async fn requirements_resume(&self, run_token: &str) -> BrainResult<NextStepResponse> {
+        let req = RespondRequest {
+            run_token: run_token.to_owned(),
+            wait_id: None,
+            choice: None,
+            answer: None,
+            answered_by: None,
+            reason_code: None,
+            resume_state: Some(ResumeState::Interrupted),
+            client_request_id: None,
         };
         self.check_can_continue(Some(run_token))?;
         self.client()?.respond(&req).await
@@ -284,17 +317,24 @@ mod tests {
 
     #[test]
     fn respond_client_request_id_includes_run_id_and_stays_within_limit() {
-        let a = respond_client_request_id("run-1", "wait-approve-1", "approve");
-        let b = respond_client_request_id("run-2", "wait-approve-1", "approve");
+        let person = Some(AnsweredBy::User);
+        let a = respond_client_request_id("run-1", "wait-approve-1", "approve", person);
+        let b = respond_client_request_id("run-2", "wait-approve-1", "approve", person);
         assert_ne!(a, b);
         assert_eq!(a, "run-1:wait-approve-1:approve");
         assert_eq!(b, "run-2:wait-approve-1:approve");
 
-        let long = respond_client_request_id(&"r".repeat(120), "wait-approve-1", "approve");
+        for run in ["run-1", &"r".repeat(120)] {
+            let id = |by| respond_client_request_id(run, "wait-1", "answer", by);
+            assert_ne!(id(person), id(Some(AnsweredBy::Auto)));
+            assert_eq!(id(None), id(Some(AnsweredBy::Auto)));
+        }
+
+        let long = respond_client_request_id(&"r".repeat(120), "wait-approve-1", "approve", person);
         assert!(long.len() <= 128, "len={}", long.len());
         assert_ne!(
             long,
-            respond_client_request_id(&"s".repeat(120), "wait-approve-1", "approve")
+            respond_client_request_id(&"s".repeat(120), "wait-approve-1", "approve", person)
         );
     }
 }
