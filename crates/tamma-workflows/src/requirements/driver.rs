@@ -1758,6 +1758,7 @@ impl Workflows {
             request: data.request.clone(),
             clarified: data.clarified.clone(),
             seeds: data.seeds.clone(),
+            minor: data.minor.clone(),
             asked: data.questions.clone(),
             answers: data.answers.clone(),
             change: data.change_request.clone(),
@@ -1970,6 +1971,7 @@ impl Workflows {
             }
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
+                d.minor.clone_from(&out.minor);
             }
             // The person already answered Tamma's questions in chat before this work started,
             // and their setting accepts requirements: what the assessment still finds unclear

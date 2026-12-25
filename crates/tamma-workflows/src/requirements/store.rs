@@ -352,6 +352,9 @@ pub(crate) struct LocalData {
     pub is_bug: bool,
     pub clarified: Option<String>,
     pub seeds: Vec<String>,
+    /// The low ones of `seeds`, from an assessment that had read an answer (see
+    /// [`super::stages::StageInputs::minor`]).
+    pub minor: Vec<String>,
     /// Every question asked, in the local wording.
     pub questions: Vec<ReqQuestion>,
     pub answers: Vec<super::stages::AnswerRound>,
@@ -367,6 +370,9 @@ pub(crate) struct LocalData {
     /// Tamma's assumptions, with who made each (see [`super::assumed`]).
     pub assumed: Vec<super::assumed::Assumed>,
 }
+
+/// Where a run's low open points are kept.
+const MINOR_SCOPE: &str = "requirements.minor_points";
 
 /// Where who asked for a run's current change is kept.
 const CHANGE_BY_SCOPE: &str = "requirements.change_by";
@@ -484,6 +490,10 @@ pub(crate) fn release_trouble(conn: &Connection, workflow_id: &str) -> Result<us
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     let mut d = local_data(conn, run_id)?;
     d.change_by = change_author(crate::inputs::kept_strict(conn, CHANGE_BY_SCOPE, run_id)?);
+    // Unreadable or not kept: no point counts as low, so each is the person's.
+    d.minor = crate::inputs::kept(conn, MINOR_SCOPE, run_id)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     d.assumed = super::assumed::read_kept(crate::inputs::kept_strict(
         conn,
         super::assumed::SCOPE,
@@ -517,6 +527,7 @@ fn local_data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                 is_bug: r.get::<_, i64>(1)? != 0,
                 clarified: r.get(2)?,
                 seeds: parse(r.get(3)?),
+                minor: Vec::new(),
                 questions: parse(r.get(4)?),
                 answers: parse(r.get(5)?),
                 change_request: r.get(6)?,
@@ -558,6 +569,11 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
     {
         Some(by) => crate::inputs::keep(conn, CHANGE_BY_SCOPE, run_id, &Value::from(by))?,
         None => crate::inputs::forget(conn, CHANGE_BY_SCOPE, run_id)?,
+    }
+    if d.minor.is_empty() {
+        crate::inputs::forget(conn, MINOR_SCOPE, run_id)?;
+    } else {
+        crate::inputs::keep(conn, MINOR_SCOPE, run_id, &serde_json::to_value(&d.minor)?)?;
     }
     if d.assumed.is_empty() {
         crate::inputs::forget(conn, super::assumed::SCOPE, run_id)?;

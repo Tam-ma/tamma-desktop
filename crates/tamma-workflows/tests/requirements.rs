@@ -141,6 +141,15 @@ fn vague() -> Value {
         "ambiguities": [{"id": "A1", "description": "Who may export?", "impact": "high", "recommendation": "Ask who may export."}]})
 }
 
+/// An assessment that finds only low points: every reading gives the same tested behaviour.
+fn low(points: &[&str]) -> Value {
+    let points: Vec<Value> = points
+        .iter()
+        .map(|p| json!({"type": "vague", "description": p, "severity": "low", "recommendation": p}))
+        .collect();
+    json!({"score": 0.1, "confidence": 0.8, "rationale": "Only details are open.", "ambiguities": points})
+}
+
 // ---------------------------------------------------------------------------------------
 // A mock of the server workflow `desktop-requirements`: the same policy, run ids and tokens,
 // `active` and `cancel`, and a record of every payload it received.
@@ -1431,7 +1440,10 @@ fn at_the_round_cap_an_answered_point_is_tammas_decision_never_asked_again() {
             json!({"phase": "resolution", "clarifiedRequirement": "Export invoices.",
             "remainingAmbiguities": ["Who may export?"], "resolved": false}),
         );
-        model.push("assess", vague());
+        // Read with the answer, the point is low; the score still asks to clarify.
+        let mut assessed = low(&[SEED]);
+        assessed["score"] = json!(0.8);
+        model.push("assess", assessed);
         let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
         let write = |assumptions: Value, open_points: Value| {
             json!({"issueId": "local", "summary": "Invoice export.",
@@ -1488,6 +1500,7 @@ fn a_writer_that_repeats_its_reply_is_sent_back_once_per_reason() {
     set_dial(&wf, 0);
     model.push("assess", vague());
     let point = "Should admins also export archived invoices?";
+    model.push("assess", low(&[point]));
     let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
     let reply = json!({"issueId": "local", "summary": "Invoice export.",
         "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": asks}],
@@ -9257,6 +9270,9 @@ fn roombook_open_points_written(
         ("When a later 'this and following' move covers an occurrence that was moved on its own earlier, does that occurrence shift by the same amount from its moved time, or stay where it is?",
          "Is the London room open all 24 hours, so that any booking that crosses midnight is within opening hours?")
     };
+    // The assessment that read the round found both points low (#1232). In the 0.1.70 run it
+    // found the moved one medium, and that one would go to the person.
+    model.push("assess", low(&[moved, london]));
     let open_points = if echo {
         json!([moved, london])
     } else {
@@ -9591,6 +9607,8 @@ fn moved_meeting_open_points(linked: bool) -> Vec<String> {
             {"text": "If a meeting has already been moved and someone later moves the whole series, what happens to that meeting?", "options": ["It keeps its own new time", "It follows the series move"]},
         ]}),
     );
+    // Read with the answers, the points are low: only then does a link count (#1232).
+    model.push("assess", low(&[length, moved, london, room]));
     let open_points = if linked {
         json!([
             {"point": length, "restates": "r1q4", "description": length},
@@ -9761,6 +9779,86 @@ fn a_chat_reply_passed_on_in_a_one_question_round_settles_no_open_point() {
             .starts_with(point),
         "the card asks that point"
     );
+}
+
+/// The open-points card asks only what the person's answers leave open (#1232). Both points are
+/// linked to an answered question and decided by the writer; the assessment that read the
+/// answers found the first low and the second medium. The approval shows the first with the
+/// answer it rests on, and only the second is asked. With both low there is no card.
+#[test]
+fn the_open_points_card_asks_only_what_the_answers_leave_open() {
+    let length = "Is the length kept in elapsed minutes?";
+    let past = "Are meetings that already took place moved too?";
+    for (second, asked) in [("medium", vec![past]), ("low", vec![])] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 75);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [
+                {"text": "How is a meeting's length kept across a clock change?"},
+                {"text": "What happens when a new slot is taken?"},
+            ]}),
+        );
+        let mut found = low(&[length, past]);
+        found["ambiguities"][1]["severity"] = json!(second);
+        model.push("assess", found);
+        let decision = |about: &str, id: &str, chose: &str| {
+            json!({"about": about, "chose": chose, "keeps_existing": true,
+                "why": "The answer covers it", "ask_id": id})
+        };
+        let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+        model.push(
+            "write",
+            json!({
+                "issueId": "local",
+                "summary": "Move a series.",
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "A series can be moved.", "asks": asks}],
+                "outOfScope": [],
+                "assumptions": [
+                    decision(length, "r1q1", "Elapsed minutes stay the same"),
+                    decision(past, "r1q2", "Past meetings stay where they are"),
+                ],
+                "openPoints": [
+                    {"point": length, "restates": "r1q1", "description": length},
+                    {"point": past, "restates": "r1q2", "description": past},
+                ]
+            }),
+        );
+        let (work, run) = start(&wf, "Let people move a series.");
+        let r = get(&wf, &run);
+        wf.requirements_respond(
+            json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": [
+                {"question_id": "r1q1", "answer": LEFT_TO_TAMMA},
+                {"question_id": "r1q2", "answer": "Refuse the whole move."},
+            ]}),
+            "local:test",
+        )
+        .unwrap();
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "second={second}");
+        let doc = r["document"].as_str().unwrap();
+        assert!(doc.contains("Elapsed minutes stay the same"), "{doc}");
+        assert!(doc.contains(LEFT_TO_TAMMA), "{doc}");
+        assert_eq!(
+            doc.contains("Past meetings stay where they are"),
+            asked.is_empty(),
+            "{doc}"
+        );
+        respond(&wf, &run, "approve");
+        wf.drive(&work).unwrap();
+        let card = open_points_task(&wf, &work);
+        let questions: Vec<&str> = card["subject"]["questions"]
+            .as_array()
+            .map(|qs| qs.iter().filter_map(|q| q["question"].as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(questions.len(), asked.len(), "second={second}: {card}");
+        for (q, point) in questions.iter().zip(&asked) {
+            assert!(q.starts_with(point), "{q}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
