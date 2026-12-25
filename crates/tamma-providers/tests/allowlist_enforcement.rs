@@ -359,7 +359,7 @@ fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows
 
         let launcher = MockLauncher::with(vec![script(move |a| {
             let init = a.expect("initialize");
-            a.reply(&init, json!({"serverInfo": {"name": "codex"}}));
+            a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
             let _ = a.expect("initialized");
             let cfg_read = a.expect("config/read");
             a.reply(&cfg_read, json!({"config": {}, "layers": []}));
@@ -932,7 +932,7 @@ fn out_of_allowlist_call_is_held_for_orchestrator_handler_and_honors_allow_or_de
         );
         let launcher = MockLauncher::with(vec![script(move |a| {
             let init = a.expect("initialize");
-            a.reply(&init, json!({}));
+            a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
             let _ = a.expect("initialized");
             let cfg_read = a.expect("config/read");
             a.reply(&cfg_read, json!({"config": {}, "layers": []}));
@@ -1379,7 +1379,7 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
 
     let launcher = MockLauncher::with(vec![script(move |a| {
         let init = a.expect("initialize");
-        a.reply(&init, json!({}));
+        a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
         let _ = a.expect("initialized");
         let cfg_read = a.expect("config/read");
         assert_eq!(cfg_read["params"]["includeLayers"], true);
@@ -1627,7 +1627,7 @@ fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
     );
     let launcher = MockLauncher::with(vec![script(move |a| {
         let init = a.expect("initialize");
-        a.reply(&init, json!({}));
+        a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
         let _ = a.expect("initialized");
         let cfg_read = a.expect("config/read");
         a.reply(&cfg_read, json!({"config": {}, "layers": []}));
@@ -1856,7 +1856,7 @@ fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_c
     // 1) Project-level MCP server returned in `config/read` layers MUST be disabled in `thread/start`.
     let launcher = MockLauncher::with(vec![script(move |a| {
         let init = a.expect("initialize");
-        a.reply(&init, json!({}));
+        a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
         let _ = a.expect("initialized");
         let cfg_read = a.expect("config/read");
         assert_eq!(cfg_read["params"]["cwd"], expected_cwd);
@@ -1923,7 +1923,7 @@ fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_c
     // 2) If `config/read` fails, Codex MUST fail closed before calling `thread/start`.
     let fail_launcher = MockLauncher::with(vec![script(move |a| {
         let init = a.expect("initialize");
-        a.reply(&init, json!({}));
+        a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
         let _ = a.expect("initialized");
         let cfg_read = a.expect("config/read");
         a.reply_error(&cfg_read, -32601, "method not found");
@@ -1955,7 +1955,7 @@ fn codex_verifies_paginated_mcp_server_status_list_before_turn_start_and_fails_c
         let saw_turn_start_c = saw_turn_start.clone();
         let launcher = MockLauncher::with(vec![script(move |a| {
             let init = a.expect("initialize");
-            a.reply(&init, json!({}));
+            a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
             let _ = a.expect("initialized");
             let cfg_read = a.expect("config/read");
             a.reply(&cfg_read, json!({"config": {}, "layers": []}));
@@ -2012,7 +2012,7 @@ fn codex_verifies_paginated_mcp_server_status_list_before_turn_start_and_fails_c
     {
         let launcher = MockLauncher::with(vec![script(move |a| {
             let init = a.expect("initialize");
-            a.reply(&init, json!({}));
+            a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
             let _ = a.expect("initialized");
             let cfg_read = a.expect("config/read");
             a.reply(&cfg_read, json!({"config": {}, "layers": []}));
@@ -2037,7 +2037,7 @@ fn codex_verifies_paginated_mcp_server_status_list_before_turn_start_and_fails_c
     {
         let launcher = MockLauncher::with(vec![script(move |a| {
             let init = a.expect("initialize");
-            a.reply(&init, json!({}));
+            a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
             let _ = a.expect("initialized");
             let cfg_read = a.expect("config/read");
             a.reply(&cfg_read, json!({"config": {}, "layers": []}));
@@ -2836,7 +2836,7 @@ fn codex_permissions_request_approval_encodes_schema_compliant_permissions_and_s
 
         let launcher = MockLauncher::with(vec![script(move |a| {
             let init = a.expect("initialize");
-            a.reply(&init, json!({}));
+            a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
             let _ = a.expect("initialized");
             let start = a.expect("thread/start");
             a.reply(&start, json!({"thread": {"id": "th-perm"}}));

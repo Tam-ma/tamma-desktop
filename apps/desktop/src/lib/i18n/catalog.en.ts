@@ -1723,6 +1723,7 @@ export const en = {
   "runTiming.resumed": "Resumed",
   "runTiming.newSession": "New",
   "runTiming.fellBack": "Fell back:",
+  "runTiming.ownToolSettings": "not started because of its own files or version",
   "runTiming.noFallback": "No",
   "runTiming.tokenKinds": "Input / cache read / cache write / output",
   "runTiming.repairOf": "Repair of:",

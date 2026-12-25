@@ -601,6 +601,32 @@ async fn a_triage_turn_without_the_runs_worktree_never_runs() {
     w.assert_nothing_leaked();
 }
 
+/// The reason a tool was not started can name a file of the person: it stays on this computer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn why_a_tool_was_not_started_never_reaches_the_brain() {
+    use tamma_providers::driver::{ErrorKind, ProviderError, ReasonCode};
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#7", &["bug"]));
+    let why = "your Codex rules/CANARY-own-words.rules has a saved rule";
+    for _ in 0..20 {
+        w.account.fail_next_turn(
+            ProviderError::new(ErrorKind::Unsupported, why).with_code(ReasonCode::OwnToolSettings),
+        );
+    }
+    w.run(w.executor("acme/ledger#7")).await;
+    assert!(w.account.counters().turns > 0, "no turn was tried");
+    let receipts = w.mock.receipts();
+    assert!(
+        receipts
+            .iter()
+            .any(|r| ["failed", "blocked"].contains(&r["status"].as_str().unwrap())),
+        "{receipts:?}"
+    );
+    let wire = serde_json::to_string(&w.mock.request_bodies()).unwrap();
+    assert!(!wire.contains("CANARY-own-words"), "{receipts:?}");
+    w.assert_nothing_leaked();
+}
+
 /// Runs one `desktop-triage` stage's default call through the executor, as the driver does.
 fn step_with(
     exec: &DaemonExecutor,

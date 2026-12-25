@@ -97,6 +97,8 @@ pub enum ReasonCode {
     NotSignedIn,
     /// The account's sign-in expired or was revoked ([`ErrorKind::AuthExpired`]).
     SignInExpired,
+    /// The tool was not started because of an entry in its own files. The next account takes the turn; this one is not set aside.
+    OwnToolSettings,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -111,6 +113,7 @@ impl ReasonCode {
             ReasonCode::SubscriptionUnusable => "subscription_unusable",
             ReasonCode::NotSignedIn => "not_signed_in",
             ReasonCode::SignInExpired => "sign_in_expired",
+            ReasonCode::OwnToolSettings => "own_tool_settings",
             ReasonCode::Other => "other",
         }
     }

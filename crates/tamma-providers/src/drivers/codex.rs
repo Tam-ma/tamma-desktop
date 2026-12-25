@@ -39,6 +39,7 @@ use crate::driver::{
     ProviderDriver, ProviderError, TokenUsage, TurnControl, TurnEvent, TurnExecutionContext,
     TurnOptions, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
+use crate::drivers::codex_refuse;
 use crate::drivers::harness::{
     assemble_codex_messages, classify_stderr, classify_text, parse_codex_events, safe_token,
     HarnessDriver, HarnessSpec,
@@ -1508,6 +1509,8 @@ pub struct CodexDriver {
     limits: RpcLimits,
     pool: Arc<ConnPool>,
     health: HarnessDriver,
+    /// Codex's machine-wide settings folder.
+    machine: PathBuf,
 }
 
 impl Default for CodexDriver {
@@ -1524,6 +1527,8 @@ enum Acquire {
     NoAppServer(ProviderError),
 }
 
+const PLUGINS_FEATURE: &str = "features.plugins";
+
 /// Codex built-in tool features that execute without an app-server approval RPC and must be
 /// disabled on every tool-restricted turn (`allowed_tools.is_some()`).
 const RESTRICTED_DISABLED_CODEX_FEATURES: &[&str] = &[
@@ -1533,7 +1538,7 @@ const RESTRICTED_DISABLED_CODEX_FEATURES: &[&str] = &[
     "features.browser_use",
     "features.computer_use",
     "features.image_generation",
-    "features.plugins",
+    PLUGINS_FEATURE,
     "features.in_app_browser",
     "features.js_repl",
 ];
@@ -1718,7 +1723,14 @@ impl CodexDriver {
             limits: RpcLimits::default(),
             pool: Arc::new(ConnPool::default()),
             health: HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::Codex)),
+            machine: codex_refuse::machine_folder(),
         }
+    }
+
+    /// Another machine-wide settings folder (tests).
+    pub fn with_machine_folder(mut self, folder: PathBuf) -> Self {
+        self.machine = folder;
+        self
     }
 
     pub fn with_launcher(mut self, launcher: Arc<dyn RpcLauncher>) -> Self {
@@ -1751,12 +1763,28 @@ impl CodexDriver {
         }
     }
 
-    fn acquire(&self, ctx: &DriverContext, cancel: &TurnControl) -> Result<Acquire, ProviderError> {
-        // Also before a pooled process is reused: a quiet check may have started it without
-        // sealing (#246), and a turn must not run on it before the folder is sealed.
-        ProviderError::seal_before_launch(&ctx.agent_pids)?;
-        let launch = Self::app_server_launch(ctx);
+    /// The process for a turn and its place in the pool. A `quiet` one only answers questions about
+    /// the account: it starts outside the project and no turn ever gets it.
+    fn place(ctx: &DriverContext, quiet: bool) -> (RpcLaunch, String) {
+        let mut launch = Self::app_server_launch(ctx);
+        if quiet {
+            launch.cwd = ctx.profile_root.clone();
+        }
         let slot = pool_slot(&ctx.instance, &launch);
+        let slot = if quiet { format!("quiet {slot}") } else { slot };
+        (launch, slot)
+    }
+
+    fn acquire(
+        &self,
+        ctx: &DriverContext,
+        quiet: bool,
+        cancel: &TurnControl,
+    ) -> Result<Acquire, ProviderError> {
+        // Also before a pooled process is reused: a turn must not run before the folder is
+        // sealed (#246).
+        ProviderError::seal_before_launch(&ctx.agent_pids)?;
+        let (launch, slot) = Self::place(ctx, quiet);
         if let Some(conn) = self.pool.take(&slot, self.limits.idle_ttl) {
             return Ok(Acquire::Ready(conn));
         }
@@ -1810,7 +1838,7 @@ impl CodexDriver {
             ));
         }
         let cancel = TurnControl::new();
-        let mut conn = match self.acquire(ctx, &cancel)? {
+        let mut conn = match self.acquire(ctx, true, &cancel)? {
             Acquire::Ready(c) => c,
             Acquire::NoAppServer(_) => {
                 return Err(ProviderError::unsupported(
@@ -1826,14 +1854,13 @@ impl CodexDriver {
             Err(e) => Err(call_error(method, e, &mut conn)),
         };
         if result.is_ok() && conn.alive() {
-            self.release(ctx, conn);
+            self.release(ctx, true, conn);
         }
         result
     }
 
-    fn release(&self, ctx: &DriverContext, conn: RpcConn) {
-        let slot = pool_slot(&ctx.instance, &Self::app_server_launch(ctx));
-        self.pool.put(slot, conn);
+    fn release(&self, ctx: &DriverContext, quiet: bool, conn: RpcConn) {
+        self.pool.put(Self::place(ctx, quiet).1, conn);
     }
 
     #[cfg(test)]
@@ -1881,10 +1908,9 @@ impl CodexDriver {
         let mut p = json!({
             "model": (!model.is_empty()).then_some(model),
             "approvalPolicy": approval_policy,
+            // Codex's questions go to Tamma.
+            "approvalsReviewer": "user",
         });
-        if restricted {
-            p["approvalsReviewer"] = json!("user");
-        }
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
@@ -1896,6 +1922,8 @@ impl CodexDriver {
         } else {
             codex_mcp_config(servers)
         };
+        // Plugins are off in Tamma's turns.
+        config.insert(PLUGINS_FEATURE.into(), json!(false));
         if restricted {
             config.insert("web_search".into(), json!("disabled"));
             for feature in RESTRICTED_DISABLED_CODEX_FEATURES {
@@ -2064,6 +2092,56 @@ impl CodexDriver {
         Ok((id.to_owned(), model))
     }
 
+    /// [`codex_refuse::check`] and its version now that Codex runs. Ends the process on a refusal.
+    fn refuse_own_settings(
+        &self,
+        ctx: &DriverContext,
+        conn: &mut RpcConn,
+    ) -> Result<(), ProviderError> {
+        codex_refuse::check_version(str_at(&conn.agent, "userAgent").unwrap_or_default())
+            .and_then(|()| codex_refuse::check(ctx, &self.machine, false))
+            .inspect_err(|_| conn.kill())
+    }
+
+    /// What `--version` of the program `exec` would run prints, asked in the same folder with the
+    /// same environment: `exec` itself doesn't say its version.
+    fn exec_version(
+        &self,
+        ctx: &DriverContext,
+        cancel: &TurnControl,
+    ) -> Result<String, ProviderError> {
+        let launch = RpcLaunch {
+            args: vec!["--version".into()],
+            ..Self::app_server_launch(ctx)
+        };
+        let mut conn = RpcConn::new(self.launcher.launch(&launch)?, false);
+        conn.close_stdin();
+        let started = Instant::now();
+        let mut said = String::new();
+        loop {
+            if cancel.is_cancelled() {
+                conn.kill();
+                return Err(cancelled());
+            }
+            if started.elapsed() >= self.limits.request_timeout {
+                conn.kill();
+                break;
+            }
+            match conn.chan.lines.recv_timeout(POLL) {
+                // A wrapper can print a line of its own first.
+                Ok(line) if said.is_empty() && line.starts_with("codex-cli ") => {
+                    line.trim().clone_into(&mut said);
+                }
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    conn.finish(self.limits.exit_grace);
+                    break;
+                }
+            }
+        }
+        Ok(said)
+    }
+
     /// Runs one app-server turn on `conn`. Returns the result and whether `conn` is reusable.
     fn app_server_turn(
         &self,
@@ -2089,6 +2167,10 @@ impl CodexDriver {
                     return (Err(e), reusable);
                 }
             };
+        // Codex has read its files now: look again. A refusal ends the process.
+        if let Err(e) = self.refuse_own_settings(ctx, conn) {
+            return (Err(e), false);
+        }
         exec.sink.on_event(TurnEvent::SessionStarted {
             native_thread_id: thread_id.clone(),
         });
@@ -2354,7 +2436,9 @@ impl CodexDriver {
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         for attempt in 0..2 {
-            let mut conn = match self.acquire(ctx, &exec.cancel)? {
+            // Before any process, also a pooled one; again once the thread is loaded.
+            codex_refuse::check(ctx, &self.machine, false)?;
+            let mut conn = match self.acquire(ctx, false, &exec.cancel)? {
                 Acquire::Ready(c) => c,
                 Acquire::NoAppServer(_)
                     if transport == CodexTransport::Auto
@@ -2368,9 +2452,10 @@ impl CodexDriver {
             if let Some(pid) = conn.pid() {
                 exec.record_agent_pid(pid);
             }
+            self.refuse_own_settings(ctx, &mut conn)?;
             let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
             if reusable {
-                self.release(ctx, conn);
+                self.release(ctx, false, conn);
             }
             let zero_activity_stall = !reusable
                 && matches!(
@@ -2405,6 +2490,8 @@ impl CodexDriver {
         if let Some(model) = model {
             a.push(format!("--model={model}"));
         }
+        // As for an app-server thread.
+        a.push(format!("--config={PLUGINS_FEATURE}=false"));
         // `TAMMA_SANDBOX_WRITE_ROOTS`, as for an app-server thread ([`write_roots_config`]).
         if !write_roots.is_empty() {
             a.push(format!("--sandbox={SHARED_FOLDER_SANDBOX}"));
@@ -2468,6 +2555,9 @@ impl CodexDriver {
         }
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
+        // `exec` can't ask about a hook: every one counts.
+        codex_refuse::check(ctx, &self.machine, true)?;
+        codex_refuse::check_version(&self.exec_version(ctx, &exec.cancel)?)?;
         let launch = RpcLaunch {
             program: Self::program(&ctx.instance),
             args: Self::exec_args(
@@ -2569,6 +2659,11 @@ impl CodexDriver {
             }
             match ty.as_str() {
                 "thread.started" => {
+                    // Codex has read its files now: look again.
+                    if let Err(e) = codex_refuse::check(ctx, &self.machine, true) {
+                        conn.kill();
+                        return Err(e);
+                    }
                     if let Some(id) = str_at(&v, "thread_id") {
                         exec.sink.on_event(TurnEvent::SessionStarted {
                             native_thread_id: id.to_owned(),
@@ -2986,11 +3081,13 @@ impl ProviderDriver for CodexDriver {
         if turns == 0 {
             return Ok(());
         }
+        codex_refuse::check(ctx, &self.machine, false)?;
         let cancel = TurnControl::new();
-        let mut conn = match self.acquire(ctx, &cancel)? {
+        let mut conn = match self.acquire(ctx, false, &cancel)? {
             Acquire::Ready(c) => c,
             Acquire::NoAppServer(e) => return Err(e),
         };
+        self.refuse_own_settings(ctx, &mut conn)?;
         let resumed = conn
             .call(
                 "thread/resume",
@@ -3000,6 +3097,8 @@ impl ProviderDriver for CodexDriver {
             )
             .map_err(|e| call_error("thread/resume", e, &mut conn));
         let result = resumed.and_then(|_| {
+            // Codex has read its files now: look again.
+            self.refuse_own_settings(ctx, &mut conn)?;
             match conn.call(
                 "thread/rollback",
                 json!({"threadId": thread_id, "numTurns": turns}),
@@ -3013,9 +3112,8 @@ impl ProviderDriver for CodexDriver {
                 Err(e) => Err(call_error("thread/rollback", e, &mut conn)),
             }
         });
-        if conn.alive() {
-            self.release(ctx, conn);
-        }
+        // Not kept: the thread is loaded there without the settings a turn gives it.
+        conn.kill();
         result
     }
 }
@@ -3081,9 +3179,10 @@ mod shared_folder_tests {
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
         let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
         assert!(
-            p.get("sandbox").is_none() && p.get("config").is_none(),
+            p.get("sandbox").is_none() && p["config"] == json!({PLUGINS_FEATURE: false}),
             "{p}"
         );
+        assert_eq!(p["approvalsReviewer"], "user", "{p}");
     }
 
     /// `TAMMA_SANDBOX_WRITE_ROOTS`: every Codex thread gets the `workspace-write` sandbox with
@@ -3189,9 +3288,15 @@ mod shared_folder_tests {
             .any(|k| k.starts_with("permissions.")));
         // Other settings stay.
         assert_eq!(legacy["config"]["features.multi_agent"], false, "{legacy}");
-        // With nothing else set, no empty `config` is sent.
+        // With nothing else set, only plugins stay off.
         let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
-        assert!(legacy_sandbox(p).get("config").is_none());
+        assert_eq!(
+            legacy_sandbox(p)["config"],
+            json!({"features.plugins": false})
+        );
+        // No empty `config` is sent.
+        let only_profile = json!({"config": Map::from_iter(shared_folder_profile())});
+        assert!(legacy_sandbox(only_profile).get("config").is_none());
     }
 
     #[test]
@@ -3201,7 +3306,7 @@ mod shared_folder_tests {
         assert_eq!(p["config"]["features.multi_agent"], false, "{p}");
         assert_eq!(p["config"]["features.multi_agent_v2"], false, "{p}");
         let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
-        assert!(p.get("config").is_none(), "{p}");
+        assert_eq!(p["config"], json!({PLUGINS_FEATURE: false}), "{p}");
     }
 
     #[test]
