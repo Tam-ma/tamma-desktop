@@ -172,9 +172,17 @@ fn masking_codes_from_the_verification_reply_reach_the_rejection_reason() {
     }
 }
 
+/// A saved approval takes a requested change, and its card answers it. A generic yes
+/// ("Looks good!") approves nothing under the exact rule: the card stays and the person is told
+/// the word. The exact word in chat approves nothing either when the saved run has no document
+/// to name the version it approves: the card answers it.
 #[test]
 fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_the_driver() {
-    for choice in ["approve", "change"] {
+    for (choice, text) in [
+        ("approve", "approve"),
+        ("approve", "Looks good!"),
+        ("change", ""),
+    ] {
         let h = Harness::new();
         let wf = h.open();
         wf.set_kicker(std::sync::Arc::new(|_| {}));
@@ -190,16 +198,58 @@ fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_t
         if choice == "approve" {
             let reply = wf
                 .orc_project_chat_from(
-                    json!({"project_id":"shop","text":"Looks good!"}),
+                    json!({"project_id":"shop","text":text}),
                     "local-uid:501",
                     None,
                     true,
                 )
                 .unwrap();
+            if text != "approve" {
+                assert_eq!(
+                    reply["requirements"],
+                    json!({"run_id":"requirements-invoices","route":"not_exact"})
+                );
+                let saved = h
+                    .open()
+                    .requirements_get(json!({"run_id":"requirements-invoices"}))
+                    .unwrap();
+                assert_eq!(saved["waiting_for_you"], true, "the card is still shown");
+                assert_eq!(saved["wait"]["wait_id"], "review-1");
+                let queued: Option<String> = db
+                    .query_row(
+                        "SELECT pending_choice FROM requirements_runs WHERE run_id='requirements-invoices'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(queued, None, "nothing is approved");
+                continue;
+            }
+            // This seeded run has no document, so the word in chat cannot name the version it
+            // approves: it approves nothing (`not_taken`; #1109, it fails closed). Only the card
+            // approves the recovered wait. (With a document, see
+            // `a_saved_approval_never_shown_in_chat_is_not_approved_from_chat`.)
             assert_eq!(
                 reply["requirements"],
-                json!({"run_id":"requirements-invoices","route":"approve"})
+                json!({"run_id":"requirements-invoices","route":"not_taken"})
             );
+            let saved = wf
+                .requirements_get(json!({"run_id":"requirements-invoices"}))
+                .unwrap();
+            assert_eq!(saved["waiting_for_you"], true, "the card is still shown");
+            let queued: Option<String> = db
+                .query_row(
+                    "SELECT pending_choice FROM requirements_runs WHERE run_id='requirements-invoices'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(queued, None, "nothing is approved from chat");
+            wf.requirements_respond(
+                json!({"run_id":"requirements-invoices","wait_id":"review-1","choice":"approve"}),
+                "local:test",
+            )
+            .unwrap();
         } else {
             let mut p = json!({"run_id":"requirements-invoices","wait_id":"review-1","choice":"change","change":"  "});
             let err = wf
@@ -240,6 +290,54 @@ fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_t
             (choice == "change").then_some("Export JSON only.")
         );
     }
+}
+
+/// #1109 re-review 5: a saved approval with its document, but no record of being shown in chat
+/// (waits saved before 0.1.69 have none): "approve" in chat approves nothing, and the reason is
+/// that the person was not shown it there (`not_shown`). The card stays.
+#[test]
+fn a_saved_approval_never_shown_in_chat_is_not_approved_from_chat() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    seed_wait(&h, "requirements-invoices", "orc:shop");
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let wait = json!({"wait_id":"review-1","stage_id":"approve","kind":"plan_decision","question":"Use these requirements?",
+        "options":[{"id":"approve","label":"Approve"},{"id":"change","label":"Request changes"}]});
+    db.execute(
+        "UPDATE requirements_runs SET stage='approve', wait=?1",
+        [wait.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE requirements_data SET document = ?1",
+        ["# Requirements\n\n## Acceptance criteria\n\n- AC-1: Admins export invoices.\n"],
+    )
+    .unwrap();
+    let reply = wf
+        .orc_project_chat_from(
+            json!({"project_id":"shop","text":"approve"}),
+            "local-uid:501",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        reply["requirements"],
+        json!({"run_id":"requirements-invoices","route":"not_shown"})
+    );
+    let saved = wf
+        .requirements_get(json!({"run_id":"requirements-invoices"}))
+        .unwrap();
+    assert_eq!(saved["waiting_for_you"], true, "the card is still shown");
+    let queued: Option<String> = db
+        .query_row(
+            "SELECT pending_choice FROM requirements_runs WHERE run_id='requirements-invoices'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, None, "nothing is approved from chat");
 }
 
 #[test]
@@ -526,9 +624,11 @@ fn a_restarted_remote_debug_step_uses_the_local_brief_and_reuses_the_existing_qu
         rusqlite::params![format!("{id}:ambiguity:g{generation}"),id,generation,json!({"clarifications":{"clarified_requirement":"Include credit notes in the total."}}).to_string()]).unwrap();
     seed_debug_wait(&db, "saved-debug", id, "billing");
     db.execute("UPDATE dev_runs SET engine='brain',phase='step',step_seq=7,bookmark_token='old-token' WHERE run_id='saved-debug'",[]).unwrap();
+    // The base commit a started run records: the repository's HEAD.
+    let base = common::git(&repo, &["rev-parse", "HEAD"]);
     db.execute(
-        "UPDATE dev_run_data SET worktree=?1 WHERE run_id='saved-debug'",
-        [repo.to_str()],
+        "UPDATE dev_run_data SET worktree=?1,facts=?2 WHERE run_id='saved-debug'",
+        rusqlite::params![repo.to_str(), json!({"base_oid": base}).to_string()],
     )
     .unwrap();
     drop(wf);

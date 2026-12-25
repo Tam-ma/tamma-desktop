@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
+use tamma_workflows::cloud_tests::{TestGuard, TestsBase};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
 use serde_json::{json, Value};
@@ -242,6 +243,9 @@ struct Delivery {
     /// Cached passing `verify_gate` result keyed by worktree fingerprint so an unchanged
     /// worktree never runs verify twice.
     verify_cache: Option<tamma_workflows::devruns::worktree_floors::VerifyCache>,
+    /// What the next writing turn is told about the test edit Desktop refused last, until a
+    /// writing turn leaves the existing tests as they were. Local only.
+    refused_tests: Option<Zeroizing<String>>,
 }
 
 impl Delivery {
@@ -254,6 +258,30 @@ impl Delivery {
         self.last_verify_passed = None;
         self.verify_cache = None;
     }
+}
+
+/// The run edited or removed tests or test helpers the project already had: the server's own
+/// spelling of this refusal (tamma `DesktopRefusals`).
+const EXISTING_TESTS_EDITED: &str = "existing_tests_edited";
+/// Desktop has no recorded base commit to compare the run's tests with, so nothing passes. As a
+/// blocked step, the server asks the person, who can go on or stop the work.
+const NO_BASE_COMMIT: &str = "no_base_commit";
+
+fn no_base_commit(why: String) -> CallOutcome {
+    CallOutcome::blocked_with_detail(NO_BASE_COMMIT, why)
+}
+
+/// The run has a recorded base, and its tests could not be compared with it: git could not
+/// read the worktree. Blocked like a change whose diff cannot be read.
+fn tests_not_compared(why: String) -> CallOutcome {
+    CallOutcome::blocked_with_detail("git_action.failed", why)
+}
+
+/// The run's existing tests are as its recorded base holds them, or as approved.
+struct GuardedTests {
+    base: String,
+    /// What a commit of the worktree records, as checked (`None`: no complete snapshot).
+    tree: Option<String>,
 }
 
 /// Single-use action approval recorded when the person explicitly approves an `action_approval`
@@ -474,6 +502,51 @@ impl DaemonExecutor {
             .unwrap_or_default()
     }
 
+    /// The existing-test guard ([`Workflows::guard_cloud_tests`]) of this run, for a writing
+    /// turn, the check gate and a commit alike. `Ok(None)`: this executor has no managed
+    /// worktree, so nothing it holds can be committed or delivered. A refusal drops the recorded
+    /// change with its checks and approval, and keeps what was refused on this computer: the
+    /// outcome's note is a closed code.
+    fn guard_tests(
+        &self,
+        stage_id: &str,
+        delivery: &mut Delivery,
+    ) -> Result<Option<GuardedTests>, Box<CallOutcome>> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(None);
+        };
+        let rejected = match w.guard_cloud_tests(wf) {
+            TestGuard::Unmanaged => return Ok(None),
+            TestGuard::Unchanged { base, tree } => return Ok(Some(GuardedTests { base, tree })),
+            TestGuard::Refused(refused) => {
+                let detail = refused.local_detail();
+                let _ = w.keep_live_evidence(
+                    &wf.workflow_id,
+                    &format!("step:{stage_id}:{EXISTING_TESTS_EDITED}"),
+                    &detail,
+                );
+                delivery.refused_tests = Some(Zeroizing::new(refused.agent_note()));
+                CallOutcome {
+                    status: CallStatus::NeedsRevision,
+                    note: Some(EXISTING_TESTS_EDITED.into()),
+                    local_detail: Some(detail),
+                    ..Default::default()
+                }
+            }
+            TestGuard::NoBase(why) => no_base_commit(why),
+            TestGuard::Unavailable(why) => tests_not_compared(why),
+        };
+        tracing::warn!(
+            stage = %stage_id,
+            reason = rejected.note.as_deref().unwrap_or_default(),
+            "the existing-test guard stopped a step"
+        );
+        delivery.change = None;
+        delivery.invalidate_verification();
+        let _ = w.record_cloud_review(wf, false, &[]);
+        Err(Box::new(rejected))
+    }
+
     fn provider_turn(
         &self,
         ctx: &StepContext<'_>,
@@ -552,8 +625,26 @@ impl DaemonExecutor {
             Ok(b) => b,
             Err(reason) => return CallOutcome::failed(reason),
         };
+        // The base this turn's test edits are compared with is known before the turn is spent.
+        if permissions.write && self.worktree.get().is_some() {
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                match w.cloud_tests_base(wf) {
+                    TestsBase::Missing(why) => return no_base_commit(why),
+                    TestsBase::Unreadable(why) => return tests_not_compared(why),
+                    TestsBase::Unmanaged | TestsBase::Commit(_) => {}
+                }
+            }
+        }
         let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
         input.push_str(&assembled_brief);
+        // A repairer reads it as the last check's output when the check gate refused.
+        if let Some(note) = delivery.refused_tests.as_ref().filter(|note| {
+            permissions.write
+                && !(role == Role::Repairer && delivery.check_output.contains(note.as_str()))
+        }) {
+            input.push_str("\n\n");
+            input.push_str(note);
+        }
         if let Some(extra) = extra_input {
             input.push_str("\n\n");
             input.push_str(extra);
@@ -573,6 +664,9 @@ impl DaemonExecutor {
         // with the change and Tamma's own check output its role needs.
         let directive_mutating = directive_is_mutating(d);
         let live_turn_id = uuid::Uuid::now_v7().to_string();
+        let Ok(pinned) = self.pinned_output(ctx.run_id, d) else {
+            return CallOutcome::failed("hash_missing");
+        };
         let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
                 let run_id = ctx.run_id.to_string();
@@ -590,10 +684,13 @@ impl DaemonExecutor {
                     live_turn_id: Some(live_turn_id.as_str()),
                     reads_stages: &d.reads_stages,
                     mutating: directive_mutating || permissions.is_mutating(),
+                    pinned: pinned.as_ref().map(|(row, sha256)| {
+                        tamma_workflows::cloud_inputs::PinnedOutput { row, sha256 }
+                    }),
                 };
                 match w.cloud_turn_inputs(wf, &step) {
                     Ok(text) => Some(Zeroizing::new(text)),
-                    Err(e) => return CallOutcome::blocked(reads_stages_error_reason(&e)),
+                    Err(e) => return turn_inputs_refused(&e),
                 }
             }
             _ if !d.reads_stages.is_empty() => {
@@ -841,19 +938,40 @@ Return a JSON object with:
         // Enforce shared worktree safety floors after EVERY worktree turn (completed, failed,
         // or errored) so partial edits before an error/abort can never survive uninspected or
         // leave a stale verify_gate cache behind.
+        let read_only = is_review_vote || !permissions.write;
+        // A turn that may edit: the existing tests against the run's recorded base, on disk and
+        // in what a commit would record, whatever the turn did to `HEAD`.
+        let mut recorded_base = None;
+        if in_worktree && !read_only {
+            match self.guard_tests(&d.stage_id, delivery) {
+                Err(rejected) => return *rejected,
+                Ok(Some(guarded)) => {
+                    delivery.refused_tests = None;
+                    recorded_base = Some(guarded.base);
+                }
+                Ok(None) => {}
+            }
+        }
         let floor_rejection: Option<CallOutcome> =
             if let (Some(g), Some(r)) = (&floor_git, &floor_root) {
                 let after_fp =
                     tamma_workflows::devruns::worktree_floors::worktree_fingerprint(Some(g), r);
-                let base_ref = self
-                    .workflow
-                    .as_ref()
-                    .and_then(|wf| wf.params["base_oid"].as_str())
+                let base_ref = recorded_base
+                    .as_deref()
+                    .or_else(|| {
+                        self.workflow
+                            .as_ref()
+                            .and_then(|wf| wf.params["base_oid"].as_str())
+                    })
                     .unwrap_or("HEAD");
                 let mut tracked_tests = tracked_tests_before;
                 tracked_tests.extend(tamma_workflows::devruns::trusted::tracked_test_files(g, r));
                 tracked_tests.sort();
                 tracked_tests.dedup();
+                // Compared above with the recorded base, approvals included.
+                if recorded_base.is_some() {
+                    tracked_tests.clear();
+                }
                 let test_cmd: Option<Vec<String>> = self.workflow.as_ref().and_then(|wf| {
                     serde_json::from_value::<Vec<String>>(wf.params["test_command"].clone())
                         .ok()
@@ -897,10 +1015,11 @@ Return a JSON object with:
                         dirty_before: &dirty_before,
                         before_fp: before_fp.as_deref(),
                         after_fp: after_fp.as_deref(),
-                        read_only: is_review_vote || !permissions.write,
+                        read_only,
                         tracked_test_files: &tracked_tests,
                         base_tracked_snapshot: &[],
                         base_tracked_snapshot_incomplete: false,
+                        run_changes: &[],
                     },
                     Some(prove_on_base),
                 );
@@ -929,7 +1048,7 @@ Return a JSON object with:
                     delivery.invalidate_verification();
                     Some(CallOutcome {
                         status: CallStatus::NeedsRevision,
-                        note: Some("existing_tests.edited".into()),
+                        note: Some(EXISTING_TESTS_EDITED.into()),
                         local_detail: Some(detail),
                         ..Default::default()
                     })
@@ -1284,6 +1403,23 @@ Return a JSON object with:
         }
     }
 
+    /// [`Self::guard_tests`] before the checks, which pass on a weakened test. The repairer
+    /// reads why nothing ran.
+    fn guard_before_checks(
+        &self,
+        ctx: &StepContext<'_>,
+        delivery: &mut Delivery,
+    ) -> Result<Option<GuardedTests>, Box<CallOutcome>> {
+        self.guard_tests(&ctx.directive.stage_id, delivery)
+            .inspect_err(|rejected| {
+                if let Some(note) = &delivery.refused_tests {
+                    if rejected.note.as_deref() == Some(EXISTING_TESTS_EDITED) {
+                        delivery.check_output = note.clone();
+                    }
+                }
+            })
+    }
+
     fn verify_gate(
         &self,
         ctx: &StepContext<'_>,
@@ -1302,6 +1438,12 @@ Return a JSON object with:
                 tamma_workflows::devruns::worktree_floors::worktree_fingerprint(git.as_ref(), root)
             {
                 if cache.covers(&fp, checks) {
+                    let output = Zeroizing::new(cache.output.as_bytes().to_vec());
+                    // The fingerprint is what `git status` lists, and an agent can keep a file
+                    // out of that.
+                    if let Err(rejected) = self.guard_before_checks(ctx, delivery) {
+                        return *rejected;
+                    }
                     let tests_req = checks
                         .iter()
                         .any(|c| matches!(c.as_str(), "test" | "tests"));
@@ -1310,7 +1452,7 @@ Return a JSON object with:
                         status: CallStatus::Succeeded,
                         artifacts: vec![Artifact {
                             kind: DocumentKind::TestReport,
-                            bytes: Zeroizing::new(cache.output.as_bytes().to_vec()),
+                            bytes: output,
                             summary: "verification gate results (cached, worktree unchanged)"
                                 .into(),
                         }],
@@ -1336,6 +1478,10 @@ Return a JSON object with:
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
+        let guarded = match self.guard_before_checks(ctx, delivery) {
+            Ok(guarded) => guarded,
+            Err(rejected) => return *rejected,
+        };
         let verify_git = tamma_git::Git::system().ok();
         let fp_before = tamma_workflows::devruns::worktree_floors::worktree_fingerprint(
             verify_git.as_ref(),
@@ -1344,13 +1490,10 @@ Return a JSON object with:
         // With a recorded change, the checks run on that commit. Without one (a checks-only
         // playbook, or one like Lite `issue-to-pr` whose implement stage never commits), they
         // run on the worktree as it is, and its tree is recorded below for a later delivery.
-        let checkout_tree = || {
-            self.workflows
-                .upgrade()
-                .zip(self.workflow.as_ref())
-                .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
-        };
-        let tree_before = delivery.change.is_none().then(checkout_tree).flatten();
+        // It is the tree the existing-test guard compared, never a second look.
+        let tree_before = guarded
+            .and_then(|g| g.tree)
+            .filter(|_| delivery.change.is_none());
         // What a check may run, read-only, as the step's own shell calls are read. It reads
         // tammad's own environment (no `inherited_env`), on purpose: a check runs from an
         // emptied environment that gets only some of tammad's variables back (`PATH`, `HOME`, the
@@ -1649,17 +1792,51 @@ Return a JSON object with:
             };
         };
         match w.cloud_sync(wf, delivery.change.as_ref()) {
-            Ok((tamma_git::BranchSyncOutcome::Synced { changed, .. }, updated)) => {
+            Ok((
+                tamma_git::BranchSyncOutcome::Synced {
+                    changed,
+                    base_moved,
+                    base_unread,
+                    ..
+                },
+                updated,
+            )) => {
                 if let Some(change) = updated {
                     delivery.change = Some(change);
                 }
+                // The checks compared the tests with the base from before. The server verifies again
+                // on `changed` only, so it is also set when `HEAD` already held the new base:
+                // else the run would arrive at its delivery with nothing verified.
+                let changed = changed || base_moved;
                 if changed {
                     delivery.invalidate_verification();
                     let _ = w.record_cloud_review(wf, false, &[]);
                 }
+                // The run goes on as it is. Only this computer is told why nothing came in.
+                let local_detail = base_unread.map(|why| {
+                    match why {
+                        tamma_git::BaseUnread::NotFetched => {
+                            "The base branch could not be fetched from the remote, so nothing \
+new was merged from it."
+                        }
+                        tamma_git::BaseUnread::NotOnRemote => {
+                            "There is no such base branch on the remote, so there was nothing to \
+merge from it. Push the base branch to have it synced."
+                        }
+                    }
+                    .to_owned()
+                });
+                if let Some(detail) = &local_detail {
+                    let _ = w.keep_live_evidence(
+                        &wf.workflow_id,
+                        &format!("step:{}:base_not_fetched", ctx.directive.stage_id),
+                        detail,
+                    );
+                }
                 CallOutcome {
                     status: CallStatus::Succeeded,
                     changed: Some(changed),
+                    local_detail,
                     ..Default::default()
                 }
             }
@@ -1876,10 +2053,21 @@ Return a JSON object with:
             ) && self.ensure_worktree(ctx)
             {
                 delivery.invalidate_verification();
-                let committed = w.cloud_commit(
-                    wf,
-                    &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
-                );
+                // Before the commit, and the commit records exactly the tree that was checked:
+                // an agent's own commit of a weakened test stays behind it in the branch's
+                // history, but what is delivered never holds it.
+                let turn = format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq);
+                let committed = match self.guard_tests(&ctx.directive.stage_id, delivery) {
+                    Err(rejected) => return *rejected,
+                    Ok(None) => w.cloud_commit(wf, &turn),
+                    Ok(Some(GuardedTests { tree: None, .. })) => {
+                        delivery.change = None;
+                        return CallOutcome::failed("git_action.failed");
+                    }
+                    Ok(Some(GuardedTests {
+                        tree: Some(tree), ..
+                    })) => w.cloud_commit_tree(wf, &turn, &tree),
+                };
                 // A secret file in what the commit records: nothing is committed, and Brain
                 // reads the contract's `blocked-secret`.
                 if committed.as_ref().is_err_and(|e| e.is_blocked_secret()) {
@@ -2154,10 +2342,20 @@ impl DaemonExecutor {
         }
         drop(directive);
         let (status, token) = ran.map_err(|e| {
-            BrainClientError::Protocol(format!(
-                "coding child: {}",
-                e.stable_code().unwrap_or("DEVRUN.CHILD.FAILED")
-            ))
+            let code = e.stable_code().unwrap_or("DEVRUN.CHILD.FAILED");
+            // The cycle's cancel token is set (a cancel, a shutdown or a sign-out): a child that
+            // ended short with it (stopped before its row existed) ends the cycle cancelled, not
+            // failed. Its own code is still logged; any other code than the stop's at warn, as
+            // it may be a real error that came with the cancel.
+            if cancel.is_cancelled() {
+                if code == "DEVRUN.CHILD.STOPPED" {
+                    tracing::info!(error_code = code, "coding child stopped: cancel token set");
+                } else {
+                    tracing::warn!(error_code = code, "coding child failed: cancel token set");
+                }
+                return BrainClientError::Cancelled;
+            }
+            BrainClientError::Protocol(format!("coding child: {code}"))
         })?;
         let outcome = match status.as_str() {
             "completed" => ChildOutcome::Completed,
@@ -2169,6 +2367,23 @@ impl DaemonExecutor {
             completion_proof: token,
             cancelled: status == "cancelled",
         })
+    }
+
+    /// An engine 8 `match` step's locked output and the hash the step was given, which its
+    /// turn's inputs pin ([`tamma_workflows::cloud_inputs::CloudStep::pinned`]). `Ok(None)` for
+    /// any other step; `Err` when the lock is gone (the turn does not run: `hash_missing`).
+    fn pinned_output(
+        &self,
+        run_id: &str,
+        d: &tamma_brain_client::protocol::StepDirective,
+    ) -> Result<Option<(tamma_workflows::cloud_inputs::StepRow, String)>, ()> {
+        let Ok(Some(tamma_brain_client::step_output::HashRule::Match { name, sha256 })) =
+            tamma_brain_client::step_output::HashRule::of(d)
+        else {
+            return Ok(None);
+        };
+        let row = tamma_brain_client::ExactCallExecutor::hash_lock(self, run_id, &name).ok_or(())?;
+        Ok(Some((step_row(&row), sha256)))
     }
 
     /// Validates `StepDirective.reads_stages` and enforces the mutating-step stop BEFORE any
@@ -2193,6 +2408,7 @@ impl DaemonExecutor {
                     live_turn_id: None,
                     reads_stages: &d.reads_stages,
                     mutating,
+                    pinned: None,
                 };
                 match w.check_cloud_reads_stages(wf, &step) {
                     Ok(()) => None,
@@ -2239,6 +2455,26 @@ fn app_step_result(call: &ExactCall, outcome: &CallOutcome, check_output: &str) 
         _ => return None,
     };
     serde_json::to_string_pretty(&value).ok()
+}
+
+/// A turn whose inputs could not be built. An engine 8 `match` step whose locked output changed,
+/// or is no longer kept whole, at the time the turn reads it fails like the driver's own check
+/// (`hash_changed`, `hash_missing`); anything else blocks with its reads reason.
+fn turn_inputs_refused(e: &tamma_workflows::WorkflowError) -> CallOutcome {
+    match e.stable_code() {
+        Some(tamma_workflows::inputs::LOCKED_OUTPUT_CHANGED) => CallOutcome::failed("hash_changed"),
+        Some(tamma_workflows::inputs::LOCKED_OUTPUT_MISSING) => CallOutcome::failed("hash_missing"),
+        _ => CallOutcome::blocked(reads_stages_error_reason(e)),
+    }
+}
+
+/// The workflow store's name for a saved step output the driver names.
+fn step_row(row: &tamma_brain_client::SavedRow) -> tamma_workflows::cloud_inputs::StepRow {
+    tamma_workflows::cloud_inputs::StepRow {
+        stage_id: row.stage_id.clone(),
+        step_seq: row.step_seq,
+        role: row.role.clone(),
+    }
 }
 
 fn reads_stages_error_reason(e: &tamma_workflows::WorkflowError) -> &'static str {
@@ -2333,6 +2569,14 @@ impl ExactCallExecutor for DaemonExecutor {
             .as_ref()
             .and_then(tamma_brain_client::protocol::WaitBinds::expected_sha256);
         let has_explicit = bind_name.is_some_and(|s| !s.is_empty());
+        // Engine 8: a gate that binds a hash shows exactly the saved output that locked it,
+        // which is what was hashed (checked against `binds.sha256` below).
+        let locked = match wait.binds.as_ref() {
+            Some(tamma_brain_client::protocol::WaitBinds::Structured { name, .. }) => {
+                tamma_brain_client::ExactCallExecutor::hash_lock(self, run_id, name)
+            }
+            _ => None,
+        };
         let allow_latest_fallback = matches!(
             wait.kind,
             tamma_brain_client::protocol::HumanWaitKind::PlanDecision
@@ -2344,15 +2588,20 @@ impl ExactCallExecutor for DaemonExecutor {
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return None;
         };
-        let step = w
-            .latest_cloud_step_for_wait(
-                &wf.workflow_id,
-                run_id,
-                bind_name,
-                &wait.stage_id,
-                allow_latest_fallback,
-            )
-            .ok()??;
+        let step = match &locked {
+            Some(row) => w
+                .cloud_step_output_by_row(&wf.workflow_id, run_id, &step_row(row))
+                .ok()??,
+            None => w
+                .latest_cloud_step_for_wait(
+                    &wf.workflow_id,
+                    run_id,
+                    bind_name,
+                    &wait.stage_id,
+                    allow_latest_fallback,
+                )
+                .ok()??,
+        };
         let truncated = step.is_truncated();
         if truncated {
             let eff_sha = step.effective_sha256();
@@ -2494,7 +2743,24 @@ impl ExactCallExecutor for DaemonExecutor {
         child: tamma_brain_client::protocol::SubWorkflowSpawn,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
-        self.run_coding_child(child, cancel)
+        use tamma_brain_client::BrainClientError;
+        match self.run_coding_child(child, cancel) {
+            // The cycle's cancel token is set (a cancel, a shutdown or a sign-out) and the child
+            // did not run (its approval or worktree refused because of it): the cycle ends
+            // cancelled, not failed. The child's own errors are mapped where their code is known
+            // (`run_coding_child`). Any other code than the refusal's is logged at warn, as it
+            // may be a real error that came with the cancel.
+            Err(e) if cancel.is_cancelled() && !matches!(e, BrainClientError::Cancelled) => {
+                let code = e.stable_code();
+                if matches!(e, BrainClientError::NoWorkspace) {
+                    tracing::info!(error_code = %code, "coding child not started: cancel token set");
+                } else {
+                    tracing::warn!(error_code = %code, "coding child failed: cancel token set");
+                }
+                Err(BrainClientError::Cancelled)
+            }
+            other => other,
+        }
     }
 
     fn for_each_targets(
@@ -2517,6 +2783,24 @@ impl ExactCallExecutor for DaemonExecutor {
         }
     }
 
+    fn saved_step_output(
+        &self,
+        run_id: &str,
+        row: &tamma_brain_client::SavedRow,
+    ) -> tamma_brain_client::LocalStageOutput {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return tamma_brain_client::LocalStageOutput::Missing;
+        };
+        let Ok(Some(step)) = w.cloud_step_output_by_row(&wf.workflow_id, run_id, &step_row(row))
+        else {
+            return tamma_brain_client::LocalStageOutput::Missing;
+        };
+        if step.verified_untruncated_sha256().is_none() {
+            return tamma_brain_client::LocalStageOutput::Truncated;
+        }
+        tamma_brain_client::LocalStageOutput::Present(step.text)
+    }
+
     fn local_stage_output(
         &self,
         run_id: &str,
@@ -2532,6 +2816,55 @@ impl ExactCallExecutor for DaemonExecutor {
             return tamma_brain_client::LocalStageOutput::Truncated;
         }
         tamma_brain_client::LocalStageOutput::Present(step.text)
+    }
+
+    fn keep_hash_lock(
+        &self,
+        run_id: &str,
+        name: &str,
+        row: &tamma_brain_client::SavedRow,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Err(tamma_brain_client::BrainClientError::Local(
+                "cannot keep a hash lock without an attached workflow store".into(),
+            ));
+        };
+        w.keep_hash_lock(wf, run_id, name, &step_row(row))
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn settle_hash_lock(
+        &self,
+        run_id: &str,
+        name: &str,
+        succeeded: bool,
+    ) -> tamma_brain_client::BrainResult<()> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Ok(());
+        };
+        w.settle_hash_lock(wf, run_id, name, succeeded)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
+    }
+
+    fn drop_hash_locks(&self, run_id: &str) {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return;
+        };
+        if let Err(e) = w.drop_hash_locks(wf, run_id) {
+            tracing::warn!(run_id, error = %e, "could not drop the ended run's hash locks");
+        }
+    }
+
+    fn hash_lock(&self, run_id: &str, name: &str) -> Option<tamma_brain_client::SavedRow> {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return None;
+        };
+        let row = w.hash_lock(&wf.workflow_id, run_id, name).ok().flatten()?;
+        Some(tamma_brain_client::SavedRow {
+            stage_id: row.stage_id,
+            step_seq: row.step_seq,
+            role: row.role,
+        })
     }
 
     fn on_local_wait_answer(
@@ -3013,6 +3346,8 @@ impl DaemonExecutor {
                     live_turn_id: Some(live_turn_id.as_str()),
                     reads_stages: &d.reads_stages,
                     mutating: false,
+                    // The driver refuses a seats step that declares a hash before it runs.
+                    pinned: None,
                 };
                 match w.cloud_turn_inputs(wf, &step) {
                     Ok(text) => Some(Zeroizing::new(text)),
@@ -8891,11 +9226,13 @@ mod tests {
     mod plan_approval_binding;
     mod probe816;
     mod reads_stages;
+    mod refused_test_edit;
     mod review_progress;
     mod role_floor;
     mod seats;
     mod sec816_gap;
     mod shell_approvals;
+    mod step_report_hash;
     mod tracker_file_issue;
     mod triage_run;
     mod verify_optional_checks;

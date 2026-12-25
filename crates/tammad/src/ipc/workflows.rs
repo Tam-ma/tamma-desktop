@@ -79,7 +79,7 @@ pub(super) fn call(
         "document.lineage" => wf.document_lineage(raw),
         "workflow.start" => wf.workflow_start(raw, principal),
         // A shared local flow (`flow_id`), started by a trigger the flow declares.
-        "workflow.shared.run" => wf.shared_flow_run(raw, principal),
+        "workflow.shared.run" => wf.shared_flow_start(raw, principal),
         "workflow.status" => wf.workflow_status(raw),
         "workflow.list" => wf.workflow_list(raw),
         "workflow.resume" => wf.workflow_resume(raw, principal),

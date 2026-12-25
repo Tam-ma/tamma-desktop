@@ -138,6 +138,10 @@ pub struct DaemonConfig {
     pub sandbox_probe: Option<PathBuf>,
     /// Person's home folder for building OS sandbox deny rules (`~/.ssh`, `~/.claude*`, etc.).
     pub sandbox_home: Option<PathBuf>,
+    /// Reaches nothing of this computer's own ([`Self::hermetic`], and every config a test
+    /// binary makes): secrets, sign-in tokens and secret-scan keys stay in memory, the login
+    /// keychain is never opened, and this computer's identity is never read.
+    pub hermetic: bool,
 }
 
 /// Environment variable naming the `tamma` CLI used for the injected MCP bridge.
@@ -262,12 +266,23 @@ impl DaemonConfig {
     }
 
     pub fn new(state_root: StateRoot) -> Self {
+        // A test binary never reaches the real keychain: its secrets stay in memory.
+        Self::for_harness(state_root, tamma_core::os_keychain::is_test_harness())
+    }
+
+    /// A daemon on a throwaway home that reaches nothing of this computer's own, as a test
+    /// binary's does ([`Self::hermetic`] is set): secrets stay in memory (no keychain, no
+    /// 1Password), no flow store, and no machine-load gate. `tammad store-smoke` runs the shipped
+    /// binary this way.
+    pub fn hermetic(state_root: StateRoot) -> Self {
+        Self::for_harness(state_root, true)
+    }
+
+    fn for_harness(state_root: StateRoot, test_harness: bool) -> Self {
         let mut connectors = tamma_connectors::ConnectorsConfig::for_state_root(&state_root);
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
-        // A test binary never reaches the real keychain: its secrets stay in memory.
-        let test_harness = tamma_core::os_keychain::is_test_harness();
         // Secret providers (this computer's keychain through `os_store`, and 1Password), shared
         // by connector credentials, the Fast-decisions key, account keys and secret requests.
         let secrets = Arc::new(crate::secret_providers::registry(
@@ -375,6 +390,7 @@ impl DaemonConfig {
             sandbox_home: default_sandbox_home(),
             brain,
             secrets,
+            hermetic: test_harness,
             state_root,
         }
     }
@@ -426,8 +442,7 @@ fn start_keychain_check(
     let env = config.providers.env_secrets.backend() == "os-keychain";
     let saqr = config.saqr.root_key.is_none() && config.saqr_vault.is_none();
     // Entries Tamma's secret providers saved (`tamma_secrets`): only with the OS keychain.
-    let secrets = (!tamma_core::os_keychain::is_test_harness())
-        .then(|| format!("{}:", secret_scope(&config.state_root)));
+    let secrets = keychain_secret_scope(config);
     if !(jev || env || saqr || secrets.is_some()) {
         return false;
     }
@@ -751,6 +766,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     }
     if let Some(wf) = &server_state.workflows {
         read_chat_queues(wf, shutdown.clone(), server_state.chat_queues.clone());
+        // Once the daemon stops, a pass over the kept store flow starts (the flows checked, or
+        // remote access opening) makes no more: the rest stay kept for after the restart.
+        let stopping = shutdown.clone();
+        wf.set_kept_starts_stopping(Arc::new(move || stopping.is_cancelled()));
         // Sub-agents' tool approvals are recorded by their project's Tamma (agent channel).
         server_state
             .turns
@@ -912,6 +931,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         ),
         _ => None,
     };
+    // Hosted Lawh online again is a connection back: the flow store is checked at once.
+    if let Some(hosted) = &server_state.lawh_hosted {
+        let connected = server_state.flow_store_connected.clone();
+        hosted.on_online(Arc::new(move || connected.notify_one()));
+    }
     // The public device id (no keychain read): an installation that has never made one has
     // none to register yet.
     if let Some(device_id) = server_state.brain.as_ref().and_then(|b| b.device_id()) {
@@ -985,6 +1009,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             server_state.brain.clone(),
             tokio::runtime::Handle::current(),
         )));
+        wire_kept_starts(
+            wf,
+            saqr_host,
+            Arc::new(|saqr: &tamma_saqr::Saqr, device: &str| saqr.device_active(device)),
+            shutdown.clone(),
+            server_state.kept_starts.clone(),
+        );
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     // Project folders in the spelling config keys, git and tools use: on Windows a plain drive
@@ -1033,7 +1064,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             let saved = config.state_root.path().join("flows");
             let store = config.flow_store.as_ref().map(|store| (store, saved));
             let stop = shutdown.clone();
-            Some(start_workflow_background(wf, store, config.schedule_tick, stop).await)
+            let connected = state.flow_store_connected.clone();
+            Some(start_workflow_background(wf, store, config.schedule_tick, connected, stop).await)
         }
         None => None,
     };
@@ -1234,7 +1266,17 @@ fn role_prompts(
                 .stable_code()
                 .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
                 .to_owned();
-            tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::Internal, &code, e.message)
+            // The code stays, and what else the error carries (the keys a download wait is
+            // for). Only a download wait keeps its class (a conflict, which waits); any other
+            // lookup failure is an internal error, as it always was.
+            let class = if code == tamma_threads::error::codes::PROMPT_DOWNLOADING {
+                e.code
+            } else {
+                tamma_core::ErrorCode::Internal
+            };
+            let mut data = e.data.unwrap_or_else(|| serde_json::json!({}));
+            data["code"] = serde_json::json!(code);
+            tamma_workflows::WorkflowError::new(class, e.message).with_data(data)
         })
     })
 }
@@ -1423,21 +1465,47 @@ async fn open_providers(
     }
 }
 
+/// The prefix of the entries Tamma's secret providers saved in the OS keychain
+/// (`tamma_secrets`), for the start-up keychain check; none for a hermetic daemon, whose secrets
+/// stay in memory. Only the macOS keychain has such a check.
+#[cfg(any(target_os = "macos", test))]
+fn keychain_secret_scope(config: &DaemonConfig) -> Option<String> {
+    (!config.hermetic).then(|| format!("{}:", secret_scope(&config.state_root)))
+}
+
+/// Where the secret scan's key and HMACs are kept: the OS keychain, or memory for a hermetic
+/// daemon.
+fn digest_vault(config: &DaemonConfig) -> Arc<dyn crate::net_digests::DigestVault> {
+    use crate::net_digests::{KeychainVault, MemoryVault};
+    if config.hermetic {
+        Arc::new(MemoryVault::default())
+    } else {
+        Arc::new(KeychainVault::for_state_root(config.state_root.path()))
+    }
+}
+
+/// Where the sign-in service keeps its refresh token: the OS keychain, or memory for a
+/// hermetic daemon.
+fn issuer_vault(config: &DaemonConfig) -> Arc<dyn tamma_brain_client::IssuerVault> {
+    if config.hermetic {
+        Arc::new(tamma_brain_client::MemoryVault::default())
+    } else {
+        Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
+            config.state_root.path(),
+        ))
+    }
+}
+
 /// The secret scan's HMACs: the session secret now, the stored key and identity values on a
-/// background thread. A test binary keeps them in memory and reads none of this computer's
+/// background thread. A hermetic daemon keeps them in memory and reads none of this computer's
 /// identity.
 fn open_net_digests(
     config: &DaemonConfig,
     session: &crate::ipc::UserSessionSecret,
 ) -> Arc<crate::net_digests::NetDigests> {
-    use crate::net_digests::{DigestVault, KeychainVault, MemoryVault, NetDigests};
-    let test_harness = tamma_core::os_keychain::is_test_harness();
-    let vault: Arc<dyn DigestVault> = if test_harness {
-        Arc::new(MemoryVault::default())
-    } else {
-        Arc::new(KeychainVault::for_state_root(config.state_root.path()))
-    };
-    let digests = NetDigests::new(vault);
+    use crate::net_digests::NetDigests;
+    let hermetic = config.hermetic;
+    let digests = NetDigests::new(digest_vault(config));
     digests.register(
         tamma_decide::netscan::DigestKind::TammaToken,
         session.as_str(),
@@ -1446,7 +1514,7 @@ fn open_net_digests(
     let spawned = std::thread::Builder::new()
         .name("tamma-net-digests".into())
         .spawn(move || {
-            if !test_harness {
+            if !hermetic {
                 let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                     .filter(|h| !h.is_empty())
                     .map(PathBuf::from);
@@ -1458,6 +1526,47 @@ fn open_net_digests(
         tracing::warn!("secret-scan HMACs: cannot start the loader; kept in memory only");
     }
     digests
+}
+
+/// How the open Saqr runtime says whether paired device `device` is still paired.
+pub(crate) type DeviceActive =
+    Arc<dyn Fn(&tamma_saqr::Saqr, &str) -> tamma_saqr::Result<bool> + Send + Sync>;
+
+/// Ties kept store flow starts to remote access. A start a paired device asked for, kept while
+/// its flow downloads, is made only if that device is still paired (not revoked) when the flow
+/// comes (`device_active`). Until remote access opens, or while the device's record cannot be
+/// read, that cannot be told: the start stays kept, and is made again when remote access opens
+/// and at each check of the flow store. What opening starts runs on a blocking thread in
+/// `kept_starts`, which the drain waits for; once `shutdown` is asked for, or the workflows are
+/// gone, it makes nothing.
+pub(crate) fn wire_kept_starts(
+    wf: &Arc<tamma_workflows::Workflows>,
+    host: &Arc<crate::ipc::SaqrHost>,
+    device_active: DeviceActive,
+    shutdown: CancellationToken,
+    kept_starts: TaskTracker,
+) {
+    let opened = host.clone();
+    wf.set_principal_check(Arc::new(move |principal: &str| {
+        use crate::ipc::{DeviceCheck, RemoteAccess};
+        crate::ipc::kept_start_allowed(principal, |device| match opened.remote_access() {
+            RemoteAccess::Open(saqr) => DeviceCheck::Answer(device_active(saqr.as_ref(), device)),
+            RemoteAccess::Opening => DeviceCheck::Opening,
+            RemoteAccess::Off => DeviceCheck::Off,
+        })
+    }));
+    // Weak: the workflows hold the host (the check above), and the host this hook.
+    let weak = Arc::downgrade(wf);
+    let handle = tokio::runtime::Handle::current();
+    host.on_opened(Arc::new(move || {
+        let (weak, stopping) = (weak.clone(), shutdown.clone());
+        let make = move || {
+            if let Some(wf) = weak.upgrade().filter(|_| !stopping.is_cancelled()) {
+                wf.make_kept_starts();
+            }
+        };
+        drop(kept_starts.spawn_blocking_on(make, &handle));
+    }));
 }
 
 /// Reads each project's chat queue on a blocking thread of its own, so Send returns at once and
@@ -1862,6 +1971,7 @@ pub(crate) async fn start_workflow_background(
     wf: Arc<tamma_workflows::Workflows>,
     store: Option<(&crate::flow_store::FlowStoreConfig, PathBuf)>,
     tick: Option<Duration>,
+    connected: Arc<tokio::sync::Notify>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     // The saved flows are in place before the workflows recover: a recovery may start one.
@@ -1869,6 +1979,19 @@ pub(crate) async fn start_workflow_background(
         Some((store, saved)) => crate::flow_store::Flows::open(store, saved, wf.clone()).await,
         None => None,
     };
+    // No store, or nothing that checks it: what is saved is all there will be, so no stage
+    // waits for a prompt to download (it gets what answers, or `PROMPT.NOT_FOUND`), and no
+    // start waits for a flow to download (the starts kept from before end, saying why).
+    if flows.is_none() || tick.is_none() {
+        let off = wf.clone();
+        let mark = move || {
+            off.set_shared_flows_off();
+            off.set_prompt_store_off();
+        };
+        if let Err(e) = tokio::task::spawn_blocking(mark).await {
+            tracing::warn!(error = %e, "the prompts were not marked as final");
+        }
+    }
     let recovering = wf.clone();
     let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
         Ok(report) => tracing::info!(%report, "workflow runtime recovered"),
@@ -1879,7 +2002,7 @@ pub(crate) async fn start_workflow_background(
             let _ = recovery.await;
         });
     };
-    let checks = flows.map(|flows| flows.start(shutdown.clone()));
+    let checks = flows.map(|flows| flows.start(shutdown.clone(), connected));
     let ticks = async move {
         let _ = recovery.await;
         // A shutdown that came while recovery ran stops here: no tick after it.
@@ -1953,17 +2076,9 @@ async fn open_brain(
         .await
     {
         Ok(Ok(svc)) => {
-            // The sign-in service's refresh token lives in the OS keychain; a test binary keeps
-            // it in memory.
-            let vault: Arc<dyn tamma_brain_client::IssuerVault> =
-                if tamma_core::os_keychain::is_test_harness() {
-                    Arc::new(tamma_brain_client::MemoryVault::default())
-                } else {
-                    Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
-                        config.state_root.path(),
-                    ))
-                };
-            svc.set_issuer_vault(vault);
+            // The sign-in service's refresh token lives in the OS keychain; a hermetic daemon
+            // keeps it in memory.
+            svc.set_issuer_vault(issuer_vault(config));
             let workflows = state
                 .workflows
                 .as_ref()
@@ -2220,6 +2335,14 @@ async fn serve(
     {
         tracing::warn!("drain timeout elapsed; closing remaining connections");
     }
+    // The kept starts remote access opening made settle before the stores close.
+    state.kept_starts.close();
+    if tokio::time::timeout(config.drain_timeout, state.kept_starts.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("kept flow starts were still being made at shutdown");
+    }
     // The chat messages whose replies just ended are recorded as cut off before the stores close.
     state.chat_queues.close();
     if tokio::time::timeout(config.drain_timeout, state.chat_queues.wait())
@@ -2303,6 +2426,7 @@ async fn serve(
 mod tests {
     use super::*;
     mod flow_triggers;
+    mod prompt_wait;
     mod watchdog;
 
     /// A daemon that stopped mid-turn left a turn's private folder: the next one clears it at
@@ -2326,6 +2450,29 @@ mod tests {
         );
         assert!(other.is_dir(), "only turn folders are touched");
         daemon.shutdown().await;
+    }
+
+    /// `tammad store-smoke` runs the shipped binary with [`DaemonConfig::hermetic`]: none of
+    /// the keychain's vaults is chosen, and the start-up keychain check has no Tamma entries to
+    /// look at. The same home without the flag would use the keychain's (not opened here).
+    #[test]
+    fn a_hermetic_daemon_never_opens_the_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let hermetic = DaemonConfig::hermetic(StateRoot::open(dir.path()).unwrap());
+        assert!(hermetic.hermetic);
+        assert!(format!("{:?}", digest_vault(&hermetic)).starts_with("MemoryVault"));
+        assert!(format!("{:?}", issuer_vault(&hermetic)).starts_with("MemoryVault"));
+        assert_eq!(keychain_secret_scope(&hermetic), None);
+        assert_eq!(hermetic.providers.env_secrets.backend(), "memory");
+
+        // The same home without the flag (as `tammad run` on a person's computer) uses the
+        // keychain's. Nothing is opened by building it.
+        let own = DaemonConfig::for_harness(StateRoot::open(dir.path()).unwrap(), false);
+        assert!(!own.hermetic);
+        assert_ne!(own.providers.env_secrets.backend(), "memory");
+        assert!(format!("{:?}", digest_vault(&own)).starts_with("KeychainVault"));
+        assert!(format!("{:?}", issuer_vault(&own)).starts_with("SignInKeychain"));
+        assert!(keychain_secret_scope(&own).is_some());
     }
 
     /// The drain closes the provider hub: a thread of this daemon still running afterwards (a

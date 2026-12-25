@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use super::policy::{self, APPROVE, ASK, ASSESS, INCORPORATE, WRITE};
 use super::routing::{route_chat, ChatRoute, ChatTarget};
-use super::stages::{self, Answer, AnswerRound, RequirementsTurn, StageInputs};
+use super::stages::{self, clip, Answer, AnswerRound, RequirementsTurn, StageInputs};
 use super::store::{self, phase, status, NewRun, RequirementsRunRow};
 use super::{
     Advance, LocalBackend, ReqDecision, ReqQuestion, ReqReceipt, RequirementsBackend, RunContext,
@@ -39,6 +39,27 @@ pub const ROUTES: &[&str] = &["answer", "new_request", "dismiss"];
 /// The question for a held message that could reply to Tamma's own chat question.
 pub const ROUTE_QUESTION_TAMMA: &str =
     "Is this your reply to Tamma, or an answer to the requirements questions?";
+/// The reply to a generic yes ("looks good", "ok") at the approval: what Tamma understood, and
+/// how to approve (the card stays with the person).
+const NOT_EXACT_IN_THREAD: &str = "I read that as a yes, but nothing is approved yet. To approve the requirements, reply with the single word \"approve\" or press Approve on the card.";
+/// [`NOT_EXACT_IN_THREAD`] for a reply written in Arabic.
+const NOT_EXACT_IN_THREAD_AR: &str = "فهمت أنك توافق، لكن لم تتم الموافقة بعد. للموافقة على المتطلبات ردّ بكلمة واحدة: «موافق»، أو اضغط زر الموافقة على البطاقة.";
+/// The reply to an approval word that is not the person's first reply to the document: Tamma
+/// asked or was asked something else since, so the approval is taken from the card only.
+const NOT_FIRST_IN_THREAD: &str = "Nothing is approved yet: more was said in this chat after the requirements were posted, so please press Approve on the card to approve them.";
+/// [`NOT_FIRST_IN_THREAD`] for a reply written in Arabic.
+const NOT_FIRST_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: قيل في هذه المحادثة شيء آخر بعد نشر المتطلبات، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
+/// The reply to an approval word for requirements this chat never showed (the run does not
+/// post to it, or the word came first): the approval is taken from the card only.
+const NOT_SHOWN_IN_THREAD: &str = "Nothing is approved yet: these requirements were not posted in this chat before your reply, so please press Approve on the card to approve them.";
+/// [`NOT_SHOWN_IN_THREAD`] for a reply written in Arabic.
+const NOT_SHOWN_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: لم تُنشر هذه المتطلبات في هذه المحادثة قبل ردك، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
+/// The reply to an approval word that cannot approve the requirements as they are now for
+/// any other reason (another version, another open decision, a message already used, no
+/// document): the approval is taken from the card only.
+const NOT_TAKEN_IN_THREAD: &str = "Nothing is approved yet: a chat reply cannot approve these requirements as they are now, so please press Approve on the card to approve them.";
+/// [`NOT_TAKEN_IN_THREAD`] for a reply written in Arabic.
+const NOT_TAKEN_IN_THREAD_AR: &str = "لم تتم الموافقة بعد: لا يمكن لرد في المحادثة الموافقة على هذه المتطلبات بصيغتها الحالية، لذلك اضغط زر الموافقة على البطاقة للموافقة عليها.";
 /// Longest answer, note or change kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
 
@@ -141,10 +162,6 @@ pub(crate) fn salt(conn: &Connection) -> Result<String> {
     Ok(conn.query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| r.get(0))?)
 }
 
-fn clip(text: &str, max: usize) -> String {
-    text.trim().chars().take(max).collect()
-}
-
 /// What a finished requirements run does to its work run (after the transaction).
 #[derive(Debug)]
 enum WorkAfter {
@@ -182,6 +199,9 @@ struct AnswerInput<'a> {
     /// An approval only automation may give is checked against the person's policy in the
     /// answer's own transaction (the Orchestrator's, see `crate::orc::asks`).
     automated_only: bool,
+    /// The choices the Orchestrator names as its own (`workflow.answer`'s `assumptions`): kept
+    /// as Tamma's, whoever's words the answers are.
+    assumptions: Vec<super::assumed::Entry>,
 }
 
 /// `requirements.respond`.
@@ -331,6 +351,14 @@ fn thread_note(
     Ok(Some(id))
 }
 
+/// The digest of run `run_id`'s current document while the run waits for its approval.
+pub(crate) fn approval_document_sha256(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    if store::load(conn, run_id)?.stage != APPROVE {
+        return Ok(None);
+    }
+    Ok(current_document_sha256(&store::data(conn, run_id)?))
+}
+
 fn current_document_sha256(data: &store::LocalData) -> Option<String> {
     data.document
         .as_deref()
@@ -338,29 +366,53 @@ fn current_document_sha256(data: &store::LocalData) -> Option<String> {
         .map(|d| stages::sha256_hex(d.as_bytes()))
 }
 
+/// Refusal for routing a held message the person did not write as an answer or a change.
+const HELD_NOT_THE_PERSONS: &str =
+    "That message is not the person's own, so it cannot answer their questions or change their requirements.";
+
+/// Why an answer with words the person did not give is refused.
+const NOT_THE_PERSONS_ANSWER: &str = "`answers` carry only the person's own words, passed on with person_message_id. Give your own choices in `assumptions` ({about, chose, keeps_existing, why}, with ask_id set to the question id): Tamma shows them as its assumptions, never as the person's answers.";
+
+/// What the Orchestrator's `workflow.answer` gives a requirements wait.
+struct OrcAnswer {
+    answers: Vec<Answer>,
+    note: Option<String>,
+    change: Option<String>,
+    assumptions: Vec<super::assumed::Entry>,
+}
+
 fn parse_orc_req_answer_fields(
     choice: &str,
     args: &Value,
     note: Option<String>,
-) -> (Vec<Answer>, Option<String>, Option<String>) {
+) -> Result<OrcAnswer> {
     let answers: Vec<Answer> = args["answers"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|a| {
-            let answer = a["answer"].as_str().filter(|t| !t.trim().is_empty())?;
+            // Empty once normalised (only spaces or control characters) is no answer.
+            let answer = clip(a["answer"].as_str()?, MAX_ANSWER_CHARS);
             Some(Answer {
                 question_id: a["question_id"].as_str()?.to_owned(),
-                answer: clip(answer, MAX_ANSWER_CHARS),
+                answer,
             })
+            .filter(|a| !a.answer.is_empty())
         })
         .collect();
-    let note = note.map(|n| clip(&n, MAX_ANSWER_CHARS));
+    let note = note
+        .map(|n| clip(&n, MAX_ANSWER_CHARS))
+        .filter(|n| !n.is_empty());
     let change = (choice == policy::CHOICE_CHANGE)
         .then(|| note.clone())
         .flatten();
     let note = (choice != policy::CHOICE_CHANGE).then_some(note).flatten();
-    (answers, note, change)
+    Ok(OrcAnswer {
+        answers,
+        note,
+        change,
+        assumptions: super::assumed::parse(&args["assumptions"])?,
+    })
 }
 
 /// Whether chat message `u` is the person's and reached a Tamma turn: the turn's reply (or its
@@ -429,8 +481,9 @@ fn hold_message(
         Some(Value::Array(a)) => a,
         _ => Vec::new(),
     };
+    // Held as it is served (the card, `requirements.route`): normalised like every kept text.
     held.push(
-        json!({"message_id": message_id, "text": text, "person": person,
+        json!({"message_id": message_id, "text": clip(text, MAX_ANSWER_CHARS), "person": person,
         "tamma_asked": tamma_asked}),
     );
     data.held_message = Some(Value::Array(held));
@@ -444,6 +497,86 @@ enum Plan {
     Run(ChatRoute),
     /// Held: the person says whether it replies to Tamma or answers the run's questions.
     Which,
+    /// An approval word the thread cannot take ([`not_first`], and why): nothing is approved,
+    /// and the card stays.
+    NotTaken(NotTaken),
+}
+
+/// Why the thread did not take an approval word: each has its own reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotTaken {
+    /// More was said in the chat after the requirements were shown.
+    NotFirst,
+    /// The chat never showed them, or the word came before they were.
+    NotShown,
+    /// Any other refusal: another version, another open decision, a message already used, no
+    /// open wait or no document.
+    Other,
+}
+
+impl NotTaken {
+    /// The thread's route and `reply_kind` for it: a closed code, never text. None of them is a
+    /// reply on how to answer the approval ([`crate::orc::asks::HOW_TO_ANSWER`]).
+    fn code(self) -> &'static str {
+        match self {
+            NotTaken::NotFirst => "not_first",
+            NotTaken::NotShown => "not_shown",
+            NotTaken::Other => "not_taken",
+        }
+    }
+
+    /// The reply, in the language of the person's `text`.
+    fn reply(self, text: &str) -> &'static str {
+        let arabic = crate::orc::asks::reads_arabic(text);
+        match (self, arabic) {
+            (NotTaken::NotFirst, false) => NOT_FIRST_IN_THREAD,
+            (NotTaken::NotFirst, true) => NOT_FIRST_IN_THREAD_AR,
+            (NotTaken::NotShown, false) => NOT_SHOWN_IN_THREAD,
+            (NotTaken::NotShown, true) => NOT_SHOWN_IN_THREAD_AR,
+            (NotTaken::Other, false) => NOT_TAKEN_IN_THREAD,
+            (NotTaken::Other, true) => NOT_TAKEN_IN_THREAD_AR,
+        }
+    }
+}
+
+/// Whether the person's approval word `message_id` in the requirements thread may not approve
+/// `row`'s open wait: the same gate as a reply the Orchestrator passes on
+/// ([`crate::orc::asks::verify_person_reply`]): shown in chat, the person's first reply after
+/// it, this wait the only one open when they wrote and now, and the version they saw. It
+/// fails closed: a refusal, no open wait, or no document to name the version, leaves the card.
+fn not_first(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    message_id: &str,
+) -> Result<Option<NotTaken>> {
+    let Some(wait) = row.wait.as_ref() else {
+        return Ok(Some(NotTaken::Other));
+    };
+    // The version check needs the document: without it the word cannot name what it approves.
+    let Some(sha) = approval_document_sha256(tx, &row.run_id)? else {
+        return Ok(Some(NotTaken::Other));
+    };
+    match crate::orc::asks::verify_person_reply(
+        tx,
+        crate::orc::asks::REQUIREMENTS,
+        &row.run_id,
+        &wait.wait_id,
+        &row.project_id,
+        message_id,
+        crate::orc::asks::PersonReplyIntent::RequirementsApprove,
+        Some(sha.as_str()),
+    ) {
+        Ok(_) => Ok(None),
+        Err(e) if e.code == tamma_core::ErrorCode::InvalidParams => {
+            let code = e.data.as_ref().and_then(|d| d["code"].as_str());
+            Ok(Some(match code {
+                Some(crate::orc::asks::REPLY_NOT_FIRST) => NotTaken::NotFirst,
+                Some(crate::orc::asks::REPLY_NOT_SHOWN) => NotTaken::NotShown,
+                _ => NotTaken::Other,
+            }))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// "No held message with that id": already routed, dismissed, or never held. The code lets
@@ -470,7 +603,6 @@ pub(crate) fn release_held(
     }) else {
         return Ok(false);
     };
-    crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
     event(
         tx,
         "REQUIREMENTS.RUN.WAITING",
@@ -586,6 +718,7 @@ enum ApprovalBlock {
 /// Whether the document rests on assumptions (from local state, Brain's wait flag, or the
 /// document text) or leaves points open that only the person can settle.
 fn approval_on_assumptions(
+    conn: &Connection,
     row: &RequirementsRunRow,
     data: &store::LocalData,
     wait: &super::ReqWait,
@@ -605,6 +738,16 @@ fn approval_on_assumptions(
             .document
             .as_deref()
             .is_some_and(|d| !stages::open_points(d).is_empty())
+        // An assumption of Tamma's that may change what the system does today: the person
+        // approves, whatever the dial and however the questions were settled.
+        || super::assumed::hold_for_person(
+            &data.assumed,
+            data.document.as_deref().is_some_and(stages::states_assumptions),
+        )
+        // A change asked for at approval that is not known to be the person's (Tamma's, or
+        // one kept before changes named their author) may change what the system does today;
+        // a list that cannot be read is not known either.
+        || changes(conn, &row.run_id).map_or(true, |all| all.iter().any(|c| !c.by_person()))
 }
 
 /// Shared safety check used by both automated approval and orchestrator approval
@@ -613,6 +756,7 @@ fn approval_on_assumptions(
 /// automation level against `action_key`, or `Err(ApprovalBlock)` when only the person may
 /// approve.
 fn approval_safety_check<'a>(
+    conn: &Connection,
     row: &RequirementsRunRow,
     data: &store::LocalData,
     wait: &'a super::ReqWait,
@@ -620,7 +764,7 @@ fn approval_safety_check<'a>(
     if data.answers.iter().any(|r| r.unwritten) {
         return Err(ApprovalBlock::Unwritten);
     }
-    if approval_on_assumptions(row, data, wait) {
+    if approval_on_assumptions(conn, row, data, wait) {
         return Err(ApprovalBlock::AssumptionsOrOpenPoints);
     }
     wait.action_key
@@ -670,7 +814,7 @@ fn evaluate_approval_policy_with_warn(
     wait: &super::ReqWait,
     emit_mismatch: bool,
 ) -> Result<std::result::Result<crate::governance::ResolvedThreshold, ApprovalBlock>> {
-    let key = match approval_safety_check(row, data, wait) {
+    let key = match approval_safety_check(tx, row, data, wait) {
         Ok(k) => k,
         Err(block) => return Ok(Err(block)),
     };
@@ -717,8 +861,24 @@ fn evaluate_approval_policy_with_warn(
     Ok(Ok(stricter))
 }
 
-/// Where why a requirements write was sent back is kept for its next attempt.
+/// Where why a requirements write was sent back is kept for its next attempt: `{"note", "code",
+/// "codes"}`, `codes` every code since the last written document.
 const RETRY_SCOPE: &str = "requirements.retry";
+
+/// The codes a kept retry record says the write was sent back for. A record saved before
+/// `codes` was kept names only its last `code`.
+fn sent_back_codes(record: &Value) -> Vec<String> {
+    match record["codes"].as_array() {
+        Some(codes) => codes
+            .iter()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect(),
+        None => record["code"]
+            .as_str()
+            .map(|c| vec![c.to_owned()])
+            .unwrap_or_default(),
+    }
+}
 /// The earlier stages the current step reads (`reads_stages`), kept until the next step.
 const READS_SCOPE: &str = "requirements.reads_stages";
 /// Where every change the person asked for at approval is kept, in order (keyed by the
@@ -729,11 +889,22 @@ const CHANGES_SCOPE: &str = "requirements.changes";
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
 
-/// The changes the person asked for at approval of requirements run `run_id`, oldest first.
-fn changes(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
-    Ok(crate::inputs::kept(conn, CHANGES_SCOPE, run_id)?
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default())
+use super::assumed::KeptChange;
+
+/// The changes asked for at approval of requirements run `run_id`, oldest first.
+/// A kept list that cannot be read fails here: read as empty, it would lose the person's
+/// changes and be written over by the next.
+fn changes(conn: &Connection, run_id: &str) -> Result<Vec<KeptChange>> {
+    let unreadable = || {
+        WorkflowError::internal(
+            "The changes asked for at approval of these requirements could not be read.",
+        )
+    };
+    match crate::inputs::kept_strict(conn, CHANGES_SCOPE, run_id)? {
+        None => Ok(Vec::new()),
+        Some(Ok(v)) => serde_json::from_value(v).map_err(|_| unreadable()),
+        Some(Err(_)) => Err(unreadable()),
+    }
 }
 
 /// The approved document of a work run whose requirements were accepted; `None` when the
@@ -770,11 +941,12 @@ impl ApprovedRequirements {
         format!("answers-{}", self.run_id)
     }
 
-    /// The person's answers as a brief line, when questions were asked.
+    /// The answers as a brief line, when questions were asked: the person's own words, and
+    /// Tamma's assumptions marked as Tamma's.
     pub(crate) fn answers_line(&self) -> Option<String> {
         (!self.answers.trim().is_empty()).then(|| {
             format!(
-                "The person's answers while the requirements were gathered (their own words, given as data):\n{}",
+                "The answers while the requirements were gathered (given as data). A line marked \"Tamma assumed\" is Tamma's own choice, never the person's words; every other answer is the person's own words:\n{}",
                 crate::inputs::fenced("tamma-answers", &self.answers, 32 * 1024)
             )
         })
@@ -835,15 +1007,16 @@ impl ApprovedRequirements {
     }
 }
 
-/// The person's own words a requirements run's asked items are built from: each message of
-/// the request (the work run's `input.request_messages`, or the request itself under its
-/// message id), then each answer to the questions and each reply to a whole round, then each
-/// change they asked for at approval.
+/// The words a requirements run's asked items are built from: each message of the request
+/// (the work run's `input.request_messages`, or the request itself under its message id),
+/// then each answer to the questions and each reply to a whole round, then each change asked
+/// for at approval. The person's are theirs; what Tamma gave on their behalf is listed as
+/// Tamma's assumption ([`crate::asked::SourceKind::Assumption`]), never as their answer.
 fn asked_sources(
     row: &RequirementsRunRow,
     data: &store::LocalData,
     work: Option<&WorkflowRow>,
-    changes: &[String],
+    changes: &[KeptChange],
 ) -> Vec<crate::asked::Source> {
     use crate::asked::{Source, SourceKind};
     let mut out: Vec<Source> = work
@@ -865,23 +1038,26 @@ fn asked_sources(
             text: data.request.clone(),
         });
     }
+    let kind_of = |person: bool| {
+        if person {
+            SourceKind::Answer
+        } else {
+            SourceKind::Assumption
+        }
+    };
     for (n, round) in data.answers.iter().enumerate() {
+        let kind = kind_of(round.by_person());
         for a in &round.answers {
             out.push(Source {
                 id: format!("{}:{}", row.run_id, a.question_id),
-                kind: SourceKind::Answer,
+                kind,
                 text: a.answer.clone(),
             });
         }
         if let Some(note) = &round.note {
-            // Several busy notes can share a round: each keeps its own id.
             out.push(Source {
-                id: if round.busy {
-                    format!("{}:r{}:note{n}", row.run_id, round.round)
-                } else {
-                    format!("{}:r{}:note", row.run_id, round.round)
-                },
-                kind: SourceKind::Answer,
+                id: note_id(&row.run_id, round, n),
+                kind,
                 text: note.clone(),
             });
         }
@@ -889,11 +1065,24 @@ fn asked_sources(
     for (n, change) in changes.iter().enumerate() {
         out.push(Source {
             id: format!("{}:change{}", row.run_id, n + 1),
-            kind: SourceKind::Answer,
-            text: change.clone(),
+            kind: kind_of(change.by_person()),
+            text: change.text().to_owned(),
         });
     }
     out
+}
+
+/// The asked-items id of the note of `round`, the `n`th round kept: several busy notes can
+/// share a round, so each keeps its own id, and Tamma's note beside the person's in the same
+/// round has its own.
+fn note_id(run_id: &str, round: &AnswerRound, n: usize) -> String {
+    if round.busy {
+        format!("{run_id}:r{}:note{n}", round.round)
+    } else if round.by_person() {
+        format!("{run_id}:r{}:note", round.round)
+    } else {
+        format!("{run_id}:r{}:tamma-note", round.round)
+    }
 }
 
 /// What the earlier run in the same thread left (see [`store::earlier_in_thread`]).
@@ -973,27 +1162,45 @@ pub(crate) fn approved_requirements(
             answer: qa.answer,
         });
     }
-    for round in &data.answers {
-        for question in data.questions.iter().filter(|q| {
-            q.id.starts_with(&format!("r{}q", round.round))
-                || round.answers.iter().any(|a| a.question_id == q.id)
-        }) {
-            let answer = round
-                .answers
+    // Only the person's own answer settles a point, and only a point that is the question
+    // itself. A point the writer linked to an answered question (`restates`) was written as
+    // Tamma's assumption, never left open (`stages::read_write`). What Tamma chose for a
+    // question it was asked is its assumption (#1113), and a round with no `by` settles nothing. The person's chat message
+    // passed on settles no point (`passed_on`), whatever the round asked: the open-points card
+    // asks again. A reply to the whole round answers its question only when the round asked
+    // exactly one; otherwise it only informs.
+    for round in data
+        .answers
+        .iter()
+        .filter(|r| r.by_person() && !r.passed_on)
+    {
+        let prefix = format!("r{}q", round.round);
+        let mut asked = data.questions.iter().filter(|q| q.id.starts_with(&prefix));
+        let whole_round = round
+            .round_reply()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .and_then(|n| match (asked.next(), asked.next()) {
+                (Some(only), None) => Some((only.id.clone(), n.to_owned())),
+                _ => None,
+            });
+        let per_question = round
+            .answers
+            .iter()
+            .map(|a| (a.question_id.clone(), a.answer.trim().to_owned()));
+        for (question_id, text) in per_question.chain(whole_round) {
+            let Some(question) = data
+                .questions
                 .iter()
-                .find(|a| a.question_id == question.id)
-                .map(|a| a.answer.as_str())
-                .filter(|text| !text.trim().is_empty())
-                // A busy note informs the document but settles no question of its round.
-                .or(round.round_reply())
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
-            if let Some(answer) = answer {
-                settled.push(crate::open_points::Settled {
-                    point: question.text.clone(),
-                    answer: answer.to_owned(),
-                });
-            }
+                .find(|q| q.id == question_id)
+                .filter(|_| !text.is_empty())
+            else {
+                continue;
+            };
+            settled.push(crate::open_points::Settled {
+                point: question.text.clone(),
+                answer: text.to_owned(),
+            });
         }
     }
     let unanswered_points = crate::open_points::unanswered(&document, &settled);
@@ -1255,6 +1462,12 @@ impl Workflows {
                                 continue;
                             }
                             Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
+                                return Ok(row.status);
+                            }
+                            // Its prompt is still downloading: the run waits as it is and goes
+                            // on when the prompt comes.
+                            Err(e) if crate::prompt_wait::is_downloading(&e) => {
+                                self.wait_for_prompts(&row.run_id, &row.project_id, &e);
                                 return Ok(row.status);
                             }
                             Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
@@ -1533,6 +1746,13 @@ impl Workflows {
             Some(id) => self.read(|c| load_workflow(c, id)).ok(),
             None => None,
         };
+        // Why this write was sent back, and every code it was sent back for since its last
+        // written document.
+        let retry = if row.stage == WRITE {
+            self.read(|c| crate::inputs::kept(c, RETRY_SCOPE, &row.run_id))?
+        } else {
+            None
+        };
         let inp = StageInputs {
             issue_id: work.as_ref().map(|w| w.issue_id.clone()),
             request: data.request.clone(),
@@ -1541,6 +1761,7 @@ impl Workflows {
             asked: data.questions.clone(),
             answers: data.answers.clone(),
             change: data.change_request.clone(),
+            change_by: data.change_by.clone(),
             is_change: row.stage == INCORPORATE && data.change_request.is_some(),
             assumed: row.assumed,
             assumption_reason: data.assumption_reason.clone(),
@@ -1548,10 +1769,10 @@ impl Workflows {
             round: row.round,
             is_bug: data.is_bug,
             document: data.document.clone(),
-            retry_note: self
-                .read(|c| crate::inputs::kept(c, RETRY_SCOPE, &row.run_id))?
-                .and_then(|v| v["note"].as_str().map(str::to_owned))
-                .filter(|_| row.stage == WRITE),
+            retry_note: retry
+                .as_ref()
+                .and_then(|v| v["note"].as_str().map(str::to_owned)),
+            sent_back: retry.as_ref().map(sent_back_codes).unwrap_or_default(),
             earlier: self.read(|c| earlier_run(c, row))?,
             settled_in_chat: settled_in_chat(work.as_ref()),
             asked_items: if row.stage == WRITE {
@@ -1597,15 +1818,18 @@ impl Workflows {
                     None => self.known_project_folder(&row.project_id)?,
                 };
                 let source = lock(&self.role_prompts).clone();
-                let role_prompt = source.and_then(|src| {
-                    match src(repo.as_deref(), stages::PROMPT_ROLE, action) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            tracing::warn!(action, error = %e, "requirements prompt cell unavailable");
-                            None
-                        }
+                let role_prompt = match source
+                    .map(|src| src(repo.as_deref(), stages::PROMPT_ROLE, action))
+                {
+                    Some(Ok(p)) => Some(p),
+                    // Still downloading: the stage waits for it, never runs without it.
+                    Some(Err(e)) if crate::prompt_wait::is_downloading(&e) => return Err(e),
+                    Some(Err(e)) => {
+                        tracing::warn!(action, error = %e, "requirements prompt cell unavailable");
+                        None
                     }
-                });
+                    None => None,
+                };
                 let op_id = format!("{}-{}-{}", row.run_id, row.stage, row.step_seq);
                 let live_turn_id = uuid::Uuid::now_v7().to_string();
                 let workflow_id = row
@@ -1791,12 +2015,20 @@ impl Workflows {
             // Why a write was sent back reaches the next attempt; a written document clears it.
             if row.stage == WRITE {
                 match &out.retry_note {
-                    Some(note) => crate::inputs::keep(
-                        tx,
-                        RETRY_SCOPE,
-                        &row.run_id,
-                        &json!({"note": note, "code": out.retry_code}),
-                    )?,
+                    Some(note) => {
+                        let mut codes = inp.sent_back.clone();
+                        if let Some(code) = out.retry_code {
+                            if !codes.iter().any(|c| c == code) {
+                                codes.push(code.to_owned());
+                            }
+                        }
+                        crate::inputs::keep(
+                            tx,
+                            RETRY_SCOPE,
+                            &row.run_id,
+                            &json!({"note": note, "code": out.retry_code, "codes": codes}),
+                        )?
+                    }
                     None if out.document.is_some() => {
                         crate::inputs::forget(tx, RETRY_SCOPE, &row.run_id)?
                     }
@@ -1806,6 +2038,14 @@ impl Workflows {
                 // writer applies it to the document it changes.
                 if out.document.is_some() {
                     d.change_request = None;
+                }
+                // The written document's own assumptions replace its earlier ones; the
+                // Orchestrator's stay.
+                if let Some(entries) = &out.assumptions {
+                    d.assumed.retain(|a| a.from != super::assumed::DOCUMENT);
+                    d.assumed.extend(entries.iter().cloned().map(|e| {
+                        super::assumed::Assumed::of_entry(e, "tamma", super::assumed::DOCUMENT)
+                    }));
                 }
             }
             for q in &out.local_questions {
@@ -1977,6 +2217,13 @@ impl Workflows {
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
                     if fresh && w.stage_id == ASK {
                         row.round += 1;
+                        // The round keeps only the questions its wait shows: one the policy
+                        // dropped (asked before) is not this round's, so a reply to the one
+                        // question shown settles it.
+                        let prefix = format!("r{}q", row.round);
+                        data.questions.retain(|q| {
+                            !q.id.starts_with(&prefix) || w.questions.iter().any(|s| s.id == q.id)
+                        });
                     }
                     overlay_local_wording(&mut w.questions, &data.questions);
                     if w.assumed {
@@ -2002,7 +2249,7 @@ impl Workflows {
                     // escalates to the person. Never auto-approve a document that settles
                     // anything by assumption, leaves points open, or has unwritten late
                     // messages: the person sees those (unless they chose to skip questions).
-                    let on_assumptions = approval_on_assumptions(&row, &data, &w);
+                    let on_assumptions = approval_on_assumptions(tx, &row, &data, &w);
                     // A message the person routed as an answer after the document was written:
                     // the document is written again with it, never shown without it.
                     // At most MAX_LATE_CHANGES times per run; after that the person sees the
@@ -2130,6 +2377,11 @@ impl Workflows {
                             .filter_map(|r| std::mem::take(&mut r.unwritten).then(|| r.note.clone()).flatten())
                             .collect();
                         crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
+                        // The late messages are the person's own; beside an earlier change they
+                        // are no more theirs than it was.
+                        if data.change_request.is_none() {
+                            data.change_by = Some(crate::orc::asks::PERSON.to_owned());
+                        }
                         let change = match data.change_request.take() {
                             Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
                             _ => notes.join("\n"),
@@ -2382,6 +2634,7 @@ impl Workflows {
             v["answers"] = json!(data.answers);
             v["document"] = json!(data.document);
             v["assumption_reason"] = json!(data.assumption_reason);
+            v["assumptions"] = json!(data.assumed);
             let mut held = data.held_message.clone().unwrap_or_else(|| json!([]));
             for m in held.as_array_mut().into_iter().flatten() {
                 // Tamma's question is open until a later message of the person reaches Tamma.
@@ -2408,11 +2661,11 @@ impl Workflows {
         let answers: Vec<Answer> = p
             .answers
             .iter()
-            .filter(|a| !a.answer.trim().is_empty())
             .map(|a| Answer {
                 question_id: a.question_id.clone(),
                 answer: clip(&a.answer, MAX_ANSWER_CHARS),
             })
+            .filter(|a| !a.answer.is_empty())
             .collect();
         let note = p
             .note
@@ -2439,6 +2692,7 @@ impl Workflows {
                 held: None,
                 receipt: Some(("requirements.respond", &normalized)),
                 automated_only: false,
+                assumptions: Vec::new(),
             },
         )?;
         if replayed {
@@ -2472,7 +2726,12 @@ impl Workflows {
         note: Option<String>,
         by: &str,
     ) -> Result<Value> {
-        let (answers, note, change) = parse_orc_req_answer_fields(choice, args, note);
+        let OrcAnswer {
+            answers,
+            note,
+            change,
+            assumptions,
+        } = parse_orc_req_answer_fields(choice, args, note)?;
         let (response, _) = self.requirements_answer(
             run_id,
             wait_id,
@@ -2488,6 +2747,7 @@ impl Workflows {
                 held: None,
                 receipt: None,
                 automated_only: true,
+                assumptions,
             },
         )?;
         self.kick_requirements(run_id);
@@ -2507,7 +2767,12 @@ impl Workflows {
         note: Option<String>,
         person_message_id: &str,
     ) -> Result<(Value, String)> {
-        let (answers, note, change) = parse_orc_req_answer_fields(choice, args, note);
+        let OrcAnswer {
+            answers,
+            note,
+            change,
+            assumptions,
+        } = parse_orc_req_answer_fields(choice, args, note)?;
         let (response, _, person_words) = self.requirements_answer_with_words(
             run_id,
             wait_id,
@@ -2523,6 +2788,7 @@ impl Workflows {
                 held: None,
                 receipt: None,
                 automated_only: false,
+                assumptions,
             },
         )?;
         self.kick_requirements(run_id);
@@ -2571,6 +2837,7 @@ impl Workflows {
                 note,
                 task: Value::Null,
                 draft_document: draft_document.as_deref(),
+                card_only: false,
             },
             now,
         )?;
@@ -2601,7 +2868,7 @@ impl Workflows {
     ) -> Result<(Value, bool, Option<String>)> {
         let AnswerInput {
             choice,
-            answers,
+            mut answers,
             note,
             change,
             by,
@@ -2611,6 +2878,7 @@ impl Workflows {
             held,
             receipt,
             automated_only,
+            assumptions,
         } = answer;
         let choice = choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
@@ -2669,6 +2937,51 @@ impl Workflows {
                     "Only the person can skip the requirements questions on the card.",
                 ));
             }
+            // Who gave this answer's words: the person's are theirs (on the card, or a chat
+            // message of theirs passed on with `person_message_id`); anything else is Tamma's
+            // assumption, kept with its author. An approval it may change existing behaviour
+            // for stays with the person (`approval_on_assumptions`, checked below).
+            let tamma_by = (by != crate::orc::asks::PERSON).then(|| by.to_owned());
+            if tamma_by.is_some() && !answers.is_empty() {
+                return Err(WorkflowError::invalid(NOT_THE_PERSONS_ANSWER));
+            }
+            let rounds = choice == policy::CHOICE_ANSWER || choice == "retry";
+            let author = tamma_by.as_deref().unwrap_or(crate::orc::asks::BY);
+            // An approval is the person's to give over what is written: Tamma's assumptions
+            // go in before it (with an answer or a change), never beside it.
+            if choice == policy::CHOICE_APPROVE && !assumptions.is_empty() {
+                return Err(WorkflowError::invalid(
+                    "An approval takes no assumptions: name them with an answer or a change, so the person sees them before approving.",
+                ));
+            }
+            let unknown_ask = |e: &super::assumed::Entry| match e {
+                super::assumed::Entry::Named(a) => a
+                    .ask_id
+                    .as_deref()
+                    .is_some_and(|q| !wait.questions.iter().any(|w| w.id == q)),
+                super::assumed::Entry::Unknown(_) => false,
+            };
+            if assumptions.iter().any(unknown_ask) {
+                return Err(WorkflowError::invalid(
+                    "An assumption names an ask_id that is not one of the open questions.",
+                ));
+            }
+            let assumed: Vec<super::assumed::Assumed> = assumptions
+                .into_iter()
+                .map(|e| super::assumed::Assumed::of_entry(e, author, "assumptions"))
+                .collect();
+            // Tamma's choice for a question it was asked is its answer to it, as Tamma's.
+            let tamma_answers: Vec<Answer> = assumed
+                .iter()
+                .filter(|_| rounds)
+                .filter_map(|a| {
+                    Some(Answer {
+                        question_id: a.ask_id.clone()?,
+                        answer: clip(&a.chose, MAX_ANSWER_CHARS),
+                    })
+                })
+                .collect();
+            data.assumed.extend(assumed);
             if automated_only && choice == policy::CHOICE_APPROVE {
                 match evaluate_approval_policy(tx, &row, &data, &wait)? {
                     Ok(d) if is_automated_threshold(&d) => {}
@@ -2700,7 +3013,11 @@ impl Workflows {
             {
                 crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
             }
-            if choice == policy::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
+            if choice == policy::CHOICE_ANSWER
+                && answers.is_empty()
+                && tamma_answers.is_empty()
+                && note.is_none()
+            {
                 return Err(WorkflowError::invalid("Answer at least one question."));
             }
             if choice == policy::CHOICE_CHANGE && change.is_none() {
@@ -2715,6 +3032,7 @@ impl Workflows {
                 ));
             }
             let mut person_words = None;
+            let mut person_receipt = None;
             if let Some(msg_id) = person_message_id {
                 let (intent, required_doc_sha) =
                     if row.stage == APPROVE && choice == policy::CHOICE_APPROVE {
@@ -2727,7 +3045,7 @@ impl Workflows {
                     } else {
                         (crate::orc::asks::PersonReplyIntent::Answer, None)
                     };
-                person_words = Some(crate::orc::asks::verify_and_consume_person_reply(
+                let reply = crate::orc::asks::verify_and_consume_person_reply(
                     tx,
                     crate::orc::asks::REQUIREMENTS,
                     run_id,
@@ -2737,7 +3055,33 @@ impl Workflows {
                     msg_id,
                     intent,
                     required_doc_sha.as_deref(),
-                )?);
+                )?;
+                person_receipt = Some(reply.receipt);
+                // Their exact recorded words (requirements data stays on this computer), up to
+                // what an answer keeps.
+                let words = clip(&reply.words, MAX_ANSWER_CHARS);
+                // One message is one answer: it cannot settle several questions at once.
+                if answers.len() > 1 {
+                    return Err(WorkflowError::invalid(NOT_THE_PERSONS_ANSWER));
+                }
+                // What is passed on as the person's answer must be their words: the whole
+                // option they picked or their whole message, kept as they wrote it.
+                let options = |q: &str| -> Vec<String> {
+                    wait.questions
+                        .iter()
+                        .filter(|w| w.id == q)
+                        .flat_map(|w| w.options.iter().cloned())
+                        .collect()
+                };
+                for a in &mut answers {
+                    a.answer = super::assumed::persons_answer(
+                        &words,
+                        &a.answer,
+                        &options(&a.question_id),
+                    )
+                    .ok_or_else(|| WorkflowError::invalid(NOT_THE_PERSONS_ANSWER))?;
+                }
+                person_words = Some(words);
             } else if by == crate::orc::asks::PERSON {
                 if let Some(cid) = command_id {
                     crate::orc::asks::consume_person_message_if_chat(
@@ -2752,37 +3096,148 @@ impl Workflows {
                 }
             }
             let approve_note = note.clone();
-            let count = answers.len() + usize::from(note.is_some());
-            if choice == policy::CHOICE_ANSWER
-                || (choice == "retry" && (!answers.is_empty() || note.is_some()))
-            {
+            let count = answers.len() + tamma_answers.len() + usize::from(note.is_some());
+            // The free text the Orchestrator gives (a note, a change) is its own: also when it
+            // passes on a message of the person's, unless that message says it. Then the
+            // person's text is their message's own words, and the Orchestrator's is its
+            // assumption, which keeps the approval with the person.
+            // Only the person's whole message is theirs: an excerpt can say the opposite.
+            let theirs = |t: &str| {
+                person_words
+                    .as_deref()
+                    .is_some_and(|w| super::assumed::whole_message(w, t))
+            };
+            let tammas = |t: Option<&str>| {
+                t.filter(|t| tamma_by.is_some() || (person_message_id.is_some() && !theirs(t)))
+                    .map(str::to_owned)
+            };
+            let tamma_note = tammas(note.as_deref()).filter(|_| rounds);
+            let tamma_change = tammas(change.as_deref()).is_some();
+            // Tamma answering questions of the round, whoever passes it on, is resolving the
+            // ambiguity itself: only where the person's settings let it.
+            if row.stage == ASK && (!tamma_answers.is_empty() || tamma_note.is_some()) {
+                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
+            }
+            // A message passed on is kept whole as the person's note whenever what was passed
+            // on beside it is not that whole message (an option they picked by its number,
+            // Tamma's note). It is their reply to the round only when it is the note itself,
+            // with no answers: beside answers, or Tamma's note, it informs the document and
+            // settles only the questions answered (they may have answered one of two).
+            // The round's questions: those the wait shows and those kept for its round (a reply
+            // to the round settles every kept one, `approved_requirements`), so a note settles a
+            // question only when the round has exactly one.
+            let round_prefix = format!("r{}q", row.round);
+            let mut round_questions: Vec<ReqQuestion> = wait.questions.clone();
+            for q in &data.questions {
+                if q.id.starts_with(&round_prefix) && !round_questions.iter().any(|w| w.id == q.id) {
+                    round_questions.push(q.clone());
+                }
+            }
+            let one_question = round_questions.len() == 1;
+            let several = round_questions.len() > 1;
+            let (person_note, informs_only) = match (&tamma_by, &person_words) {
+                (Some(_), _) => (None, false),
+                (None, Some(words)) => {
+                    // A reply to a round of several questions answers none of them.
+                    let reply =
+                        answers.is_empty() && one_question && note.as_deref().is_some_and(theirs);
+                    // Their message is kept whole unless what was passed on is that whole
+                    // message as their answers; passed on with only Tamma's assumptions it
+                    // informs the document as theirs, beside Tamma's choices.
+                    let kept = note.is_some()
+                        || answers.is_empty()
+                        || answers.iter().any(|a| !theirs(&a.answer));
+                    (kept.then(|| words.clone()), !reply)
+                }
+                // The person's own note (on the card, or their chat message routed here) to a
+                // round of several questions settles none of them: it informs the document,
+                // and alone it answers one only when it is the whole option of exactly that one.
+                (None, None) => match note {
+                    Some(n) if rounds && several && !answers.is_empty() => (Some(n), true),
+                    Some(n) if rounds && several => {
+                        // Each question's options the note reads as: one question (one the
+                        // wait shows) with one such option is its answer; two options alike
+                        // are no pick.
+                        let picks: Vec<(&str, Vec<&str>)> = round_questions
+                            .iter()
+                            .map(|q| {
+                                let alike: Vec<&str> = q
+                                    .options
+                                    .iter()
+                                    .filter(|o| super::assumed::picks_option(&n, o))
+                                    .map(String::as_str)
+                                    .collect();
+                                (q.id.as_str(), alike)
+                            })
+                            .filter(|(_, alike)| !alike.is_empty())
+                            .collect();
+                        match picks.as_slice() {
+                            [(question, alike)]
+                                if alike.len() == 1
+                                    && wait.questions.iter().any(|w| w.id == *question) =>
+                            {
+                                let option = alike[0];
+                                answers.push(Answer {
+                                    question_id: (*question).to_owned(),
+                                    answer: option.to_owned(),
+                                });
+                                (None, false)
+                            }
+                            _ => (Some(n), true),
+                        }
+                    }
+                    note => (note, false),
+                },
+            };
+            let mut assumed = Vec::new();
+            let tamma = |from: &str, chose: &str| super::assumed::Assumed {
+                about: String::new(),
+                chose: chose.to_owned(),
+                keeps_existing: None,
+                why: None,
+                ask_id: None,
+                changes: None,
+                by: author.to_owned(),
+                from: from.to_owned(),
+            };
+            if rounds && (!answers.is_empty() || person_note.is_some()) {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
-                    note,
+                    informs_only: informs_only && person_note.is_some(),
+                    note: person_note,
+                    by: Some(crate::orc::asks::PERSON.to_owned()),
+                    passed_on: person_words.is_some(),
                     ..AnswerRound::default()
                 });
             }
-            // When the person approves requirements that carry `## Open points` with explicit
-            // person-authored answer text (verified chat `person_words` on forwarded chat
-            // approvals, or direct card `note` when there is no forwarded chat message), record
-            // ONLY the points that text actually addresses so unanswered points stay open.
+            if let Some(n) = &tamma_note {
+                assumed.push(tamma("note", n));
+            }
+            if !tamma_answers.is_empty() || tamma_note.is_some() {
+                data.answers.push(AnswerRound {
+                    round: row.round,
+                    answers: tamma_answers,
+                    note: tamma_note,
+                    by: Some(author.to_owned()),
+                    ..AnswerRound::default()
+                });
+            }
+            // When the person approves requirements that carry `## Open points` with a note on the
+            // card that answers them, record ONLY the points that text actually addresses so
+            // unanswered points stay open.
             if row.stage == APPROVE
                 && choice == policy::CHOICE_APPROVE
                 && !automated_only
                 && crate::open_points::may_answer(by)
             {
-                let answer_text = if person_words.is_some() {
-                    person_words
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| is_substantive_open_point_answer(s))
-                } else {
-                    approve_note
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| is_substantive_open_point_answer(s))
-                };
+                // A chat approval is an exact phrase only (see `crate::orc::asks`): it answers
+                // no open point. The person's note on the card can.
+                let answer_text = approve_note
+                    .as_deref()
+                    .filter(|_| person_words.is_none())
+                    .map(str::trim)
+                    .filter(|s| is_substantive_open_point_answer(s));
                 if let (Some(work_id), Some(doc), Some(ans)) = (
                     row.work_workflow_id.as_deref(),
                     data.document.as_deref(),
@@ -2795,14 +3250,47 @@ impl Workflows {
                     }
                 }
             }
-            if choice == policy::CHOICE_CHANGE {
-                if let Some(text) = &change {
-                    let mut all = changes(tx, run_id)?;
-                    all.push(text.clone());
-                    crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+            if let Some(text) = change.as_deref().filter(|_| choice == policy::CHOICE_CHANGE) {
+                // The person's change as they wrote it: the whole message passed on, or the
+                // card's. Tamma's in its own words.
+                let text = if tamma_change {
+                    text
+                } else {
+                    person_words.as_deref().unwrap_or(text)
+                };
+                let mut all = changes(tx, run_id)?;
+                if tamma_change {
+                    // The person's message, when one was passed on, is theirs.
+                    if let Some(words) = &person_words {
+                        all.push(KeptChange::Authored {
+                            text: words.clone(),
+                            by: Some(crate::orc::asks::PERSON.to_owned()),
+                        });
+                    }
+                    all.push(KeptChange::Authored {
+                        text: text.to_owned(),
+                        by: Some(author.to_owned()),
+                    });
+                    // A change to the written requirements changes them, whether or not
+                    // its author named other assumptions.
+                    let mut e = tamma("change", text);
+                    e.keeps_existing = Some(false);
+                    assumed.push(e);
+                    data.change_by = Some(author.to_owned());
+                } else {
+                    all.push(KeptChange::Authored {
+                        text: text.to_owned(),
+                        by: Some(crate::orc::asks::PERSON.to_owned()),
+                    });
+                    data.change_by = Some(crate::orc::asks::PERSON.to_owned());
+                    // The person's own change settles what of Tamma's keeps existing
+                    // behaviour; the rest stays until they approve it.
+                    super::assumed::after_persons_change(&mut data.assumed);
                 }
-                data.change_request = change;
+                crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+                data.change_request = Some(text.to_owned());
             }
+            data.assumed.extend(assumed);
             if let Some(message_id) = held {
                 take_held(&mut data, message_id);
             }
@@ -2840,7 +3328,7 @@ impl Workflows {
             if let Some((scope, cid, digest)) = receipt_entry {
                 receipt_store(tx, scope, cid, &digest, &response)?;
             }
-            Ok((response, false, person_words))
+            Ok((response, false, person_receipt))
         })
     }
 
@@ -2857,6 +3345,7 @@ impl Workflows {
     }
 
     fn requirements_cancel_run(&self, run_id: &str, by: &str, with_reason: bool) -> Result<()> {
+        self.forget_prompt_wait(run_id);
         let now_ms = self.now_ms();
         let mut remote = None;
         let after = self.tx(|tx| {
@@ -3356,6 +3845,15 @@ impl Workflows {
                 ChatTarget::Run(route) => Plan::Run(route),
                 ChatTarget::AskWhich => Plan::Which,
             };
+            // An approval word is taken only as the person's first reply to the document, as a
+            // reply the Orchestrator passes on (`crate::orc::asks::not_first_reply`).
+            let plan = match plan {
+                Plan::Run(ChatRoute::Approve) => match not_first(tx, &row, message_id)? {
+                    Some(why) => Plan::NotTaken(why),
+                    None => plan,
+                },
+                _ => plan,
+            };
             let held = !author.person || matches!(plan, Plan::Run(ChatRoute::Ask) | Plan::Which);
             if held {
                 // Only an asked question can be ambiguous, and only the person's message is asked about.
@@ -3375,9 +3873,10 @@ impl Workflows {
             .map(|w| w.wait_id.clone())
             .unwrap_or_default();
         let mut answered = false;
-        let (reply, route_name) = if !author.person {
+        let (reply, route_name, reply_kind) = if !author.person {
             (
                 "Tamma is waiting for the person's answers in this thread, so this message was not taken as an answer.".to_owned(),
+                "refused",
                 "refused",
             )
         } else {
@@ -3394,6 +3893,7 @@ impl Workflows {
                 held: None,
                 receipt: None,
                 automated_only: false,
+                assumptions: Vec::new(),
             };
             let outcome = match plan {
                 Plan::Run(ChatRoute::Answer) => self
@@ -3429,13 +3929,31 @@ impl Workflows {
                         },
                     )
                     .map(|_| ("Tamma is changing the requirements as you asked.", "change")),
+                // A generic yes approves nothing: the person is told how to approve, and the
+                // card stays.
+                Plan::Run(ChatRoute::NotExact) => Ok((
+                    if crate::orc::asks::reads_arabic(text) {
+                        NOT_EXACT_IN_THREAD_AR
+                    } else {
+                        NOT_EXACT_IN_THREAD
+                    },
+                    "not_exact",
+                )),
+                Plan::NotTaken(why) => Ok((why.reply(text), why.code())),
                 Plan::Which => Ok((ROUTE_QUESTION_TAMMA, "ask")),
                 Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };
             // An answer that can no longer be applied (the run moved meanwhile) is held too.
-            let (reply, name) = outcome.unwrap_or((ROUTE_QUESTION, "ask"));
-            answered = name != "ask";
-            (reply.to_owned(), name)
+            // Its card is no "how to answer" reply: the person's words were a real answer.
+            let (reply, name, kind) = match outcome {
+                Ok((reply, name)) => (reply, name, name),
+                Err(_) => (ROUTE_QUESTION, "ask", "ask_after_failed_answer"),
+            };
+            answered = !matches!(
+                name,
+                "ask" | "not_exact" | "not_first" | "not_shown" | "not_taken"
+            );
+            (reply.to_owned(), name, kind)
         };
         let now = self.now();
         let response = self.tx(|tx| {
@@ -3467,7 +3985,11 @@ impl Workflows {
                     direction: "outbound",
                     project_id: project,
                     kind,
-                    body: json!({"text": reply, "run_id": row.run_id, "message_id": message_id}),
+                    // `reply_kind` names the reply: only how to answer the approval
+                    // (`not_exact`) and the card asking where a held message goes (`ask`) leave
+                    // the person's next message their first reply (`asks::not_first_reply`).
+                    body: json!({"text": reply, "run_id": row.run_id, "message_id": message_id,
+                        "reply_kind": reply_kind}),
                     correlation_id: command_id,
                     causation_id: Some(message_id),
                 },
@@ -3525,7 +4047,7 @@ impl Workflows {
         }
         // The held message stays held until it is applied (an answer consumes it in the same
         // transaction; a new request is dropped once its Tamma turn ran).
-        let (row, text) = self.read(|c| {
+        let (row, text, person) = self.read(|c| {
             let row = store::load(c, &p.run_id)?;
             let data = store::data(c, &p.run_id)?;
             let message = match &data.held_message {
@@ -3535,9 +4057,18 @@ impl Workflows {
                 _ => None,
             }
             .ok_or_else(held_gone)?;
-            Ok((row, message["text"].as_str().unwrap_or_default().to_owned()))
+            Ok((
+                row,
+                message["text"].as_str().unwrap_or_default().to_owned(),
+                message["person"] == true,
+            ))
         })?;
         match p.route.as_str() {
+            // Only the person's own message answers their questions or changes their
+            // requirements, at a wait or while the run works.
+            "answer" if !person => {
+                return Err(WorkflowError::invalid(HELD_NOT_THE_PERSONS));
+            }
             "answer" => self.route_held_answer(&row, &p.message_id, &text, principal)?,
             "dismiss" => self.requirements_drop_held(&row.run_id, &p.message_id, "dismiss")?,
             _ => {}
@@ -3585,6 +4116,7 @@ impl Workflows {
                         held: Some(message_id),
                         receipt: None,
                         automated_only: false,
+                        assumptions: Vec::new(),
                     },
                 );
                 match answered {
@@ -3645,7 +4177,11 @@ impl Workflows {
                     answers: Vec::new(),
                     note: Some(clipped.clone()),
                     busy: true,
+                    informs_only: false,
                     unwritten,
+                    // The person's own held message: `requirements_route` refuses an agent.
+                    by: Some(crate::orc::asks::PERSON.to_owned()),
+                    ..AnswerRound::default()
                 });
                 row.updated_at_ms = now_ms;
                 store::save(tx, &row)?;
@@ -4059,5 +4595,51 @@ struct TurnTemp {
 impl Drop for TurnTemp {
     fn drop(&mut self) {
         crate::evidence::remove_run_temp_dir(&self.dir, &self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #1109 re-review, blocker 2: the codes a write was sent back for since its last document.
+    /// A retry record saved before `codes` was kept still names its one code.
+    #[test]
+    fn a_retry_record_names_every_code_and_an_older_one_its_last() {
+        assert_eq!(
+            sent_back_codes(&json!({"note": "n", "code": "linked_open_points"})),
+            ["linked_open_points"]
+        );
+        assert!(sent_back_codes(&json!({"note": "n", "code": null})).is_empty());
+        assert_eq!(
+            sent_back_codes(&json!({"note": "n", "code": "asked_items",
+                "codes": ["deferred_assumptions", "asked_items"]})),
+            ["deferred_assumptions", "asked_items"]
+        );
+    }
+
+    #[test]
+    fn the_persons_note_and_tammas_in_one_round_have_their_own_ids() {
+        let note = |by: Option<&str>, busy: bool| AnswerRound {
+            round: 1,
+            note: Some("A note.".into()),
+            busy,
+            by: by.map(str::to_owned),
+            ..AnswerRound::default()
+        };
+        let theirs = note_id("run-1", &note(Some("person"), false), 0);
+        let tammas = note_id("run-1", &note(Some("orchestrator"), false), 1);
+        assert_eq!(theirs, "run-1:r1:note");
+        assert_eq!(tammas, "run-1:r1:tamma-note");
+        assert_ne!(theirs, tammas);
+        assert_eq!(
+            note_id("run-1", &note(Some("person"), true), 2),
+            "run-1:r1:note2"
+        );
+        // A round kept before rounds named their author is not taken as the person's.
+        assert_eq!(
+            note_id("run-1", &note(None, false), 3),
+            "run-1:r1:tamma-note"
+        );
     }
 }

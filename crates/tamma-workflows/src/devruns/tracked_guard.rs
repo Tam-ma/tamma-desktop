@@ -137,6 +137,9 @@ pub(crate) enum TrackedGuardError {
 /// Result of passing the cheap filter + per-test citation gate for tracked test/helper edits.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValidatedTrackedEdits {
+    /// The run's base commit these edits were told against: base verification runs on it and
+    /// a refused edit is restored from it.
+    pub base: String,
     pub changed_files: Vec<String>,
     /// Pre-existing tests that were altered (not pure additive strengthening) and MUST fail
     /// when run against the `base` implementation.
@@ -322,11 +325,28 @@ pub(crate) fn snapshot_baseline_files(
     root: &Path,
     paths: &[String],
 ) -> (Vec<(String, Option<String>)>, bool) {
+    let (out, unreadable) = snapshot_baseline_files_listing(git, root, paths);
+    (out, !unreadable.is_empty())
+}
+
+/// [`snapshot_baseline_files`], with the paths that could not be kept in place of the flag. A
+/// path under something that is not a folder (a tracked folder the person replaced with a file
+/// or a symbolic link) is missing, not unreadable: nothing can be there, and nothing is ever read
+/// or written through it ([`trusted::contained_file`] refuses it).
+pub(crate) fn snapshot_baseline_files_listing(
+    git: &tamma_git::Git,
+    root: &Path,
+    paths: &[String],
+) -> (Vec<(String, Option<String>)>, Vec<String>) {
     let mut out = Vec::with_capacity(paths.len());
-    let mut incomplete = false;
+    let mut unreadable = Vec::new();
     for path in paths {
         let Some(full) = trusted::contained_file(root, path) else {
-            incomplete = true;
+            if trusted::under_a_non_folder(root, path) {
+                out.push((path.clone(), None));
+            } else {
+                unreadable.push(path.clone());
+            }
             continue;
         };
         match std::fs::symlink_metadata(&full) {
@@ -341,7 +361,7 @@ pub(crate) fn snapshot_baseline_files(
                     ));
                 }
                 Err(_) => {
-                    incomplete = true;
+                    unreadable.push(path.clone());
                 }
             },
             Ok(meta) if meta.is_file() => {
@@ -355,13 +375,13 @@ pub(crate) fn snapshot_baseline_files(
                     Some(o) => {
                         let oid = String::from_utf8_lossy(&o.stdout).trim().to_owned();
                         if oid.is_empty() {
-                            incomplete = true;
+                            unreadable.push(path.clone());
                         } else {
                             out.push((path.clone(), Some(oid)));
                         }
                     }
                     None => {
-                        incomplete = true;
+                        unreadable.push(path.clone());
                     }
                 }
             }
@@ -370,11 +390,11 @@ pub(crate) fn snapshot_baseline_files(
                 out.push((path.clone(), None));
             }
             Err(_) => {
-                incomplete = true;
+                unreadable.push(path.clone());
             }
         }
     }
-    (out, incomplete)
+    (out, unreadable)
 }
 
 /// Reads the baseline entry for `path`, preferring the pre-run working-tree snapshot (`snapshot`)
@@ -498,6 +518,21 @@ pub(crate) fn restore_paths_from_baseline(
                     continue;
                 };
                 if !trusted::is_symlink(&target) && std::fs::write(&target, &bytes).is_ok() {
+                    // A deleted test script is made again without its execute bit.
+                    #[cfg(unix)]
+                    if base_tree
+                        .get(path)
+                        .is_some_and(|(mode, _)| mode == "100755")
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(meta) = std::fs::metadata(&target) {
+                            let mode = meta.permissions().mode() | 0o111;
+                            let _ = std::fs::set_permissions(
+                                &target,
+                                std::fs::Permissions::from_mode(mode),
+                            );
+                        }
+                    }
                     restored.push(path.clone());
                 }
             }
@@ -1920,8 +1955,11 @@ fn replace_exact_block(haystack: &str, base_block: &str, now_block: &str) -> Opt
 }
 
 /// Finds all base-tracked test files or tracked test helpers whose pre-existing tests, shared
-/// scaffolding, or helper code differ from the pre-run baseline (`snapshot`, falling back to
-/// `base` only when `!snapshot_incomplete`), using ONE batched `git cat-file --batch` call.
+/// scaffolding, or helper code differ from the pre-run baseline (`snapshot`, else `base`), using
+/// ONE batched `git cat-file --batch` call. With `snapshot_incomplete`, a file the snapshot does
+/// not hold may have been changed before the run: one that is as at `base` is unchanged either
+/// way, and one that differs is an `Err` (its state before the run cannot be told), never
+/// skipped.
 /// Symlinks whose target is unchanged are preserved without false diffs; symlinks overwritten
 /// with regular files or changed targets ARE reported so they can be restored as symlinks.
 pub(crate) fn find_base_tracked_edits(
@@ -1948,6 +1986,8 @@ pub(crate) fn find_base_tracked_edits(
     let mut specs = Vec::new();
     let mut expected_file_blobs: BTreeSet<String> = BTreeSet::new();
     let mut symlink_baselines: BTreeMap<String, String> = BTreeMap::new();
+    // Compared with `base` though the incomplete snapshot may have missed them.
+    let mut unknown_before: BTreeSet<&str> = BTreeSet::new();
     for path in tracked_paths {
         if let Some(snap_val) = snap_map.get(path.as_str()) {
             match snap_val {
@@ -1961,7 +2001,10 @@ pub(crate) fn find_base_tracked_edits(
                 }
                 None => {}
             }
-        } else if !snapshot_incomplete {
+        } else {
+            if snapshot_incomplete {
+                unknown_before.insert(path.as_str());
+            }
             if let Some((mode, oid)) = base_tree.get(path) {
                 if mode == "120000" {
                     specs.push((format!("__sym__:{path}"), oid.clone()));
@@ -2013,6 +2056,100 @@ pub(crate) fn find_base_tracked_edits(
             .filter(|full| !trusted::is_symlink(full))
             .and_then(|full| std::fs::read(&full).ok());
         let diff = diff_tracked_file_against_base(path, base_bytes, now_bytes.as_deref());
+        if diff.is_existing_modified() {
+            edits.push(diff);
+        }
+    }
+    if let Some(e) = edits
+        .iter()
+        .find(|e| unknown_before.contains(e.path.as_str()))
+    {
+        return Err(format!(
+            "the record of the files before the run is incomplete, so Tamma cannot tell whether `{}` was changed before the run",
+            e.path
+        ));
+    }
+    Ok(edits)
+}
+
+/// [`find_base_tracked_edits`] for a Git tree instead of the files on disk: what a commit of
+/// `tree` records of `tracked_paths`. The two can differ: a file taken out of the index and
+/// ignored is still on disk and is missing from the commit.
+pub(crate) fn find_base_tracked_edits_in_tree(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    snapshot: &[(String, Option<String>)],
+    tree: &str,
+    tracked_paths: &[String],
+) -> std::result::Result<Vec<TrackedFileChange>, String> {
+    if tracked_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base_tree = ls_tree_base_entries(git, root, base)?;
+    let now_tree = ls_tree_base_entries(git, root, tree)?;
+    // `(path, base blob, blob in `tree`)` of each file whose content differs.
+    let mut differ: Vec<(&String, String, Option<String>)> = Vec::new();
+    let mut edits = Vec::new();
+    for path in tracked_paths {
+        let (link, blob) = match snapshot.iter().find(|(p, _)| p == path) {
+            Some((_, None)) => continue,
+            // The snapshot's links are compared on disk; their text is no blob.
+            Some((_, Some(s))) if s.starts_with(SYMLINK_SNAPSHOT_PREFIX) => continue,
+            Some((_, Some(oid))) => (false, oid.clone()),
+            None => match base_tree.get(path) {
+                Some((mode, oid)) => (mode == "120000", oid.clone()),
+                None => continue,
+            },
+        };
+        match now_tree.get(path) {
+            Some((mode, oid)) if (mode == "120000") == link => {
+                if *oid == blob {
+                    continue;
+                }
+                if !link {
+                    differ.push((path, blob, Some(oid.clone())));
+                    continue;
+                }
+            }
+            None if !link => {
+                differ.push((path, blob, None));
+                continue;
+            }
+            _ => {}
+        }
+        // A link changed, appeared or went: no text to compare.
+        edits.push(TrackedFileChange {
+            path: path.clone(),
+            base_text: String::new(),
+            now_text: now_tree.contains_key(path).then(String::new),
+            removed_tests: Vec::new(),
+            changed_tests: Vec::new(),
+            shared_changed: true,
+            base_shared: String::new(),
+            now_shared: String::new(),
+            is_helper_or_unparsed: true,
+        });
+    }
+    let mut specs = Vec::new();
+    for (path, base_blob, now_blob) in &differ {
+        specs.push((format!("base:{path}"), base_blob.clone()));
+        if let Some(oid) = now_blob {
+            specs.push((format!("now:{path}"), oid.clone()));
+        }
+    }
+    let blobs = git_batch_read_blobs(git, root, &specs)?;
+    for (path, _, now_blob) in differ {
+        let Some(base_bytes) = blobs.get(&format!("base:{path}")) else {
+            return Err(format!(
+                "baseline blob for tracked test/helper `{path}` could not be read from git"
+            ));
+        };
+        let now_bytes = blobs.get(&format!("now:{path}"));
+        if now_blob.is_some() && now_bytes.is_none() {
+            return Err(format!("the commit's blob of `{path}` could not be read"));
+        }
+        let diff = diff_tracked_file_against_base(path, base_bytes, now_bytes.map(Vec::as_slice));
         if diff.is_existing_modified() {
             edits.push(diff);
         }
@@ -3349,7 +3486,7 @@ pub(crate) fn validate_assertion_decisions(
 }
 
 /// Validates ALL edits to pre-existing tracked tests and tracked test helpers against the pre-run
-/// baseline (`facts.base_tracked_snapshot`, falling back to `base_oid`).
+/// baseline (`facts.base_tracked_snapshot`, falling back to `base`, the run's base commit).
 ///
 /// Returns `Ok(ValidatedTrackedEdits)` when cheap filter + citation pass (with
 /// `needs_base_verification()` set whenever any altered test/helper must be proven to fail on
@@ -3360,11 +3497,11 @@ pub(crate) fn validate_assertion_decisions(
 pub(crate) fn validate_tracked_test_changes(
     git: Option<&tamma_git::Git>,
     root: &Path,
+    base: &str,
     facts: &Facts,
     reason: Option<&str>,
     requirements_corpus: &str,
 ) -> std::result::Result<ValidatedTrackedEdits, TrackedGuardError> {
-    let base = facts.base_oid.as_deref().unwrap_or("HEAD");
     let tracked_paths: Vec<String> = if !facts.tracked_test_files.is_empty() {
         facts.tracked_test_files.clone()
     } else {
@@ -3379,7 +3516,10 @@ pub(crate) fn validate_tracked_test_changes(
         .0
     };
     if tracked_paths.is_empty() {
-        return Ok(ValidatedTrackedEdits::default());
+        return Ok(ValidatedTrackedEdits {
+            base: base.to_owned(),
+            ..ValidatedTrackedEdits::default()
+        });
     }
 
     let edits = find_base_tracked_edits(
@@ -3392,7 +3532,10 @@ pub(crate) fn validate_tracked_test_changes(
     )
     .map_err(TrackedGuardError::Unavailable)?;
     if edits.is_empty() {
-        return Ok(ValidatedTrackedEdits::default());
+        return Ok(ValidatedTrackedEdits {
+            base: base.to_owned(),
+            ..ValidatedTrackedEdits::default()
+        });
     }
 
     let changed_files: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
@@ -3416,6 +3559,7 @@ pub(crate) fn validate_tracked_test_changes(
     });
     if all_pure_strengthening && reason.map(str::trim).is_some_and(|r| !r.is_empty()) {
         return Ok(ValidatedTrackedEdits {
+            base: base.to_owned(),
             changed_files,
             altered_tests_needing_base_fail: Vec::new(),
             helper_or_shared_needs_base_fail: false,
@@ -3537,6 +3681,7 @@ pub(crate) fn validate_tracked_test_changes(
     }
 
     Ok(ValidatedTrackedEdits {
+        base: base.to_owned(),
         changed_files,
         altered_tests_needing_base_fail,
         helper_or_shared_needs_base_fail,

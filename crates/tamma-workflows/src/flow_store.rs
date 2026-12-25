@@ -241,6 +241,9 @@ pub struct LoadedPrompts {
     pub listed: usize,
     /// The keys of those this app refused ([`Chosen::refused_prompts`] says why).
     pub refused: BTreeSet<String>,
+    /// No prompt store answers on this computer (none is set up, or nothing checks it): what is
+    /// here is all there will be, so a stage waits for nothing.
+    pub store_off: bool,
 }
 
 impl LoadedPrompts {
@@ -268,60 +271,6 @@ impl LoadedPrompts {
     }
 }
 
-#[cfg(test)]
-mod loaded_prompts_tests {
-    use super::*;
-
-    fn prompt(key: &str, raw: &str) -> StoredPrompt {
-        let (role, action) = key.split_once('/').unwrap();
-        StoredPrompt {
-            key: key.into(),
-            role: role.into(),
-            action: action.into(),
-            sha256: hex_sha256(raw.as_bytes()),
-            version: Some(1),
-            variables: Vec::new(),
-            raw: raw.into(),
-        }
-    }
-
-    #[test]
-    fn a_prompt_still_downloading_keeps_its_earlier_verified_copy() {
-        let previous = LoadedPrompts {
-            prompts: BTreeMap::from([
-                (
-                    "tester/write-tests".into(),
-                    prompt("tester/write-tests", "old tests"),
-                ),
-                (
-                    "planner/plan-work".into(),
-                    prompt("planner/plan-work", "old plan"),
-                ),
-                ("dropped/action".into(), prompt("dropped/action", "gone")),
-            ]),
-            seq: Some(1),
-            ..LoadedPrompts::default()
-        };
-        let next = LoadedPrompts {
-            prompts: BTreeMap::from([(
-                "planner/plan-work".into(),
-                prompt("planner/plan-work", "new plan"),
-            )]),
-            downloading: BTreeSet::from(["tester/write-tests".to_owned()]),
-            seq: Some(2),
-            ..LoadedPrompts::default()
-        }
-        .keeping_from(&previous);
-        // The changed prompt not downloaded yet answers with its earlier copy.
-        assert_eq!(next.prompts["tester/write-tests"].raw, "old tests");
-        // A prompt already downloaded is the new one; one the new index dropped is gone.
-        assert_eq!(next.prompts["planner/plan-work"].raw, "new plan");
-        assert!(!next.prompts.contains_key("dropped/action"));
-        assert!(next.downloading.contains("tester/write-tests"));
-        assert_eq!(next.seq, Some(2));
-    }
-}
-
 /// A prompt file the chosen set lacks and needs to download.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WantedPrompt {
@@ -339,6 +288,13 @@ struct Index {
     seq: u64,
     payload_sha256: String,
     flows: BTreeMap<String, Option<Entry>>,
+    /// The flows the store switched off (`enabled` exactly JSON `false`), read before anything
+    /// else in their entry: off stays off however broken the rest of the entry is. No new run
+    /// starts; a usable version is still chosen and kept, so runs already going finish.
+    off: BTreeSet<String>,
+    /// The flows whose `enabled` is there but not a JSON boolean: the switch cannot be read.
+    /// Their entry is broken ([`entry`]); coding and debug are held as off on it.
+    unreadable: BTreeSet<String>,
     prompts: BTreeMap<String, ListedPrompt>,
     refused_prompts: Vec<RefusedPrompt>,
 }
@@ -378,6 +334,8 @@ pub struct Skipped {
     pub version: FlowVersion,
     pub sha256: String,
     pub reason: String,
+    /// Its `min_desktop` names a newer Tamma: the version is not meant for this app.
+    pub for_newer_app: bool,
 }
 
 /// What the saved index and files give now.
@@ -597,6 +555,8 @@ impl FlowStore {
             return out;
         };
         out.prompts.seq = Some(index.seq);
+        out.loaded.turned_off = index.off.clone();
+        out.loaded.switch_unreadable = index.unreadable.clone();
         out.prompts.listed = index.prompts.len() + index.refused_prompts.len();
         out.prompts.refused = index
             .refused_prompts
@@ -701,11 +661,16 @@ impl FlowStore {
                 },
                 None => continue,
             };
+            let for_newer_app = matches!(
+                listed.min_desktop,
+                Some(MinDesktop::Version(min_ver)) if min_ver > self.app_version
+            );
             out.skipped.push(Skipped {
                 id: id.to_owned(),
                 version: *version,
                 sha256: listed.sha256.clone(),
                 reason,
+                for_newer_app,
             });
         }
 
@@ -717,11 +682,13 @@ impl FlowStore {
             }
             match try_version(*version, listed, out) {
                 TryResult::Done => return,
+                // Only versions without `min_desktop` come here.
                 TryResult::Skip(reason) => out.skipped.push(Skipped {
                     id: id.to_owned(),
                     version: *version,
                     sha256: listed.sha256.clone(),
                     reason,
+                    for_newer_app: false,
                 }),
             }
         }
@@ -871,6 +838,16 @@ impl FlowStore {
                 .iter()
                 .map(|(id, e)| (id.clone(), entry(id, e)))
                 .collect(),
+            off: flows
+                .iter()
+                .filter(|(_, e)| e.get("enabled") == Some(&Value::Bool(false)))
+                .map(|(id, _)| id.clone())
+                .collect(),
+            unreadable: flows
+                .iter()
+                .filter(|(_, e)| !matches!(e.get("enabled"), None | Some(Value::Bool(_))))
+                .map(|(id, _)| id.clone())
+                .collect(),
             prompts,
             refused_prompts,
         })
@@ -887,8 +864,8 @@ pub enum Notice {
 }
 
 impl Notice {
-    /// The mailbox kind of the message.
-    fn kind(self) -> &'static str {
+    /// The mailbox kind of the message, also its code.
+    pub fn kind(self) -> &'static str {
         match self {
             Notice::Missing => "flows.missing",
             Notice::Unusable => "flows.unusable",
@@ -1027,6 +1004,12 @@ fn entry(id: &str, e: &Value) -> Option<Entry> {
         );
     }
     let active = version(e["active"].as_str()?)?;
+    // `enabled` is a JSON boolean (read into `Index::off`); one not written counts as on.
+    // Anything else, such as the string "false", is not the contract's: the entry is broken,
+    // and its switch unreadable (`Index::unreadable`), not turned off.
+    if !matches!(e.get("enabled"), None | Some(Value::Bool(_))) {
+        return None;
+    }
     versions
         .contains_key(&active)
         .then_some(Entry { active, versions })
@@ -1163,4 +1146,58 @@ fn is_real_dir(entry: &std::fs::DirEntry) -> bool {
 
 fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
     std::fs::read_dir(dir).into_iter().flatten().flatten()
+}
+
+#[cfg(test)]
+mod loaded_prompts_tests {
+    use super::*;
+
+    fn prompt(key: &str, raw: &str) -> StoredPrompt {
+        let (role, action) = key.split_once('/').unwrap();
+        StoredPrompt {
+            key: key.into(),
+            role: role.into(),
+            action: action.into(),
+            sha256: hex_sha256(raw.as_bytes()),
+            version: Some(1),
+            variables: Vec::new(),
+            raw: raw.into(),
+        }
+    }
+
+    #[test]
+    fn a_prompt_still_downloading_keeps_its_earlier_verified_copy() {
+        let previous = LoadedPrompts {
+            prompts: BTreeMap::from([
+                (
+                    "tester/write-tests".into(),
+                    prompt("tester/write-tests", "old tests"),
+                ),
+                (
+                    "planner/plan-work".into(),
+                    prompt("planner/plan-work", "old plan"),
+                ),
+                ("dropped/action".into(), prompt("dropped/action", "gone")),
+            ]),
+            seq: Some(1),
+            ..LoadedPrompts::default()
+        };
+        let next = LoadedPrompts {
+            prompts: BTreeMap::from([(
+                "planner/plan-work".into(),
+                prompt("planner/plan-work", "new plan"),
+            )]),
+            downloading: BTreeSet::from(["tester/write-tests".to_owned()]),
+            seq: Some(2),
+            ..LoadedPrompts::default()
+        }
+        .keeping_from(&previous);
+        // The changed prompt not downloaded yet answers with its earlier copy.
+        assert_eq!(next.prompts["tester/write-tests"].raw, "old tests");
+        // A prompt already downloaded is the new one; one the new index dropped is gone.
+        assert_eq!(next.prompts["planner/plan-work"].raw, "new plan");
+        assert!(!next.prompts.contains_key("dropped/action"));
+        assert!(next.downloading.contains("tester/write-tests"));
+        assert_eq!(next.seq, Some(2));
+    }
 }

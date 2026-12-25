@@ -1164,7 +1164,7 @@ const JEV_DECIDE: &str = "jev.decide";
 /// Tamma asks the person a question in chat. The question is stored with `asks: true`, so the
 /// person's next chat message goes back to Tamma even while a requirements run is open.
 const CHAT_ASK: &str = "chat.ask";
-const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (readable Markdown, as the person should read it; use short headings or bullets when asking more than one point); optional options (array of 2-6 concise suggested answer strings for a single question); optional questions (array of {id?, text, options?} when asking multiple structured questions, each with 2-6 concise suggested answers). Always provide realistic suggested answers whenever choices exist—the person also gets an open-text box. Tamma renders this as an interactive question card in chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer.";
+const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (readable Markdown, as the person should read it; use short headings or bullets when asking more than one point); optional options (array of 2-6 concise suggested answer strings for a single question); optional questions (array of {id?, text, options?} when asking multiple structured questions, each with 2-6 concise suggested answers). Always provide realistic suggested answers whenever choices exist—the person also gets an open-text box. Tamma renders this as an interactive question card in chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer. When the question is one a run holds for you (a run.asks wake-up), also pass its workflow_id and wait_id: only then can their reply be passed on to that run with workflow.answer (person_message_id).";
 /// Longest question `chat.ask` posts (characters).
 const MAX_QUESTION_CHARS: usize = 2_000;
 /// Maximum suggested options on a `chat.ask` card or structured question.
@@ -2918,24 +2918,106 @@ impl Workflows {
                 json!({"tool": CHAT_ASK, "status": "failed", "reason": "chat.ask needs a question."}),
             );
         }
-        let mut body = json!({"text": question, "asks": true});
-        let mut payload = json!({
-            "projectId": project,
-            "text": question,
-            "author": "orc",
-            "failure": Value::Null,
-            "inReplyTo": message_id,
-            "asks": true,
-        });
-        if !options.is_empty() {
-            body["options"] = json!(options);
-            payload["options"] = json!(options);
-        }
-        if !questions.is_empty() {
-            body["questions"] = json!(questions);
-            payload["questions"] = json!(questions);
-        }
+        // A held wait the question puts to the person, named by its run and wait.
+        let wait = match (
+            call.args["workflow_id"].as_str().map(str::trim),
+            call.args["wait_id"].as_str().map(str::trim),
+        ) {
+            (None, None) => None,
+            (Some(w), Some(i)) if !w.is_empty() && !i.is_empty() => Some((w, i)),
+            _ => {
+                return Ok(json!({"tool": CHAT_ASK, "status": "failed",
+                    "reason": "Name both workflow_id and wait_id of the question a run holds for you, or neither."}))
+            }
+        };
         let id = self.tx(|tx| {
+            let held = match wait {
+                // On a wake-up that holds a question for the Orchestrator, a question naming
+                // no wait would ask the person the same thing again without its card (bench
+                // run s1).
+                None if asks::wake_holds_ask(tx, message_id)? => return Ok(Err(
+                    "This wake-up holds a question for you: name the wait (workflow_id and wait_id from the wake-up) to ask the person, or give the card with workflow.ask_person.",
+                )),
+                None => None,
+                Some((workflow_id, wait_id)) => match asks::held_for_ask(tx, project, workflow_id, wait_id)? {
+                    asks::ForAsk::NotHeld => return Ok(Err(
+                        "No run holds that question for you (workflow_id and wait_id). Ask without them, or name the wait from the wake-up.",
+                    )),
+                    asks::ForAsk::Replied => return Ok(Err(
+                        "The person already replied to this question in chat. Do not ask it again: pass their reply on with workflow.answer (person_message_id) when it answers it, or give them the card with workflow.ask_person.",
+                    )),
+                    asks::ForAsk::AlreadyAsked => return Ok(Err(
+                        "This question is already with the person in chat. Do not ask it again: wait for their reply, or give them the card with workflow.ask_person.",
+                    )),
+                    asks::ForAsk::CardOnly => return Ok(Err(
+                        "This is an issue filing: the person decides it on its card, never in chat. Give it to them with workflow.ask_person.",
+                    )),
+                    asks::ForAsk::Held(held) => Some(held),
+                },
+            };
+            // An approval always shows how to approve and where to read it, and its approving
+            // suggestion is the exact word: picking it approves.
+            let (mut question, mut questions, mut options) = (question, questions, options);
+            // The approval's own question: the one with a suggestion that starts with an
+            // approval word ("Approve as described"), or the last when none has one. It
+            // carries the word and the approval line; other questions keep theirs.
+            let approval_at = questions
+                .iter()
+                .position(|q| {
+                    q["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .any(asks::starts_with_approval_word)
+                })
+                .or(questions.len().checked_sub(1));
+            if let Some(word) = held.as_ref().and_then(|h| h.approving_option(&question)) {
+                // The approval question (or the question itself when there are no structured
+                // questions) suggests the word, never something that reads as a yes without
+                // being it ("Approve as described", "Looks good", «نعم، موافق»).
+                let approving = |list: &mut Vec<String>| {
+                    list.retain(|o| !asks::near_approval(o));
+                    list.insert(0, word.to_owned());
+                };
+                match approval_at.and_then(|i| questions.get_mut(i)) {
+                    None => approving(&mut options),
+                    Some(q) => {
+                        let mut list: Vec<String> = q["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|o| o.as_str().map(str::to_owned))
+                            .collect();
+                        approving(&mut list);
+                        q["options"] = json!(list);
+                    }
+                }
+            }
+            if let Some(line) = held.as_ref().and_then(|h| h.approval_line(&question)) {
+                question.push_str(&line);
+                if let Some(q) = approval_at.and_then(|i| questions.get_mut(i)) {
+                    let text = format!("{}{line}", q["text"].as_str().unwrap_or_default());
+                    q["text"] = json!(text);
+                }
+            }
+            let mut body = json!({"text": question, "asks": true});
+            let mut payload = json!({
+                "projectId": project,
+                "text": question,
+                "author": "orc",
+                "failure": Value::Null,
+                "inReplyTo": message_id,
+                "asks": true,
+            });
+            if !options.is_empty() {
+                body["options"] = json!(options);
+                payload["options"] = json!(options);
+            }
+            if !questions.is_empty() {
+                body["questions"] = json!(questions);
+                payload["questions"] = json!(questions);
+            }
             let id = record_message(
                 tx,
                 &OrcMessage {
@@ -2954,8 +3036,17 @@ impl Workflows {
                 .tag("projectId", project)
                 .tag("orcId", orc_id)
                 .emit(tx)?;
-            Ok(id)
+            if let Some(held) = &held {
+                held.record_shown(tx, &id)?;
+            }
+            Ok(Ok(id))
         })?;
+        let id = match id {
+            Ok(id) => id,
+            Err(reason) => {
+                return Ok(json!({"tool": CHAT_ASK, "status": "failed", "reason": reason}));
+            }
+        };
         Ok(
             json!({"tool": CHAT_ASK, "status": "completed", "result": {"asked": true, "message_id": id}}),
         )
@@ -3346,7 +3437,17 @@ impl Workflows {
                 .and_then(|()| self.workflow_cancel(args, &principal)),
             "workflow.ask_person" => self
                 .own_row("workflows", "workflow_id", &args, project)
-                .and_then(|()| self.workflow_ask_person(&args)),
+                .and_then(|()| {
+                    let id = args["workflow_id"].as_str().unwrap_or_default();
+                    // A question asked in chat in this turn waits for the person's reply there:
+                    // the same turn does not also give them its card.
+                    if self.read(|c| asks::asked_in_chat_this_turn(c, id, &chat.message_id))? {
+                        return Err(WorkflowError::invalid(
+                            "You asked the person this in chat in this turn: wait for their reply. Give them the card in a later turn, if they need it.",
+                        ));
+                    }
+                    self.workflow_ask_person(&args)
+                }),
             "workflow.answer" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_answer(&args, &principal, written)),
@@ -4568,6 +4669,9 @@ impl Workflows {
                 if !over {
                     *used += 1;
                 }
+                // A wait note or card this call shows belongs to this turn: only this turn's own
+                // closing words may follow it before the person's reply (asks::not_first_reply).
+                let before_call = self.read(asks::last_seq)?;
                 let r = if over {
                     json!({"tool":call.tool,"status":"denied","reason":format!("This reply reached its limit for {what}, so this call did not run. Say so in your answer.")})
                 } else if t_wake.must_ask
@@ -4622,6 +4726,14 @@ impl Workflows {
                         root.as_ref(),
                     )
                 };
+                // Only the workflow the call named, or the one it started (a tool result carries
+                // it under `result`), is its own.
+                let called_on = call.args["workflow_id"]
+                    .as_str()
+                    .or_else(|| r["result"]["workflow_id"].as_str());
+                self.tx(|tx| {
+                    asks::stamp_showings(tx, before_call, &message_id, &project, called_on)
+                })?;
                 req.prompt.push_str(&format!(
                     "Tool request: {}\nResult: {}\n",
                     serde_json::to_string(call)?,

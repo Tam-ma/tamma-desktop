@@ -38,6 +38,7 @@ pub mod parent_watch;
 mod provider_health;
 pub mod run_timing;
 mod storage;
+pub mod store_smoke;
 pub mod telemetry;
 pub mod tool_path;
 #[cfg(windows)]

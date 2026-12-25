@@ -659,10 +659,16 @@ fn a_merge_never_stashes_for_the_repositorys_settings() {
     commit("later.txt");
     git(&fx.repo, &["push", "-q", "origin", "main"]);
     std::fs::write(wt.join("a.txt"), "edited\n").unwrap();
-    refused(fx.ws.sync_branch(&rec.worktree_id).unwrap_err());
+    refused(
+        fx.ws
+            .sync_branch(&rec.worktree_id, tamma_git::LandsOn::LocalBranch)
+            .unwrap_err(),
+    );
     armed.assert_never_ran("sync_branch over edits", wt);
     git(wt, &["checkout", "-q", "a.txt"]);
-    fx.ws.sync_branch(&rec.worktree_id).unwrap();
+    fx.ws
+        .sync_branch(&rec.worktree_id, tamma_git::LandsOn::LocalBranch)
+        .unwrap();
     armed.assert_never_ran("sync_branch", wt);
     assert!(wt.join("later.txt").exists());
 }
@@ -732,7 +738,9 @@ fn a_merge_over_edits_is_refused_only_for_a_nested_repositorys_programs() {
     std::fs::write(fx.repo.join("four"), "i\n").unwrap();
     git(&fx.repo, &["add", "four"]);
     git(&fx.repo, &["commit", "-q", "-m", "four"]);
-    fx.ws.sync_branch(&behind.worktree_id).unwrap();
+    fx.ws
+        .sync_branch(&behind.worktree_id, tamma_git::LandsOn::LocalBranch)
+        .unwrap();
     armed.assert_never_ran("sync_branch over edits", &behind.worktree_path);
     assert!(behind.worktree_path.join("four").exists());
 }

@@ -79,7 +79,38 @@ pub(super) fn reply(output: String) -> TurnOutcome {
     }
 }
 
+/// A forge that only says where the work lands. `real` is the one the app uses, for a test that
+/// lands it.
+#[derive(Debug)]
+pub(super) struct LandingForge {
+    pub(super) remote: std::sync::atomic::AtomicBool,
+    pub(super) real: crate::workflow_forge::WorkflowForge,
+}
+
+impl tamma_workflows::ports::Forge for LandingForge {
+    fn perform(
+        &self,
+        req: &tamma_workflows::ports::EffectRequest,
+    ) -> Result<serde_json::Value, tamma_workflows::ports::PortError> {
+        tamma_workflows::ports::NoForge.perform(req)
+    }
+
+    fn reconcile(&self, _effect_key: &str) -> Option<serde_json::Value> {
+        None
+    }
+
+    fn try_lands_remotely(
+        &self,
+        _project_id: &str,
+        _repo: &std::path::Path,
+    ) -> Result<bool, tamma_workflows::ports::PortError> {
+        Ok(self.remote.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
 pub(super) struct World {
+    /// Set when the world has a workspace for checkouts.
+    pub(super) forge: Option<Arc<LandingForge>>,
     pub(super) _dir: tempfile::TempDir,
     /// The run store's database, for reading what a gate recorded.
     pub(super) workflows_db: PathBuf,
@@ -147,13 +178,24 @@ async fn world_built(
     if let Some(decisions) = decisions {
         cfg.workflows.ports.decisions = decisions;
     }
+    let mut forge = None;
     if checkouts {
-        cfg.workflows.ports.workspace = Some(Arc::new(
+        let workspace = Arc::new(
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
                 dir.path().join("worktrees"),
             ))
             .unwrap(),
-        ));
+        );
+        let landing = Arc::new(LandingForge {
+            remote: false.into(),
+            real: crate::workflow_forge::WorkflowForge {
+                workspace: workspace.clone(),
+                connectors: Default::default(),
+            },
+        });
+        cfg.workflows.ports.workspace = Some(workspace);
+        cfg.workflows.ports.forge = landing.clone();
+        forge = Some(landing);
     }
     tamma_workflows::tutorial::testing::seed_finished(&cfg.workflows.dir).unwrap();
     let workflows_db = cfg.workflows.dir.join("workflows.sqlite");
@@ -240,6 +282,7 @@ async fn world_built(
     std::fs::create_dir_all(&worktree).unwrap();
     std::fs::write(checkout.join("README.md"), "person's file\n").unwrap();
     World {
+        forge,
         _dir: dir,
         workflows_db,
         wf,
@@ -332,7 +375,30 @@ impl World {
         (Arc::new(exec), self.checkout.clone())
     }
 
-    fn executor_for(&self, row: WorkflowRow, reference: &str) -> Arc<DaemonExecutor> {
+    /// A second Brain service on this world's folders, as after a restart: it reads the run
+    /// store and device this world's service wrote, and shares nothing in memory with it.
+    pub(super) async fn reopened_brain(&self) -> BrainService {
+        let mut bcfg = BrainConfig::new(self._dir.path().join("brain"));
+        bcfg.retry = RetryPolicy {
+            attempts: 2,
+            base: std::time::Duration::from_millis(5),
+            max: std::time::Duration::from_millis(10),
+        };
+        let idle = Arc::new(DaemonExecutor::new(
+            None,
+            None,
+            Weak::new(),
+            None,
+            self.pids.clone(),
+        ));
+        let svc = BrainService::open(bcfg, idle).unwrap();
+        svc.set_session(serde_json::from_value(json!({"seat_jwt": SEAT})).unwrap())
+            .await
+            .unwrap();
+        svc
+    }
+
+    pub(super) fn executor_for(&self, row: WorkflowRow, reference: &str) -> Arc<DaemonExecutor> {
         let exec = DaemonExecutor::new(
             Some(self.hub.clone()),
             Some(self.checkout.clone()),

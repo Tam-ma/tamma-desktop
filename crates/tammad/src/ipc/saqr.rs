@@ -597,7 +597,37 @@ pub struct SaqrHost {
     /// The person's own name for this computer (`remote.host_label`), shown to paired devices
     /// and computers. `None`: the generic default. The OS computer name is never sent.
     host_label: Mutex<Option<String>>,
+    /// Called once the runtime is open ([`Self::on_opened`]).
+    opened_hooks: Mutex<Vec<OpenedHook>>,
+    /// The last open failed (and nothing opened since): remote access is off until a later
+    /// call opens it.
+    open_failed: std::sync::atomic::AtomicBool,
 }
+
+/// Whether remote access is open, still opening, or known to be off.
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteAccess {
+    /// The runtime is open.
+    Open(Arc<Saqr>),
+    /// Its state is here and its open has not ended yet (a keychain prompt, say).
+    Opening,
+    /// Never set up on this computer (no Saqr state), or its last open failed.
+    Off,
+}
+
+/// What a kept start's device check learned about the device ([`kept_start_allowed`]).
+#[derive(Debug)]
+pub(crate) enum DeviceCheck {
+    /// Remote access is still opening: not known yet.
+    Opening,
+    /// Remote access is off: it can never be told.
+    Off,
+    /// The open runtime's answer: whether the device is still paired.
+    Answer(tamma_saqr::Result<bool>),
+}
+
+/// Called once the Saqr runtime is open.
+pub(crate) type OpenedHook = Arc<dyn Fn() + Send + Sync>;
 
 impl std::fmt::Debug for SaqrHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -621,6 +651,19 @@ impl SaqrHost {
             pending_peer_pairs: Mutex::new(HashMap::new()),
             warming: Mutex::new(None),
             host_label: Mutex::new(None),
+            opened_hooks: Mutex::new(Vec::new()),
+            open_failed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Calls `hook` once the runtime is open: at once if it is open already, else when it opens.
+    pub(crate) fn on_opened(&self, hook: OpenedHook) {
+        if let Ok(mut hooks) = self.opened_hooks.lock() {
+            hooks.push(hook.clone());
+        }
+        // Opened before the hook was in place: the open did not call it.
+        if self.opened().is_some() {
+            hook();
         }
     }
 
@@ -704,8 +747,29 @@ impl SaqrHost {
     }
 
     /// The open runtime, opening it (identity, recovery, executor, outbox drain) on first use.
-    /// Blocking: call from a blocking context.
+    /// Blocking: call from a blocking context. A failed open is remembered
+    /// ([`Self::remote_access`] reads off) until one succeeds.
     pub(crate) fn runtime(&self) -> tamma_saqr::Result<Arc<Saqr>> {
+        let opened = self.open_runtime();
+        self.open_failed
+            .store(opened.is_err(), std::sync::atomic::Ordering::SeqCst);
+        opened
+    }
+
+    /// Whether remote access is open, still opening, or known to be off. Never waits.
+    pub(crate) fn remote_access(&self) -> RemoteAccess {
+        if let Some(saqr) = self.opened() {
+            return RemoteAccess::Open(saqr);
+        }
+        let failed = self.open_failed.load(std::sync::atomic::Ordering::SeqCst);
+        if failed || !self.provisioned() {
+            RemoteAccess::Off
+        } else {
+            RemoteAccess::Opening
+        }
+    }
+
+    fn open_runtime(&self) -> tamma_saqr::Result<Arc<Saqr>> {
         let mut slot = self
             .slot
             .lock()
@@ -734,6 +798,14 @@ impl SaqrHost {
         let svc = Arc::new(svc);
         *slot = Some(svc.clone());
         let _ = self.published.set(svc.clone());
+        let hooks = self
+            .opened_hooks
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook();
+        }
         Ok(svc)
     }
 
@@ -741,6 +813,35 @@ impl SaqrHost {
     /// progress (a keychain prompt left open at shutdown) reads as not open.
     pub(crate) fn opened(&self) -> Option<Arc<Saqr>> {
         self.published.get().cloned()
+    }
+}
+
+/// Whether a kept flow start that `principal` asked for may still be made when its flow comes:
+/// a paired device's (`device:<id>`) only while that device is paired and not revoked; this
+/// computer's and Tamma's own always. `device_check` asks about a device through remote
+/// access. While it is still opening, or the device's record cannot be read, a device's cannot
+/// be told: the start stays kept, never dropped as not allowed, and is asked about again when
+/// remote access opens ([`SaqrHost::on_opened`]) and at each check of the flow store
+/// (`crate::flow_store::Flows::start`). With remote access known to be off it never can: the
+/// start ends, saying so.
+pub(crate) fn kept_start_allowed(
+    principal: &str,
+    device_check: impl FnOnce(&str) -> DeviceCheck,
+) -> tamma_workflows::prompt_wait::Asker {
+    use tamma_workflows::prompt_wait::Asker;
+    let Some(device) = principal.strip_prefix(tamma_saqr::pty_guard::REMOTE_PRINCIPAL_PREFIX)
+    else {
+        return Asker::May;
+    };
+    match device_check(device) {
+        DeviceCheck::Opening => Asker::Opening,
+        DeviceCheck::Off => Asker::CannotTell,
+        DeviceCheck::Answer(Ok(true)) => Asker::May,
+        DeviceCheck::Answer(Ok(false)) => Asker::MayNot,
+        DeviceCheck::Answer(Err(e)) => {
+            tracing::warn!(code = e.code, "a paired device's record could not be read");
+            Asker::NotKnownYet
+        }
     }
 }
 
@@ -1703,6 +1804,71 @@ mod peer_tests {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tamma_saqr::SaqrError;
+
+    /// Review of #1124 (L11, round 3 M2): a kept start's principal is checked as it is made.
+    /// Only a paired device's needs the device still paired; with remote access not open yet,
+    /// or its record unreadable, a device's cannot be told and stays kept. (A revoked device
+    /// reads as not active: tamma-saqr's lifecycle test.)
+    #[test]
+    fn a_kept_start_from_a_device_needs_remote_access_open() {
+        use tamma_workflows::prompt_wait::Asker;
+        for principal in ["local:desktop", "local:cli", "agent:orc"] {
+            let asker = super::kept_start_allowed(principal, |_| super::DeviceCheck::Off);
+            assert_eq!(asker, Asker::May, "{principal}");
+        }
+        let asked = |answer: super::DeviceCheck| {
+            let mut device = String::new();
+            let asker = super::kept_start_allowed("device:d-1", |d| {
+                device = d.to_owned();
+                answer
+            });
+            assert_eq!(device, "d-1");
+            asker
+        };
+        // Remote access still opening, or the record unreadable: it cannot be told yet, and
+        // the start stays kept (review of #1124, round 3 M2).
+        use super::DeviceCheck::{Answer, Off, Opening};
+        assert_eq!(asked(Opening), Asker::Opening);
+        let unreadable = SaqrError::internal("the device record could not be read");
+        assert_eq!(asked(Answer(Err(unreadable))), Asker::NotKnownYet);
+        assert_eq!(asked(Answer(Ok(false))), Asker::MayNot);
+        assert_eq!(asked(Answer(Ok(true))), Asker::May);
+        // Remote access known to be off: it never can be told (review of #1124, round 6).
+        assert_eq!(asked(Off), Asker::CannotTell);
+    }
+
+    /// Review of #1124 (round 3 M2): what waits for remote access to open is called when it
+    /// opens, and at once when it is open already.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_waits_for_remote_access_is_called_when_it_opens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let cfg = crate::DaemonConfig::new(root).saqr_config();
+        let host = super::SaqrHost::new(cfg, store.clone());
+        let before = Arc::new(AtomicUsize::new(0));
+        let counted = before.clone();
+        host.on_opened(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(before.load(Ordering::SeqCst), 0);
+        host.runtime().expect("open");
+        assert_eq!(before.load(Ordering::SeqCst), 1);
+        host.runtime().expect("already open");
+        assert_eq!(before.load(Ordering::SeqCst), 1);
+        let after = Arc::new(AtomicUsize::new(0));
+        let counted = after.clone();
+        host.on_opened(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(after.load(Ordering::SeqCst), 1);
+        store.shutdown();
+    }
+
     /// The start-up open in the background: the drain's wait leaves the runtime open (or the
     /// open given up), and a call during it waits on the same open instead of a second one.
     #[tokio::test(flavor = "multi_thread")]

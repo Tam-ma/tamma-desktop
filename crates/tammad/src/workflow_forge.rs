@@ -126,9 +126,12 @@ impl WorkflowForge {
 }
 
 impl Forge for WorkflowForge {
-    fn lands_remotely(&self, project_id: &str, repo: &std::path::Path) -> bool {
-        self.github_binding(repo, project_id)
-            .is_ok_and(|b| b.is_some())
+    fn try_lands_remotely(
+        &self,
+        project_id: &str,
+        repo: &std::path::Path,
+    ) -> Result<bool, PortError> {
+        Ok(self.github_binding(repo, project_id)?.is_some())
     }
 
     /// One stale-item edit through the project's GitHub connector (see [`Self::stale_target`]).

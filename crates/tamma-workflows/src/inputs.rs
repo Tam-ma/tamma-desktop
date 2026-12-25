@@ -31,6 +31,12 @@ pub const STAGE_OUTPUT_MISSING: &str = "WORKFLOW.STAGE_OUTPUT.MISSING";
 pub const STAGE_OUTPUT_TRUNCATED: &str = "WORKFLOW.STAGE_OUTPUT.TRUNCATED";
 /// Stable code when `reads_stages` is malformed (too many entries, duplicate, or self-reference).
 pub const INVALID_READS_STAGES: &str = "WORKFLOW.INPUT.INVALID_READS_STAGES";
+/// Stable code when an engine 8 `match` step's locked output no longer hashes to the value the
+/// step was given, at the time its turn reads it.
+pub const LOCKED_OUTPUT_CHANGED: &str = "WORKFLOW.LOCKED_OUTPUT.CHANGED";
+/// Stable code when an engine 8 hash lock's saved output is not kept whole (never saved,
+/// evicted, or cut at the storage cap).
+pub const LOCKED_OUTPUT_MISSING: &str = "WORKFLOW.LOCKED_OUTPUT.MISSING";
 /// Stable code when the Brain gateway holds back a workflow (`WORKFLOW.NOT_AVAILABLE`).
 pub const WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 /// Plain message shown when a requested workflow is held back (`WORKFLOW.NOT_AVAILABLE`).
@@ -1058,6 +1064,17 @@ pub(crate) fn keep(conn: &Connection, scope: &str, key: &str, value: &Value) -> 
 
 /// What [`keep`] kept under `(scope, key)`.
 pub(crate) fn kept(conn: &Connection, scope: &str, key: &str) -> Result<Option<Value>> {
+    Ok(kept_strict(conn, scope, key)?.and_then(std::result::Result::ok))
+}
+
+/// What [`keep`] kept under `(scope, key)`, telling a kept value that is not JSON (`Some(Err)`)
+/// from nothing kept (`None`), for a reader that must fail closed rather than read it as
+/// nothing.
+pub(crate) fn kept_strict(
+    conn: &Connection,
+    scope: &str,
+    key: &str,
+) -> Result<Option<std::result::Result<Value, serde_json::Error>>> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT response FROM receipts WHERE scope = ?1 AND command_id = ?2",
@@ -1065,7 +1082,7 @@ pub(crate) fn kept(conn: &Connection, scope: &str, key: &str) -> Result<Option<V
             |r| r.get(0),
         )
         .optional()?;
-    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    Ok(raw.map(|s| serde_json::from_str(&s)))
 }
 
 /// Everything kept under `scope`, as `(key, value)` pairs.

@@ -47,6 +47,7 @@ pub mod scrub;
 pub mod seat_refresh;
 pub mod seat_vault;
 pub mod service;
+pub mod step_output;
 pub mod store;
 pub mod triage;
 
@@ -60,7 +61,7 @@ pub use driver::{
     build_receipt, derive_action_outcome, parse_for_each_targets, ApprovedWaitBinding, Artifact,
     CallOutcome, CallStatus, ChildRun, ChildStepResult, ExactCallExecutor, ForEachTarget,
     ForEachTargetSource, HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy,
-    RunOutcome, SeatReviewOutcome, StepContext, WaitPlanEvidence, STOPPING,
+    RunOutcome, SavedRow, SeatReviewOutcome, StepContext, WaitPlanEvidence, STOPPING,
 };
 pub use engine::{token_engine, Engine, Route};
 pub use error::{

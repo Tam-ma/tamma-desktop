@@ -88,6 +88,7 @@ import {
   recordCommitPush,
   recordRemoteRouteSelected,
   placeNewRow,
+  REPOS_DISCOVER_FLOW,
   type DaemonState,
   type Effect,
 } from "./reducer";
@@ -207,6 +208,24 @@ export const PROJECTED_TYPES = [
 export const MAX_DCB_LOG = 500;
 
 /** Compare decimal seq strings without losing precision. */
+/** Why work waiting on a flow (`gate: "flow_off"`) waits on the store itself, by the event's `reason`:
+ * the store can't be read, its address or client can't be used, or its switch for the flow is
+ * not a boolean (`flow_switch_unreadable`, never said to be turned off). */
+const FLOW_STORE_WAITS: Record<string, "unreadable" | "address" | "client" | "switch"> = {
+  flow_store_unreadable: "unreadable",
+  flow_store_address_unusable: "address",
+  flow_store_client_unusable: "client",
+  flow_switch_unreadable: "switch",
+};
+
+/** What `waitingForFlow.store` is for a flow wait's `reason`: none for a flow turned off (or an
+ * event from before reasons were sent), and `other` for a reason this app does not know, which is
+ * never read as turned off. */
+function flowWaitStore(reason: string | null): "unreadable" | "address" | "client" | "switch" | "other" | undefined {
+  if (reason === null || reason === "flow_turned_off") return undefined;
+  return FLOW_STORE_WAITS[reason] ?? "other";
+}
+
 export function seqGreater(a: string, b: string): boolean {
   const x = a.replace(/^0+(?=\d)/, "");
   const y = b.replace(/^0+(?=\d)/, "");
@@ -1696,6 +1715,28 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // So do the messages that no flow can run: none was downloaded yet, or Tamma is too old.
       const notice = p["kind"];
       const flows = orc && (notice === "flows.missing" || notice === "flows.unusable") ? i18n.t(notice) : null;
+      // And why a request waits for Tamma's prompts (they are coming, the computer seems
+      // offline, the prompt store is not answering, only an update or free disk space helps), or
+      // why one that waited for its flow ended without a run.
+      const prompts =
+        orc &&
+        (notice === "prompts.downloading" ||
+          notice === "prompts.offline" ||
+          notice === "prompts.failing" ||
+          notice === "prompts.update_needed" ||
+          notice === "prompts.cannot_save" ||
+          notice === "flows.held_unavailable" ||
+          notice === "flows.held_off" ||
+          notice === "flows.held_turned_off" ||
+          notice === "flows.held_too_deep" ||
+          notice === "flows.held_invalid" ||
+          notice === "flows.held_recent" ||
+          notice === "flows.held_expired" ||
+          notice === "flows.held_not_allowed" ||
+          notice === "flows.held_asker_unknown" ||
+          notice === "flows.held_failed")
+          ? i18n.t(notice)
+          : null;
       const updateNotice = orc && notice === "run.update_required" ? i18n.t("tammaAi.guide.updateRequired") : null;
       const updateRequired = orc && (notice === "run.update_required" || notice === "flows.unusable");
       const asks = orc && p["asks"] === true;
@@ -1731,7 +1772,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
         ...(updateRequired ? { updateRequired: true } : {}),
-        text: health ?? flows ?? updateNotice ?? text ?? "",
+        text: health ?? flows ?? prompts ?? updateNotice ?? text ?? "",
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         at: timestamp,
         streaming: false,
@@ -2547,6 +2588,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "WORKFLOW.RUN.STARTED": {
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
+      // A kept repository search started: its line gives way to the search that is going.
+      if (p["definition_id"] === REPOS_DISCOVER_FLOW && state.repoSearchHeld[run.projectId]) {
+        delete state.repoSearchHeld[run.projectId];
+        state.repoDiscovery[run.projectId] = { workflowId: run.workflowId, status: "running", failed: false };
+      }
       run.status = "running";
       markCompletionClosed(state, run.workflowId);
       delete run.failure;
@@ -2569,6 +2615,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         run.waitingForLimits = { accounts, accountIds, resumesAt: num(p, "resumesAtMs"), canAutoCheck: p["canAutoCheck"] !== false };
       } else {
         delete run.waitingForLimits;
+      }
+      if (p["gate"] === "flow_off") {
+        const store = flowWaitStore(str(p, "reason"));
+        run.waitingForFlow = { run: p["run"] === "debug" ? "debug" : "coding", ...(store ? { store } : {}) };
+      } else {
+        delete run.waitingForFlow;
       }
       // Waiting on its own coding run is not waiting on you (older events carry no `waiting_on`).
       // Asking you or stalled, it is still followed: its next step says it works again.
@@ -2641,6 +2693,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       delete run.failure;
       delete run.reason;
       delete run.waitingForLimits;
+      delete run.waitingForFlow;
       clearCodingRun(run);
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       if (stageId) {

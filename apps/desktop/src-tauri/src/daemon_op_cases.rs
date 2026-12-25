@@ -136,6 +136,7 @@ cases! {
     WorkflowNestedChanges "workflow_nested_changes" => "workflow.nested_changes", r#"{"workflow_id":"wf-5"}"#;
     WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
     WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
+    WorkflowCancel "workflow_cancel" => "workflow.cancel", r#"{"workflow_id":"wf-1"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;
     OrcQueueEnqueue "orc_queue_enqueue" => "orc.queue.enqueue", r#"{"project_id":"p","text":" message ","model":{"instance_id":"claude-1","model":"opus"}}"#
@@ -268,7 +269,8 @@ cases! {
     ProjectReposAdd "project_repos_add" => "project.repos.add", r#"{"project_id":"p","path":"/work/shop/web"}"#;
     ProjectReposRemove "project_repos_remove" => "project.repos.remove", r#"{"project_id":"p","name":"web"}"#;
     ProjectReposDiscover "project_repos_discover" => "workflow.shared.run", r#"{"project_id":"p","trigger":"person-request"}"#
-        => r#"{"project_id":"p","trigger":"person-request","flow_id":"project.repos.discover","wait":true}"#;
+        => r#"{"project_id":"p","command_id":"project.repos.discover:person-request","trigger":"person-request","flow_id":"project.repos.discover","wait":true}"#;
+    HeldFlowStartCancel "held_flow_start_cancel" => "workflow.cancel", r#"{"workflow_id":"held-1"}"#;
     ProjectJevReasoningGet "project_jev_reasoning_get" => "project.jev_reasoning.get", r#"{"project_id":"p"}"#;
     ProjectJevReasoningSet "project_jev_reasoning_set" => "project.jev_reasoning.set", r#"{"project_id":"p","enabled":true}"#;
     SecretHookStatus "secret_hook_status" => "secret_hook.status", "{}";

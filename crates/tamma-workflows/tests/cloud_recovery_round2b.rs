@@ -72,7 +72,7 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
     )
     .unwrap();
     let questions = json!([{"id":"currency","text":"Which currency is used?"}]);
-    let answers = json!([{"round":1,"answers":[{"question_id":"currency","answer":"Use euros."}]}]);
+    let answers = json!([{"round":1,"answers":[{"question_id":"currency","answer":"Use euros."}],"by":"person"}]);
     let document = "AC-1 Export invoices.\n## Open points\n- Which currency is used?";
     db.execute(
         "INSERT INTO requirements_data(run_id,request,document,questions,answers)
@@ -116,6 +116,7 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
         checks: None,
         reads_stages: &[],
         mutating: false,
+        pinned: None,
     };
     let inputs = wf.cloud_turn_inputs(&row, &step).unwrap();
     assert!(inputs.contains("Question currency: Which currency is used?\nAnswer: Use euros."));
@@ -131,6 +132,21 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
     let without_answer = wf.cloud_turn_inputs(&row, &step).unwrap();
     assert!(without_answer.contains("if a point has no answer from the person, stop and ask"));
     assert!(!without_answer.contains("Use euros."));
+
+    // A round kept before rounds named their author (no `by`) is not known to be the
+    // person's: its answer settles no open point, and it is not read as their answer.
+    db.execute(
+        "UPDATE requirements_data SET answers=?1 WHERE run_id='req-old'",
+        params![
+            json!([{"round":1,"answers":[{"question_id":"currency","answer":"Use euros."}]}])
+                .to_string()
+        ],
+    )
+    .unwrap();
+    let legacy = wf.cloud_turn_inputs(&row, &step).unwrap();
+    assert!(legacy.contains("if a point has no answer from the person, stop and ask"));
+    assert!(!legacy.contains("The person already answered the points"));
+    assert!(!legacy.contains("Answer: Use euros."));
 }
 
 #[test]

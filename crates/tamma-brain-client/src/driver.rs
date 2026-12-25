@@ -51,6 +51,9 @@ use crate::triage::{
     build_desktop_triage_receipt, is_desktop_triage_stage, DESKTOP_TRIAGE_WORKFLOW_ID,
 };
 
+mod engine8;
+use engine8::{append_to_brief, Engine8};
+
 /// Everything an executor may read while running one step. Borrowed: it cannot outlive the
 /// step, so directive content cannot be retained by an executor through this view.
 #[derive(Debug)]
@@ -59,6 +62,15 @@ pub struct StepContext<'a> {
     pub depth: u8,
     pub directive: &'a StepDirective,
     pub cancel: &'a CancellationToken,
+}
+
+/// Engine 8: one saved step output: the stage and step whose turn saved it, and the role the
+/// turn ran as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedRow {
+    pub stage_id: String,
+    pub step_seq: u32,
+    pub role: String,
 }
 
 /// Result of one `ExactCall`.
@@ -103,7 +115,8 @@ pub struct CallOutcome {
     pub tests_passed: Option<bool>,
     pub lint_passed: Option<bool>,
     pub review_approved: Option<bool>,
-    /// Sync stage: `Some(true)` when syncing moved the branch head, `Some(false)` otherwise.
+    /// Sync stage: `Some(true)` when syncing moved the branch head or the base the run is checked
+    /// against, `Some(false)` otherwise.
     pub changed: Option<bool>,
     /// Short machine reason (e.g. `git_action.requires_approval`), never content.
     pub note: Option<String>,
@@ -405,6 +418,38 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     /// `tracker_action.params`). Defaults to [`LocalStageOutput::Missing`] (fail closed).
     fn local_stage_output(&self, _run_id: &str, _stage_id: &str) -> LocalStageOutput {
         LocalStageOutput::Missing
+    }
+
+    /// Engine 8: the output a step's turn saved in `run_id`, exactly that row (not the newest
+    /// output of its stage). Defaults to [`LocalStageOutput::Missing`] (fail closed).
+    fn saved_step_output(&self, _run_id: &str, _row: &SavedRow) -> LocalStageOutput {
+        LocalStageOutput::Missing
+    }
+
+    /// Engine 8: keeps, with the run's saved outputs, that hash `name` in `run_id` is of the
+    /// output saved as `row`, so a later `match` step or a gate's `binds` finds it after a
+    /// restart. A later lock of the same name replaces the earlier one. It is kept right after
+    /// the turn, before the step's later calls; [`Self::settle_hash_lock`] says how the step
+    /// ended. Fails closed by default (the step then stops with `hash_missing`).
+    fn keep_hash_lock(&self, _run_id: &str, _name: &str, _row: &SavedRow) -> BrainResult<()> {
+        Err(BrainClientError::Local(
+            "cannot keep a hash lock without an attached workflow store".into(),
+        ))
+    }
+
+    /// The step that locked `name` ended. When it did not succeed, the name is again of what it
+    /// was of before that step: a failed step locks nothing.
+    fn settle_hash_lock(&self, _run_id: &str, _name: &str, _succeeded: bool) -> BrainResult<()> {
+        Ok(())
+    }
+
+    /// Run `run_id` ended: its hash locks are of no more use.
+    fn drop_hash_locks(&self, _run_id: &str) {}
+
+    /// The saved output hash `name` in `run_id` is of (see [`Self::keep_hash_lock`]).
+    /// Defaults to `None` (fail closed: `hash_missing`).
+    fn hash_lock(&self, _run_id: &str, _name: &str) -> Option<SavedRow> {
+        None
     }
 
     /// Persists the person's free-text answer locally when a wait declares
@@ -764,19 +809,23 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
 /// Engine 13 (`stage_prompts`): validates `directive.prompt` against the wire
 /// `directive.compiled_brief` byte-for-byte BEFORE applying `brief_fill`; if `brief_fill` runs,
 /// updates ONLY the `step` part inside `directive.prompt` so `role`/`action` parts stay intact.
+///
+/// `snapshot` is a stage's saved output already read (an engine 8 `match` step's locked output,
+/// exactly as it was hashed): the fill uses those bytes and never reads that stage again.
 fn fill_step_brief_and_params(
     exec: &dyn ExactCallExecutor,
     run_id: &str,
     run_inputs: &BTreeMap<String, ReportValue>,
     directive: &mut StepDirective,
     calls: &mut [ExactCall],
+    snapshot: Option<(String, LocalStageOutput)>,
 ) -> Result<(), &'static str> {
     if let Some(prompt) = directive.prompt.as_ref() {
         if prompt.validate(&directive.compiled_brief).is_err() {
             return Err(PROMPT_TEMPLATE_INVALID);
         }
     }
-    let mut stage_cache: HashMap<String, LocalStageOutput> = HashMap::new();
+    let mut stage_cache: HashMap<String, LocalStageOutput> = snapshot.into_iter().collect();
     let mut lookup_stage = |stage: &str| -> LocalStageOutput {
         stage_cache
             .entry(stage.to_owned())
@@ -1373,6 +1422,8 @@ pub struct RemoteRunDriver {
     retry: RetryPolicy,
     waits: HumanWaits,
     event_poll: Duration,
+    /// Cancelled when Tamma itself stops: a run cancelled by that did not end.
+    shutdown: Option<CancellationToken>,
     /// Per-run start inputs kept in RAM for Engine 9 local `{input.<name>}` template filling.
     run_inputs: Arc<Mutex<HashMap<String, BTreeMap<String, ReportValue>>>>,
 }
@@ -1400,6 +1451,7 @@ impl RemoteRunDriver {
             retry: RetryPolicy::default(),
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
+            shutdown: None,
             run_inputs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1433,6 +1485,12 @@ impl RemoteRunDriver {
     /// How often a paused run reads its events.
     pub fn with_event_poll(mut self, every: Duration) -> Self {
         self.event_poll = every.max(Duration::from_millis(1));
+        self
+    }
+
+    /// The token that is cancelled when Tamma itself stops.
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = Some(shutdown);
         self
     }
 
@@ -1501,6 +1559,12 @@ impl RemoteRunDriver {
             let result = self.drive_inner(&run_id, run_token, directive, depth).await;
             if let Ok(mut g) = self.run_inputs.lock() {
                 g.remove(&run_id);
+            }
+            // Stopped with Tamma, the run did not end: taking it up again needs its locks.
+            let left = matches!(result, Err(BrainClientError::Stopping))
+                || (result.is_err() && self.shutdown.as_ref().is_some_and(|s| s.is_cancelled()));
+            if !left {
+                self.exec.drop_hash_locks(&run_id);
             }
             match result {
                 Ok(outcome) => outcome,
@@ -1795,9 +1859,22 @@ impl RemoteRunDriver {
                 let ran =
                     tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &cancel))
                         .await
-                        .map_err(|_| {
-                            BrainClientError::Protocol("the child run stopped".into())
-                        })??;
+                        .map_err(|_| BrainClientError::Protocol("the child run stopped".into()))?;
+                // The child ended with the cancel token (it may have stopped before it had a
+                // row of its own): its record says cancelled, never still running.
+                let ran = match ran {
+                    Err(BrainClientError::Cancelled) => {
+                        let _ = self.store.update_run(
+                            &child_id,
+                            &RunUpdate {
+                                status: Some(status::CANCELLED),
+                                ..Default::default()
+                            },
+                        );
+                        return Err(BrainClientError::Cancelled);
+                    }
+                    other => other?,
+                };
                 let st = if ran.cancelled {
                     status::CANCELLED
                 } else {
@@ -1947,6 +2024,9 @@ impl RemoteRunDriver {
         directive: StepDirective,
         for_each_history: &mut HashMap<String, ForEachStageHistory>,
     ) -> BrainResult<(StepReceipt, bool, bool)> {
+        if let Some(refused) = Engine8::unsupported(&directive) {
+            return Ok((refused, false, false));
+        }
         if !directive.seats.is_empty() || directive.pass.is_some() {
             return self
                 .execute_seats_step(run_id, depth, is_triage, directive)
@@ -1994,15 +2074,23 @@ impl RemoteRunDriver {
                     .collect()
             };
 
+            // Engine 8: the step's report contract and hash rule, from the directive. A `match`
+            // reads and hashes its locked output once, here, before anything fills from it.
+            let mut engine8 = match Engine8::before(exec.as_ref(), &run_id, &directive) {
+                Ok(e) => e,
+                Err(receipt) => return (*receipt, false, false, cancel.is_cancelled(), false),
+            };
+
             // Engine 9: fill `brief_fill` and any `tracker_action.params` `{"fill": ...}`
             // templates locally BEFORE executing any call. Filled text stays in RAM and never
-            // crosses back to Brain.
+            // crosses back to Brain. A `match` step fills from the exact bytes it hashed.
             if let Err(reason) = fill_step_brief_and_params(
                 exec.as_ref(),
                 &run_id,
                 &run_inputs,
                 &mut directive,
                 &mut calls,
+                engine8.take_snapshot(),
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),
@@ -2011,6 +2099,10 @@ impl RemoteRunDriver {
                     cancel.is_cancelled(),
                     false,
                 );
+            }
+
+            if let Some(format) = engine8.reply_format() {
+                append_to_brief(&mut directive, &format);
             }
 
             let main_end = calls.len() - raw_after_calls;
@@ -2024,11 +2116,19 @@ impl RemoteRunDriver {
             let mut action: Option<(String, ActionOutcome)> = None;
             let mut tracker_outcome: Option<ActionOutcome> = None;
             let mut main_failed = false;
-            for call in &calls[..main_end] {
+            // Calls of the step that did not run because of what engine 8 found in a reply.
+            let mut calls_skipped = false;
+            for (i, call) in calls[..main_end].iter().enumerate() {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
+                let o = match call {
+                    ExactCall::ProviderTurn { .. } => {
+                        engine8.report_from_reply(exec.as_ref(), &ctx, call, o)
+                    }
+                    _ => o,
+                };
                 // One delivery action per stage: a `git_action` naming it, `file_issue`, or an
                 // executor that reported an outcome on a stage named after a delivery action.
                 // `tracker_action` is matched BEFORE the delivery-stage fallback so a tracker
@@ -2068,7 +2168,13 @@ impl RemoteRunDriver {
                         tracker_outcome = None;
                     }
                 }
-                let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
+                // A reply that never gave the step's declared values, or output that cannot be
+                // hashed for them or for the lock: what comes after it would act on a step that
+                // cannot count.
+                calls_skipped = engine8.stops_calls() && i + 1 < main_end;
+                let stop = o.status != CallStatus::Succeeded
+                    || o.review_approved == Some(false)
+                    || engine8.stops_calls();
                 outcomes.push(o);
                 if stop {
                     main_failed = true;
@@ -2164,6 +2270,10 @@ impl RemoteRunDriver {
                 }
                 r
             };
+            // The step did not do all of its work, as with skipped `after_calls`.
+            if calls_skipped && receipt.status == ReceiptStatus::Succeeded {
+                receipt.status = ReceiptStatus::Failed;
+            }
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
@@ -2178,6 +2288,7 @@ impl RemoteRunDriver {
                     crate::protocol::ReportValue::Text("no-remote".to_owned()),
                 );
             }
+            engine8.after(&mut receipt, exec.as_ref(), &run_id, &stage_id);
             (
                 receipt,
                 unsupported,
@@ -2251,6 +2362,7 @@ impl RemoteRunDriver {
                 &run_inputs,
                 &mut directive,
                 &mut template_calls,
+                None,
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),
@@ -2450,6 +2562,7 @@ impl RemoteRunDriver {
                 &run_inputs,
                 &mut directive,
                 &mut calls,
+                None,
             ) {
                 return (
                     empty_failed_receipt(Some(reason.into()), None),

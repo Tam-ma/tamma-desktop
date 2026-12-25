@@ -38,7 +38,7 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::processes::{RecordedRow, Seen};
 use crate::shared_flows::{
-    trigger, FlowRange, FlowStamp, Loaded, SharedFlow, DISABLED_EVENT, UNAVAILABLE,
+    trigger, FlowRange, FlowStamp, Loaded, SharedFlow, DISABLED, DISABLED_EVENT, UNAVAILABLE,
 };
 use crate::Workflows;
 
@@ -1136,8 +1136,6 @@ struct StopFlow {
 
 /// A stop flow of no version in the check's range is as good as none.
 const OUT_OF_RANGE: &str = "flow_version_out_of_range";
-/// A stop flow whose definition did not load, or that lists nothing.
-const DISABLED: &str = "flow_disabled";
 
 impl StopFlow {
     /// What `check`'s `load.leftovers` step starts; `None` without one.
@@ -1160,6 +1158,11 @@ impl StopFlow {
     ) -> std::result::Result<crate::processes::ListParams, &'static str> {
         if flows.broken(&self.id).is_some() {
             return Err(DISABLED);
+        }
+        // Turned off in the flow store, also after the run that asks started: nothing new
+        // starts on it (nor on a flow it starts).
+        if let Some(refused) = flows.start_refused(&self.id) {
+            return Err(refused.reason());
         }
         let flow = flows.flow(&self.id).ok_or_else(|| flows.absent(&self.id))?;
         if !self.range.matches(flow.version) {
