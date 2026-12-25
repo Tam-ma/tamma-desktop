@@ -137,6 +137,10 @@ impl ExactCallExecutor for Script {
         outcome
     }
 
+    fn sent_hash(&self, run_id: &str, sha256: &str) -> Option<String> {
+        Some(output_hash(&format!("the key of {run_id} {sha256}")))
+    }
+
     fn saved_step_output(&self, _run_id: &str, row: &SavedRow) -> LocalStageOutput {
         let saved = self.saved.lock().unwrap();
         saved
