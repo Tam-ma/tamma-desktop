@@ -117,7 +117,8 @@ const BLOCKED_SECRET: &str = "blocked-secret";
 /// A `commit` stage found nothing the run's branch does not already have.
 const NOTHING_TO_COMMIT: &str = "git_action.nothing_to_commit";
 /// The run's branch (or, for a commit that was only sealed, its worktree) no longer has the last
-/// commit Tamma made: a reset or a rebase. Not a commit that failed, and never nothing to do.
+/// commit Tamma made, or the one the run started from: a reset, a rebase or an amend. Not a commit
+/// that failed, and never nothing to do.
 const COMMIT_LOST: &str = "git_action.commit_lost";
 const COMMIT_ACTION: &str = "agent-action:implement-task";
 const COMMIT_TITLE: &str = "Commit the changes in this worktree?";
@@ -2003,7 +2004,10 @@ merge from it. Push the base branch to have it synced."
     /// * `denied`: the person or the rules refused; nothing was committed here.
     /// * [`NOTHING_TO_COMMIT`], with no outcome: the branch has nothing new. The cell
     ///   has no outcome for it, so it is not reported as one of the others.
-    /// * [`COMMIT_LOST`], with no outcome: the last commit Tamma made is gone.
+    /// * succeeded, with no outcome: the same after a model's turn. The turn is the step's work
+    ///   and may change no file (it wrote a plan or a report), so the step does not fail for it.
+    /// * [`COMMIT_LOST`], with no outcome: the last commit Tamma made, or the one the run started
+    ///   from, is gone.
     /// * `needs_revision`, with no outcome: an existing test was edited ([`Self::guard_tests`]).
     /// * `failed`, or `blocked` for a secret file, with no outcome: nothing was committed, or
     ///   the question could not be asked.
@@ -2088,6 +2092,8 @@ merge from it. Push the base branch to have it synced."
                     ..CallOutcome::default()
                 }
             }
+            // Nothing moved, so what was verified, and the change it holds, still stand.
+            Ok(None) if has_model_turn(ctx.directive) => CallOutcome::default(),
             Ok(None) => CallOutcome::failed(NOTHING_TO_COMMIT),
             Err(e) => {
                 delivery.invalidate_verification();
@@ -4426,9 +4432,17 @@ fn sanitize_id(s: &str) -> String {
 /// Whether the flow asks for the commit itself (a stage's own `call`, or one of its
 /// `after_calls`), and not for a model's turn that Tamma commits as part of the same step.
 fn commits_as_its_own_call(d: &tamma_brain_client::protocol::StepDirective) -> bool {
-    let has = |wanted: fn(&ExactCall) -> bool| d.exact_calls.iter().any(wanted);
-    has(|c| matches!(c, ExactCall::GitAction { action_key, .. } if action_key == "commit"))
-        && (d.after_calls.unwrap_or(0) > 0 || !has(|c| matches!(c, ExactCall::ProviderTurn { .. })))
+    d.exact_calls
+        .iter()
+        .any(|c| matches!(c, ExactCall::GitAction { action_key, .. } if action_key == "commit"))
+        && (d.after_calls.unwrap_or(0) > 0 || !has_model_turn(d))
+}
+
+/// Whether a model works in this step, before any commit it also makes.
+fn has_model_turn(d: &tamma_brain_client::protocol::StepDirective) -> bool {
+    d.exact_calls
+        .iter()
+        .any(|c| matches!(c, ExactCall::ProviderTurn { .. }))
 }
 
 /// A `commit` stage that committed nothing because something went wrong. Stopping sends no
@@ -4441,7 +4455,7 @@ fn commit_failed(e: &tamma_workflows::WorkflowError) -> CallOutcome {
         return CallOutcome::failed(tamma_brain_client::STOPPING);
     }
     if e.stable_code() == Some(tamma_workflows::engine::COMMIT_LOST) {
-        tracing::warn!(error = %e, "the run's branch lost a commit Tamma made");
+        tracing::warn!(error = %e, "the run's branch lost a commit it was built on");
         return CallOutcome::failed(COMMIT_LOST);
     }
     tracing::warn!(error = %e, "could not commit the run's work");
