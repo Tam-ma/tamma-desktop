@@ -1287,9 +1287,10 @@ describe("Overview: a run waiting on its own coding run (benchmark s1, run wf-01
     ["flow_something_new", "waiting_decision"],
   ])("a flow wait for %s reads the same in the project, the sidebar and the Overview: %s", (reason, project) => {
     const yours = project === "waiting_decision";
-    const wait = runWaiting({ gate: "flow_off", run: "coding", bookmark_id: "adl.coding", reason, message: "Why it waits." });
+    const wait = () => runWaiting({ gate: "flow_off", run: "coding", bookmark_id: "adl.coding", reason, message: "Why it waits." });
     // The sub-thread's status comes after the wait, or (a replay that starts there) before it.
-    for (const events of [[wait, stageSub({ status: "running" })], [stageSub({ status: "running" }), wait], [wait]]) {
+    const sub = () => stageSub({ status: "running" });
+    for (const events of [[wait(), sub()], [sub(), wait()], [wait()]]) {
       replay([RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, ...events]);
       const m = shown(model());
       expect({ ...m, reason: undefined }).toEqual({ ...(yours ? waitingOnYou : working), reason: undefined });

@@ -26,7 +26,14 @@ Review found that a timed retry still read as the person's wait. The stage-failu
 counted the project as waiting on the person. Now both timed retries, that park and the
 bookmarked `cloud_backoff` wait, send `waiting_on: "machine"` on `WORKFLOW.RUN.WAITING` and on
 the stage sub-thread. The projection counts such a run as working and stores no reason code
-for it. Older daemons don't send the field and keep the old behaviour.
+for it. Older daemons don't send the field: their park still waits on you, and their bookmarked retry works.
+
+The flow store waits (`gate: "flow_off"`) were counted as working too, all of them. Review found
+that two of them, `flow_store_address_unusable` and `flow_store_client_unusable`, end only when
+Tamma is started again, so the project said "Running" forever. Now only the ones Tamma ends by
+itself count as working (turned off, unreadable, switch). Those two and any reason the app does
+not know wait on you in the project, the sidebar and the Overview. tammad still says `running` on
+the stage for all of them, so the Desktop checks the reason before that word.
 
 E: 1,322 status-answer runs in 36 minutes, 1.6 s apart, 28 events each, 92% of the run's
 40,103 events. #909 left status runs out of the fingerprint, but each run's five sub-threads
@@ -40,6 +47,9 @@ machine needs one generic engine field (`waiting_on: "machine"`), not a list of 
 codes in TS. The tests replay the recorded payloads. The only change from the recording is the
 home folder in `sandbox_write_roots`, which is a `/home/user` placeholder, and the Overview never
 reads that field.
+
+A wait on something outside is Tamma's only while Tamma keeps trying. Ask what ends it, and let a
+reason nobody knows wait on the person.
 
 ## Keep doing
 Use a recorded wait that really waits on the person as the counter-case. Here that was seq 6636,
