@@ -1412,6 +1412,8 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "git_action.requires_approval"
         | "git_action.no_workspace"
         | "git_action.failed"
+        | "git_action.nothing_to_commit"
+        | "git_action.commit_lost"
         | "git_action.sync_conflict"
         | "git_action.no_remote"
         | "git_action.merged_locally_no_pr"
@@ -3216,6 +3218,19 @@ mod tests {
         )]);
         let v = serde_json::to_value(&receipt).unwrap();
         assert_eq!(v["notes"], "git_action.no_remote", "{v}");
+    }
+
+    /// A `commit` stage with nothing to commit, or whose last commit is gone, says so with a
+    /// code of its own.
+    #[test]
+    fn a_commit_stages_own_codes_reach_the_brain_without_an_outcome() {
+        for code in ["git_action.nothing_to_commit", "git_action.commit_lost"] {
+            let failed = crate::driver::CallOutcome::failed(code);
+            let v = serde_json::to_value(crate::driver::build_receipt(vec![failed])).unwrap();
+            assert_eq!(v["notes"], code, "{v}");
+            assert_eq!(v["status"], "failed", "{v}");
+            assert!(v.get("action_outcome").is_none(), "{v}");
+        }
     }
 
     /// A delivery whose done checks fail on the commit reports `git_action.premerge_failed`.

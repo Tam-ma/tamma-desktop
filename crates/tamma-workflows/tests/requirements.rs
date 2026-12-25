@@ -36,6 +36,8 @@ struct Model {
     scratch_live: Mutex<Vec<bool>>,
     /// Runs once, inside the next `write` turn (while the writer works).
     on_write: Hook,
+    /// Runs once, inside the next `assess` turn.
+    on_assess: Hook,
 }
 
 /// A one-shot callback a test runs at a chosen moment.
@@ -126,6 +128,9 @@ impl RequirementsModel for Model {
         if turn.stage == "write" {
             self.on_write.run();
         }
+        if turn.stage == "assess" {
+            self.on_assess.run();
+        }
         let reply = self
             .replies
             .lock()
@@ -180,6 +185,9 @@ struct FakeBrain {
     /// The server takes `settled_by` on an `ask` receipt, and asks again when one brings
     /// neither a question nor that word (`requirements_settled_by`).
     settles_ask: AtomicBool,
+    /// The run is on a flow version from before `settled_by`: whatever the gateway lists, the
+    /// field changes nothing.
+    ignores_settled: AtomicBool,
     /// The server gives the same wait back for an answer that is not the person's.
     keeps_for_person: AtomicBool,
     /// Question waits come with an empty question list.
@@ -382,10 +390,30 @@ impl RequirementsBackend for FakeBrain {
             receipt.settled_by.is_none() || settles,
             "a server that does not take settled_by refuses the receipt"
         );
+        let settles = settles && !self.ignores_settled.load(Ordering::SeqCst);
+        // Without a round limit the server asks whenever the assessment is unclear.
+        if settles
+            && matches!(
+                receipt.verdict,
+                Some(
+                    tamma_workflows::requirements::Verdict::Clarify
+                        | tamma_workflows::requirements::Verdict::Escalate
+                )
+            )
+        {
+            receipt.new_questions = Some(true);
+        }
         let mut next = state.advance(&receipt, now_ms);
         if settles && receipt.settled_by.as_deref() == Some("answers") && !state.assumed {
             next.assumed = false;
             next.assumption_reason = None;
+        }
+        if settles
+            && receipt.settled_by.as_deref() == Some("left_to_tamma")
+            && next.stage == policy::WRITE
+            && !state.assumed
+        {
+            next.assumption_reason = Some("left_to_tamma".into());
         }
         let silent = settles
             && stage_id == policy::ASK
@@ -1636,7 +1664,7 @@ fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
             assert!(
                 model
                     .last_prompt("write")
-                    .contains("Keep each of these points in openPoints as it is"),
+                    .contains("Take each of them out of openPoints"),
                 "case={case}"
             );
         }
@@ -2098,9 +2126,9 @@ fn an_ask_receipt_says_what_settled_the_points_only_to_a_server_that_takes_it() 
         let receipts = ask_receipts(&brain);
         assert_eq!(receipts.len(), 2, "takes={takes}");
         assert_eq!(receipts[1]["settled_by"], expected, "takes={takes}");
-        // Beyond the questions, which go as before, a receipt carries none of the text.
-        for mut r in receipts {
-            r.as_object_mut().unwrap().remove("questions");
+        // A receipt carries none of the text, its questions included.
+        assert_eq!(receipts[0]["questions"].as_array().map(Vec::len), Some(1));
+        for r in receipts {
             let sent = r.to_string();
             for private in ["Who may export", "Let people export", answer] {
                 assert!(!sent.contains(private), "{private}: {sent}");
@@ -12285,4 +12313,537 @@ fn a_reply_to_the_one_question_a_round_shows_settles_it_beside_a_dropped_repeat(
         "{}",
         model.last_prompt("incorporate")
     );
+}
+
+/// The Orchestrator answers the round it holds, as Tamma's own assumptions.
+fn tamma_answers_the_round(h: &Harness, wf: &Workflows, work: &str) {
+    let (wake, body) = ask_wakes(h).pop().unwrap();
+    let assumptions: Vec<Value> = body["ask"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| {
+            json!({"about": q["text"], "chose": "As today", "keeps_existing": true,
+                "why": "The page does so today", "ask_id": q["id"]})
+        })
+        .collect();
+    tamma_says(
+        h,
+        "Answering.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "assumptions": assumptions}),
+        }],
+    );
+    tamma_says(h, "Answered.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+}
+
+/// A run whose every assessment finds a new point, with Tamma allowed to answer the questions
+/// itself, after its first round was answered that way. `then` runs inside the second
+/// assessment.
+fn after_tammas_own_round(
+    h: &Harness,
+    model: &Arc<Model>,
+    second: Value,
+    write: Value,
+    then: impl FnOnce(Arc<Workflows>) + Send + 'static,
+) -> (Arc<Workflows>, String, String) {
+    let wf = Arc::new(open(h, model, None, 0));
+    wf.set_waker(Arc::new(|_: String, _: String| {}));
+    set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
+    let ask = |n: usize| json!({"phase": "questions", "questions": [format!("Point {n}?")]});
+    model.push("assess", assessed(&[("Point 1?", "medium")]));
+    model.push("assess", second);
+    model.push("ask", ask(1));
+    for n in 3..20 {
+        let point = format!("Point {n}?");
+        model.push("assess", assessed(&[(point.as_str(), "medium")]));
+        model.push("ask", ask(n - 1));
+    }
+    model.push("write", write);
+    let (work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let weak = Arc::downgrade(&wf);
+    model.on_assess.set(move || then(weak.upgrade().unwrap()));
+    tamma_answers_the_round(h, &wf, &work);
+    (wf, work, run)
+}
+
+fn asks_every_item(assumptions: Value, open: Value) -> Value {
+    let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+    json!({"issueId": "local", "summary": "Invoice export.",
+        "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": asks}],
+        "outOfScope": [], "openPoints": open, "assumptions": assumptions})
+}
+
+/// Tamma answered a round itself: it does not ask itself again, whatever each assessment finds.
+/// The later point is its decision, listed as such, and the person still approves (#1237
+/// review, finding 1: 13 rounds before).
+#[test]
+fn after_a_round_tamma_answered_itself_the_later_points_are_its_decisions() {
+    let h = Harness::new();
+    let model = Model::new();
+    let decision = json!([{"about": "Point 2?", "chose": "Exports leave out archived invoices",
+        "keeps_existing": true, "why": "As the page does"}]);
+    let (wf, _, run) = after_tammas_own_round(
+        &h,
+        &model,
+        assessed(&[("Point 2?", "medium")]),
+        asks_every_item(decision, json!([])),
+        |_| {},
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["round"], 1, "{r}");
+    assert_eq!(r["assumption_reason"], "answered_by_tamma", "{r}");
+    assert_eq!(model.stages().iter().filter(|s| *s == "ask").count(), 1);
+    let prompt = model.last_prompt("write");
+    assert!(
+        prompt.contains("the points left are Tamma's to settle too"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Open point: Point 2?"), "{prompt}");
+    for never in ["The person skipped the questions", "Do not settle them"] {
+        assert!(!prompt.contains(never), "{never}: {prompt}");
+    }
+    let doc = r["document"].as_str().unwrap();
+    assert!(
+        doc.contains("Point 2?: Exports leave out archived invoices"),
+        "{doc}"
+    );
+    assert!(!doc.contains("## Open points"), "{doc}");
+    assert_eq!(r["waiting_for_you"], true, "the person approves: {r}");
+}
+
+/// Only a person can settle it: no further round, and the point stays open for them.
+#[test]
+fn after_a_round_tamma_answered_itself_a_point_only_a_person_can_settle_stays_open() {
+    let h = Harness::new();
+    let model = Model::new();
+    let mut second = assessed(&[("Point 2?", "medium")]);
+    second["escalate"] = json!(true);
+    let (wf, _, run) = after_tammas_own_round(
+        &h,
+        &model,
+        second,
+        asks_every_item(json!([]), json!(["Point 2?", "Details are open."])),
+        |_| {},
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["round"], 1, "{r}");
+    assert_eq!(r["assumption_reason"], "needs_person", "{r}");
+    assert!(
+        r["document"].as_str().unwrap().contains("- Point 2?"),
+        "{r}"
+    );
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+}
+
+/// The dial is lowered while Tamma works: the new points are the person's, round after round.
+#[test]
+fn with_the_dial_lowered_the_points_after_tammas_own_round_go_to_the_person() {
+    let h = Harness::new();
+    let model = Model::new();
+    let (wf, _, run) = after_tammas_own_round(
+        &h,
+        &model,
+        assessed(&[("Point 2?", "medium")]),
+        asks_every_item(json!([]), json!([])),
+        |wf| set_dial(&wf, 50),
+    );
+    for round in 2..=5 {
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "{r}");
+        assert_eq!(r["round"], round, "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        assert_eq!(
+            r["wait"]["questions"][0]["text"],
+            format!("Point {round}?"),
+            "{r}"
+        );
+        answer_all(&wf, &run, "As today");
+    }
+}
+
+/// The dial is lowered while the document is written: what is written after that leaves the
+/// points open for the person.
+#[test]
+fn with_the_dial_lowered_before_the_document_is_written_its_points_are_the_persons() {
+    let h = Harness::new();
+    let model = Model::new();
+    model.push("write", json!({"issueId": "local", "criteria": []}));
+    let hook = model.clone();
+    let (wf, _, run) = after_tammas_own_round(
+        &h,
+        &model,
+        assessed(&[("Point 2?", "medium")]),
+        asks_every_item(json!([]), json!(["Point 2?"])),
+        move |wf| {
+            let weak = Arc::downgrade(&wf);
+            hook.on_write
+                .set(move || set_dial(&weak.upgrade().unwrap(), 50));
+        },
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(model.stages().iter().filter(|s| *s == "write").count(), 2);
+    let prompt = model.last_prompt("write");
+    assert!(prompt.contains("Do not settle them"), "{prompt}");
+    assert!(!prompt.contains("Tamma's to settle too"), "{prompt}");
+    assert!(
+        r["document"].as_str().unwrap().contains("- Point 2?"),
+        "{r}"
+    );
+}
+
+/// The person skips the questions of round 1, then asks for a change, and the next assessment
+/// raises the skipped point again beside two new ones. The skip covers only what they saw: the
+/// new points are asked, the one left blank stays theirs, and Tamma decides the skipped one alone.
+#[test]
+fn a_skip_covers_only_the_points_known_then() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 0);
+    set_dial(&wf, 0);
+    let old = "Decide which roles get the export";
+    let (format, past) = ("Which format?", "Are past invoices included?");
+    let decided = |about: &str, chose: &str| json!({"about": about, "chose": chose, "keeps_existing": true, "why": "As today"});
+    let later = assessed(&[(old, "medium"), (format, "medium"), (past, "medium")]);
+    model.push("assess", assessed(&[(old, "medium")]));
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": ["Who may export?"]}),
+    );
+    model.push(
+        "write",
+        asks_every_item(json!([decided(old, "Admins may export")]), json!([])),
+    );
+    model.push("assess", later.clone());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [format, past]}),
+    );
+    model.push("assess", later);
+    // The writer decides the blank one too.
+    let mut answered = decided(format, "CSV files");
+    answered["ask_id"] = json!("r2q1");
+    let both = json!([
+        decided(old, "Admins may export"),
+        decided(past, "Past ones are left out"),
+        answered
+    ]);
+    model.push("write", asks_every_item(both, json!([])));
+
+    let (_, run) = start(&wf, "Let people export invoices");
+    respond(&wf, &run, "proceed");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["assumption_reason"], "user_skipped", "{r}");
+    assert!(model
+        .last_prompt("write")
+        .contains("The person skipped the questions"));
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
+            "change": "Add a date column"}),
+        "local:test",
+    )
+    .unwrap();
+
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    let questions: Vec<&str> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(questions, [format, past], "{r}");
+    assert!(!model
+        .last_prompt("ask")
+        .contains(&format!("Open point: {old}")));
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer",
+            "answers": [{"question_id": "r2q1", "answer": "CSV"}]}),
+        "local:test",
+    )
+    .unwrap();
+
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["assumption_reason"], "no_new_questions", "{r}");
+    let prompt = model.last_prompt("write");
+    let (_, theirs) = prompt
+        .split_once("Points left open after the person's answers.")
+        .unwrap();
+    let theirs = theirs.split("</tamma-open-points>").next().unwrap();
+    assert!(theirs.contains(&format!("Open point: {past}")), "{prompt}");
+    assert!(!theirs.contains(old), "{prompt}");
+    assert!(
+        prompt.contains("The person skipped these points"),
+        "{prompt}"
+    );
+    let doc = r["document"].as_str().unwrap();
+    assert!(doc.contains("Admins may export"), "{doc}");
+    assert!(!doc.contains("Past ones are left out"), "{doc}");
+    let (_, open) = doc.split_once("## Open points").unwrap();
+    assert!(open.contains(past) && !open.contains(old), "{doc}");
+}
+
+/// A run on the Tamma AI flow without a round limit (`desktop-requirements` 1.1.0).
+fn on_the_unlimited_flow(h: &Harness) -> (Arc<Model>, Arc<FakeBrain>, Arc<Workflows>) {
+    let (model, brain) = (Model::new(), FakeBrain::new());
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    let wf = Arc::new(open(h, &model, Some(&brain), 0));
+    set_dial(&wf, 0);
+    (model, brain, wf)
+}
+
+fn asks(texts: &[&str]) -> Value {
+    json!({"phase": "questions", "questions": texts})
+}
+
+fn shown(r: &Value) -> Vec<&str> {
+    r["wait"]["questions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .iter()
+        .map(|q| q["text"].as_str().unwrap())
+        .collect()
+}
+
+/// The person answers only the first question shown and leaves the others blank.
+fn answer_first(wf: &Workflows, run: &str, text: &str) {
+    let r = get(wf, run);
+    let w = &r["wait"];
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": w["wait_id"], "choice": "answer",
+            "answers": [{"question_id": w["questions"][0]["id"], "answer": text}]}),
+        "local:test",
+    )
+    .unwrap();
+}
+
+/// Six rounds on Tamma AI, each with a new point: every one is asked, also when the step tries
+/// to ask nothing, and no question answered before is sent or shown again, though each assessment
+/// lists them all.
+#[test]
+fn tamma_ai_asks_a_point_still_open_after_round_three_and_no_answered_one_again() {
+    let h = Harness::new();
+    let (model, brain, wf) = on_the_unlimited_flow(&h);
+    let points: Vec<String> = (1..=6).map(|n| format!("Point {n}?")).collect();
+    for n in 1..=6 {
+        let listed: Vec<(&str, &str)> =
+            points[..n].iter().map(|p| (p.as_str(), "medium")).collect();
+        model.push("assess", assessed(&listed));
+        // From round 4 the step asks nothing by itself; before, it repeats the first question.
+        model.push(
+            "ask",
+            if n > 3 {
+                asks(&[])
+            } else {
+                asks(&[points[0].as_str(), points[n - 1].as_str()])
+            },
+        );
+    }
+    let all: Vec<(&str, &str)> = points.iter().map(|p| (p.as_str(), "medium")).collect();
+    model.push("assess", assessed(&all));
+    model.push("ask", asks(&[]));
+    let (_, run) = start(&wf, "Let people export invoices");
+    for (i, point) in points.iter().enumerate() {
+        let r = get(&wf, &run);
+        assert_eq!(r["engine"], "brain", "{r}");
+        assert_eq!(r["stage"], "ask", "{r}");
+        assert_eq!(r["round"], i + 1, "{r}");
+        assert_eq!(shown(&r), [point.as_str()], "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        answer_all(&wf, &run, "As on the invoices page");
+    }
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["assumed"], false, "{r}");
+    let mut settled = vec![Value::Null; 5];
+    settled.push(json!("answers"));
+    assert_eq!(settled_sent(&brain), settled);
+}
+
+/// A question left blank in round 1: it is not asked again as a question, a new point still is,
+/// and `settled_by` says `left_to_tamma` once nothing is left to ask. The document lists the
+/// blank one for the person, whatever the writer decides, and they approve.
+#[test]
+fn a_question_left_blank_on_tamma_ai_stays_the_persons_and_covers_no_later_point() {
+    let h = Harness::new();
+    let (model, brain, wf) = on_the_unlimited_flow(&h);
+    let (who, format, past) = (
+        "Who may export?",
+        "Which format?",
+        "Are past ones included?",
+    );
+    model.push("assess", assessed(&[(who, "medium"), (format, "medium")]));
+    model.push("ask", asks(&[who, format]));
+    for _ in 0..2 {
+        model.push("assess", assessed(&[(format, "medium"), (past, "medium")]));
+        model.push("ask", asks(&[]));
+    }
+    model.push(
+        "write",
+        asks_every_item(
+            json!([{"about": format, "chose": "Only spreadsheets", "keeps_existing": true, "why": "As today"},{"about": past, "chose": "Past ones are left out", "keeps_existing": true, "why": "The answer says so", "ask_id": "r2q1"}]),
+            json!([]),
+        ),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    answer_first(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["round"], 2, "{r}");
+    assert_eq!(shown(&r), [past], "{r}");
+    answer_all(&wf, &run, "No");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(settled_sent(&brain), [Value::Null, json!("left_to_tamma")]);
+    assert_eq!(r["assumption_reason"], "no_new_questions", "{r}");
+    let doc = r["document"].as_str().unwrap();
+    assert!(!doc.contains("Only spreadsheets"), "{doc}");
+    let (_, open) = doc.split_once("## Open points").unwrap();
+    assert!(open.contains(format) && !open.contains(past), "{doc}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+}
+
+/// Round 1 skipped whole, then a change: the point found then is asked. The skipped one is not,
+/// and stays Tamma's decision, listed in the document.
+#[test]
+fn a_whole_round_skipped_on_tamma_ai_covers_no_later_point() {
+    let h = Harness::new();
+    let (model, brain, wf) = on_the_unlimited_flow(&h);
+    let (who, past) = ("Who may export?", "Are past ones included?");
+    let decided = |more: &[Value]| {
+        let mut all = vec![
+            json!({"about": who, "chose": "Admins may export", "keeps_existing": true, "why": "As today"}),
+        ];
+        all.extend_from_slice(more);
+        asks_every_item(json!(all), json!([]))
+    };
+    model.push("assess", assessed(&[(who, "medium")]));
+    model.push("ask", asks(&[who]));
+    model.push("write", decided(&[]));
+    for _ in 0..2 {
+        model.push("assess", assessed(&[(who, "medium"), (past, "medium")]));
+        model.push("ask", asks(&[]));
+    }
+    model.push("write", decided(&[json!({"about": past, "chose": "Past ones are left out", "keeps_existing": true, "why": "The answer says so", "ask_id": "r2q1"})]));
+    let (_, run) = start(&wf, "Let people export invoices");
+    respond(&wf, &run, "proceed");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert!(
+        r["document"]
+            .as_str()
+            .unwrap()
+            .contains("Admins may export"),
+        "{r}"
+    );
+    // Nothing was asked and nothing said: the skip was the answer to the wait.
+    assert_eq!(settled_sent(&brain), Vec::<Value>::new());
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
+            "change": "Add a date column"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(shown(&r), [past], "{r}");
+    answer_all(&wf, &run, "No");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(settled_sent(&brain), [Value::Null, json!("left_to_tamma")]);
+    let doc = r["document"].as_str().unwrap();
+    assert!(doc.contains("Admins may export"), "{doc}");
+    assert!(!doc.contains("## Open points"), "{doc}");
+}
+
+/// The benchmark case (#1232): the ticket says "every later meeting", and whether past ones are
+/// excluded is open. The assessment rates it low or medium, the asking step asks nothing, and the
+/// writer links it to another question's answer and decides it. The person is asked all the same:
+/// as a question when it is medium, on the open points otherwise, and never told a decision.
+#[test]
+fn whether_past_meetings_are_excluded_is_the_persons_to_say() {
+    let taken = "What happens when the new slot is taken?";
+    let past = "Are past ones excluded?";
+    for (severity, asked) in [("medium", true), ("low", false)] {
+        let h = Harness::new();
+        let (model, brain, wf) = on_the_unlimited_flow(&h);
+        model.push("assess", assessed(&[(taken, "medium")]));
+        model.push("ask", asks(&[taken]));
+        for _ in 0..2 {
+            model.push("assess", assessed(&[(past, severity)]));
+            model.push("ask", asks(&[]));
+        }
+        model.push(
+            "write",
+            asks_every_item(
+                json!([{"about": past, "chose": "Past meetings move as well", "keeps_existing": true,
+                    "why": "Follows the answer", "ask_id": "r1q1"}]),
+                json!([]),
+            ),
+        );
+        let (_, run) = start(&wf, "Move this and every later meeting to another time");
+        answer_all(&wf, &run, "No preference, use your judgment");
+        let r = get(&wf, &run);
+        if asked {
+            assert_eq!(r["stage"], "ask", "{severity}: {r}");
+            assert_eq!(shown(&r), [past], "{severity}: {r}");
+            assert_eq!(settled_sent(&brain), [Value::Null]);
+            continue;
+        }
+        assert_eq!(r["stage"], "approve", "{severity}: {r}");
+        let doc = r["document"].as_str().unwrap();
+        assert!(!doc.contains("Past meetings move as well"), "{doc}");
+        let (_, open) = doc.split_once("## Open points").unwrap();
+        assert!(open.contains(past), "{doc}");
+    }
+}
+
+/// A run on the flow from before `settled_by` (`desktop-requirements` 1.0.0), behind a gateway
+/// that lists the field: it goes the way it goes behind one that does not.
+#[test]
+fn a_run_on_the_older_flow_goes_as_before() {
+    let gone = |lists: bool, answer: &str| {
+        let h = Harness::new();
+        let (model, brain) = (Model::new(), FakeBrain::new());
+        brain.settles_ask.store(lists, Ordering::SeqCst);
+        brain.ignores_settled.store(true, Ordering::SeqCst);
+        let wf = open(&h, &model, Some(&brain), 1);
+        set_dial(&wf, 0);
+        let (who, past) = ("Who may export?", "Are past ones included?");
+        model.push("assess", assessed(&[(who, "medium")]));
+        model.push("ask", asks(&[who]));
+        model.push("assess", assessed(&[(who, "medium"), (past, "medium")]));
+        let (_, run) = start(&wf, "Let people export invoices");
+        answer_all(&wf, &run, answer);
+        let r = get(&wf, &run);
+        assert_eq!(r["engine"], "brain", "{r}");
+        let kept: Vec<Value> = [
+            "stage",
+            "round",
+            "assumed",
+            "assumption_reason",
+            "document",
+            "waiting_for_you",
+        ]
+        .iter()
+        .map(|k| r[k].clone())
+        .collect();
+        (kept, model.stages(), settled_sent(&brain))
+    };
+    for answer in ["Admins only", "No preference"] {
+        let before = gone(false, answer);
+        assert_eq!(before.0[0], "approve");
+        assert_eq!(before.0[1], 1, "its own limit holds");
+        assert_eq!(gone(true, answer), before, "{answer}");
+    }
 }

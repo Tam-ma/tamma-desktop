@@ -1151,6 +1151,12 @@ fn push_approval(approval: ApprovalRequest, out: &mut Vec<Inbound>) {
     out.push(Inbound::Approval(approval));
 }
 
+/// What an account whose bridge is older than Tamma is told. The bridge is not shipped with the
+/// app: the person builds it (`packages/claude-sdk-bridge/README.md`).
+const BRIDGE_OUTDATED: &str = "the Claude SDK bridge is older than this version of Tamma, so the \
+    turn did not start: update and rebuild `@tamma/claude-sdk-bridge` from this Tamma version, or \
+    set the account's `transport` to `stream_json`";
+
 /// The `@tamma/claude-sdk-bridge` NDJSON protocol (v2).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BridgeWire;
@@ -1212,6 +1218,12 @@ impl Wire for BridgeWire {
                 let mut out = Vec::new();
                 push_approval(approval, &mut out);
                 out
+            }
+            // The bridge's refusal of a `start` field it does not know (`onlyKeys`).
+            Some("error")
+                if str_at(&v, "message").is_some_and(|m| m.starts_with("unknown field `")) =>
+            {
+                vec![Inbound::Fatal(ProviderError::unsupported(BRIDGE_OUTDATED))]
             }
             Some("error") => vec![Inbound::Fatal(classify_text(
                 str_at(&v, "message").unwrap_or("the Claude SDK bridge failed"),
@@ -1974,6 +1986,11 @@ impl ClaudeDriver {
                     "--include-partial-messages".into(),
                     "--permission-prompt-tool=stdio".into(),
                 ];
+                if req.private_folder {
+                    // Nothing resumes it, so no transcript folder is left per attempt.
+                    args.push("--no-session-persistence".into());
+                }
+                let own_mcp_only = req.own_mcp_only || req.private_folder;
                 if let Some(model) = model {
                     args.push(format!("--model={model}"));
                 }
@@ -2016,7 +2033,7 @@ impl ClaudeDriver {
                     // Mutating tools always go through the local argument approval handler.
                     // Never pre-approve even read-only tools when there is no explicit project
                     // working directory, because `spawn_peer` falls back to `ctx.profile_root`.
-                    let read_only = if ctx.cwd.is_some() {
+                    let read_only = if ctx.cwd.is_some() && !req.private_folder {
                         tools
                             .iter()
                             .filter(|name| {
@@ -2032,11 +2049,12 @@ impl ClaudeDriver {
                         args.push(read_only.join(","));
                     }
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
-                    if !req.own_mcp_only {
+                    if !own_mcp_only {
                         args.push("--strict-mcp-config".into());
                     }
                     // Keep host permission rules out of restricted turns while retaining CLI login.
                     let sources = if ctx.cwd.is_some()
+                        && !req.private_folder
                         && read_only.len() == tools.len()
                         && ctx.instance.account_home == crate::registry::AccountHome::Isolated
                     {
@@ -2045,13 +2063,16 @@ impl ClaudeDriver {
                         "--setting-sources="
                     };
                     args.push(sources.into());
+                } else if req.private_folder {
+                    // No tool list, but the same rule: none of the person's settings.
+                    args.push("--setting-sources=".into());
                 }
-                if req.own_mcp_only {
+                if own_mcp_only {
                     // A stage turn: the person's MCP servers and claude.ai connectors are not
                     // loaded (Claude Code waits for each to connect, up to 30 s, before the turn).
                     args.push("--strict-mcp-config".into());
                 }
-                if req.allowed_tools.is_some() || shared_folder {
+                if req.allowed_tools.is_some() || shared_folder || req.private_folder {
                     // A person's own `defaultMode` (e.g. `bypassPermissions`) must not skip
                     // Tamma's approval.
                     args.push("--permission-mode=default".into());
@@ -2118,7 +2139,7 @@ impl ClaudeDriver {
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
                     start["allowedTools"] = json!(tools);
-                    if (ctx.cwd.is_none() && !tools.is_empty())
+                    if ((ctx.cwd.is_none() || req.private_folder) && !tools.is_empty())
                         || tools
                             .iter()
                             .any(|t| !matches!(t.as_str(), "Read" | "read" | "Grep" | "Glob"))
@@ -2126,6 +2147,11 @@ impl ClaudeDriver {
                         // Older bridges reject unknown start fields, before launching a turn.
                         start["requireToolApproval"] = json!(true);
                     }
+                }
+                if req.private_folder {
+                    // Like the two above: an older bridge refuses the turn rather than load
+                    // the person's settings.
+                    start["ownSettingsOnly"] = json!(true);
                 }
                 if let Some(n) = req.max_turns {
                     start["maxTurns"] = json!(n);

@@ -33,6 +33,10 @@ message, never held for the Orchestrator again, across a restart too.
 - The driver still marked a run as assumed after `settled_by: answers`. Only the test that follows
   the engine's own run to the end showed it.
 
+- The test server followed an old rule: it went on to write when incorporate reported nothing new.
+  The real 1.1.0 flow asks whenever the assessment is unclear. Tests against the wrong copy would
+  have hidden or invented a round limit.
+
 ## Keep doing
 - Copy the server's own test run into the test server, step by step.
 
@@ -40,5 +44,5 @@ message, never held for the Orchestrator again, across a restart too.
 - Letting a test server hand out the same token for ever: it hides a client that keeps an old one.
 
 ## Open
-- Nothing here has run against the real gateway. It takes the field, but the cells still run engine
-  24, so the field has no effect yet.
+- Nothing here has run against the real gateway. Production runs engine 25, and the field takes
+  effect in runs of `desktop-requirements` 1.1.0, which only a client that declares it gets.

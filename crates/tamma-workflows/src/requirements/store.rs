@@ -351,6 +351,9 @@ pub(crate) struct LocalData {
     /// The points the question rounds so far were given to ask (see
     /// [`super::stages::StageInputs::asked_points`]).
     pub asked_points: Vec<String>,
+    /// The points the person left to Tamma by skipping the questions (see
+    /// [`super::stages::StageInputs::skipped_points`]).
+    pub skipped_points: Vec<String>,
     /// Every question asked, in the local wording.
     pub questions: Vec<ReqQuestion>,
     pub answers: Vec<super::stages::AnswerRound>,
@@ -370,6 +373,9 @@ pub(crate) struct LocalData {
 
 /// Where the points a run's question rounds were given to ask are kept.
 const ASKED_POINTS_SCOPE: &str = "requirements.asked_points";
+
+/// Where the points the person skipped are kept.
+const SKIPPED_POINTS_SCOPE: &str = "requirements.skipped_points";
 
 /// Where who asked for a run's current change is kept.
 const CHANGE_BY_SCOPE: &str = "requirements.change_by";
@@ -488,9 +494,13 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     let mut d = local_data(conn, run_id)?;
     d.change_by = change_author(crate::inputs::kept_strict(conn, CHANGE_BY_SCOPE, run_id)?);
     // Unreadable or not kept: no point counts as given to ask before.
-    d.asked_points = crate::inputs::kept(conn, ASKED_POINTS_SCOPE, run_id)?
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let points = |scope: &str| -> Result<Vec<String>> {
+        Ok(crate::inputs::kept(conn, scope, run_id)?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    };
+    d.asked_points = points(ASKED_POINTS_SCOPE)?;
+    d.skipped_points = points(SKIPPED_POINTS_SCOPE)?;
     d.assumed = super::assumed::read_kept(crate::inputs::kept_strict(
         conn,
         super::assumed::SCOPE,
@@ -525,6 +535,7 @@ fn local_data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                 clarified: r.get(2)?,
                 seeds: parse(r.get(3)?),
                 asked_points: Vec::new(),
+                skipped_points: Vec::new(),
                 questions: parse(r.get(4)?),
                 answers: parse(r.get(5)?),
                 change_request: r.get(6)?,
@@ -567,15 +578,15 @@ pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Resul
         Some(by) => crate::inputs::keep(conn, CHANGE_BY_SCOPE, run_id, &Value::from(by))?,
         None => crate::inputs::forget(conn, CHANGE_BY_SCOPE, run_id)?,
     }
-    if d.asked_points.is_empty() {
-        crate::inputs::forget(conn, ASKED_POINTS_SCOPE, run_id)?;
-    } else {
-        crate::inputs::keep(
-            conn,
-            ASKED_POINTS_SCOPE,
-            run_id,
-            &serde_json::to_value(&d.asked_points)?,
-        )?;
+    for (scope, points) in [
+        (ASKED_POINTS_SCOPE, &d.asked_points),
+        (SKIPPED_POINTS_SCOPE, &d.skipped_points),
+    ] {
+        if points.is_empty() {
+            crate::inputs::forget(conn, scope, run_id)?;
+        } else {
+            crate::inputs::keep(conn, scope, run_id, &serde_json::to_value(points)?)?;
+        }
     }
     if d.assumed.is_empty() {
         crate::inputs::forget(conn, super::assumed::SCOPE, run_id)?;

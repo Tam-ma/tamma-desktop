@@ -1591,6 +1591,7 @@ fn judge_outside_only_item(
         model: base_req.model.clone(),
         options: base_req.options.clone(),
         strict_pin: base_req.strict_pin,
+        private_folder: base_req.private_folder,
     };
     chat.reply(&req).ok().is_some_and(|reply| {
         reply.tool_calls.is_empty() && parse_strict_judge_approval(&reply.text)
@@ -8947,6 +8948,7 @@ impl Workflows {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         })
     }
 
@@ -10837,6 +10839,7 @@ impl Workflows {
                         model: None,
                         options: None,
                         strict_pin: false,
+                        private_folder: false,
                     };
                     let reply = self.cfg.ports.chat.reply(&completion_req);
                     #[derive(Deserialize)]
@@ -11035,6 +11038,7 @@ impl Workflows {
                     model: None,
                     options: None,
                     strict_pin: false,
+                    private_folder: false,
                 };
                 let was_reused = reused.is_some();
                 let mut preserved_negatives = NegativeReplyFindings::default();
@@ -11551,6 +11555,7 @@ mod tests {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
         let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
         let chat = PromptKeeper::default();
@@ -13728,6 +13733,7 @@ mod tests {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
 
         // Astra round 10 finding 2 exact repro: 2,048-byte text with `token=\t[empty]`.
@@ -13947,6 +13953,7 @@ mod tests {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
 
         // First reply collapses 3 sources into 1 inner array; retry returns 3 inner arrays -> passes!
@@ -14072,6 +14079,7 @@ mod tests {
             model: None,
             options: None,
             strict_pin: false,
+            private_folder: false,
         };
         let all_true_retry = mk_reply(
             r#"{"landing_goal":"local_merge","sources":[[{"text":"Add move endpoint","done":true}],[{"text":"Add move panel","done":true}]],"tasks":[true,true]}"#,

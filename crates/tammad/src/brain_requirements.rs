@@ -730,6 +730,31 @@ mod tests {
         }
     }
 
+    /// What is new reaches the server from `incorporate` alone: it has no rule for an
+    /// assessment's.
+    #[test]
+    fn only_a_receipt_without_a_verdict_carries_new_questions() {
+        for new in [None, Some(true), Some(false)] {
+            for verdict in [
+                None,
+                Some(Verdict::Proceed),
+                Some(Verdict::Clarify),
+                Some(Verdict::Escalate),
+            ] {
+                let sent = wire_receipt(&ReqReceipt {
+                    verdict,
+                    new_questions: new,
+                    ..ReqReceipt::succeeded()
+                });
+                assert_eq!(
+                    sent.requirements.unwrap().new_questions,
+                    new.filter(|_| verdict.is_none()),
+                    "{verdict:?} {new:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn decisions_map_to_the_runtime() {
         let d: Decision = serde_json::from_value(json!({"kind": "await_human", "body": {

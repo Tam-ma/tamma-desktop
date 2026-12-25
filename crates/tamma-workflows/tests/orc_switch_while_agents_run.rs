@@ -137,6 +137,7 @@ fn chat_request(text: &str, pin: Option<(&str, &str)>) -> ChatRequest {
         }),
         options: None,
         strict_pin: false,
+        private_folder: false,
     }
 }
 

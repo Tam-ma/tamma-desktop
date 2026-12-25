@@ -105,15 +105,8 @@ pub(crate) fn record_settled_points(
 }
 
 fn same_point(a: &str, b: &str) -> bool {
-    let text = |s: &str| {
-        s.trim()
-            .trim_end_matches(['?', '.'])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
-    text(a) == text(b)
+    use crate::requirements::policy::question_key;
+    question_key(a) == question_key(b)
 }
 
 pub(crate) fn is_settled(point: &str, settled: &[Settled]) -> bool {

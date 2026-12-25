@@ -450,6 +450,7 @@ jobs:
           # The agent's commands through the real launcher under bubblewrap, including local
           # servers and local connections across a turn's commands.
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test private_folder_turns
           # TAM-110: the project checks Tamma runs itself, confined as the agent's commands.
           cargo build -p tammad --bin tammad
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tammad --lib -- brain_exec::tests::sec816_gap
@@ -635,6 +636,9 @@ jobs:
       # The agent's commands through the real launcher, and the local test server tickets
       # (`net.listen.local`): only an approved, ticketed run of the exact command listens.
       - run: cargo test --locked -p tamma-providers --test agent_shell_commands
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      - run: cargo test --locked -p tamma-providers --test private_folder_turns
         env:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
       # TAM-110: Tamma's own runs of the project checks run agent-written code in the same
