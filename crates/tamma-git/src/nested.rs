@@ -198,7 +198,11 @@ fn changed_at(
 
 /// The repositories nested in `checkout` (paths in it) that are there. In one that is not,
 /// nothing can change and git starts nothing.
-fn checked_out(git: &Git, checkout: &Path, index: Option<&Path>) -> Result<Vec<PathBuf>> {
+pub(crate) fn checked_out(
+    git: &Git,
+    checkout: &Path,
+    index: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
     let mut cmd = git.cmd(checkout);
     if let Some(index) = index {
         cmd = cmd.index_file(index);

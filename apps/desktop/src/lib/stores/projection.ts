@@ -1553,7 +1553,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const details = flowLabel ? [flowLabel] : [];
       const labels: Record<string, string> = {
         // A held built-in tool call has no start proposal: it waits for the person's OK.
-        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? i18n.t("chat.start.ready") : i18n.t("chat.tool.needsOk"),
+        "ORC.TOOL.APPROVAL_REQUIRED": proposalId
+          ? i18n.t("chat.start.ready")
+          // A yes in chat can't remove it: Tamma says what is unsaved and where to remove it.
+          : p["tool"] === "worktree.remove" ? i18n.t("chat.tool.copyStays") : i18n.t("chat.tool.needsOk"),
         "ORC.TOOL.DENIED": "Action blocked by your settings",
         "ORC.TOOL.FAILED": "Tamma could not complete the action",
       };

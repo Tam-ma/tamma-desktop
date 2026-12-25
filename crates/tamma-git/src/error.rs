@@ -60,6 +60,9 @@ pub enum GitError {
     /// `nested`: only a repository nested in it makes it dirty.
     #[error("{}", dirty(path, *nested))]
     Dirty { path: PathBuf, nested: bool },
+    /// The checkout holds something else than when its removal was decided. Nothing was removed.
+    #[error("the working copy changed since Tamma looked at it; nothing was removed")]
+    ChangedSince,
     /// Repositories nested in the checkout to merge into hold changes, or can't be checked.
     /// The message names none: it can reach an event or a model ([`GitError::nested`]).
     #[error("a repository nested in the parent checkout has uncommitted changes or can't be checked safely; nothing was merged")]
@@ -110,6 +113,7 @@ impl GitError {
             GitError::Conflict(_)
             | GitError::SecretBlocked(_)
             | GitError::Dirty { .. }
+            | GitError::ChangedSince
             | GitError::ParentNested(_)
             | GitError::Unstable
             | GitError::RestoreRefused(_) => ErrorCode::Conflict,

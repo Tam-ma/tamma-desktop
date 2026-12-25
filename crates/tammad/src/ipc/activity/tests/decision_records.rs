@@ -125,6 +125,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         FailureRequiresReview,
         CompletionNeedsVerification,
         OutsideProject,
+        RunNotFinished,
         ActionMissing,
         RememberedDecision,
         BudgetRule,
@@ -192,6 +193,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
             OutsideProject => {
                 "this changes another project; that project's own thread does it instead"
             }
+            RunNotFinished => "a run that is not finished still uses this working copy",
             ActionMissing => {
                 "Tamma does not know this command yet (ACTION.MISSING), so it asks you"
             }

@@ -19,6 +19,7 @@
 //!   settings), for `git-commit-push`.
 //! * [`nested`] — repositories nested in a checkout: read and staged without running theirs.
 //! * [`hook_setup`] — the project's hooks, and whether an agent changed them.
+//! * [`unsaved`] — what removing a checkout would take with it.
 //! * [`init`] — `git init` in a folder the person asked to make a repository (never on its own).
 //! * [`repos`] — `repos.find`, the bounded search for a project's repositories (flow parameters,
 //!   code floors).
@@ -45,6 +46,7 @@ pub mod secret_guard;
 pub mod secret_hook;
 pub mod setup;
 pub mod sync;
+pub mod unsaved;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};
@@ -67,6 +69,7 @@ pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
 pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
 pub use sync::{BaseUnread, BranchSyncOutcome, LandsOn};
+pub use unsaved::{Unsaved, MAX_NAMED};
 pub use worktrees::{
     dir_size_excluding_git, ready_to_merge_message, CreateOptions, CreateRequest, Dirt, Landing,
     MergeBack, RemoveOptions, RemoveOutcome, RootBlock, RootUpdate, WorktreeSize, WorktreeStatus,
@@ -120,6 +123,10 @@ pub struct WorkspaceConfig {
     /// (checkouts made with `inside` only).
     #[doc(hidden)]
     pub before_worktree_add: Option<TestHook>,
+    /// Tests only: runs under the lock, just before a removal looks again at the checkout it
+    /// was decided on.
+    #[doc(hidden)]
+    pub before_seen_check: Option<TestHook>,
 }
 
 impl WorkspaceConfig {
@@ -134,6 +141,7 @@ impl WorkspaceConfig {
             before_locked_inside_check: None,
             before_origin_fetch: None,
             before_worktree_add: None,
+            before_seen_check: None,
         }
     }
 

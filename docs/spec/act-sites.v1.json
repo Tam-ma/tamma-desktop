@@ -2715,6 +2715,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-git/src/unsaved.rs",
+      "function": "remove_junk",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(checkout.join(rel))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-git/src/worktrees.rs",
       "function": "create_checkout_inside",
       "kind": "fs_write",

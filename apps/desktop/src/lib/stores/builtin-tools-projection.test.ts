@@ -34,6 +34,7 @@ describe("Tamma's built-in tools in the project thread", () => {
       [
         ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "issue.read" }),
         ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", tool: "issue.update" }),
+        ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", tool: "worktree.remove" }),
         ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "wake.schedule" }),
         ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "issue.work" }),
         ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "providers.models" }),
@@ -47,6 +48,7 @@ describe("Tamma's built-in tools in the project thread", () => {
     expect(labels).toEqual([
       "Tamma read an issue",
       "Needs your OK",
+      "Working copy kept",
       "Tamma scheduled a wake-up",
       "Tamma started work on an issue",
       "Tamma checked available models",

@@ -8,6 +8,7 @@ use crate::error::{GitError, Result};
 use crate::registry::{validate_workflow_id, CheckoutMode, Ownership, WorktreeRecord};
 use crate::repo_lock::{RepoGuard, RepoIdentity};
 use crate::runner::{rel_path, split_nul, Git};
+use crate::unsaved::Unsaved;
 use crate::{hygiene, nested};
 use crate::{FailPoint, Workspace};
 
@@ -442,6 +443,15 @@ pub struct RemoveOptions {
     /// Optional generation fence; the removal is refused if the record moved on.
     #[serde(default)]
     pub expected_generation: Option<u64>,
+}
+
+/// What a removal leaves behind, and what it was decided on.
+#[derive(Clone, Copy, Default)]
+struct Keep<'a> {
+    branch: bool,
+    checkpoints: bool,
+    /// The removal goes on only while the checkout still holds this, or nothing unsaved.
+    seen: Option<&'a Unsaved>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1127,7 +1137,7 @@ impl Workspace {
     /// Removes a managed worktree. Dirty checkouts are refused unless `force`; unregistered
     /// paths (foreign content) are never deleted.
     pub fn remove(&self, worktree_id: &str, opts: &RemoveOptions) -> Result<RemoveOutcome> {
-        self.remove_inner(worktree_id, opts, None, None, false, false)
+        self.remove_inner(worktree_id, opts, None, None, Keep::default())
     }
 
     /// Removes only a clean checkout, to free its space: the run branch is always kept (with
@@ -1141,9 +1151,39 @@ impl Workspace {
             &RemoveOptions::default(),
             None,
             None,
-            true,
-            true,
+            Keep {
+                branch: true,
+                checkpoints: true,
+                seen: None,
+            },
         )
+    }
+
+    pub(crate) fn run_before_seen_check(&self) {
+        if let Some(hook) = &self.config.before_seen_check {
+            (hook.0)();
+        }
+    }
+
+    /// Removes only a checkout, decided on `seen`: the run branch and every checkpoint are kept.
+    /// It is looked at again right before, under the repository's lock: when it holds something
+    /// else by now, nothing is removed ([`GitError::ChangedSince`]).
+    pub fn remove_seen(
+        &self,
+        worktree_id: &str,
+        seen: &Unsaved,
+        expected_generation: Option<u64>,
+    ) -> Result<RemoveOutcome> {
+        let opts = RemoveOptions {
+            force: !seen.is_none(),
+            expected_generation,
+        };
+        let keep = Keep {
+            branch: true,
+            checkpoints: true,
+            seen: Some(seen),
+        };
+        self.remove_inner(worktree_id, &opts, None, None, keep)
     }
 
     /// Older runs left their checkpoint commit checked out after local integration.
@@ -1201,8 +1241,7 @@ impl Workspace {
             &RemoveOptions::default(),
             Some((Some(base), head)),
             None,
-            false,
-            false,
+            Keep::default(),
         )
     }
 
@@ -1214,8 +1253,7 @@ impl Workspace {
             &RemoveOptions::default(),
             Some((None, head)),
             None,
-            false,
-            false,
+            Keep::default(),
         )
     }
 
@@ -1247,7 +1285,11 @@ impl Workspace {
             force: true,
             expected_generation: Some(cp.generation),
         };
-        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp), keep_branch, false)
+        let keep = Keep {
+            branch: keep_branch,
+            ..Keep::default()
+        };
+        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp), keep)
     }
 
     /// Whether the run branch has a remote-tracking ref, i.e. it was pushed.
@@ -1429,8 +1471,7 @@ impl Workspace {
         opts: &RemoveOptions,
         merged: Option<(Option<&str>, &str)>,
         failure: Option<&crate::TurnCheckpoint>,
-        keep_branch: bool,
-        keep_checkpoints: bool,
+        keep: Keep<'_>,
     ) -> Result<RemoveOutcome> {
         let rec = self.get(worktree_id)?;
         let _guard = self.lock_record(&rec);
@@ -1516,18 +1557,23 @@ impl Workspace {
             .any(|e| same_path(&e.path, &rec.worktree_path));
         if registered {
             if !opts.force {
-                if let Some(dirt) = self.dirt(&rec.worktree_path)? {
+                if let Some(dirt) = self.dirt_but(&rec.worktree_path, keep.branch)? {
                     return Err(GitError::Dirty {
                         path: rec.worktree_path.clone(),
                         nested: matches!(dirt, Dirt::Nested(_)),
                     });
                 }
             }
-            if keep_branch {
+            // A decision that named the commits only the checkout holds may take them.
+            if keep.branch && keep.seen.is_none_or(Unsaved::is_none) {
                 self.ensure_head_is_held(&rec)?;
             }
             // A setup still running in the checkout would keep writing into it.
             self.stop_setup(&rec.worktree_id);
+            if let Some(seen) = keep.seen {
+                self.run_before_seen_check();
+                seen.check(&self.unsaved(&rec))?;
+            }
             // Unlink read-only dependency symlinks cleanly before Git removes the worktree so
             // the original checkout's dependencies are never touched. Abort if cleanup fails.
             if let Some(deps) = &rec.deps {
@@ -1543,6 +1589,9 @@ impl Workspace {
                 .args(["worktree", "unlock", "--end-of-options"])
                 .arg(&rec.worktree_path)
                 .run_allow_fail();
+            if keep.branch && !opts.force {
+                crate::unsaved::remove_junk(&self.git, &rec.worktree_path)?;
+            }
             let mut cmd = self.git.cmd(repo_dir).args(["worktree", "remove"]);
             if opts.force {
                 cmd = cmd.arg("--force");
@@ -1566,7 +1615,7 @@ impl Workspace {
             if tip.success() {
                 let short = branch.trim_start_matches("refs/heads/");
                 let tip_oid = tip.text();
-                if keep_branch {
+                if keep.branch {
                     branch_retained = Some(short.to_owned());
                 } else if let Some(expected) = merged
                     .map(|(_, head)| head)
@@ -1590,7 +1639,7 @@ impl Workspace {
         }
 
         let retain = |cp: &crate::TurnCheckpoint| {
-            keep_checkpoints || ((merged.is_some() || failure.is_some()) && cp.after.is_some())
+            keep.checkpoints || ((merged.is_some() || failure.is_some()) && cp.after.is_some())
         };
         let pins: Vec<String> = self.read(|m| {
             m.checkpoints
@@ -2008,6 +2057,11 @@ impl Workspace {
 
     /// What makes [`Workspace::is_dirty`] true, for a message that can name it.
     pub fn dirt(&self, worktree: &Path) -> Result<Option<Dirt>> {
+        self.dirt_but(worktree, false)
+    }
+
+    /// Like [`Self::dirt`]; with `junk_is_fine`, not for the files the system leaves in a folder.
+    fn dirt_but(&self, worktree: &Path, junk_is_fine: bool) -> Result<Option<Dirt>> {
         let out = self
             .git
             .cmd(worktree)
@@ -2022,6 +2076,9 @@ impl Workspace {
             let Some(rest) = entry.strip_prefix(b"?? ") else {
                 return Ok(Some(Dirt::Own));
             };
+            if junk_is_fine && crate::unsaved::is_junk(&rel_path(rest)) {
+                continue;
+            }
             let rel = String::from_utf8_lossy(rest);
             let is_managed_link = linked.iter().any(|e| e == rel.as_ref())
                 && std::fs::symlink_metadata(worktree.join(rel.as_ref()))
