@@ -677,7 +677,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             findings.push_str("An openPoints entry that restates a question already asked is {\"point\": \"the point\", \"restates\": \"the question's id, for example r1q5\", \"description\": \"the point again\"}; any other entry is the point as a string.\n");
             if let Some(items) = inp.asked_items.brief() {
                 // Read by `scope_lines`.
-                findings.push_str("An outOfScope entry that shares words with an asked item, or leaves one out, is {\"description\": \"the line\", \"drops\": [the ids (ASK-n) of the asked items it leaves out]}; \"drops\" is [] when it leaves none out. Any other entry is the line as a string. Tamma asks the person about every item named in \"drops\".\n");
+                findings.push_str("An outOfScope entry that shares words with an asked item, or leaves one out, is {\"description\": \"the line\", \"drops\": [the ids (ASK-n) of the asked items it leaves out]}; \"drops\" is [] when it leaves none out. An id written in the line counts as left out too. Any other entry is the line as a string. Tamma asks the person about every item named in \"drops\".\n");
                 findings.push_str(&items);
                 findings.push('\n');
             }

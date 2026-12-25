@@ -11598,6 +11598,38 @@ mod tests {
         }
     }
 
+    /// Only a list with one boolean per line answers for the lines; anything else leaves each
+    /// one counted as left out.
+    #[test]
+    fn a_left_out_answer_of_the_wrong_length_or_type_clears_no_line() {
+        let ledger = crate::asked::build(&[crate::asked::Source {
+            id: "m1".into(),
+            kind: crate::asked::SourceKind::Message,
+            text: "When a booking is cancelled, the room is free for that time again.".into(),
+        }]);
+        let delivered = "Restoring a cancelled booking is out of scope.";
+        assert_eq!(maybe_left_out(Some(&ledger), delivered).len(), 1);
+        let verdict = |answers: Value| {
+            left_out_verdict(&ledger, delivered, &answers, &mut Vec::new(), Ok(()))
+        };
+        assert_eq!(verdict(json!([false])), Ok(()));
+        for wrong in [
+            json!(null),
+            json!(false),
+            json!("false"),
+            json!({"0": false}),
+            json!([]),
+            json!([false, false]),
+            json!(["false"]),
+            json!([0]),
+            json!([null]),
+            json!([true]),
+        ] {
+            let why = verdict(wrong.clone()).expect_err(&wrong.to_string());
+            assert!(why.contains("ASK-1"), "{wrong}: {why}");
+        }
+    }
+
     /// A repair turn that found an item already met says why; the next ask check reads that
     /// explanation with the change. With no replies the evidence carries none.
     #[test]

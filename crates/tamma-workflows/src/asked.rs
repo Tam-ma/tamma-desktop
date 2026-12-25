@@ -365,7 +365,7 @@ pub fn build(sources: &[Source]) -> Ledger {
             }
             SourceKind::Answer | SourceKind::Assumption => sentences(&s.text)
                 .iter()
-                .filter_map(|u| undeferred(u))
+                .filter_map(|u| undeferred(u, s.kind == SourceKind::Answer))
                 .map(|u| (u, Role::Ask))
                 .collect(),
             SourceKind::Reply => reply_units(&s.text),
@@ -595,7 +595,7 @@ fn message_units(text: &str) -> Vec<(String, Option<String>)> {
     for (listed, body, lead) in ask_lines_led(text) {
         if listed {
             if !is_question(&body) {
-                out.extend(undeferred(&body).map(|u| (u, lead.clone())));
+                out.extend(undeferred(&body, false).map(|u| (u, lead.clone())));
             }
         } else {
             let mut found = Vec::new();
@@ -603,7 +603,7 @@ fn message_units(text: &str) -> Vec<(String, Option<String>)> {
             out.extend(
                 found
                     .iter()
-                    .filter_map(|u| undeferred(u))
+                    .filter_map(|u| undeferred(u, false))
                     .map(|u| (u, lead.clone())),
             );
         }
@@ -731,11 +731,13 @@ fn join_clauses(parts: &[&(Option<&'static str>, String)]) -> String {
 }
 
 /// The sentence less its clauses that leave the decision open ("no preference on the rest");
-/// `None` when every clause does.
-fn undeferred(sentence: &str) -> Option<String> {
+/// `None` when every clause does. `answer`: it answers a question ([`source_is_silent`]).
+fn undeferred(sentence: &str, answer: bool) -> Option<String> {
     let parts = clauses(sentence);
-    let kept: Vec<&(Option<&'static str>, String)> =
-        parts.iter().filter(|(_, c)| !defers(c)).collect();
+    let kept: Vec<&(Option<&'static str>, String)> = parts
+        .iter()
+        .filter(|(_, c)| !(defers(c) || (answer && source_is_silent(c))))
+        .collect();
     if kept.len() == parts.len() {
         return Some(sentence.to_owned());
     }
@@ -762,13 +764,15 @@ fn defers(sentence: &str) -> bool {
         "you decide",
         "your call",
     ];
-    DEFERS.iter().any(|d| s.contains(d)) || source_is_silent(&s)
+    DEFERS.iter().any(|d| s.contains(d))
 }
 
-/// "The ticket doesn't specify that": what the person was given does not settle it. Only said
-/// of the request itself, because "the export doesn't specify the currency" reports a bug.
-/// `lower` is in lower case with straight apostrophes.
-fn source_is_silent(lower: &str) -> bool {
+/// An answer's clause that says the request does not settle the question, and nothing else:
+/// "the ticket doesn't specify that". The request itself is the subject ("the support ticket"
+/// is something in the product) and nothing of substance follows the verb ("… so cap it at
+/// 100"). When unsure it is kept as an ask: an extra ask is seen, a lost one is not. Never
+/// read in a ticket or a message, where the same words report what is missing.
+fn source_is_silent(clause: &str) -> bool {
     const SOURCES: &[&str] = &[
         "ticket",
         "issue",
@@ -780,18 +784,23 @@ fn source_is_silent(lower: &str) -> bool {
         "requirements",
     ];
     const SILENT: &[&str] = &["specify", "mention", "state", "define", "cover"];
+    let lower = clause.to_lowercase().replace('’', "'");
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
         .collect();
-    words.iter().enumerate().any(|(i, w)| {
-        let verb = match words[i + 1..] {
-            ["doesn't" | "don't" | "didn't", verb, ..] => verb,
-            ["does" | "do" | "did", "not", verb, ..] => verb,
-            _ => return false,
-        };
-        SOURCES.contains(w) && SILENT.contains(&verb)
-    })
+    let words = match words[..] {
+        ["the" | "this" | "that" | "my" | "our", ..] => &words[1..],
+        _ => &words[..],
+    };
+    let (source, verb, rest) = match words {
+        [source, "doesn't" | "don't" | "didn't", verb, rest @ ..] => (source, verb, rest),
+        [source, "does" | "do" | "did", "not", verb, rest @ ..] => (source, verb, rest),
+        _ => return false,
+    };
+    SOURCES.contains(source)
+        && SILENT.contains(verb)
+        && matches!(rest, [] | ["that" | "it" | "this" | "anything"])
 }
 
 /// A clause that only acknowledges: every word of it thanks, agrees or praises ("OK",
@@ -867,7 +876,7 @@ fn contrasts(clause: &str) -> bool {
 fn reply_units(text: &str) -> Vec<(String, Role)> {
     let mut out = Vec::new();
     for sentence in sentences(text) {
-        let Some(sentence) = undeferred(&sentence) else {
+        let Some(sentence) = undeferred(&sentence, false) else {
             continue;
         };
         let parts = clauses(&sentence);
@@ -1319,73 +1328,77 @@ fn prose_sentences(text: &str) -> Vec<String> {
 /// phrase: each entry of a list that follows the phrase after a colon; otherwise the part of
 /// the sentence between colons that holds the phrase, the part after its last comma, and the
 /// parenthesis it sits in. A clause is matched against the items on its own, so a narrower
-/// one finds what a long sentence hides.
+/// one finds what a long sentence hides. The whole sentence comes first when it names an item
+/// that no clause of it does ("Note on ASK-1: freeing the room is not supported").
 fn left_out_clauses(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for sentence in prose_sentences(text) {
-        let lower = sentence.to_lowercase();
-        let Some((at, phrase)) = LEAVES_OUT
-            .iter()
-            .flat_map(|p| lower.match_indices(p).map(|(at, _)| (at, *p)))
-            .filter(|(at, p)| !names_what_is_refused(&lower[at + p.len()..], p))
-            .min_by_key(|(at, _)| *at)
-        else {
-            continue;
-        };
-        // `to_lowercase` can change byte lengths, one character growing where another
-        // shrinks: the offsets hold only where the sentence has the phrase at the same place.
-        // Fall back to the whole sentence otherwise.
-        let same_place = sentence
-            .get(at..at + phrase.len())
-            .is_some_and(|s| s.to_lowercase() == phrase);
-        if lower.len() != sentence.len() || !same_place {
-            out.push(sentence.clone());
-            continue;
+        let clauses = sentence_clauses(&sentence);
+        if !clauses.is_empty()
+            && names_an_item(&sentence)
+            && !clauses.iter().any(|c| names_an_item(c))
+        {
+            out.push(sentence);
         }
-        let before = &sentence[..at];
-        let after = &sentence[at + phrase.len()..];
-        if let Some(list) = list_after(after) {
-            out.extend(
-                list.split([',', ';'])
-                    .flat_map(|p| p.split(" and "))
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_owned),
-            );
-            continue;
-        }
-        let said = &sentence[at..at + phrase.len()];
-        // "ASK-1: moving rooms is not supported": the id before the colon is what it is about.
-        let head = before
-            .rsplit_once(':')
-            .filter(|(lead, _)| !only_ids(lead))
-            .map_or(before, |(_, h)| h);
-        let tail = after.split_once(':').map_or(after, |(t, _)| t);
-        out.push(format!("{head}{said}{tail}").trim().to_owned());
-        if let Some((_, inner)) = head.rsplit_once('(').filter(|(_, i)| !i.contains(')')) {
-            let closing = tail.split(')').next().unwrap_or_default();
-            out.push(format!("{inner}{said}{closing}").trim().to_owned());
-        }
-        if let Some((_, last)) = head.rsplit_once(',') {
-            out.push(format!("{last}{said}{tail}").trim().to_owned());
-        }
+        out.extend(clauses);
     }
     out
 }
 
-/// Whether `text` holds asked item ids and nothing else ("- ASK-1, ASK-2").
-fn only_ids(text: &str) -> bool {
-    let mut words = text
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .map(|w| w.trim_matches('-'))
-        .filter(|w| !w.is_empty())
-        .peekable();
-    words.peek().is_some()
-        && words.all(|w| {
-            w.to_ascii_uppercase()
-                .strip_prefix("ASK-")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        })
+/// Whether `text` holds an asked item's id ("ASK-3").
+fn names_an_item(text: &str) -> bool {
+    let upper = text.to_uppercase();
+    upper.match_indices("ASK-").any(|(at, id)| {
+        upper[at + id.len()..].starts_with(|c: char| c.is_ascii_digit())
+            && !upper[..at].ends_with(|c: char| c.is_alphanumeric() || c == '-')
+    })
+}
+
+/// The clauses of one sentence for [`left_out_clauses`].
+fn sentence_clauses(sentence: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = sentence.to_lowercase();
+    let Some((at, phrase)) = LEAVES_OUT
+        .iter()
+        .flat_map(|p| lower.match_indices(p).map(|(at, _)| (at, *p)))
+        .filter(|(at, p)| !names_what_is_refused(&lower[at + p.len()..], p))
+        .min_by_key(|(at, _)| *at)
+    else {
+        return out;
+    };
+    // `to_lowercase` can change byte lengths, one character growing where another
+    // shrinks: the offsets hold only where the sentence has the phrase at the same place.
+    // Fall back to the whole sentence otherwise.
+    let same_place = sentence
+        .get(at..at + phrase.len())
+        .is_some_and(|s| s.to_lowercase() == phrase);
+    if lower.len() != sentence.len() || !same_place {
+        return vec![sentence.to_owned()];
+    }
+    let before = &sentence[..at];
+    let after = &sentence[at + phrase.len()..];
+    if let Some(list) = list_after(after) {
+        out.extend(
+            list.split([',', ';'])
+                .flat_map(|p| p.split(" and "))
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
+        );
+        return out;
+    }
+    let said = &sentence[at..at + phrase.len()];
+    let head = before.rsplit_once(':').map_or(before, |(_, h)| h);
+    let tail = after.split_once(':').map_or(after, |(t, _)| t);
+    out.push(format!("{head}{said}{tail}").trim().to_owned());
+    if let Some((_, inner)) = head.rsplit_once('(').filter(|(_, i)| !i.contains(')')) {
+        let closing = tail.split(')').next().unwrap_or_default();
+        out.push(format!("{inner}{said}{closing}").trim().to_owned());
+    }
+    if let Some((_, last)) = head.rsplit_once(',') {
+        out.push(format!("{last}{said}{tail}").trim().to_owned());
+    }
+    out
 }
 
 /// Whether `id` appears in `text` as a whole word (`ASK-3`, not `ASK-30`).
@@ -1741,7 +1754,8 @@ pub fn unclear_violations(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeLine {
     pub text: String,
-    /// The asked items the writer says this line leaves out; empty when it says none. None
+    /// The asked items the writer says this line leaves out; empty when it says none. An id in
+    /// `text` counts as left out as well, whatever this says. None
     /// when the entry does not say (a plain string, as every version before 0.1.74 reads).
     pub drops: Option<Vec<String>>,
 }
@@ -1779,9 +1793,10 @@ pub fn requirements_problems<'a>(
     let live = ledger.live();
     let mut problems: Vec<Problem> = Vec::new();
     for item in &live {
-        let named = scope
-            .iter()
-            .find(|l| l.drops.as_ref().is_some_and(|d| d.contains(&item.id)));
+        let named = scope.iter().find(|l| {
+            // An id in the line's own words wins over a `drops` that does not list it.
+            l.drops.as_ref().is_some_and(|d| d.contains(&item.id)) || cites(&l.text, &item.id)
+        });
         if let Some(line) = named {
             problems.push(Problem {
                 item,
@@ -1874,7 +1889,7 @@ pub fn retry_note(problems: &[Problem]) -> String {
         lines.join("; ")
     );
     if problems.iter().any(|p| !p.left_out) {
-        note.push_str(" A line that may leave an item out: if it does, deliver the item and remove the line. If it is about something else, keep it; in outOfScope write it as {\"description\": \"the line\", \"drops\": []}.");
+        note.push_str(" A line that may leave an item out: if it does, deliver the item and remove the line. If it is about something else, keep it; in outOfScope write it as {\"description\": \"the line\", \"drops\": []}, without an asked item's id in the line.");
     }
     note
 }
@@ -4044,8 +4059,123 @@ mod tests {
         ] {
             assert_eq!(asks(request), [request]);
         }
+        // Kept whole when anything of substance follows: an extra ask is seen, a lost one isn't.
+        for (text, kept) in [
+            ("The API request doesn't specify a content type.", None),
+            (
+                "The support ticket doesn't state the customer's name.",
+                None,
+            ),
+            ("The error description doesn't mention the field.", None),
+            ("The error description doesn't mention it.", None),
+            (
+                "The spec doesn't define a rate limit so cap it at 100 per minute.",
+                None,
+            ),
+            (
+                "The spec doesn't define that so cap it at 100 per minute.",
+                None,
+            ),
+            ("The ticket doesn't cover exports: add CSV export", None),
+            ("The ticket doesn't cover that: add CSV export", None),
+            (
+                "The ticket doesn't cover that, so add CSV export",
+                Some("so add CSV export"),
+            ),
+        ] {
+            assert_eq!(asks(text), [kept.unwrap_or(text)], "{text}");
+        }
         // The list is English only: the same answer in Arabic is still read as an ask.
         assert_eq!(asks("لا تفضيل؛ التذكرة لا تحدد ذلك.").len(), 1);
+    }
+
+    /// Only an answer can say that the ticket leaves something open. In the ticket or a message
+    /// the same words are part of the request.
+    #[test]
+    fn a_ticket_that_says_something_is_not_specified_asks_for_it() {
+        for text in [
+            "The API request doesn't specify a content type.",
+            "The support ticket doesn't state the customer's name.",
+            "The error description doesn't mention the field.",
+            "The spec doesn't define a rate limit so cap it at 100 per minute.",
+            "The ticket doesn't cover exports: add CSV export",
+            "The ticket doesn't specify that.",
+        ] {
+            for written in [text.to_owned(), format!("- {text}")] {
+                let l = build(&[message("m1", &written)]);
+                assert_eq!(quotes(&l), [text], "{written}");
+            }
+            // A person's reply on a card is a message too.
+            let l = build(&[Source {
+                id: "r1".into(),
+                kind: SourceKind::Reply,
+                text: text.into(),
+            }]);
+            assert_eq!(quotes(&l), [text]);
+        }
+    }
+
+    /// An id anywhere in the sentence is what it is about, not only next to the phrase.
+    #[test]
+    fn an_id_before_the_colon_names_the_item() {
+        let l = build(&[message(
+            "m1",
+            "When a booking is cancelled, the room is free for that time again.",
+        )]);
+        for text in [
+            "Note on ASK-1: freeing the room when a booking is cancelled is not supported.",
+            "ASK-1: freeing the room is not supported.",
+            "About ASK-1: this is not supported.",
+            "See ASK-1, out of scope: Excel, PDF",
+        ] {
+            let found = contradictions(&l, text, &[]);
+            assert_eq!(found.len(), 1, "{text}: {found:?}");
+            assert!(found[0].by_id, "{text}: {found:?}");
+            let plan = document_violations(
+                &l,
+                DocumentTypeKey::TestSpec,
+                &serde_json::json!({"summary": text}),
+                None,
+            );
+            assert_eq!(plan.len(), 1, "{text}: {plan:?}");
+            assert_eq!(plan[0].code, CONTRADICTED);
+        }
+        // Another sentence's id is not this one's.
+        assert!(contradictions(&l, "T1 delivers ASK-1. Excel is not supported.", &[]).is_empty());
+    }
+
+    /// The text of an out of scope entry that names an item leaves it out, whatever its `drops`
+    /// says, and a real drop with no criterion is found with `drops: []` too.
+    #[test]
+    fn an_id_in_an_out_of_scope_entry_wins_over_its_drops() {
+        let l = build(&[message(
+            "m1",
+            "- When a booking is cancelled, the room is free for that time again\n- Export the bookings as CSV",
+        )]);
+        let both = "## Acceptance criteria\n\n- AC-1: The room is free again. [asks ASK-1]\n- AC-2: CSV export. [asks ASK-2]\n";
+        let left_out = |document: &str, text: &str, drops: &[&str]| -> Vec<String> {
+            let line = ScopeLine {
+                text: text.into(),
+                drops: Some(drops.iter().map(|d| (*d).to_owned()).collect()),
+            };
+            requirements_problems(&l, document, &[line])
+                .into_iter()
+                .filter(|p| p.left_out)
+                .map(|p| p.item.id.clone())
+                .collect()
+        };
+        let named = "ASK-1: freeing the room is out of scope";
+        assert_eq!(left_out(both, named, &[]), ["ASK-1"]);
+        assert_eq!(left_out(both, named, &["ASK-2"]), ["ASK-1", "ASK-2"]);
+        assert_eq!(
+            left_out(both, "Restoring a cancelled booking", &[]),
+            [""; 0]
+        );
+        let one = "## Acceptance criteria\n\n- AC-1: CSV export. [asks ASK-2]\n";
+        assert_eq!(
+            left_out(one, "Freeing the room when a booking is cancelled", &[]),
+            ["ASK-1"]
+        );
     }
 
     #[test]
