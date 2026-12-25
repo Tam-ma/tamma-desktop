@@ -613,6 +613,32 @@ fn plan_direct(
 /// file, a folder, or a flag's value: files are never added to a list Tamma cannot tell), or
 /// the runner takes no files; the command then runs whole.
 pub fn only_files(root: &Path, argv: &[String], files: &[String]) -> Option<Vec<String>> {
+    narrowed(root, argv, files, None)
+}
+
+/// [`only_files`] for `file`, and in it only the test a run named `name`, declared as `title`.
+/// The runners take a pattern: every character that is not plain stands for any one, so nothing
+/// of the title is read as a pattern or by a shell. It may then fit more than that test: the
+/// caller checks what ran. `None` for a title whose text is only known at run time.
+pub fn only_test(
+    root: &Path,
+    argv: &[String],
+    file: &str,
+    name: &str,
+    title: &str,
+) -> Option<Vec<String>> {
+    if title.contains("${") || !title.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    narrowed(root, argv, &[file.to_owned()], Some((name, title)))
+}
+
+fn narrowed(
+    root: &Path,
+    argv: &[String],
+    files: &[String],
+    one: Option<(&str, &str)>,
+) -> Option<Vec<String>> {
     // A name that reads as a flag is never passed on.
     if files.is_empty() || files.iter().any(|f| f.starts_with('-')) {
         return None;
@@ -651,6 +677,32 @@ pub fn only_files(root: &Path, argv: &[String], files: &[String]) -> Option<Vec<
     let mut out = argv.to_vec();
     if script {
         out.push("--".into());
+    }
+    if let Some((name, title)) = one {
+        if runner == Runner::Pytest {
+            // Its node id, without the parameters.
+            let id = name.split('[').next().unwrap_or(name);
+            if !files.iter().any(|f| id.starts_with(&format!("{f}::"))) {
+                return None;
+            }
+            out.push(id.to_owned());
+            return Some(out);
+        }
+        let mut pattern = String::new();
+        for c in title.chars() {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '_') {
+                pattern.push(c);
+            } else {
+                // One for each UTF-16 unit, as JavaScript counts them.
+                pattern.push_str(&".".repeat(c.len_utf16()));
+            }
+        }
+        let flag = if runner == Runner::Node {
+            "--test-name-pattern"
+        } else {
+            "--testNamePattern"
+        };
+        out.push(format!("{flag}={pattern}"));
     }
     if runner == Runner::Jest {
         out.push("--runTestsByPath".into());
@@ -694,7 +746,7 @@ fn rejected_a_flag(plan: &Plan, outcome: &CommandOutcome) -> bool {
 /// Runs the test command `argv` in `root` with its runner's reporter, and attaches what the
 /// report says ([`CommandOutcome::report`]). The report is written to a temporary folder
 /// outside the worktree, removed before this returns. A command whose runner rejects the
-/// added flags runs again as given, with no report.
+/// added flags runs again as given, with no report and in what is left of `timeout`.
 pub fn run_with_report(
     runner: &dyn CommandRunner,
     root: &Path,
@@ -737,6 +789,7 @@ pub fn run_with_report_cancellable(
         Source::JunitDirs(dirs) => snapshot(dirs),
         _ => Default::default(),
     };
+    let started = std::time::Instant::now();
     let mut outcome = runner.run_cancellable_with(root, &plan.argv, timeout, cancelled);
     if cancelled() {
         return outcome;
@@ -747,7 +800,9 @@ pub fn run_with_report_cancellable(
             runner = plan.runner.as_str(),
             "the test runner rejected its reporter's flags; running the command as given"
         );
-        return runner.run_cancellable_with(root, argv, timeout, cancelled);
+        // Both runs stay within the caller's one limit.
+        let left = timeout.saturating_sub(started.elapsed());
+        return runner.run_cancellable_with(root, argv, left, cancelled);
     }
     outcome.report = report.map(|r| Arc::new(r.finish()));
     outcome

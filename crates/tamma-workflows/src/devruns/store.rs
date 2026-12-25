@@ -550,6 +550,10 @@ pub struct Facts {
     /// What Tamma saw of a direct fix's new tests on that revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regression_proof: Option<super::regression_proof::RegressionProof>,
+    /// The test command whose run with the fix reached the proof's time limit: a project that
+    /// is that slow (one that compiles) is not timed again for each later version of the fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_fix_timed_out: Option<Vec<String>>,
     /// The current step's brief (from the policy that runs the run).
     #[serde(default)]
     pub brief: String,

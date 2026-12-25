@@ -944,3 +944,73 @@ fn a_command_is_narrowed_to_test_files_only_when_it_names_nothing_itself() {
     let flag = ["--eval=1".to_owned()];
     assert_eq!(only_files(dir.path(), &words("node --test"), &flag), None);
 }
+
+/// One test alone, by a pattern in which every character that is not plain stands for any one.
+#[test]
+fn a_command_is_narrowed_to_one_test_by_a_plain_pattern() {
+    use tamma_workflows::devruns::runner_report::only_test;
+    let dir = tempfile::tempdir().unwrap();
+    let (file, title) = ("tests/a.test.js", "it's \"5 > 4\" & $HOME");
+    let one = |command: &str| {
+        only_test(dir.path(), &argv(&[command, "--test"]), file, title, title)
+            .and_then(|v| v.into_iter().nth(2))
+    };
+    assert_eq!(
+        one("node").as_deref(),
+        Some("--test-name-pattern=it.s .5 . 4. . .HOME")
+    );
+    let words = |line: &str| -> Vec<String> { line.split(' ').map(str::to_owned).collect() };
+    let run = |line: &str, file: &str, name: &str, title: &str| {
+        only_test(dir.path(), &words(line), file, name, title).map(|v| v.join(" "))
+    };
+    assert_eq!(
+        run("npx vitest run", file, "sum › adds", "adds").as_deref(),
+        Some("npx vitest run --testNamePattern=adds tests/a.test.js")
+    );
+    assert_eq!(
+        run("npx jest", file, "adds", "adds").as_deref(),
+        Some("npx jest --testNamePattern=adds --runTestsByPath tests/a.test.js")
+    );
+    assert_eq!(
+        run(
+            "pytest -q",
+            "tests/test_a.py",
+            "tests/test_a.py::TestX::test_b[1]",
+            "test_b"
+        )
+        .as_deref(),
+        Some("pytest -q tests/test_a.py::TestX::test_b")
+    );
+    // Its file is not known, its text only at run time, or the runner takes no file.
+    assert_eq!(run("pytest", "tests/test_a.py", "test_b", "test_b"), None);
+    assert_eq!(run("npx jest", file, "adds 1", "adds ${n}"), None);
+    assert_eq!(run("cargo test", "tests/a.rs", "adds", "adds"), None);
+}
+
+/// A runner that rejects the reporter's flags is run again in what is left of the limit.
+#[test]
+fn the_run_without_the_reporter_stays_within_the_same_limit() {
+    #[derive(Debug, Default)]
+    struct Rejects(std::sync::Mutex<Vec<Duration>>);
+    impl CommandRunner for Rejects {
+        fn run(&self, _: &Path, _: &[String], timeout: Duration) -> CommandOutcome {
+            self.0.lock().unwrap().push(timeout);
+            std::thread::sleep(Duration::from_millis(200));
+            CommandOutcome {
+                exit_code: Some(4),
+                timed_out: false,
+                output_tail: "error: unrecognized arguments: --junitxml".into(),
+                full_output: None,
+                report: None,
+            }
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let runner = Rejects::default();
+    let limit = Duration::from_secs(5);
+    runner_report::run_with_report(&runner, root.path(), &argv(&["pytest"]), limit);
+    let given = runner.0.lock().unwrap().clone();
+    assert_eq!(given.len(), 2);
+    assert_eq!(given[0], limit);
+    assert!(given[1] <= limit - Duration::from_millis(200), "{given:?}");
+}

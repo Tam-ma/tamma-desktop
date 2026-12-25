@@ -8,6 +8,11 @@
 //! 1. with the fix: the control. A checkout that lacks something the tests need fails here, and
 //!    so never reads as proof;
 //! 2. with every changed file but the tests put back as reviewed: each new test must fail.
+//!    The checkout is made afresh first, so nothing the first run left there is read.
+//!
+//! A test counts by its own result, in its own file. A run stopped at its limit is no result: a
+//! test is said to hang only when it is the one test with no result and does the same when it
+//! runs alone, right beside a quick pass of the same test with the fix ([`Workflows::runs_alone`]).
 //!
 //! What was seen is recorded as a closed code ([`RegressionProof::code`]). Only `proven` and
 //! `proven_by_timeout` say the tests were proven; every other code says why they were not, and
@@ -32,8 +37,8 @@ use crate::service::Workflows;
 
 /// Every new test failed on the reviewed revision and passes with the fix.
 pub const PROVEN: &str = "proven";
-/// As [`PROVEN`], but at least one new test had not ended when the time limit was reached on the
-/// reviewed revision (it ends well within the limit with the fix).
+/// As [`PROVEN`], but one new test does not end on the reviewed revision: run alone, it reaches
+/// the time limit there and ends well within it with the fix.
 pub const PROVEN_BY_TIMEOUT: &str = "proven_by_timeout";
 /// At least one new test passes on the reviewed revision too.
 pub const PASSES_ON_REVIEWED: &str = "passes_on_reviewed";
@@ -47,8 +52,11 @@ pub const PARTLY_PROVEN: &str = "partly_proven";
 pub const REVIEWED_BUILD_FAILED: &str = "reviewed_build_failed";
 /// The runs do not name the new tests, so no result can be told to be theirs.
 pub const TESTS_NOT_NAMED: &str = "tests_not_named";
-/// The run on the reviewed revision reached the limit, but the fix needed most of it as well.
+/// The run on the reviewed revision reached the limit, and that could not be shown to be one new
+/// test that does not end there.
 pub const TIMEOUT_UNCLEAR: &str = "timeout_unclear";
+/// A result with a new test's name may be another file's test.
+pub const TESTS_AMBIGUOUS: &str = "tests_ambiguous";
 /// The new tests share a file with product code Tamma cannot separate them from.
 pub const TESTS_BESIDE_CODE: &str = "tests_beside_code";
 /// The tests do not pass in the scratch checkout even with the fix.
@@ -62,7 +70,10 @@ pub const NO_REVIEWED_REVISION: &str = "no_reviewed_revision";
 pub const CANCELLED: &str = "cancelled";
 pub const DID_NOT_START: &str = "did_not_start";
 
-/// The work as the review saw it: a commit and the files that differed from it.
+/// The scratch checkout could not be made afresh between two runs.
+const NOT_RESTORED: &str = "checkout_not_restored";
+
+/// The work as the review saw it: the commit checked out then and the files that differed from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewedRevision {
     pub base: String,
@@ -70,6 +81,24 @@ pub struct ReviewedRevision {
     /// `None` when it was deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<(String, Option<String>)>,
+}
+
+impl ReviewedRevision {
+    /// The worktree as it is now: `HEAD` (which the person or a sync may have moved past the
+    /// run's base) and `files`, what `git status` shows against it. `None` with no commit.
+    pub(super) fn now(
+        git: &tamma_git::Git,
+        root: &Path,
+        files: Vec<(String, Option<String>)>,
+    ) -> Option<Self> {
+        let head = git
+            .cmd(root)
+            .args(["rev-parse", "--verify", "HEAD^{commit}"])
+            .run()
+            .ok()?;
+        let base = head.text().trim().to_owned();
+        (!base.is_empty()).then_some(ReviewedRevision { base, files })
+    }
 }
 
 /// What Tamma saw of a direct fix's new tests. Test names stay on this computer.
@@ -86,6 +115,10 @@ pub struct RegressionProof {
     /// Those with no result there when the time limit was reached.
     #[serde(default)]
     pub timed_out: u32,
+    /// Only "at least one test fails there" was shown: the fix changed tests, or some new
+    /// tests' titles could not be read, so not every one of them was looked at by name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least_one: bool,
     /// Those that pass there too, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub still_passing: Vec<String>,
@@ -93,6 +126,10 @@ pub struct RegressionProof {
     /// run twice.
     #[serde(default)]
     pub key: String,
+    /// The worktree the proof was made for, as the test run beside it was recorded: a later
+    /// step on the same tree reads no file to find that nothing changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
 }
 
 impl RegressionProof {
@@ -116,14 +153,16 @@ impl RegressionProof {
             "failed": self.failed,
             "timedOut": self.timed_out,
             "stillPassing": self.still_passing.len(),
+            "atLeastOne": self.at_least_one,
         })
     }
 
     /// One sentence for the reviewer and the person. It claims a proof only for a proven one.
     pub fn sentence(&self) -> String {
         match self.code.as_str() {
-            PROVEN => "Tamma ran the new or changed tests on the reviewed revision, where they fail, and with the fix, where they pass.".into(),
-            PROVEN_BY_TIMEOUT => format!("Tamma ran the new tests on the reviewed revision, where they fail ({} did not end within the time limit there), and with the fix, where they pass.", self.timed_out),
+            PROVEN if self.at_least_one => "Tamma ran the test files the fix changed on the reviewed revision, where at least one test fails, and with the fix, where they pass.".into(),
+            PROVEN => "Tamma ran the new tests on the reviewed revision, where they fail, and with the fix, where they pass.".into(),
+            PROVEN_BY_TIMEOUT => "Tamma ran the new tests on the reviewed revision, where they fail (one does not end within the time limit there, also when it runs alone), and with the fix, where they pass.".into(),
             PASSES_ON_REVIEWED => format!("Not proven: {} of the {} new tests also pass on the reviewed revision, so they do not show the reported problem.", self.still_passing.len(), self.new_tests),
             NO_NEW_TESTS => "The fix added no test.".into(),
             code => format!("Not proven: Tamma could not show that the new or changed tests fail on the reviewed revision ({code})."),
@@ -146,18 +185,218 @@ pub(super) fn sent_back_note(names: &[String]) -> String {
     format!("Tamma ran your new tests on the reviewed revision, and these pass there too: {listed}. A regression test must fail without the fix. Change each so that it fails on the reviewed code for the reported problem. If one deliberately covers something that already worked, keep it and say so in `notes`: Tamma asks only once and records that it still passes there.")
 }
 
-/// The fix's own test lines, and the two runs, for [`judge`].
-struct Runs<'a> {
-    fix: &'a CommandOutcome,
-    fix_took: Duration,
-    reviewed: &'a CommandOutcome,
-    limit: Duration,
-    added_text: &'a str,
-    before_text: &'a str,
-    after_text: &'a str,
-    guards: &'a BTreeSet<String>,
-    /// Some new tests could not be separated from product code and were not run.
-    left_out: bool,
+/// A test file the fix changed (or a Rust file with the fix's inline tests).
+#[derive(Debug, Clone, Default)]
+struct TestFile {
+    path: String,
+    /// The lines the reviewed file does not hold.
+    added: String,
+    before: String,
+    after: String,
+}
+
+impl TestFile {
+    fn new(path: &str, before: String, after: String) -> Self {
+        let lines: BTreeSet<&str> = before.lines().collect();
+        let mut added = String::new();
+        for l in after.lines().filter(|l| !lines.contains(l)) {
+            added.push_str(l);
+            added.push('\n');
+        }
+        TestFile {
+            path: path.to_owned(),
+            added,
+            before,
+            after,
+        }
+    }
+
+    /// Whether anything but whole new tests (and comments) was added: a test the reviewed file
+    /// held, or the code its tests share, is no longer there as it was.
+    fn changes_what_was_there(&self) -> bool {
+        // The file cut at each test's first line. Closing brackets move to another test when
+        // one is added after the last, so they are not compared.
+        let parts = |text: &str| {
+            let mut parts = vec![String::new()];
+            for l in text.lines() {
+                let t = l.trim();
+                if trusted::test_markers(t) > 0 {
+                    parts.push(String::new());
+                }
+                let comment = t.starts_with("//") || (t.starts_with('#') && !t.starts_with("#["));
+                if let Some(part) = parts.last_mut().filter(|_| !comment && !t.is_empty()) {
+                    part.push_str(l.trim_end());
+                    part.push('\n');
+                }
+            }
+            for p in &mut parts {
+                let kept = p
+                    .trim_end_matches(|c: char| c.is_whitespace() || "})];,".contains(c))
+                    .len();
+                p.truncate(kept);
+            }
+            parts
+        };
+        if self.before.trim().is_empty() {
+            return false;
+        }
+        let (was, now) = (parts(&self.before), parts(&self.after));
+        was[0] != now[0] || was.iter().any(|p| !now.contains(p))
+    }
+}
+
+/// A test by its file and its title as declared (a template with `${…}` included).
+type Title = (String, String);
+
+/// The tests the fix's lines declare.
+#[derive(Debug, Default)]
+struct Titles {
+    new: Vec<Title>,
+    /// Every test the changed files declare, when none of them is new.
+    changed: Vec<Title>,
+    /// The fix's lines hold more tests than the titles read from them.
+    unread: bool,
+}
+
+fn titles(tests: &[TestFile], guards: &BTreeSet<String>) -> Titles {
+    let nothing = BTreeSet::new();
+    let zero = super::store::RunCounts::default();
+    // A test moved from one changed file to another is not new.
+    let before = tests
+        .iter()
+        .map(|t| t.before.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut out = Titles::default();
+    for t in tests {
+        let new = trusted::passing_new_tests(&trusted::RedInput {
+            baseline: &zero,
+            after: &zero,
+            baseline_failing: None,
+            baseline_ran: None,
+            after_failing: &nothing,
+            added_markers: 0,
+            added_text: &t.added,
+            before_text: &before,
+            after_text: &t.after,
+            only_tests_changed: false,
+            output_names_red_file: false,
+            baseline_rerun: None,
+            guards,
+            after_ran: None,
+        });
+        let more = trusted::test_markers(&t.after).saturating_sub(trusted::test_markers(&t.before));
+        out.unread |= trusted::test_markers(&t.added).max(more) > count(new.len());
+        out.new.extend(new.into_iter().map(|n| (t.path.clone(), n)));
+    }
+    if out.new.is_empty() {
+        for t in tests {
+            let d = trusted::declared_tests(&t.after);
+            out.changed.extend(
+                d.names
+                    .into_iter()
+                    .chain(d.templates)
+                    .map(|n| (t.path.clone(), n)),
+            );
+        }
+    }
+    out
+}
+
+/// The longest piece of a title that stands in a file's source exactly as it reads.
+fn source_piece(title: &str) -> &str {
+    let mut rest = title;
+    let mut best = "";
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| matches!(c, '\'' | '"' | '`' | '\\' | '$') || c.is_control())
+            .unwrap_or(rest.len());
+        if rest[..end].trim().len() > best.len() {
+            best = rest[..end].trim();
+        }
+        rest = &rest[end..];
+        rest = if rest.starts_with("${") {
+            rest.find('}').map_or("", |i| &rest[i + 1..])
+        } else {
+            let mut chars = rest.chars();
+            chars.next();
+            chars.as_str()
+        };
+    }
+    best
+}
+
+/// Whether `text` holds `piece`; a function's name only as a whole word.
+fn holds(text: &str, piece: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let whole = piece.chars().all(word);
+    text.match_indices(piece).any(|(at, m)| {
+        !whole
+            || !(text[..at].chars().next_back().is_some_and(word)
+                || text[at + m.len()..].chars().next().is_some_and(word))
+    })
+}
+
+fn extension(path: &str) -> &str {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.rsplit_once('.').map_or("", |(_, e)| e)
+}
+
+/// The titles another file may declare as well. Only `among` (path and text) can hold one when
+/// given (the runs were of those files alone); else also any file of the checkout.
+fn elsewhere(
+    git: &tamma_git::Git,
+    at: &Path,
+    titles: &[Title],
+    among: &[(&str, &str)],
+    whole: bool,
+) -> BTreeSet<Title> {
+    const MOST: usize = 200;
+    let other = |file: &str, path: &str| file != path && extension(file) == extension(path);
+    let mut found: BTreeSet<Title> = titles
+        .iter()
+        .filter(|(path, title)| {
+            let piece = source_piece(title);
+            piece.is_empty()
+                || among
+                    .iter()
+                    .any(|(file, text)| other(file, path) && holds(text, piece))
+        })
+        .cloned()
+        .collect();
+    if !whole || titles.is_empty() {
+        return found;
+    }
+    let all = || titles.iter().cloned().collect();
+    if titles.len() > MOST {
+        return all();
+    }
+    let mut args: Vec<&str> = vec!["grep", "-z", "-I", "-F", "--no-color"];
+    for (_, title) in titles {
+        let piece = source_piece(title);
+        if !piece.is_empty() {
+            args.extend(["-e", piece]);
+        }
+    }
+    if args.len() == 5 {
+        return found;
+    }
+    let Ok(out) = git.cmd(at).args(args).run_allow_fail() else {
+        return all();
+    };
+    // 1 is "no line matches".
+    if !matches!(out.code, Some(0 | 1)) {
+        return all();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for (file, line) in text.lines().filter_map(|l| l.split_once('\0')) {
+        for (path, title) in titles {
+            if other(file, path) && holds(line, source_piece(title)) {
+                found.insert((path.clone(), title.clone()));
+            }
+        }
+    }
+    found
 }
 
 /// `declared` (a title, or a template with `${…}`) as something a run's names are matched with.
@@ -171,76 +410,305 @@ fn one(declared: &str) -> trusted::Declared {
     d
 }
 
-/// The names a run gives as passing.
-fn passing(o: &CommandOutcome) -> BTreeSet<String> {
-    if let Some(r) = runner_report::usable_report(o) {
-        return r.names(Some(runner_report::Status::Passed));
+/// One test a run gave a result for, with its file where the run says it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Seen {
+    name: String,
+    file: Option<String>,
+    result: Ended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Ended {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+impl From<runner_report::Status> for Ended {
+    fn from(s: runner_report::Status) -> Self {
+        match s {
+            runner_report::Status::Passed => Ended::Passed,
+            runner_report::Status::Failed => Ended::Failed,
+            runner_report::Status::Skipped => Ended::Skipped,
+        }
     }
-    let not = |names: BTreeSet<String>, n: &String| !names.contains(n);
-    let mut names: BTreeSet<String> = trusted::ran_tests(o)
-        .into_iter()
-        .filter(|n| not(trusted::failing_tests(o), n) && not(trusted::skipped_tests(o), n))
-        .collect();
-    // A run stopped at its limit still wrote down what had passed by then.
-    if let Some(r) = o.report.as_deref().filter(|_| o.timed_out) {
-        names.extend(r.names(Some(runner_report::Status::Passed)));
+}
+
+/// `part` when it reads as a source file's path.
+fn as_file(part: &str) -> Option<String> {
+    const SOURCES: &[&str] = &[
+        "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "go", "cs", "java", "kt",
+        "swift", "rb", "php", "ex", "exs",
+    ];
+    let part = part.trim().trim_start_matches("./");
+    SOURCES
+        .contains(&extension(part))
+        .then(|| part.replace('\\', "/"))
+}
+
+fn seen(name: &str, scope: Option<&str>, result: Ended) -> Seen {
+    let first = |text: &str| {
+        [" › ", " > ", "::"]
+            .iter()
+            .fold(text, |t, sep| t.split(sep).next().unwrap_or(t))
+            .to_owned()
+    };
+    // cargo's unit tests name the crate's root file, not the test's.
+    let scope = scope.filter(|s| !s.starts_with("unittests "));
+    Seen {
+        name: name.to_owned(),
+        file: scope
+            .and_then(|s| as_file(&first(s)))
+            .or_else(|| as_file(&first(name)).filter(|f| f != name)),
+        result,
     }
+}
+
+/// The result lines of a run stopped at its limit, before any summary was printed.
+fn printed(text: &str) -> Vec<Seen> {
+    let clean = super::test_report::strip_ansi(text);
+    let mut suites = BTreeSet::new();
+    let mut out = Vec::new();
+    for l in clean.lines() {
+        let t = l.trim();
+        if let Some(suite) = t.strip_prefix("▶ ") {
+            suites.insert(suite.trim().to_owned());
+            continue;
+        }
+        let libtest = t
+            .strip_prefix("test ")
+            .and_then(|r| r.rsplit_once(" ... "))
+            .and_then(|(n, v)| match v.trim() {
+                "ok" => Some((n, Ended::Passed)),
+                "FAILED" => Some((n, Ended::Failed)),
+                v if v.starts_with("ignored") => Some((n, Ended::Skipped)),
+                _ => None,
+            });
+        let pytest = || {
+            [
+                (" PASSED", Ended::Passed),
+                (" FAILED", Ended::Failed),
+                (" SKIPPED", Ended::Skipped),
+            ]
+            .into_iter()
+            .find_map(|(word, r)| Some((t.split_once(word)?.0, r)))
+            .filter(|(n, _)| n.contains("::"))
+        };
+        let tap = |lead: &str, r| {
+            let (number, name) = t.strip_prefix(lead)?.split_once(" - ")?;
+            number
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then_some((name, r))
+        };
+        let marked = || {
+            [
+                ('✔', Ended::Passed),
+                ('✓', Ended::Passed),
+                ('✖', Ended::Failed),
+                ('✗', Ended::Failed),
+                ('×', Ended::Failed),
+                ('﹣', Ended::Skipped),
+            ]
+            .into_iter()
+            .find_map(|(mark, r)| Some((t.strip_prefix(mark)?, r)))
+        };
+        let Some((name, result)) = libtest
+            .or_else(pytest)
+            .or_else(|| tap("ok ", Ended::Passed))
+            .or_else(|| tap("not ok ", Ended::Failed))
+            .or_else(marked)
+        else {
+            continue;
+        };
+        // `name (1.2ms)`, `name 12ms`.
+        let name = name.trim();
+        let took = |s: &str| {
+            let s = s.trim_matches(['(', ')']);
+            let n = s.strip_suffix("ms").or_else(|| s.strip_suffix('s'));
+            n.is_some_and(|n| n.trim().parse::<f64>().is_ok())
+        };
+        let name = name
+            .rsplit_once(' ')
+            .filter(|(_, last)| took(last))
+            .map_or(name, |(n, _)| n)
+            .trim();
+        let lower = name.to_ascii_lowercase();
+        let result = if lower.contains("# skip") || lower.contains("# todo") {
+            Ended::Skipped
+        } else {
+            result
+        };
+        let name = name.split(" # ").next().unwrap_or(name).trim();
+        if !name.is_empty() && !suites.contains(name) {
+            out.push(seen(name, None, result));
+        }
+    }
+    out
+}
+
+/// Every test a run gave a result for. A run stopped at its limit gives those it had written
+/// down by then.
+fn results(o: &CommandOutcome) -> Vec<Seen> {
+    let report = if o.timed_out {
+        o.report.as_deref().filter(|r| !r.tests.is_empty())
+    } else {
+        runner_report::usable_report(o)
+    };
+    if let Some(r) = report {
+        return r
+            .tests
+            .iter()
+            .map(|t| seen(&t.name, t.scope.as_deref(), t.status.into()))
+            .collect();
+    }
+    if o.timed_out {
+        return printed(o.full_text());
+    }
+    let (failing, skipped) = (trusted::failing_tests(o), trusted::skipped_tests(o));
+    let mut names = trusted::ran_tests(o);
+    names.extend(failing.iter().cloned());
     names
+        .iter()
+        .map(|n| {
+            let result = if failing.contains(n) {
+                Ended::Failed
+            } else if skipped.contains(n) {
+                Ended::Skipped
+            } else {
+                Ended::Passed
+            };
+            seen(n, None, result)
+        })
+        .collect()
 }
 
-/// Whether a run stopped at its limit had printed `declared` as passing.
-fn printed_passing(o: &CommandOutcome, declared: &str) -> bool {
-    o.timed_out
-        && !declared.contains("${")
-        && o.full_text()
-            .lines()
-            .any(|l| trusted::reports_a_pass(l) && l.contains(declared))
+/// What a run says of one test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Was(Ended),
+    /// No result has its name.
+    Nothing,
+    /// The results with its name do not agree, or may be another file's test.
+    Ambiguous,
 }
 
-fn judge(runs: &Runs) -> RegressionProof {
-    let Runs { fix, reviewed, .. } = *runs;
-    let nothing = BTreeSet::new();
-    let zero = super::store::RunCounts::default();
-    // Every test the fix's lines declare, whatever a run says of it.
-    let new = trusted::passing_new_tests(&trusted::RedInput {
-        baseline: &zero,
-        after: &zero,
-        baseline_failing: None,
-        baseline_ran: None,
-        after_failing: &nothing,
-        added_markers: 0,
-        added_text: runs.added_text,
-        before_text: runs.before_text,
-        after_text: runs.after_text,
-        only_tests_changed: false,
-        output_names_red_file: false,
-        baseline_rerun: None,
-        guards: runs.guards,
-        after_ran: None,
-    });
-    let with_fix = passing(fix);
-    let there = passing(reviewed);
-    let failing = trusted::failing_tests(reviewed);
+/// Whether a result named by its Rust module path can be a test of the file `path`.
+fn fits_module(name: &str, path: &str) -> bool {
+    let mut above: Vec<&str> = name.split("::").collect();
+    above.pop();
+    let module: Vec<&str> = path
+        .rsplit_once("src/")
+        .map(|(_, p)| p.trim_end_matches(".rs"))
+        .filter(|p| !matches!(*p, "lib" | "main"))
+        .into_iter()
+        .flat_map(|p| p.split('/'))
+        .filter(|s| *s != "mod")
+        .collect();
+    // The file's module, and the `mod tests` within it.
+    path.ends_with(".rs") && above.starts_with(&module) && above.len() <= module.len() + 1
+}
+
+/// What `run` says of the test `title` of the file `path`: only a result of that file, or one
+/// that can be no other file's. `elsewhere` holds the titles another file may declare too.
+fn verdict(run: &[Seen], title: &Title, elsewhere: &BTreeSet<Title>) -> Verdict {
+    let (path, declared) = title;
+    let d = one(declared);
+    let named: Vec<&Seen> = run
+        .iter()
+        .filter(|s| trusted::named_in(&s.name, &d))
+        .collect();
+    let mut ours: Vec<&Seen> = named
+        .iter()
+        .copied()
+        .filter(|s| s.file.as_deref() == Some(path))
+        .collect();
+    if ours.is_empty() {
+        // No file, or one named from a package's own folder (`tests/a.rs` of `crates/x`).
+        let unsaid: Vec<&Seen> = named
+            .into_iter()
+            .filter(|s| {
+                s.file
+                    .as_ref()
+                    .is_none_or(|f| path.ends_with(&format!("/{f}")))
+            })
+            .collect();
+        let shared = elsewhere.contains(title);
+        let fits: Vec<&Seen> = unsaid
+            .iter()
+            .copied()
+            .filter(|s| fits_module(&s.name, path))
+            .collect();
+        // With another file's test of that name in the run as well, the module tells them apart.
+        ours = if !shared {
+            unsaid
+        } else if fits.len() == 1 && unsaid.len() > 1 {
+            fits
+        } else if unsaid.is_empty() {
+            return Verdict::Nothing;
+        } else {
+            return Verdict::Ambiguous;
+        };
+    }
+    match ours.split_first() {
+        None => Verdict::Nothing,
+        Some((first, more)) if more.iter().all(|s| s.result == first.result) => {
+            Verdict::Was(first.result)
+        }
+        _ => Verdict::Ambiguous,
+    }
+}
+
+/// The two runs and what they were of, for [`judge`].
+struct Runs<'a> {
+    fix: &'a CommandOutcome,
+    fix_took: Duration,
+    reviewed: &'a CommandOutcome,
+    limit: Duration,
+    tests: &'a [TestFile],
+    titles: &'a Titles,
+    elsewhere: &'a BTreeSet<Title>,
+    /// The runs were of the changed test files alone.
+    narrowed: bool,
+    /// Some new tests could not be separated from product code and were not run.
+    left_out: bool,
+}
+
+/// What the two runs show, and the one new test that may hang on the reviewed revision: only a
+/// run of that test alone can say so ([`judge_alone`]).
+fn judge(runs: &Runs) -> (RegressionProof, Option<Title>) {
+    let Runs {
+        reviewed, titles, ..
+    } = *runs;
+    let with_fix = results(runs.fix);
+    let there = results(reviewed);
     let build_failed = !reviewed.passed() && {
         let text = reviewed.full_text();
         trusted::compile_error(text) || trusted::missing_code(text)
     };
-    // Near the limit with the fix as well, a run stopped there may only be slow.
-    let timeout_tells = runs.fix_took.saturating_mul(2) <= runs.limit;
+    let failed = Verdict::Was(Ended::Failed);
+    let passed = Verdict::Was(Ended::Passed);
 
-    if new.is_empty() {
+    if titles.new.is_empty() {
         // Only a test in a file the fix changed: another that fails there is not the fix's work.
-        let theirs = |n: &str| {
-            let title = n.rsplit(" > ").next().unwrap_or(n);
-            let title = title.rsplit("::").next().unwrap_or(title).trim();
-            !title.is_empty() && runs.after_text.contains(title)
-        };
-        let changed = failing
-            .iter()
-            .filter(|n| with_fix.contains(*n) && theirs(n))
-            .count();
-        return RegressionProof {
-            code: if changed > 0 && !runs.left_out {
+        let by_file = there.iter().any(|s| {
+            s.result == Ended::Failed
+                && runs
+                    .tests
+                    .iter()
+                    .any(|t| s.file.as_deref() == Some(&t.path))
+                && with_fix
+                    .iter()
+                    .any(|f| f.name == s.name && f.file == s.file && f.result == Ended::Passed)
+        });
+        let by_title = titles.changed.iter().any(|t| {
+            verdict(&there, t, runs.elsewhere) == failed
+                && verdict(&with_fix, t, runs.elsewhere) == passed
+        });
+        let shown = (by_file || by_title) && !runs.left_out;
+        let proof = RegressionProof {
+            code: if shown {
                 PROVEN
             } else if build_failed {
                 REVIEWED_BUILD_FAILED
@@ -248,54 +716,120 @@ fn judge(runs: &Runs) -> RegressionProof {
                 CHANGED_TESTS_NOT_PROVEN
             }
             .into(),
-            failed: count(changed),
+            failed: u32::from(shown),
+            at_least_one: shown,
             ..Default::default()
         };
+        return (proof, None);
     }
     let mut proof = RegressionProof {
-        new_tests: count(new.len()),
+        new_tests: count(titles.new.len()),
         ..Default::default()
     };
-    let mut unknown = 0u32;
-    for name in &new {
-        let d = one(name);
-        let among = |names: &BTreeSet<String>| names.iter().any(|n| trusted::named_in(n, &d));
-        let passes_there = among(&there)
-            || printed_passing(reviewed, name)
-            // A runner that names no test it ran: the whole run passed there.
-            || (reviewed.passed() && trusted::ran_tests(reviewed).is_empty());
-        if passes_there {
-            proof.still_passing.push(name.clone());
-        } else if !with_fix.is_empty() && !among(&with_fix) {
+    let (mut unknown, mut ambiguous) = (0u32, false);
+    let mut unended = Vec::new();
+    for title in &titles.new {
+        let fixed = verdict(&with_fix, title, runs.elsewhere);
+        let was = verdict(&there, title, runs.elsewhere);
+        // A runner that names no test it ran: the changed files' whole run passed there.
+        let whole_run_passed = runs.narrowed && reviewed.passed() && there.is_empty();
+        if was == passed || whole_run_passed {
+            proof.still_passing.push(title.1.clone());
+        } else if !with_fix.is_empty() && fixed != passed {
             // It gave no pass with the fix (skipped, or never run): it shows nothing.
             unknown += 1;
-        } else if among(&failing) {
+            ambiguous |= fixed == Verdict::Ambiguous || was == Verdict::Ambiguous;
+        } else if was == failed {
             proof.failed += 1;
-        } else if reviewed.timed_out && !with_fix.is_empty() {
-            proof.timed_out += 1;
+        } else if reviewed.timed_out && was == Verdict::Nothing {
+            unended.push(title);
         } else {
             unknown += 1;
+            ambiguous |= was == Verdict::Ambiguous;
         }
     }
+    proof.timed_out = count(unended.len());
+    let mut alone = None;
     proof.code = if !proof.still_passing.is_empty() {
         PASSES_ON_REVIEWED
-    } else if proof.timed_out > 0 && !timeout_tells {
-        TIMEOUT_UNCLEAR
-    } else if unknown == 0 && !runs.left_out {
-        if proof.timed_out > 0 {
-            PROVEN_BY_TIMEOUT
-        } else {
-            PROVEN
+    } else if !unended.is_empty() {
+        if let [title] = unended[..] {
+            let others = with_fix
+                .iter()
+                .filter(|s| !trusted::named_in(&s.name, &one(&title.1)));
+            let clear = unknown == 0
+                && !runs.left_out
+                && !titles.unread
+                && !with_fix.is_empty()
+                && all_have_a_result(others, &there)
+                && !runs.tests.iter().any(TestFile::changes_what_was_there)
+                // Near the limit with the fix as well, a run stopped there may only be slow.
+                && runs.fix_took.saturating_mul(2) <= runs.limit;
+            alone = clear.then(|| title.clone());
         }
-    } else if proof.failed + proof.timed_out > 0 {
+        if proof.failed > 0 {
+            PARTLY_PROVEN
+        } else {
+            TIMEOUT_UNCLEAR
+        }
+    } else if unknown == 0 && !runs.left_out {
+        proof.at_least_one = titles.unread;
+        PROVEN
+    } else if proof.failed > 0 {
         PARTLY_PROVEN
     } else if build_failed {
         REVIEWED_BUILD_FAILED
+    } else if ambiguous {
+        TESTS_AMBIGUOUS
     } else {
         TESTS_NOT_NAMED
     }
     .into();
-    proof
+    (proof, alone)
+}
+
+/// Whether each of `tests` has a result in `there`: as many as share its name.
+fn all_have_a_result<'a>(tests: impl Iterator<Item = &'a Seen>, there: &[Seen]) -> bool {
+    let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in there {
+        *left.entry(trusted::leaf_of(&s.name)).or_default() += 1;
+    }
+    tests
+        .into_iter()
+        .all(|s| match left.get_mut(trusted::leaf_of(&s.name)) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        })
+}
+
+/// What the run of `title` alone on the reviewed revision says, before its run with the fix is
+/// made: [`PROVEN_BY_TIMEOUT`] when it did not end there, [`PROVEN`] when it failed there, and
+/// `None` when it says nothing (it passed, or was not run).
+fn alone_there(there: &CommandOutcome, title: &Title) -> Option<&'static str> {
+    match verdict(&results(there), title, &BTreeSet::new()) {
+        Verdict::Nothing if there.timed_out => Some(PROVEN_BY_TIMEOUT),
+        Verdict::Was(Ended::Failed) if !there.timed_out => Some(PROVEN),
+        _ => None,
+    }
+}
+
+/// Whether `title` alone passes with the fix, as the only test that ran, in a small part of the
+/// limit: the run that reached the limit right before it was then not only slow.
+fn quick_alone(fix: &CommandOutcome, took: Duration, limit: Duration, title: &Title) -> bool {
+    let ran: Vec<Seen> = results(fix)
+        .into_iter()
+        .filter(|s| s.result != Ended::Skipped)
+        .collect();
+    let d = one(&title.1);
+    fix.passed()
+        && !ran.is_empty()
+        && ran
+            .iter()
+            .all(|s| s.result == Ended::Passed && trusted::named_in(&s.name, &d))
+        && took.saturating_mul(4) <= limit
 }
 
 fn count(n: usize) -> u32 {
@@ -314,10 +848,19 @@ struct Split {
     test_files: Vec<String>,
     inline: bool,
     left_out: bool,
-    changed_tests: bool,
-    added_text: String,
-    before_text: String,
-    after_text: String,
+    tests: Vec<TestFile>,
+}
+
+impl Split {
+    /// The changed files for the run on the reviewed revision: the fix's tests as they are, and
+    /// everything else as reviewed.
+    fn reviewed_state(&self, fixed: &Files) -> Files {
+        let mut entries: BTreeMap<String, Option<String>> = fixed.0.iter().cloned().collect();
+        let mut blobs = fixed.1.clone();
+        entries.extend(self.entries.iter().cloned());
+        blobs.extend(self.blobs.iter().map(|(p, b)| (p.clone(), b.clone())));
+        (entries.into_iter().collect(), blobs)
+    }
 }
 
 fn split(fixed: &Files, reviewed: &Files) -> Split {
@@ -359,16 +902,9 @@ fn split(fixed: &Files, reviewed: &Files) -> Split {
         } else if now.is_some() && markers > 0 {
             s.test_files.push(path.clone());
         }
-        s.changed_tests |= now.is_some();
-        let lines: BTreeSet<&str> = old.lines().collect();
-        for l in new.lines().filter(|l| !lines.contains(l)) {
-            s.added_text.push_str(l);
-            s.added_text.push('\n');
+        if now.is_some() {
+            s.tests.push(TestFile::new(path, old, new));
         }
-        s.before_text.push_str(&old);
-        s.before_text.push('\n');
-        s.after_text.push_str(&new);
-        s.after_text.push('\n');
     }
     s
 }
@@ -379,7 +915,7 @@ fn key(cmd: &[String], reviewed: &ReviewedRevision, fixed: &Files) -> String {
 }
 
 /// Python tells a stale `.pyc` by its source's size and modification second: a file put back
-/// within the second it was written in could run the fix's bytecode.
+/// within the second it was written in could run the fix's bytecode (kept outside the checkout).
 const MTIME_STEP: Duration = Duration::from_millis(1_100);
 
 /// Why no proof was made: a closed code, or the shutdown that leaves the step for the restart.
@@ -398,6 +934,95 @@ impl From<(&'static str, String)> for Stopped {
     }
 }
 
+/// The scratch checkout of one proof, and the two states its runs are made on.
+struct Bench<'a> {
+    git: &'a tamma_git::Git,
+    at: &'a Path,
+    base: &'a str,
+    /// The copied dependency folders, the only thing kept from one run to the next.
+    kept: Vec<String>,
+    fix: Files,
+    reviewed: Files,
+    written: Instant,
+}
+
+impl Bench<'_> {
+    /// Puts the checkout back to its commit, removes what the last run left (ignored files
+    /// included), and writes the fix or the reviewed work with the fix's tests.
+    fn lay_out(&mut self, reviewed: bool) -> std::result::Result<(), Stopped> {
+        let failed = |e: tamma_git::GitError| Stopped::from((NOT_RESTORED, e.to_string()));
+        std::thread::sleep(MTIME_STEP.saturating_sub(self.written.elapsed()));
+        self.git
+            .cmd(self.at)
+            .args(["reset", "--quiet", "--hard", self.base])
+            .run()
+            .map_err(failed)?;
+        let mut clean = vec!["clean".to_owned(), "-ffdxq".to_owned()];
+        for folder in &self.kept {
+            clean.push("-e".to_owned());
+            clean.push(folder.clone());
+        }
+        self.git.cmd(self.at).args(clean).run().map_err(failed)?;
+        self.write(reviewed)
+    }
+
+    fn write(&mut self, reviewed: bool) -> std::result::Result<(), Stopped> {
+        let (files, key) = if reviewed {
+            (&self.reviewed, "proof_reverted")
+        } else {
+            (&self.fix, "proof_fix")
+        };
+        driver::write_working_tree_entries(self.at, &files.0, &files.1, key)
+            .map_err(|e| Stopped::from(("overlay_failed", e)))?;
+        self.written = Instant::now();
+        Ok(())
+    }
+}
+
+/// `rel` as a pattern of git's that matches that folder alone.
+fn anchored(rel: &Path) -> String {
+    let mut out = "/".to_owned();
+    for c in rel.to_string_lossy().replace('\\', "/").chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | ' ') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Whether the fix may have added or changed a test: one of `paths` is a test file, or holds
+/// tests, and is not as `reviewed` recorded it. Reads those files alone.
+fn may_have_tests(
+    git: &tamma_git::Git,
+    root: &Path,
+    paths: &[String],
+    reviewed: &ReviewedRevision,
+) -> std::result::Result<bool, String> {
+    let with_tests: Vec<String> = paths
+        .iter()
+        .filter(|p| {
+            trusted::contained_file(root, p)
+                .and_then(|full| std::fs::read(full).ok())
+                .is_some_and(|b| {
+                    trusted::is_test_path(p)
+                        || trusted::test_markers(&String::from_utf8_lossy(&b)) > 0
+                })
+        })
+        .cloned()
+        .collect();
+    let was: BTreeMap<&str, &Option<String>> = reviewed
+        .files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s))
+        .collect();
+    if with_tests.iter().any(|p| !was.contains_key(p.as_str())) {
+        return Ok(true);
+    }
+    let now = driver::snapshot_working_tree_for_journal(git, root, &with_tests)?;
+    Ok(now.0.iter().any(|(p, s)| was.get(p.as_str()) != Some(&s)))
+}
+
 impl Workflows {
     /// Proves the direct fix's new tests against the revision the review saw, or records why it
     /// could not. The same files and command are never run twice. `Err` only for a shutdown.
@@ -410,8 +1035,21 @@ impl Workflows {
         facts: &Facts,
         guards: &BTreeSet<String>,
     ) -> Result<RegressionProof> {
+        // The tree the step's own test run was recorded for: an earlier proof of it stands.
+        let tree = facts
+            .cached_test_run
+            .as_ref()
+            .filter(|c| Some(&c.command) == facts.test_command.as_ref())
+            .map(|c| c.worktree_sha256.clone());
+        if let Some(done) = facts
+            .regression_proof
+            .as_ref()
+            .filter(|p| tree.is_some() && p.tree == tree)
+        {
+            return Ok(done.clone());
+        }
         match self.regression_proof(root, run_id, step_seq, git, facts, guards) {
-            Ok(proof) => Ok(proof),
+            Ok(proof) => Ok(RegressionProof { tree, ..proof }),
             Err(Stopped::Code(code)) => Ok(RegressionProof::not_proven(code)),
             Err(Stopped::ShuttingDown) => Err(crate::machine::shutting_down()),
         }
@@ -442,9 +1080,19 @@ impl Workflows {
                 .any(|s| s == ".git" || DEPENDENCY_FOLDERS.contains(&s))
         });
         let paths: Vec<String> = paths.into_iter().collect();
+        // What needs no checkout and no file but the tests' first.
+        if !may_have_tests(git, root, &paths, reviewed).map_err(unreadable)? {
+            return Err(Stopped::Code(NO_NEW_TESTS));
+        }
+        let cmd = facts.test_command.clone().unwrap_or_default();
+        if cmd.is_empty() {
+            return Err(Stopped::Code(NO_TEST_COMMAND));
+        }
+        if facts.regression_fix_timed_out.as_ref() == Some(&cmd) {
+            return Err(Stopped::Code(FIX_RUN_TIMED_OUT));
+        }
         let fixed =
             driver::snapshot_working_tree_for_journal(git, root, &paths).map_err(unreadable)?;
-        let cmd = facts.test_command.clone().unwrap_or_default();
         let key = key(&cmd, reviewed, &fixed);
         if let Some(done) = facts.regression_proof.as_ref().filter(|p| p.key == key) {
             return Ok(done.clone());
@@ -467,34 +1115,57 @@ impl Workflows {
             let as_reviewed =
                 driver::snapshot_working_tree_for_journal(git, at, &paths).map_err(unreadable)?;
             let split = split(&fixed, &as_reviewed);
-            if !split.changed_tests {
+            if split.tests.is_empty() {
                 return Err(Stopped::Code(if split.left_out {
                     TESTS_BESIDE_CODE
                 } else {
                     NO_NEW_TESTS
                 }));
             }
-            if cmd.is_empty() {
-                return Err(Stopped::Code(NO_TEST_COMMAND));
-            }
-            driver::link_dependency_folders(root, at)
-                .map_err(|e| Stopped::from(("dependencies_not_linked", e)))?;
-            let overlay = |e: String| Stopped::from(("overlay_failed", e));
-            driver::write_working_tree_entries(at, &fixed.0, &fixed.1, "proof_fix")
-                .map_err(overlay)?;
-            let written = Instant::now();
             // The new tests' files alone where the runner takes files, else the whole command.
             let narrowed = (!split.inline && !split.test_files.is_empty())
                 .then(|| runner_report::only_files(at, &cmd, &split.test_files))
                 .flatten();
-            let cmd = narrowed.unwrap_or(cmd);
+            let titles = titles(&split.tests, guards);
+            // The files the fix changed as it left them: the checkout still holds the others.
+            let texts: Vec<(&str, String)> = fixed
+                .1
+                .iter()
+                .filter(|(p, _)| narrowed.is_none() || split.test_files.contains(p))
+                .map(|(p, b)| (p.as_str(), String::from_utf8_lossy(b).into_owned()))
+                .collect();
+            let among: Vec<(&str, &str)> = texts.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            let looked_for = if titles.new.is_empty() {
+                &titles.changed
+            } else {
+                &titles.new
+            };
+            let elsewhere = elsewhere(git, at, looked_for, &among, narrowed.is_none());
+
+            driver::link_dependency_folders(root, at)
+                .map_err(|e| Stopped::from(("dependencies_not_linked", e)))?;
+            let mut bench = Bench {
+                git,
+                at,
+                base: &reviewed.base,
+                kept: driver::discover_dependency_folders(at)
+                    .iter()
+                    .map(|p| anchored(p))
+                    .collect(),
+                reviewed: split.reviewed_state(&fixed),
+                fix: fixed.clone(),
+                written: Instant::now(),
+            };
+            bench.write(false)?;
+            let is_narrowed = narrowed.is_some();
+            let run = narrowed.unwrap_or_else(|| cmd.clone());
             let limit = self
                 .cfg
                 .limits
                 .regression_proof_timeout
                 .min(self.cfg.limits.test_timeout);
 
-            let (fix, fix_took) = self.proof_run(run_id, at, &cmd, limit)?;
+            let (fix, fix_took) = self.proof_run(run_id, at, &run, limit)?;
             if !fix.passed() {
                 return Err(Stopped::Code(if fix.timed_out {
                     FIX_RUN_TIMED_OUT
@@ -502,21 +1173,36 @@ impl Workflows {
                     FIX_RUN_FAILED
                 }));
             }
-            std::thread::sleep(MTIME_STEP.saturating_sub(written.elapsed()));
-            driver::write_working_tree_entries(at, &split.entries, &split.blobs, "proof_reverted")
-                .map_err(overlay)?;
-            let (there, _) = self.proof_run(run_id, at, &cmd, limit)?;
-            Ok(judge(&Runs {
+            bench.lay_out(true)?;
+            let (there, _) = self.proof_run(run_id, at, &run, limit)?;
+            let (mut proof, hangs) = judge(&Runs {
                 fix: &fix,
                 fix_took,
                 reviewed: &there,
                 limit,
-                added_text: &split.added_text,
-                before_text: &split.before_text,
-                after_text: &split.after_text,
-                guards,
+                tests: &split.tests,
+                titles: &titles,
+                elsewhere: &elsewhere,
+                narrowed: is_narrowed,
                 left_out: split.left_out,
-            }))
+            });
+            let alone = hangs.and_then(|title| {
+                let full = results(&fix)
+                    .into_iter()
+                    .find(|s| trusted::named_in(&s.name, &one(&title.1)))?;
+                let run = runner_report::only_test(at, &cmd, &title.0, &full.name, &title.1)?;
+                Some((title, run))
+            });
+            if let Some((title, run)) = alone {
+                if let Some(code) = self.runs_alone(run_id, &mut bench, &run, limit, &title)? {
+                    proof.code = code.into();
+                    if code == PROVEN {
+                        proof.failed += 1;
+                        proof.timed_out = 0;
+                    }
+                }
+            }
+            Ok(proof)
         })();
         self.drop_scratch_checkout(run_id, scratch);
         let mut proof = match proof {
@@ -528,6 +1214,26 @@ impl Workflows {
         };
         proof.key = key;
         Ok(proof)
+    }
+
+    /// Runs the one test `title` alone on the reviewed revision and right after it with the fix.
+    /// [`PROVEN_BY_TIMEOUT`] or [`PROVEN`] when that shows it, else `None`.
+    fn runs_alone(
+        &self,
+        run_id: &str,
+        bench: &mut Bench,
+        run: &[String],
+        limit: Duration,
+        title: &Title,
+    ) -> std::result::Result<Option<&'static str>, Stopped> {
+        bench.lay_out(true)?;
+        let (there, _) = self.proof_run(run_id, bench.at, run, limit)?;
+        let Some(code) = alone_there(&there, title) else {
+            return Ok(None);
+        };
+        bench.lay_out(false)?;
+        let (fix, took) = self.proof_run(run_id, bench.at, run, limit)?;
+        Ok(quick_alone(&fix, took, limit, title).then_some(code))
     }
 
     /// One run of the proof, stopped with its whole process tree at `limit`.
@@ -574,6 +1280,7 @@ mod tests {
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(30);
+    const QUICK: Duration = Duration::from_secs(1);
     const ADDED: &str = "#[test]\nfn rounds_down() {}\n#[test]\nfn keeps_zero() {}\n";
 
     fn out(exit_code: Option<i32>, text: &str) -> CommandOutcome {
@@ -588,110 +1295,335 @@ mod tests {
 
     const BOTH_PASS: &str = "running 2 tests\ntest rounds_down ... ok\ntest keeps_zero ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
 
-    fn judged(reviewed: &CommandOutcome, fix_took: Duration) -> RegressionProof {
-        judge(&Runs {
-            fix: &out(Some(0), BOTH_PASS),
-            fix_took,
-            reviewed,
-            limit: LIMIT,
-            added_text: ADDED,
-            before_text: "",
-            after_text: ADDED,
-            guards: &BTreeSet::new(),
-            left_out: false,
-        })
+    /// A proof's inputs: the files, the two runs, and what may differ.
+    struct Case {
+        tests: Vec<TestFile>,
+        fix: CommandOutcome,
+        fix_took: Duration,
+        narrowed: bool,
+        left_out: bool,
+        elsewhere: Vec<(&'static str, &'static str)>,
     }
 
-    const QUICK: Duration = Duration::from_secs(1);
+    fn case(files: &[(&str, &str, &str)], fix: &str) -> Case {
+        Case {
+            tests: files
+                .iter()
+                .map(|(p, old, new)| TestFile::new(p, (*old).into(), (*new).into()))
+                .collect(),
+            fix: out(Some(0), fix),
+            fix_took: QUICK,
+            narrowed: false,
+            left_out: false,
+            elsewhere: Vec::new(),
+        }
+    }
+
+    impl Case {
+        fn judge(&self, reviewed: &CommandOutcome) -> (RegressionProof, Option<Title>) {
+            judge(&Runs {
+                fix: &self.fix,
+                fix_took: self.fix_took,
+                reviewed,
+                limit: LIMIT,
+                tests: &self.tests,
+                titles: &titles(&self.tests, &BTreeSet::new()),
+                elsewhere: &self
+                    .elsewhere
+                    .iter()
+                    .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+                    .collect(),
+                narrowed: self.narrowed,
+                left_out: self.left_out,
+            })
+        }
+    }
+
+    fn two_new() -> Case {
+        case(&[("tests/half.rs", "", ADDED)], BOTH_PASS)
+    }
+
+    fn judged(reviewed: &CommandOutcome) -> RegressionProof {
+        two_new().judge(reviewed).0
+    }
 
     #[test]
     fn each_new_test_is_judged_by_its_own_result() {
         let failed = "failures:\n    rounds_down\n    keeps_zero\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored\n";
-        let p = judged(&out(Some(101), failed), QUICK);
+        let p = judged(&out(Some(101), failed));
         assert_eq!((p.code.as_str(), p.new_tests, p.failed), (PROVEN, 2, 2));
+        assert!(!p.at_least_one);
 
         // The run failed, but one of the two passes there: the failure proves only the other.
         let one = "test rounds_down ... FAILED\ntest keeps_zero ... ok\n\nfailures:\n    rounds_down\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n";
-        let p = judged(&out(Some(101), one), QUICK);
+        let p = judged(&out(Some(101), one));
         assert_eq!(p.code, PASSES_ON_REVIEWED);
         assert_eq!(p.still_passing, ["keeps_zero"]);
 
         // One has no result at all.
         let half = "test rounds_down ... FAILED\n\nfailures:\n    rounds_down\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
-        assert_eq!(judged(&out(Some(101), half), QUICK).code, PARTLY_PROVEN);
+        assert_eq!(judged(&out(Some(101), half)).code, PARTLY_PROVEN);
 
         // A failed run that names nothing is nobody's failure.
-        let p = judged(&out(Some(1), "something went wrong\n"), QUICK);
+        let p = judged(&out(Some(1), "something went wrong\n"));
         assert_eq!((p.code.as_str(), p.failed), (TESTS_NOT_NAMED, 0));
 
-        let p = judged(
-            &out(Some(101), "error[E0425]: cannot find function `half`\n"),
-            QUICK,
-        );
+        let p = judged(&out(
+            Some(101),
+            "error[E0425]: cannot find function `half`\n",
+        ));
         assert_eq!((p.code.as_str(), p.failed), (REVIEWED_BUILD_FAILED, 0));
     }
 
+    /// The two runs alone never prove a hang: they only name the one test worth running alone.
     #[test]
-    fn a_timeout_proves_only_what_had_not_passed_and_only_when_the_fix_is_quick() {
-        let hung = out(None, "running 2 tests\n");
-        let p = judged(&hung, QUICK);
-        assert_eq!((p.code.as_str(), p.timed_out), (PROVEN_BY_TIMEOUT, 2));
-        // The fix needed most of the limit: the reviewed run may only have been slower.
-        assert_eq!(judged(&hung, LIMIT * 2 / 3).code, TIMEOUT_UNCLEAR);
-        // One had passed before the other hung.
-        let p = judged(
-            &out(None, "running 2 tests\ntest keeps_zero ... ok\n"),
-            QUICK,
+    fn a_run_stopped_at_its_limit_names_a_test_that_hangs_only_when_all_else_is_known() {
+        let hung = |text: &str| out(None, text);
+        let one_done = "running 2 tests\ntest keeps_zero ... FAILED\n";
+        let hangs = |c: &Case, text: &str| {
+            let (p, alone) = c.judge(&hung(text));
+            assert!(!p.is_proven(), "{p:?}");
+            (p.code, alone.map(|t| t.1))
+        };
+        let c = two_new();
+        assert_eq!(
+            hangs(&c, one_done),
+            (PARTLY_PROVEN.into(), Some("rounds_down".into()))
         );
-        assert_eq!(p.code, PASSES_ON_REVIEWED);
-        assert_eq!(p.still_passing, ["keeps_zero"]);
-        assert!(printed_passing(
-            &out(None, "✔ keeps zero (1.2ms)\n"),
-            "keeps zero"
-        ));
+        // Two with no result: one may hang and keep the other from running.
+        assert_eq!(
+            hangs(&c, "running 2 tests\n"),
+            (TIMEOUT_UNCLEAR.into(), None)
+        );
+        // A runner that prints nothing before a file ends.
+        assert_eq!(hangs(&c, ""), (TIMEOUT_UNCLEAR.into(), None));
+        // The fix needed most of the limit: the reviewed run may only have been slower.
+        let slow = Case {
+            fix_took: LIMIT * 2 / 3,
+            ..two_new()
+        };
+        assert_eq!(hangs(&slow, one_done).1, None);
+        // One had passed there: it goes back to the agent, and nothing is said of the other.
+        assert_eq!(
+            hangs(&c, "running 2 tests\ntest keeps_zero ... ok\n"),
+            (PASSES_ON_REVIEWED.into(), None)
+        );
+
+        // An existing test with no result there either, or one the fix changed.
+        let old = "#[test]\nfn keeps_zero() { assert_eq!(half(0), 0); }\n";
+        let new = format!("{old}#[test]\nfn rounds_down() {{}}\n");
+        let c = case(&[("tests/half.rs", old, &new)], BOTH_PASS);
+        assert_eq!(
+            hangs(&c, "running 2 tests\n"),
+            (TIMEOUT_UNCLEAR.into(), None)
+        );
+        assert_eq!(hangs(&c, one_done).1, Some("rounds_down".into()));
+        let c = case(
+            &[("tests/half.rs", old, &new.replace("half(0)", "half(00)"))],
+            BOTH_PASS,
+        );
+        assert_eq!(hangs(&c, one_done), (TIMEOUT_UNCLEAR.into(), None));
     }
 
     #[test]
-    fn a_changed_test_is_proven_only_by_its_own_failure() {
-        let kept = "#[test]\nfn rounds_down() { assert_eq!(half(5), 2); }\n";
+    fn a_test_alone_shows_a_hang_only_beside_its_own_quick_pass() {
+        let t: Title = ("tests/a.test.js".into(), "rounds down".into());
+        assert_eq!(alone_there(&out(None, ""), &t), Some(PROVEN_BY_TIMEOUT));
+        // It passed there: the whole run was only slow, or another test hung.
+        assert_eq!(alone_there(&out(None, "✔ rounds down (1.2ms)\n"), &t), None);
+        assert_eq!(alone_there(&out(Some(0), ""), &t), None);
+        let failed = "✖ rounds down (1.2ms)\nℹ tests 1\nℹ suites 0\nℹ pass 0\nℹ fail 1\n";
+        assert_eq!(alone_there(&out(Some(1), failed), &t), Some(PROVEN));
+
+        let pass = "✔ rounds down (1.2ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\n";
+        assert!(quick_alone(&out(Some(0), pass), QUICK, LIMIT, &t));
+        // As slow with the fix, not run at all, or not alone.
+        assert!(!quick_alone(&out(Some(0), pass), LIMIT / 2, LIMIT, &t));
+        assert!(!quick_alone(&out(Some(0), ""), QUICK, LIMIT, &t));
+        let two = format!("✔ rounds down twice (1ms)\n{pass}");
+        assert!(!quick_alone(&out(Some(0), &two), QUICK, LIMIT, &t));
+    }
+
+    #[test]
+    fn a_stopped_runs_lines_are_read_by_the_whole_name() {
+        let lines = "▶ halves\n  ✔ keeps zero (1.2ms)\n  ✖ rounds down (3ms)\n✖ halves (5ms)\nok 3 - from tap\n ✓ tests/a.test.ts > sum > adds 12ms\ntests/test_a.py::test_x PASSED  [ 50%]\n﹣ later (0.1ms) # SKIP\n";
+        let got: Vec<(String, Option<String>, Ended)> = printed(lines)
+            .into_iter()
+            .map(|s| (s.name, s.file, s.result))
+            .collect();
+        let s = |n: &str, f: Option<&str>, r| (n.to_owned(), f.map(str::to_owned), r);
+        assert_eq!(
+            got,
+            [
+                s("keeps zero", None, Ended::Passed),
+                s("rounds down", None, Ended::Failed),
+                s("from tap", None, Ended::Passed),
+                s(
+                    "tests/a.test.ts > sum > adds",
+                    Some("tests/a.test.ts"),
+                    Ended::Passed
+                ),
+                s(
+                    "tests/test_a.py::test_x",
+                    Some("tests/test_a.py"),
+                    Ended::Passed
+                ),
+                s("later (0.1ms)", None, Ended::Skipped),
+            ]
+        );
+        let zero: Title = ("tests/a.test.js".into(), "keeps".into());
+        let run = printed("✔ keeps zero (1.2ms)\n");
+        assert_eq!(verdict(&run, &zero, &BTreeSet::new()), Verdict::Nothing);
+    }
+
+    #[test]
+    fn a_changed_test_is_proven_only_by_its_own_failure_and_only_as_at_least_one() {
+        let old = "#[test]\nfn rounds_down() { assert_eq!(half(4), 2); }\n";
+        let new = "#[test]\nfn rounds_down() { assert_eq!(half(5), 2); }\n";
+        let c = case(&[("tests/half.rs", old, new)], BOTH_PASS);
         let judged = |failed: &str| {
             let text = format!(
                 "test {failed} ... FAILED\n\nfailures:\n    {failed}\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n"
             );
-            judge(&Runs {
-                fix: &out(Some(0), BOTH_PASS),
-                fix_took: QUICK,
-                reviewed: &out(Some(101), &text),
-                limit: LIMIT,
-                added_text: "fn rounds_down() { assert_eq!(half(5), 2); }\n",
-                before_text: "#[test]\nfn rounds_down() { assert_eq!(half(4), 2); }\n",
-                after_text: kept,
-                guards: &BTreeSet::new(),
-                left_out: false,
-            })
-            .code
+            c.judge(&out(Some(101), &text)).0
         };
-        assert_eq!(judged("rounds_down"), PROVEN);
+        let p = judged("rounds_down");
+        assert_eq!((p.code.as_str(), p.at_least_one), (PROVEN, true));
+        assert!(p.sentence().contains("at least one test fails"), "{p:?}");
         // A test of another file fails on the reviewed code: that says nothing of the change.
-        assert_eq!(judged("keeps_zero"), CHANGED_TESTS_NOT_PROVEN);
+        assert_eq!(judged("keeps_zero").code, CHANGED_TESTS_NOT_PROVEN);
+    }
+
+    /// A title that cannot be read (`test(name, …)`) is not known to fail: the sentence says so.
+    #[test]
+    fn a_new_test_whose_title_cannot_be_read_makes_it_at_least_one() {
+        let new = "test('rounds down', () => {});\nfor (const [name, n] of cases) {\n  test(name, () => {});\n}\n";
+        let c = case(
+            &[("tests/a.test.js", "", new)],
+            "✔ rounds down (1ms)\n✔ five (1ms)\nℹ tests 2\nℹ suites 0\nℹ pass 2\nℹ fail 0\n",
+        );
+        let there =
+            "✖ rounds down (1ms)\n✔ five (1ms)\nℹ tests 2\nℹ suites 0\nℹ pass 1\nℹ fail 1\n";
+        let p = c.judge(&out(Some(1), there)).0;
+        assert_eq!(
+            (p.code.as_str(), p.new_tests, p.at_least_one),
+            (PROVEN, 1, true)
+        );
+        assert!(p.sentence().contains("at least one"));
+        assert!(!judged(&out(
+            Some(101),
+            "failures:\n    rounds_down\n    keeps_zero\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored\n"
+        ))
+        .sentence()
+        .contains("at least one"));
+    }
+
+    /// A test of the same name in another file is never the new one's result.
+    #[test]
+    fn a_same_named_test_of_another_file_is_never_read_as_the_new_one() {
+        let new = "it('sorts', () => {});\n";
+        let c = case(
+            &[("src/a.test.ts", "", new)],
+            "✓ src/a.test.ts > sorts 1ms\n",
+        );
+        let run = |lines: &[(&str, &str)]| -> CommandOutcome {
+            let tests = lines
+                .iter()
+                .map(|(file, status)| {
+                    json!({"name": file, "status": status,
+                        "assertionResults": [{"ancestorTitles": [], "title": "sorts", "status": status}]})
+                })
+                .collect::<Vec<_>>();
+            let failed = lines.iter().any(|(_, s)| *s == "failed");
+            let report = runner_report::parse_jest_json(
+                runner_report::Runner::Vitest,
+                &json!({"testResults": tests}).to_string(),
+                None,
+            );
+            CommandOutcome {
+                report: report.map(std::sync::Arc::new),
+                ..out(Some(i32::from(failed)), "")
+            }
+        };
+        let both = [("src/a.test.ts", "passed"), ("src/b.test.ts", "passed")];
+        let c = Case {
+            fix: run(&both),
+            ..c
+        };
+        // The other one passes on the reviewed code, the new one fails there: no send-back.
+        let there = run(&[("src/a.test.ts", "failed"), ("src/b.test.ts", "passed")]);
+        let p = c.judge(&there).0;
+        assert_eq!((p.code.as_str(), p.still_passing.len()), (PROVEN, 0));
+        // Only the other one has a result there: nothing is known of the new one.
+        let there = run(&[("src/b.test.ts", "passed")]);
+        assert_eq!(c.judge(&there).0.code, TESTS_NOT_NAMED);
+    }
+
+    #[test]
+    fn a_result_that_may_be_another_files_test_is_ambiguous() {
+        let c = Case {
+            elsewhere: vec![
+                ("tests/half.rs", "rounds_down"),
+                ("tests/half.rs", "keeps_zero"),
+            ],
+            ..two_new()
+        };
+        for there in [
+            out(Some(0), BOTH_PASS),
+            out(Some(101), "failures:\n    rounds_down\n    keeps_zero\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored\n"),
+        ] {
+            let p = c.judge(&there).0;
+            assert_eq!(p.code, TESTS_AMBIGUOUS, "{p:?}");
+            assert!(p.still_passing.is_empty(), "never sent back");
+        }
+        // With both in the run, the Rust module says which is which.
+        let run = [
+            seen("a::b::tests::halves", None, Ended::Failed),
+            seen("c::tests::halves", None, Ended::Passed),
+        ];
+        let halves = |path: &str| {
+            let t: Title = (path.into(), "halves".into());
+            verdict(&run, &t, &BTreeSet::from([t.clone()]))
+        };
+        assert_eq!(halves("crates/x/src/a/b.rs"), Verdict::Was(Ended::Failed));
+        assert_eq!(halves("crates/x/src/c/mod.rs"), Verdict::Was(Ended::Passed));
+        assert_eq!(halves("crates/x/src/d.rs"), Verdict::Ambiguous);
     }
 
     #[test]
     fn a_new_test_left_out_of_the_runs_is_never_proven() {
         let failed = "failures:\n    rounds_down\n    keeps_zero\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored\n";
-        let guards = BTreeSet::new();
-        let p = judge(&Runs {
-            fix: &out(Some(0), BOTH_PASS),
-            fix_took: QUICK,
-            reviewed: &out(Some(101), failed),
-            limit: LIMIT,
-            added_text: ADDED,
-            before_text: "",
-            after_text: ADDED,
-            guards: &guards,
+        let c = Case {
             left_out: true,
-        });
-        assert_eq!(p.code, PARTLY_PROVEN);
+            ..two_new()
+        };
+        assert_eq!(c.judge(&out(Some(101), failed)).0.code, PARTLY_PROVEN);
+    }
+
+    #[test]
+    fn only_whole_new_tests_leave_what_was_there_unchanged() {
+        let old = "const m = require('../m');\ndescribe('m', () => {\n  test('a', () => { m.a(); });\n});\n";
+        let changed =
+            |new: &str| TestFile::new("a.test.js", old.into(), new.into()).changes_what_was_there();
+        let added = old.replace(
+            "});\n});\n",
+            "});\n  // #1: b hung.\n  test('b', () => { m.b(); });\n});\n",
+        );
+        assert_ne!(added, old);
+        assert!(!changed(&added));
+        assert!(changed(&old.replace("m.a()", "m.a(1)")));
+        assert!(changed(&format!("beforeEach(() => m.reset());\n{old}")));
+        assert!(changed("const m = require('../m');\n"));
+    }
+
+    #[test]
+    fn a_title_is_looked_for_by_its_longest_plain_piece() {
+        assert_eq!(source_piece("it's a 'quoted' one"), "quoted");
+        assert_eq!(source_piece("adds ${a} to the total"), "to the total");
+        assert_eq!(source_piece("${a}"), "");
+        assert!(holds("fn halves() {}", "halves"));
+        assert!(!holds("fn halves_twice() {}", "halves"));
+        assert!(holds("it('sorts by name twice'", "sorts by name"));
     }
 
     fn files(all: &[(&str, &str)]) -> Files {
@@ -721,8 +1653,8 @@ mod tests {
             there.contains("fn halves()") && !there.contains("n / 2"),
             "{there}"
         );
-        assert!(s.inline && s.changed_tests && !s.left_out);
-        assert!(s.added_text.contains("fn halves()"));
+        assert!(s.inline && s.tests.len() == 1 && !s.left_out);
+        assert!(s.tests[0].added.contains("fn halves()"));
     }
 
     #[test]
@@ -733,7 +1665,7 @@ mod tests {
             &files(&[("app.py", new), ("same.py", old)]),
             &files(&[("app.py", old), ("same.py", old)]),
         );
-        assert!(s.left_out && !s.changed_tests);
+        assert!(s.left_out && s.tests.is_empty());
         assert_eq!(s.entries.len(), 1, "an unchanged file is not rewritten");
         assert_eq!(s.blobs["app.py"], old.as_bytes());
     }
@@ -747,6 +1679,8 @@ mod tests {
             REVIEWED_BUILD_FAILED,
             TESTS_NOT_NAMED,
             TIMEOUT_UNCLEAR,
+            TESTS_AMBIGUOUS,
+            NOT_RESTORED,
             TESTS_BESIDE_CODE,
             FIX_RUN_FAILED,
             FIX_RUN_TIMED_OUT,

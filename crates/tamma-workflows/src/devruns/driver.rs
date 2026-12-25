@@ -332,7 +332,7 @@ pub(super) const DEPENDENCY_FOLDERS: &[&str] = &["node_modules", ".venv", "venv"
 /// Discovers root and nested dependency folders (e.g. `node_modules`, `packages/sub/node_modules`,
 /// `.venv`, `venv`) inside `root` without following symlinks and without descending into `.git`,
 /// build outputs, or already-matched dependency folders.
-fn discover_dependency_folders(root: &Path) -> Vec<std::path::PathBuf> {
+pub(super) fn discover_dependency_folders(root: &Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &Path, rel: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
         if depth > 8 {
             return;
@@ -5104,14 +5104,13 @@ impl Workflows {
                 && facts.turn_authors.is_empty()
                 && facts.interrupted_turns == 0
             {
-                facts.reviewed_revision =
-                    facts
-                        .base_oid
-                        .clone()
-                        .map(|base| super::regression_proof::ReviewedRevision {
-                            base,
-                            files: facts.base_tracked_snapshot.clone(),
-                        });
+                facts.reviewed_revision = git.as_ref().and_then(|g| {
+                    super::regression_proof::ReviewedRevision::now(
+                        g,
+                        &root,
+                        facts.base_tracked_snapshot.clone(),
+                    )
+                });
             }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
@@ -7301,6 +7300,9 @@ impl Workflows {
                         .get_or_insert_with(Default::default)
                         .passes_on_reviewed =
                         (!proof.still_passing.is_empty()).then(|| proof.still_passing.clone());
+                    if proof.code == super::regression_proof::FIX_RUN_TIMED_OUT {
+                        facts.regression_fix_timed_out = facts.test_command.clone();
+                    }
                     facts.regression_proof = Some(proof);
                 } else {
                     facts.regression_proof = None;
