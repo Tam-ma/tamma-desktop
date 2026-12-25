@@ -101,9 +101,44 @@ describe("the programs a project's Git settings name", () => {
   it("offers no yes for what can't be known", async () => {
     reply = { ...asked, answerable: false, programs: [{ setting: "includeif", value: "x", when: "unknown", missing: false }] };
     render(GitPrograms, { props: { projectId: "shop" } });
-    expect(await screen.findByTestId("git-programs-cannot-use")).toBeInTheDocument();
+    expect(await screen.findByTestId("git-programs-cannot-use")).toHaveTextContent("can't read this setting: \u2068includeif\u2069");
     expect(screen.queryByTestId("git-programs-use")).toBeNull();
     expect(screen.getByTestId("git-programs-stop")).toBeInTheDocument();
+  });
+
+  it("writes out what can't be seen, and keeps line breaks and spaces", async () => {
+    const value = "tools/a \u202Egnp.sh\u200B;\n  x\t\u3164\u00A0y";
+    reply = { ...asked, programs: [{ setting: "filter.a\u2066.clean", value, when: "files", missing: false }] };
+    render(GitPrograms, { props: { projectId: "shop" } });
+    const line = (await screen.findByTestId("git-programs-list")).querySelector("[dir=ltr]")!;
+    expect(line.textContent).toBe("filter.a‹U+2066›.clean = tools/a ‹U+202E›gnp.sh‹U+200B›;\n  x‹U+0009›‹U+3164›‹U+00A0›y");
+    expect(line.className).toContain("whitespace-pre-wrap");
+  });
+
+  it("says which other version a yes covers", async () => {
+    reply = { ...asked, elsewhere: { "tools/ssh.sh": ["side"] } };
+    render(GitPrograms, { props: { projectId: "shop" } });
+    expect(await screen.findByTestId("git-programs-elsewhere")).toHaveTextContent("\u2068tools/ssh.sh\u2069 is different in \u2068side\u2069");
+  });
+
+  it("names the files it can't read, and what to do", async () => {
+    reply = { ...asked, answerable: false, unread: ["tools/ssh.sh"] };
+    render(GitPrograms, { props: { projectId: "shop" } });
+    const why = await screen.findByTestId("git-programs-cannot-use");
+    expect(why).toHaveTextContent("\u2068tools/ssh.sh\u2069");
+    expect(why).toHaveTextContent("Make them readable");
+    expect(screen.queryByTestId("git-programs-use")).toBeNull();
+  });
+
+  it("says too many files only when that is the reason", async () => {
+    reply = { ...asked, answerable: false };
+    const first = render(GitPrograms, { props: { projectId: "shop" } });
+    expect(await screen.findByTestId("git-programs-cannot-use")).toHaveTextContent("more project files");
+    first.unmount();
+    reply = { ...asked, answerable: false, programs: [{ setting: "filter.lfs.clean", value: "git-lfs clean -- %f", when: "files", missing: true }] };
+    render(GitPrograms, { props: { projectId: "shop" } });
+    await waitFor(() => expect(screen.getByTestId("git-programs-list")).toHaveTextContent("isn't installed"));
+    expect(screen.queryByTestId("git-programs-cannot-use")).toBeNull();
   });
 
   it("is silent for a project that names none", async () => {

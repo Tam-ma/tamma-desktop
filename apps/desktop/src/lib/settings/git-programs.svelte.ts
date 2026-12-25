@@ -30,6 +30,10 @@ export interface GitProgramsStanding {
   programs: GitProgram[];
   namedIn: string[];
   files: string[];
+  /** Files another version (a branch, a commit) holds with other content: a yes covers it too. */
+  elsewhere: { file: string; versions: string[] }[];
+  /** Project files Tamma can't read. */
+  unread: string[];
 }
 
 export function normalizeGitPrograms(raw: unknown): GitProgramsStanding {
@@ -53,7 +57,18 @@ export function normalizeGitPrograms(raw: unknown): GitProgramsStanding {
     }),
     namedIn: strings(o["named_in"]),
     files: strings(o["files"]),
+    elsewhere: Object.entries(obj(o["elsewhere"])).map(([file, versions]) => ({ file, versions: strings(versions) })),
+    unread: strings(o["unread"]),
   };
+}
+
+/**
+ * `text` with every character that shows nothing, or changes how the rest reads, written out:
+ * control and direction marks, invisible letters, unusual spaces. Line breaks stay.
+ */
+export function visible(text: string): string {
+  return text.replace(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}\p{Default_Ignorable_Code_Point}]/gu, (c) =>
+    c === " " || c === "\n" ? c : `‹U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}›`);
 }
 
 /** The tool a setting starts, when it is one people know by name. */

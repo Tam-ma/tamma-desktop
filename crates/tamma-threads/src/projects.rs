@@ -445,6 +445,8 @@ fn git_programs_json(id: &str, standing: &tamma_git::program_answers::Standing) 
         "programs": question.map(|q| &q.programs),
         "named_in": question.map(|q| &q.named_in),
         "files": question.map(|q| q.files.keys().collect::<Vec<_>>()),
+        "elsewhere": question.map(|q| &q.elsewhere),
+        "unread": question.map(tamma_git::program_answers::Question::unread),
     }))
 }
 

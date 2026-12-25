@@ -511,13 +511,20 @@ fn find_program(name: &str, cwd: &Path) -> Option<PathBuf> {
         .ancestors()
         .find(|dir| dir.join(".git").symlink_metadata().is_ok())
         .unwrap_or(cwd);
+    // However either is spelled: through a link, in other letter case.
+    let real = |dir: &Path| tamma_core::paths::canonicalize(dir).ok();
+    let real_checkout = real(checkout);
+    let inside = |dir: &Path| {
+        dir.starts_with(checkout)
+            || matches!((real(dir), &real_checkout), (Some(d), Some(c)) if d.starts_with(c))
+    };
     let path = tamma_core::tool_path::current_path()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     let excluded = tamma_core::tool_path::excluded_roots();
     std::env::split_paths(&path)
         .filter(|dir| tamma_core::tool_path::usable_entry(dir, &excluded))
-        .filter(|dir| cwd.as_os_str().is_empty() || !dir.starts_with(checkout))
+        .filter(|dir| cwd.as_os_str().is_empty() || !inside(dir))
         .map(|dir| dir.join(name))
         .find(|p| p.is_file() && tamma_core::tool_path::usable_program(p))
 }

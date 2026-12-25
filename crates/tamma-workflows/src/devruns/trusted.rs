@@ -9138,8 +9138,12 @@ mod tests {
             [("n".to_owned(), "deleted".to_owned())]
         );
         assert!(!ran.exists(), "the nested repository's filter ran");
-        // Control: git inside it does run it.
-        g(&nested, &["status", "--porcelain"]);
+        // Control: plain git inside it does run it.
+        let plain = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&nested)
+            .output();
+        assert!(plain.unwrap().status.success());
         assert!(ran.exists());
     }
 

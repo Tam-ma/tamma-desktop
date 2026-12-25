@@ -634,7 +634,11 @@ fn another_versions_script_is_asked_about_before_it_is_written() {
         &["merge", "-q", "side"],
     ] {
         assert!(is_stopped(fx.try_git(args)), "{args:?}");
-        assert_eq!(fx.standing().changed, ["filter.sh"]);
+        let shown = fx.standing();
+        assert_eq!(shown.changed, ["filter.sh"]);
+        // The person is told where the other content is.
+        let elsewhere = shown.question.unwrap().elsewhere;
+        assert_eq!(elsewhere["filter.sh"], BTreeSet::from(["side".to_owned()]));
     }
     assert_eq!(fx.ran(), names(&[]));
     // The yes to it doesn't take back the one to the first.
@@ -683,6 +687,78 @@ fn what_cannot_be_read_cannot_be_said_yes_to() {
         .is_err());
     fx.say(Answer::Stop);
     assert!(is_stopped(fx.try_git(&["status"])));
+}
+
+/// A yes is for the programs shown. One that no command needed then, and so wasn't shown,
+/// stays off.
+#[test]
+fn a_yes_leaves_a_program_that_was_not_shown_off() {
+    let fx = Fx::new();
+    fx.answers();
+    let gpg = fx.root.join("gpg");
+    write_executable(&gpg, format!("#!/bin/sh\n{}\n", fx.mark("gpg")).as_bytes()).unwrap();
+    let git = fx.git();
+    // A commit with a signature at the top.
+    let commit = git.cmd(&fx.repo).args(["cat-file", "commit", "HEAD"]);
+    let commit = commit.run().unwrap().text();
+    let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEz\n -----END PGP SIGNATURE-----";
+    let signed = commit.replacen("\n\n", &format!("\n{signature}\n\n"), 1);
+    let store = ["hash-object", "-t", "commit", "-w", "--stdin"];
+    let store = git.cmd(&fx.repo).args(store).stdin(signed.into_bytes());
+    let oid = store.run().unwrap().text();
+    assert!(fx.plain(&["update-ref", "HEAD", oid.trim()]));
+    fx.set("log.showSignature", "true");
+    fx.set("gpg.program", &gpg.display().to_string());
+    fx.set("filter.own.clean", "cat");
+    fx.plain(&["log", "-1"]);
+    assert_eq!(fx.ran(), names(&["gpg"]), "the stand-in works");
+
+    let shown = fx.standing().question.unwrap();
+    let shown: Vec<_> = shown.programs.iter().map(|p| p.setting.as_str()).collect();
+    assert_eq!(shown, ["filter.own.clean"]);
+    fx.say(Answer::Use);
+    fx.try_git(&["log", "-1"]).unwrap();
+    assert_eq!(fx.ran(), names(&[]));
+}
+
+#[test]
+fn links_without_an_end_count_as_unread_until_the_start_after() {
+    let fx = Fx::new();
+    fx.answers();
+    let link = |to: &str| {
+        let _ = std::fs::remove_file(fx.repo.join("filter.sh"));
+        std::os::unix::fs::symlink(to, fx.repo.join("filter.sh")).unwrap();
+    };
+    link("next.sh");
+    std::os::unix::fs::symlink("filter.sh", fx.repo.join("next.sh")).unwrap();
+    fx.set("filter.own.clean", "./filter.sh");
+    fx.change();
+    assert!(is_stopped(fx.try_git(&["add", "--", "a.f"])));
+    assert!(!fx.standing().answerable);
+    // Mended, the question an earlier step left is cleared when the work is started again.
+    std::fs::write(fx.repo.join("real.sh"), "cat\n").unwrap();
+    link("real.sh");
+    assert!(!fx.standing().answerable);
+    assert!(is_stopped(fx.git().programs_ready(&fx.repo)));
+    assert!(fx.standing().answerable);
+    fx.say(Answer::Use);
+    fx.git().programs_ready(&fx.repo).unwrap();
+}
+
+#[test]
+fn a_file_too_big_to_check_is_named() {
+    let fx = Fx::new();
+    fx.answers();
+    let big = std::fs::File::create(fx.repo.join("filter.sh")).unwrap();
+    big.set_len(33 * 1024 * 1024).unwrap();
+    std::fs::write(fx.repo.join("other.sh"), "cat\n").unwrap();
+    fx.set("filter.own.clean", "./other.sh");
+    fx.set("filter.own.smudge", "./filter.sh");
+    fx.change();
+    assert!(is_stopped(fx.try_git(&["add", "--", "a.f"])));
+    let shown = fx.standing();
+    assert!(!shown.answerable);
+    assert_eq!(shown.question.unwrap().unread(), ["filter.sh"]);
 }
 
 #[test]

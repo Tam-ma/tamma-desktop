@@ -58,7 +58,6 @@ const FILES: &[&str] = &[
     "checkout",
     "checkout-index",
     "cherry-pick",
-    "clone",
     "merge",
     "mv",
     "pull",
@@ -121,6 +120,8 @@ const READS: &[&str] = &[
     "check-attr",
     "check-ignore",
     "clean",
+    // The new repository has settings of its own; this folder's filters don't run in it.
+    "clone",
     "commit",
     "commit-tree",
     "count-objects",
@@ -187,10 +188,14 @@ fn needs(args: &[OsString]) -> Needs {
     };
     let sub = sub.as_ref();
     let has = |names: &[&str]| args.iter().any(|a| names.iter().any(|n| a == n));
+    let entries_only = sub == "stash" && args.get(1).is_some_and(|a| a == "list" || a == "drop");
     let known = [INERT, FILES, READS]
         .iter()
         .any(|l| l.contains(&sub) || sub.starts_with('-'));
-    let files = FILES.contains(&sub)
+    // `add -N` only notes a new file's name: nothing is stored.
+    let names_only =
+        sub == "add" && has(&["-N", "--intent-to-add"]) && !has(&["-A", "--all", "-u", "--update"]);
+    let files = FILES.contains(&sub) && !names_only && !entries_only
         || match sub {
             "commit" => commit_reads_files(args),
             "hash-object" => !has(&["--no-filters", "-t"]) || has(&["--path"]),
@@ -202,7 +207,7 @@ fn needs(args: &[OsString]) -> Needs {
         };
     Needs {
         files: files || !known,
-        merges: MERGES.contains(&sub) || !known,
+        merges: MERGES.contains(&sub) && !entries_only || !known,
         signs: SIGNS.contains(&sub) || !known,
         connects: !known
             || CONNECTS.contains(&sub)
@@ -391,21 +396,22 @@ pub(crate) fn take_back(
     let needs = needs(command);
     let signs = signs(&settings, command);
     let asked = asked(&settings, signs || could_sign(&settings), lfs);
-    let mut used = false;
+    let mut used = BTreeSet::new();
     if !asked.programs.is_empty() {
         let folders = answers::folders(list)?;
         let stops = stops(&asked, needs, signs);
         // A read nobody said yes to needs no look at the files.
         if !stops.is_empty() || answers::may_use(&folders.common, &asked) {
             let question = with_files(asked, &folders, command, needs.files, list)?;
-            used = answers::used(&folders.common, &question);
-            if !used && !stops.is_empty() {
+            if answers::used(&folders.common, &question) {
+                used = question.programs.into_iter().map(|p| p.setting).collect();
+            } else if !stops.is_empty() {
                 answers::ask(&folders.common, &question);
                 return Err(GitError::RepositoryPrograms(stops.into_iter().collect()));
             }
         }
     }
-    Ok(overrides(&settings, command, runs_hooks, used, lfs))
+    Ok(overrides(&settings, command, runs_hooks, &used, lfs))
 }
 
 /// Where a project stands: what its own settings name, and what the person said.
@@ -440,10 +446,13 @@ pub(crate) fn ready(
     list: &dyn Fn(&[OsString]) -> Result<Vec<u8>>,
     lfs: &dyn Fn() -> Option<PathBuf>,
 ) -> Result<()> {
+    // Started again, an unreadable version an earlier step met is looked at anew.
+    let common = answers::folders(list)?.common;
+    answers::forget_unread(&common);
     let standing = standing(cwd, list, lfs, None)?;
     match standing.question {
         Some(question) if standing.state != answers::State::Used => {
-            answers::ask(&answers::folders(list)?.common, &question);
+            answers::ask(&common, &question);
             let names = question.programs.iter();
             let names: BTreeSet<_> = names.map(|p| p.setting.to_ascii_lowercase()).collect();
             Err(GitError::RepositoryPrograms(names.into_iter().collect()))
@@ -460,10 +469,7 @@ fn with_files(
     writes: bool,
     list: &dyn Fn(&[OsString]) -> Result<Vec<u8>>,
 ) -> Result<Question> {
-    let values: Vec<&str> = asked.programs.iter().map(|p| p.value.as_str()).collect();
-    let (files, unread) = answers::files(folders, &values, command, writes, list)?;
-    asked.files = files;
-    asked.unread_files = unread;
+    answers::add_files(&mut asked, folders, command, writes, list)?;
     Ok(asked)
 }
 
@@ -783,12 +789,12 @@ fn stops(question: &Question, needs: Needs, signs: bool) -> BTreeSet<String> {
     named.map(|p| p.setting.to_ascii_lowercase()).collect()
 }
 
-/// `used`: the person said to use the programs [`asked`] lists, so those settings stay.
+/// `used`: the settings the person was shown and said to use. Only those stay.
 fn overrides(
     settings: &[Setting],
     command: &[OsString],
     runs_hooks: bool,
-    used: bool,
+    used: &BTreeSet<String>,
     lfs: &dyn Fn() -> Option<PathBuf>,
 ) -> Off {
     let own = repositorys(settings);
@@ -808,6 +814,7 @@ fn overrides(
         let same = same_as_theirs(settings, key, values);
         match kind {
             Kind::Filter => {
+                let filter = key.rsplit_once('.').map(|k| k.0);
                 let program = standard_lfs(key, values)
                     .filter(|_| !same)
                     .and_then(|arguments| {
@@ -818,7 +825,12 @@ fn overrides(
                     });
                 match program {
                     Some(program) => off.set(key, &program),
-                    None if used => {}
+                    None if used.contains(key) => {}
+                    // Goes with the programs of its filter.
+                    None if lower.ends_with(".required")
+                        && used
+                            .iter()
+                            .any(|u| u.rsplit_once('.').map(|u| u.0) == filter) => {}
                     None if key == "filter.lfs.required" => {
                         // Goes with whichever Git LFS runs; with none, the command stops.
                         off.set(
@@ -835,7 +847,7 @@ fn overrides(
                     }
                 }
             }
-            Kind::Merge | Kind::Sign | Kind::Connect if used => {}
+            Kind::Merge | Kind::Sign | Kind::Connect if used.contains(key) => {}
             Kind::Merge => {
                 off.set(key, theirs.last().copied().unwrap_or_default());
             }
@@ -877,9 +889,13 @@ fn overrides(
         }
     }
     if helpers {
-        // One empty value drops every helper; then the person's, in their order.
+        // One empty value drops every helper; then the person's, and those they said to use, in
+        // their order.
         off.set("credential.helper", "");
-        for s in settings.iter().filter(|s| s.persons) {
+        for s in settings
+            .iter()
+            .filter(|s| s.persons || used.contains(&s.key))
+        {
             let lower = s.key.to_ascii_lowercase();
             if lower.starts_with("credential.") && lower.ends_with(".helper") {
                 off.set(&s.key, &s.value);
@@ -898,7 +914,11 @@ fn overrides(
             .last()
             .copied()
             .or(person_values("core.hookspath").last().copied())
-            .filter(|p| p.starts_with("~/") || Path::new(p).is_absolute());
+            .filter(|p| {
+                p.starts_with("~/")
+                    || Path::new(p).is_absolute()
+                    || cfg!(windows) && answers::shell_drive(p).is_some()
+            });
         off.set("core.hooksPath", theirs.unwrap_or(&no_hooks()));
         for name in hooks_named {
             off.set(&format!("hook.{name}.enabled"), "false");
@@ -1036,6 +1056,16 @@ mod tests {
                 &["read-tree", "t"],
             ),
             ("filter.x.clean", &["some-new-command"], &["ls-files"]),
+            ("filter.x.clean", &["add", "p"], &["add", "-N", "p"]),
+            ("filter.x.clean", &["stash", "push"], &["stash", "list"]),
+            ("merge.x.driver", &["stash", "pop"], &["stash", "drop"]),
+            ("filter.x.smudge", &["checkout", "b"], &["clone", "u", "p"]),
+            ("core.sshcommand", &["clone", "u", "p"], &["stash", "drop"]),
+            (
+                "filter.x.clean",
+                &["add", "-N", "-A"],
+                &["add", "--intent-to-add", "p"],
+            ),
             ("lfs.extension.x.clean", &["add", "."], &["diff"]),
             (
                 "merge.x.driver",

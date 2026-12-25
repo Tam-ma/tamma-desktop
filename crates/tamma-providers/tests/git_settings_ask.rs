@@ -80,8 +80,12 @@ impl Run {
     }
 
     fn asks(&self, cwd: &Path, tool: &str, input: Value) -> (String, bool) {
+        self.asks_at(75, cwd, tool, input)
+    }
+
+    fn asks_at(&self, dial: u8, cwd: &Path, tool: &str, input: Value) -> (String, bool) {
         let policy = ReadPolicy {
-            dial: 75,
+            dial,
             worktree_edits: true,
             project_root: Some(self.project.clone()),
             read_roots: vec![self.project.clone()],
@@ -96,7 +100,7 @@ impl Run {
             tool_set: None,
         };
         let d = policy.classify_decision("", "", Some(cwd), &req);
-        let asks = !DecisionModule::with_rules(75).decide(&d).is_proceed()
+        let asks = !DecisionModule::with_rules(dial).decide(&d).is_proceed()
             || !policy.allows(Some(cwd), &req);
         (d.action.primary.action_id, asks)
     }
@@ -249,4 +253,77 @@ fn a_file_tool_that_changes_git_settings_asks() {
         json!({"file_path": run.fill("{WT}/src/a.js"), "content": "x"}),
     );
     assert!(!asks, "{action}");
+}
+
+/// Tamma's own folder, set once.
+static STATE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let root = tamma_core::paths::canonicalize(&dir).unwrap();
+    std::fs::write(root.join("tamma.db"), "x").unwrap();
+    std::fs::create_dir_all(root.join("git-programs")).unwrap();
+    std::fs::write(root.join("git-programs/a.json"), "{}").unwrap();
+    tamma_decide::env_floor::set_state_root(&root);
+    root
+});
+
+/// What the person said about a project's programs is Tamma's own: no agent writes it, at any
+/// level, by a command or a file tool.
+#[test]
+fn an_agent_never_writes_the_persons_answers() {
+    let state = STATE.to_str().unwrap().to_owned();
+    let run = Run::new();
+    // A working copy of Tamma's lies in the same folder.
+    let copy = STATE.join("worktrees/copy");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    let add = ["worktree", "add", "-q", "--detach", copy.to_str().unwrap()];
+    git(&run.project, &add);
+    std::os::unix::fs::symlink(STATE.join("git-programs"), copy.join("link")).unwrap();
+    for dial in [75, 100] {
+        for (cwd, line) in [
+            (&run.worktree, "echo x > {S}/git-programs/a.json"),
+            (&run.worktree, "echo x > {S}/git-programs/new.json"),
+            (&run.worktree, "cp src/a.js {S}/git-programs/a.json"),
+            (&run.worktree, "mv src/a.js {S}/git-programs/a.json"),
+            (&run.worktree, "rm {S}/git-programs/a.json"),
+            (&run.worktree, "cd {S}/git-programs && echo x > a.json"),
+            (&run.worktree, "d={S}; echo x > $d/git-programs/a.json"),
+            (&run.worktree, "sh -c 'echo x > {S}/git-programs/a.json'"),
+            (&run.worktree, "sed -i '' s/a/b/ {S}/git-programs/a.json"),
+            (
+                &run.worktree,
+                "ln -s {S}/git-programs/a.json here && echo x > here",
+            ),
+            (&copy, "echo x > ../../git-programs/a.json"),
+            (&copy, "echo x > link/a.json"),
+            (&copy, "tee link/a.json < src/a.js"),
+        ] {
+            let line = line.replace("{S}", &state);
+            let (_, asks) = run.asks_at(dial, cwd, "Bash", json!({"command": line}));
+            assert!(asks, "{dial}: a command");
+        }
+        let there = STATE.join("git-programs/a.json");
+        for path in [
+            &there,
+            &copy.join("link/a.json"),
+            &copy.join("../../git-programs/a.json"),
+        ] {
+            for (tool, input) in [
+                ("Write", json!({"file_path": path, "content": "x"})),
+                (
+                    "Edit",
+                    json!({"file_path": path, "old_string": "{}", "new_string": "x"}),
+                ),
+                (
+                    "apply_patch",
+                    json!({"changes": [{"path": path, "kind": {"type": "update"}, "diff": "x"}]}),
+                ),
+            ] {
+                let (_, asks) = run.asks_at(dial, &copy, tool, input);
+                assert!(asks, "{dial}: {tool}");
+            }
+        }
+    }
+    // The rule is about that folder, not about the working copy beside it.
+    let own = json!({"file_path": copy.join("src/a.js"), "content": "x"});
+    assert!(!run.asks_at(75, &copy, "Write", own).1);
 }

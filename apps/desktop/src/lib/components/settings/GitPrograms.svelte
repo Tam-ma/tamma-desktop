@@ -8,7 +8,7 @@
   import { untrack } from "svelte";
   import { isolate } from "../../i18n/bidi";
   import { i18n } from "../../i18n/i18n.svelte";
-  import { gitPrograms, knownTool } from "../../settings/git-programs.svelte";
+  import { gitPrograms, knownTool, visible } from "../../settings/git-programs.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
 
@@ -18,7 +18,17 @@
   const error = $derived(gitPrograms.errors[projectId]);
   const open = $derived(standing?.state === "asked" || standing?.state === "stopped");
   const shown = $derived(standing && (notice ? gitPrograms.waits(projectId) : standing.state !== "none"));
-  const names = (list: string[]) => list.map(isolate).join(i18n.locale === "ar" ? "، " : ", ");
+  const names = (list: string[]) => list.map((name) => isolate(visible(name))).join(i18n.locale === "ar" ? "، " : ", ");
+  // What Tamma can't read, by name, and what to do. A missing Git LFS says so at its setting.
+  const cannotUse = $derived.by(() => {
+    if (!standing) return [];
+    const settings = [...new Set(standing.programs.filter((p) => p.when === "unknown").map((p) => p.setting))];
+    const reasons = [];
+    if (settings.length) reasons.push(i18n.t("gitPrograms.unreadSetting", { names: names(settings) }));
+    if (standing.unread.length) reasons.push(i18n.t("gitPrograms.unreadFile", { names: names(standing.unread) }));
+    if (!reasons.length && !standing.programs.some((p) => p.missing)) reasons.push(i18n.t("gitPrograms.cannotUse"));
+    return reasons;
+  });
   let busy = $state(false);
 
   $effect(() => {
@@ -44,15 +54,20 @@
         {@const tool = knownTool(program)}
         <li>
           {#if tool}<p class="font-medium">{i18n.t(`gitPrograms.tool.${tool}`)}</p>{/if}
-          <p class="font-mono text-2xs break-all" dir="ltr">{program.setting} = {program.value}</p>
+          <p class="font-mono text-2xs break-all whitespace-pre-wrap" dir="ltr">{visible(program.setting)} = {visible(program.value)}</p>
           <p class="text-muted">{i18n.t(`gitPrograms.when.${program.when}`)}</p>
         </li>
       {/each}
     </ul>
     {#if standing.namedIn.length}<p class="break-all text-faint" dir="auto">{i18n.t("gitPrograms.namedIn", { files: names(standing.namedIn) })}</p>{/if}
     {#if standing.files.length}<p class="break-all text-faint" dir="auto" data-testid="git-programs-files">{i18n.t("gitPrograms.files", { files: names(standing.files) })}</p>{/if}
+    {#if open}
+      {#each standing.elsewhere as other (other.file)}<p class="break-all text-warn" dir="auto" data-testid="git-programs-elsewhere">{i18n.t("gitPrograms.elsewhere", { file: names([other.file]), versions: names(other.versions) })}</p>{/each}
+    {/if}
     {#if open && standing.programs.some((p) => p.when === "files")}<p class="text-muted">{i18n.t("gitPrograms.filterHint")}</p>{/if}
-    {#if open && !standing.answerable}<p class="text-warn" data-testid="git-programs-cannot-use">{i18n.t("gitPrograms.cannotUse")}</p>{/if}
+    {#if open && !standing.answerable}
+      {#each cannotUse as reason (reason)}<p class="break-all text-warn" dir="auto" data-testid="git-programs-cannot-use">{reason}</p>{/each}
+    {/if}
     {#if standing.state === "used"}<p class="text-muted">{i18n.t("gitPrograms.state.used")}</p>
     {:else if standing.state === "stopped"}<p class="text-muted">{i18n.t("gitPrograms.state.stopped")}</p>{/if}
     <div class="flex flex-wrap items-center gap-2">

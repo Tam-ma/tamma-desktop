@@ -689,7 +689,7 @@ pub(crate) fn run_failed(
     } else if failure.code == Some(tamma_git::error::REPOSITORY_PROGRAMS_CODE) {
         // Only the person answers it: started again before, the run would stop there again.
         format!(
-            "Tamma stopped the run at the {stage} step: {} You can also press Continue there. What is done so far is kept.",
+            "Tamma stopped the run at the {stage} step: {}. You can also press Continue there. What is done so far is kept.",
             failure.message
         )
     } else if failure.code == Some(crate::ports::REQUIREMENTS_STALLED) {

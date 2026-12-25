@@ -29,6 +29,8 @@ static CHANGES: Mutex<()> = Mutex::new(());
 
 /// The most files of a project one question covers. Past it the programs can't be used.
 const MAX_FILES: usize = 400;
+/// Stands for the content of a file that can't be read.
+const UNREAD: &str = "unread";
 /// The largest such file.
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// The largest one searched for the names of further files.
@@ -75,6 +77,10 @@ pub struct Question {
     pub named_in: BTreeSet<String>,
     /// The project's files the programs are or name, with each content met.
     pub files: BTreeMap<String, BTreeSet<String>>,
+    /// Files another version holds with other content than the folder does now, and which: a
+    /// branch, a commit, `index`. The person is told, since a yes covers those too.
+    #[serde(default)]
+    pub elsewhere: BTreeMap<String, BTreeSet<String>>,
     /// The files can't all be read, or are too many: the programs can't be used.
     #[serde(default)]
     pub unread_files: bool,
@@ -94,6 +100,15 @@ impl Question {
                 .programs
                 .iter()
                 .all(|p| p.when != When::Unknown && !p.missing)
+    }
+
+    /// The project's files that can't be read, or are too big to check.
+    pub fn unread(&self) -> Vec<&str> {
+        let files = self.files.iter();
+        files
+            .filter(|(_, contents)| contents.contains(UNREAD))
+            .map(|(path, _)| path.as_str())
+            .collect()
     }
 
     /// Whether the yes to `self` covers `now`.
@@ -259,6 +274,21 @@ pub(crate) fn ask(common_dir: &Path, question: &Question) {
     }
 }
 
+/// Forgets a question an earlier step left because it couldn't read a version, which nobody
+/// could answer. If that is still so, the step stops there again.
+pub(crate) fn forget_unread(common_dir: &Path) {
+    let unread = |q: &Question| q.unread_files || !q.unread().is_empty();
+    if read(common_dir).asked.as_ref().is_some_and(unread) {
+        let forgotten = change(common_dir, |kept| {
+            kept.asked = kept.asked.take().filter(|q| !unread(q));
+            Ok(())
+        });
+        if forgotten.is_err() {
+            tracing::warn!("a question about the project's git settings could not be cleared");
+        }
+    }
+}
+
 /// Where the repository stands, given what its settings name `now` (`None`: nothing).
 pub(crate) fn standing(common_dir: &Path, now: Option<&Question>) -> Standing {
     let kept = read(common_dir);
@@ -278,6 +308,9 @@ pub(crate) fn standing(common_dir: &Path, now: Option<&Question>) -> Standing {
     let mut question = now.clone();
     if let Some(asked) = kept.asked.filter(|a| a.programs == now.programs) {
         question.unread_files |= asked.unread_files;
+        for (path, versions) in asked.elsewhere {
+            question.elsewhere.entry(path).or_default().extend(versions);
+        }
         for (path, contents) in asked.files {
             question.files.entry(path).or_default().extend(contents);
         }
@@ -401,20 +434,23 @@ enum Found {
     Unread,
 }
 
-/// The project's files that `values` run or name, and what those name in turn, as on disk and
-/// in every version `command` could write. `writes`: it writes files, so a program can start
-/// on what another version brings.
-pub(crate) fn files(
+/// Adds to `question` the project's files its programs run or name, and what those name in
+/// turn, as on disk and in every version `command` could write. `writes`: it writes files, so
+/// a program can start on what another version brings.
+pub(crate) fn add_files(
+    question: &mut Question,
     folders: &Folders,
-    values: &[&str],
     command: &[OsString],
     writes: bool,
     run: Run<'_>,
-) -> Result<(BTreeMap<String, BTreeSet<String>>, bool)> {
-    let mut versions = vec![Version::Disk];
+) -> Result<()> {
+    let values: Vec<String> = question.programs.iter().map(|p| p.value.clone()).collect();
+    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+    let mut versions = vec![(None, Version::Disk)];
     if writes {
-        versions.push(Version::Stored(vec!["ls-files", "-s"], None));
-        let mut trees = BTreeSet::new();
+        let index = Version::Stored(vec!["ls-files", "-s"], None);
+        versions.push((Some("index".to_owned()), index));
+        let mut trees: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
         let named = command.iter().skip(1).filter_map(|a| a.to_str());
         for name in named.flat_map(|a| a.split("..")).chain(["HEAD"]) {
             if name.is_empty() || name.starts_with('-') || name.contains(['\n', '\0']) {
@@ -424,19 +460,21 @@ pub(crate) fn files(
             let args = ["rev-parse", "--verify", "--quiet", &tree].map(OsString::from);
             // Not a version: a path, a message.
             if let Ok(tree) = run(&args) {
-                trees.insert(String::from_utf8_lossy(&tree).trim().to_owned());
+                let tree = String::from_utf8_lossy(&tree).trim().to_owned();
+                trees.entry(tree).or_default().insert(name);
             }
         }
-        versions.extend(
-            trees
-                .into_iter()
-                .filter(|t| !t.is_empty())
-                .map(|t| Version::Stored(vec!["ls-tree", "--full-tree"], Some(t))),
-        );
+        versions.extend(trees.into_iter().filter(|(tree, _)| !tree.is_empty()).map(
+            |(tree, names)| {
+                // As the person would look for it: a branch rather than `HEAD`.
+                let name = names.iter().find(|n| **n != "HEAD").unwrap_or(&"HEAD");
+                let stored = Version::Stored(vec!["ls-tree", "--full-tree"], Some(tree));
+                (Some((*name).to_owned()), stored)
+            },
+        ));
     }
-    let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut unread = false;
-    for version in versions {
+    let mut here = BTreeMap::new();
+    for (name, version) in versions {
         let mut search = Search {
             folders,
             version,
@@ -446,13 +484,21 @@ pub(crate) fn files(
             files: BTreeMap::new(),
             unread: false,
         };
-        search.all(values)?;
-        unread |= search.unread;
-        for (path, content) in search.files {
-            all.entry(path).or_default().insert(content);
+        search.all(&values)?;
+        question.unread_files |= search.unread;
+        for (path, content) in &search.files {
+            let known = question.files.entry(path.clone()).or_default();
+            known.insert(content.clone());
+            if let Some(name) = name.as_ref().filter(|_| here.get(path) != Some(content)) {
+                let elsewhere = question.elsewhere.entry(path.clone()).or_default();
+                elsewhere.insert(name.clone());
+            }
+        }
+        if name.is_none() {
+            here = search.files;
         }
     }
-    Ok((all, unread))
+    Ok(())
 }
 
 struct Search<'a> {
@@ -665,7 +711,7 @@ impl Search<'_> {
                     Found::Folder => {}
                     Found::Unread => {
                         self.unread = true;
-                        self.files.insert(name, "unread".into());
+                        self.files.insert(name, UNREAD.into());
                         return Ok(None);
                     }
                     Found::File(_) if end < path.len() => return Ok(None),
@@ -692,6 +738,9 @@ impl Search<'_> {
             }
             return Ok(None);
         }
+        // Too many links to follow, or a circle of them.
+        self.unread = true;
+        self.files.insert(path, UNREAD.into());
         Ok(None)
     }
 }
@@ -705,7 +754,7 @@ fn in_git(path: &str) -> bool {
 }
 
 /// `/c/work/x` as `c:/work/x`.
-fn shell_drive(path: &str) -> Option<String> {
+pub(crate) fn shell_drive(path: &str) -> Option<String> {
     let (drive, rest) = path.strip_prefix('/')?.split_once('/')?;
     let letter = drive.len() == 1 && drive.chars().all(|c| c.is_ascii_alphabetic());
     letter.then(|| format!("{drive}:/{rest}"))

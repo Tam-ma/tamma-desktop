@@ -417,9 +417,11 @@ fn resolve_inside(root: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> 
 fn git_ignores(root: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(root).unwrap_or(path);
     tamma_git::Git::system().is_ok_and(|git| {
+        // `check-ignore` refuses the runner's literal pathspecs; `./` keeps a leading `:` plain.
         git.cmd(root)
+            .env("GIT_LITERAL_PATHSPECS", "0")
             .args(["check-ignore", "-q", "--"])
-            .arg(rel)
+            .arg(Path::new(".").join(rel))
             .run_allow_fail()
             .is_ok_and(|o| o.success())
     })
