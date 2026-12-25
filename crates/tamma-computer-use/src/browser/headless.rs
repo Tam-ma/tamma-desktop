@@ -525,14 +525,15 @@ impl RequestMethodTracker {
     /// it, so it may never ask for one that was gone again soon after.
     ///
     /// An icon still declared is left to Chrome: it picks one of several sizes, and the others are
-    /// not requested on any run. Only http(s) URLs count, whatever the read returned.
+    /// not requested on any run. One whose request Chrome canceled is not left to it: that is the
+    /// one it picked, and it may not ask again. Only http(s) URLs count, whatever the read returned.
     fn icons_chrome_skipped(&self, read: &IconRead) -> Vec<String> {
         let live: HashSet<&str> = read.live.iter().map(|u| strip_fragment(u)).collect();
         let mut skipped: Vec<String> = Vec::new();
         for url in read.since_load.iter().map(|u| strip_fragment(u)) {
             let http = url.starts_with("http://") || url.starts_with("https://");
             let known = !http
-                || live.contains(url)
+                || (live.contains(url) && !self.is_canceled_here(url))
                 || self.fetched_icon_urls.contains(url)
                 || self.checked_icon_urls.contains(url)
                 || self
@@ -545,6 +546,21 @@ impl RequestMethodTracker {
             }
         }
         skipped
+    }
+
+    /// Whether Chrome canceled its request for the icon `url` in the current document and has had
+    /// no answer for it since.
+    fn is_canceled_here(&self, url: &str) -> bool {
+        self.unanswered_icons.iter().any(|icon| {
+            icon.url == url && Some(icon.loader_id.as_str()) == self.current_loader_id.as_deref()
+        })
+    }
+
+    /// Notes that the backend requests the icon `url` of the document `loader_id` itself.
+    fn note_icon_checked(&mut self, url: &str, loader_id: Option<&str>) {
+        self.checked_icon_urls.insert(url.to_owned());
+        self.unanswered_icons
+            .retain(|icon| icon.url != url || Some(icon.loader_id.as_str()) != loader_id);
     }
 
     /// Whether Chrome is still expected to request an icon for the current document at
@@ -1417,16 +1433,14 @@ impl HeadlessTab {
                 .record_declared_icons(lid, read.urls);
         }
         for url in skipped {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if Instant::now() >= deadline {
                 tracing::warn!("ran out of time checking icons the page replaced");
                 return;
             }
             self.process
                 .request_methods
-                .checked_icon_urls
-                .insert(url.clone());
-            self.request_icon(&frame_id, url, loader_id.clone(), left);
+                .note_icon_checked(&url, loader_id.as_deref());
+            self.request_icon(&frame_id, url, loader_id.clone(), deadline);
         }
     }
 
@@ -1453,15 +1467,14 @@ impl HeadlessTab {
             .filter(|icon| !self.has_icon_answer(&icon.request_id))
             .collect::<VecDeque<_>>();
         while let Some(icon) = lost.pop_front() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if Instant::now() >= deadline {
                 tracing::warn!("ran out of time checking icons of replaced pages");
                 // The next read of the console goes on with the rest.
                 lost.push_front(icon);
                 self.process.request_methods.unanswered_icons.extend(lost);
                 return;
             }
-            self.request_icon(&frame_id, icon.url, Some(icon.loader_id), left);
+            self.request_icon(&frame_id, icon.url, Some(icon.loader_id), deadline);
         }
     }
 
@@ -1477,20 +1490,13 @@ impl HeadlessTab {
             })
     }
 
-    /// Requests `url` once, waiting at most `max_wait`, and logs it if it is missing or its server
-    /// can't be reached, as an icon of the document `loader_id`.
-    fn request_icon(
-        &mut self,
-        frame_id: &str,
-        url: String,
-        loader_id: Option<String>,
-        max_wait: Duration,
-    ) {
-        // This request doesn't pass through `Fetch`, so it would lack the header the origin
-        // asks for, and its refusal says nothing about the icon. That leaves out the static
-        // preview server's own icons (issue #1208).
-        if self.cdp.adds_header(&self.session_id, &url) {
-            return;
+    /// Requests `url` once and returns its HTTP status, or 0 with the network error. `None` without
+    /// a result by `deadline`.
+    fn load_icon(&mut self, frame_id: &str, url: &str, deadline: Instant) -> Option<(u16, String)> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            tracing::warn!("ran out of time checking an icon");
+            return None;
         }
         let res = self.cdp.send_with_timeout(
             Some(&self.session_id),
@@ -1500,13 +1506,13 @@ impl HeadlessTab {
                 "url": url,
                 "options": {"disableCache": false, "includeCredentials": true},
             }),
-            max_wait,
+            left,
         );
         let resource = match res {
             Ok(res) => res["resource"].clone(),
             Err(e) => {
                 tracing::warn!(error = %e, "could not check an icon");
-                return;
+                return None;
             }
         };
         if let Some(stream) = resource["stream"].as_str() {
@@ -1520,18 +1526,49 @@ impl HeadlessTab {
         let status = resource["httpStatusCode"]
             .as_f64()
             .map_or(0, |status| status as u16);
+        let error = resource["netErrorName"].as_str().unwrap_or_default();
+        Some((status, error.to_owned()))
+    }
+
+    /// Requests `url`, and logs it if it is missing or its server can't be reached, as an icon of
+    /// the document `loader_id`.
+    ///
+    /// A request that ends without an answer is sent once more before `deadline`, as Chrome does
+    /// for its own icons, and a connection that is dropped both times is logged as Chrome logs it.
+    fn request_icon(
+        &mut self,
+        frame_id: &str,
+        url: String,
+        loader_id: Option<String>,
+        deadline: Instant,
+    ) {
+        // This request doesn't pass through `Fetch`, so it would lack the header the origin
+        // asks for, and its refusal says nothing about the icon. That leaves out the static
+        // preview server's own icons (issue #1208).
+        if self.cdp.adds_header(&self.session_id, &url) {
+            return;
+        }
+        let mut resource = self.load_icon(frame_id, &url, deadline);
+        if matches!(&resource, Some((0, error)) if !ICON_UNREACHABLE.contains(&error.as_str())) {
+            resource = self.load_icon(frame_id, &url, deadline);
+        }
+        let Some((status, error)) = resource else {
+            return;
+        };
         // What Chrome says of a response, and of a server it can't reach.
         let (failure, logged_url) = if status >= 400 {
             (
                 format!("the server responded with a status of {status}"),
                 url.clone(),
             )
-        } else if let Some(error) = resource["netErrorName"]
-            .as_str()
-            .filter(|e| status == 0 && ICON_UNREACHABLE.contains(e))
+        } else if status > 0 {
+            return;
+        } else if ICON_UNREACHABLE.contains(&error.as_str())
+            || ICON_CONNECTION_DROPPED.contains(&error.as_str())
         {
-            (error.to_owned(), format!("failed:{error}"))
+            (error.clone(), format!("failed:{error}"))
         } else {
+            tracing::warn!(error, "could not check an icon");
             return;
         };
         self.process.request_methods.next_icon_check += 1;
@@ -1940,6 +1977,14 @@ const LATE_COMMIT_MAX_WAIT: Duration = Duration::from_secs(3);
 /// The errors that say an icon's server can't be reached. Others, such as a request aborted by a
 /// navigation or a machine out of sockets, say nothing about the icon.
 const ICON_UNREACHABLE: &[&str] = &["net::ERR_CONNECTION_REFUSED", "net::ERR_NAME_NOT_RESOLVED"];
+
+/// The errors that say the server closed the connection instead of answering. Once can be chance.
+const ICON_CONNECTION_DROPPED: &[&str] = &[
+    "net::ERR_EMPTY_RESPONSE",
+    "net::ERR_CONNECTION_RESET",
+    "net::ERR_CONNECTION_CLOSED",
+    "net::ERR_CONNECTION_ABORTED",
+];
 
 /// Icon requests without an answer remembered per tab.
 const MAX_UNANSWERED_ICONS: usize = 64;

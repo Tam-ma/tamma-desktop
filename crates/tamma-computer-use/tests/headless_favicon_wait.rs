@@ -149,6 +149,9 @@ impl Drop for Site {
     }
 }
 
+/// The server closes the first connection that asks for this path, without an answer.
+const DROPPED_ONCE: &str = "/dropped-once.ico";
+
 fn serve(
     mut stream: TcpStream,
     routes: &[Route],
@@ -169,6 +172,9 @@ fn serve(
         .unwrap_or("/")
         .to_owned();
     received.lock().unwrap().push(path.clone());
+    if path == DROPPED_ONCE && count(received, |p| p == DROPPED_ONCE) == 1 {
+        return;
+    }
     let route = routes.iter().find(|r| r.path == path);
     if let Some(first) = route.and_then(|r| r.after) {
         // The bound only ends a test whose page never asks for `first`.
@@ -770,10 +776,37 @@ fn missing_icons_replaced_in_the_turn_that_declared_them_are_all_logged() {
             .filter(|e| e.level == "error" && e.url.as_deref() == Some(url.as_str()))
             .count();
         // Chrome may still ask for one after the backend did, and log it again.
-        assert!(logged >= 1, "{path} is not logged: {console:?}");
+        assert!(
+            logged >= 1,
+            "{path} is not logged: {console:?}; the server received {:?}; network: {:?}",
+            site.received.lock().unwrap(),
+            backend.network(&tab)
+        );
     }
     let found = site.url("/app/favicon.ico");
     assert!(console.iter().all(|e| e.url.as_deref() != Some(&found)));
+    backend.close_tab(&tab);
+}
+
+#[test]
+fn a_replaced_icon_whose_connection_drops_once_is_still_logged() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    let site = Site::start(vec![
+        icon("/ok.ico"),
+        page(
+            "/",
+            "<link rel=\"icon\" href=\"/ok.ico\">",
+            &format!("<button onclick=\"const l = document.querySelector('link'); l.href = '{DROPPED_ONCE}'; l.href = '/ok.ico';\">Replace icon</button>"),
+        ),
+    ]);
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    click_link(&backend, &tab, "Replace icon");
+    let console = backend.console(&tab).unwrap();
+    assert_eq!(site.received(DROPPED_ONCE), 2, "{console:?}");
+    let logged = console.iter().map(|e| e.url.clone()).collect::<Vec<_>>();
+    assert_eq!(logged, [Some(site.url(DROPPED_ONCE))], "{console:?}");
     backend.close_tab(&tab);
 }
 

@@ -614,6 +614,7 @@ fn observer_tab_fixture(
         let mut calls = Vec::new();
         let mut eval_iter = eval_responses.into_iter();
         let mut nav_seq = 0usize;
+        let mut dropped_once = HashSet::new();
         while let Some(request) = peer.command() {
             let method = request["method"].as_str().unwrap();
             let params = &request["params"];
@@ -673,6 +674,12 @@ fn observer_tab_fixture(
                         net_error("net::ERR_NAME_NOT_RESOLVED")
                     } else if url.contains("/aborted") {
                         net_error("net::ERR_ABORTED")
+                    } else if url.contains("/dropped")
+                        || (url.contains("/flaky") && dropped_once.insert(url.to_owned()))
+                    {
+                        net_error("net::ERR_EMPTY_RESPONSE")
+                    } else if url.contains("/flaky-found") {
+                        json!({"success": true, "httpStatusCode": 200})
                     } else {
                         json!({
                             "success": false,
@@ -878,7 +885,91 @@ fn a_replaced_icon_whose_server_cannot_be_reached_is_logged() {
         .into_iter()
         .filter(|c| c["method"] == "Network.loadNetworkResource")
         .count();
-    assert_eq!(requested, 3, "never the file: URL");
+    assert_eq!(requested, 4, "the aborted one twice, never the file: URL");
+}
+
+/// Chrome asks a second time for an icon of its own whose connection ended without an answer, and
+/// logs it if that ends the same way. `Network.loadNetworkResource` asks once.
+#[test]
+fn a_replaced_icon_whose_connection_was_dropped_is_requested_again() {
+    let icon = |name: &str| format!("http://127.0.0.1:8080/{name}");
+    let icons = [
+        icon("before.ico"),
+        icon("flaky.ico"),
+        icon("flaky-found.ico"),
+        icon("dropped.ico"),
+        icon("after.ico"),
+    ];
+    let (backend, worker) = page_that_replaced_icons(json!({"result": {"value": {
+        "ok": true, "urls": icons, "since_load": icons, "live": [],
+    }}}));
+    let logged = backend
+        .console("tab")
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.text, e.url.unwrap()))
+        .collect::<Vec<_>>();
+    let failed = |error: &str| format!("Failed to load resource: {error}");
+    let not_found = failed("the server responded with a status of 404");
+    assert_eq!(
+        logged,
+        [
+            (not_found.clone(), icon("before.ico")),
+            (not_found.clone(), icon("flaky.ico")),
+            (failed("net::ERR_EMPTY_RESPONSE"), icon("dropped.ico")),
+            (not_found, icon("after.ico")),
+        ]
+    );
+    drop(backend);
+    let requested = worker
+        .join()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c["method"] == "Network.loadNetworkResource")
+        .map(|c| c["params"]["url"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let twice = |name: &str| requested.iter().filter(|u| **u == icon(name)).count() == 2;
+    assert!(twice("flaky.ico") && twice("flaky-found.ico") && twice("dropped.ico"));
+    assert_eq!(requested.len(), 8, "the others once: {requested:?}");
+}
+
+/// An icon whose request Chrome canceled has no result, whether the page still declares it or not.
+/// Without one, Chrome's automatic `/favicon.ico` is left alone.
+#[test]
+fn an_icon_whose_request_chrome_canceled_on_the_same_page_is_checked_once() {
+    for (declared, live, expected) in [
+        (vec![FAVICON], vec![FAVICON], 1),
+        (vec![FAVICON], vec![], 1),
+        (vec![], vec![], 0),
+    ] {
+        let (backend, worker) = page_that_replaced_icons(json!({"result": {"value": {
+            "ok": true, "urls": declared, "since_load": declared, "live": live,
+        }}}));
+        let ingest = |events: Vec<Event>| {
+            let events = events
+                .into_iter()
+                .map(|(method, params)| CdpEvent {
+                    method: method.to_owned(),
+                    params,
+                    session_id: Some("session".to_owned()),
+                })
+                .collect();
+            lock(&backend.state)
+                .tabs
+                .get_mut("tab")
+                .unwrap()
+                .ingest(events);
+        };
+        ingest(vec![icon_asked_by("loader-1"), icon_canceled()]);
+        let name = format!("declared {declared:?}, live {live:?}");
+        assert_eq!(backend.console("tab").unwrap().len(), expected, "{name}");
+        assert_eq!(backend.console("tab").unwrap().len(), expected, "{name}");
+        // Its page's replacement doesn't bring it up again.
+        ingest(vec![next_document()]);
+        assert_eq!(backend.console("tab").unwrap().len(), expected, "{name}");
+        drop(backend);
+        worker.join().unwrap();
+    }
 }
 
 #[test]
