@@ -369,6 +369,12 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Whether `held`, a hash the cell sent back in `run_id`, is of the output whose own hash is
+    /// `own`. Besides [`Self::sent_hash`] that is `own` itself: a run from before that hash sent it.
+    fn is_held_hash(&self, run_id: &str, own: &str, held: &str) -> bool {
+        held == own || self.sent_hash(run_id, own).as_deref() == Some(held)
+    }
+
     /// The step at `stage_id` does not run, because its flow declares an output that cannot work.
     /// The person is told that the flow is at fault, not their project.
     fn on_output_refused(

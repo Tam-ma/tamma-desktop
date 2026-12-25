@@ -2760,11 +2760,10 @@ impl ExactCallExecutor for DaemonExecutor {
                 )
                 .ok()??,
         };
-        // The cell holds the hash as the receipt carried it, never the output's own.
-        let sha_differs = |sha256: &str| {
-            expected_sha.is_some_and(|expected| {
-                w.sent_hash(&wf.workflow_id, run_id, sha256)
-                    .map_or(true, |sent| sent != expected)
+        let sha_differs = |own: &str| {
+            expected_sha.is_some_and(|held| {
+                !w.is_held_hash(&wf.workflow_id, run_id, own, held)
+                    .unwrap_or(false)
             })
         };
         let truncated = step.is_truncated();
@@ -2971,6 +2970,15 @@ impl ExactCallExecutor for DaemonExecutor {
         w.sent_hash(&wf.workflow_id, run_id, sha256)
             .inspect_err(|e| tracing::warn!(error = %e, "could not hash a saved output to send"))
             .ok()
+    }
+
+    fn is_held_hash(&self, run_id: &str, own: &str, held: &str) -> bool {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return false;
+        };
+        w.is_held_hash(&wf.workflow_id, run_id, own, held)
+            .inspect_err(|e| tracing::warn!(error = %e, "could not check a hash the server holds"))
+            .unwrap_or(false)
     }
 
     fn on_output_refused(

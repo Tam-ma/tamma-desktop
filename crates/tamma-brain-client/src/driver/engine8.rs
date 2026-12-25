@@ -51,18 +51,25 @@ pub(super) struct Engine8 {
     turn_role: Option<String>,
 }
 
-/// The hash of the output saved as `row` in `run_id` as a receipt may carry it
-/// ([`ExactCallExecutor::sent_hash`]), and that output, when it is there whole.
+/// The hash of the output saved as `row` in `run_id` as a receipt may carry it, and that output,
+/// when it is there whole. The hash is the one the cell holds, `held`, when that is of this output
+/// ([`ExactCallExecutor::is_held_hash`]): the cell takes no other for it, and learns nothing from
+/// its own. Else it is [`ExactCallExecutor::sent_hash`].
 fn saved_output(
     exec: &dyn ExactCallExecutor,
     run_id: &str,
     row: &SavedRow,
+    held: Option<&str>,
 ) -> Option<(String, LocalStageOutput)> {
     match exec.saved_step_output(run_id, row) {
-        LocalStageOutput::Present(text) => Some((
-            exec.sent_hash(run_id, &step_output::output_hash(&text))?,
-            LocalStageOutput::Present(text),
-        )),
+        LocalStageOutput::Present(text) => {
+            let own = step_output::output_hash(&text);
+            let sha = match held.filter(|held| exec.is_held_hash(run_id, &own, held)) {
+                Some(held) => held.to_owned(),
+                None => exec.sent_hash(run_id, &own)?,
+            };
+            Some((sha, LocalStageOutput::Present(text)))
+        }
         LocalStageOutput::Missing | LocalStageOutput::Truncated => None,
     }
 }
@@ -165,10 +172,9 @@ impl Engine8 {
             None => {}
             Some(HashRule::Lock(name)) => e.lock = Some(name),
             Some(HashRule::Match { name, sha256 }) => {
-                let Some((row, (now, text))) = exec
-                    .hash_lock(run_id, &name)
-                    .and_then(|row| saved_output(exec, run_id, &row).map(|o| (row, o)))
-                else {
+                let Some((row, (now, text))) = exec.hash_lock(run_id, &name).and_then(|row| {
+                    saved_output(exec, run_id, &row, Some(&sha256)).map(|o| (row, o))
+                }) else {
                     return Err(refused("hash_missing"));
                 };
                 if now != sha256 {
@@ -204,7 +210,7 @@ impl Engine8 {
         let Some(m) = self.matched.as_mut() else {
             return Ok(());
         };
-        match saved_output(exec, run_id, &m.row) {
+        match saved_output(exec, run_id, &m.row, Some(&m.sha)) {
             Some((now, _)) if now == m.sha => Ok(()),
             Some((now, _)) => {
                 m.sha = now;
@@ -268,7 +274,7 @@ impl Engine8 {
         let row = self.row(&ctx.directive.stage_id);
         let saved = row
             .as_ref()
-            .and_then(|row| saved_output(exec, ctx.run_id, row));
+            .and_then(|row| saved_output(exec, ctx.run_id, row, None));
         let keeps_local = match (&saved, contract) {
             (Some((_, LocalStageOutput::Present(text))), Some(c)) => c.keeps_local(text),
             _ => !has_local,
@@ -1105,6 +1111,39 @@ mod tests {
         assert_eq!(o.note.as_deref(), Some("hash_changed"));
         let mut r = build_receipt_of(o);
         e.after(&mut r, &fake, "run", "apply");
+        assert_eq!(r.hashes.get("proposal"), Some(&sent("edited")));
+    }
+
+    /// A lock from before the update is held by the cell as the output's own hash. The cell takes
+    /// a `match` only with the value it holds, so an unchanged output says that one again. Any
+    /// other output is refused, and says the hash under the run's key only.
+    #[test]
+    fn a_lock_from_before_the_key_still_matches_its_own_output_only() {
+        let old = step_output::output_hash("draft text");
+        let m = directive(None, Some(json!({"match": "proposal", "sha256": old})));
+        let draft = row("draft", 1, "planner");
+        let mut fake = Fake {
+            replies: Mutex::new(vec![reply("applied"), CallOutcome::failed("hash_changed")]),
+            ..Default::default()
+        };
+        fake.keep_hash_lock("run", "proposal", &draft).unwrap();
+        fake.save(&draft, LocalStageOutput::Present("draft text".into()));
+        let mut e = Engine8::before(&fake, "run", &m).ok().unwrap();
+        let mut r = build_receipt_of(run_turn(&mut e, &fake, &m));
+        e.after(&mut r, &fake, "run", "apply");
+        assert_eq!(r.status, ReceiptStatus::Succeeded);
+        assert_eq!(r.hashes.get("proposal"), Some(&old));
+
+        // Changed after the check, before the turn read it.
+        let mut e = Engine8::before(&fake, "run", &m).ok().unwrap();
+        fake.save(&draft, LocalStageOutput::Present("edited".into()));
+        let mut r = build_receipt_of(run_turn(&mut e, &fake, &m));
+        e.after(&mut r, &fake, "run", "apply");
+        assert_eq!(r.hashes.get("proposal"), Some(&sent("edited")));
+
+        // Changed before the step.
+        let r = Engine8::before(&fake, "run", &m).err().unwrap();
+        assert_eq!(r.notes.as_deref(), Some("hash_changed"));
         assert_eq!(r.hashes.get("proposal"), Some(&sent("edited")));
     }
 
