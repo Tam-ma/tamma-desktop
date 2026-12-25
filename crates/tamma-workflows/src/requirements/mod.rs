@@ -90,7 +90,13 @@ impl WaitChoice {
 /// rule on the run path instead (`HumanWaits::answer`). What still holds here: a wait with no
 /// deadline whose options Tamma AI marked for the Orchestrator takes an automatic answer only
 /// for a marked option (this computer's own waits mark nothing).
+///
+/// A wait Tamma AI kept for the person after an automatic answer ([`ReqWait::person_only`])
+/// takes no answer but the person's.
 pub(crate) fn auto_answer_allowed(wait: &ReqWait, choice: &str) -> bool {
+    if wait.person_only {
+        return false;
+    }
     !wait.options.iter().any(|o| o.orchestrator)
         || wait.expires_at_ms.is_some()
         || wait
@@ -121,6 +127,11 @@ pub struct ReqWait {
     pub assumption_reason: Option<String>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
+    /// Tamma AI did not take an answer given on the person's behalf: it gave the same wait
+    /// back. The wait is the person's for good. Kept with the run's wait in the local store, so
+    /// a restart never tries the automatic answer again. Never from the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_only: bool,
 }
 
 /// The document's digest: the only part of it that leaves this computer.
@@ -200,6 +211,11 @@ pub struct ReqReceipt {
     /// `assess`: a bug whose cause is not known (the debug workflow will route on it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause_unknown: Option<bool>,
+    /// `ask` with no question: what settled the open points ([`stages::SETTLED_BY_ANSWERS`] or
+    /// [`stages::SETTLED_LEFT_TO_TAMMA`]), only for a backend that takes it
+    /// ([`RequirementsBackend::settles_ask`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<DocRef>,
 }
@@ -212,6 +228,7 @@ impl ReqReceipt {
             questions: Vec::new(),
             new_questions: None,
             cause_unknown: None,
+            settled_by: None,
             document: None,
         }
     }
@@ -292,6 +309,12 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     /// Whether new runs can start here now (the Brain backend: signed in with a seat).
     fn available(&self) -> bool {
         true
+    }
+    /// Whether the server takes [`ReqReceipt::settled_by`] now, and asks again when an `ask`
+    /// step brings neither a question nor that word. Read at every step: one that stops taking
+    /// it is sent none.
+    fn settles_ask(&self) -> bool {
+        false
     }
     /// Unfinished runs the server holds for this device and thread (`None`: not supported).
     fn active(&self, _thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {

@@ -1101,6 +1101,7 @@ impl DevBackend for RecoveryDevBackend {
                     action_key: None,
                     assumed: false,
                     assumption_reason: None,
+                    person_only: false,
                     expires_at_ms: None,
                     reason_code: Some("blocked".into()),
                 }),

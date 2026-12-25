@@ -178,6 +178,13 @@ struct FakeBrain {
     reads: Mutex<HashMap<String, Vec<String>>>,
     /// The server flow's own round limit (0: none); the app has none (#1232).
     round_limit: AtomicU32,
+    /// The server takes `settled_by` on an `ask` receipt, and asks again when one brings
+    /// neither a question nor that word (`requirements_settled_by`).
+    settles_ask: AtomicBool,
+    /// The server gives the same wait back for an answer that is not the person's.
+    keeps_for_person: AtomicBool,
+    /// Question waits come with an empty question list.
+    drop_questions: AtomicBool,
 }
 
 impl FakeBrain {
@@ -198,6 +205,9 @@ impl FakeBrain {
         if let ReqDecision::Await(ref mut w) = decision {
             if self.no_deadline.load(Ordering::SeqCst) {
                 w.expires_at_ms = None;
+            }
+            if w.stage_id == policy::ASK && self.drop_questions.load(Ordering::SeqCst) {
+                w.questions.clear();
             }
             let marks = self.marks.lock().unwrap();
             for o in &mut w.options {
@@ -272,6 +282,10 @@ impl RequirementsBackend for FakeBrain {
         Ok(self.advance(&id, state))
     }
 
+    fn settles_ask(&self) -> bool {
+        self.settles_ask.load(Ordering::SeqCst)
+    }
+
     fn next_step(
         &self,
         token: &str,
@@ -292,7 +306,22 @@ impl RequirementsBackend for FakeBrain {
         if stage_id == policy::ASSESS {
             receipt.new_questions = (limit > 0 && state.rounds >= limit).then_some(false);
         }
-        Ok(self.advance(token, state.advance(&receipt, now_ms)))
+        assert!(
+            receipt.settled_by.is_none() || self.settles_ask(),
+            "a server that does not take settled_by refuses the receipt"
+        );
+        let mut next = state.advance(&receipt, now_ms);
+        if self.settles_ask()
+            && stage_id == policy::ASK
+            && next.stage == policy::WRITE
+            && receipt.settled_by.is_none()
+        {
+            next = policy::State {
+                steps: state.steps + 1,
+                ..state
+            };
+        }
+        Ok(self.advance(token, next))
     }
 
     fn respond(
@@ -307,6 +336,13 @@ impl RequirementsBackend for FakeBrain {
         self.record(json!({"respond": token, "run_id": run_id, "wait_id": wait_id, "choice": choice, "answered_by": answered_by}))?;
         let state = self.state(token);
         match &state.pending {
+            Some(w)
+                if w.wait_id == wait_id
+                    && answered_by != Some("person")
+                    && self.keeps_for_person.load(Ordering::SeqCst) =>
+            {
+                Ok(self.advance(token, state))
+            }
             Some(w) if w.wait_id == wait_id => {
                 let next = state.apply_human_by(Some(choice), answered_by);
                 Ok(self.advance(token, next))
@@ -1920,6 +1956,258 @@ fn a_point_the_model_keeps_raising_is_asked_at_most_twice() {
     respond(&wf, &run, "approve");
     wf.drive(&work).unwrap();
     assert_eq!(open_points_task(&wf, &work), Value::Null);
+}
+
+/// The `ask` receipts the server received.
+fn ask_receipts(brain: &FakeBrain) -> Vec<Value> {
+    brain
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| serde_json::from_str::<Value>(m).unwrap())
+        .filter(|m| m["next_step"].is_string() && m["stage_id"] == "ask")
+        .map(|m| m["receipt"].clone())
+        .collect()
+}
+
+/// A Tamma AI run whose second round has nothing new to ask: a server that takes `settled_by`
+/// is told what settled the point, one that does not (or stopped taking it) is sent no such
+/// field. No receipt carries the request, the point or the answer.
+#[test]
+fn an_ask_receipt_says_what_settled_the_points_only_to_a_server_that_takes_it() {
+    for (takes, answer, expected) in [
+        (true, "Admins only", json!("answers")),
+        (true, "No preference", json!("left_to_tamma")),
+        (false, "Admins only", Value::Null),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        brain.settles_ask.store(takes, Ordering::SeqCst);
+        let wf = open(&h, &model, Some(&brain), 3);
+        set_dial(&wf, 0);
+        let point = "Who may export?";
+        model.push("assess", assessed(&[(point, "medium", None)]));
+        model.push("ask", json!({"phase": "questions", "questions": [point]}));
+        model.push(
+            "incorporate",
+            json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+                "remainingAmbiguities": ["Something new"], "resolved": false}),
+        );
+        model.push("assess", assessed(&[(point, "medium", None)]));
+        model.push("ask", json!({"phase": "questions", "questions": []}));
+        let (_, run) = start(&wf, "Let people export invoices");
+        answer_all(&wf, &run, answer);
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "takes={takes}: {r}");
+        let receipts = ask_receipts(&brain);
+        assert_eq!(receipts.len(), 2, "takes={takes}");
+        assert_eq!(receipts[1]["settled_by"], expected, "takes={takes}");
+        // Beyond the questions, which go as before, a receipt carries none of the text.
+        for mut r in receipts {
+            r.as_object_mut().unwrap().remove("questions");
+            let sent = r.to_string();
+            for private in ["Who may export", "Let people export", answer] {
+                assert!(!sent.contains(private), "{private}: {sent}");
+            }
+        }
+    }
+}
+
+/// The server stops taking the field between the step and its (replayed) send: it is left out.
+#[test]
+fn a_server_that_stops_taking_settled_by_is_not_sent_it() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    let point = "Who may export?";
+    model.push("assess", assessed(&[(point, "medium", None)]));
+    model.push("ask", json!({"phase": "questions", "questions": [point]}));
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    // A receipt kept with the field, from before the server changed.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_runs SET phase = 'step', waiting_for = 'step', pending_receipt = ?2
+         WHERE run_id = ?1",
+        rusqlite::params![
+            run,
+            json!({"status": "succeeded", "settled_by": "answers"}).to_string()
+        ],
+    )
+    .unwrap();
+    brain.settles_ask.store(false, Ordering::SeqCst);
+    wf.requirements_drive(&run).unwrap();
+    let last = ask_receipts(&brain).pop().unwrap();
+    assert!(last["settled_by"].is_null(), "{last}");
+}
+
+/// Nothing asked and nothing settled: the first `ask` already sends the assessment's own point,
+/// so the server never has to ask for it a second time.
+#[test]
+fn an_open_point_nothing_asks_is_sent_as_the_question() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    let point = "Who may export?";
+    model.push("assess", assessed(&[(point, "medium", None)]));
+    model.push("ask", json!({"phase": "questions", "questions": []}));
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["wait"]["questions"][0]["text"], point, "{r}");
+    assert_eq!(ask_receipts(&brain).len(), 1);
+}
+
+/// A second `ask` right after one that brought no question and no word (here: no point was
+/// kept) runs the step again, and its question reaches the person.
+#[test]
+fn a_second_ask_step_with_no_wait_between_is_run_again() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    brain.settles_ask.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    let mut unclear = assessed(&[]);
+    unclear["score"] = json!(0.9);
+    unclear["escalate"] = json!(true);
+    unclear["rationale"] = json!("");
+    model.push("assess", unclear);
+    model.push("ask", json!({"phase": "questions", "questions": []}));
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": ["Which format?"]}),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["wait"]["questions"][0]["text"], "Which format?", "{r}");
+    let receipts = ask_receipts(&brain);
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts[0]["settled_by"].is_null());
+}
+
+/// A question wait marked for the Orchestrator passes the dial check also when it brings no
+/// question: only the top dial, with the question itself allowed, lets the Orchestrator answer.
+#[test]
+fn a_question_wait_without_questions_still_passes_the_dial_check() {
+    for (dial, allowed, held) in [
+        (75, false, false),
+        (100, false, false),
+        (99, true, false),
+        (100, true, true),
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        brain.drop_questions.store(true, Ordering::SeqCst);
+        brain.no_deadline.store(true, Ordering::SeqCst);
+        brain.marks.lock().unwrap().push("answer");
+        let wf = open(&h, &model, Some(&brain), 3);
+        wf.set_waker(Arc::new(|_, _| {}));
+        set_dial(&wf, dial);
+        if allowed {
+            allow_resolve_ambiguity(&wf);
+        }
+        model.push("assess", vague());
+        let (_, run) = start(&wf, "Let people export invoices");
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "{dial} {allowed}: {r}");
+        assert_eq!(
+            r["held_for"] == "orchestrator",
+            held,
+            "{dial} {allowed}: {r}"
+        );
+        assert_eq!(ask_wakes(&h).len(), usize::from(held), "{dial} {allowed}");
+    }
+}
+
+/// Level and dial at 100: the Orchestrator answers, and Tamma AI gives the same wait back. It
+/// is the person's now: never held for the Orchestrator again, in the chat once, and the work
+/// waits on them, across a restart too. Their answer goes on, and nothing of the
+/// Orchestrator's stays beside it.
+#[test]
+fn a_wait_given_back_after_an_automatic_answer_goes_to_the_person() {
+    for restart in [false, true] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        brain.keeps_for_person.store(true, Ordering::SeqCst);
+        brain.no_deadline.store(true, Ordering::SeqCst);
+        brain.marks.lock().unwrap().push("answer");
+        let mut wf = open(&h, &model, Some(&brain), 3);
+        wf.set_waker(Arc::new(|_, _| {}));
+        set_dial(&wf, 100);
+        allow_resolve_ambiguity(&wf);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": ["Who can export invoices?"]}),
+        );
+        let (work, run) = start(&wf, "Let people export invoices");
+        assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+        let (wake, _) = ask_wakes(&h).remove(0);
+        tamma_says(
+            &h,
+            "",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "answer", "assumptions": [
+                    {"about": "Who can export invoices?", "chose": "Everyone at the desk",
+                        "keeps_existing": true, "why": "A guess", "ask_id": "r1q1"}]}),
+            }],
+        );
+        tamma_says(&h, "Answered.", vec![]);
+        wf.orc_wake("proj", &wake).unwrap();
+        let notes = |h: &Harness| {
+            h.events_of("ORC.MESSAGE.APPENDED")
+                .iter()
+                .filter(|e| {
+                    e["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("a question before planning")
+                })
+                .count()
+        };
+        let theirs = |wf: &Workflows| {
+            let r = get(wf, &run);
+            assert_eq!(r["stage"], "ask", "restart={restart}: {r}");
+            assert_eq!(r["waiting_for_you"], true, "restart={restart}: {r}");
+            assert!(r["held_for"].is_null(), "restart={restart}: {r}");
+        };
+        theirs(&wf);
+        assert_eq!(notes(&h), 1, "restart={restart}");
+        let changed = h.events_of("SUBTHREAD.STATUS.CHANGED");
+        let last = changed.iter().rfind(|e| e["workflowId"] == work).unwrap();
+        assert_eq!(last["waitingOn"], "person", "restart={restart}: {last}");
+        if restart {
+            drop(wf);
+            wf = open(&h, &model, Some(&brain), 3);
+            wf.set_waker(Arc::new(|_, _| {}));
+        }
+        wf.requirements_resume(json!({})).unwrap();
+        wf.requirements_drive(&run).unwrap();
+        theirs(&wf);
+        assert_eq!(notes(&h), 1, "reading it again posts nothing");
+        assert_eq!(
+            ask_wakes(&h).len(),
+            1,
+            "the Orchestrator is not asked again"
+        );
+        answer_all(&wf, &run, "Admins only");
+        let prompt = model.last_prompt("incorporate");
+        assert!(prompt.contains("Admins only"), "{prompt}");
+        assert!(!prompt.contains("Everyone at the desk"), "{prompt}");
+    }
 }
 
 /// A document written on assumptions in place of unanswered questions waits for the person

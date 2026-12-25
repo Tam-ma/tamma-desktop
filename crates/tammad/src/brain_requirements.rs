@@ -193,6 +193,7 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
             // Incorporate's report only: the server has no rule yet for an assessment's (#1232).
             new_questions: r.new_questions.filter(|_| r.verdict.is_none()),
             cause_unknown: r.cause_unknown,
+            // `settled_by` is not sent: this server does not take it (`settles_ask`).
         }),
         debug: None,
         coding: None,
@@ -256,6 +257,7 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
         action_key: a.action_key.clone(),
         assumed: a.assumed == Some(true),
         assumption_reason: a.assumption_reason.clone(),
+        person_only: false,
         expires_at_ms: (a.expires_at_ms > 0)
             .then(|| i64::try_from(a.expires_at_ms).ok())
             .flatten(),
@@ -278,6 +280,7 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
         action_key: a.action_key.clone(),
         assumed: a.assumed == Some(true),
         assumption_reason: a.assumption_reason.clone(),
+        person_only: false,
         expires_at_ms: a
             .expires_at_ms
             .filter(|v| *v > 0)

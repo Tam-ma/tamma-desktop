@@ -164,6 +164,9 @@ pub struct StageInputs {
     /// settles, each with that question's id: never asked in another round, and settled only
     /// when the writer names the same question on its own (see [`covers`]).
     pub restated: Vec<(String, String)>,
+    /// The backend takes what settled the open points when nothing is asked
+    /// ([`super::RequirementsBackend::settles_ask`]; `ask` only).
+    pub settles_ask: bool,
     /// Every question asked so far, in the local wording.
     pub asked: Vec<ReqQuestion>,
     pub answers: Vec<AnswerRound>,
@@ -1036,6 +1039,10 @@ fn read_ask(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOutpu
     {
         raw = points.iter().map(|p| (p.clone(), Vec::new())).collect();
     }
+    let mut settled_by = None;
+    if inp.settles_ask {
+        (raw, settled_by) = ask_outcome(inp, raw);
+    }
     let mut sent = Vec::new();
     for (text, options) in raw {
         let shown = clip(&text, MAX_QUESTION_CHARS);
@@ -1074,12 +1081,80 @@ fn read_ask(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOutpu
     }
     let mut out = StageOutput::of(ReqReceipt {
         questions: sent,
+        settled_by: settled_by.map(str::to_owned),
         ..ReqReceipt::succeeded()
     });
     out.local_questions = local;
     // More points than one round holds: the ones past it were not asked.
     out.asked_points = points.into_iter().take(MAX_QUESTIONS).collect();
     out
+}
+
+/// `settled_by`: the person's own answers cover every open point.
+pub const SETTLED_BY_ANSWERS: &str = "answers";
+/// `settled_by`: the person left at least one of the open points to Tamma, by saying so or by
+/// answering the round without it, and their own answers cover the rest.
+pub const SETTLED_LEFT_TO_TAMMA: &str = "left_to_tamma";
+
+/// What an `ask` step reports to a server that wants to know why nothing is asked: the
+/// questions (text, options), and with none, what settled the open points.
+///
+/// A question the person already answered or skipped, in the same words, is left out. When nothing is left
+/// to ask, a point counts as settled only as a question's own text that the person answered or
+/// skipped: the writer has not run yet, so no second step can vouch for a link ([`covers`]).
+/// Any other point is asked in its own words. With no point known, nothing is claimed.
+#[allow(clippy::type_complexity)]
+fn ask_outcome(
+    inp: &StageInputs,
+    raw: Vec<(String, Vec<String>)>,
+) -> (Vec<(String, Vec<String>)>, Option<&'static str>) {
+    let same = |text: &str| {
+        let key = policy::question_key(text);
+        inp.asked
+            .iter()
+            .filter(move |q| policy::question_key(&q.text) == key)
+    };
+    let answer = |text: &str| same(text).find_map(|q| rests_on(inp, &q.id).map(|(_, a)| a));
+    let skipped = |text: &str| same(text).any(|q| skipped_question(inp, q));
+    let questions: Vec<(String, Vec<String>)> = raw
+        .into_iter()
+        .filter(|(text, _)| !text.trim().is_empty() && answer(text).is_none() && !skipped(text))
+        .collect();
+    if !questions.is_empty() || inp.seeds.is_empty() {
+        return (questions, None);
+    }
+    let mut left = false;
+    let mut open = Vec::new();
+    for point in &inp.seeds {
+        if let Some(a) = answer(point) {
+            left |= crate::asked::defers(&a);
+        } else if skipped(point) {
+            left = true;
+        } else {
+            open.push((point.clone(), Vec::new()));
+        }
+    }
+    if !open.is_empty() {
+        return (open, None);
+    }
+    let by = if left {
+        SETTLED_LEFT_TO_TAMMA
+    } else {
+        SETTLED_BY_ANSWERS
+    };
+    (Vec::new(), Some(by))
+}
+
+/// Whether the person answered the round of `q` on the card and left `q` itself blank, and
+/// nobody else answered it.
+fn skipped_question(inp: &StageInputs, q: &ReqQuestion) -> bool {
+    !answered_question(inp, q)
+        && inp.answers.iter().any(|r| {
+            r.by_person()
+                && !r.passed_on
+                && !r.answers.is_empty()
+                && q.id.starts_with(&format!("r{}q", r.round))
+        })
 }
 
 /// The open points a question round asks: every one no question already asked settles.

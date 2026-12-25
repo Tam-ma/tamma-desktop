@@ -888,6 +888,22 @@ const LATE_SCOPE: &str = "requirements.late";
 
 use super::assumed::KeptChange;
 
+/// Takes out what Tamma answered at the run's question wait: Tamma AI gave the wait back for
+/// the person, so none of it stays as an answer or an assumption beside theirs.
+fn take_back_round(data: &mut store::LocalData, row: &RequirementsRunRow) {
+    if row.stage != ASK {
+        return;
+    }
+    data.answers
+        .retain(|r| r.round != row.round || r.by_person() || r.by.is_none());
+    let prefix = format!("r{}q", row.round);
+    data.assumed.retain(|a| {
+        !a.ask_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(&prefix))
+    });
+}
+
 /// The changes asked for at approval of requirements run `run_id`, oldest first.
 /// A kept list that cannot be read fails here: read as empty, it would lose the person's
 /// changes and be written over by the next.
@@ -1448,7 +1464,7 @@ impl Workflows {
                     backend.start(&row.run_id, &ctx, now_ms)
                 }
                 phase::STEP => {
-                    let receipt: ReqReceipt = match &row.pending_receipt {
+                    let mut receipt: ReqReceipt = match &row.pending_receipt {
                         Some(sent) => serde_json::from_str(sent)?,
                         None => match self.requirements_run_stage(&row, write_reruns) {
                             Ok(StageRun::Receipt(r)) => r,
@@ -1487,6 +1503,10 @@ impl Workflows {
                             Err(e) => return Err(e),
                         },
                     };
+                    // The server may have stopped taking it since the step ran.
+                    if !backend.settles_ask() {
+                        receipt.settled_by = None;
+                    }
                     receipt_status = Some(receipt.status);
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
@@ -1756,6 +1776,10 @@ impl Workflows {
             seeds: data.seeds.clone(),
             asked_points: data.asked_points.clone(),
             restated: data.restated.clone(),
+            settles_ask: row.stage == ASK
+                && self
+                    .requirements_backend(&row.engine)
+                    .is_ok_and(|b| b.settles_ask()),
             asked: data.questions.clone(),
             answers: data.answers.clone(),
             change: data.change_request.clone(),
@@ -2218,6 +2242,26 @@ impl Workflows {
                 }
                 ReqDecision::Await(mut w) => {
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
+                    // The same wait again: one Tamma AI kept for the person stays theirs.
+                    w.person_only |= !fresh && row.wait.as_ref().is_some_and(|x| x.person_only);
+                    // The same wait back after an answer nobody but Tamma gave: Tamma AI keeps
+                    // it for the person. It is put to them now, once: this pass leaves
+                    // `respond`, so reading the wait again posts nothing.
+                    let returned = !fresh
+                        && prev_phase == phase::RESPOND
+                        && row
+                            .answered_by
+                            .as_deref()
+                            .is_some_and(|by| by != crate::orc::asks::PERSON);
+                    // Tamma sent the document back for a late message, and was not let.
+                    let returned_late =
+                        returned && row.answered_by.as_deref() == Some("late_answer");
+                    if returned {
+                        w.person_only = true;
+                        take_back_round(&mut data, &row);
+                        row.answered_by = None;
+                        row.answered_on_device_id = None;
+                    }
                     if fresh && w.stage_id == ASK {
                         row.round += 1;
                         // The round keeps only the questions its wait shows: one the policy
@@ -2269,7 +2313,6 @@ impl Workflows {
                     };
                     let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES) && may_change;
                     let ask_decision = if row.stage == ASK
-                        && questions > 0
                         && w.options.iter().any(|o| o.id == policy::CHOICE_ANSWER)
                     {
                         Some(crate::policy::decide(
@@ -2288,14 +2331,17 @@ impl Workflows {
                         && approve_decision
                             .as_ref()
                             .is_some_and(is_automated_threshold);
+                    let person_only = w.person_only;
                     row.wait = Some(w);
-                    if fresh {
+                    if fresh || returned {
                         let note: String = if late {
                             "Your message arrived after the requirements were written; they are being written again with it.".into()
-                        } else if unwritten {
+                        } else if unwritten || returned_late {
                             "The requirements have been written, but a message you sent while they were being written may be missing. Check them, then approve the requirements or ask for a change.".into()
                         } else if row.stage == ASK {
-                            if questions == 1 {
+                            if questions == 0 {
+                                "Tamma needs a word from you before planning. Write it in a note.".into()
+                            } else if questions == 1 {
                                 format!("Tamma has a question before planning (round {}).", row.round)
                             } else {
                                 format!("Tamma has {questions} questions before planning (round {}).", row.round)
@@ -2324,6 +2370,7 @@ impl Workflows {
                         };
                         let held = !automated
                             && !late
+                            && !person_only
                             && allow_hold
                             && self.hold_requirements_wait(tx, &row, &note, &now)?;
                         let mut payload = json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late});
