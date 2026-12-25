@@ -1271,7 +1271,11 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
     assert_eq!(runs[0]["outcome_code"], coding::DEBUG_ROUNDS_SPENT, "{at}");
     // No card reached the person: the escalation is held for the Orchestrator.
     let inbox = wf.task_inbox(json!({"workflow_id": work})).unwrap();
-    assert_eq!(inbox["tasks"].as_array().unwrap().len(), 0, "{inbox}");
+    assert_eq!(
+        inbox["tasks"].as_array().unwrap().len(),
+        0,
+        "no task for the person"
+    );
     assert!(f
         .h
         .events_of("TASK.GATE.OPENED")
@@ -1291,7 +1295,7 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
         .unwrap();
     assert!(woken.lock().unwrap().contains(&message_id));
     let body: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body["ask"]["kind"], "escalation", "{body}");
+    assert_eq!(body["ask"]["kind"], "escalation");
     assert_eq!(body["ask"]["flow"], "coding");
     assert_eq!(body["ask"]["reason_code"], coding::DEBUG_ROUNDS_SPENT);
     assert_eq!(
@@ -1299,6 +1303,20 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
         json!(["request_revision", "reject"])
     );
     assert_eq!(body["workflow_id"], work.as_str());
+    // A stopped run's card is decided on the card: its wake-up never offers a chat reply.
+    let text = body["text"].as_str().unwrap();
+    assert!(
+        text.contains("workflow.ask_person"),
+        "the wake-up offers the card"
+    );
+    assert!(
+        !text.contains("wait_id"),
+        "the wake-up names no wait to ask in chat"
+    );
+    assert!(
+        !text.contains("person_message_id"),
+        "the wake-up offers no chat reply to pass on"
+    );
 
     // The Orchestrator decides: run it again, with its guidance.
     let designs = f.calls(Kind::Coding, coding::DESIGN).len();
@@ -1320,7 +1338,11 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
     );
     say("I ran the coding again with a clearer plan.", vec![]);
     let out = wf.orc_wake("proj", &message_id).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["status"], "completed",
+        "code {}",
+        out["tool_results"][0]["code"]
+    );
     assert_eq!(
         out["tool_results"][0]["result"]["answered_by"],
         "orchestrator"
@@ -1330,13 +1352,16 @@ fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_
         .iter()
         .rfind(|e| e["gate"] == "escalation")
         .expect("the escalation was answered");
-    assert_eq!(answer["answered_by"], "orchestrator", "{answer}");
+    assert_eq!(answer["answered_by"], "orchestrator");
     assert_eq!(answer["decision"], "request_revision");
     // One continuation, given the Orchestrator's guidance; the person was never asked.
     assert_eq!(coding_runs(&wf).len(), 2, "{:?}", coding_runs(&wf));
     let after = f.calls(Kind::Coding, coding::DESIGN);
     assert!(after.len() > designs);
-    assert!(after[designs].contains(GUIDANCE), "{}", after[designs]);
+    assert!(
+        after[designs].contains(GUIDANCE),
+        "the next design reads the guidance"
+    );
     assert!(f
         .h
         .events_of("TASK.GATE.OPENED")

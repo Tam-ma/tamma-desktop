@@ -2363,6 +2363,51 @@ async fn an_interrupted_executor_persists_a_failure_for_the_person_monitoring_th
     }
 }
 
+/// A child the executor ends with the cancel token (it stopped before it had a row of its own,
+/// #1193) leaves its record cancelled, never still running, and the run ends cancelled.
+#[tokio::test]
+async fn a_child_ended_by_the_cancel_token_is_recorded_cancelled() {
+    struct CancelledChild;
+    impl ExactCallExecutor for CancelledChild {
+        fn execute(&self, _: &StepContext<'_>, _: &ExactCall) -> CallOutcome {
+            CallOutcome::default()
+        }
+        fn takes_child(&self, _: &str) -> bool {
+            true
+        }
+        fn run_child(
+            &self,
+            _: &str,
+            _: tamma_brain_client::protocol::SubWorkflowSpawn,
+            cancel: &tokio_util::sync::CancellationToken,
+        ) -> tamma_brain_client::BrainResult<tamma_brain_client::driver::ChildRun> {
+            cancel.cancel();
+            Err(BrainClientError::Cancelled)
+        }
+    }
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let fixture = ["h.", &claims, ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, &fixture, Arc::new(Recorder::default())).await;
+    svc.set_executor(Arc::new(CancelledChild));
+    let run = svc
+        .run_start(start_params("feature.v1", true))
+        .await
+        .unwrap();
+    let saved = svc
+        .run_status(RunIdParams {
+            run_id: run["run_id"].as_str().unwrap().to_owned(),
+        })
+        .unwrap();
+    assert_eq!(saved["status"], "cancelled", "{saved}");
+    let children = saved["children"].as_array().unwrap();
+    assert!(!children.is_empty(), "{saved}");
+    for child in children {
+        assert_eq!(child["status"], "cancelled", "{child}");
+    }
+}
+
 /// A denied `tracker_action` on a stage named after a delivery action (`push`) must never be
 /// attributed to `action_key: "push"`, and a tracker denial after a successful `git_action`
 /// in a mixed-call step must take precedence over the earlier delivery outcome.

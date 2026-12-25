@@ -168,8 +168,11 @@ pub struct StoreCounts {
     pub prompts_listed: usize,
     pub prompts_taken: usize,
     pub prompts_refused: usize,
-    /// `id@version` of each flow new runs use.
+    /// `id@version` of each flow a new run can start: not one the store switched off, nor one
+    /// that starts such a flow.
     pub flows: Vec<String>,
+    /// The ids of the flows the store switched off: kept for runs already going, never started.
+    pub turned_off: Vec<String>,
 }
 
 /// The first prompted turn, as it should be.
@@ -216,10 +219,11 @@ pub fn counts(chosen: &Chosen) -> StoreCounts {
         prompts_refused: chosen.refused_prompts.len(),
         flows: chosen
             .loaded
-            .flows
-            .iter()
+            .all_startable()
+            .into_iter()
             .map(|f| format!("{}@{}", f.id, f.version))
             .collect(),
+        turned_off: chosen.loaded.turned_off.iter().cloned().collect(),
     }
 }
 
@@ -295,6 +299,27 @@ pub fn judge_store(chosen: &Chosen) -> Vec<Failure> {
         out.push(Failure::new(
             "flows.none_listed",
             format!("the index lists no flow this version runs ({newer} versions for a newer app)"),
+        ));
+    } else if !loaded.flows.is_empty() && loaded.all_startable().is_empty() {
+        // No flow that loaded can start (switched off in the store, starting one that is, nested
+        // too deep, or a version of it broken): the person could start none. One flow off among
+        // others that start is the store's choice, not this release's defect: it is listed in
+        // the counts as off. Each is named with why, by its code.
+        let ids: std::collections::BTreeSet<&str> =
+            loaded.flows.iter().map(|f| f.id.as_str()).collect();
+        let why: Vec<String> = ids
+            .into_iter()
+            .map(|id| {
+                let code = match loaded.start_refused(id) {
+                    Some(refused) => refused.reason(),
+                    None => tamma_workflows::shared_flows::DISABLED,
+                };
+                format!("{id} {code}")
+            })
+            .collect();
+        out.push(Failure::new(
+            "flows.none_startable",
+            format!("no loaded flow can start: {}", why.join(", ")),
         ));
     }
     for b in &chosen.loaded.broken {
@@ -408,6 +433,7 @@ pub fn report(result: &Result<Passed, Vec<Failure>>, home: &Path, say: &dyn Fn(&
                 "prompts_listed": passed.store.prompts_listed,
                 "prompts_taken": passed.store.prompts_taken,
                 "flows": passed.store.flows,
+                "turned_off": passed.store.turned_off,
                 "stage": passed.turn.stage,
                 "prompt": passed.turn.prompt_key,
                 "prompt_sha256": passed.turn.prompt_sha256,
@@ -493,13 +519,15 @@ async fn drive(
     let chosen = wait_for_store(cfg, say).await.map_err(|f| vec![f])?;
     let got = counts(&chosen);
     say(&format!(
-        "store: index seq {} taken; prompts listed {}, taken {}, refused {}; flows {} [{}]",
+        "store: index seq {} taken; prompts listed {}, taken {}, refused {}; flows {} [{}]; turned off {} [{}]",
         got.seq.map_or("-".into(), |s| s.to_string()),
         got.prompts_listed,
         got.prompts_taken,
         got.prompts_refused,
         got.flows.len(),
         got.flows.join(", "),
+        got.turned_off.len(),
+        got.turned_off.join(", "),
     ));
     // 2. Fit for this release.
     let mut failures = judge_store(&chosen);
