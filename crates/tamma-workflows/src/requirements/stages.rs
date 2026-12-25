@@ -160,6 +160,9 @@ pub struct StageInputs {
     pub seeds: Vec<String>,
     /// The points an earlier question round of this run was given to ask.
     pub asked_points: Vec<String>,
+    /// The points and questions known when the person skipped the questions: those, and only
+    /// those, are Tamma's to decide for it.
+    pub skipped_points: Vec<String>,
     /// Every question asked so far, in the local wording.
     pub asked: Vec<ReqQuestion>,
     pub answers: Vec<AnswerRound>,
@@ -222,6 +225,24 @@ pub fn left_by_person(assumption_reason: Option<&str>) -> bool {
 /// leaving them for the person ([`left_by_person`], [`LEFT_TO_TAMMA`]).
 pub fn decides_open_points(assumption_reason: Option<&str>) -> bool {
     left_by_person(assumption_reason) || assumption_reason == Some(LEFT_TO_TAMMA)
+}
+
+/// Whether `point` is one of `points`, by [`policy::question_key`].
+pub(crate) fn is_same_as_any(point: &str, points: &[String]) -> bool {
+    let key = policy::question_key(point);
+    points.iter().any(|p| policy::question_key(p) == key)
+}
+
+/// Whether the person's skip covers every point still open: the last assessment's, and every
+/// question they did not answer. A skip kept before its points were covers what it did then.
+pub(crate) fn skip_covers_all(data: &super::store::LocalData) -> bool {
+    let skipped = &data.skipped_points;
+    skipped.is_empty()
+        || (data.seeds.iter().all(|p| is_same_as_any(p, skipped))
+            && data.questions.iter().all(|q| {
+                is_same_as_any(&q.text, skipped)
+                    || persons_answer_to(&data.answers, &data.questions, &q.id).is_some()
+            }))
 }
 
 /// Whether Tamma answered a whole round of questions itself: the round has its answers and
@@ -708,14 +729,32 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     .filter(|q| persons_answer_to(&inp.answers, &inp.asked, &q.id).is_some())
                     .map(|q| q.id.as_str())
                     .collect();
-                if answered.len() < inp.asked.len() || inp.asked.is_empty() {
+                let settled = inp
+                    .asked
+                    .iter()
+                    .filter(|q| {
+                        answered.contains(&q.id.as_str())
+                            || is_same_as_any(&q.text, &inp.skipped_points)
+                    })
+                    .count();
+                if settled < inp.asked.len() || inp.asked.is_empty() {
                     findings.push_str("Some questions were not answered. Do not settle them: list each under openPoints.\n");
                 }
                 if !answered.is_empty() {
                     findings.push_str(&format!("The person answered these questions: {}. {SETTLED_RULE} So never list one of these questions under openPoints; where its answer leaves the choice to Tamma, state the concrete decision you take under assumptions.\n", answered.join(", ")));
                 }
             }
-            if !inp.seeds.is_empty() {
+            // What the person skipped earlier in the run stays Tamma's; later points are not.
+            let (left, seeds): (Vec<String>, Vec<String>) = inp
+                .seeds
+                .iter()
+                .cloned()
+                .partition(|p| !skipped && is_same_as_any(p, &inp.skipped_points));
+            if !left.is_empty() {
+                findings.push_str("The person skipped these points, so they are Tamma's to settle, unlike every other open point: state the concrete decision you take for each under assumptions, with \"about\" as the point's exact text.\n");
+                fence_points(&mut findings, &left);
+            }
+            if !seeds.is_empty() {
                 if skipped {
                     findings.push_str("Open points left to Tamma: state the concrete decision you take for each under assumptions, where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
                 } else if person_answered(inp) {
@@ -726,7 +765,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     // Low points: every reading gives the same tested behaviour.
                     findings.push_str("Low-impact points left open: state the concrete decision you take for each under assumptions (what the system does), where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
                 }
-                open_points(&mut findings);
+                fence_points(&mut findings, &seeds);
             } else if !inp.assumed {
                 findings.push_str("Assessment found no blocking open points remaining: leave \"openPoints\" empty ([]) unless a genuine contradiction or a person-only choice (money, risk, product choice, or an irreversible action) prevents writing criteria. Settle low-impact details and anything implied by the request, project conventions, or earlier answers concretely under \"assumptions\" (never put them in \"openPoints\").\n");
             }
@@ -1095,8 +1134,11 @@ fn read_ask(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOutpu
 }
 
 /// Whether the point is a question already asked, in its own words ([`policy::question_key`]:
-/// ignoring case and spacing).
+/// ignoring case and spacing), or one the person skipped.
 fn is_asked(inp: &StageInputs, point: &str) -> bool {
+    if is_same_as_any(point, &inp.skipped_points) {
+        return true;
+    }
     let key = policy::question_key(point);
     inp.asked
         .iter()
@@ -1578,7 +1620,9 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             else {
                 return true;
             };
-            if a.ask_id.as_deref().is_some_and(|id| covers(inp, point, id)) {
+            if a.ask_id.as_deref().is_some_and(|id| covers(inp, point, id))
+                || is_same_as_any(point, &inp.skipped_points)
+            {
                 return true;
             }
             theirs.push(point.clone());
@@ -1643,7 +1687,20 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // answer, is accounted for: it is in the document as that decision (#1109 re-review,
     // blocker 1: at the round cap the points are the last assessment's, and the person already
     // answered them).
-    fallback.retain(|p| !decided.contains(policy::question_key(p).as_str()));
+    let has_decision = |point: &str| {
+        kept.iter().any(|e| match e {
+            super::assumed::Entry::Named(a) => policy::question_key(&a.about) == point,
+            super::assumed::Entry::Unknown(text) => {
+                starts_with_point(&policy::question_key(text), point)
+            }
+        })
+    };
+    // So is one the person skipped, by any decision on it.
+    fallback.retain(|p| {
+        let key = policy::question_key(p);
+        !decided.contains(key.as_str())
+            && !(is_same_as_any(p, &inp.skipped_points) && has_decision(&key))
+    });
     if open.is_empty() {
         open = fallback;
     } else if strict && point_keys(&open).len() < point_keys(&fallback).len() {
@@ -1672,18 +1729,10 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     if inp.assumption_reason.as_deref() == Some(LEFT_TO_TAMMA)
         && kept.len() + open.len() < inp.seeds.len()
     {
-        let decided = |point: &str| {
-            kept.iter().any(|e| match e {
-                super::assumed::Entry::Named(a) => policy::question_key(&a.about) == point,
-                super::assumed::Entry::Unknown(text) => {
-                    starts_with_point(&policy::question_key(text), point)
-                }
-            })
-        };
         let mut keys = point_keys(&open);
         for point in &inp.seeds {
             let key = policy::question_key(point);
-            if !decided(&key) && keys.insert(key) {
+            if !has_decision(&key) && keys.insert(key) {
                 open.push(point.clone());
             }
         }

@@ -1763,12 +1763,21 @@ impl Workflows {
         {
             assumption_reason = Some("no_new_questions".into());
         }
+        // Skipping the questions leaves Tamma the points known then. With others open too, those
+        // stay the person's, and so does the approval.
+        if row.stage == WRITE
+            && assumption_reason.as_deref() == Some(policy::REASON_USER_SKIPPED)
+            && !stages::skip_covers_all(&data)
+        {
+            assumption_reason = Some("no_new_questions".into());
+        }
         let inp = StageInputs {
             issue_id: work.as_ref().map(|w| w.issue_id.clone()),
             request: data.request.clone(),
             clarified: data.clarified.clone(),
             seeds: data.seeds.clone(),
             asked_points: data.asked_points.clone(),
+            skipped_points: data.skipped_points.clone(),
             asked: data.questions.clone(),
             answers: data.answers.clone(),
             change: data.change_request.clone(),
@@ -2044,6 +2053,8 @@ impl Workflows {
             }
             if let Some(doc) = &out.document {
                 d.document = Some(doc.clone());
+                // Why this document rests on assumptions, as its writer was told.
+                d.assumption_reason.clone_from(&inp.assumption_reason);
                 // The work run keeps the asked items its requirements were checked against,
                 // with any the person must keep or drop.
                 if let Some(work_id) = row.work_workflow_id.as_deref() {
@@ -3334,6 +3345,19 @@ impl Workflows {
                 data.change_request = Some(text.to_owned());
             }
             data.assumed.extend(assumed);
+            if row.stage == ASK
+                && choice == policy::CHOICE_PROCEED
+                && by == crate::orc::asks::PERSON
+            {
+                let known: Vec<String> = data
+                    .seeds
+                    .iter()
+                    .chain(data.questions.iter().map(|q| &q.text))
+                    .filter(|p| !stages::is_same_as_any(p, &data.skipped_points))
+                    .cloned()
+                    .collect();
+                data.skipped_points.extend(known);
+            }
             if let Some(message_id) = held {
                 take_held(&mut data, message_id);
             }

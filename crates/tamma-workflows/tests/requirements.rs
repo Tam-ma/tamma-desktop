@@ -11823,3 +11823,96 @@ fn with_the_dial_lowered_before_the_document_is_written_its_points_are_the_perso
         "{r}"
     );
 }
+
+/// The person skips the questions of round 1, then asks for a change, and the next assessment
+/// raises the skipped point again beside two new ones. The skip covers only what they saw: the
+/// new points are asked, the one left blank stays theirs, and Tamma decides the skipped one alone.
+#[test]
+fn a_skip_covers_only_the_points_known_then() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 0);
+    set_dial(&wf, 0);
+    let old = "Decide which roles get the export";
+    let (format, past) = ("Which format?", "Are past invoices included?");
+    let decided = |about: &str, chose: &str| json!({"about": about, "chose": chose, "keeps_existing": true, "why": "As today"});
+    let later = assessed(&[(old, "medium"), (format, "medium"), (past, "medium")]);
+    model.push("assess", assessed(&[(old, "medium")]));
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": ["Who may export?"]}),
+    );
+    model.push(
+        "write",
+        asks_every_item(json!([decided(old, "Admins may export")]), json!([])),
+    );
+    model.push("assess", later.clone());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [format, past]}),
+    );
+    model.push("assess", later);
+    // The writer decides the blank one too.
+    let mut answered = decided(format, "CSV files");
+    answered["ask_id"] = json!("r2q1");
+    let both = json!([
+        decided(old, "Admins may export"),
+        decided(past, "Past ones are left out"),
+        answered
+    ]);
+    model.push("write", asks_every_item(both, json!([])));
+
+    let (_, run) = start(&wf, "Let people export invoices");
+    respond(&wf, &run, "proceed");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["assumption_reason"], "user_skipped", "{r}");
+    assert!(model
+        .last_prompt("write")
+        .contains("The person skipped the questions"));
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "change",
+            "change": "Add a date column"}),
+        "local:test",
+    )
+    .unwrap();
+
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    let questions: Vec<&str> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(questions, [format, past], "{r}");
+    assert!(!model
+        .last_prompt("ask")
+        .contains(&format!("Open point: {old}")));
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer",
+            "answers": [{"question_id": "r2q1", "answer": "CSV"}]}),
+        "local:test",
+    )
+    .unwrap();
+
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["assumption_reason"], "no_new_questions", "{r}");
+    let prompt = model.last_prompt("write");
+    let (_, theirs) = prompt
+        .split_once("Points left open after the person's answers.")
+        .unwrap();
+    let theirs = theirs.split("</tamma-open-points>").next().unwrap();
+    assert!(theirs.contains(&format!("Open point: {past}")), "{prompt}");
+    assert!(!theirs.contains(old), "{prompt}");
+    assert!(
+        prompt.contains("The person skipped these points"),
+        "{prompt}"
+    );
+    let doc = r["document"].as_str().unwrap();
+    assert!(doc.contains("Admins may export"), "{doc}");
+    assert!(!doc.contains("Past ones are left out"), "{doc}");
+    let (_, open) = doc.split_once("## Open points").unwrap();
+    assert!(open.contains(past) && !open.contains(old), "{doc}");
+}

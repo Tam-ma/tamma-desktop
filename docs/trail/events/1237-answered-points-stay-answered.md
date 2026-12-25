@@ -31,6 +31,9 @@ and dial at 100), it asks no more in that run: later points are its decisions, l
 assumptions, and the person approves the document. If the dial is lowered, new points go to the
 person again.
 
+Skipping the questions leaves Tamma the points known at that moment. A point found later is asked
+like any other, and one left blank stays the person's.
+
 ## What we learned
 - A second rule was tried and taken out before release: a reworded point also counted as answered
   when the assessment and the writer each named the same question. Measured on 12 assessment calls
@@ -67,5 +70,3 @@ person again.
 - A decision the writer files under a reworded name while its point is open stays in the document,
   beside the open point. Nothing in the reply shows that the two are the same.
 - A decision missing from the first reply still costs a full rewrite, so #1232 stays open.
-- Whether skipping the questions in round 1 should also cover points found in later rounds is an
-  open question on #1232.
