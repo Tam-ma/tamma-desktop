@@ -133,6 +133,16 @@ impl OwnAct {
         OwnAct::on_state_file(act::STATE_REMOVED, "fs.delete", path, ok)
     }
 
+    /// [`act::STATE_REMOVED`] for a sweep: the leftovers in one of Tamma's own folders
+    /// removed at once, as one event with counts (`removed`, and `kept`: those still there).
+    /// `status` is `ok` when none was kept. It names the folder, never what was in it.
+    pub fn state_swept(folder: &std::path::Path, removed: usize, kept: usize) -> OwnAct {
+        let mut act = OwnAct::on_state_file(act::STATE_REMOVED, "fs.delete", folder, kept == 0);
+        act.body.insert("removed".into(), json!(removed));
+        act.body.insert("kept".into(), json!(kept));
+        act
+    }
+
     fn on_state_file(
         event_type: &'static str,
         action_id: &'static str,
@@ -740,6 +750,12 @@ mod tests {
                 act::STATE_REMOVED,
                 json!({"actionId": "fs.delete", "level": 30, "path": "state/index.json",
                        "status": "failed"}),
+            ),
+            (
+                OwnAct::state_swept(std::path::Path::new("state/turn-scratch"), 2, 1),
+                act::STATE_REMOVED,
+                json!({"actionId": "fs.delete", "level": 30, "path": "state/turn-scratch",
+                       "status": "failed", "removed": 2, "kept": 1}),
             ),
             (
                 OwnAct::web_requested(

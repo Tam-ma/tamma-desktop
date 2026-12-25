@@ -813,6 +813,24 @@ fn bridge_interrupt_deny_and_errors() {
     .unwrap_err();
     assert_eq!(e.kind, ErrorKind::AuthExpired);
 
+    // An older bridge refuses a `start` field it does not know: the refusal says what to update.
+    let (peer, _) = mock(|m| {
+        m.recv();
+        m.emit(json!({"type": "ready", "protocol": 2}));
+        m.emit(json!({"type": "error", "message": "unknown field `ownSettingsOnly`"}));
+        m.emit(json!({"type": "done"}));
+        m.wait_eof();
+    });
+    let (_, exec) = collecting();
+    let start = [json!({"type": "start", "ownSettingsOnly": true})];
+    let e = drive_session(peer, &BridgeWire, &start, &exec, limits()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+    assert!(
+        e.message
+            .contains("update and rebuild `@tamma/claude-sdk-bridge`"),
+        "{e:?}"
+    );
+
     // A future version, and a v1 bridge (which would accept a freeform `updatedInput`), are
     // both refused at the handshake, before any tool can be asked for (#478).
     // A real v1 bridge follows its `ready` with its own `error` and `done` once it reads the
@@ -1235,6 +1253,40 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
     }
 }
 
+/// A turn in a private folder ([`TurnRequest::private_folder`]) loads none of the person's
+/// settings or MCP servers and approves nothing ahead, with or without a tool list, on an
+/// isolated and on a shared account.
+#[test]
+fn a_private_folder_turn_loads_only_tammas_settings() {
+    for home in [
+        crate::registry::AccountHome::Isolated,
+        crate::registry::AccountHome::System,
+        crate::registry::AccountHome::Custom("/home/dev/.claude-work".into()),
+    ] {
+        let (tmp, mut ctx) = context(json!({}));
+        ctx.cwd = Some(tmp.path().to_path_buf());
+        ctx.instance.account_home = home.clone();
+        for tools in [None, Some(&["Read", "Grep"][..])] {
+            let mut req = restricted(tools, None);
+            req.private_folder = true;
+            let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+            for flag in [
+                "--setting-sources=",
+                "--strict-mcp-config",
+                "--permission-mode=default",
+                "--no-session-persistence",
+            ] {
+                assert_eq!(
+                    launch.args.iter().filter(|a| *a == flag).count(),
+                    1,
+                    "{flag} once, {home:?}, {tools:?}"
+                );
+            }
+            assert!(!launch.args.iter().any(|a| a == "--allowedTools"));
+        }
+    }
+}
+
 #[test]
 fn an_existing_sign_in_never_loads_the_persons_settings_on_restricted_turns() {
     for (home, sources) in [
@@ -1406,6 +1458,12 @@ fn agent_sdk_start_frame_carries_restrictions_only_when_restricted() {
         .unwrap();
     assert!(free.opening[0].get("allowedTools").is_none());
     assert!(free.opening[0].get("maxTurns").is_none());
+    assert!(free.opening[0].get("ownSettingsOnly").is_none());
+    let mut private = restricted(None, None);
+    private.private_folder = true;
+    let private = ClaudeDriver::new().prepare(&ctx, &private).unwrap();
+    assert_eq!(private.opening[0]["ownSettingsOnly"], true);
+    assert!(private.opening[0].get("allowedTools").is_none());
 }
 
 /// Benchmark run v0.1.48 Tabby (wf-01a24dc3-f97f-74da-8a2e-f0aee46f0544), item 7 (a):

@@ -865,6 +865,7 @@ Return a JSON object with:
             strict_pin: false,
             quota_switch: Default::default(),
             exclude_accounts: Vec::new(),
+            private_folder: false,
         };
         drop(input);
         let scope = spec.cwd.clone();
@@ -3498,6 +3499,7 @@ Return a JSON object with:
             strict_pin: false,
             quota_switch: Default::default(),
             exclude_accounts: excluded_accounts,
+            private_folder: false,
         };
         drop(input);
 
