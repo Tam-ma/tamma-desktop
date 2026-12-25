@@ -3636,7 +3636,7 @@ impl State {
             r.push_str(if self.direct_fix_reason.is_some() {
                 "`notes`: one short line for each finding, `<id> - fixed: <how>` or `<id> - out of scope: <why>`, then only what the next attempt must know. "
             } else {
-                "`notes`: only what the next attempt must know. "
+                "`notes`: each planned test you did not write, by name and why, then only what the next attempt must know. "
             });
         }
         if writes_tests(&self.stage) {
@@ -5003,7 +5003,7 @@ mod tests {
     /// The turn that writes the code and its log lines is not told that a project without log
     /// tests excuses it: with that wording it skipped them.
     #[test]
-    fn one_session_asks_for_tests_of_the_log_lines_it_adds() {
+    fn one_session_tests_its_log_lines_and_names_planned_tests_it_left_out() {
         let b = State::initial(&[], DEFAULT_WAIT_SECS).go(SESSION).brief();
         let line = b
             .lines()
@@ -5014,7 +5014,8 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("`n/a` only when it emits none"), "{line}");
-        assert!(!check_text(RED, "logs_traces").is_empty());
+        // A planned test that was not written is said, not dropped to be short.
+        assert!(b.contains("each planned test you did not write, by name and why"));
     }
 
     #[test]
