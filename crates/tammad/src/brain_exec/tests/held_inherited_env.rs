@@ -258,6 +258,7 @@ async fn a_steps_approvals_read_the_environment_the_agent_was_launched_with() {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
         prompt: None,
     };
     let call = ExactCall::ProviderTurn {

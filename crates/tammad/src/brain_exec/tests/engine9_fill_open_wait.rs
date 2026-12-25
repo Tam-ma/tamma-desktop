@@ -60,6 +60,7 @@ fn step(seq: u32, stage: &str, role: Role, calls: Vec<ExactCall>) -> StepDirecti
         pass: None,
         prompt: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
     }
 }
 

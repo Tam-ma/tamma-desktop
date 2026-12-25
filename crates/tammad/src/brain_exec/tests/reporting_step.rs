@@ -51,6 +51,7 @@ fn read_only_step(stage: &str, role: Role, output: Option<Value>) -> StepDirecti
         for_each: None,
         brief_fill: None,
         after_calls: None,
+        accepts_action_outcomes: Vec::new(),
         seats: Vec::new(),
         pass: None,
         count_targets: None,

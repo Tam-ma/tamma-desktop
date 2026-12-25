@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 545 | 464 |
 | network | 125 | 125 |
-| durable_state | 761 | 307 |
-| **all** | **1434** | **896** |
+| durable_state | 762 | 308 |
+| **all** | **1435** | **897** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -319,7 +319,7 @@ acts **Tamma itself** performs outside a turn.
 | `mock_issuer.rs` | `form`: 1 network; `start`: 1 network | none |
 | `oidc.rs` | `<module>`: 3 network; `new`: 1 network; `parse_issuer`: 2 network; `same_origin`: 1 network | none |
 | `service.rs` | `<module>`: 1 network | none |
-| `store.rs` | `accept_workflow_consent`: 1 durable_state; `clear_catalog`: 1 durable_state; `delete_catalog`: 1 durable_state; `init`: 2 durable_state; `insert_run`: 1 durable_state; `interrupt_live_runs`: 1 durable_state; `migrate`: 2 durable_state; `open`: 1 durable_state, 1 fs_write; `open_in_memory`: 1 durable_state; `save_catalog`: 1 durable_state; `set_device_registered`: 1 durable_state; `set_enabled`: 1 durable_state; `set_engine`: 1 durable_state; `set_registered_for`: 1 durable_state; `set_seat_tier`: 1 durable_state; `set_url`: 1 durable_state; `update_run`: 1 durable_state | none |
+| `store.rs` | `accept_workflow_consent`: 1 durable_state; `clear_catalog`: 1 durable_state; `delete_catalog`: 1 durable_state; `init`: 2 durable_state; `insert_run`: 1 durable_state; `interrupt_live_runs`: 1 durable_state; `keep_resend`: 1 durable_state; `migrate`: 2 durable_state; `open`: 1 durable_state, 1 fs_write; `open_in_memory`: 1 durable_state; `save_catalog`: 1 durable_state; `set_device_registered`: 1 durable_state; `set_enabled`: 1 durable_state; `set_engine`: 1 durable_state; `set_registered_for`: 1 durable_state; `set_seat_tier`: 1 durable_state; `set_url`: 1 durable_state; `update_run`: 1 durable_state | none |
 
 ## Lawh publishing
 

@@ -4165,6 +4165,11 @@ Return a JSON object with:
         }
         if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
             let status_str = match outcome.status {
+                // The receipt says `failed`, but nothing went wrong, and the flow has its own way
+                // on from here: a run that gets to its end did all of its work.
+                _ if tamma_brain_client::is_nothing_to_do(ctx.directive, call, &outcome) => {
+                    tamma_workflows::engine::STEP_NOTHING_TO_DO
+                }
                 CallStatus::Succeeded => "succeeded",
                 CallStatus::NeedsRevision => "needs_revision",
                 CallStatus::Failed => "failed",
@@ -8379,6 +8384,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         };
         let ctx = StepContext {
@@ -8472,6 +8478,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         }
     }
@@ -8755,6 +8762,7 @@ mod tests {
             seats: Vec::new(),
             pass: None,
             count_targets: None,
+            accepts_action_outcomes: Vec::new(),
             prompt: None,
         };
         let ctx = StepContext {
@@ -9613,6 +9621,7 @@ mod tests {
     mod held_inherited_env;
     mod held_secret_write;
     mod matrix_tool_resolution;
+    mod nothing_to_do_run;
     mod out_of_time;
     mod plan_approval_binding;
     mod probe816;

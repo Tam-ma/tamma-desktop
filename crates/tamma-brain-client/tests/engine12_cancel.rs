@@ -145,6 +145,7 @@ fn plain_directive(stage_id: &str, step_seq: u32) -> StepDirective {
         seats: Vec::new(),
         pass: None,
         count_targets: None,
+        accepts_action_outcomes: Vec::new(),
     }
 }
 

@@ -50,20 +50,15 @@ pub const NOT_SUPPORTED_YET: &[Group] = &[
         )],
     },
     Group {
-        support: "`nothing_to_do`: tamma#893, branch feat/nothing-to-do-outcome",
+        support: "a commit receipt's `action_key`: left out on purpose",
         today:
-            "CAN REACH THIS CLIENT: `accepts_action_outcomes` has no capability, and leaving it \
-                unread is allowed. It means that the client sends no other outcome, and this one \
-                does not: nothing to commit stays a failed step. The receipt is only ever sent by \
-                a client.",
-        examples: &[
-            ("steps", "commit", Loses(&["/accepts_action_outcomes"])),
-            (
-                "receipts",
-                "commit failed nothing_to_do git_action.nothing_to_commit",
-                Refused,
-            ),
-        ],
+            "Only ever sent by a client, and this one names delivery actions only. The cell reads \
+                `nothing_to_do` without it: it records the key of the step it sent.",
+        examples: &[(
+            "receipts",
+            "commit failed nothing_to_do git_action.nothing_to_commit",
+            Loses(&["/action_key"]),
+        )],
     },
     Group {
         support: "engine 18, pull request delivery: #1171, and `preview.teardown`: #1218",

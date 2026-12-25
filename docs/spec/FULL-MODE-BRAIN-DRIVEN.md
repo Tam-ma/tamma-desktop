@@ -211,3 +211,9 @@ A flow may name fields of a step's reply that later steps or a question need but
 - **What the person sees.** A run that ends on a step with local fields shows a fixed sentence in the chat instead of the reply. The plan's tasks, the replies to the ask check and the open findings that Desktop shows are read without the local fields. When a declaration is refused with `output_invalid`, the chat says that the workflow is at fault, and names the field.
 - **Questions.** A question that would show nothing is not asked: a `questions_from` list that is empty or has an entry without text, or a `question_fill` whose stage fields are all empty. The run is told `missing_stage_output`. One empty field among others is allowed.
 - **No repair turn for steps Desktop runs itself** (`sync` and the triage stages): their reply is not a model's alone, so there is nothing for a model to correct. Such a step fails at once.
+
+## 10. A Commit Step With Nothing to Commit (`nothing_to_do`)
+
+Desktop reports `action_outcome: nothing_to_do` only for the action `commit`, only when git has nothing new, and only when the step's `accepts_action_outcomes` names it. The receipt stays `failed` with `git_action.nothing_to_commit`. If the gateway refuses it with a 400 `bad_request`, the same receipt goes once more without the value.
+
+Desktop's own record of the step says `nothing_to_do`, not `failed`. So a run that the flow takes on from there and the server calls completed posts its result and ends its work. No screen shows the status of a single step. A push after such a step still needs a new approval.
