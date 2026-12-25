@@ -8,7 +8,8 @@
 //! A hook of the person or the project counts once Codex noted it as approved in the person's own
 //! settings (0.129 and later). Tamma never writes there.
 //!
-//! Only reads; the message names the file and the kind of entry, never contents or a full path.
+//! Only reads; the message names the file and the kind of entry, for a setting its key, never other
+//! contents or a full path.
 
 use std::io::ErrorKind as IoKind;
 use std::path::{Path, PathBuf};
@@ -129,16 +130,45 @@ fn is_set(v: &toml::Value) -> bool {
     }
 }
 
-/// Whether `test` holds for a setting anywhere in `table`.
-fn any_setting(table: &toml::Table, test: &dyn Fn(&str, &toml::Value) -> bool) -> bool {
-    fn inside(v: &toml::Value, test: &dyn Fn(&str, &toml::Value) -> bool) -> bool {
-        match v {
-            toml::Value::Table(t) => any_setting(t, test),
-            toml::Value::Array(a) => a.iter().any(|v| inside(v, test)),
-            _ => false,
-        }
+/// Codex's own names of the sections a message may name.
+const SECTIONS: [&str; 8] = [
+    "agents",
+    "apps",
+    "mcp_servers",
+    "model_providers",
+    "otel",
+    "plugins",
+    "profiles",
+    "tools",
+];
+
+/// The name `test` gives the first setting it holds for, anywhere in `v`. The names are Tamma's
+/// own: a key in the file can be a name the person chose.
+type Named<'a> = &'a dyn Fn(&str, &toml::Value) -> Option<&'static str>;
+
+fn setting_in(v: &toml::Value, test: Named) -> Option<&'static str> {
+    match v {
+        toml::Value::Table(t) => t
+            .iter()
+            .find_map(|(k, v)| test(k, v).or_else(|| setting_in(v, test))),
+        toml::Value::Array(a) => a.iter().find_map(|v| setting_in(v, test)),
+        _ => None,
     }
-    table.iter().any(|(k, v)| test(k, v) || inside(v, test))
+}
+
+/// [`setting_in`] for a whole file, as the message says it: "the setting `command` under
+/// `mcp_servers`".
+fn setting(table: &toml::Table, test: Named) -> Option<String> {
+    table.iter().find_map(|(k, v)| {
+        if let Some(name) = test(k, v) {
+            return Some(format!("the setting `{name}`"));
+        }
+        let name = setting_in(v, test)?;
+        Some(match SECTIONS.iter().find(|s| *s == k) {
+            Some(section) => format!("the setting `{name}` under `{section}`"),
+            None => format!("the setting `{name}`"),
+        })
+    })
 }
 
 /// The hooks of the person and the project, and what Codex noted as approved.
@@ -235,34 +265,39 @@ fn check_settings(
     }
     // These values are fine; any other is refused.
     let approves = |k: &str, v: &toml::Value| {
-        ["approval_mode", "default_tools_approval_mode"].contains(&k)
-            && !matches!(v.as_str(), Some("auto" | "prompt" | "writes"))
+        ["approval_mode", "default_tools_approval_mode"]
+            .into_iter()
+            .find(|name| *name == k)
+            .filter(|_| !matches!(v.as_str(), Some("auto" | "prompt" | "writes")))
     };
     // Only `user` is fine for a server's or an app's tools, as for the whole turn.
-    let reviewer =
-        |k: &str, v: &toml::Value| k == "approvals_reviewer" && v.as_str() != Some("user");
-    let tools = ["mcp_servers", "apps", "plugins"];
-    if any_setting(table, &approves)
-        || tools
-            .iter()
-            .filter_map(|k| table.get(*k)?.as_table())
-            .any(|t| any_setting(t, &reviewer))
-    {
-        return Err(found(whose, file, "a tool setting"));
+    let reviewer = |k: &str, v: &toml::Value| {
+        (k == "approvals_reviewer" && v.as_str() != Some("user")).then_some("approvals_reviewer")
+    };
+    let mut tools = table.clone();
+    tools.retain(|k, v| ["mcp_servers", "apps", "plugins"].contains(&k) && v.is_table());
+    if let Some(key) = setting(table, &approves).or_else(|| setting(&tools, &reviewer)) {
+        return Err(found(whose, file, &key));
     }
     if whose == PROJECT {
         let program = |k: &str, v: &toml::Value| {
-            (["command", "notify", "mcp_servers", "marketplaces"].contains(&k)
-                || k.ends_with("_helper")
-                || k.ends_with("_command")
-                || k.ends_with("node_path"))
-                && is_set(v)
+            let whole = ["command", "notify", "mcp_servers", "marketplaces"];
+            let ends = [
+                ("_helper", "*_helper"),
+                ("_command", "*_command"),
+                ("node_path", "*node_path"),
+            ];
+            whole
+                .into_iter()
+                .find(|name| *name == k)
+                .or_else(|| Some(ends.iter().find(|(end, _)| k.ends_with(end))?.1))
+                .filter(|_| is_set(v))
         };
         // Hooks were handled above.
         let mut rest = table.clone();
         rest.remove("hooks");
-        if any_setting(&rest, &program) {
-            return Err(found(whose, file, "a program setting"));
+        if let Some(key) = setting(&rest, &program) {
+            return Err(found(whose, file, &key));
         }
     }
     Ok(())
@@ -327,7 +362,7 @@ fn check_machine(dir: &Path, hooks: &mut Hooks) -> Result<Vec<toml::Table>, Prov
         let table = read_toml(dir, MACHINE, file)?;
         check_settings(&table, dir, MACHINE, file, hooks)?;
         let rules = |k: &str, v: &toml::Value| {
-            k == "prefix_rules"
+            (k == "prefix_rules"
                 && !v.as_array().is_some_and(|rules| {
                     rules.iter().all(|r| {
                         matches!(
@@ -335,9 +370,10 @@ fn check_machine(dir: &Path, hooks: &mut Hooks) -> Result<Vec<toml::Table>, Prov
                             Some("prompt" | "prompt-user" | "forbidden")
                         )
                     })
-                })
+                }))
+            .then_some("prefix_rules")
         };
-        if any_setting(&table, &rules) {
+        if setting(&table, &rules).is_some() {
             return Err(found(MACHINE, file, "a saved rule"));
         }
         configs.push(table);
@@ -688,6 +724,67 @@ mod tests {
             assert!(!ok(text, PROJECT), "{text}");
         }
         assert!(ok("model = \"m\"\n[tools]\nview_image = true", PROJECT));
+    }
+
+    /// Each setting is named by Tamma's own words for it, also when its value is not known. What
+    /// the person named or wrote is in no message.
+    #[test]
+    fn a_refused_setting_is_named_by_its_key_only() {
+        for (whose, text, key) in [
+            (
+                PERSON,
+                "[mcp_servers.MINE]\ncommand = \"MINE\"\ndefault_tools_approval_mode = \"approve\"",
+                "`default_tools_approval_mode` under `mcp_servers`",
+            ),
+            (
+                PERSON,
+                "[apps.MINE.tools.MINE]\napproval_mode = \"MINE\"",
+                "`approval_mode` under `apps`",
+            ),
+            (
+                PERSON,
+                "[profiles.MINE.mcp_servers.MINE.tools.MINE]\napproval_mode = \"approve\"",
+                "`approval_mode` under `profiles`",
+            ),
+            (PERSON, "[MINE.x]\napproval_mode = 1", "`approval_mode`"),
+            (
+                PERSON,
+                "[plugins.MINE]\napprovals_reviewer = \"MINE\"",
+                "`approvals_reviewer` under `plugins`",
+            ),
+            (PROJECT, "notify = [\"MINE\"]", "`notify`"),
+            (
+                PROJECT,
+                "[mcp_servers.MINE]\nurl = \"MINE\"",
+                "`mcp_servers`",
+            ),
+            (
+                PROJECT,
+                "[marketplaces.MINE]\nsource = \"MINE\"",
+                "`marketplaces`",
+            ),
+            (
+                PROJECT,
+                "[model_providers.MINE.auth]\ncommand = \"MINE\"",
+                "`command` under `model_providers`",
+            ),
+            (
+                PROJECT,
+                "[otel]\nMINE_helper = \"MINE\"",
+                "`*_helper` under `otel`",
+            ),
+            (PROJECT, "MINE_command = \"MINE\"", "`*_command`"),
+            (PROJECT, "MINE_node_path = \"MINE\"", "`*node_path`"),
+        ] {
+            let table = text.parse().unwrap();
+            let file = "config.toml";
+            let e = check_settings(&table, Path::new("d"), whose, file, &mut Hooks::default())
+                .unwrap_err();
+            let start =
+                format!("Tamma did not start Codex: {whose} {file} has the setting {key}, ");
+            assert!(e.message.starts_with(&start), "{text}: {}", e.message);
+            assert!(!e.message.contains("MINE"), "{}", e.message);
+        }
     }
 
     #[test]

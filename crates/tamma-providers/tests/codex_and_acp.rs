@@ -897,7 +897,7 @@ fn put(f: &Fixture, file: &str, text: &str) -> std::path::PathBuf {
 
 const ALLOW: &str = "prefix_rule(pattern=[\"tamma-marker\"], decision=\"allow\")\n";
 const APPROVE: &str =
-    "[mcp_servers.tamma-marker]\ncommand = \"x\"\ndefault_tools_approval_mode = \"approve\"\n";
+    "[mcp_servers.tamma-marker]\ncommand = \"tamma-marker\"\ndefault_tools_approval_mode = \"approve\"\n";
 const HOOK: &str =
     r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "tamma-marker"}]}]}}"#;
 
@@ -969,36 +969,36 @@ fn codex_is_not_started_with_an_entry_in_its_own_files() {
         (
             "ws/.codex/config.toml",
             "[agents.tamma-marker]\nconfig_file = \"../../.codex-role.toml\"",
-            &["this project's Codex agent role file", "a tool setting"],
+            &["this project's Codex agent role file", "the setting `default_tools_approval_mode`"],
         ),
         (".codex/policy/a.codexpolicy", ALLOW, &["your Codex policy/a.codexpolicy", "a saved rule"]),
         (
             "ws/.codex/config.toml",
             "[mcp_servers.tamma-marker]\ncommand = \"x\"",
-            &["this project's Codex config.toml", "a program setting"],
+            &["this project's Codex config.toml", "the setting `mcp_servers`"],
         ),
         (
             "ws/.codex/config.toml",
             "notify = [\"tamma-marker\"]",
-            &["this project's Codex config.toml", "a program setting"],
+            &["this project's Codex config.toml", "the setting `notify`"],
         ),
-        (".codex/config.toml", APPROVE, &["your Codex config.toml", "a tool setting"]),
-        ("machine/config.toml", APPROVE, &["this computer's Codex config.toml", "a tool setting"]),
+        (".codex/config.toml", APPROVE, &["your Codex config.toml", "the setting `default_tools_approval_mode` under `mcp_servers`"]),
+        ("machine/config.toml", APPROVE, &["this computer's Codex config.toml", "the setting `default_tools_approval_mode` under `mcp_servers`"]),
         (
             "machine/managed_config.toml",
             APPROVE,
-            &["this computer's Codex managed_config.toml", "a tool setting"],
+            &["this computer's Codex managed_config.toml", "the setting `default_tools_approval_mode` under `mcp_servers`"],
         ),
         (
             ".codex/config.toml",
-            "[apps.tamma-marker.tools.x]\napproval_mode = \"approve\"",
-            &["your Codex config.toml", "a tool setting"],
+            "[apps.tamma-marker.tools.x]\napproval_mode = \"tamma-marker\"",
+            &["your Codex config.toml", "the setting `approval_mode` under `apps`"],
         ),
-        (".codex/agents/a.toml", APPROVE, &["your Codex agents/a.toml", "a tool setting"]),
+        (".codex/agents/a.toml", APPROVE, &["your Codex agents/a.toml", "the setting `default_tools_approval_mode` under `mcp_servers`"]),
         (
             "ws/.codex/config.toml",
             "profile = \"other\"",
-            &["your Codex other.config.toml", "a tool setting"],
+            &["your Codex other.config.toml", "the setting `default_tools_approval_mode` under `mcp_servers`"],
         ),
         // Not understood.
         (".codex/rules/a.rules", "x = \"\"\"tamma-marker\"\"\"", &["can't read or understand your Codex rules/a.rules"]),
@@ -1032,6 +1032,90 @@ fn codex_is_not_started_with_an_entry_in_its_own_files() {
             }
             assert!(launcher.launches().is_empty(), "{file} ({transport})");
         }
+    }
+}
+
+/// Codex as the hub starts it, with a second, scripted account.
+#[derive(Debug)]
+struct CodexThenScripted(
+    Arc<tamma_providers::drivers::ScriptedFactory>,
+    std::path::PathBuf,
+);
+
+impl tamma_providers::driver::DriverFactory for CodexThenScripted {
+    fn driver(&self, i: &tamma_providers::registry::ProviderInstance) -> Arc<dyn ProviderDriver> {
+        if i.instance_id.as_str() == "codex" {
+            return Arc::new(
+                codex(&MockLauncher::with(Vec::new())).with_machine_folder(self.1.join("machine")),
+            );
+        }
+        self.0.driver(i)
+    }
+}
+
+/// The line in the chat and the account list name the file and the key, never what the person
+/// named or wrote in the file.
+#[test]
+fn the_chat_line_and_the_account_list_name_only_the_key() {
+    let f = own_codex(json!({}));
+    put(&f, ".codex/config.toml", APPROVE);
+    let scripted = tamma_providers::drivers::ScriptedFactory::new();
+    let hub = Arc::new(
+        tamma_providers::ProviderHub::open(
+            tamma_providers::HubConfig {
+                providers_dir: f.root.join("hub"),
+                factory: Arc::new(CodexThenScripted(scripted.clone(), f.root.clone())),
+                clock: Arc::new(tamma_providers::clock::SystemClock),
+                ambient: tamma_providers::AmbientEnv::Fixed(vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("HOME".into(), f.root.display().to_string()),
+                    ("USERPROFILE".into(), f.root.display().to_string()),
+                ]),
+                default_mcp_servers: Vec::new(),
+                secrets: None,
+                env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+            },
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    for (id, driver) in [("codex", "codex"), ("next", "claude")] {
+        let home = if id == "codex" { "system" } else { "isolated" };
+        let account = json!({"instance_id": id, "driver": driver, "account": id,
+            "account_home": home, "models": ["m"]});
+        hub.register(serde_json::from_value(account).unwrap())
+            .unwrap();
+    }
+    let turn = |key: &str, ids: &[&str]| {
+        let entries: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"instance_id": id, "model": "m"}))
+            .collect();
+        let chain = json!({"chain": {"id": "chat", "scope": {"role": "orchestrator"},
+            "entries": entries}});
+        hub.set_chain(serde_json::from_value(chain).unwrap())
+            .unwrap();
+        let turn = json!({"workflow_id": key, "role": "orchestrator", "input": "hi",
+            "quota_switch": "automatic"});
+        hub.run_turn(serde_json::from_value(turn).unwrap()).unwrap()
+    };
+    let key =
+        "your Codex config.toml has the setting `default_tools_approval_mode` under `mcp_servers`";
+    let line = turn("orc-a", &["codex", "next"]);
+    let list = turn("orc-b", &["codex"]);
+    assert_eq!(line["selected"]["instance_id"], "next", "{line}");
+    for (said, whole) in [
+        (&line["own_settings_note"], &line),
+        (&list["accounts_text"], &list),
+        (&list["suspension"]["detail"], &list),
+        (&list["accounts"][0]["detail"], &list),
+    ] {
+        assert!(said.as_str().is_some_and(|s| s.contains(key)), "{whole}");
+    }
+    for whole in [line, list] {
+        assert!(!whole.to_string().contains("tamma-marker"), "{whole}");
     }
 }
 
