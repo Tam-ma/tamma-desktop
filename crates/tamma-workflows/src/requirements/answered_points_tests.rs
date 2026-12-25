@@ -229,15 +229,17 @@ fn a_question_s_own_text_is_settled_whatever_its_case_and_spacing() {
     assert!(open_points(&out.document.expect("a document")).is_empty());
 }
 
-/// While its point is asked, no decision on it stays in the document: neither one whose
-/// `about` rewords the point, nor a plain line that starts with it.
+/// A decision on the open point itself is not stated, whether the writer names the point, links
+/// it to an answered question or writes a plain line.
 #[test]
-fn a_reworded_or_plain_decision_on_an_open_point_is_not_stated() {
+fn a_decision_on_an_open_point_is_not_stated() {
     let chose = "Past meetings stay where they are";
     for decision in [
-        json!({"about": "Whether past meetings move", "chose": chose, "keeps_existing": true,
+        json!({"about": PAST, "chose": chose, "keeps_existing": true,
             "why": "Follows the answer", "ask_id": "r1q4"}),
+        json!({"about": PAST, "chose": chose, "keeps_existing": true, "why": "As today"}),
         json!(format!("{PAST}: {chose}")),
+        json!(format!("{PAST} {chose}")),
     ] {
         for listed in [true, false] {
             let mut inp = at_write();
@@ -253,6 +255,107 @@ fn a_reworded_or_plain_decision_on_an_open_point_is_not_stated() {
             let stated = out.assumptions.expect("the document's assumptions");
             assert!(!stated.iter().any(|a| a.line().contains(chose)));
         }
+    }
+}
+
+/// While one point is open, Tamma's decision for a question answered "no preference" stays in
+/// the document, however the writer names what it is about: a criterion is built on it (#1237
+/// review, finding 3).
+#[test]
+fn a_decision_a_criterion_builds_on_stays_while_another_point_is_open() {
+    let chose = "The elapsed length is kept";
+    let mut inp = at_write();
+    inp.seeds = vec![PAST.into(), "Reject amounts >= 100".into()];
+    let own = inp.asked[2].text.clone();
+    for decision in [
+        json!({"about": own, "chose": chose, "keeps_existing": true, "why": "Left to Tamma",
+            "ask_id": "r1q3"}),
+        json!({"about": "How a move keeps its length", "chose": chose, "keeps_existing": true,
+            "why": "Left to Tamma", "ask_id": "r1q3"}),
+        json!(format!("Reject amounts >= 100 only for exports: {chose}")),
+        json!(format!("Reject amounts >= 1000: {chose}")),
+        json!(format!("Reject amounts <= 100: {chose}")),
+    ] {
+        let mut reply = fixture()["second_write"].clone();
+        reply["criteria"][0]["statement"] = json!("A moved booking keeps its elapsed length");
+        reply["criteria"][0]["source"] = json!("assumption");
+        reply["assumptions"] = json!([decision]);
+        reply["openPoints"] = json!(inp.seeds);
+        let out = write(&inp, &reply);
+        assert_eq!(out.retry_code, None, "{decision}");
+        let doc = out.document.expect("a document");
+        assert!(doc.contains("A moved booking keeps its elapsed length"));
+        assert!(doc.contains(chose), "{decision}: {doc}");
+        assert_eq!(open_points(&doc), inp.seeds, "{decision}");
+        let stated = out.assumptions.expect("the document's assumptions");
+        assert!(stated.iter().any(|a| a.line().contains(chose)));
+    }
+}
+
+/// One rule for what an answer settles, in every prompt that shows the answers, and nothing that
+/// says otherwise (#1237 review, finding 8).
+#[test]
+fn every_prompt_says_the_same_about_an_answered_question() {
+    let inp = at_write_own_words();
+    for stage in [policy::ASSESS, policy::ASK, policy::WRITE] {
+        let text = prompt(stage, None, &inp);
+        assert_eq!(text.matches(SETTLED_RULE).count(), 1, "{stage}: {text}");
+        assert!(!text.contains("in any wording"), "{stage}: {text}");
+    }
+    let asked = prompt(policy::ASK, None, &inp);
+    assert!(asked.contains(&format!("Open point: {PAST}")), "{asked}");
+    assert!(asked.contains("ask each of them"), "{asked}");
+    // The send-back asks for what the first prompt asked for.
+    let mut reply = own_words(&fixture()["second_write"]);
+    reply["assumptions"] = json!([]);
+    reply["openPoints"] = json!(inp.seeds);
+    let out = write(&inp, &reply);
+    assert_eq!(out.retry_code, Some("linked_open_points"));
+    let note = out.retry_note.unwrap();
+    assert!(
+        note.contains("Take each of them out of openPoints"),
+        "{note}"
+    );
+}
+
+/// Points left to Tamma that its document neither decides nor lists are not lost.
+#[test]
+fn a_point_left_to_tamma_with_no_decision_is_open() {
+    let mut inp = at_write();
+    inp.assumption_reason = Some(LEFT_TO_TAMMA.into());
+    inp.seeds = vec!["Point A?".into(), "Point B?".into(), "Point C?".into()];
+    let mut reply = fixture()["second_write"].clone();
+    reply["openPoints"] = json!([]);
+    reply["assumptions"] = json!([
+        {"about": "Point A?", "chose": "Yes", "keeps_existing": true, "why": "As today"},
+        "Point B: no",
+    ]);
+    let doc = write(&inp, &reply).document.expect("a document");
+    assert_eq!(open_points(&doc), ["Point C?"], "{doc}");
+    assert!(doc.contains("Point A?: Yes"), "{doc}");
+}
+
+/// Which rounds Tamma answered itself: ones with its answers and nothing of the person's.
+#[test]
+fn a_round_is_tammas_own_only_without_a_word_of_the_persons() {
+    let round = |n: u32, by: Option<&str>, busy: bool| AnswerRound {
+        round: n,
+        note: Some("x".into()),
+        by: by.map(str::to_owned),
+        busy,
+        ..AnswerRound::default()
+    };
+    let (tamma, person) = (Some(crate::orc::asks::BY), Some(crate::orc::asks::PERSON));
+    for (rounds, own) in [
+        (vec![], false),
+        (vec![round(1, person, false)], false),
+        (vec![round(1, None, false)], false),
+        (vec![round(1, tamma, false)], true),
+        (vec![round(1, person, false), round(1, tamma, false)], false),
+        (vec![round(1, tamma, false), round(1, person, true)], true),
+        (vec![round(1, person, false), round(2, tamma, false)], true),
+    ] {
+        assert_eq!(answered_a_round_itself(&rounds), own, "{rounds:?}");
     }
 }
 
@@ -330,6 +433,64 @@ fn a_repeated_point_is_asked_in_its_own_words() {
     assert_eq!(texts(&inp), ["Do past meetings move as well?"]);
     inp.asked_points = vec![PAST.into()];
     assert_eq!(texts(&inp), [PAST]);
+}
+
+/// A step that says something needs the person while a point repeats: both are asked, once each
+/// (#1237 review, finding 4).
+#[test]
+fn what_needs_the_person_is_asked_beside_a_repeated_point() {
+    let mut inp = answered();
+    inp.seeds = vec![PAST.into()];
+    inp.asked_points = vec![PAST.into()];
+    for (stop, asked) in [
+        ("Who pays for it?", vec!["Who pays for it?", PAST]),
+        (PAST, vec![PAST]),
+    ] {
+        let reply = json!({"needsPerson": stop});
+        let out = read_reply(policy::ASK, &inp, Ok(reply.to_string()));
+        let texts: Vec<&str> = out
+            .local_questions
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect();
+        assert_eq!(texts, asked);
+        assert_eq!(out.receipt.questions.len(), asked.len());
+    }
+}
+
+/// A point longer than what is sent is asked whole here, so its answer settles it (#1237 review,
+/// finding 5). What leaves the computer stays within its limit.
+#[test]
+fn a_long_point_is_settled_by_its_answer() {
+    for length in [499, 501, 700, 1000, 1400] {
+        let point: String = format!("Decide {}", "how long bookings move ".repeat(80))
+            .chars()
+            .take(length)
+            .collect();
+        let assessment = json!({"score": 0.6, "rationale": "Open.", "ambiguities": [
+            {"description": point, "severity": "medium", "recommendation": point}]});
+        let mut inp = answered();
+        let assess =
+            |inp: &StageInputs| read_reply(policy::ASSESS, inp, Ok(assessment.to_string()));
+        inp.seeds = assess(&inp).seeds.unwrap();
+        inp.asked_points = inp.seeds.clone();
+        let reply = json!({"phase": "questions", "questions": ["In short: how long?"]});
+        let out = read_reply(policy::ASK, &inp, Ok(reply.to_string()));
+        assert!(out.receipt.questions[0].text.chars().count() <= MAX_QUESTION_CHARS);
+        inp.answers.push(AnswerRound {
+            round: 2,
+            answers: vec![Answer {
+                question_id: out.local_questions[0].id.clone(),
+                answer: "An hour".into(),
+            }],
+            by: Some(crate::orc::asks::PERSON.into()),
+            ..AnswerRound::default()
+        });
+        inp.asked.extend(out.local_questions);
+        inp.round = 2;
+        assert_eq!(assess(&inp).receipt.new_questions, Some(false), "{length}");
+        assert!(covers(&inp, &inp.seeds[0], "r2q1"), "{length}");
+    }
 }
 
 /// A question the person left blank is not asked in another round in the same words, but nothing

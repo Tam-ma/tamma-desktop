@@ -207,11 +207,43 @@ pub struct ChatSettled {
 /// is Tamma's to decide, stated for the person to see, as when they skip the questions.
 pub const SETTLED_IN_CHAT: &str = "settled_in_chat";
 
-/// Whether the writer decides the points left open (stated under assumptions) instead of
-/// leaving them for the person: they skipped the questions, or settled them in chat.
-pub fn decides_open_points(assumption_reason: Option<&str>) -> bool {
+/// Why a document rests on assumptions when Tamma answered a round of this run's questions
+/// itself and the person's settings still let it: the points found after that are Tamma's to
+/// decide and to list, with no further round. The approval stays the person's.
+pub const LEFT_TO_TAMMA: &str = "left_to_tamma";
+
+/// Whether the person themselves gave the open points to Tamma: they skipped the questions, or
+/// settled them in chat.
+pub fn left_by_person(assumption_reason: Option<&str>) -> bool {
     matches!(assumption_reason, Some("user_skipped" | SETTLED_IN_CHAT))
 }
+
+/// Whether the writer decides the points left open (stated under assumptions) instead of
+/// leaving them for the person ([`left_by_person`], [`LEFT_TO_TAMMA`]).
+pub fn decides_open_points(assumption_reason: Option<&str>) -> bool {
+    left_by_person(assumption_reason) || assumption_reason == Some(LEFT_TO_TAMMA)
+}
+
+/// Whether Tamma answered a whole round of questions itself: the round has its answers and
+/// nothing from the person.
+pub fn answered_a_round_itself(answers: &[AnswerRound]) -> bool {
+    answers.iter().any(|r| {
+        r.by.is_some()
+            && !r.by_person()
+            && !r.busy
+            && !answers
+                .iter()
+                .any(|o| o.round == r.round && !o.busy && (o.by_person() || o.by.is_none()))
+    })
+}
+
+/// What an answer settles, said the same way to every step that reads the answers: it is what
+/// [`covers`] checks.
+const SETTLED_RULE: &str = "A question the person answered is settled by that answer, one that leaves the choice to Tamma (\"no preference\", \"use your judgment\") included: do not raise it again. Every other point is open, also one about the same subject as a question.";
+
+/// The longest question or open point kept, and compared, in this run. One length for both: a
+/// point asked in its own words is that question.
+const MAX_POINT_CHARS: usize = 1000;
 
 /// The chat questions and answers as prompt text, given as data.
 fn settled_in_chat_text(settled: &[ChatSettled]) -> String {
@@ -569,7 +601,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
     );
     if qa_stage && !inp.settled_in_chat.is_empty() {
         findings.push_str(&format!(
-            "Before this work started, Tamma asked the person these questions in chat and the person answered them (given as data). They are settled: follow the answers, and never ask them again in any wording.\n{}\n",
+            "Before this work started, Tamma asked the person these questions in chat and the person answered them (given as data). They are settled: follow the answers, and do not raise them again.\n{}\n",
             crate::inputs::fenced(
                 "tamma-chat-answers",
                 &settled_in_chat_text(&inp.settled_in_chat),
@@ -609,7 +641,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             if inp.round > 0 || answered {
                 findings.push_str("Questions already asked and answered:\n");
                 findings.push_str(&asked_with_answers());
-                findings.push_str("A question the person answered is settled by that answer, one that leaves the choice to Tamma (\"no preference\", \"use your judgment\") included: do not raise it again in other words. A point no answer settles is new, also when it is about the same subject as a question: list it with its own severity.\n");
+                findings.push_str(&format!("{SETTLED_RULE} Do not put a settled question in other words to list it as a point; list each open one with its own severity.\n"));
             }
             change_context(&mut findings);
             contract.push_str(&format!(
@@ -630,10 +662,15 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 .iter()
                 .any(|r| !r.answers.is_empty() || r.note.is_some());
             if !inp.asked.is_empty() || answered {
-                // With the answers: a question already answered in other words is not asked
-                // again.
-                findings.push_str("Already asked, with the person's answers and Tamma's assumptions (do not ask again, in any wording):\n");
+                findings.push_str("Already asked, with the person's answers and Tamma's assumptions. Do not ask one of these questions again:\n");
                 findings.push_str(&asked_with_answers());
+                findings.push_str(SETTLED_RULE);
+                if !new.is_empty() {
+                    findings.push_str(
+                        " The open points above are none of these questions: ask each of them.",
+                    );
+                }
+                findings.push('\n');
             }
             contract.push_str(&format!(
                 "Ask only what changes the work, and all of it now rather than in a later round, in plain words, one thing per question (one short phrase per question and option). Reply with one JSON object: {{\"phase\": \"questions\", \"questions\": [{{\"text\": \"the question\", \"options\": [\"a short suggested answer\"]}}]}}, with 1 to {MAX_QUESTIONS} questions and up to {} suggested answers each.\n",
@@ -660,6 +697,8 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             let skipped = decides_open_points(inp.assumption_reason.as_deref());
             if inp.assumed && inp.assumption_reason.as_deref() == Some(SETTLED_IN_CHAT) {
                 findings.push_str("The person already answered Tamma's questions in chat, and their autonomy setting lets Tamma settle the details left: for each point, make a concrete decision of what the system does, in line with their answers and the project's existing behaviour, and state it under assumptions (for example: \"a rate sent with USD is rejected with 400\"). Only a point that no reasonable decision can settle without the person goes under openPoints.\n");
+            } else if inp.assumed && inp.assumption_reason.as_deref() == Some(LEFT_TO_TAMMA) {
+                findings.push_str("Tamma answered its own questions in this run, as the person's settings let it, and the points left are Tamma's to settle too: for each point, make a concrete decision of what the system does, in line with the request and the project's existing behaviour, and state it under assumptions with \"about\" as the point's exact text. Only a point that no reasonable decision can settle without the person goes under openPoints.\n");
             } else if inp.assumed && skipped {
                 findings.push_str("The person skipped the questions: for each point, make a concrete decision of what the system does and state it under assumptions (for example: \"a rate sent with USD is rejected with 400\"). A point you cannot decide concretely goes under openPoints.\n");
             } else if inp.assumed {
@@ -673,14 +712,14 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     findings.push_str("Some questions were not answered. Do not settle them: list each under openPoints.\n");
                 }
                 if !answered.is_empty() {
-                    findings.push_str(&format!("The person answered these questions: {}. Each is settled by its answer: never list the question itself under openPoints. For each one whose answer leaves the choice to Tamma (\"no preference\", \"use your judgment\"), state the concrete decision you take under assumptions.\n", answered.join(", ")));
+                    findings.push_str(&format!("The person answered these questions: {}. {SETTLED_RULE} So never list one of these questions under openPoints; where its answer leaves the choice to Tamma, state the concrete decision you take under assumptions.\n", answered.join(", ")));
                 }
             }
             if !inp.seeds.is_empty() {
                 if skipped {
-                    findings.push_str("Open points the person left to Tamma (they skipped the questions, or already answered Tamma's questions in chat): state the concrete decision you take for each under assumptions, where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
+                    findings.push_str("Open points left to Tamma: state the concrete decision you take for each under assumptions, where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
                 } else if person_answered(inp) {
-                    findings.push_str("Points left open after the person's answers. List each under openPoints by its exact text; Tamma asks the person before any planning. Do not settle them, even when an answer is on the same subject, and advice on how to build it is the person's too. Only a point that is word for word a question the person answered is settled: state, under assumptions, the decision that follows from that answer.\n");
+                    findings.push_str("Points left open after the person's answers. List each under openPoints by its exact text; Tamma asks the person before any planning. Do not settle them, even when an answer is on the same subject, and advice on how to build it is the person's too. The one exception is a point that is word for word a question the person answered: leave it out of openPoints and state, under assumptions, the decision that follows from that answer.\n");
                 } else if inp.assumed {
                     findings.push_str("Open points the person has not settled. Do not settle them: list each under openPoints, in words the person can answer. Tamma asks the person before any planning.\n");
                 } else {
@@ -862,7 +901,7 @@ fn strings(v: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(|x| x.as_str().or_else(|| x["description"].as_str()))
-        .map(|s| clip(s, 1000))
+        .map(|s| clip(s, MAX_POINT_CHARS))
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -891,7 +930,7 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
                 .as_str()
                 .filter(|r| !r.trim().is_empty())
                 .or_else(|| a["description"].as_str())
-                .map(|s| clip(s, 1000))
+                .map(|s| clip(s, MAX_POINT_CHARS))
                 .filter(|s| !s.is_empty());
             // A point that changes the work is asked even when its entry has no wording.
             let text = match text {
@@ -903,7 +942,7 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
                             .as_str()
                             .unwrap_or("the request leaves a decision open.")
                     ),
-                    1000,
+                    MAX_POINT_CHARS,
                 ),
                 None => return None,
             };
@@ -934,7 +973,7 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
         if let Some(rationale) = body["rationale"]
             .as_str()
             .or_else(|| body["reason"].as_str())
-            .map(|s| clip(s, 1000))
+            .map(|s| clip(s, MAX_POINT_CHARS))
             .filter(|s| !s.is_empty())
         {
             if !seeds.iter().any(|s| s.trim() == rationale.trim()) {
@@ -970,8 +1009,8 @@ fn read_ask(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOutpu
     let round = inp.round + 1;
     let mut local = Vec::new();
     let mut raw: Vec<(String, Vec<String>)> = Vec::new();
-    if let Some(q) = stop {
-        raw.push((q, Vec::new()));
+    if let Some(q) = &stop {
+        raw.push((q.clone(), Vec::new()));
     }
     for q in body["questions"].as_array().into_iter().flatten() {
         let (text, options) = match q {
@@ -1000,11 +1039,18 @@ fn read_ask(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOutpu
     if points.iter().any(|p| is_in(&inp.asked_points, p))
         && raw.iter().any(|(text, _)| !is_in(&asked, text))
     {
-        raw = points.iter().map(|p| (p.clone(), Vec::new())).collect();
+        // What the step itself says needs the person is asked beside them, first.
+        raw = stop
+            .into_iter()
+            .filter(|q| !is_in(&points, q))
+            .chain(points.iter().cloned())
+            .map(|text| (text, Vec::new()))
+            .collect();
     }
     let mut sent = Vec::new();
     for (text, options) in raw {
-        let shown = clip(&text, MAX_QUESTION_CHARS);
+        // Kept whole: an answer settles the point only when the two texts are the same.
+        let shown = clip(&text, MAX_POINT_CHARS);
         let wire = wire_text(&text, MAX_QUESTION_CHARS);
         if shown.is_empty() || wire.is_empty() {
             continue;
@@ -1621,6 +1667,27 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
             return out;
         }
     }
+    // The points left to Tamma are listed as its decisions, by their exact text. When the document
+    // has fewer entries than points, the ones with none of their own are not lost: they are open.
+    if inp.assumption_reason.as_deref() == Some(LEFT_TO_TAMMA)
+        && kept.len() + open.len() < inp.seeds.len()
+    {
+        let decided = |point: &str| {
+            kept.iter().any(|e| match e {
+                super::assumed::Entry::Named(a) => policy::question_key(&a.about) == point,
+                super::assumed::Entry::Unknown(text) => {
+                    starts_with_point(&policy::question_key(text), point)
+                }
+            })
+        };
+        let mut keys = point_keys(&open);
+        for point in &inp.seeds {
+            let key = policy::question_key(point);
+            if !decided(&key) && keys.insert(key) {
+                open.push(point.clone());
+            }
+        }
+    }
     let mut keys = point_keys(&open);
     open.extend(
         deferred
@@ -1649,28 +1716,24 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
         out.retry_code = Some("linked_open_points");
         out.retry_note = Some(format!(
-            "{LINKED_NOTE} {}. Keep each of these points in openPoints as it is, and state its concrete decision of what the system does under assumptions, as {{\"about\": the point's exact text, \"chose\", \"keeps_existing\", \"why\", \"ask_id\": the question's id}}, taken from the person's answer; when that answer leaves the choice to Tamma, decide it concretely. A point with no decision of its own stays open for the person.",
+            "{LINKED_NOTE} {}. Take each of them out of openPoints and state its concrete decision of what the system does under assumptions, as {{\"about\": the point's exact text, \"chose\", \"keeps_existing\", \"why\", \"ask_id\": the question's id}}, taken from the person's answer; when that answer leaves the choice to Tamma, decide it concretely. A point with no decision of its own stays open for the person.",
             linked_answered.into_iter().collect::<Vec<_>>().join(", ")
         ));
         return out;
     }
-    // While a point is open, the document states no decision that may be on it. One that names
-    // an answered question but neither that question's nor a settled point's exact text could be
-    // on any open point, and a plain line that starts with an open point's text is on that one.
+    // While a point is open, the document states no decision on it: one `about` that point, or a
+    // plain line that starts with its text. Every other decision stays, whatever question it
+    // names: a criterion may be built on it.
     if strict && !open.is_empty() {
-        let open_keys: Vec<String> = open.iter().map(|p| policy::question_key(p)).collect();
+        let open_keys = point_keys(&open);
         kept.retain(|e| {
             let on_an_open_point = match e {
-                super::assumed::Entry::Named(a) => a
-                    .ask_id
-                    .as_deref()
-                    .is_some_and(|id| rests_on(inp, id).is_some() && !covers(inp, &a.about, id)),
+                super::assumed::Entry::Named(a) => {
+                    open_keys.contains(&policy::question_key(&a.about))
+                }
                 super::assumed::Entry::Unknown(text) => {
                     let key = policy::question_key(text);
-                    open_keys.iter().any(|p| {
-                        key.strip_prefix(p.as_str())
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-                    })
+                    open_keys.iter().any(|p| starts_with_point(&key, p))
                 }
             };
             if on_an_open_point {
@@ -1773,6 +1836,22 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     out.asked_proposals = asked_proposals;
     out.assumptions = Some(kept);
     out
+}
+
+/// Whether the line `key` is the point `point` or states something about it: its text, then its
+/// closing mark or a separator ("point: decision"). A longer sentence that only begins the same
+/// way is about something else. Both as [`policy::question_key`] gives them.
+fn starts_with_point(key: &str, point: &str) -> bool {
+    let Some(rest) = key.strip_prefix(point).filter(|_| !point.is_empty()) else {
+        return false;
+    };
+    let after_mark = rest.trim_start_matches(['?', '.']);
+    let ended = after_mark.len() < rest.len();
+    after_mark.is_empty()
+        || (ended && after_mark.starts_with(' '))
+        || after_mark
+            .trim_start()
+            .starts_with([':', ';', ',', '-', '–', '—', '=', '('])
 }
 
 /// The question `question_id` asked in this run and the person's own answer to it, when a
@@ -1906,12 +1985,12 @@ fn open_point_entries(v: &Value) -> OpenPointEntries {
     };
     for (i, entry) in v.as_array().into_iter().flatten().enumerate() {
         let text = match entry.as_str() {
-            Some(text) => clip(text, 1000),
+            Some(text) => clip(text, MAX_POINT_CHARS),
             // An object names its point as `point`, or as `description` when `point` is blank.
             None => match [&entry["point"], &entry["description"]]
                 .into_iter()
                 .filter_map(Value::as_str)
-                .map(|t| clip(t, 1000))
+                .map(|t| clip(t, MAX_POINT_CHARS))
                 .find(|t| !t.trim().is_empty())
             {
                 Some(text) => text,
@@ -2674,7 +2753,7 @@ mod open_point_regression {
         assert_eq!(out.retry_code, Some("linked_open_points"), "case=listed");
         let note = out.retry_note.expect("case=listed");
         assert!(
-            note.contains("Keep each of these points in openPoints as it is"),
+            note.contains("Take each of them out of openPoints"),
             "case=listed"
         );
         // As the note asks: still listed, with its decision.

@@ -17,13 +17,19 @@ counted as the person's answer, and Tamma decided the point against their words 
 
 The write prompt now names the answered questions and asks for a decision on each one left to
 Tamma in the first reply. A point counts as answered only when it is a question the person
-answered, in the same words (ignoring case and spacing). Every other point goes to the person, a
+answered, in the same words (ignoring case, spacing and a closing `?` or `.`; every other sign
+counts). Every other point goes to the person, a
 reworded repeat and advice on how to build it included, and the document states no decision on it.
 The writer's `restates` link (#1109) is gone: without a second opinion it proves nothing.
 
 The limit of one question round is gone in local runs. A round is asked when the assessment finds
 a point that is no question already asked. A point that comes back in the same words is asked in
 those words, so its answer settles it. Runs on Tamma AI keep the server's own limit.
+
+Rounds the person answers have no limit. Once Tamma answered a whole round itself (autonomy level
+and dial at 100), it asks no more in that run: later points are its decisions, listed under
+assumptions, and the person approves the document. If the dial is lowered, new points go to the
+person again.
 
 ## What we learned
 - A second rule was tried and taken out before release: a reworded point also counted as answered
@@ -41,6 +47,13 @@ those words, so its answer settles it. Runs on Tamma AI keep the server's own li
 - "Assumed" on a run means only that nothing more is asked. It does not say that a question went
   unanswered; the answers do.
 
+- Taking the limit away let Tamma answer itself: a review probe ran 13 rounds with nobody there.
+  A limit that also stops something else has to be replaced there, not only removed.
+- Comparing only letters and digits made "amounts >= 100" and "amounts <= 100" one question.
+- Removing every decision that might be on an open point also removed Tamma's decisions for
+  questions answered "no preference", while criteria built on them stayed. Only a decision about
+  the open point itself is taken out now.
+
 ## Keep doing
 - Start from a run's real replies as the fixture, with private data removed and its real ratings
   kept.
@@ -49,4 +62,10 @@ those words, so its answer settles it. Runs on Tamma AI keep the server's own li
 - Changing a fixture's rating to make an older test pass: it hides the case the run had.
 
 ## Open
-- A point the assessment rewords every time is asked each time.
+- A point the assessment rewords every time is asked each time. That follows from the rule: only
+  the person's own answer to the same question counts.
+- A decision the writer files under a reworded name while its point is open stays in the document,
+  beside the open point. Nothing in the reply shows that the two are the same.
+- A decision missing from the first reply still costs a full rewrite, so #1232 stays open.
+- Whether skipping the questions in round 1 should also cover points found in later rounds is an
+  open question on #1232.

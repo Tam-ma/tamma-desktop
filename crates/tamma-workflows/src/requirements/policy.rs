@@ -477,23 +477,16 @@ impl State {
     }
 }
 
-/// Letters and digits (any script), lower-cased, single spaces: two wordings of one question
-/// that differ only in case and punctuation match.
+/// What makes two questions or open points the same one: their text, ignoring case, spacing and
+/// a closing `?` or `.`. Every other sign counts ("amounts >= 100" is not "amounts <= 100"). The
+/// one test for it, wherever a text is compared with a question or a point.
 pub fn question_key(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut gap = false;
-    for c in text.chars().flat_map(char::to_lowercase) {
-        if c.is_alphanumeric() {
-            if gap && !out.is_empty() {
-                out.push(' ');
-            }
-            gap = false;
-            out.push(c);
-        } else {
-            gap = true;
-        }
-    }
-    out
+    text.trim()
+        .trim_end_matches(['?', '.'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// A short label for the stage, for the thread's status line.
@@ -642,13 +635,19 @@ mod tests {
     }
 
     #[test]
-    fn question_keys_ignore_case_and_punctuation() {
-        assert_eq!(question_key("Which users, exactly?"), "which users exactly");
+    fn question_keys_ignore_only_case_spacing_and_the_closing_mark() {
         assert_eq!(
-            question_key("  which USERS exactly "),
-            "which users exactly"
+            question_key("  which USERS,\n exactly "),
+            question_key("Which users, exactly?")
         );
-        assert_eq!(question_key("أي المستخدمين؟"), "أي المستخدمين");
+        for (a, b) in [
+            ("Reject amounts >= 100", "Reject amounts <= 100"),
+            ("Is the fee 10%?", "Is the fee $10?"),
+            ("Support C++?", "Support C#?"),
+            ("Offset -1?", "Offset 1?"),
+        ] {
+            assert_ne!(question_key(a), question_key(b));
+        }
     }
 
     /// No number of rounds ends the questions (#1232): a new one is asked in round 3 and in

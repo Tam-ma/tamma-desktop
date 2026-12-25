@@ -712,6 +712,12 @@ enum ApprovalBlock {
     NoActionKey,
 }
 
+/// Whether the person's settings let Tamma answer a requirements question itself now.
+fn may_resolve_ambiguity(conn: &Connection) -> Result<bool> {
+    let d = crate::policy::decide(conn, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
+    Ok(!d.always_escalate && d.decision == crate::governance::Decision::Automated)
+}
+
 /// Whether the document rests on assumptions (from local state, Brain's wait flag, or the
 /// document text) or leaves points open that only the person can settle.
 fn approval_on_assumptions(
@@ -730,7 +736,7 @@ fn approval_on_assumptions(
             .document
             .as_deref()
             .is_some_and(stages::states_assumptions);
-    (assumes && !stages::decides_open_points(reason))
+    (assumes && !stages::left_by_person(reason))
         || data
             .document
             .as_deref()
@@ -1748,6 +1754,15 @@ impl Workflows {
         } else {
             None
         };
+        // Points are left to Tamma only while the person's settings let it settle them: with the
+        // dial lowered since the assessment, the writer leaves them open for the person.
+        let mut assumption_reason = data.assumption_reason.clone();
+        if row.stage == WRITE
+            && assumption_reason.as_deref() == Some(stages::LEFT_TO_TAMMA)
+            && !self.read(may_resolve_ambiguity)?
+        {
+            assumption_reason = Some("no_new_questions".into());
+        }
         let inp = StageInputs {
             issue_id: work.as_ref().map(|w| w.issue_id.clone()),
             request: data.request.clone(),
@@ -1760,7 +1775,7 @@ impl Workflows {
             change_by: data.change_by.clone(),
             is_change: row.stage == INCORPORATE && data.change_request.is_some(),
             assumed: row.assumed,
-            assumption_reason: data.assumption_reason.clone(),
+            assumption_reason,
             cause_unknown: row.cause_unknown,
             round: row.round,
             is_bug: data.is_bug,
@@ -1995,6 +2010,34 @@ impl Workflows {
                     "You already answered Tamma's questions in chat, so Tamma does not ask more: it states its decisions on the details left as assumptions in the requirements.",
                     &self.now(),
                 )?;
+            }
+            // Once Tamma answered a round itself, and while the person's settings still let it,
+            // it asks no more: it would only answer itself again, round after round. What the
+            // assessment still finds is Tamma's to decide and to list. A request only a person
+            // can settle is written with its points open for them. (Tamma AI ends its own
+            // rounds.)
+            if row.stage == ASSESS
+                && r.engine == "local"
+                && matches!(receipt.verdict, Some(Verdict::Clarify | Verdict::Escalate))
+                && stages::answered_a_round_itself(&inp.answers)
+                && may_resolve_ambiguity(tx)?
+            {
+                r.assumed = true;
+                if receipt.verdict == Some(Verdict::Clarify) {
+                    receipt.verdict = Some(Verdict::Proceed);
+                    if d.assumption_reason.as_deref() != Some(stages::LEFT_TO_TAMMA) {
+                        thread_note(
+                            tx,
+                            &r,
+                            "Tamma answered its own questions, as your settings allow, so it does not ask more: it decides the details left and lists them as assumptions in the requirements.",
+                            &self.now(),
+                        )?;
+                    }
+                    d.assumption_reason = Some(stages::LEFT_TO_TAMMA.into());
+                } else {
+                    receipt.new_questions = Some(false);
+                    d.assumption_reason = Some("needs_person".into());
+                }
             }
             if let Some(c) = &out.clarified {
                 d.clarified = Some(c.clone());

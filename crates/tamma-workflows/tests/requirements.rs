@@ -35,6 +35,8 @@ struct Model {
     scratch_live: Mutex<Vec<bool>>,
     /// Runs once, inside the next `write` turn (while the writer works).
     on_write: Hook,
+    /// Runs once, inside the next `assess` turn.
+    on_assess: Hook,
 }
 
 /// A one-shot callback a test runs at a chosen moment.
@@ -124,6 +126,9 @@ impl RequirementsModel for Model {
         );
         if turn.stage == "write" {
             self.on_write.run();
+        }
+        if turn.stage == "assess" {
+            self.on_assess.run();
         }
         let reply = self
             .replies
@@ -1492,7 +1497,7 @@ fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
             assert!(
                 model
                     .last_prompt("write")
-                    .contains("Keep each of these points in openPoints as it is"),
+                    .contains("Take each of them out of openPoints"),
                 "case={case}"
             );
         }
@@ -11630,5 +11635,191 @@ fn a_reply_to_the_one_question_a_round_shows_settles_it_beside_a_dropped_repeat(
             .contains("The person's reply to round 2: en-GB"),
         "{}",
         model.last_prompt("incorporate")
+    );
+}
+
+/// The Orchestrator answers the round it holds, as Tamma's own assumptions.
+fn tamma_answers_the_round(h: &Harness, wf: &Workflows, work: &str) {
+    let (wake, body) = ask_wakes(h).pop().unwrap();
+    let assumptions: Vec<Value> = body["ask"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| {
+            json!({"about": q["text"], "chose": "As today", "keeps_existing": true,
+                "why": "The page does so today", "ask_id": q["id"]})
+        })
+        .collect();
+    tamma_says(
+        h,
+        "Answering.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "assumptions": assumptions}),
+        }],
+    );
+    tamma_says(h, "Answered.", vec![]);
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+}
+
+/// A run whose every assessment finds a new point, with Tamma allowed to answer the questions
+/// itself, after its first round was answered that way. `then` runs inside the second
+/// assessment.
+fn after_tammas_own_round(
+    h: &Harness,
+    model: &Arc<Model>,
+    second: Value,
+    write: Value,
+    then: impl FnOnce(Arc<Workflows>) + Send + 'static,
+) -> (Arc<Workflows>, String, String) {
+    let wf = Arc::new(open(h, model, None, 0));
+    wf.set_waker(Arc::new(|_: String, _: String| {}));
+    set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
+    let ask = |n: usize| json!({"phase": "questions", "questions": [format!("Point {n}?")]});
+    model.push("assess", assessed(&[("Point 1?", "medium")]));
+    model.push("assess", second);
+    model.push("ask", ask(1));
+    for n in 3..20 {
+        let point = format!("Point {n}?");
+        model.push("assess", assessed(&[(point.as_str(), "medium")]));
+        model.push("ask", ask(n - 1));
+    }
+    model.push("write", write);
+    let (work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let weak = Arc::downgrade(&wf);
+    model.on_assess.set(move || then(weak.upgrade().unwrap()));
+    tamma_answers_the_round(h, &wf, &work);
+    (wf, work, run)
+}
+
+fn asks_every_item(assumptions: Value, open: Value) -> Value {
+    let asks: Vec<String> = (1..=20).map(|i| format!("ASK-{i}")).collect();
+    json!({"issueId": "local", "summary": "Invoice export.",
+        "criteria": [{"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": asks}],
+        "outOfScope": [], "openPoints": open, "assumptions": assumptions})
+}
+
+/// Tamma answered a round itself: it does not ask itself again, whatever each assessment finds.
+/// The later point is its decision, listed as such, and the person still approves (#1237
+/// review, finding 1: 13 rounds before).
+#[test]
+fn after_a_round_tamma_answered_itself_the_later_points_are_its_decisions() {
+    let h = Harness::new();
+    let model = Model::new();
+    let decision = json!([{"about": "Point 2?", "chose": "Exports leave out archived invoices",
+        "keeps_existing": true, "why": "As the page does"}]);
+    let (wf, _, run) = after_tammas_own_round(
+        &h,
+        &model,
+        assessed(&[("Point 2?", "medium")]),
+        asks_every_item(decision, json!([])),
+        |_| {},
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["round"], 1, "{r}");
+    assert_eq!(r["assumption_reason"], "left_to_tamma", "{r}");
+    assert_eq!(model.stages().iter().filter(|s| *s == "ask").count(), 1);
+    let prompt = model.last_prompt("write");
+    assert!(
+        prompt.contains("the points left are Tamma's to settle too"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Open point: Point 2?"), "{prompt}");
+    for never in ["The person skipped the questions", "Do not settle them"] {
+        assert!(!prompt.contains(never), "{never}: {prompt}");
+    }
+    let doc = r["document"].as_str().unwrap();
+    assert!(
+        doc.contains("Point 2?: Exports leave out archived invoices"),
+        "{doc}"
+    );
+    assert!(!doc.contains("## Open points"), "{doc}");
+    assert_eq!(r["waiting_for_you"], true, "the person approves: {r}");
+}
+
+/// Only a person can settle it: no further round, and the point stays open for them.
+#[test]
+fn after_a_round_tamma_answered_itself_a_point_only_a_person_can_settle_stays_open() {
+    let h = Harness::new();
+    let model = Model::new();
+    let mut second = assessed(&[("Point 2?", "medium")]);
+    second["escalate"] = json!(true);
+    let (wf, _, run) = after_tammas_own_round(
+        &h,
+        &model,
+        second,
+        asks_every_item(json!([]), json!(["Point 2?", "Details are open."])),
+        |_| {},
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["round"], 1, "{r}");
+    assert_eq!(r["assumption_reason"], "needs_person", "{r}");
+    assert!(
+        r["document"].as_str().unwrap().contains("- Point 2?"),
+        "{r}"
+    );
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+}
+
+/// The dial is lowered while Tamma works: the new points are the person's, round after round.
+#[test]
+fn with_the_dial_lowered_the_points_after_tammas_own_round_go_to_the_person() {
+    let h = Harness::new();
+    let model = Model::new();
+    let (wf, _, run) = after_tammas_own_round(
+        &h,
+        &model,
+        assessed(&[("Point 2?", "medium")]),
+        asks_every_item(json!([]), json!([])),
+        |wf| set_dial(&wf, 50),
+    );
+    for round in 2..=5 {
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "{r}");
+        assert_eq!(r["round"], round, "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        assert_eq!(
+            r["wait"]["questions"][0]["text"],
+            format!("Point {round}?"),
+            "{r}"
+        );
+        answer_all(&wf, &run, "As today");
+    }
+}
+
+/// The dial is lowered while the document is written: what is written after that leaves the
+/// points open for the person.
+#[test]
+fn with_the_dial_lowered_before_the_document_is_written_its_points_are_the_persons() {
+    let h = Harness::new();
+    let model = Model::new();
+    model.push("write", json!({"issueId": "local", "criteria": []}));
+    let hook = model.clone();
+    let (wf, _, run) = after_tammas_own_round(
+        &h,
+        &model,
+        assessed(&[("Point 2?", "medium")]),
+        asks_every_item(json!([]), json!(["Point 2?"])),
+        move |wf| {
+            let weak = Arc::downgrade(&wf);
+            hook.on_write
+                .set(move || set_dial(&weak.upgrade().unwrap(), 50));
+        },
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(model.stages().iter().filter(|s| *s == "write").count(), 2);
+    let prompt = model.last_prompt("write");
+    assert!(prompt.contains("Do not settle them"), "{prompt}");
+    assert!(!prompt.contains("Tamma's to settle too"), "{prompt}");
+    assert!(
+        r["document"].as_str().unwrap().contains("- Point 2?"),
+        "{r}"
     );
 }
