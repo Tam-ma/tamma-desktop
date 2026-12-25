@@ -25,7 +25,7 @@ pub mod antigravity_login;
 pub mod antigravity_skills;
 pub mod claude;
 pub mod codex;
-mod codex_refuse;
+pub(crate) mod codex_refuse;
 pub mod extra_harnesses;
 pub mod harness;
 pub mod http_api;

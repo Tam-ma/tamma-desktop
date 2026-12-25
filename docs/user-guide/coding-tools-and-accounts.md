@@ -17,7 +17,7 @@ In Tamma, calls are approved by Tamma. For now it does not start Codex when one 
 - a setting that approves tools by itself;
 - in the project's settings, anything that starts a program.
 
-The work goes to the next model for the role. With no other model, Tamma says which file it is: remove the entry, or use another tool. Rules that only forbid or ask are fine. Codex plugins are off in Tamma's turns.
+The work goes to the next model for the role, and the chat says which file it was and which model continues. With no other model, Tamma says which file it is: remove the entry, or use another tool. Rules that only forbid or ask are fine. Codex plugins are off in Tamma's turns.
 
 A full fix is coming: Codex will then run in Tamma without these entries, and you can keep them.
 

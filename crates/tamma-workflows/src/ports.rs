@@ -3231,6 +3231,13 @@ pub trait ChatModel: Send + Sync + Debug {
         self.reply(req)
     }
 
+    /// [`ChatModel::reply`] for a reply a person reads, with a sentence it opens with when a tool
+    /// was not started for its own files and another model answered. A reply the program reads
+    /// (a judge's) is asked for with the others, which never carry it.
+    fn reply_to_person(&self, req: &ChatRequest) -> Result<(ChatReply, Option<String>), PortError> {
+        self.reply(req).map(|reply| (reply, None))
+    }
+
     /// The turn `req` belongs to is over: drop what was kept for keys used only by it.
     fn forget_turn(&self, _req: &ChatRequest) {}
 
@@ -3325,6 +3332,10 @@ impl ChatModel for HubChat {
     }
 
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        self.reply_to_person(req).map(|(reply, _)| reply)
+    }
+
+    fn reply_to_person(&self, req: &ChatRequest) -> Result<(ChatReply, Option<String>), PortError> {
         self.reply_with_cancel(req, None)
             .map_err(|e| self.mark_stopping(e))
     }
@@ -3335,6 +3346,7 @@ impl ChatModel for HubChat {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ChatReply, PortError> {
         self.reply_with_cancel(req, Some(cancel))
+            .map(|(reply, _)| reply)
             .map_err(|e| self.mark_stopping(e))
     }
 }
@@ -3412,7 +3424,7 @@ impl HubChat {
         &self,
         req: &ChatRequest,
         external_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<ChatReply, PortError> {
+    ) -> Result<(ChatReply, Option<String>), PortError> {
         let mut spec = self.turn_spec(req);
         // Register a live-only cancel flag scoped to this invocation (never persisted after exit)
         // and keep `sub_thread_id = None` so judge/help/peer/completion turn metadata stays intact.
@@ -3483,8 +3495,10 @@ impl HubChat {
         // another one did: the reply opens with that sentence, so it is read and kept with
         // the message.
         let mut text = text.join("\n").trim().to_owned();
+        let own_settings = tamma_providers::driver::ReasonCode::OwnToolSettings.as_str();
         let note = v["pin_fallback"]["note"]
             .as_str()
+            .filter(|_| v["pin_fallback"]["reason"] != own_settings)
             .or_else(|| v["quota_fallback"]["note"].as_str())
             .filter(|n| !n.is_empty());
         if let Some(note) = note {
@@ -3494,13 +3508,14 @@ impl HubChat {
                 format!("{note}\n\n{text}")
             };
         }
-        Ok(ChatReply {
+        let reply = ChatReply {
             models: TurnModels::read(&v),
             text,
             tool_calls,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
-        })
+        };
+        Ok((reply, v["own_settings_note"].as_str().map(str::to_owned)))
     }
 }
 

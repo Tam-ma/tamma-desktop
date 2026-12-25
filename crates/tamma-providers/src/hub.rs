@@ -924,7 +924,7 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
         "model_unavailable" => "cannot use that model",
-        "own_tool_settings" => "has rules, hooks or settings Tamma can't control yet",
+        "own_tool_settings" => "was not started",
         crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
             "couldn't confirm it was using its own sign-in"
         }
@@ -966,6 +966,45 @@ fn quota_fallback_note(inner: &Inner, fallback: &Value, now: i64) -> String {
         ),
         None => format!("{from} is out of usage; continuing on {to}."),
     }
+}
+
+/// "Tamma did not start Codex: your Codex hooks.json has a hook, …. Continuing on Claude (work)
+/// sonnet." Said on every turn another model took because a tool was not started for its own
+/// files ([`own_settings_refused`]); each reason once. `None` when that did not happen.
+fn own_settings_note(
+    inner: &Inner,
+    attempts: &[Value],
+    pin_note: Option<&str>,
+    to: &Selection,
+) -> Option<String> {
+    let mut reasons: Vec<&str> = Vec::new();
+    for a in attempts
+        .iter()
+        .filter(|a| a["error"]["code"] == crate::driver::ReasonCode::OwnToolSettings.as_str())
+    {
+        let why = crate::drivers::codex_refuse::reason_only(
+            a["error"]["message"].as_str().unwrap_or_default(),
+        );
+        if !why.is_empty() && !reasons.contains(&why) {
+            reasons.push(why);
+        }
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    let why = reasons.join(" ");
+    Some(match pin_note {
+        // It already says who answers.
+        Some(note) => format!("{note} {why}"),
+        None => {
+            let on = format!(
+                "{} {}",
+                account_note_label(inner, &to.instance_id),
+                to.model
+            );
+            format!("{why} Continuing on {}.", on.trim_end())
+        }
+    })
 }
 
 /// "Your chosen account is out of quota; switched to Codex (personal) gpt-5 instead." Written
@@ -9991,6 +10030,7 @@ impl ProviderHub {
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "completed"}));
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
+                        let mut own_pin_note = None;
                         if let Some(mut fallback) = pin_fallback.take() {
                             fallback["note"] = json!(pin_fallback_note(
                                 inner,
@@ -9998,10 +10038,25 @@ impl ProviderHub {
                                 &dispatch.selection.instance_id,
                                 &dispatch.selection.model
                             ));
+                            if fallback["reason"]
+                                == crate::driver::ReasonCode::OwnToolSettings.as_str()
+                            {
+                                own_pin_note = fallback["note"].as_str().map(str::to_owned);
+                            }
                             o.insert("pin_fallback".into(), fallback);
                         } else if let Some(mut fallback) = quota_fallback.take() {
+                            // The account it moved to may have been passed over too.
+                            fallback["to"] = json!(dispatch.selection.instance_id);
                             fallback["note"] = json!(quota_fallback_note(inner, &fallback, now));
                             o.insert("quota_fallback".into(), fallback);
+                        }
+                        if let Some(note) = own_settings_note(
+                            inner,
+                            &attempts,
+                            own_pin_note.as_deref(),
+                            &dispatch.selection,
+                        ) {
+                            o.insert("own_settings_note".into(), json!(note));
                         }
                     }
                     return Ok(v);
