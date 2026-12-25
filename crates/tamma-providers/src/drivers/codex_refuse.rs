@@ -6,15 +6,15 @@
 //! ([`ReasonCode::OwnToolSettings`]).
 //!
 //! A hook of the person or the project counts once Codex noted it as approved in the person's own
-//! settings (0.129 and later). Tamma never writes there.
+//! settings. Tamma never writes there.
+//!
+//! Only a Codex whose places for these files were read is started ([`check_version`]).
 //!
 //! Only reads; the message names the file and the kind of entry, for a setting its key, never other
 //! contents or a full path.
 
 use std::io::ErrorKind as IoKind;
 use std::path::{Path, PathBuf};
-
-use serde_json::Value;
 
 use crate::driver::{DriverContext, ErrorKind, ProviderError, ReasonCode};
 
@@ -27,14 +27,85 @@ fn refuse(message: String) -> ProviderError {
     ProviderError::new(ErrorKind::Unsupported, message).with_code(ReasonCode::OwnToolSettings)
 }
 
+/// The oldest and the newest Codex (major, minor) Tamma starts. Before one of them moves, read in
+/// that Codex, and in each release up to it, where it takes rules, hooks and settings from and
+/// which settings it has: `core/config.schema.json`, `config/src/loader`, `config/src/hook_config.rs`,
+/// `core/src/exec_policy.rs`, `execpolicy/src/parser.rs`, `hooks/src/engine/discovery.rs` and
+/// `agent-roles/src`. What is new there belongs in [`check`] first. The install commands in
+/// `cli_install.rs` name the newest one too.
+const OLDEST: (u64, u64) = (0, 150);
+const NEWEST: (u64, u64) = (0, 180);
+
+/// The first release of the newest version Tamma starts, for an install.
+pub(crate) fn newest_release() -> String {
+    format!("{}.{}.0", NEWEST.0, NEWEST.1)
+}
+
+/// Whether a release `major.minor` is newer than Tamma starts.
+pub(crate) fn is_newer(major: u64, minor: u64) -> bool {
+    (major, minor) > NEWEST
+}
+
 /// Where a message goes on to what the person can do.
 const WHAT_TO_DO: &str = " A full fix is coming.";
+const WAIT_FOR_UPDATE: &str = " A Tamma update will follow.";
+const UPDATE_CODEX: &str = " Update Codex to ";
+const LOOK_AT_VERSION: &str = " Check what `codex --version` shows";
 
-/// `message` up to [`WHAT_TO_DO`]: why the tool was not started, for a turn another model took.
+/// `message` without what the person can do: why the tool was not started, for a turn another
+/// model took.
 pub(crate) fn reason_only(message: &str) -> &str {
-    message
-        .split_once(WHAT_TO_DO)
+    [WHAT_TO_DO, WAIT_FOR_UPDATE, UPDATE_CODEX, LOOK_AT_VERSION]
+        .iter()
+        .find_map(|next| message.split_once(next))
         .map_or(message, |(why, _)| why)
+}
+
+/// `1.2.3` or `1.2.3-alpha.4` as major, minor, patch and whether it came before that release.
+fn version_parts(word: &str) -> Option<(u64, u64, u64, bool)> {
+    let (number, early) = match word.split_once('-') {
+        Some((number, tag)) => {
+            let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'.';
+            if tag.is_empty() || tag.len() > 32 || !tag.bytes().all(plain) {
+                return None;
+            }
+            (number, true)
+        }
+        None => (word, false),
+    };
+    let mut parts = number.split('.').map(|p| p.parse::<u64>().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??, early);
+    parts.next().is_none().then_some(version)
+}
+
+/// Refuses a Codex older or newer than Tamma knows, or one that doesn't say its version. `said`:
+/// its user agent (`name/1.2.3 (…)`) or what `--version` printed (`codex-cli 1.2.3`).
+pub(super) fn check_version(said: &str) -> Result<(), ProviderError> {
+    let range = format!(
+        "versions {}.{} to {}.{} work.",
+        OLDEST.0, OLDEST.1, NEWEST.0, NEWEST.1
+    );
+    let word = said
+        .split(['/', ' ', '\n', '\r'])
+        .nth(1)
+        .unwrap_or_default();
+    let Some((major, minor, patch, early)) = version_parts(word) else {
+        return Err(refuse(format!(
+            "Tamma did not start Codex: it can't tell its version; {range}{LOOK_AT_VERSION}, or use another tool."
+        )));
+    };
+    if is_newer(major, minor) {
+        return Err(refuse(format!(
+            "Tamma did not start Codex: this Codex ({word}) is newer than Tamma knows; {range}{WAIT_FOR_UPDATE} Until then, use another tool."
+        )));
+    }
+    if (major, minor) < OLDEST || ((major, minor) == OLDEST && patch == 0 && early) {
+        return Err(refuse(format!(
+            "Tamma did not start Codex: this Codex ({word}) is too old; {range}{UPDATE_CODEX}{}.{}, or use another tool.",
+            NEWEST.0, NEWEST.1
+        )));
+    }
+    Ok(())
 }
 
 fn found(whose: &str, file: &str, kind: &str) -> ProviderError {
@@ -213,21 +284,6 @@ impl Hooks {
     }
 }
 
-/// Whether the Codex that answered `initialize` with `agent` notes which hooks are approved: 0.129
-/// and later. `false` when it does not say which version it is.
-pub(super) fn asks_about_hooks(agent: &Value) -> bool {
-    // `name/1.2.3 (…)` or `name/1.2.3-alpha.4 (…)`.
-    let version = agent["userAgent"].as_str().and_then(|text| {
-        let word = text.split(['/', ' ']).nth(1)?;
-        let (number, early) = word
-            .split_once('-')
-            .map_or((word, false), |(number, _)| (number, true));
-        let mut parts = number.split('.').map(|p| p.parse::<u64>().ok());
-        Some(((parts.next()??, parts.next()??, parts.next()??), !early))
-    });
-    version.is_some_and(|v| v >= ((0, 129, 0), true))
-}
-
 fn real(path: &Path) -> PathBuf {
     tamma_core::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
@@ -394,7 +450,7 @@ fn in_main_checkout(folder: &Path, top: &Path) -> Option<PathBuf> {
 }
 
 /// Refuses a turn in `cwd` while one of Codex's files has such an entry. `unasked`: every hook
-/// counts ([`asks_about_hooks`]).
+/// counts, approved or not.
 pub(super) fn check(
     ctx: &DriverContext,
     machine: &Path,
@@ -788,21 +844,57 @@ mod tests {
     }
 
     #[test]
-    fn the_codex_version_is_read_from_its_user_agent() {
-        for (agent, asks) in [
-            ("tamma_desktop/0.129.0 (Mac OS 26.0; arm64) x", true),
-            ("tamma_desktop/0.180.0-alpha.2 (Linux)", true),
-            ("codex_cli_rs/1.0.0", true),
-            ("codex_cli_rs/0.128.9", false),
-            ("codex_cli_rs/0.129.0-alpha.3", false),
-            ("codex_cli_rs/0.129", false),
-            ("codex_cli_rs", false),
-            ("", false),
+    fn only_versions_tamma_knows_are_started() {
+        let refused = |said: &str| check_version(said).map_err(|e| e.message).err();
+        for version in [
+            "0.150.0",
+            "0.150.1",
+            "0.165.0",
+            "0.180.0",
+            "0.180.9",
+            "0.180.1-alpha.2",
         ] {
-            let agent = serde_json::json!({ "userAgent": agent });
-            assert_eq!(asks_about_hooks(&agent), asks, "{agent}");
+            for said in [
+                format!("codex-cli {version}"),
+                format!("tamma_desktop/{version} (Mac OS 26.0; arm64) x"),
+            ] {
+                assert_eq!(refused(&said), None, "{said}");
+            }
         }
-        assert!(!asks_about_hooks(&Value::Null));
+        for (version, why) in [
+            ("0.181.0", "is newer than Tamma knows"),
+            ("0.181.0-alpha.1", "is newer than Tamma knows"),
+            ("1.0.0", "is newer than Tamma knows"),
+            ("0.149.1", "is too old"),
+            ("0.150.0-alpha.3", "is too old"),
+            ("0.0.0", "is too old"),
+        ] {
+            let message = refused(&format!("codex_cli_rs/{version} (x)")).unwrap();
+            let start = format!("Tamma did not start Codex: this Codex ({version}) {why}; ");
+            assert!(message.starts_with(&start), "{message}");
+            assert!(
+                message.contains("versions 0.150 to 0.180 work."),
+                "{message}"
+            );
+            assert!(reason_only(&message).ends_with(" work."), "{message}");
+        }
+        for said in [
+            "",
+            "codex-cli",
+            "codex-cli 0.180",
+            "codex-cli 0.180.x",
+            "codex-cli 0.180.0.1",
+            "codex-cli 0.180.0-a\u{202e}b",
+            "codex_cli_rs/latest (x)",
+        ] {
+            let message = refused(said).unwrap();
+            assert!(
+                message.contains("can't tell its version"),
+                "{said}: {message}"
+            );
+            assert!(reason_only(&message).ends_with(" work."), "{message}");
+        }
+        assert_eq!(newest_release(), "0.180.0");
     }
 
     #[test]

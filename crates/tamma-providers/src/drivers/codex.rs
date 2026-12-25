@@ -2092,15 +2092,54 @@ impl CodexDriver {
         Ok((id.to_owned(), model))
     }
 
-    /// [`codex_refuse::check`] now that Codex runs and its version is known. Ends the process on a
-    /// refusal.
+    /// [`codex_refuse::check`] and its version now that Codex runs. Ends the process on a refusal.
     fn refuse_own_settings(
         &self,
         ctx: &DriverContext,
         conn: &mut RpcConn,
     ) -> Result<(), ProviderError> {
-        let unasked = !codex_refuse::asks_about_hooks(&conn.agent);
-        codex_refuse::check(ctx, &self.machine, unasked).inspect_err(|_| conn.kill())
+        codex_refuse::check_version(str_at(&conn.agent, "userAgent").unwrap_or_default())
+            .and_then(|()| codex_refuse::check(ctx, &self.machine, false))
+            .inspect_err(|_| conn.kill())
+    }
+
+    /// What `--version` of the program `exec` would run prints, asked in the same folder with the
+    /// same environment: `exec` itself doesn't say its version.
+    fn exec_version(
+        &self,
+        ctx: &DriverContext,
+        cancel: &TurnControl,
+    ) -> Result<String, ProviderError> {
+        let launch = RpcLaunch {
+            args: vec!["--version".into()],
+            ..Self::app_server_launch(ctx)
+        };
+        let mut conn = RpcConn::new(self.launcher.launch(&launch)?, false);
+        conn.close_stdin();
+        let started = Instant::now();
+        let mut said = String::new();
+        loop {
+            if cancel.is_cancelled() {
+                conn.kill();
+                return Err(cancelled());
+            }
+            if started.elapsed() >= self.limits.request_timeout {
+                conn.kill();
+                break;
+            }
+            match conn.chan.lines.recv_timeout(POLL) {
+                // A wrapper can print a line of its own first.
+                Ok(line) if said.is_empty() && line.starts_with("codex-cli ") => {
+                    line.trim().clone_into(&mut said);
+                }
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    conn.finish(self.limits.exit_grace);
+                    break;
+                }
+            }
+        }
+        Ok(said)
     }
 
     /// Runs one app-server turn on `conn`. Returns the result and whether `conn` is reusable.
@@ -2516,8 +2555,9 @@ impl CodexDriver {
         }
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
-        // `exec` does not say its version here.
+        // `exec` can't ask about a hook: every one counts.
         codex_refuse::check(ctx, &self.machine, true)?;
+        codex_refuse::check_version(&self.exec_version(ctx, &exec.cancel)?)?;
         let launch = RpcLaunch {
             program: Self::program(&ctx.instance),
             args: Self::exec_args(

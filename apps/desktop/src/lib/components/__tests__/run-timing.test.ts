@@ -130,13 +130,13 @@ describe("run timing model", () => {
 });
 
 describe("how the time went", () => {
-  it("says in words that a tool was not started because of its own files", async () => {
+  it("says in words that a tool was not started because of its own files or version", async () => {
     const turns = timing.turns.map((t) => ({ ...t, fell_back: true, fallback_reason: "own_tool_settings" }));
     vi.spyOn(daemon, "request").mockResolvedValue({ ...timing, turns } as never);
     render(RunTimingPanel, { props: { runId: "wf-42" } });
     await userEvent.click(screen.getByText("How the time went"));
     const row = (await screen.findByTestId("run-timing-turns")).querySelector('[data-turn="4"]')!;
-    expect(row.textContent).toContain("Fell back: not started because of its own files");
+    expect(row.textContent).toContain("Fell back: not started because of its own files or version");
     expect(row.textContent).not.toContain("own_tool_settings");
   });
 

@@ -14,6 +14,8 @@ Codex can keep its own saved rules, approved hooks and similar settings. For now
 
 The work goes to the next model for the role, and the chat says which file it was and which model continues. With no other model, Tamma says which file it is: remove the entry, or use another tool. Codex plugins are off in Tamma's turns.
 
+Tamma starts Codex versions 0.150 to 0.180. With an older one, update Codex to 0.180. With a newer one, the work goes to the next model until a Tamma update supports it.
+
 A full fix is coming: Codex will then run in Tamma without these entries, and you can keep them.
 
 ## Sign in

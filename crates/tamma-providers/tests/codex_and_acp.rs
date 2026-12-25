@@ -145,6 +145,8 @@ struct MockLauncher {
     kills: Arc<AtomicUsize>,
     /// What each launched peer prints on stderr, in launch order (none past the end).
     stderr: Mutex<VecDeque<String>>,
+    /// What `codex --version` prints when it isn't 0.180.0. That start is not in `launches`.
+    version: Mutex<Option<&'static str>>,
 }
 
 impl std::fmt::Debug for MockLauncher {
@@ -195,6 +197,20 @@ impl RpcLauncher for MockLauncher {
         &self,
         launch: &RpcLaunch,
     ) -> Result<RpcChannel, tamma_providers::driver::ProviderError> {
+        if launch.args == ["--version"] {
+            let said = self.version.lock().unwrap().unwrap_or("codex-cli 0.180.0");
+            let (tx, lines) = mpsc::channel();
+            tx.send(format!("{said}\n")).unwrap();
+            return Ok(RpcChannel::new(
+                Box::new(std::io::sink()),
+                lines,
+                Box::new(MockProcess {
+                    finished: PeerThread::default(),
+                    kills: self.kills.clone(),
+                }),
+                None,
+            ));
+        }
         self.launches.lock().unwrap().push(launch.clone());
         let script = self.scripts.lock().unwrap().pop_front().ok_or_else(|| {
             tamma_providers::driver::ProviderError::new(ErrorKind::Unavailable, "no peer scripted")
@@ -339,7 +355,7 @@ fn acp(kind: DriverKind, launcher: &Arc<MockLauncher>) -> AcpDriver {
 
 /// Answers `initialize` + expects `initialized`; returns the initialize request.
 fn codex_handshake(a: &Agent) -> Value {
-    codex_handshake_as(a, "codex_cli_rs/0.99")
+    codex_handshake_as(a, "codex_cli_rs/0.180.0")
 }
 
 fn codex_handshake_as(a: &Agent, user_agent: &str) -> Value {
@@ -1199,7 +1215,7 @@ fn codex_runs_with_restricting_rules_and_own_servers_until_an_entry_is_added() {
     launcher.join();
 }
 
-/// With Codex 0.129 and later a hook counts once it is noted as approved, also when it changed
+/// A hook counts once it is noted as approved, also when it changed
 /// after that.
 #[test]
 fn a_hook_counts_once_it_is_noted_as_approved() {
@@ -1225,7 +1241,7 @@ fn a_hook_counts_once_it_is_noted_as_approved() {
             ),
         );
         let launcher = MockLauncher::with(vec![script(|a| {
-            codex_handshake_as(&a, "tamma_desktop/0.129.0 (Test)");
+            codex_handshake_as(&a, "tamma_desktop/0.150.0 (Test)");
             codex_open(&a, "thread/start", "th-1", "tu-1");
             codex_complete(&a, "th-1", "tu-1");
             a.wait_eof();
@@ -1250,30 +1266,9 @@ fn a_hook_counts_once_it_is_noted_as_approved() {
     }
 }
 
-/// Every hook counts for a Codex before 0.129, one that says no version, and `exec`.
+/// `exec` can't ask about a hook, so every one counts there.
 #[test]
-fn every_hook_counts_when_the_version_is_older_or_unknown() {
-    for agent in ["codex_cli_rs/0.128.0", "codex_cli_rs"] {
-        for rollback in [false, true] {
-            let f = own_codex(json!({}));
-            put(&f, "ws/.codex/hooks.json", HOOK);
-            let launcher = MockLauncher::with(vec![script(move |a| {
-                codex_handshake_as(&a, agent);
-                // No thread is asked of it.
-                assert!(a.rx.recv_timeout(WAIT).is_err());
-            })]);
-            let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
-            let e = if rollback {
-                driver.rollback_session(&f.ctx, "th-1", 1).unwrap_err()
-            } else {
-                driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err()
-            };
-            assert_refused(&e, &f, &["this project's Codex hooks.json", "a hook"]);
-            assert_eq!((launcher.kills() > 0, driver.idle_sessions()), (true, 0));
-            drop(driver);
-            launcher.join();
-        }
-    }
+fn every_hook_counts_for_exec() {
     let f = own_codex(json!({"transport": "exec"}));
     put(&f, "ws/.codex/hooks.json", HOOK);
     let launcher = MockLauncher::with(Vec::new());
@@ -1281,6 +1276,102 @@ fn every_hook_counts_when_the_version_is_older_or_unknown() {
     let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
     assert_refused(&e, &f, &["this project's Codex hooks.json", "a hook"]);
     assert!(launcher.launches().is_empty());
+}
+
+/// A Codex older or newer than Tamma knows, or one that doesn't say its version, gets no thread
+/// and no turn, whichever way Tamma starts it. Its limits and models are still read.
+#[test]
+fn a_codex_version_tamma_does_not_know_runs_no_turn() {
+    for (agent, version, why) in [
+        (
+            "codex_cli_rs/0.181.0",
+            "codex-cli 0.181.0",
+            "(0.181.0) is newer",
+        ),
+        (
+            "codex_cli_rs/0.181.0-alpha.1 (x)",
+            "codex-cli 0.181.0-alpha.1",
+            "(0.181.0-alpha.1) is newer",
+        ),
+        ("codex_cli_rs/1.0.0", "codex-cli 1.0.0", "(1.0.0) is newer"),
+        (
+            "codex_cli_rs/0.149.1",
+            "codex-cli 0.149.1",
+            "Update Codex to 0.180",
+        ),
+        ("codex_cli_rs", "something else", "can't tell its version"),
+    ] {
+        for how in ["new", "resume", "fork", "rollback"] {
+            let f = own_codex(json!({}));
+            let launcher = MockLauncher::with(vec![script(move |a| {
+                codex_handshake_as(&a, agent);
+                // No thread is asked of it.
+                assert!(a.rx.recv_timeout(WAIT).is_err());
+            })]);
+            let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+            let mut req = turn("m", "hi");
+            req.native_thread_id = (how != "new").then(|| "th-1".into());
+            let (_sink, exec) = collecting();
+            let e = match how {
+                "rollback" => driver.rollback_session(&f.ctx, "th-1", 1).unwrap_err(),
+                "fork" => driver.fork_session(&f.ctx, &req, &exec).unwrap_err(),
+                _ => driver.run_turn(&f.ctx, &req).unwrap_err(),
+            };
+            assert_refused(&e, &f, &[why, "versions 0.150 to 0.180 work"]);
+            assert_eq!((launcher.kills() > 0, driver.idle_sessions()), (true, 0));
+            drop(driver);
+            launcher.join();
+        }
+        let f = own_codex(json!({"transport": "exec"}));
+        let launcher = MockLauncher::with(Vec::new());
+        *launcher.version.lock().unwrap() = Some(version);
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+        assert_refused(&e, &f, &[why, "versions 0.150 to 0.180 work"]);
+        assert!(launcher.launches().is_empty(), "exec: {version}");
+
+        let f = own_codex(json!({}));
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            codex_handshake_as(&a, agent);
+            let req = a.expect("model/list");
+            a.reply(&req, json!({"data": [{"id": "m"}]}));
+            a.wait_eof();
+        })]);
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        assert_eq!(driver.discover_models(&f.ctx).unwrap(), ["m"]);
+        drop(driver);
+        launcher.join();
+    }
+}
+
+/// The oldest and newest known ones run, a later patch included.
+#[test]
+fn a_known_codex_version_runs_a_turn_each_way() {
+    for version in ["0.150.0", "0.180.0", "0.180.9"] {
+        let f = own_codex(json!({}));
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            codex_handshake_as(&a, &format!("tamma_desktop/{version} (Test)"));
+            codex_open(&a, "thread/start", "th-1", "tu-1");
+            codex_complete(&a, "th-1", "tu-1");
+            a.wait_eof();
+        })]);
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+        drop(driver);
+        launcher.join();
+    }
+    for said in ["codex-cli 0.150.0", "codex-cli 0.180.9"] {
+        let f = own_codex(json!({"transport": "exec"}));
+        let launcher = MockLauncher::with(vec![script(|a| {
+            a.emit(json!({"type": "thread.started", "thread_id": "th-1"}));
+            a.emit(json!({"type": "turn.completed", "usage": {}}));
+        })]);
+        *launcher.version.lock().unwrap() = Some(said);
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+        drop(driver);
+        launcher.join();
+    }
 }
 
 /// An entry added while Codex loads the thread: no turn starts, and the process is ended.
@@ -4096,6 +4187,7 @@ fn codex_jsonl_and_app_server_preserve_primary_and_track_aux_models() {
     std::fs::write(
         &fake_codex,
         r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'codex-cli 0.180.0'; exit; fi
 echo '{"type":"thread.started","thread_id":"th-jsonl"}'
 echo '{"type":"turn.started","model":"gpt-5-primary"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","model":"gpt-5-helper","text":"helper note"}}'
@@ -4255,6 +4347,7 @@ fn codex_failed_exec_normalizes_inclusive_usage_identically_to_success() {
     std::fs::write(
         &fake_codex,
         r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'codex-cli 0.180.0'; exit; fi
 echo '{"type":"thread.started","thread_id":"th-inc"}'
 echo '{"type":"turn.started","model":"gpt-5-primary"}'
 echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":30,"reasoning_output_tokens":10}}'
