@@ -606,6 +606,10 @@ jobs:
       # a wrong one), the gateway's pairing invitations and device keys, the sign-in callback's
       # state, and the GitHub link ticket.
       - run: cargo test --locked -p tammad --test governance_access
+      # The programs a project's own git settings name: which settings and files count (paths as
+      # Git's shell writes them included), and that only the person in Desktop answers.
+      - run: cargo test --locked -p tamma-git --lib program
+      - run: cargo test --locked -p tammad --test project_git_programs
       - run: cargo test --locked -p tamma-saqr --test lifecycle
       - run: cargo test --locked -p tamma-connectors --lib juice::oauth
       - run: cargo test --locked -p tamma-brain-client --test github_app
