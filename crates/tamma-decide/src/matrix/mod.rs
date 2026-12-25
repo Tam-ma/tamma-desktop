@@ -80,13 +80,14 @@ pub use env_facts::{
 pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
-    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
-    is_sensitive_path, is_sensitive_path_below, join_shell_parts, scan_search_dir_for_protection,
-    shape_key, shell_flat_text, shell_git_writes, shell_net_effects, shell_net_parts,
-    shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs,
-    strip_shell_wrappers, Classification, FactSet, MatchContext, NetEffects, OpaqueCause,
-    OutOfTime, PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers, ToolCall,
-    ACTION_MISSING, CONTAINER_HOST, CONTAINER_UNREAD, REMOTE_NAME, SHELL_OPAQUE, UNKNOWN_ACTION,
+    classify_step_with, classify_step_with_map, git_format_checks_signatures,
+    git_index_may_hold_secrets, is_harmless_env_var, is_sensitive_path, is_sensitive_path_below,
+    join_shell_parts, scan_search_dir_for_protection, shape_key, shell_flat_text, shell_git_writes,
+    shell_net_effects, shell_net_parts, shell_part_argvs, shell_parts, shell_plain_list,
+    shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet, MatchContext,
+    NetEffects, OpaqueCause, OutOfTime, PartDecision, ShellCheckResult, ShellPart,
+    StrippedShellWrappers, ToolCall, ACTION_MISSING, CONTAINER_HOST, CONTAINER_UNREAD, REMOTE_NAME,
+    SHELL_OPAQUE, UNKNOWN_ACTION,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{

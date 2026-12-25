@@ -3307,6 +3307,13 @@ impl ReadPolicy {
                 }
             };
             let programs = extra.git_programs(&eff_cwd);
+            if READ_PROGRAMS
+                .iter()
+                .zip(programs.read_programs)
+                .any(|(p, on)| on && p.reads.contains(&sub))
+            {
+                return true;
+            }
             if programs.other {
                 return true;
             }
@@ -5053,6 +5060,8 @@ struct GitPrograms {
     /// own config. Such git asks; reads (`status`, `diff`, `log`, ...) don't
     /// start these (#320, fourth review H6).
     config_program: bool,
+    /// Which of [`READ_PROGRAMS`] a plain read starts here.
+    read_programs: [bool; READ_PROGRAMS.len()],
     /// Built-in Git fsmonitor daemon is enabled (`core.fsmonitor = true`). On a read root this
     /// requires `-c core.fsmonitor=false` so read-only commands never spawn a daemon on the
     /// original checkout.
@@ -5776,6 +5785,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: true,
         other: true,
         config_program: true,
+        read_programs: [true; READ_PROGRAMS.len()],
         fsmonitor_enabled: true,
     };
     // Every setting git reads here, read once for all three questions below.
@@ -5789,6 +5799,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: std::env::var_os("GIT_EXTERNAL_DIFF").is_some(),
         other: false,
         config_program,
+        read_programs: read_programs(&entries),
         fsmonitor_enabled: false,
     };
     let mut filters = Vec::new();
@@ -5888,6 +5899,68 @@ fn repo_config_programs(entries: &[git_config::Entry]) -> Option<bool> {
         }
     }
     Some(named)
+}
+
+/// A program the repository's own config can name that a plain read starts once a setting
+/// switches it on.
+struct ReadProgram {
+    /// The program's setting: its section and its last word (`gpg.program`, `gpg.ssh.program`).
+    program: (&'static str, &'static str),
+    /// Whether a setting (key in git's lower case, value), from any file, switches it on.
+    switched_on: fn(&str, &str) -> bool,
+    /// The git commands that start it then.
+    reads: &'static [&'static str],
+}
+
+/// Every such program. To hold another one, add it here.
+const READ_PROGRAMS: &[ReadProgram] = &[
+    // The check of a commit's signature. A read that asks for it itself (`--show-signature`,
+    // `%G?`) is never a plain read: the command map leaves it out.
+    ReadProgram {
+        program: ("gpg", "program"),
+        switched_on: |key, value| match key {
+            "log.showsignature" => !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0"
+            ),
+            "branch.sort" => value.contains("signature"),
+            _ => {
+                (key == "format.pretty" || key.starts_with("pretty."))
+                    && tamma_decide::matrix::git_format_checks_signatures(value)
+            }
+        },
+        reads: &[
+            "log",
+            "show",
+            "whatchanged",
+            "reflog",
+            "shortlog",
+            "rev-list",
+            "diff-tree",
+            "branch",
+        ],
+    },
+];
+
+/// Which of [`READ_PROGRAMS`] the repository's own config (local and worktree files, and what
+/// they include) names while a setting switches it on.
+fn read_programs(entries: &[git_config::Entry]) -> [bool; READ_PROGRAMS.len()] {
+    std::array::from_fn(|n| {
+        let p = &READ_PROGRAMS[n];
+        let named = entries.iter().any(|e| {
+            let key = String::from_utf8_lossy(&e.key);
+            matches!(&*e.scope, "local" | "worktree")
+                && key.split('.').next() == Some(p.program.0)
+                && key.rsplit('.').next() == Some(p.program.1)
+        });
+        named
+            && entries.iter().any(|e| {
+                (p.switched_on)(
+                    &String::from_utf8_lossy(&e.key),
+                    &String::from_utf8_lossy(&e.value),
+                )
+            })
+    })
 }
 
 /// Whether a git setting (key in git's lower case) names a program git may start for a
