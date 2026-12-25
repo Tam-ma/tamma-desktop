@@ -110,6 +110,54 @@ fn a_store_with_every_stages_prompt_and_a_flow_passes() {
     );
 }
 
+/// A flow the store switched off is kept for runs already going, but no new run starts it: the
+/// counts name it as off, not among the flows new runs start. One flow off while another
+/// starts is the store's choice, not a defect of the release.
+#[test]
+fn a_flow_switched_off_is_counted_as_off_not_as_one_new_runs_start() {
+    let mut chosen = full_store(&[]);
+    let mut other = a_flow();
+    other.id = "sample.other".into();
+    chosen.loaded.flows.push(other);
+    chosen.loaded.turned_off.insert("sample.smoke".into());
+    assert_eq!(judge_store(&chosen), []);
+    let c = counts(&chosen);
+    assert_eq!(c.flows, ["sample.other@1.0.0"]);
+    assert_eq!(c.turned_off, ["sample.smoke"]);
+}
+
+/// #1116 review: a store whose every loaded flow is switched off fails the release check with
+/// its own code: the person could start no flow, though every flow loaded.
+#[test]
+fn a_store_whose_every_flow_is_switched_off_fails() {
+    let mut chosen = full_store(&[]);
+    chosen.loaded.turned_off.insert("sample.smoke".into());
+    let failures = judge_store(&chosen);
+    assert_eq!(codes(&failures), ["flows.none_startable"]);
+    assert_eq!(
+        failures[0].detail,
+        "no loaded flow can start: sample.smoke flow_turned_off"
+    );
+    assert!(counts(&chosen).flows.is_empty());
+    // Nested too deep (here two flows that start each other, which a load would refuse),
+    // nothing off: each named by its code, never as "turned off []".
+    let mut deep = full_store(&[]);
+    deep.loaded.flows.clear();
+    let range = tamma_workflows::shared_flows::FlowRange::try_from("^1.0".to_owned()).unwrap();
+    for (id, child) in [("s.a", "s.b"), ("s.b", "s.a")] {
+        let mut flow = a_flow();
+        flow.id = id.into();
+        flow.requires.flows.insert(child.into(), range);
+        deep.loaded.flows.push(flow);
+    }
+    let failures = judge_store(&deep);
+    assert_eq!(codes(&failures), ["flows.none_startable"]);
+    assert_eq!(
+        failures[0].detail,
+        "no loaded flow can start: s.a flow_too_deep, s.b flow_too_deep"
+    );
+}
+
 /// v0.1.70: the index came, and every prompt entry in it was refused. Each is named with its
 /// code; none is "not loaded", since a refused entry is never downloaded, and a stage whose
 /// own prompt was refused is not named twice.
@@ -384,6 +432,7 @@ fn the_report_of_a_pass_is_one_result_line() {
             prompts_taken: 403,
             prompts_refused: 0,
             flows: vec!["project.repos.discover@1.0.0".into()],
+            turned_off: vec!["adl.debug".into()],
         },
         turn: Turn {
             stage: "plan".into(),
@@ -399,7 +448,8 @@ fn the_report_of_a_pass_is_one_result_line() {
     assert_eq!(
         result,
         json!({"status": "passed", "seq": 118, "prompts_listed": 403, "prompts_taken": 403,
-               "flows": ["project.repos.discover@1.0.0"], "stage": "plan",
+               "flows": ["project.repos.discover@1.0.0"], "turned_off": ["adl.debug"],
+               "stage": "plan",
                "prompt": "architect/plan-system-design",
                "prompt_sha256": "0".repeat(64), "received_sha256": "1".repeat(64)})
     );

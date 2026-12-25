@@ -34,18 +34,23 @@ fn commit_call() -> ExactCall {
     }
 }
 
+/// A test the project already had.
+const TEST_FILE: &str = "app.test.js";
+const BASE_TEST: &str = "test('adds', () => { assert.equal(add(1, 2), 3); });\n";
+
 impl Run {
     async fn new() -> Self {
         let w = world_with_checkouts().await;
         let repo_dir = tempfile::tempdir().unwrap();
         let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
         std::fs::write(repo.join("notes.md"), "before\n").unwrap();
+        std::fs::write(repo.join(TEST_FILE), BASE_TEST).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["config", "user.name", "Tamma Test"],
             &["config", "user.email", "tamma-test@example.invalid"],
             &["config", "core.autocrlf", "false"],
-            &["add", "notes.md"],
+            &["add", "notes.md", TEST_FILE],
             &["commit", "-q", "-m", "base"],
         ] {
             git(&repo, args);
@@ -477,7 +482,7 @@ async fn the_approval_shows_the_agents_commits() {
     let moved = run
         .w
         .wf
-        .cloud_commit_step(&run.row, "commit-run-commit-6", Some(&run.base));
+        .cloud_commit_step(&run.row, "commit-run-commit-6", Some(&run.base), None);
     assert!(moved.is_err());
 }
 
@@ -725,4 +730,34 @@ async fn a_commit_that_was_only_sealed_is_not_lost_while_the_worktree_has_it() {
         run.commit(5).note.as_deref(),
         Some("git_action.nothing_to_commit")
     );
+}
+
+/// #1187's guard holds for a commit that is a step of its own: a weakened test is not committed,
+/// also when an agent committed it itself, and the step after it commits the test as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_weakened_test_is_never_what_the_step_commits() {
+    for agent_commits in [false, true] {
+        let run = Run::new().await;
+        std::fs::write(run.wt.join("notes.md"), "after\n").unwrap();
+        std::fs::write(run.wt.join(TEST_FILE), "test('adds', () => {});\n").unwrap();
+        if agent_commits {
+            run.agent_commits("own work");
+        }
+        let before = run.head();
+
+        let refused = run.commit(1);
+        assert_eq!(
+            (refused.status, refused.note.as_deref()),
+            (CallStatus::NeedsRevision, Some(EXISTING_TESTS_EDITED)),
+            "agent commits: {agent_commits}"
+        );
+        assert_eq!(refused.action_outcome, None);
+        assert_eq!(run.head(), before, "nothing was committed");
+
+        let done = run.commit(2);
+        assert_eq!(done.action_outcome, Some(ActionOutcome::Done), "{done:?}");
+        let show = |file: &str| git(&run.wt, &["show", &format!("HEAD:{file}")]);
+        assert_eq!(show(TEST_FILE), BASE_TEST.trim_end());
+        assert_eq!(show("notes.md"), "after");
+    }
 }

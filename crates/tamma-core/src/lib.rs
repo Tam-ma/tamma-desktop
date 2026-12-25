@@ -63,6 +63,11 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// compact snapshot instead.
 pub const REPLAY_WINDOW: usize = 128;
 
+/// How deep runs nest: a root run has depth 0, and a child may be started only while
+/// `child_depth <= MAX_WORKFLOW_DEPTH`. Tamma AI's child runs and a local start's walk of
+/// `requires.flows` both use it.
+pub const MAX_WORKFLOW_DEPTH: u8 = 3;
+
 /// Upper bound for a single serialized event payload stored inline in SQLite. Anything larger
 /// belongs in the content-addressed blob store and is referenced by digest.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 256 * 1024;

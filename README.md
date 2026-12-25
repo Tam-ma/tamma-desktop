@@ -15,7 +15,7 @@ Tamma is a desktop app that runs your own local coding tools on your own project
 
 ## Install
 
-Download the latest signed installer from [desktop.tamma.dev](https://desktop.tamma.dev) or [GitHub Releases](https://github.com/Tam-ma/tamma-desktop/releases/latest).
+Download the latest installer from [desktop.tamma.dev](https://desktop.tamma.dev) or [GitHub Releases](https://github.com/Tam-ma/tamma-desktop/releases/latest).
 
 | Platform | Installer |
 |---|---|
@@ -25,6 +25,13 @@ Download the latest signed installer from [desktop.tamma.dev](https://desktop.ta
 | Linux (x64) | [AppImage](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-linux-x64.AppImage) · [DEB](https://github.com/Tam-ma/tamma-desktop/releases/latest/download/TammaDesktop-linux-x64.deb) |
 
 Each release includes `SHA256SUMS.txt` so you can verify the download.
+
+The installers are not signed with an Apple or Microsoft certificate yet, so your system may warn you the first time:
+
+- **macOS** blocks the app at first. See [Open Tamma for the first time on a Mac](docs/user-guide/getting-started.md#open-tamma-for-the-first-time-on-a-mac).
+- **Windows** may show a SmartScreen warning.
+
+In-app updates are different: each update file carries Tamma's own signature, and the app checks it before installing.
 
 ## Getting started
 

@@ -447,3 +447,152 @@ fn cloud_start_reuses_the_request_key_for_the_same_persisted_continuation() {
         assert_eq!(cloud_request_id("run", stages, stage), key);
     }
 }
+
+/// The coding backend, except that its first lookup once armed cancels the cycle: the lookup
+/// comes after the child's approval and before its row exists, so the cancel lands between the
+/// spawn and the row every time.
+use tamma_workflows::devruns::DevBackend;
+
+#[derive(Debug)]
+struct CancelAtLookup {
+    inner: tamma_workflows::devruns::LocalBackend,
+    armed: std::sync::Mutex<Option<CancellationToken>>,
+}
+
+impl DevBackend for CancelAtLookup {
+    fn kind(&self) -> tamma_workflows::devruns::Kind {
+        if let Some(cancel) = self.armed.lock().unwrap().take() {
+            cancel.cancel();
+        }
+        self.inner.kind()
+    }
+    fn workflow_id(&self) -> &'static str {
+        self.inner.workflow_id()
+    }
+    fn engine(&self) -> &'static str {
+        self.inner.engine()
+    }
+    fn start(
+        &self,
+        run_id: &str,
+        ctx: &tamma_workflows::requirements::RunContext,
+        spec: &tamma_workflows::devruns::StartSpec,
+        now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.inner.start(run_id, ctx, spec, now_ms)
+    }
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &tamma_workflows::devruns::StepReceipt,
+        now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.inner
+            .next_step(token, step_seq, stage_id, receipt, now_ms)
+    }
+    fn respond(
+        &self,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        answered_by: Option<&str>,
+        now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.inner
+            .respond(token, wait_id, choice, answer, answered_by, now_ms)
+    }
+    fn cancel(&self, token: &str) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.inner.cancel(token)
+    }
+}
+
+/// The issue cycle is cancelled after it spawned a coding child and before the child's row
+/// exists: the child never starts, and the cycle is told it was cancelled
+/// (`BrainClientError::Cancelled`), not that the child failed (`DEVRUN.CHILD.STOPPED` as a
+/// protocol error, which marked the cycle failed) (#1193).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cycle_cancelled_before_its_coding_childs_row_exists_ends_cancelled() {
+    use serde_json::json;
+    use tamma_workflows::devruns::{coding, stages::ScriptedDevAgent, Kind, LocalBackend};
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+    let mut cfg = crate::DaemonConfig::new(root);
+    let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+    let agent = ScriptedDevAgent::new();
+    cfg.workflows.devruns.enabled = true;
+    cfg.workflows.requirements.gate_work = false;
+    cfg.workflows.ports.dev_agent = Some(agent.clone());
+    let wf_dir = cfg.workflows.dir.clone();
+    tamma_workflows::tutorial::testing::seed_finished(&wf_dir).unwrap();
+    let wf = Arc::new(Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap());
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value":100}), "desktop")
+        .unwrap();
+    let parent = wf.workflow_start(json!({"definition_id":"adl.issue-to-pr","project_id":"billing","brief":"Check invoice totals","dry_run":true,"wait":false}), "desktop").unwrap();
+    let id = parent["workflow_id"].as_str().unwrap().to_owned();
+    let work = WorkflowRow {
+        workflow_id: id.clone(),
+        definition_id: "adl.issue-to-pr".into(),
+        definition_version: 1,
+        project_id: "billing".into(),
+        issue_id: String::new(),
+        correlation_id: id.clone(),
+        status: parent["status"].as_str().unwrap().into(),
+        generation: parent["generation"].as_i64().unwrap(),
+        dry_run: true,
+        graph: Vec::new(),
+        stage_index: 0,
+        params: json!({"brief":"Check invoice totals"}),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: tamma_core::now_rfc3339(),
+        updated_at: tamma_core::now_rfc3339(),
+    };
+    let exec = Arc::new(DaemonExecutor::new(
+        None,
+        None,
+        Arc::downgrade(&wf),
+        Some(work),
+        pids,
+    ));
+    let checkout = dir.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    exec.worktree.set(checkout).unwrap();
+    let cancel = CancellationToken::new();
+    let backend = Arc::new(CancelAtLookup {
+        inner: LocalBackend {
+            kind: Kind::Coding,
+            wait_secs: 60,
+            review_round_cap: coding::DEFAULT_REVIEW_ROUND_CAP,
+        },
+        armed: std::sync::Mutex::new(None),
+    });
+    wf.set_dev_brain(backend.clone());
+    assert!(exec.takes_child(tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID));
+    *backend.armed.lock().unwrap() = Some(cancel.clone());
+
+    let stop = cancel.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        exec.run_child("parent", coding_child(coding::DESIGN), &stop)
+    })
+    .await
+    .unwrap();
+    assert!(
+        backend.armed.lock().unwrap().is_none(),
+        "the cancel came at the child's lookup"
+    );
+    assert!(
+        matches!(answer, Err(tamma_brain_client::BrainClientError::Cancelled)),
+        "{answer:?}"
+    );
+    assert!(wf.devruns_list(json!({"open_only":false})).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(agent.calls().is_empty());
+}

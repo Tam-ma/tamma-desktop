@@ -17,6 +17,8 @@ A flow stage whose own call is `commit` (issue 1173) used to say nothing about i
 - **Lost work:** when Tamma's last commit was on the branch and HEAD no longer has it (a reset, a rebase), the step is `git_action.commit_lost`, never "nothing to commit".
 - **Later calls:** the receipt's `action_outcome` belongs to the last delivery call. A call that ends the step without an outcome of its own clears it, whatever the calls are (`[commit, push]`, `[commit, verify_gate]`, `[push, commit]`), so an earlier `done` never speaks for a step that did not get there.
 
+- **Merged with #1187.** Its guard compares the project's own tests with the run's base before a commit. The commit step has a path of its own, so the merge put the guard there too: after the approval, right before the commit, which then records exactly the tree that was checked. A weakened test is reported `needs_revision`, also when an agent committed it.
+
 ## What we learned
 - The cell never needs an earlier push's outcome here: a stage has either one `call` or a list in `after`, and `after` is read from the receipt's `calls` only. A changing `call` is never retried whatever the receipt says (`RepeatsACall`); `tracker_action` and `file_issue` count as changing. No step the server builds today puts a push, `tracker_action` or `file_issue` before another main call, so `[push done, then commit fails]` cannot come from it (read in tamma origin/main on 2026-12-24).
 - A commit after a turn (`cloud_commit`) is sealed and stays off the branch, so "the saved commit is not under HEAD" alone does not mean lost work. The saved state now says `on_branch` once the branch had it. A commit that was only sealed is compared by its content instead.

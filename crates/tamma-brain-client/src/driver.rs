@@ -115,7 +115,8 @@ pub struct CallOutcome {
     pub tests_passed: Option<bool>,
     pub lint_passed: Option<bool>,
     pub review_approved: Option<bool>,
-    /// Sync stage: `Some(true)` when syncing moved the branch head, `Some(false)` otherwise.
+    /// Sync stage: `Some(true)` when syncing moved the branch head or the base the run is checked
+    /// against, `Some(false)` otherwise.
     pub changed: Option<bool>,
     /// Short machine reason (e.g. `git_action.requires_approval`), never content.
     pub note: Option<String>,
@@ -1872,9 +1873,22 @@ impl RemoteRunDriver {
                 let ran =
                     tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &cancel))
                         .await
-                        .map_err(|_| {
-                            BrainClientError::Protocol("the child run stopped".into())
-                        })??;
+                        .map_err(|_| BrainClientError::Protocol("the child run stopped".into()))?;
+                // The child ended with the cancel token (it may have stopped before it had a
+                // row of its own): its record says cancelled, never still running.
+                let ran = match ran {
+                    Err(BrainClientError::Cancelled) => {
+                        let _ = self.store.update_run(
+                            &child_id,
+                            &RunUpdate {
+                                status: Some(status::CANCELLED),
+                                ..Default::default()
+                            },
+                        );
+                        return Err(BrainClientError::Cancelled);
+                    }
+                    other => other?,
+                };
                 let st = if ran.cancelled {
                     status::CANCELLED
                 } else {
