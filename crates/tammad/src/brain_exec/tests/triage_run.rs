@@ -375,7 +375,30 @@ impl World {
         (Arc::new(exec), self.checkout.clone())
     }
 
-    fn executor_for(&self, row: WorkflowRow, reference: &str) -> Arc<DaemonExecutor> {
+    /// A second Brain service on this world's folders, as after a restart: it reads the run
+    /// store and device this world's service wrote, and shares nothing in memory with it.
+    pub(super) async fn reopened_brain(&self) -> BrainService {
+        let mut bcfg = BrainConfig::new(self._dir.path().join("brain"));
+        bcfg.retry = RetryPolicy {
+            attempts: 2,
+            base: std::time::Duration::from_millis(5),
+            max: std::time::Duration::from_millis(10),
+        };
+        let idle = Arc::new(DaemonExecutor::new(
+            None,
+            None,
+            Weak::new(),
+            None,
+            self.pids.clone(),
+        ));
+        let svc = BrainService::open(bcfg, idle).unwrap();
+        svc.set_session(serde_json::from_value(json!({"seat_jwt": SEAT})).unwrap())
+            .await
+            .unwrap();
+        svc
+    }
+
+    pub(super) fn executor_for(&self, row: WorkflowRow, reference: &str) -> Arc<DaemonExecutor> {
         let exec = DaemonExecutor::new(
             Some(self.hub.clone()),
             Some(self.checkout.clone()),
