@@ -311,15 +311,21 @@ fn unread_is_the_riskiest_container_action(program: &str) {
         let command = written(command, program);
         for dial in DIALS {
             let (got, audit) = answer(&command, true, dial);
-            let expected = if dial < 95 {
+            // Windows takes the `//` after `=` for a network folder: a read outside the project.
+            let outside = cfg!(windows) && command.contains("=tcp://h:1 run");
+            let expected = if outside {
+                asks("access_floor")
+            } else if dial < 95 {
                 asks("container_unread")
             } else {
                 RUNS
             };
-            if got != expected
-                || (&audit["actionId"], &audit["level"])
-                    != (&json!("container.run.host"), &json!(95))
-            {
+            let counts_as = if outside {
+                audit["actionId"] == "fs.read.outside"
+            } else {
+                audit["actionId"] == "container.run.host" && audit["level"] == 95
+            };
+            if got != expected || !counts_as {
                 wrong.push(format!("{dial} {command}: {got:?} {}", audit["actionId"]));
             }
         }
