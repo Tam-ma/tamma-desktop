@@ -179,10 +179,12 @@ fn through<T: serde::de::DeserializeOwned + serde::Serialize>(wire: &Value) -> O
     Some(serde_json::to_value(parsed).unwrap())
 }
 
-/// The examples of a section that may have gaps, each with its wire form and what this client
-/// makes of it.
+/// An example's wire form, and what this client makes of it.
+type Read = (Value, Option<Value>);
+
+/// The examples of a section that may have gaps, by name.
 fn read_section(f: &ContractFixture, section: &str) -> Vec<(String, Value, Option<Value>)> {
-    let read = |examples: &[Value], one: &dyn Fn(usize, &Value) -> (Value, Option<Value>)| {
+    let read = |examples: &[Value], one: &dyn Fn(usize, &Value) -> Read| {
         examples
             .iter()
             .enumerate()
