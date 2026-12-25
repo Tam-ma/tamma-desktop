@@ -931,6 +931,72 @@ async fn requirements_debug_and_coding_declare_reads_stages_in_header_and_body()
     }
 }
 
+/// The gateway's latest reply says what it supports, a refusal too; a requirements start (and no
+/// other) declares `requirements_settled_by`, in the body and in the header.
+#[tokio::test]
+async fn the_gateways_latest_reply_says_what_it_supports_and_requirements_declare_settled_by() {
+    use tamma_brain_client::protocol::{
+        ErrorCode, RunContext, RunOrigin, CAPABILITY_REQUIREMENTS_SETTLED_BY as SETTLED_BY,
+        CLIENT_CAPABILITIES_HEADER,
+    };
+
+    let s = seat("pro", Engine::Full).await;
+    assert!(!s.svc.gateway_supports(SETTLED_BY), "no reply yet");
+    s.mock
+        .set_gateway_capabilities(Some("other, requirements_settled_by"));
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    assert!(s.svc.gateway_supports(SETTLED_BY));
+    assert!(!s.svc.gateway_supports("refusal_tool_hash"));
+
+    let ctx = RunContext {
+        device_id: "dev-1".into(),
+        thread_id: "thr-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: RunOrigin::Chat,
+    };
+    // Rolled back while the run goes on.
+    s.mock.set_gateway_capabilities(None);
+    s.svc
+        .requirements_start(ctx.clone(), "req-settled-1")
+        .await
+        .unwrap();
+    assert!(!s.svc.gateway_supports(SETTLED_BY), "no header");
+    s.mock.set_gateway_capabilities(Some(SETTLED_BY));
+    s.mock
+        .inject("/v1/workflows/start", 400, ErrorCode::BadRequest);
+    let coding = tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID;
+    s.svc
+        .devrun_start(coding, ctx.clone(), &[], "dev-settled-1")
+        .await
+        .unwrap_err();
+    assert!(s.svc.gateway_supports(SETTLED_BY), "a refusal counts too");
+    // Recorded before the mock looks for a playbook, so its answer does not matter.
+    let _ = s.svc.devrun_start(coding, ctx, &[], "dev-settled-2").await;
+
+    let (mut starts, mut declared) = (0, 0);
+    for ((path, body), (_, headers)) in s.mock.requests().iter().zip(s.mock.request_headers()) {
+        if path != "/v1/workflows/start" {
+            continue;
+        }
+        let requirements = body["workflow_id"] == "desktop-requirements";
+        let in_body = body["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c == SETTLED_BY));
+        let in_header = headers
+            .get(CLIENT_CAPABILITIES_HEADER)
+            .is_some_and(|h| h.split(',').any(|c| c.trim() == SETTLED_BY));
+        assert_eq!((in_body, in_header), (requirements, requirements), "{body}");
+        starts += 1;
+        declared += u32::from(requirements);
+    }
+    assert!(starts > 1, "a coding start was checked too");
+    assert_eq!(declared, 1);
+}
+
 #[tokio::test]
 async fn mock_brain_records_user_skipped_only_when_user_chooses_proceed() {
     use tamma_brain_client::protocol::{AnsweredBy, Decision, NextStepRequest};

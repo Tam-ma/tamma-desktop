@@ -24,6 +24,7 @@ use crate::auth_flow::SeatAuth;
 use crate::device::{now_ms, unverified_seat_tier, AuthorizeClaim, DeviceIdentity};
 use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
+use crate::gateway::GatewayCapabilities;
 use crate::protocol::{
     limits, paths, ActiveRunsRequest, ActiveRunsResponse, ApiErrorBody, CancelRunRequest,
     EvaluateRequest, EvaluateResponse, NextStepRequest, NextStepResponse, RegisterDeviceRequest,
@@ -165,6 +166,8 @@ pub struct RemoteWorkflowBrain {
     store: Arc<crate::store::BrainStore>,
     /// Seat requests made with this view go out only as this seat (a GitHub App seat key).
     pinned_seat: Option<String>,
+    /// What the gateway's latest reply said it supports.
+    gateway: GatewayCapabilities,
 }
 
 impl std::fmt::Debug for RemoteWorkflowBrain {
@@ -193,6 +196,7 @@ impl RemoteWorkflowBrain {
             store,
             bearer: bearer.map(|b| Bearer::Static(Arc::new(b))),
             pinned_seat: None,
+            gateway: GatewayCapabilities::default(),
         }
     }
 
@@ -212,7 +216,14 @@ impl RemoteWorkflowBrain {
             store,
             bearer: Some(Bearer::Managed(auth)),
             pinned_seat: None,
+            gateway: GatewayCapabilities::default(),
         }
+    }
+
+    /// This view, noting what the gateway supports in `gateway`.
+    pub(crate) fn noting(mut self, gateway: GatewayCapabilities) -> Self {
+        self.gateway = gateway;
+        self
     }
 
     /// This view, sending seat requests only as the seat with key `seat` (see
@@ -700,6 +711,8 @@ impl RemoteWorkflowBrain {
             .send()
             .await
             .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        // Every workflow reply counts, a refusal too: only the latest one says what holds now.
+        self.gateway.record(&self.base_url, resp.headers());
         let status = resp.status();
         let bytes = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
         if status.is_success() {

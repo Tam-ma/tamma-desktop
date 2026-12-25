@@ -333,6 +333,10 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
 
     answer(&mut c, &run).await;
     let run = waiting_at(&mut c, "approve").await;
+    // The start declares the capability; this gateway lists none, so the field is never sent.
+    let sent: Vec<String> = mock.request_bodies().iter().map(Value::to_string).collect();
+    assert!(sent.iter().any(|b| b.contains("requirements_settled_by")));
+    assert!(!sent.iter().any(|b| b.contains("\"settled_by\":")));
     c.call(
         "requirements.respond",
         json!({"run_id": run["run_id"], "wait_id": run["wait"]["wait_id"], "choice": "approve"}),

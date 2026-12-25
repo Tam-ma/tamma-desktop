@@ -11,13 +11,14 @@ use tamma_brain_client::protocol::{
     ActiveRun as WireActiveRun, ActiveRunsRequest, ActiveWait, AnsweredBy, AwaitHumanDirective,
     Decision, DocumentKind, DocumentSummary, ErrorCode, HumanWaitKind, NextStepRequest,
     NextStepResponse, ReceiptStatus as WireStatus, RequirementsReceipt, RequirementsVerdict,
-    RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion, WaitingFor,
+    RunContext as WireContext, RunOrigin, SettledBy, StepReceipt, WaitQuestion, WaitingFor,
+    CAPABILITY_REQUIREMENTS_SETTLED_BY,
 };
 use tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID;
 use tamma_brain_client::{BrainClientError, BrainService};
 use tamma_workflows::requirements::{
-    ActiveRun, Advance, DocRef, ReceiptStatus, ReqDecision, ReqQuestion, ReqReceipt, ReqWait,
-    RequirementsBackend, RunContext, Verdict, WaitChoice,
+    stages, ActiveRun, Advance, DocRef, ReceiptStatus, ReqDecision, ReqQuestion, ReqReceipt,
+    ReqWait, RequirementsBackend, RunContext, Verdict, WaitChoice,
 };
 use tamma_workflows::{Result, WorkflowError};
 
@@ -193,7 +194,13 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
             // Incorporate's report only: the server has no rule yet for an assessment's (#1232).
             new_questions: r.new_questions.filter(|_| r.verdict.is_none()),
             cause_unknown: r.cause_unknown,
-            // `settled_by` is not sent: this server does not take it (`settles_ask`).
+            // Set only for a gateway that takes it (`settles_ask`); a word of neither kind is
+            // not sent.
+            settled_by: match r.settled_by.as_deref() {
+                Some(stages::SETTLED_BY_ANSWERS) => Some(SettledBy::Answers),
+                Some(stages::SETTLED_LEFT_TO_TAMMA) => Some(SettledBy::LeftToTamma),
+                _ => None,
+            },
         }),
         debug: None,
         coding: None,
@@ -395,6 +402,11 @@ impl RequirementsBackend for BrainRequirements {
         self.service.requirements_available()
     }
 
+    fn settles_ask(&self) -> bool {
+        self.service
+            .gateway_supports(CAPABILITY_REQUIREMENTS_SETTLED_BY)
+    }
+
     fn start(&self, run_id: &str, ctx: &RunContext, _: i64) -> Result<Advance> {
         // A server run's round limit is the server workflow's own setting.
         let ctx = self.wire_context(ctx)?;
@@ -562,6 +574,7 @@ mod tests {
             }],
             new_questions: None,
             cause_unknown: Some(true),
+            settled_by: None,
             document: Some(DocRef {
                 sha256: "a".repeat(64),
                 byte_len: 9,
@@ -575,6 +588,64 @@ mod tests {
                 "requirements": {"verdict": "clarify", "cause_unknown": true,
                     "questions": [{"id": "r1q1", "text": "q-0123", "options": ["option 1"]}]}})
         );
+        for (word, sent) in [
+            (Some("answers"), json!({"settled_by": "answers"})),
+            (
+                Some("left_to_tamma"),
+                json!({"settled_by": "left_to_tamma"}),
+            ),
+            (Some("export invoices"), json!({})),
+            (None, json!({})),
+        ] {
+            let r = ReqReceipt {
+                settled_by: word.map(str::to_owned),
+                ..ReqReceipt::succeeded()
+            };
+            let v = serde_json::to_value(wire_receipt(&r)).unwrap();
+            assert_eq!(v["requirements"], sent, "{word:?}");
+        }
+    }
+
+    /// The backend follows the gateway's latest reply.
+    #[tokio::test]
+    async fn settled_by_is_on_only_while_the_gateway_lists_it() {
+        let seat = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
+        let mock = tamma_brain_client::mock::MockBrain::start(seat, "SENTINEL-settles")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let service = BrainService::open(
+            tamma_brain_client::BrainConfig::new(dir.path().into()),
+            Arc::new(tamma_brain_client::service::RefusingExecutor),
+        )
+        .unwrap();
+        service
+            .configure(
+                serde_json::from_value(
+                    json!({"tamma_ai_enabled": true, "brain_url": mock.url(), "engine": "full"}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        service.accept_workflow_consent().unwrap();
+        service
+            .set_session(serde_json::from_value(json!({"seat_jwt": seat})).unwrap())
+            .await
+            .unwrap();
+        let intake = BrainRequirements {
+            service: Arc::new(service),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        assert!(!intake.settles_ask());
+        for (header, on) in [(Some("requirements_settled_by"), true), (None, false)] {
+            mock.set_gateway_capabilities(header);
+            intake
+                .service
+                .register_device(tamma_brain_client::service::RegisterParams::default())
+                .await
+                .unwrap();
+            assert_eq!(intake.settles_ask(), on, "{header:?}");
+        }
     }
 
     #[test]

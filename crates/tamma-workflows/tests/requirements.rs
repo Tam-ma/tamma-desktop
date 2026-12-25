@@ -1471,7 +1471,7 @@ fn a_point_worded_as_before_is_not_asked_twice_and_stays_open_in_the_document() 
 
 /// #1109 re-review (Fable, blocker 1): the last assessment is still vague, and
 /// its point restates the question the person already answered ("use your judgment"). The
-/// person is not asked it again: Tamma's decision, resting on their answer, stands in the
+/// person is not asked it again: Tamma's own choice, with the answer that left it open, stands in the
 /// document, whether the writer moved the point to assumptions or kept it listed with its link
 /// and its decision, as the send-back asks.
 #[test]
@@ -1518,7 +1518,7 @@ fn an_answered_point_the_last_assessment_repeats_is_tammas_decision() {
             "case={case}: not asked again"
         );
         assert!(
-            doc.contains("Admins and accountants may export (Tamma's decision, resting on the person's answer to"),
+            doc.contains("Admins and accountants may export (Tamma's own choice, not the person's: asked"),
             "case={case}"
         );
         let writes = model.stages().iter().filter(|s| *s == "write").count();

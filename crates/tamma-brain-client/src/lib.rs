@@ -32,6 +32,7 @@ pub mod driver;
 pub mod engine;
 pub mod error;
 pub mod fill;
+pub mod gateway;
 pub mod github;
 pub mod github_app;
 #[cfg(any(test, feature = "mock"))]
