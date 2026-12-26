@@ -666,7 +666,8 @@ fn after_a_restart_a_run_that_waits_for_the_person_holds_up_nothing_else() {
     cloud.restarted.store(true, SeqCst);
     let wf = Arc::new(h.open());
     wf.set_cloud_planner(cloud.clone());
-    let drives: Arc<Mutex<Vec<(String, std::thread::JoinHandle<()>)>>> = Arc::default();
+    type Drives = Mutex<Vec<(String, std::thread::JoinHandle<()>)>>;
+    let drives: Arc<Drives> = Arc::default();
     let (weak, kept) = (Arc::downgrade(&wf), drives.clone());
     wf.set_kicker(Arc::new(move |id: String| {
         let (weak, run) = (weak.clone(), id.clone());
