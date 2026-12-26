@@ -320,6 +320,7 @@ impl ScriptedDevAgent {
                             error: (*error).to_owned(),
                         })
                         .collect(),
+                    npmrc_failure: None,
                 },
             });
     }

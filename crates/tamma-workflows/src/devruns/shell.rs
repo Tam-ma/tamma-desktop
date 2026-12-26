@@ -28,6 +28,9 @@ const MAX_REFUSAL_LINES: usize = 3;
 
 /// The reason code of the wait a run stops at when its agent cannot run commands.
 pub const CANNOT_RUN_COMMANDS: &str = "cannot_run_commands";
+/// The reason code of the wait a run stops at when a step's `npm`, `pnpm`, or `yarn` command
+/// failed because `~/.npmrc` is closed.
+pub const CLOSED_NPMRC: &str = "closed_npmrc";
 
 /// One shell command that failed: what ran and what it said (kept on this computer only).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +47,8 @@ pub struct ShellTally {
     pub calls: u32,
     #[serde(default)]
     pub trailing_failures: Vec<ShellFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npmrc_failure: Option<ShellFailure>,
 }
 
 impl ShellTally {
@@ -344,6 +349,34 @@ pub fn broken(streak: &[ShellFailure]) -> Option<&ShellFailure> {
     (programs.len() >= MIN_SHELL_PROGRAMS).then(|| &last[last.len() - 1])
 }
 
+/// The `npm`, `pnpm`, or `yarn` failure in `turn` that failed because `~/.npmrc` is closed,
+/// if any. Narrowly matched so ordinary package-manager failures never trigger this stop.
+pub fn closed_npmrc(turn: &ShellTally) -> Option<&ShellFailure> {
+    if let Some(f) = turn.npmrc_failure.as_ref() {
+        if tamma_providers::shell_tally::is_closed_npmrc_failure(&f.command, &f.error) {
+            return Some(f);
+        }
+    }
+    turn.trailing_failures
+        .iter()
+        .rev()
+        .find(|f| tamma_providers::shell_tally::is_closed_npmrc_failure(&f.command, &f.error))
+}
+
+/// Plain message shown on the wait card when a step's `npm`, `pnpm`, or `yarn` command failed
+/// because `~/.npmrc` is closed.
+pub fn npmrc_question(seen: &ShellFailure) -> String {
+    let install = match program(&seen.command).as_str() {
+        "pnpm" => "pnpm install",
+        "yarn" => "yarn install",
+        _ => "npm install",
+    };
+    format!(
+        "This step ran `{}` and could not install packages because `~/.npmrc` is closed. Tamma keeps `~/.npmrc` closed to a step's commands so they can't read your private registry tokens. Install the packages yourself in the project folder (for example with `{install}`), then choose Try again to continue, or Stop.",
+        clip(&seen.command, 120)
+    )
+}
+
 /// The question on the card the run stops at: what Tamma saw, in the agent's own words.
 pub fn question(seen: &ShellFailure) -> String {
     let error = seen.error.trim();
@@ -378,6 +411,7 @@ mod tests {
         ShellTally {
             calls,
             trailing_failures: failures.iter().map(|(c, e)| fail(c, e)).collect(),
+            npmrc_failure: None,
         }
     }
 
@@ -610,5 +644,40 @@ mod tests {
         );
         assert_eq!(program("cd /repo"), "cd");
         assert_eq!(program(""), "");
+    }
+
+    #[test]
+    fn closed_npmrc_produces_plain_message_and_ignores_ordinary_failures() {
+        let auth = turn(
+            1,
+            &[(
+                "pnpm install",
+                "ERR_PNPM_FETCH_401 GET https://registry.example.test/pkg: Unauthorized - 401",
+            )],
+        );
+        let seen = closed_npmrc(&auth).expect("should match 401 pnpm install");
+        let msg = npmrc_question(seen);
+        assert!(msg.contains("~/.npmrc"), "{msg}");
+        assert!(msg.contains("pnpm install"), "{msg}");
+        assert!(msg.contains("project folder"), "{msg}");
+        assert!(msg.contains("Try again"), "{msg}");
+
+        let ordinary = turn(
+            1,
+            &[(
+                "npm install nonexistent-pkg",
+                "npm error code E404\nnpm error 404 Not Found",
+            )],
+        );
+        assert!(closed_npmrc(&ordinary).is_none());
+
+        let test_401 = turn(
+            1,
+            &[(
+                "npm test",
+                "FAIL test/api.test.js: expected 401 Unauthorized\nnpm ERR! code E401",
+            )],
+        );
+        assert!(closed_npmrc(&test_401).is_none());
     }
 }
