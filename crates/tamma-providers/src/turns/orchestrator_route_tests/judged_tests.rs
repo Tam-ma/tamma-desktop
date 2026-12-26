@@ -133,7 +133,7 @@ pub(super) fn ask_in(
 /// the card goes up: a 300 KB command (`shell.oversize`) takes 1.6-3.3 s to read in a debug
 /// build on a busy machine. With a 2 s wait, the bound ran out first: the ask came back
 /// "approval timed out" with no audit recorded yet, in 15-98% of runs under load.
-const ANSWERED_ASK_BOUND: Duration = Duration::from_secs(120);
+pub(super) const ANSWERED_ASK_BOUND: Duration = Duration::from_secs(120);
 
 /// [`ask_in`] at `dial`.
 pub(super) fn ask_at(
