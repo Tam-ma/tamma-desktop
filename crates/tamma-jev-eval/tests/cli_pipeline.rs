@@ -142,3 +142,44 @@ fn converted_choice_labels_restrict_the_options_in_point_order() {
     assert_eq!(decoded[0].allowed(), ["ask", "refuse"]);
     assert_eq!(decoded[0].expected.as_deref(), Some("refuse"));
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn live_run_without_key_refuses_real_keychain_in_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: &[bool] = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &strip_runner_env in cases {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tamma-jev-eval"));
+        cmd.current_dir(dir.path())
+            .args(["run", "--live", "--points", "no-such-point", "--state-root"])
+            .arg(dir.path())
+            .env_remove(tamma_jev_eval::key::KEY_ENV)
+            .env_remove(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV);
+        if strip_runner_env {
+            cmd.env_remove("NEXTEST").env_remove("CARGO_TARGET_TMPDIR");
+            for (key, _) in std::env::vars_os() {
+                if key
+                    .to_str()
+                    .is_some_and(|k| k.starts_with("CARGO_BIN_EXE_"))
+                {
+                    cmd.env_remove(&key);
+                }
+            }
+        }
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "strip_runner_env={strip_runner_env}: expected refusal, stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains("real OS keychain"),
+            "strip_runner_env={strip_runner_env}: unexpected stderr: {stderr}"
+        );
+    }
+}

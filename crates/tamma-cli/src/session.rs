@@ -335,6 +335,11 @@ fn daemon_command(root: &StateRoot) -> Result<Cmd, CliError> {
     for var in tamma_core::unattended::SECRET_ENV {
         cmd.env_remove(var);
     }
+    // Keep a detached daemon spawned from a test off the real OS keychain even after this CLI
+    // process exits and the daemon is re-parented.
+    if tamma_core::os_keychain::is_test_harness() {
+        cmd.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
+    }
     Ok(cmd)
 }
 
