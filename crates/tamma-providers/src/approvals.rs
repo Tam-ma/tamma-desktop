@@ -1,5 +1,6 @@
 //! Narrow approval rules for a daemon-owned project turn.
 use crate::driver::ApprovalRequest;
+pub use crate::env_access::is_worktree_escape_refusal;
 use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
 use crate::tool_actions::{Own, ToolAction};
 use serde::{Deserialize, Serialize};

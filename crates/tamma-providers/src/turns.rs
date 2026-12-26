@@ -6800,12 +6800,29 @@ mod tests {
 
     #[test]
     fn cd_parent_from_managed_worktree_uses_worktree_escape_refusal_not_env_refusal() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = std::fs::canonicalize(dir.path()).unwrap();
-        let wt = state.join("worktrees").join("proj-a").join("run-1");
+        static TEST_STATE: std::sync::LazyLock<std::path::PathBuf> =
+            std::sync::LazyLock::new(|| {
+                if let Some(existing) = tamma_decide::env_floor::state_root() {
+                    return std::fs::canonicalize(&existing).unwrap_or(existing);
+                }
+                let dir = tempfile::tempdir().unwrap().keep();
+                let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+                tamma_decide::env_floor::set_state_root(&canon);
+                canon
+            });
+        let state = &*TEST_STATE;
+        let run_dir = tempfile::Builder::new()
+            .prefix("wt-escape-")
+            .tempdir_in(state.join("worktrees"))
+            .unwrap_or_else(|_| {
+                std::fs::create_dir_all(state.join("worktrees")).unwrap();
+                tempfile::Builder::new()
+                    .prefix("wt-escape-")
+                    .tempdir_in(state.join("worktrees"))
+                    .unwrap()
+            });
+        let wt = run_dir.path().join("run-1");
         std::fs::create_dir_all(&wt).unwrap();
-        let prev_state = tamma_decide::env_floor::state_root();
-        tamma_decide::env_floor::set_state_root(&state);
 
         let policy = crate::approvals::ReadPolicy {
             dial: 100,
@@ -6822,11 +6839,34 @@ mod tests {
         };
         assert!(policy.env_denied(Some(&wt), &cd_escape));
         assert!(policy.worktree_escape_denied(Some(&wt), &cd_escape));
+        let classified = policy.classify("", "", Some(&wt), &cd_escape);
+        let entries: Vec<_> = classified.request.action.all_entries().collect();
+        assert!(crate::env_access::is_worktree_escape_refusal(
+            &cd_escape, &entries
+        ));
         assert!(!WORKTREE_ESCAPE_REFUSAL.contains("worktrees"));
         assert!(!WORKTREE_ESCAPE_REFUSAL.contains("settings"));
         assert!(WORKTREE_ESCAPE_REFUSAL.contains("cd .."));
 
-        // Direct Tamma state / settings access still stays refused with ENV_REFUSAL (not worktree escape).
+        // Non-shell tools aimed at `<state>/worktrees/...` must NEVER get the shell `cd ..` text.
+        let read_other_wt = ApprovalRequest {
+            request_id: "r-read".into(),
+            tool_name: "Read".into(),
+            input: json!({"file_path": state.join("worktrees").join("other").display().to_string()}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert!(policy.env_denied(Some(&wt), &read_other_wt));
+        assert!(!policy.worktree_escape_denied(Some(&wt), &read_other_wt));
+        let read_classified = policy.classify("", "", Some(&wt), &read_other_wt);
+        let read_entries: Vec<_> = read_classified.request.action.all_entries().collect();
+        assert!(!crate::env_access::is_worktree_escape_refusal(
+            &read_other_wt,
+            &read_entries
+        ));
+
+        // Direct Tamma state / settings access still stays refused with ENV_REFUSAL.
         let tamma_db = ApprovalRequest {
             request_id: "r2".into(),
             tool_name: "Bash".into(),
@@ -6837,10 +6877,6 @@ mod tests {
         };
         assert!(policy.env_denied(Some(&wt), &tamma_db));
         assert!(!policy.worktree_escape_denied(Some(&wt), &tamma_db));
-
-        if let Some(prev) = prev_state {
-            tamma_decide::env_floor::set_state_root(&prev);
-        }
     }
 }
 

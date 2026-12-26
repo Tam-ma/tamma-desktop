@@ -378,7 +378,7 @@ pub(crate) fn run_fixing(
     wf: &crate::engine::WorkflowRow,
     failed: &[String],
     now: &str,
-) -> Result<Option<String>> {
+) -> Result<()> {
     let checks = failed.join(", ");
     let text = format!(
         "Checks failed before merge: {checks}. Nothing was merged; Tamma is fixing them once by itself, then checks again."
@@ -404,7 +404,7 @@ pub(crate) fn run_fixing(
     .tag("projectId", &wf.project_id)
     .tag("workflowId", &wf.workflow_id)
     .emit(tx)?;
-    Ok(None)
+    Ok(())
 }
 
 /// Why a turn woken about an open run cannot start another run for the same work.
@@ -4813,11 +4813,14 @@ impl Workflows {
             if only_asked {
                 break (String::new(), None, None);
             }
-            // A completed non-dry-run `workflow.start` (alone or alongside completed lookups)
-            // announces the started run in plain code without spending another AI turn.
-            if let Some(started_announcement) =
-                plain_start_announcement(&tool_results, reply.tool_calls.len())
-            {
+            // When `workflow.start` was the only tool call in the turn and completed (not a dry
+            // run), end directly without spending a follow-up AI turn just to say "I've started".
+            if let Some(started_announcement) = plain_start_announcement(
+                &tool_results,
+                reply.tool_calls.len(),
+                emitted_step_text,
+                &text,
+            ) {
                 break (started_announcement, None, None);
             }
             req.prompt
@@ -5254,30 +5257,30 @@ fn starts_work(tool: &str) -> bool {
     matches!(tool, "workflow.start" | "issue.work")
 }
 
-/// When every tool call in the just-finished round was either a completed lookup or a completed
-/// non-dry-run `workflow.start` (with at least one started run), returns a plain-code chat
-/// announcement so Tamma does not spend a second AI turn just to say "I've started".
-fn plain_start_announcement(tool_results: &[Value], round_count: usize) -> Option<String> {
-    if round_count == 0 || tool_results.len() < round_count {
+/// When `workflow.start` was the only tool call in the turn and completed (not a dry run),
+/// returns a plain-code chat announcement (or empty string if step text was already emitted in
+/// the person's language) so Tamma does not spend a second AI turn just to say "I've started".
+/// Any turn that also ran lookups or earlier tool rounds keeps its follow-up turn so answers are
+/// never dropped.
+fn plain_start_announcement(
+    tool_results: &[Value],
+    round_count: usize,
+    emitted_step_text: bool,
+    user_text: &str,
+) -> Option<String> {
+    if round_count != 1 || tool_results.len() != 1 {
         return None;
     }
-    let round = &tool_results[tool_results.len() - round_count..];
-    let mut started: Option<&Value> = None;
-    for r in round {
-        let tool = r["tool"].as_str()?;
-        if r["status"] != "completed" {
-            return None;
-        }
-        if tool == "workflow.start" {
-            if r["dry_run"] == true {
-                return None;
-            }
-            started = Some(r);
-        } else if !lookup_tool(tool) {
-            return None;
-        }
+    let r = &tool_results[0];
+    if r["tool"].as_str() != Some("workflow.start")
+        || r["status"] != "completed"
+        || r["dry_run"] == true
+    {
+        return None;
     }
-    let r = started?;
+    if emitted_step_text {
+        return Some(String::new());
+    }
     let title = r["flow_title"]
         .as_str()
         .map(str::trim)
@@ -5286,11 +5289,23 @@ fn plain_start_announcement(tool_results: &[Value], round_count: usize) -> Optio
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    Some(match (title, wf_id) {
-        (Some(title), Some(wf_id)) => format!("Started {title} (run {wf_id})."),
-        (Some(title), None) => format!("Started {title}."),
-        (None, Some(wf_id)) => format!("Started run {wf_id}."),
-        (None, None) => "Started the run.".to_owned(),
+    let arabic = user_text
+        .chars()
+        .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+    Some(if arabic {
+        match (title, wf_id) {
+            (Some(title), Some(wf_id)) => format!("تم بدء {title} (التشغيل {wf_id})."),
+            (Some(title), None) => format!("تم بدء {title}."),
+            (None, Some(wf_id)) => format!("تم بدء التشغيل {wf_id}."),
+            (None, None) => "تم بدء التشغيل.".to_owned(),
+        }
+    } else {
+        match (title, wf_id) {
+            (Some(title), Some(wf_id)) => format!("Started {title} (run {wf_id})."),
+            (Some(title), None) => format!("Started {title}."),
+            (None, Some(wf_id)) => format!("Started run {wf_id}."),
+            (None, None) => "Started the run.".to_owned(),
+        }
     })
 }
 
@@ -6050,18 +6065,29 @@ mod chat_attachment_tests {
         let started = json!({
             "tool": "workflow.start",
             "status": "completed",
-            "flow_title": "Coding",
+            "flow_title": "coding",
             "result": {"workflow_id": "wf-123"},
         });
         assert_eq!(
-            plain_start_announcement(std::slice::from_ref(&started), 1),
-            Some("Started Coding (run wf-123).".to_owned())
+            plain_start_announcement(std::slice::from_ref(&started), 1, false, "Fix the bug"),
+            Some("Started coding (run wf-123).".to_owned())
+        );
+        // When step text was already emitted in the person's language, emit no extra line.
+        assert_eq!(
+            plain_start_announcement(std::slice::from_ref(&started), 1, true, "Fix the bug"),
+            Some(String::new())
+        );
+        // Arabic user message gets Arabic announcement.
+        assert_eq!(
+            plain_start_announcement(std::slice::from_ref(&started), 1, false, "أصلح الخطأ"),
+            Some("تم بدء coding (التشغيل wf-123).".to_owned())
         );
 
-        let lookup = json!({"tool": "workflow.list", "status": "completed"});
+        // Lookups in the same round keep their follow-up turn so their answer is never dropped.
+        let lookup = json!({"tool": "workflow.status", "status": "completed"});
         assert_eq!(
-            plain_start_announcement(&[lookup.clone(), started.clone()], 2),
-            Some("Started Coding (run wf-123).".to_owned())
+            plain_start_announcement(&[lookup, started.clone()], 2, false, "Status and start"),
+            None
         );
 
         let dry = json!({
@@ -6070,15 +6096,21 @@ mod chat_attachment_tests {
             "dry_run": true,
             "result": {"workflow_id": "wf-dry"},
         });
-        assert_eq!(plain_start_announcement(&[dry], 1), None);
+        assert_eq!(plain_start_announcement(&[dry], 1, false, "Dry run"), None);
 
         let pending_card = json!({
             "tool": "workflow.start",
             "status": "approval_required",
         });
-        assert_eq!(plain_start_announcement(&[pending_card], 1), None);
+        assert_eq!(
+            plain_start_announcement(&[pending_card], 1, false, "Start"),
+            None
+        );
 
         let denied = json!({"tool": "workflow.cancel", "status": "denied"});
-        assert_eq!(plain_start_announcement(&[started, denied], 2), None);
+        assert_eq!(
+            plain_start_announcement(&[started, denied], 2, false, "Start"),
+            None
+        );
     }
 }

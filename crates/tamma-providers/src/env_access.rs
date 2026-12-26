@@ -1542,10 +1542,24 @@ pub(crate) fn denied(
 /// True when `trigger` is a shell command stepping out of a managed worktree into the
 /// worktrees parent directory (`OpenedPath` on `dir`/`worktrees`), rather than targeting a
 /// production endpoint or Tamma's own settings/database.
-pub(crate) fn is_worktree_escape_trigger(trigger: &StateRootTrigger) -> bool {
+pub fn is_worktree_escape_trigger(trigger: &StateRootTrigger) -> bool {
     trigger.kind == StateRootTriggerKind::OpenedPath
         && trigger.entry.kind == "dir"
         && trigger.entry.name == "worktrees"
+}
+
+/// True when `req` is a shell command and at least one refused action entry carries a
+/// worktree-escape `StateRootTrigger`. Non-shell tools (`Read`, `Write`, `Edit`, `Glob`, ...)
+/// always return `false`.
+pub fn is_worktree_escape_refusal(req: &ApprovalRequest, entries: &[&ActionEntry]) -> bool {
+    let canonical = crate::tool_actions::canonical(req);
+    is_shell(&canonical)
+        && entries.iter().any(|e| {
+            e.refused
+                && e.state_root_trigger
+                    .as_ref()
+                    .is_some_and(is_worktree_escape_trigger)
+        })
 }
 
 /// True when the environment access floor refuses `req` specifically because a shell command
