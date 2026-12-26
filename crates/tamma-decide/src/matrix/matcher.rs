@@ -390,7 +390,8 @@ pub struct MatchContext {
     /// Entry cap for the recursive tree walk (defaults to `MAX_TREE_WALK_ENTRIES`).
     tree_walk_entry_cap: usize,
     /// How long one classification's walks may take together (defaults to `MAX_WALK_DURATION`).
-    /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
+    /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`. This crate's unit tests
+    /// default to `MAX_TEST_WALK_DURATION`: a busy test machine must not change what they find.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
     /// Test fixtures only: the walk deadline passes after this many checks of it
@@ -483,7 +484,11 @@ impl Default for MatchContext {
             bundled_cli: None,
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
-            walk_budget: MAX_WALK_DURATION,
+            walk_budget: if cfg!(test) {
+                MAX_TEST_WALK_DURATION
+            } else {
+                MAX_WALK_DURATION
+            },
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_deadline_checks: None,
             walk_cap: None,
