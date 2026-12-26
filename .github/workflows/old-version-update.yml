@@ -21,7 +21,7 @@ on:
       to:
         description: "New published release tag to upgrade to"
         type: string
-        default: "v0.1.78"
+        default: "v0.1.79"
   pull_request:
     paths:
       - ".github/workflows/old-version-update.yml"
@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   upgrade-data:
-    name: Upgrade data (${{ inputs.from || 'v0.1.26' }} -> ${{ inputs.to || 'v0.1.78' }})
+    name: Upgrade data (${{ inputs.from || 'v0.1.26' }} -> ${{ inputs.to || 'v0.1.79' }})
     permissions:
       contents: read
     runs-on: macos-latest
@@ -48,7 +48,7 @@ jobs:
         shell: bash
     env:
       FROM_TAG: ${{ inputs.from || 'v0.1.26' }}
-      TO_TAG: ${{ inputs.to || 'v0.1.78' }}
+      TO_TAG: ${{ inputs.to || 'v0.1.79' }}
       RELEASE_REPO: Tam-ma/tamma-desktop
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -84,7 +84,7 @@ jobs:
           retention-days: 14
 
   live-update-feed:
-    name: Live updater feed (${{ inputs.from || 'v0.1.26' }} -> ${{ inputs.to || 'v0.1.78' }})
+    name: Live updater feed (${{ inputs.from || 'v0.1.26' }} -> ${{ inputs.to || 'v0.1.79' }})
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -94,7 +94,7 @@ jobs:
         shell: bash
     env:
       FROM_TAG: ${{ inputs.from || 'v0.1.26' }}
-      TO_TAG: ${{ inputs.to || 'v0.1.78' }}
+      TO_TAG: ${{ inputs.to || 'v0.1.79' }}
       RELEASE_REPO: Tam-ma/tamma-desktop
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
