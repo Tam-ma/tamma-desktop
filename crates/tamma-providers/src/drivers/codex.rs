@@ -1617,7 +1617,8 @@ pub struct CodexDriver {
     health: HarnessDriver,
     /// Codex's machine-wide settings folder.
     machine: PathBuf,
-    /// Whether to apply Windows elevated-sandbox detection (`cfg!(windows)` in production).
+    /// Whether Codex runs as on Windows: its sandbox is asked for, and `exec` is not started
+    /// (`cfg!(windows)` in production).
     windows: bool,
 }
 
@@ -1842,7 +1843,7 @@ impl CodexDriver {
         self
     }
 
-    /// Overrides Windows elevated-sandbox detection (tests).
+    /// Whether Codex runs as on Windows, whatever this computer is (tests).
     pub fn with_windows(mut self, windows: bool) -> Self {
         self.windows = windows;
         self
@@ -2769,7 +2770,7 @@ impl CodexDriver {
         }
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
-        if cfg!(windows) {
+        if self.windows {
             return Err(codex_refuse::refuse(
                 "Tamma did not start Codex: on Windows, `codex exec` can't ask before a command runs. Remove `transport` from this account's settings, or use another tool."
                     .into(),
