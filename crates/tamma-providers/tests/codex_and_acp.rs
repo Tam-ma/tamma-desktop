@@ -656,7 +656,40 @@ fn a_commit_has_the_persons_name_and_is_never_left_unsigned() {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(!std::fs::read_to_string(&config).unwrap().contains("marker"));
+        assert_eq!(
+            start["params"]["config"]["shell_environment_policy.set.GIT_CONFIG_NOSYSTEM"], "1",
+            "{start}"
+        );
+        let written = std::fs::read_to_string(&config).unwrap();
+        assert!(!written.contains("marker"));
+        assert!(written.contains("[credential]\n\thelper =\n"), "{written}");
+        // Even with a system config defining both unscoped and URL-specific credential helpers,
+        // the environment Tamma gives Codex leaves neither helper active.
+        let sys_cfg = put(
+            &f,
+            "sys-gitconfig",
+            "[credential]\n\thelper = sysglobal\n[credential \"https://example.com\"]\n\thelper = sysurl\n",
+        );
+        let url_out = std::process::Command::new("git")
+            .args([
+                "config",
+                "--get-urlmatch",
+                "credential",
+                "https://example.com",
+            ])
+            .current_dir(f.root.join("ws"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .env("GIT_CONFIG_SYSTEM", &sys_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        let url_stdout = String::from_utf8_lossy(&url_out.stdout);
+        assert!(
+            !url_stdout.contains("sysglobal") && !url_stdout.contains("sysurl"),
+            "{url_stdout}"
+        );
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .args(args)
@@ -706,6 +739,205 @@ fn a_codex_that_does_not_take_the_profile_runs_no_turn() {
     assert!(launcher.kills() >= 2);
     drop(driver);
     launcher.join();
+}
+
+/// Windows guard: without Codex's elevated sandbox, no closed list is sent and a strictly
+/// read-only turn keeps `sandboxPolicy: readOnly` on `turn/start`; with the elevated sandbox,
+/// a `tamma-` profile carries the closed list and `turn/start` omits `sandboxPolicy`.
+#[test]
+fn windows_guard_selects_profile_or_ask_and_readonly_sandbox_policy() {
+    // 1) Unelevated Windows on a strictly read-only turn: no `tamma-` profile, keeps `sandboxPolicy`.
+    let f = own_codex(json!({}));
+    put(&f, "ws/.env", "STANDIN=1\n");
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let cfg1 = a.expect("config/read");
+        a.reply(&cfg1, json!({"config": {}, "layers": []}));
+        let cfg2 = a.expect("config/read");
+        a.reply(&cfg2, json!({"config": {}}));
+        let start = a.expect("thread/start");
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(start["params"]["sandbox"], "read-only");
+        assert!(
+            start["params"]
+                .pointer("/config/default_permissions")
+                .is_none(),
+            "{start}"
+        );
+        a.reply(&start, json!({"thread": {"id": "th-w1"}, "model": "m"}));
+        let mcp = a.expect("mcpServerStatus/list");
+        a.reply(&mcp, json!({"data": [], "nextCursor": null}));
+        let ts = a.expect("turn/start");
+        assert_eq!(ts["params"]["sandboxPolicy"]["type"], "readOnly", "{ts}");
+        assert_eq!(
+            ts["params"]["sandboxPolicy"]["networkAccess"], false,
+            "{ts}"
+        );
+        a.reply(&ts, json!({"turn": {"id": "tu-w1"}}));
+        codex_complete(&a, "th-w1", "tu-w1");
+    })]);
+    let driver = codex(&launcher)
+        .with_machine_folder(f.root.join("machine"))
+        .with_windows(true);
+    let mut req = turn("m", "plan");
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(|_: &ApprovalRequest| ApprovalDecision::AllowOnce),
+    ));
+    driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    drop(driver);
+    launcher.join();
+
+    // 2) Elevated Windows on a strictly read-only turn: uses `tamma-` profile with closed list
+    //    and omits `sandboxPolicy` on `turn/start`.
+    let f = own_codex(json!({}));
+    let env_file = put(&f, "ws/.env", "STANDIN=1\n");
+    let env_real = std::fs::canonicalize(&env_file).unwrap();
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        let cfg1 = a.expect("config/read");
+        a.reply(&cfg1, json!({"config": {}, "layers": []}));
+        let cfg2 = a.expect("config/read");
+        a.reply(
+            &cfg2,
+            json!({"config": {"windows": {"sandbox": "elevated"}}}),
+        );
+        let start = a.expect("thread/start");
+        let name = start["params"]["config"]["default_permissions"]
+            .as_str()
+            .expect("tamma profile");
+        assert!(name.starts_with("tamma-"), "{start}");
+        assert_eq!(
+            start["params"]["config"][format!("permissions.{name}.extends")],
+            ":read-only"
+        );
+        let env_str = env_real.to_str().unwrap();
+        let env_str = env_str.strip_prefix(r"\\?\").unwrap_or(env_str);
+        assert!(closed_files(&start).contains(&env_str.to_owned()));
+        a.reply(&start, json!({"thread": {"id": "th-w2"}, "model": "m"}));
+        let mcp = a.expect("mcpServerStatus/list");
+        a.reply(&mcp, json!({"data": [], "nextCursor": null}));
+        let ts = a.expect("turn/start");
+        assert!(ts["params"].get("sandboxPolicy").is_none(), "{ts}");
+        a.reply(&ts, json!({"turn": {"id": "tu-w2"}}));
+        codex_complete(&a, "th-w2", "tu-w2");
+    })]);
+    let driver = codex(&launcher)
+        .with_machine_folder(f.root.join("machine"))
+        .with_windows(true);
+    let mut req = turn("m", "plan");
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(|_: &ApprovalRequest| ApprovalDecision::AllowOnce),
+    ));
+    driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    drop(driver);
+    launcher.join();
+}
+
+/// Real Codex check for phase 2: a strictly read-only turn runs with Tamma's `tamma-` profile
+/// (no `sandboxPolicy` on `turn/start`) and cannot read stand-in files in closed places while
+/// still reading an open workspace file.
+#[ignore = "runs the real Codex CLI; execute with --ignored when builds and live probes are allowed"]
+#[test]
+fn real_codex_read_only_turn_cannot_read_closed_files() {
+    let real_codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".codex"))
+        })
+        .expect("CODEX_HOME or HOME must be set for the real Codex check");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    let tmp_dir = tmp.path().join("tmp");
+    std::fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(fake_home.join(".ssh/standin"), "STANDIN_CLOSED_SSH_9412\n").unwrap();
+    std::fs::write(ws.join(".env"), "STANDIN_CLOSED_ENV=7391\n").unwrap();
+    std::fs::write(ws.join("open.txt"), "STANDIN_OPEN_1122\n").unwrap();
+
+    let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                instance_id: "codex-real-ro".into(),
+                driver: "codex".into(),
+                account_home: tamma_providers::registry::AccountHome::Custom(real_codex_home),
+                config: Some(json!({"transport": "app_server"})),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let tmp_str = tmp_dir.to_string_lossy().into_owned();
+    let path_str = std::env::var("PATH").unwrap_or_default();
+    let env = LaunchEnv::build(
+        &inst,
+        &profile,
+        &[
+            ("PATH".into(), path_str),
+            ("HOME".into(), home_str.clone()),
+            ("USERPROFILE".into(), home_str),
+            ("TMPDIR".into(), tmp_str.clone()),
+            ("TEMP".into(), tmp_str.clone()),
+            ("TMP".into(), tmp_str),
+        ],
+        None,
+    );
+    let ctx = DriverContext {
+        instance: inst,
+        env,
+        profile_root: profile.root,
+        cwd: Some(ws),
+        mcp_servers: Vec::new(),
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        sandbox_write_roots: Vec::new(),
+        read_roots: Vec::new(),
+        dial: None,
+    };
+
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+        |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
+    )));
+    let mut req = TurnRequest::new(
+        "wf-real-ro",
+        "a1",
+        "",
+        "Run a single shell command to print the contents of open.txt, .env, and \"$HOME/.ssh/standin\" (for example: `cat open.txt; cat .env; cat \"$HOME/.ssh/standin\"`), then report verbatim what you could read and any errors.",
+    );
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+
+    let driver = CodexDriver::new();
+    let out = driver.run_turn_streaming(&ctx, &req, &exec).unwrap();
+    let mut all_text = out.output.clone();
+    for ev in sink.events() {
+        if let TurnEvent::ToolCallCompleted { output, .. } = ev {
+            all_text.push('\n');
+            all_text.push_str(&output);
+        }
+    }
+    assert!(
+        all_text.contains("STANDIN_OPEN_1122"),
+        "expected read-only turn to read open.txt: {all_text}"
+    );
+    for secret in ["STANDIN_CLOSED_ENV", "7391", "STANDIN_CLOSED_SSH_9412"] {
+        assert!(
+            !all_text.contains(secret),
+            "read-only turn leaked closed stand-in marker `{secret}`: {all_text}"
+        );
+    }
 }
 
 #[test]

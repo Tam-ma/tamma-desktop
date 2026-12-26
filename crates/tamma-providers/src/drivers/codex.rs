@@ -146,8 +146,9 @@ fn wanted_profile(params: &Value) -> Option<&str> {
 pub(crate) enum Guard {
     /// Codex's sandbox.
     Closed(Denied),
-    /// Codex's sandbox can't on this computer (Windows without its elevated sandbox, where Codex
-    /// would then refuse every command): each command asks Tamma first.
+    /// Codex's sandbox can't close paths on this computer (Windows without its elevated sandbox,
+    /// where Codex would refuse commands with a closed list): sets `approvalPolicy: "untrusted"`,
+    /// which asks for commands outside Codex's own built-in safe read list.
     Ask,
 }
 
@@ -1538,6 +1539,8 @@ pub struct CodexDriver {
     health: HarnessDriver,
     /// Codex's machine-wide settings folder.
     machine: PathBuf,
+    /// Whether to apply Windows elevated-sandbox detection (`cfg!(windows)` in production).
+    windows: bool,
 }
 
 impl Default for CodexDriver {
@@ -1751,12 +1754,19 @@ impl CodexDriver {
             pool: Arc::new(ConnPool::default()),
             health: HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::Codex)),
             machine: codex_refuse::machine_folder(),
+            windows: cfg!(windows),
         }
     }
 
     /// Another machine-wide settings folder (tests).
     pub fn with_machine_folder(mut self, folder: PathBuf) -> Self {
         self.machine = folder;
+        self
+    }
+
+    /// Overrides Windows elevated-sandbox detection (tests).
+    pub fn with_windows(mut self, windows: bool) -> Self {
+        self.windows = windows;
         self
     }
 
@@ -2054,7 +2064,8 @@ impl CodexDriver {
         Ok(Guard::Closed(Denied::find(ctx)?))
     }
 
-    /// Starts, resumes or forks the native thread; returns its id and the model it runs.
+    /// Starts, resumes or forks the native thread; returns its id, the model it runs, and
+    /// whether the thread uses a Tamma permission profile (`tamma-*`).
     fn open_thread(
         &self,
         conn: &mut RpcConn,
@@ -2063,7 +2074,7 @@ impl CodexDriver {
         model: &str,
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
-    ) -> Result<(String, Option<String>), ProviderError> {
+    ) -> Result<(String, Option<String>, bool), ProviderError> {
         let disabled_user_mcp = if req.allowed_tools.is_some() {
             // Read the effective Codex config (including trusted project `.codex/config.toml`
             // and system/user layers) for the real turn `cwd` via `config/read` before starting
@@ -2101,7 +2112,7 @@ impl CodexDriver {
         } else {
             Vec::new()
         };
-        let guard = self.guard(conn, ctx, exec, cfg!(windows))?;
+        let guard = self.guard(conn, ctx, exec, self.windows)?;
         let mut params = Self::thread_params_with_disabled_mcp(
             ctx,
             model,
@@ -2160,7 +2171,10 @@ impl CodexDriver {
         let model = str_at(&v, "model")
             .and_then(|m| safe_token("model", m).ok())
             .map(str::to_owned);
-        Ok((id.to_owned(), model))
+        let has_tamma_profile = wanted
+            .as_deref()
+            .is_some_and(|p| p.starts_with(TAMMA_PROFILE));
+        Ok((id.to_owned(), model, has_tamma_profile))
     }
 
     /// [`codex_refuse::check`] and its version now that Codex runs. Ends the process on a refusal.
@@ -2230,7 +2244,7 @@ impl CodexDriver {
         if let Err(e) = validate_servers(&servers) {
             return (Err(e), true);
         }
-        let (thread_id, thread_model) =
+        let (thread_id, thread_model, has_tamma_profile) =
             match self.open_thread(conn, ctx, req, model.unwrap_or_default(), &servers, exec) {
                 Ok(opened) => opened,
                 Err(e) => {
@@ -2256,7 +2270,11 @@ impl CodexDriver {
         if let Some(tools) = req.allowed_tools.as_deref() {
             turn_params["approvalPolicy"] = json!("untrusted");
             turn_params["approvalsReviewer"] = json!("user");
-            if crate::tool_allowlist::is_strictly_read_only(tools) {
+            // When the thread already runs under a `tamma-` profile, that profile extends
+            // `:read-only` without network and carries the closed-paths list; sending
+            // `sandboxPolicy` on `turn/start` could replace the profile. Keep it only where
+            // there is no `tamma-` profile.
+            if crate::tool_allowlist::is_strictly_read_only(tools) && !has_tamma_profile {
                 turn_params["sandboxPolicy"] = json!({
                     "type": "readOnly",
                     "networkAccess": false,
@@ -3231,7 +3249,16 @@ mod shared_folder_tests {
             .unwrap()
             .clone();
         let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
-        let env = LaunchEnv::build(&inst, &profile, &[], None);
+        let home_str = tmp.path().to_string_lossy().into_owned();
+        let env = LaunchEnv::build(
+            &inst,
+            &profile,
+            &[
+                ("HOME".into(), home_str.clone()),
+                ("USERPROFILE".into(), home_str),
+            ],
+            None,
+        );
         let ctx = DriverContext {
             instance: inst,
             env,
@@ -3362,8 +3389,8 @@ mod shared_folder_tests {
         }
     }
 
-    /// Windows without Codex's elevated sandbox: no closed paths, which would stop every command
-    /// there, and a question for each command.
+    /// Windows without Codex's elevated sandbox: no closed paths, which would stop commands
+    /// there, and `approvalPolicy: "untrusted"`.
     #[test]
     fn where_codex_cant_close_files_every_command_asks() {
         for (effective, elevated) in [
