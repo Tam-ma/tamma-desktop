@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -371,24 +373,22 @@ def _run_tamma_json(tamma: Path, state_dir: Path, args: list[str]) -> dict[str, 
     return json.loads(text)
 
 
-def _check_provider_keychain_item_exists(state_dir: Path, account_id: str, env_var: str) -> bool:
-    """Check macOS keychain metadata (without -w, never reading or printing the value)."""
-    import hashlib
+def _keychain_stamp(service: str, account_parts: tuple[str, ...]) -> str | None:
+    """When the one keychain item was made and last changed; never reads its value.
 
-    scope = hashlib.sha256(str(state_dir.resolve()).encode("utf-8")).hexdigest()
-    proc = subprocess.run(
-        ["security", "dump-keychain"],
-        capture_output=True,
-        text=True,
-        timeout=15.0,
-    )
-    if proc.returncode != 0:
-        return False
-    return (
-        "app.tamma.desktop.provider-env" in proc.stdout
-        and f"{scope}/{account_id.lower()}/" in proc.stdout
-        and f"/{env_var}/" in proc.stdout
-    )
+    The releases have no Apple signature, so macOS asks the person before another version may
+    read an item: a read through the new version would wait here for a click forever.
+    """
+    proc = _run(["security", "dump-keychain"])
+    found = [
+        block
+        for block in proc.stdout.split("keychain: ")
+        if f'"svce"<blob>="{service}"' in block and all(part in block for part in account_parts)
+    ]
+    if len(found) != 1:
+        return None
+    dates = re.findall(r'"([cm]dat)"<timedate>=\S+\s+"(\d{14}Z)', found[0])
+    return " ".join(f"{k}={v}" for k, v in sorted(dates)) if len(dates) == 2 else None
 
 
 def _fill_old_daemon(
@@ -604,8 +604,6 @@ def _collect_live_state(
     state_dir: Path,
     repo_dir: Path,
     ids: dict[str, Any],
-    *,
-    is_new_version: bool,
 ) -> dict[str, Any]:
     """Read every user-visible artifact through the daemon's own CLI and socket RPCs."""
     project_id = ids["project_id"]
@@ -632,27 +630,13 @@ def _collect_live_state(
         roles = rpc.call("provider.roles.get", {})
         chain = rpc.call("provider.routing.chain.get", {"role": "orchestrator"})
         accounts = rpc.call("provider.account.list", {"include_removed": False}).get("accounts", [])
-        dk_check = rpc.call("decision.key.check", {})
 
-        provider_secret_status: Any = None
-        if is_new_version:
-            sec_list = rpc.call(
-                "provider.account.secret_env.list", {"instance_id": DUMMY_ACCOUNT_ID}
-            )
-            matching = [
-                v for v in sec_list.get("vars", []) if v.get("name") == DUMMY_ENV_VAR
-            ]
-            provider_secret_status = matching[0] if matching else None
-            provider_secret_present = bool(
-                matching
-                and matching[0].get("set") is True
-                and matching[0].get("readable") is True
-            )
-        else:
-            provider_secret_present = _check_provider_keychain_item_exists(
-                state_dir, DUMMY_ACCOUNT_ID, DUMMY_ENV_VAR
-            )
-            provider_secret_status = {"keychain_entry_present": provider_secret_present}
+    scope = hashlib.sha256(str(state_dir.resolve()).encode("utf-8")).hexdigest()
+    provider_stamp = _keychain_stamp(
+        "app.tamma.desktop.provider-env",
+        (f"{scope}/{DUMMY_ACCOUNT_ID}/", f"/{DUMMY_ENV_VAR}/"),
+    )
+    decision_stamp = _keychain_stamp("app.tamma.desktop.jev", (scope,))
 
     cli_status = _run_tamma_json(tamma, state_dir, ["status"])
     cli_dial = _run_tamma_json(tamma, state_dir, ["dial"])
@@ -707,9 +691,10 @@ def _collect_live_state(
         "accounts": accounts,
         "dummy_secret": {
             "env_var": DUMMY_ENV_VAR,
-            "provider_secret_present": provider_secret_present,
-            "provider_secret_status": provider_secret_status,
-            "decision_key_present": bool(dk_check.get("present")),
+            "provider_secret_present": provider_stamp is not None,
+            "provider_secret_status": provider_stamp,
+            "decision_key_present": decision_stamp is not None,
+            "decision_key_status": decision_stamp,
         },
         "cli": {
             "status_ok": bool(cli_status.get("ok")),
@@ -865,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
                     dummy_decision_key=dummy_decision_key,
                 )
                 live_from = _collect_live_state(
-                    daemon_from, tamma, state_dir, repo_dir, ids, is_new_version=False
+                    daemon_from, tamma, state_dir, repo_dir, ids
                 )
                 daemon_from.stop_cleanly()
             finally:
@@ -889,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 daemon_to1.start()
                 live_to1 = _collect_live_state(
-                    daemon_to1, tamma, state_dir, repo_dir, ids, is_new_version=True
+                    daemon_to1, tamma, state_dir, repo_dir, ids
                 )
                 daemon_to1.stop_cleanly()
             finally:
@@ -915,7 +900,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 daemon_to2.start()
                 live_to2 = _collect_live_state(
-                    daemon_to2, tamma, state_dir, repo_dir, ids, is_new_version=True
+                    daemon_to2, tamma, state_dir, repo_dir, ids
                 )
                 daemon_to2.stop_cleanly()
             finally:
@@ -986,7 +971,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 daemon_recover.start()
                 live_kill9 = _collect_live_state(
-                    daemon_recover, tamma, state_dir, repo_dir, ids, is_new_version=True
+                    daemon_recover, tamma, state_dir, repo_dir, ids
                 )
                 daemon_recover.stop_cleanly()
             finally:

@@ -313,7 +313,8 @@ def _sample_live_state(version: str = "0.1.26", boots: int = 1, role_id: str = "
         "dummy_secret": {
             "env_var": "DUMMY_PROVIDER_API_KEY",
             "provider_secret_present": True,
-            "provider_secret_status": {"set": True, "readable": True, "provider": "keychain"},
+            "provider_secret_status": "cdat=20261226080000Z mdat=20261226080000Z",
+            "decision_key_status": "cdat=20261226080000Z mdat=20261226080000Z",
             "decision_key_present": True,
         },
         "cli": {
@@ -545,9 +546,15 @@ class UpgradeComparisonSelfTest(unittest.TestCase):
             errs = compare_live_states(live, a_missing_key, expected_to_version="v0.1.79")
             self.assertTrue(any("dummy provider secret" in e for e in errs), errs)
 
+            # A rewritten keychain item fails loudly.
+            a_changed = _sample_live_state(version="0.1.79", boots=2, role_id="orchestrator")
+            a_changed["dummy_secret"]["decision_key_status"] = "cdat=x mdat=y"
+            errs = compare_live_states(live, a_changed, expected_to_version="v0.1.79")
+            self.assertTrue(any("keychain item changed" in e for e in errs), errs)
+
             # Secret value leaked into state JSON fails loudly.
             a_leak = _sample_live_state(version="0.1.79", boots=2, role_id="orchestrator")
-            a_leak["dummy_secret"]["provider_secret_status"]["note"] = "leaked dummy_secret_xyz"
+            a_leak["dummy_secret"]["provider_secret_status"] = "leaked dummy_secret_xyz"
             errs_leak = compare_live_states(
                 live,
                 a_leak,

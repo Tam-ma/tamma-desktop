@@ -790,6 +790,11 @@ def compare_live_states(
         if a_secret_status.get("decision_key_present") is not True:
             errors.append("new version could not find dummy Fast-decisions key in keychain")
 
+    for field in ("provider_secret_status", "decision_key_status"):
+        was, now = before.get("dummy_secret", {}).get(field), a_secret_status.get(field)
+        if was != now:
+            errors.append(f"keychain item changed: {field} before={was!r} after={now!r}")
+
     # 7. CLI smoke checks (new version's own `tamma` commands ran and saw data)
     a_cli = after.get("cli", {})
     if not a_cli.get("status_ok"):
