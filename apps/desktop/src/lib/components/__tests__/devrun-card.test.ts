@@ -603,7 +603,7 @@ describe("DevRunCard", () => {
 
     render(DevRunCard, { props: { run: normalizeRun(waitingRun)! } });
     const status = screen.getByTestId("devrun-status");
-    expect(status).toHaveTextContent("Test-first coding — waiting for update");
+    expect(status).toHaveTextContent("Writing test-first — waiting for update");
     expect(status.textContent?.toLowerCase()).not.toMatch(/failed|stopped|finished/);
     const box = screen.getByTestId("devrun-update-required");
     expect(box).toHaveTextContent("Update Tamma to continue. This run is kept and goes on where it stopped.");
