@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 552 | 468 |
+| fs_write | 556 | 472 |
 | network | 125 | 125 |
 | durable_state | 766 | 308 |
-| **all** | **1446** | **901** |
+| **all** | **1450** | **905** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -74,6 +74,7 @@ acts **Tamma itself** performs outside a turn.
 | `drivers/antigravity_errors.rs` | `open`: 1 durable_state | none |
 | `drivers/antigravity_login.rs` | `login_response`: 1 network; `owned_dir`: 1 fs_write; `parse_authorization_url`: 1 network; `sign_in`: 1 fs_write; `single`: 1 network; `windows_copy`: 3 fs_write | none |
 | `drivers/antigravity_skills.rs` | `copy_tree`: 2 fs_write; `remove_any`: 2 fs_write; `remove_previous_copies`: 1 fs_write; `share_one`: 8 fs_write; `write_manifest`: 1 fs_write | none |
+| `drivers/codex_git.rs` | `put`: 4 fs_write | none |
 | `drivers/extra_harnesses.rs` | `builtin_pi_bridge`: 4 fs_write | none |
 | `drivers/http_api.rs` | `<module>`: 1 network; `auth_headers`: 1 network; `client`: 3 network; `is_loopback_url`: 1 network; `plan`: 1 network; `read_error_body`: 1 network; `transport_error`: 1 network; `validate_base_url`: 1 network | none |
 

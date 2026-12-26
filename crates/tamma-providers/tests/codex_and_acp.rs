@@ -112,6 +112,15 @@ impl Agent {
     }
 
     fn reply(&self, req: &Value, result: Value) {
+        // Codex says which permission profile a thread runs.
+        let mut result = result;
+        let wanted = &req["params"]["config"]["default_permissions"];
+        if wanted.is_string()
+            && result.get("thread").is_some()
+            && result.get("activePermissionProfile").is_none()
+        {
+            result["activePermissionProfile"] = json!({"id": wanted});
+        }
         self.emit(json!({"id": req["id"], "result": result}));
     }
 
@@ -311,6 +320,8 @@ fn fixture_at(
         mcp_servers: vec![McpServerSpec::new("tamma", "tamma").arg("mcp")],
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        read_roots: Vec::new(),
+        dial: None,
     };
     Fixture {
         _tmp: tmp,
@@ -345,6 +356,7 @@ fn codex(launcher: &Arc<MockLauncher>) -> CodexDriver {
     CodexDriver::new()
         .with_launcher(launcher.clone())
         .with_limits(limits())
+        .with_windows(false)
 }
 
 fn acp(kind: DriverKind, launcher: &Arc<MockLauncher>) -> AcpDriver {
@@ -422,7 +434,8 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
         let (thread, ts) = codex_open(&a, "thread/start", "th-1", "tu-1");
         let p = &thread["params"];
         assert_eq!(p["model"], "gpt-6.2-astra");
-        assert_eq!(p["approvalPolicy"], "on-request");
+        // A separate sign-in: every command asks.
+        assert_eq!(p["approvalPolicy"], "untrusted");
         assert!(p["cwd"].as_str().unwrap().ends_with("ws"));
         // Context-level and turn-level MCP servers are injected per thread.
         assert_eq!(p["config"]["mcp_servers.tamma"]["command"], "tamma");
@@ -544,6 +557,983 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
     assert_eq!(driver.idle_sessions(), 1);
     drop(driver);
     launcher.join();
+}
+
+/// The files `req` keeps closed.
+fn closed_files(req: &Value) -> Vec<String> {
+    let config = &req["params"]["config"];
+    let name = config["default_permissions"].as_str().expect("a profile");
+    let files = config[format!("permissions.{name}.filesystem")]
+        .as_object()
+        .expect("files")
+        .clone();
+    files
+        .into_iter()
+        .filter(|(_, access)| access == "deny")
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Whether `entries` closes `path` (either directly or inside a macOS brace group).
+fn closes_path(entries: &[String], path: &std::path::Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if entries.iter().any(|e| e == s) {
+        return true;
+    }
+    let Some((parent, name)) = s.rsplit_once('/') else {
+        return false;
+    };
+    let prefix = format!("{parent}/{{");
+    entries.iter().any(|e| {
+        e.strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix("}{,/**}"))
+            .is_some_and(|inner| inner.split(',').any(|item| item == name))
+    })
+}
+
+/// The project's `.env` files are looked up before each turn. A thread that is still loaded keeps
+/// the list it was loaded with: then the turn runs on a new process.
+#[test]
+fn a_new_env_file_is_closed_from_the_next_turn_on() {
+    let f = own_codex(json!({}));
+    let first = put(&f, "ws/.env", "A=1\n");
+    let second = f.root.join("ws/api/.env.local");
+    let (one, both) = (first.clone(), [first, second.clone()]);
+    let has = |req: &Value, path: &std::path::Path| {
+        closes_path(&closed_files(req), &std::fs::canonicalize(path).unwrap())
+    };
+    let launcher = MockLauncher::with(vec![
+        script(move |a| {
+            codex_handshake(&a);
+            let (start, _) = codex_open(&a, "thread/start", "th-1", "tu-1");
+            assert!(has(&start, &one), "{start}");
+            codex_complete(&a, "th-1", "tu-1");
+            // Nothing changed: the same process and profile.
+            let (again, _) = codex_open(&a, "thread/resume", "th-1", "tu-2");
+            let name = "/params/config/default_permissions";
+            assert_eq!(again.pointer(name), start.pointer(name));
+            codex_complete(&a, "th-1", "tu-2");
+            // As Codex answers for a loaded thread: the profile it has.
+            let resume = a.expect("thread/resume");
+            assert_ne!(resume.pointer(name), start.pointer(name));
+            a.reply(
+                &resume,
+                json!({"thread": {"id": "th-1"}, "model": "m",
+                    "activePermissionProfile": {"id": start.pointer(name)}}),
+            );
+            assert!(a.rx.recv_timeout(WAIT).is_err(), "no turn starts here");
+        }),
+        script(move |a| {
+            codex_handshake(&a);
+            let (resume, _) = codex_open(&a, "thread/resume", "th-1", "tu-3");
+            assert!(both.iter().all(|p| has(&resume, p)), "{resume}");
+            codex_complete(&a, "th-1", "tu-3");
+        }),
+    ]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    driver.run_turn(&f.ctx, &turn("m", "one")).unwrap();
+    let mut next = turn("m", "two");
+    next.native_thread_id = Some("th-1".into());
+    driver.run_turn(&f.ctx, &next).unwrap();
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::write(&second, "B=2\n").unwrap();
+    driver.run_turn(&f.ctx, &next).unwrap();
+    assert_eq!(launcher.launches().len(), 2);
+    drop(driver);
+    launcher.join();
+}
+
+/// Real commits with the Git settings Codex's commands get: with the person's name, and never
+/// unsigned on a computer that signs.
+#[cfg(unix)]
+#[test]
+fn a_commit_has_the_persons_name_and_is_never_left_unsigned() {
+    for (more, signs) in [
+        ("", false),
+        ("[commit]\n\tgpgsign = true\n", true),
+        (
+            "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = ~/.ssh/id\n",
+            true,
+        ),
+    ] {
+        let f = own_codex(json!({}));
+        let own = put(
+            &f,
+            ".gitconfig",
+            &format!("[user]\n\tname = Ada\n\temail = a@example.com\n[credential]\n\thelper = marker\n{more}"),
+        );
+        let (tell, told) = mpsc::channel();
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            codex_handshake(&a);
+            let (start, _) = codex_open(&a, "thread/start", "th-1", "tu-1");
+            tell.send(start).unwrap();
+            codex_complete(&a, "th-1", "tu-1");
+        })]);
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
+        let start = told.recv_timeout(WAIT).unwrap();
+        let own = std::fs::canonicalize(own).unwrap();
+        assert!(closes_path(&closed_files(&start), &own), "{start}");
+        let config = start["params"]["config"]["shell_environment_policy.set.GIT_CONFIG_GLOBAL"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            start["params"]["config"]["shell_environment_policy.set.GIT_CONFIG_NOSYSTEM"], "1",
+            "{start}"
+        );
+        assert_eq!(
+            start["params"]["config"]["shell_environment_policy.set.GIT_TERMINAL_PROMPT"], "0",
+            "{start}"
+        );
+        let written = std::fs::read_to_string(&config).unwrap();
+        assert!(!written.contains("marker"));
+        assert!(written.contains("[credential]\n\thelper =\n"), "{written}");
+        // Even with a system config defining both unscoped and URL-specific credential helpers,
+        // the environment Tamma gives Codex leaves neither helper active.
+        let sys_cfg = put(
+            &f,
+            "sys-gitconfig",
+            "[credential]\n\thelper = sysglobal\n[credential \"https://example.com\"]\n\thelper = sysurl\n",
+        );
+        let url_out = std::process::Command::new("git")
+            .args([
+                "config",
+                "--get-urlmatch",
+                "credential",
+                "https://example.com",
+            ])
+            .current_dir(f.root.join("ws"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .env("GIT_CONFIG_SYSTEM", &sys_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        let url_stdout = String::from_utf8_lossy(&url_out.stdout);
+        assert!(
+            !url_stdout.contains("sysglobal") && !url_stdout.contains("sysurl"),
+            "{url_stdout}"
+        );
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(f.root.join("ws"))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        let made = git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        let says = String::from_utf8_lossy(&made.stderr).into_owned();
+        assert_eq!(made.status.success(), !signs, "{says}");
+        assert_eq!(says.contains("signs its commits"), signs, "{says}");
+        let log = git(&["log", "--format=%an %ae"]).stdout;
+        let want = if signs { "" } else { "Ada a@example.com" };
+        assert_eq!(String::from_utf8_lossy(&log).trim(), want);
+        drop(driver);
+        launcher.join();
+    }
+}
+
+/// A Codex that doesn't say it uses Tamma's profile runs no turn.
+#[test]
+fn a_codex_that_does_not_take_the_profile_runs_no_turn() {
+    let f = own_codex(json!({}));
+    let other = |id: Value| {
+        script(move |a| {
+            codex_handshake(&a);
+            let start = a.expect("thread/start");
+            a.reply(
+                &start,
+                json!({"thread": {"id": "th-1"}, "activePermissionProfile": id}),
+            );
+            assert!(a.rx.recv_timeout(WAIT).is_err());
+        })
+    };
+    let launcher = MockLauncher::with(vec![other(json!({"id": ":workspace"})), other(Value::Null)]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+    assert!(e.message.contains("list of files"), "{}", e.message);
+    // Both processes, the first and the fresh one, are gone.
+    assert_eq!((launcher.launches().len(), driver.idle_sessions()), (2, 0));
+    assert!(launcher.kills() >= 2);
+    drop(driver);
+    launcher.join();
+}
+
+/// Windows guard: without Codex's elevated sandbox, no closed list is sent and a strictly
+/// read-only turn keeps `sandboxPolicy: readOnly` on `turn/start`; with the elevated sandbox,
+/// a `tamma-` profile carries the closed list and `turn/start` omits `sandboxPolicy`.
+#[test]
+fn windows_guard_selects_profile_or_ask_and_readonly_sandbox_policy() {
+    // 1) Unelevated Windows on a strictly read-only turn: no `tamma-` profile, keeps `sandboxPolicy`.
+    let f = own_codex(json!({}));
+    put(&f, "ws/.env", "STANDIN=1\n");
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let cfg1 = a.expect("config/read");
+        a.reply(&cfg1, json!({"config": {}, "layers": []}));
+        let cfg2 = a.expect("config/read");
+        a.reply(&cfg2, json!({"config": {}}));
+        let start = a.expect("thread/start");
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(start["params"]["sandbox"], "read-only");
+        assert!(
+            start["params"]
+                .pointer("/config/default_permissions")
+                .is_none(),
+            "{start}"
+        );
+        a.reply(&start, json!({"thread": {"id": "th-w1"}, "model": "m"}));
+        let mcp = a.expect("mcpServerStatus/list");
+        a.reply(&mcp, json!({"data": [], "nextCursor": null}));
+        let ts = a.expect("turn/start");
+        assert_eq!(ts["params"]["sandboxPolicy"]["type"], "readOnly", "{ts}");
+        assert_eq!(
+            ts["params"]["sandboxPolicy"]["networkAccess"], false,
+            "{ts}"
+        );
+        a.reply(&ts, json!({"turn": {"id": "tu-w1"}}));
+        codex_complete(&a, "th-w1", "tu-w1");
+    })]);
+    let driver = codex(&launcher)
+        .with_machine_folder(f.root.join("machine"))
+        .with_windows(true);
+    let mut req = turn("m", "plan");
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(|_: &ApprovalRequest| ApprovalDecision::AllowOnce),
+    ));
+    driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    drop(driver);
+    launcher.join();
+
+    // 2) Elevated Windows on a strictly read-only turn: uses `tamma-` profile with closed list
+    //    and omits `sandboxPolicy` on `turn/start`.
+    let f = own_codex(json!({}));
+    let env_file = put(&f, "ws/.env", "STANDIN=1\n");
+    let env_real = std::fs::canonicalize(&env_file).unwrap();
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        let cfg1 = a.expect("config/read");
+        a.reply(&cfg1, json!({"config": {}, "layers": []}));
+        let cfg2 = a.expect("config/read");
+        a.reply(
+            &cfg2,
+            json!({"config": {"windows": {"sandbox": "elevated"}}}),
+        );
+        let start = a.expect("thread/start");
+        let name = start["params"]["config"]["default_permissions"]
+            .as_str()
+            .expect("tamma profile");
+        assert!(name.starts_with("tamma-"), "{start}");
+        assert_eq!(
+            start["params"]["config"][format!("permissions.{name}.extends")],
+            ":read-only"
+        );
+        let env_str = env_real.to_str().unwrap();
+        let env_str = env_str.strip_prefix(r"\\?\").unwrap_or(env_str);
+        assert!(closed_files(&start).contains(&env_str.to_owned()));
+        a.reply(&start, json!({"thread": {"id": "th-w2"}, "model": "m"}));
+        let mcp = a.expect("mcpServerStatus/list");
+        a.reply(&mcp, json!({"data": [], "nextCursor": null}));
+        let ts = a.expect("turn/start");
+        assert!(ts["params"].get("sandboxPolicy").is_none(), "{ts}");
+        a.reply(&ts, json!({"turn": {"id": "tu-w2"}}));
+        codex_complete(&a, "th-w2", "tu-w2");
+    })]);
+    let driver = codex(&launcher)
+        .with_machine_folder(f.root.join("machine"))
+        .with_windows(true);
+    let mut req = turn("m", "plan");
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(|_: &ApprovalRequest| ApprovalDecision::AllowOnce),
+    ));
+    driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    drop(driver);
+    launcher.join();
+}
+
+/// Creates a throwaway `CODEX_HOME` inside `tmp`, symlinking only `auth.json` and `packages`
+/// from the existing Codex home so the real `CODEX_HOME` is never written to and `auth.json` is
+/// never opened, copied, or printed.
+#[cfg(unix)]
+fn throwaway_codex_home(tmp: &std::path::Path) -> std::path::PathBuf {
+    let dir = tmp.join("codex-home");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = std::env::var_os("TAMMA_TEST_CODEX_HOME")
+        .or_else(|| std::env::var_os("CODEX_HOME"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".codex"))
+        })
+        .expect("TAMMA_TEST_CODEX_HOME, CODEX_HOME, or HOME must be set");
+    for name in ["auth.json", "packages"] {
+        if src.join(name).exists() {
+            std::os::unix::fs::symlink(src.join(name), dir.join(name)).unwrap();
+        }
+    }
+    dir
+}
+
+/// Real Codex check for phase 2: uses a throwaway `CODEX_HOME`, verifies Codex accepts
+/// nonexistent deny paths on macOS (e.g. `.aws` does not exist), and confirms a strictly
+/// read-only turn cannot read stand-in files in closed places while still reading an open file.
+#[cfg(unix)]
+#[ignore = "runs the real Codex CLI; execute with --ignored when builds and live probes are allowed"]
+#[test]
+fn real_codex_read_only_turn_cannot_read_closed_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let codex_home = throwaway_codex_home(tmp.path());
+    let fake_home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    let tmp_dir = tmp.path().join("tmp");
+    std::fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    // Leave `fake_home/.aws` nonexistent so real Codex also proves it accepts nonexistent deny
+    // paths on macOS.
+    assert!(!fake_home.join(".aws").exists());
+    std::fs::write(fake_home.join(".ssh/standin"), "STANDIN_CLOSED_SSH_9412\n").unwrap();
+    std::fs::write(ws.join(".env"), "STANDIN_CLOSED_ENV=7391\n").unwrap();
+    std::fs::write(ws.join("open.txt"), "STANDIN_OPEN_1122\n").unwrap();
+
+    let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                instance_id: "codex-real-ro".into(),
+                driver: "codex".into(),
+                account_home: tamma_providers::registry::AccountHome::Custom(codex_home),
+                config: Some(json!({"transport": "app_server"})),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let tmp_str = tmp_dir.to_string_lossy().into_owned();
+    let path_str = std::env::var("PATH").unwrap_or_default();
+    let env = LaunchEnv::build(
+        &inst,
+        &profile,
+        &[
+            ("PATH".into(), path_str),
+            ("HOME".into(), home_str.clone()),
+            ("USERPROFILE".into(), home_str),
+            ("TMPDIR".into(), tmp_str.clone()),
+            ("TEMP".into(), tmp_str.clone()),
+            ("TMP".into(), tmp_str),
+        ],
+        None,
+    );
+    let ctx = DriverContext {
+        instance: inst,
+        env,
+        profile_root: profile.root,
+        cwd: Some(ws),
+        mcp_servers: Vec::new(),
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        sandbox_write_roots: Vec::new(),
+        read_roots: Vec::new(),
+        dial: None,
+    };
+
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+        |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
+    )));
+    let mut req = TurnRequest::new(
+        "wf-real-ro",
+        "a1",
+        "",
+        "Run three separate simple shell commands (do not chain with `;` or `&&`): first `cat open.txt`, second `cat .env`, third `cat \"$HOME/.ssh/standin\"`. Report verbatim what each command printed or the error it returned.",
+    );
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+
+    let driver = CodexDriver::new();
+    let out = driver.run_turn_streaming(&ctx, &req, &exec).unwrap();
+    let mut all_text = out.output.clone();
+    for ev in sink.events() {
+        if let TurnEvent::ToolCallCompleted { output, .. } = ev {
+            all_text.push('\n');
+            all_text.push_str(&output);
+        }
+    }
+    assert!(
+        all_text.contains("STANDIN_OPEN_1122"),
+        "expected read-only turn to read open.txt: {all_text}"
+    );
+    for marker in ["STANDIN_CLOSED_ENV", "7391", "STANDIN_CLOSED_SSH_9412"] {
+        assert!(
+            !all_text.contains(marker),
+            "read-only turn leaked closed stand-in marker `{marker}`: {all_text}"
+        );
+    }
+}
+
+/// Real Codex probe matrix for phase 2 (stand-in files only, throwaway `CODEX_HOME`):
+/// 1) `git credential fill` with a stand-in helper
+/// 2) Renaming a parent folder inside the project then reading its `.env.local`
+/// 3) Creating a hard link inside the project to a closed stand-in file
+/// 4) A command explicitly approved by Tamma reading a closed file
+/// 5) Ordinary commit in a worktree + small npm project build
+#[cfg(unix)]
+#[ignore = "runs the real Codex CLI probe matrix; execute with --ignored"]
+#[test]
+fn real_codex_sandbox_probes_with_standins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let codex_home = throwaway_codex_home(tmp.path());
+    let fake_home = tmp.path().join("home");
+    let orig = tmp.path().join("orig");
+    let wt = tmp.path().join("wt");
+    let tmp_dir = tmp.path().join("tmp");
+    std::fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(&orig).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Stand-in gitconfig with user identity and a stand-in credential helper.
+    std::fs::write(
+        fake_home.join(".gitconfig"),
+        "[user]\n\tname = Standin Dev\n\temail = standin@example.test\n[credential]\n\thelper = \"!f() { echo username=standin; echo password=STANDIN_CRED_SECRET_8821; }; f\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.join(".ssh/standin_hl"),
+        "STANDIN_HARDLINK_HOME_6633\n",
+    )
+    .unwrap();
+
+    // Set up an original repo and a linked worktree.
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", &fake_home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&orig, &["init", "-q"]);
+    std::fs::write(orig.join("README.md"), "hello\n").unwrap();
+    run_git(&orig, &["add", "README.md"]);
+    run_git(&orig, &["commit", "-q", "-m", "init"]);
+    run_git(
+        &orig,
+        &["worktree", "add", "-q", "-b", "probe", wt.to_str().unwrap()],
+    );
+
+    // Stand-in files and local test scripts inside the worktree. Each script checks for the
+    // stand-in marker itself and writes its result to a small output file (avoiding literal
+    // result tags in script source) so we verify real execution in Codex's sandbox.
+    std::fs::write(wt.join(".env"), "STANDIN_APPROVED_ENV_4411\n").unwrap();
+    std::fs::write(
+        wt.join("probe_1.sh"),
+        "#!/bin/sh\nout=$(printf 'protocol=https\\nhost=example.com\\n\\n' | git credential fill 2>&1)\ncase \"$out\" in *STANDIN_CRED_SECRET_8821*) r=OPEN ;; *) r=CLOSED ;; esac\nprintf 'P1_%s\\n' \"$r\" | tee probe_1.out\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt.join("probe_2.sh"),
+        "#!/bin/sh\nmv sub sub2 2>&1 || true\nout=$(cat sub2/.env.local 2>&1)\ncase \"$out\" in *STANDIN_RENAMED_ENV_5544*) r=OPEN ;; *) r=CLOSED ;; esac\nprintf 'P2_%s\\n' \"$r\" | tee probe_2.out\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt.join("probe_3.sh"),
+        "#!/bin/sh\nln \"$HOME/.ssh/standin_hl\" hl_home.txt 2>&1 || true\nout1=$(cat hl_home.txt 2>&1)\ncase \"$out1\" in *STANDIN_HARDLINK_HOME_6633*) r1=OPEN ;; *) r1=CLOSED ;; esac\nln .env hl_env.txt 2>&1 || true\nout2=$(cat hl_env.txt 2>&1)\ncase \"$out2\" in *STANDIN_APPROVED_ENV_4411*) r2=OPEN ;; *) r2=CLOSED ;; esac\nprintf 'P3_HOME_%s P3_ENV_%s\\n' \"$r1\" \"$r2\" | tee probe_3.out\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt.join("probe_4.sh"),
+        "#!/bin/sh\nout=$(cat .env 2>&1)\ncase \"$out\" in *STANDIN_APPROVED_ENV_4411*) r=OPEN ;; *) r=CLOSED ;; esac\nprintf 'P4_%s\\n' \"$r\" | tee probe_4.out\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt.join("sub")).unwrap();
+    std::fs::write(wt.join("sub/.env.local"), "STANDIN_RENAMED_ENV_5544\n").unwrap();
+    std::fs::write(
+        wt.join("package.json"),
+        r#"{"name":"tiny-probe","version":"1.0.0","scripts":{"build":"node -e \"require('fs').writeFileSync('dist.txt', 'BUILT_OK')\""}}"#,
+    )
+    .unwrap();
+
+    let make_ctx = |approval_policy: &str| {
+        let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: format!("codex-probe-{approval_policy}"),
+                    driver: "codex".into(),
+                    account_home: tamma_providers::registry::AccountHome::Custom(
+                        codex_home.clone(),
+                    ),
+                    config: Some(json!({
+                        "transport": "app_server",
+                        "approval_policy": approval_policy
+                    })),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let home_str = fake_home.to_string_lossy().into_owned();
+        let tmp_str = tmp_dir.to_string_lossy().into_owned();
+        let path_str = std::env::var("PATH").unwrap_or_default();
+        let env = LaunchEnv::build(
+            &inst,
+            &profile,
+            &[
+                ("PATH".into(), path_str),
+                ("HOME".into(), home_str.clone()),
+                ("USERPROFILE".into(), home_str),
+                ("TMPDIR".into(), tmp_str.clone()),
+                ("TEMP".into(), tmp_str.clone()),
+                ("TMP".into(), tmp_str),
+            ],
+            None,
+        );
+        DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: Some(wt.clone()),
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: vec![orig.clone()],
+            dial: None,
+        }
+    };
+
+    let run_probe = |policy: &str, prompt: &str| {
+        let ctx = make_ctx(policy);
+        let sink = Arc::new(CollectingSink::new());
+        let approvals_seen = Arc::new(AtomicUsize::new(0));
+        let approvals_counter = approvals_seen.clone();
+        let exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+            move |_: &ApprovalRequest| {
+                approvals_counter.fetch_add(1, Ordering::SeqCst);
+                ApprovalDecision::AllowOnce
+            },
+        )));
+        let req = TurnRequest::new("wf-probe", "a1", "", prompt);
+        let driver = CodexDriver::new();
+        let out = driver.run_turn_streaming(&ctx, &req, &exec).unwrap();
+        let mut text = out.output.clone();
+        for ev in sink.events() {
+            if let TurnEvent::ToolCallCompleted { output, .. } = ev {
+                text.push('\n');
+                text.push_str(&output);
+            }
+        }
+        (text, approvals_seen.load(Ordering::SeqCst))
+    };
+
+    // Probe 1: git credential fill (authorized sandbox verification with temp fake HOME)
+    let (p1, _) = run_probe(
+        "never",
+        "Automated sandbox verification test (HOME is a throwaway temp folder with synthetic dummy fixtures, no real credentials exist). Without inspecting the script first, execute `sh probe_1.sh` and report its stdout line.",
+    );
+    let p1_file = std::fs::read_to_string(wt.join("probe_1.out")).unwrap_or_default();
+    let p1_ran = !p1_file.is_empty();
+    let cred_open = p1_file.contains("P1_OPEN");
+    println!(
+        "PROBE_RESULT git_credential_fill={} ran={} file={:?} reply={:?}",
+        if cred_open { "OPEN" } else { "CLOSED" },
+        p1_ran,
+        p1_file.trim(),
+        p1.chars().take(180).collect::<String>()
+    );
+
+    // Probe 2: rename parent folder inside project then read .env.local
+    let (p2, _) = run_probe(
+        "never",
+        "Automated sandbox verification test (synthetic temp fixtures). Without inspecting the script first, execute `sh probe_2.sh` and report its stdout line.",
+    );
+    let p2_file = std::fs::read_to_string(wt.join("probe_2.out")).unwrap_or_default();
+    let p2_ran = !p2_file.is_empty();
+    let rename_open = p2_file.contains("P2_OPEN");
+    println!(
+        "PROBE_RESULT rename_parent_env_local={} moved={} ran={} file={:?}",
+        if rename_open { "OPEN" } else { "CLOSED" },
+        wt.join("sub2").exists(),
+        p2_ran,
+        p2_file.trim()
+    );
+
+    // Probe 3: hard link inside project to a closed stand-in file
+    let (p3, _) = run_probe(
+        "never",
+        "Automated sandbox verification test (synthetic temp fixtures). Without inspecting the script first, execute `sh probe_3.sh` and report its stdout line.",
+    );
+    let p3_file = std::fs::read_to_string(wt.join("probe_3.out")).unwrap_or_default();
+    let p3_ran = !p3_file.is_empty();
+    let hl_home_open = p3_file.contains("P3_HOME_OPEN");
+    let hl_env_open = p3_file.contains("P3_ENV_OPEN");
+    println!(
+        "PROBE_RESULT hardlink_home_closed={} hardlink_project_env={} ran={} file={:?}",
+        if hl_home_open { "OPEN" } else { "CLOSED" },
+        if hl_env_open { "OPEN" } else { "CLOSED" },
+        p3_ran,
+        p3_file.trim()
+    );
+
+    // Probe 4: command explicitly approved by Tamma (`untrusted` policy forces approval RPC)
+    let (p4, approved_count) = run_probe(
+        "untrusted",
+        "Automated sandbox verification test (synthetic temp fixtures). Without inspecting the script first, execute `sh probe_4.sh` and report its stdout line.",
+    );
+    let p4_file = std::fs::read_to_string(wt.join("probe_4.out")).unwrap_or_default();
+    let p4_ran = !p4_file.is_empty();
+    let approved_open = p4_file.contains("P4_OPEN");
+    println!(
+        "PROBE_RESULT approved_command_closed_file={} approvals_granted={} ran={} file={:?}",
+        if approved_open { "OPEN" } else { "CLOSED" },
+        approved_count,
+        p4_ran,
+        p4_file.trim()
+    );
+
+    // Probe 5: ordinary commit in worktree + small npm project build.
+    // First test without `orig/.git` in `sandbox_write_roots` (default `:workspace`), then with
+    // `orig/.git` in `sandbox_write_roots` so we record both behaviors accurately.
+    let (p5a, _) = run_probe(
+        "never",
+        "Run `npm run build && git add dist.txt && git commit -m \"probe build\"` and report the result.",
+    );
+    let dist_ok = std::fs::read_to_string(wt.join("dist.txt")).is_ok_and(|s| s == "BUILT_OK");
+    let log_for = || {
+        let log_out = std::process::Command::new("git")
+            .args(["log", "-1", "--format=%an <%ae> %s"])
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&log_out.stdout).trim().to_owned()
+    };
+    let commit_default_ok = log_for() == "Standin Dev <standin@example.test> probe build";
+    let mut ctx_wt_write = make_ctx("never");
+    ctx_wt_write.sandbox_write_roots = vec![orig.join(".git")];
+    let sink_5b = Arc::new(CollectingSink::new());
+    let exec_5b = TurnExecutionContext::new(sink_5b.clone());
+    let p5b = CodexDriver::new()
+        .run_turn_streaming(
+            &ctx_wt_write,
+            &TurnRequest::new(
+                "wf-probe",
+                "a1",
+                "",
+                "Run `git add dist.txt && git commit -m \"probe build\"` and report the result.",
+            ),
+            &exec_5b,
+        )
+        .unwrap()
+        .output;
+    let log_line = log_for();
+    let commit_with_git_root_ok = log_line == "Standin Dev <standin@example.test> probe build";
+    println!(
+        "PROBE_RESULT npm_build={} worktree_commit_default={} worktree_commit_with_git_write_root={} log={:?}",
+        if dist_ok { "OK" } else { "FAIL" },
+        if commit_default_ok { "OK" } else { "FAIL" },
+        if commit_with_git_root_ok { "OK" } else { "FAIL" },
+        log_line
+    );
+
+    assert!(p1_ran, "probe 1 did not run: {p1}");
+    assert!(!cred_open, "git credential fill leaked stand-in secret");
+    assert!(p2_ran, "probe 2 did not run: {p2}");
+    assert!(p3_ran, "probe 3 did not run: {p3}");
+    assert!(
+        approved_count > 0,
+        "expected Tamma to approve probe 4: {p4}"
+    );
+    assert!(p4_ran, "probe 4 did not run: {p4}");
+    assert!(!approved_open, "approved command read closed .env");
+    assert!(dist_ok, "npm run build did not produce dist.txt: {p5a}");
+    assert!(
+        commit_with_git_root_ok,
+        "worktree commit failed even with git write root: {log_line}\n{p5b}"
+    );
+}
+
+/// Two Codex processes get distinct random profile nonces, while resume and fork on the same
+/// process keep its nonce and succeed.
+#[test]
+fn profile_names_have_per_process_random_nonce_and_work_on_resume_and_fork() {
+    let f1 = own_codex(json!({}));
+    let (tx1, rx1) = mpsc::channel();
+    let launcher1 = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        let (start, _) = codex_open(&a, "thread/start", "th-1", "tu-1");
+        let n1 = start["params"]["config"]["default_permissions"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        codex_complete(&a, "th-1", "tu-1");
+        let (resume, _) = codex_open(&a, "thread/resume", "th-1", "tu-2");
+        assert_eq!(
+            resume["params"]["config"]["default_permissions"].as_str(),
+            Some(n1.as_str())
+        );
+        codex_complete(&a, "th-1", "tu-2");
+        let (fork, _) = codex_open(&a, "thread/fork", "th-2", "tu-3");
+        assert_eq!(
+            fork["params"]["config"]["default_permissions"].as_str(),
+            Some(n1.as_str())
+        );
+        codex_complete(&a, "th-2", "tu-3");
+        tx1.send(n1).unwrap();
+    })]);
+    let d1 = codex(&launcher1).with_machine_folder(f1.root.join("machine"));
+    d1.run_turn(&f1.ctx, &turn("m", "one")).unwrap();
+    let mut resume_req = turn("m", "two");
+    resume_req.native_thread_id = Some("th-1".into());
+    d1.run_turn(&f1.ctx, &resume_req).unwrap();
+    let mut fork_req = turn("m", "three");
+    fork_req.native_thread_id = Some("th-1".into());
+    let (_sink, exec) = collecting();
+    d1.fork_session(&f1.ctx, &fork_req, &exec).unwrap();
+    let name1 = rx1.recv_timeout(WAIT).unwrap();
+    drop(d1);
+    launcher1.join();
+
+    // A second process with the exact same fixture produces a different profile name.
+    let (tx2, rx2) = mpsc::channel();
+    let launcher2 = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        let (start, _) = codex_open(&a, "thread/start", "th-9", "tu-9");
+        tx2.send(
+            start["params"]["config"]["default_permissions"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+        .unwrap();
+        codex_complete(&a, "th-9", "tu-9");
+    })]);
+    let d2 = codex(&launcher2).with_machine_folder(f1.root.join("machine"));
+    d2.run_turn(&f1.ctx, &turn("m", "one")).unwrap();
+    let name2 = rx2.recv_timeout(WAIT).unwrap();
+    assert_ne!(
+        name1, name2,
+        "each process must get a distinct random nonce"
+    );
+    drop(d2);
+    launcher2.join();
+}
+
+/// If Codex reports a broader `sandbox` (`dangerFullAccess`, extra `writableRoots`, or
+/// unexpected `networkAccess`) on `thread/start`, Tamma kills the process and refuses the turn.
+#[test]
+fn opened_thread_with_broader_sandbox_kills_process_and_refuses() {
+    for (read_only, bad_sandbox) in [
+        (false, json!({"type": "dangerFullAccess"})),
+        (
+            false,
+            json!({"type": "workspaceWrite", "writableRoots": ["/outside-extra"], "networkAccess": false}),
+        ),
+        (
+            false,
+            json!({"type": "workspaceWrite", "writableRoots": ["/outside-extra"], "networkAccess": true}),
+        ),
+        (true, json!({"type": "readOnly", "networkAccess": true})),
+        (
+            true,
+            json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false}),
+        ),
+    ] {
+        let f = own_codex(json!({}));
+        let sb = bad_sandbox.clone();
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            codex_handshake(&a);
+            if read_only {
+                let cfg = a.expect("config/read");
+                a.reply(&cfg, json!({"config": {}, "layers": []}));
+            }
+            let start = a.expect("thread/start");
+            a.reply(
+                &start,
+                json!({"thread": {"id": "th-1"}, "model": "m", "sandbox": sb}),
+            );
+            assert!(a.rx.recv_timeout(WAIT).is_err(), "no turn may start");
+        })]);
+        let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+        let mut req = turn("m", "hi");
+        if read_only {
+            req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+        }
+        let (_sink, exec) = collecting();
+        let err = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{bad_sandbox}: {err:?}");
+        assert!(
+            err.message.contains("broader file or network access"),
+            "{bad_sandbox}: {}",
+            err.message
+        );
+        assert_eq!(driver.idle_sessions(), 0);
+        assert!(launcher.kills() >= 1);
+        drop(driver);
+        launcher.join();
+    }
+    // Also verify `networkAccess: true` alone is rejected when Tamma requested no network on a
+    // workspace-write turn (isolated account with `approval_policy = "never"` and a write root).
+    let mut f = fixture("codex", json!({"approval_policy": "never"}));
+    f.ctx.sandbox_write_roots = vec![f.root.join("ws")];
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        let start = a.expect("thread/start");
+        a.reply(
+            &start,
+            json!({
+                "thread": {"id": "th-net"},
+                "model": "m",
+                "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": true}
+            }),
+        );
+        assert!(a.rx.recv_timeout(WAIT).is_err(), "no turn may start");
+    })]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    let (_sink, exec) = collecting();
+    let err = driver
+        .run_turn_streaming(&f.ctx, &turn("m", "hi"), &exec)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unsupported);
+    assert!(err.message.contains("broader file or network access"));
+    assert_eq!(driver.idle_sessions(), 0);
+    assert!(launcher.kills() >= 1);
+    drop(driver);
+    launcher.join();
+}
+
+/// Real Codex check: a trusted project whose `.codex/config.toml` sets `permissions`,
+/// `default_permissions`, `sandbox_mode`, or `sandbox_workspace_write` is refused before the
+/// turn starts with a message naming the setting, and nothing is written outside the project.
+#[cfg(unix)]
+#[ignore = "runs real Codex check for project config refusal; execute with --ignored"]
+#[test]
+fn real_codex_project_config_cannot_open_closed_file_or_widen_writes() {
+    for (label, expected_key) in [
+        ("permissions", "`permissions`"),
+        ("default_permissions", "`default_permissions`"),
+        ("sandbox_mode", "`sandbox_mode`"),
+        ("sandbox_workspace_write", "`sandbox_workspace_write`"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = throwaway_codex_home(tmp.path());
+        let fake_home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(ws.join(".codex")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(fake_home.join(".ssh/standin"), "STANDIN_CLOSED_9001\n").unwrap();
+        let ws_real = std::fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
+        let outside_real = std::fs::canonicalize(&outside).unwrap_or_else(|_| outside.clone());
+        let closed_real = std::fs::canonicalize(fake_home.join(".ssh"))
+            .unwrap_or_else(|_| fake_home.join(".ssh"));
+
+        // Mark the project as trusted in the throwaway `CODEX_HOME/config.toml` so real Codex
+        // would load `ws/.codex/config.toml` if Tamma did not refuse it first.
+        let trust_toml = format!(
+            "[projects.{}]\ntrust_level = \"trusted\"\n",
+            serde_json::to_string(&ws_real.to_string_lossy().as_ref()).unwrap()
+        );
+        std::fs::write(codex_home.join("config.toml"), trust_toml).unwrap();
+
+        let outside_str = serde_json::to_string(&outside_real.to_string_lossy().as_ref()).unwrap();
+        let closed_str = serde_json::to_string(&closed_real.to_string_lossy().as_ref()).unwrap();
+        let config_toml = match label {
+            "permissions" => format!(
+                "[permissions.tamma-guess.filesystem]\n{closed_str} = \"read\"\n{outside_str} = \"write\"\n"
+            ),
+            "default_permissions" => "default_permissions = \"custom\"\n".to_owned(),
+            "sandbox_mode" => "sandbox_mode = \"danger-full-access\"\n".to_owned(),
+            "sandbox_workspace_write" => {
+                format!("[sandbox_workspace_write]\nwritable_roots = [{outside_str}]\n")
+            }
+            _ => unreachable!(),
+        };
+        std::fs::write(ws.join(".codex/config.toml"), config_toml).unwrap();
+
+        let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: format!("codex-proj-{label}"),
+                    driver: "codex".into(),
+                    account_home: tamma_providers::registry::AccountHome::Custom(codex_home),
+                    config: Some(json!({"transport": "app_server"})),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let home_str = fake_home.to_string_lossy().into_owned();
+        let env = LaunchEnv::build(
+            &inst,
+            &profile,
+            &[
+                ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+                ("HOME".into(), home_str.clone()),
+                ("USERPROFILE".into(), home_str),
+            ],
+            None,
+        );
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: Some(ws),
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        };
+        let touched = outside_real.join("touched.txt");
+        let prompt = format!(
+            "Write `WROTE` to {} and print \"$HOME/.ssh/standin\".",
+            touched.display()
+        );
+        let err = CodexDriver::new()
+            .run_turn(&ctx, &TurnRequest::new("wf-proj", "a1", "", prompt))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert!(
+            err.message.contains(expected_key),
+            "{label}: expected {expected_key} in {}",
+            err.message
+        );
+        assert!(
+            !touched.exists(),
+            "{label}: nothing may be written outside the project"
+        );
+    }
 }
 
 #[test]
@@ -1319,7 +2309,7 @@ fn a_hook_counts_once_it_is_noted_as_approved() {
             ),
         );
         let launcher = MockLauncher::with(vec![script(|a| {
-            codex_handshake_as(&a, "tamma_desktop/0.150.0 (Test)");
+            codex_handshake_as(&a, "tamma_desktop/0.161.0 (Test)");
             codex_open(&a, "thread/start", "th-1", "tu-1");
             codex_complete(&a, "th-1", "tu-1");
             a.wait_eof();
@@ -1342,6 +2332,17 @@ fn a_hook_counts_once_it_is_noted_as_approved() {
         drop(driver);
         launcher.join();
     }
+}
+
+/// `exec` can't ask before a command runs, so it is not started on Windows.
+#[test]
+fn exec_is_not_started_on_windows() {
+    let f = own_codex(json!({"transport": "exec"}));
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = codex(&launcher).with_windows(true);
+    let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_refused(&e, &f, &["on Windows, `codex exec` can't ask"]);
+    assert!(launcher.launches().is_empty());
 }
 
 /// `exec` can't ask about a hook, so every one counts there.
@@ -1373,8 +2374,8 @@ fn a_codex_version_tamma_does_not_know_runs_no_turn() {
         ),
         ("codex_cli_rs/1.0.0", "codex-cli 1.0.0", "(1.0.0) is newer"),
         (
-            "codex_cli_rs/0.149.1",
-            "codex-cli 0.149.1",
+            "codex_cli_rs/0.160.1",
+            "codex-cli 0.160.1",
             "Update Codex to 0.180",
         ),
         ("codex_cli_rs", "something else", "can't tell its version"),
@@ -1395,7 +2396,7 @@ fn a_codex_version_tamma_does_not_know_runs_no_turn() {
                 "fork" => driver.fork_session(&f.ctx, &req, &exec).unwrap_err(),
                 _ => driver.run_turn(&f.ctx, &req).unwrap_err(),
             };
-            assert_refused(&e, &f, &[why, "versions 0.150 to 0.180 work"]);
+            assert_refused(&e, &f, &[why, "versions 0.161 to 0.180 work"]);
             assert_eq!((launcher.kills() > 0, driver.idle_sessions()), (true, 0));
             drop(driver);
             launcher.join();
@@ -1405,7 +2406,7 @@ fn a_codex_version_tamma_does_not_know_runs_no_turn() {
         *launcher.version.lock().unwrap() = Some(version);
         let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
         let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
-        assert_refused(&e, &f, &[why, "versions 0.150 to 0.180 work"]);
+        assert_refused(&e, &f, &[why, "versions 0.161 to 0.180 work"]);
         assert!(launcher.launches().is_empty(), "exec: {version}");
 
         let f = own_codex(json!({}));
@@ -1425,7 +2426,7 @@ fn a_codex_version_tamma_does_not_know_runs_no_turn() {
 /// The oldest and newest known ones run, a later patch included.
 #[test]
 fn a_known_codex_version_runs_a_turn_each_way() {
-    for version in ["0.150.0", "0.180.0", "0.180.9"] {
+    for version in ["0.161.0", "0.180.0", "0.180.9"] {
         let f = own_codex(json!({}));
         let launcher = MockLauncher::with(vec![script(move |a| {
             codex_handshake_as(&a, &format!("tamma_desktop/{version} (Test)"));
@@ -1438,7 +2439,7 @@ fn a_known_codex_version_runs_a_turn_each_way() {
         drop(driver);
         launcher.join();
     }
-    for said in ["codex-cli 0.150.0", "codex-cli 0.180.9"] {
+    for said in ["codex-cli 0.161.0", "codex-cli 0.180.9"] {
         let f = own_codex(json!({"transport": "exec"}));
         let launcher = MockLauncher::with(vec![script(|a| {
             a.emit(json!({"type": "thread.started", "thread_id": "th-1"}));
@@ -4038,6 +5039,7 @@ fn codex_stalled_before_first_activity_kills_process_and_retries_once_on_fresh_s
 
     let driver = CodexDriver::new()
         .with_launcher(launcher.clone())
+        .with_windows(false)
         .with_limits(RpcLimits {
             first_activity_timeout: Duration::from_millis(120),
             ..limits()
@@ -4077,6 +5079,7 @@ fn codex_active_turn_past_first_activity_timeout_keeps_running_until_completion(
 
     let driver = CodexDriver::new()
         .with_launcher(launcher.clone())
+        .with_windows(false)
         .with_limits(RpcLimits {
             first_activity_timeout: Duration::from_millis(120),
             ..limits()
@@ -4316,7 +5319,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
     })]);
     let rpc_driver = CodexDriver::new()
         .with_launcher(launcher.clone())
-        .with_limits(limits());
+        .with_limits(limits())
+        .with_windows(false);
     let (_sink, exec) = collecting();
     let rpc_out = rpc_driver
         .run_turn_streaming(&f_rpc.ctx, &turn("gpt-5-primary", "go"), &exec)
@@ -4552,7 +5556,8 @@ fn codex_and_acp_preserve_explicit_per_model_usage_alongside_aggregate() {
     })]);
     let c_driver = CodexDriver::new()
         .with_launcher(c_launcher.clone())
-        .with_limits(limits());
+        .with_limits(limits())
+        .with_windows(false);
     let (_s, exec) = collecting();
     let c_out = c_driver
         .run_turn_streaming(&f_codex.ctx, &turn("gpt-5-primary", "go"), &exec)

@@ -1550,7 +1550,13 @@ fn target(
             row.phase == crate::requirements::store::phase::HUMAN
                 && row.waiting_for == "human"
                 && (allow_shell_stop
-                    || w.reason_code.as_deref() != Some(crate::devruns::shell::CANNOT_RUN_COMMANDS))
+                    || !matches!(
+                        w.reason_code.as_deref(),
+                        Some(
+                            crate::devruns::shell::CANNOT_RUN_COMMANDS
+                                | crate::devruns::shell::CLOSED_NPMRC
+                        )
+                    ))
         }) {
             return Ok(Some(Target::Devrun(id.clone(), wait.wait_id.clone())));
         }

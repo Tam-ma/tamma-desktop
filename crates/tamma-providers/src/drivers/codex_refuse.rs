@@ -23,7 +23,7 @@ const PERSON: &str = "your Codex";
 const PROJECT: &str = "this project's Codex";
 const MACHINE: &str = "this computer's Codex";
 
-fn refuse(message: String) -> ProviderError {
+pub(super) fn refuse(message: String) -> ProviderError {
     ProviderError::new(ErrorKind::Unsupported, message).with_code(ReasonCode::OwnToolSettings)
 }
 
@@ -33,7 +33,10 @@ fn refuse(message: String) -> ProviderError {
 /// `core/src/exec_policy.rs`, `execpolicy/src/parser.rs`, `hooks/src/engine/discovery.rs` and
 /// `agent-roles/src`. What is new there belongs in [`check`] first. The install commands in
 /// `cli_install.rs` name the newest one too.
-const OLDEST: (u64, u64) = (0, 150);
+///
+/// Before 0.161 Codex ran an approved command with the same rights as any other once a path is
+/// closed ([`super::codex_reads`]).
+const OLDEST: (u64, u64) = (0, 161);
 const NEWEST: (u64, u64) = (0, 180);
 
 /// The first release of the newest version Tamma starts, for an install.
@@ -51,12 +54,19 @@ const WHAT_TO_DO: &str = " A full fix is coming.";
 const WAIT_FOR_UPDATE: &str = " A Tamma update will follow.";
 const UPDATE_CODEX: &str = " Update Codex to ";
 const LOOK_AT_VERSION: &str = " Check what `codex --version` shows";
+/// The rest of what [`super::codex_reads`] and [`super::codex_git`] say.
+const OTHER_STEPS: [&str; 3] = [
+    " Use another tool for this",
+    " Check `.gitconfig`",
+    " Remove `transport`",
+];
 
 /// `message` without what the person can do: why the tool was not started, for a turn another
 /// model took.
 pub(crate) fn reason_only(message: &str) -> &str {
     [WHAT_TO_DO, WAIT_FOR_UPDATE, UPDATE_CODEX, LOOK_AT_VERSION]
         .iter()
+        .chain(&OTHER_STEPS)
         .find_map(|next| message.split_once(next))
         .map_or(message, |(why, _)| why)
 }
@@ -337,7 +347,23 @@ fn check_settings(
     }
     if whose == PROJECT {
         let program = |k: &str, v: &toml::Value| {
-            let whole = ["command", "notify", "mcp_servers", "marketplaces"];
+            let whole = [
+                "command",
+                "notify",
+                "mcp_servers",
+                "marketplaces",
+                "permissions",
+                "default_permissions",
+                "sandbox_mode",
+                "sandbox_workspace_write",
+                "writable_roots",
+                "network_access",
+                "network",
+                "filesystem",
+                "shell_environment_policy",
+                "approval_policy",
+                "web_search",
+            ];
             let ends = [
                 ("_helper", "*_helper"),
                 ("_command", "*_command"),
@@ -776,10 +802,31 @@ mod tests {
             "[mcp_servers.a]\nurl = \"https://a.b\"",
             "[model_providers.a.auth]\ncommand = \"x\"",
             "[otel]\nheaders_helper = \"x\"",
+            "[permissions.p.filesystem]\n\"/a\" = \"write\"",
+            "default_permissions = \"p\"",
+            "sandbox_mode = \"danger-full-access\"",
+            "[sandbox_workspace_write]\nwritable_roots = [\"/a\"]",
+            "[sandbox_workspace_write]\nnetwork_access = true",
+            "[profiles.p]\nsandbox_mode = \"workspace-write\"",
+            "[profiles.p]\ndefault_permissions = \"x\"",
+            "[profiles.p.permissions.x.network]\nenabled = true",
+            "[profiles.p.sandbox_workspace_write]\nwritable_roots = [\"/a\"]",
+            "[profiles.p]\napproval_policy = \"never\"",
+            "[profiles.p]\nweb_search = \"live\"",
+            "[shell_environment_policy]\ninherit = \"all\"",
+            "[network]\nenabled = true",
+            "[filesystem]\n\"/a\" = \"read\"",
+            "writable_roots = [\"/a\"]",
+            "network_access = true",
+            "approval_policy = \"never\"",
+            "web_search = \"live\"",
+            "[tools]\nweb_search = \"live\"",
         ] {
             assert!(!ok(text, PROJECT), "{text}");
         }
         assert!(ok("model = \"m\"\n[tools]\nview_image = true", PROJECT));
+        // Empty tables set nothing.
+        assert!(ok("[permissions]\n[sandbox_workspace_write]", PROJECT));
     }
 
     /// Each setting is named by Tamma's own words for it, also when its value is not known. What
@@ -831,6 +878,42 @@ mod tests {
             ),
             (PROJECT, "MINE_command = \"MINE\"", "`*_command`"),
             (PROJECT, "MINE_node_path = \"MINE\"", "`*node_path`"),
+            (
+                PROJECT,
+                "[permissions.MINE.filesystem]\n\"/MINE\" = \"write\"",
+                "`permissions`",
+            ),
+            (
+                PROJECT,
+                "default_permissions = \"MINE\"",
+                "`default_permissions`",
+            ),
+            (PROJECT, "sandbox_mode = \"MINE\"", "`sandbox_mode`"),
+            (
+                PROJECT,
+                "[sandbox_workspace_write]\nwritable_roots = [\"/MINE\"]",
+                "`sandbox_workspace_write`",
+            ),
+            (
+                PROJECT,
+                "[profiles.MINE]\ndefault_permissions = \"MINE\"",
+                "`default_permissions` under `profiles`",
+            ),
+            (
+                PROJECT,
+                "[profiles.MINE]\nsandbox_mode = \"MINE\"",
+                "`sandbox_mode` under `profiles`",
+            ),
+            (
+                PROJECT,
+                "[shell_environment_policy.set]\nMINE = \"MINE\"",
+                "`shell_environment_policy`",
+            ),
+            (
+                PROJECT,
+                "[tools]\nweb_search = \"MINE\"",
+                "`web_search` under `tools`",
+            ),
         ] {
             let table = text.parse().unwrap();
             let file = "config.toml";
@@ -847,8 +930,8 @@ mod tests {
     fn only_versions_tamma_knows_are_started() {
         let refused = |said: &str| check_version(said).map_err(|e| e.message).err();
         for version in [
-            "0.150.0",
-            "0.150.1",
+            "0.161.0",
+            "0.161.1",
             "0.165.0",
             "0.180.0",
             "0.180.9",
@@ -865,15 +948,15 @@ mod tests {
             ("0.181.0", "is newer than Tamma knows"),
             ("0.181.0-alpha.1", "is newer than Tamma knows"),
             ("1.0.0", "is newer than Tamma knows"),
-            ("0.149.1", "is too old"),
-            ("0.150.0-alpha.3", "is too old"),
+            ("0.160.1", "is too old"),
+            ("0.161.0-alpha.3", "is too old"),
             ("0.0.0", "is too old"),
         ] {
             let message = refused(&format!("codex_cli_rs/{version} (x)")).unwrap();
             let start = format!("Tamma did not start Codex: this Codex ({version}) {why}; ");
             assert!(message.starts_with(&start), "{message}");
             assert!(
-                message.contains("versions 0.150 to 0.180 work."),
+                message.contains("versions 0.161 to 0.180 work."),
                 "{message}"
             );
             assert!(reason_only(&message).ends_with(" work."), "{message}");
