@@ -551,6 +551,10 @@ pub const CAPABILITY_SEATS: &str = "seats";
 /// `render_template` to `role`/`action` parts, applies `brief_fill` only to `step` parts, and
 /// reports `prompt.template_invalid` on template failure. Declared to both Full and Lite.
 pub const CAPABILITY_STAGE_PROMPTS: &str = "stage_prompts";
+/// The client offers every choice the server lists for `review_settle_person`, `stuck`, and
+/// `round_cap_reached` in `desktop-coding` and `desktop-debug` on the card, on the first try,
+/// sent with `answered_by: user`, regardless of choice order or count.
+pub const CAPABILITY_SETTLE_CHOICES: &str = "settle_choices";
 /// Failure reason code reported when a stage prompt template is invalid or cannot be rendered.
 pub const PROMPT_TEMPLATE_INVALID: &str = "prompt.template_invalid";
 /// Maximum parts allowed in `StagePrompt.parts` (Engine 13 contract).
@@ -562,10 +566,11 @@ pub const MAX_STAGE_PROMPT_TOTAL_BYTES: usize = 131_072;
 /// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
 /// start and catalog request.
 pub const HEADER_CLIENT_CAPABILITIES: &str =
-    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts";
+    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts,settle_choices";
 
 /// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, and `stage_prompts` on v2 runs only
+/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, `stage_prompts`, and
+/// `settle_choices` on v2 runs only
 /// (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
 /// accept it; every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
 /// [`CLIENT_CAPABILITIES_HEADER`]).
@@ -579,6 +584,7 @@ pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
             CAPABILITY_CALLS_AND_FILL.to_owned(),
             CAPABILITY_SEATS.to_owned(),
             CAPABILITY_STAGE_PROMPTS.to_owned(),
+            CAPABILITY_SETTLE_CHOICES.to_owned(),
         ]
     })
 }
@@ -2401,6 +2407,10 @@ pub struct WaitOption {
     /// false, and left out means only the person may pick it. Always a JSON boolean.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator: bool,
+    /// The action this choice is, when it is one: its level and the dial decide whether an
+    /// automatic answer may pick it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
 }
 
 /// The question or approval a paused run waits on.
@@ -3549,6 +3559,7 @@ mod tests {
                 CAPABILITY_CALLS_AND_FILL.to_owned(),
                 CAPABILITY_SEATS.to_owned(),
                 CAPABILITY_STAGE_PROMPTS.to_owned(),
+                CAPABILITY_SETTLE_CHOICES.to_owned(),
             ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);
@@ -3568,7 +3579,12 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(
             v["capabilities"],
-            json!(["file_issue", "optional_max_turns", "reads_stages"])
+            json!([
+                "file_issue",
+                "optional_max_turns",
+                "reads_stages",
+                "settle_choices"
+            ])
         );
         assert!(v.get("follow_up_of").is_none());
     }

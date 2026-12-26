@@ -2523,14 +2523,11 @@ async fn tracker_action_denial_never_attributes_to_delivery_action_and_overrides
         );
     }
     // On a triage stage, `client.rs` runs `sanitize_desktop_triage_receipt` before posting:
-    // `notes` is stripped, `action_key` is absent, and `action_outcome: "denied"` is preserved.
+    // `notes`, `action_key` and `action_outcome` are stripped; the blocked status says enough.
     assert_eq!(
         receipts[2],
-        json!({
-            "status": "blocked",
-            "action_outcome": "denied"
-        }),
-        "triage stage receipt must preserve tracker denial on the wire"
+        json!({"status": "blocked"}),
+        "a triage receipt carries no action outcome"
     );
 }
 

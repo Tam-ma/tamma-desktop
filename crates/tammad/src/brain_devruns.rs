@@ -123,22 +123,6 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
         .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
 }
 
-/// True when `version` is a semantic version with major >= 2 (e.g. `"2.0.0"`), identifying
-/// declarative Brain 2.x flows without switching on stage names.
-fn is_semver_v2_or_higher(version: &str) -> bool {
-    let mut parts = version.trim().split('.');
-    let (Some(maj), Some(min), Some(pat), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let Ok(major) = maj.parse::<u32>() else {
-        return false;
-    };
-    let pat_num = pat.split('-').next().unwrap_or(pat);
-    major >= 2 && min.parse::<u32>().is_ok() && pat_num.parse::<u32>().is_ok()
-}
-
 /// Parses Engine 12 `tracker_action` (`action: "file_issue"`) parameters for devrun steps.
 fn parse_devrun_tracker_file_issue(
     params: Option<&serde_json::Value>,
@@ -225,7 +209,7 @@ fn parse_devrun_tracker_file_issue(
 
 /// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
 /// which keeps it in memory only.
-pub(crate) fn decision(d: Decision) -> DevDecision {
+pub(crate) fn decision(kind: Kind, d: Decision) -> DevDecision {
     match d {
         // The stages the step reads are checked here; their results are read on this computer
         // when the step runs (an editing step stops without them).
@@ -313,12 +297,20 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
                 }
             }
             let is_file_issue = file_issue.is_some();
-            let declarative = verify_checks.is_some()
-                || git_action.is_some()
-                || is_file_issue
-                || has_provider_turn
-                || is_review_vote
-                || is_semver_v2_or_higher(&step.workflow_version);
+            // A stage of these flows' own has its own reply format and receipt. Any other stage
+            // runs as a general step, and so does one that edits here while the server's step
+            // only reads.
+            let own_stage = kind.knows_stage(&step.stage_id)
+                && (!has_provider_turn
+                    || provider_turn_allows_write
+                    || !tamma_workflows::devruns::stages::edits(kind, &step.stage_id));
+            if !own_stage {
+                tracing::info!(
+                    stage = %step.stage_id,
+                    flow = %step.workflow_version,
+                    "a debug or coding step outside the known stages runs as a general step"
+                );
+            }
             let read_only = is_review_vote
                 || verify_checks.is_some()
                 || is_file_issue
@@ -333,7 +325,7 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
                 // `file_issue`): what to file, kept in memory like the brief.
                 file_issue,
                 reads_stages: step.reads_stages.clone(),
-                step_meta: declarative.then(|| tamma_workflows::devruns::StepMeta {
+                step_meta: (!own_stage).then(|| tamma_workflows::devruns::StepMeta {
                     role: Some(step.role.canonical().as_str().to_owned()),
                     prompt_role: None,
                     prompt_action: None,
@@ -379,10 +371,10 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
     }
 }
 
-fn advance(r: NextStepResponse) -> DevAdvance {
+fn advance(kind: Kind, r: NextStepResponse) -> DevAdvance {
     DevAdvance {
         token: r.run_token,
-        decision: decision(r.decision),
+        decision: decision(kind, r.decision),
         remote_run_id: None,
         stale: false,
     }
@@ -492,7 +484,7 @@ impl DevBackend for BrainDev {
             .map_err(remote_error)?;
         Ok(DevAdvance {
             token: started.run_token,
-            decision: decision(Decision::Execute(started.directive)),
+            decision: decision(self.kind, Decision::Execute(started.directive)),
             remote_run_id: Some(started.run_id),
             stale: false,
         })
@@ -513,7 +505,7 @@ impl DevBackend for BrainDev {
             receipt: wire_receipt(receipt),
         };
         match self.block(self.service.devrun_next_step(&req)) {
-            Ok(r) => Ok(advance(r)),
+            Ok(r) => Ok(advance(self.kind, r)),
             Err(e) => refused(token, e),
         }
     }
@@ -532,8 +524,8 @@ impl DevBackend for BrainDev {
             self.service
                 .devrun_respond(token, wait_id, choice, answer, by),
         ) {
-            Ok(r) => Ok(advance(r)),
-            Err(e) => refused(token, e),
+            Ok(r) => Ok(advance(self.kind, r)),
+            Err(e) => answer_refused(token, answered_by, e),
         }
     }
 
@@ -544,7 +536,7 @@ impl DevBackend for BrainDev {
             // Any other answer is an error: the token stays for the next resume.
             Ok(mut r) => {
                 r.decision = cancel_answer(r.decision)?;
-                Ok(advance(r))
+                Ok(advance(self.kind, r))
             }
             Err(e) => cancel_refused(token, e),
         }
@@ -581,6 +573,23 @@ impl DevBackend for BrainDev {
     }
 }
 
+/// Tamma AI refused an answer. One it never takes from the Orchestrator is the person's.
+fn answer_refused(
+    token: &str,
+    answered_by: Option<&str>,
+    e: BrainClientError,
+) -> Result<DevAdvance> {
+    if answered_by == Some("orchestrator") && matches!(e, BrainClientError::Api { status: 400, .. })
+    {
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            tamma_workflows::devruns::ANSWER_IS_THE_PERSONS,
+            "Only you can answer this question.",
+        ));
+    }
+    refused(token, e)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -596,6 +605,25 @@ mod tests {
             code: Some(code),
             message: "/home/dev/shop".into(),
             retry_after_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_refused_automatic_answer_is_the_persons_and_a_lost_one_is_not() {
+        let kept = tamma_workflows::devruns::ANSWER_IS_THE_PERSONS;
+        let refusal = |status: u16| BrainClientError::Api {
+            status,
+            code: Some(ErrorCode::BadRequest),
+            message: "no".into(),
+            retry_after_ms: None,
+        };
+        for (by, status, persons) in [
+            ("orchestrator", 400, true),
+            ("orchestrator", 503, false),
+            ("person", 400, false),
+        ] {
+            let e = answer_refused("t", Some(by), refusal(status)).unwrap_err();
+            assert_eq!(e.stable_code() == Some(kept), persons, "{by} {status}");
         }
     }
 
@@ -950,7 +978,7 @@ mod tests {
             "options": [{"id": "retry", "label": "Retry"}, {"id": "abort", "label": "Abort"}],
             "expires_at_ms": 9}}))
         .unwrap();
-        let DevDecision::Await(w) = decision(d) else {
+        let DevDecision::Await(w) = decision(Kind::Coding, d) else {
             panic!("await")
         };
         assert_eq!(w.reason_code.as_deref(), Some("needs_debug"));
@@ -960,7 +988,7 @@ mod tests {
             "document": {"kind": "other", "sha256": "a".repeat(64), "byte_len": 3},
             "fix": {"kind": "patch", "sha256": "b".repeat(64), "byte_len": 4}}}))
         .unwrap();
-        let DevDecision::Complete { body } = decision(d) else {
+        let DevDecision::Complete { body } = decision(Kind::Debug, d) else {
             panic!("complete")
         };
         assert_eq!(body["fix"]["byte_len"], 4);
@@ -1068,15 +1096,7 @@ mod tests {
             let mut seen = self.seen.lock().unwrap();
             let mut token = child.child_run_token.clone();
             if self.end == End::Finished {
-                let mut receipt = StepReceipt::with_status(Status::Succeeded);
-                receipt.coding = Some(CodingReceipt {
-                    checks: Some(vec![CodingCheck {
-                        id: "conventions".into(),
-                        status: "done".into(),
-                        evidence: format!("sha256:{}", "a".repeat(64)),
-                    }]),
-                    ..CodingReceipt::default()
-                });
+                let receipt = complete_report(&child.directive.stage_id);
                 let done = backend
                     .next_step(
                         &token,
@@ -1111,6 +1131,12 @@ mod tests {
                 cancelled: matches!(first.decision, DevDecision::Halt { ref code, .. } if code == "cancelled"),
             })
         }
+    }
+
+    /// The complete report of a coding step, as the shared file has it.
+    fn complete_report(stage: &str) -> StepReceipt {
+        let step = tamma_brain_client::server_steps::server_step("desktop-coding", stage).unwrap();
+        serde_json::from_value(step.report.clone()).unwrap()
     }
 
     async fn connected(end: End) -> (tempfile::TempDir, Arc<Exec>, Arc<BrainService>) {
@@ -1216,32 +1242,40 @@ mod tests {
         (seen, exec.mock.clone())
     }
 
-    /// A design receipt finishes the mock run unless the stage requested an approval.
+    /// The design finishes an issue cycle's child; any other run goes on to the red tests, and
+    /// asks when an action there was refused.
     #[derive(Debug)]
     struct ChildPolicy;
 
     impl tamma_brain_client::mock::DevPolicy for ChildPolicy {
-        fn start(&self, _: &str, _: &[String], _: u64) -> (String, serde_json::Value) {
+        fn start(&self, _: &str, labels: &[String], _: u64) -> (String, serde_json::Value) {
+            let child = labels.iter().any(|l| l == "tamma:revision");
             (
-                "design".into(),
+                if child { "child" } else { "design" }.into(),
                 json!({"kind": "execute", "stage_id": "design", "step_seq": 1, "brief": "Design."}),
             )
         }
         fn next_step(
             &self,
             _: &str,
-            _: &str,
+            state: &str,
             _: u32,
             _: &str,
             receipt: &serde_json::Value,
             now_ms: u64,
         ) -> Option<(String, serde_json::Value)> {
+            if state == "design" {
+                return Some((
+                    "red".into(),
+                    json!({"kind": "execute", "stage_id": "red", "step_seq": 2, "brief": "Write the tests."}),
+                ));
+            }
             if receipt["action_outcome"] == "needs_approval" {
                 return Some((
                     "approval".into(),
                     json!({"kind":"await_human","body":{
-                    "wait_id":"design-review","step_seq":1,"stage_id":"design","kind":"action_approval",
-                    "question":"Continue with the design?","options":[{"id":"approve","label":"Continue"},{"id":"deny","label":"Stop"}],
+                    "wait_id":"red-action","step_seq":2,"stage_id":"red","kind":"action_approval","reason_code":"action_denied",
+                    "question":"Allow it?","options":[{"id":"approve","label":"Allow"},{"id":"retry","label":"Again"},{"id":"abort","label":"Stop"}],
                     "expires_at_ms":now_ms+60000}}),
                 ));
             }
@@ -1260,15 +1294,15 @@ mod tests {
             _: Option<&str>,
             _: u64,
         ) -> (String, serde_json::Value) {
-            assert_eq!((state, wait), ("approval", "design-review"));
+            assert_eq!((state, wait), ("approval", "red-action"));
             match choice {
                 "approve" => (
-                    "implement".into(),
-                    json!({"kind":"execute","stage_id":"implement","step_seq":2,"brief":"Implement the reviewed design."}),
+                    "green".into(),
+                    json!({"kind":"execute","stage_id":"green","step_seq":3,"brief":"Make them pass."}),
                 ),
-                "deny" => (
+                "abort" => (
                     "stopped".into(),
-                    json!({"kind":"halt","body":{"code":"cancelled","message":"The person declined the design."}}),
+                    json!({"kind":"halt","body":{"code":"cancelled","message":"The person stopped it."}}),
                 ),
                 _ => panic!("unoffered approval choice"),
             }
@@ -1278,16 +1312,28 @@ mod tests {
         }
     }
 
+    /// A run whose red step was refused an action.
+    fn refused_action(backend: &BrainDev, token: &str) -> DevAdvance {
+        let red = backend
+            .next_step(token, 1, "design", &complete_report("design"), 0)
+            .unwrap();
+        let mut receipt = complete_report("red");
+        receipt.action_outcome =
+            Some(tamma_workflows::devruns::receipt::ActionOutcome::NeedsApproval);
+        backend
+            .next_step(&red.token, 2, "red", &receipt, 0)
+            .unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_coding_cell_reads_the_persons_choice_at_the_same_open_wait() {
-        use tamma_workflows::devruns::receipt::ActionOutcome;
         let (_dir, _exec, service) = connected(End::Cancel).await;
         let backend = BrainDev {
             kind: Kind::Coding,
             service,
             runtime: tokio::runtime::Handle::current(),
         };
-        for choice in ["approve", "deny"] {
+        for choice in ["approve", "abort"] {
             let ctx = RunContext {
                 device_id: String::new(),
                 thread_id: format!("thread-{choice}"),
@@ -1298,13 +1344,9 @@ mod tests {
             let run = backend
                 .start(&format!("run-{choice}"), &ctx, &StartSpec::default(), 0)
                 .unwrap();
-            let mut receipt = StepReceipt::succeeded();
-            receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
-            let next = backend
-                .next_step(&run.token, 1, "design", &receipt, 0)
-                .unwrap();
+            let next = refused_action(&backend, &run.token);
             let DevDecision::Await(wait) = next.decision else {
-                panic!("expected design approval")
+                panic!("expected the question")
             };
             let offered = wait
                 .options
@@ -1324,9 +1366,9 @@ mod tests {
             let active = backend.active(Some(&ctx.thread_id)).unwrap().unwrap();
             if choice == "approve" {
                 assert!(
-                    matches!(result.decision, DevDecision::Execute {ref stage_id,..} if stage_id=="implement")
+                    matches!(result.decision, DevDecision::Execute {ref stage_id,..} if stage_id=="green")
                 );
-                assert_eq!(active[0].stage_id, "implement");
+                assert_eq!(active[0].stage_id, "green");
             } else {
                 assert!(
                     matches!(result.decision, DevDecision::Halt {ref code,..} if code=="cancelled")
@@ -1338,7 +1380,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn devrun_respond_sends_auto_for_orchestrator_without_note_and_user_for_person() {
-        use tamma_workflows::devruns::receipt::ActionOutcome;
         let (_dir, exec, service) = connected(End::Cancel).await;
         let backend = BrainDev {
             kind: Kind::Coding,
@@ -1364,13 +1405,9 @@ mod tests {
             let run = backend
                 .start(&format!("run-by-{idx}"), &ctx, &StartSpec::default(), 0)
                 .unwrap();
-            let mut receipt = StepReceipt::succeeded();
-            receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
-            let next = backend
-                .next_step(&run.token, 1, "design", &receipt, 0)
-                .unwrap();
+            let next = refused_action(&backend, &run.token);
             let DevDecision::Await(wait) = next.decision else {
-                panic!("expected design approval")
+                panic!("expected the question")
             };
             backend
                 .respond(&next.token, &wait.wait_id, "approve", None, local_by, 0)
@@ -1382,6 +1419,14 @@ mod tests {
                 .rfind(|(p, _)| p == "/v1/workflows/respond")
                 .unwrap();
             assert!(body["answer"].is_null(), "{body}");
+            // A person who picks what was tried automatically gives a new answer, not a repeat.
+            assert_eq!(
+                body["client_request_id"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(":auto"),
+                expected_wire == "auto"
+            );
             assert_eq!(
                 body["answered_by"], expected_wire,
                 "local answered_by={local_by:?} must send wire answered_by={expected_wire}: {body}"
@@ -1414,8 +1459,66 @@ mod tests {
         assert_eq!(mock.dev_runs()[0].3, None);
     }
 
+    /// Every model step of the server's own debug and coding flows lists a `provider_turn`. It
+    /// keeps its stage's reply format and receipt; an unknown stage runs as a general step.
     #[test]
-    fn decision_preserves_provider_turn_read_only_and_v2_declarative_meta_without_stage_names() {
+    fn a_known_stage_with_a_provider_turn_keeps_its_own_reply_format() {
+        use tamma_workflows::devruns::debug;
+        let general = |kind: Kind, flow: &str, stage: &str, calls: serde_json::Value| {
+            let step: Decision = serde_json::from_value(json!({"kind": "execute", "body": {
+                "step_id": "s-1", "step_seq": 1, "stage_id": stage,
+                "pack_version": "core@2026.12", "workflow_version": flow,
+                "role": "developer", "recommended_tier": "balanced",
+                "compiled_brief": "Do the step.", "acceptance_checks": [],
+                "exact_calls": calls,
+                "max_retries": 2, "directive_hash": "h",
+                "expires_at_ms": 9_999_999_999_999u64, "watermark_id": "wm"}}))
+            .unwrap();
+            match decision(kind, step) {
+                DevDecision::Execute { step_meta, .. } => step_meta.is_some(),
+                other => panic!("{stage}: {other:?}"),
+            }
+        };
+        let turn = |tools: &[&str]| json!({"type": "provider_turn", "role": "developer", "allowed_tools": tools});
+        let read = turn(&["read", "grep", "glob"]);
+        for (kind, flow) in [
+            (Kind::Coding, "desktop-coding"),
+            (Kind::Debug, "desktop-debug"),
+        ] {
+            let shared = &tamma_brain_client::server_steps::server_steps().flows;
+            let steps = &shared.iter().find(|f| f.flow == flow).unwrap().steps;
+            let mut own = 0;
+            for s in steps {
+                let at = format!("{flow} {}", s.stage);
+                let calls = serde_json::to_value(&s.calls).unwrap();
+                if s.stage == "file_issue" {
+                    continue;
+                }
+                own += 1;
+                assert!(!general(kind, flow, &s.stage, calls), "{at}");
+                // Without write tools an editing stage never runs here as one that edits.
+                assert_eq!(
+                    general(kind, flow, &s.stage, json!([read])),
+                    tamma_workflows::devruns::stages::edits(kind, &s.stage),
+                    "{at}"
+                );
+            }
+            assert!(own >= 7, "{flow}: {own}");
+            for stage in ["settle_orchestrator", "polish_copy"] {
+                assert!(general(kind, flow, stage, json!([read])), "{flow} {stage}");
+            }
+        }
+        // Another flow's stage is not this one's.
+        assert!(general(
+            Kind::Coding,
+            "desktop-coding@7",
+            debug::INTAKE,
+            json!([read])
+        ));
+    }
+
+    #[test]
+    fn a_general_step_keeps_its_read_only_and_call_facts() {
         let make_decision = |stage: &str, version: &str, calls: serde_json::Value| -> Decision {
             serde_json::from_value(json!({
                 "kind": "execute",
@@ -1440,11 +1543,14 @@ mod tests {
         };
 
         // 1. ProviderTurn with allowed_tools: ["read"] MUST preserve read_only = true!
-        let ro = decision(make_decision(
-            "inspect",
-            "2.0.0",
-            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["read"], "max_turns": 3}]),
-        ));
+        let ro = decision(
+            Kind::Coding,
+            make_decision(
+                "inspect",
+                "desktop-coding@1",
+                json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["read"], "max_turns": 3}]),
+            ),
+        );
         match ro {
             DevDecision::Execute {
                 step_meta: Some(meta),
@@ -1460,11 +1566,14 @@ mod tests {
         }
 
         // 2. ProviderTurn with allowed_tools: ["read", "edit"] allows edits.
-        let rw = decision(make_decision(
-            "design",
-            "2.0.0",
-            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["read", "edit"]}]),
-        ));
+        let rw = decision(
+            Kind::Coding,
+            make_decision(
+                "polish_copy",
+                "desktop-coding@1",
+                json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["read", "edit"]}]),
+            ),
+        );
         match rw {
             DevDecision::Execute {
                 step_meta: Some(meta),
@@ -1473,40 +1582,49 @@ mod tests {
                 assert!(!meta.read_only, "edit tool must allow worktree edits");
             }
             other => {
-                panic!("expected Execute with StepMeta even on stage_id=design, got {other:?}")
+                panic!("expected Execute with StepMeta even on an unknown stage, got {other:?}")
             }
         }
 
         // 3. Invalid tool allowlist halts closed instead of dropping restrictions.
-        let bad = decision(make_decision(
-            "inspect",
-            "2.0.0",
-            json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["not_a_real_tool_key"]}]),
-        ));
+        let bad = decision(
+            Kind::Coding,
+            make_decision(
+                "inspect",
+                "desktop-coding@1",
+                json!([{"type": "provider_turn", "role": "developer", "allowed_tools": ["not_a_real_tool_key"]}]),
+            ),
+        );
         assert!(
             matches!(bad, DevDecision::Halt { .. }),
             "invalid allowlist must fail closed: {bad:?}"
         );
 
-        // 4. Semver 2.0.0 directive emits StepMeta regardless of legacy stage name (`gather`).
-        let v2_debug = decision(make_decision("gather", "2.0.0", json!([])));
+        // 4. An unknown stage is a general step without any listed call too.
+        let bare = decision(
+            Kind::Coding,
+            make_decision("polish_copy", "desktop-coding@1", json!([])),
+        );
         assert!(
             matches!(
-                v2_debug,
+                bare,
                 DevDecision::Execute {
                     step_meta: Some(_),
                     ..
                 }
             ),
-            "2.0.0 Brain directive must get declarative StepMeta regardless of stage name: {v2_debug:?}"
+            "an unknown stage runs as a general step: {bare:?}"
         );
 
         // 5. git_action commit populates step_meta.git_action; unsupported git_action halts closed.
-        let commit_step = decision(make_decision(
-            "commit_change",
-            "2.0.0",
-            json!([{"type": "git_action", "action_key": "commit"}]),
-        ));
+        let commit_step = decision(
+            Kind::Coding,
+            make_decision(
+                "commit_change",
+                "desktop-coding@1",
+                json!([{"type": "git_action", "action_key": "commit"}]),
+            ),
+        );
         match commit_step {
             DevDecision::Execute {
                 step_meta: Some(meta),
@@ -1514,30 +1632,36 @@ mod tests {
             } => assert_eq!(meta.git_action.as_deref(), Some("commit")),
             other => panic!("expected git_action commit StepMeta, got {other:?}"),
         }
-        let bad_git = decision(make_decision(
-            "push_step",
-            "2.0.0",
-            json!([{"type": "git_action", "action_key": "push"}]),
-        ));
+        let bad_git = decision(
+            Kind::Coding,
+            make_decision(
+                "push_step",
+                "desktop-coding@1",
+                json!([{"type": "git_action", "action_key": "push"}]),
+            ),
+        );
         assert!(
             matches!(bad_git, DevDecision::Halt { ref code, .. } if code == "git_action.unsupported"),
             "unsupported git_action in devrun must halt closed: {bad_git:?}"
         );
 
         // 6. tracker_action file_issue populates file_issue; invalid params or unknown key halts.
-        let file_step = decision(make_decision(
-            "file_debt",
-            "2.0.0",
-            json!([{
-                "type": "tracker_action",
-                "action": "file_issue",
-                "params": {
-                    "title": "Follow-up cleanup",
-                    "body": "Track deferred cleanup item.",
-                    "labels": ["tech-debt", "tamma:p2"]
-                }
-            }]),
-        ));
+        let file_step = decision(
+            Kind::Coding,
+            make_decision(
+                "file_debt",
+                "desktop-coding@1",
+                json!([{
+                    "type": "tracker_action",
+                    "action": "file_issue",
+                    "params": {
+                        "title": "Follow-up cleanup",
+                        "body": "Track deferred cleanup item.",
+                        "labels": ["tech-debt", "tamma:p2"]
+                    }
+                }]),
+            ),
+        );
         match file_step {
             DevDecision::Execute {
                 file_issue: Some(issue),
@@ -1555,11 +1679,14 @@ mod tests {
                 "expected tracker_action file_issue with is_file_issue StepMeta, got {other:?}"
             ),
         }
-        let bad_tracker = decision(make_decision(
-            "other_tracker",
-            "2.0.0",
-            json!([{"type": "tracker_action", "action": "tracker.issue.create"}]),
-        ));
+        let bad_tracker = decision(
+            Kind::Coding,
+            make_decision(
+                "other_tracker",
+                "desktop-coding@1",
+                json!([{"type": "tracker_action", "action": "tracker.issue.create"}]),
+            ),
+        );
         assert!(
             matches!(bad_tracker, DevDecision::Halt { ref code, .. } if code == "tracker_action.unsupported"),
             "unsupported tracker_action in devrun must halt closed: {bad_tracker:?}"

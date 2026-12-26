@@ -1,5 +1,7 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
@@ -710,5 +712,24 @@ describe("DevRunCard", () => {
     expect(screen.queryByTestId("devrun-update-required")).toBeNull();
     expect(screen.queryByTestId("devrun-retrying")).toBeNull();
     expect(screen.getByTestId("devrun-card").textContent).not.toContain(en["tammaAi.guide.updateRequiredWaiting"]);
+  });
+
+  it("offers every answer Tamma AI's coding and debugging questions have, in words", () => {
+    const contract = resolve(process.cwd(), "../../crates/tamma-brain-client/contracts/server-steps.v1.json");
+    const { flows } = JSON.parse(readFileSync(contract, "utf8")) as { flows: { flow: string; questions: { stages: string[]; kind: string; reason_code: string; choices: string[] }[] }[] };
+    const asked = flows.filter((f) => f.flow === "desktop-coding" || f.flow === "desktop-debug").flatMap((f) => f.questions);
+    expect(asked.length).toBeGreaterThan(20);
+    for (const q of asked) {
+      const run = debugRun("dbg-q", "wait-q", {
+        wait: { wait_id: "wait-q", stage_id: q.stages[0]!, kind: q.kind, reason_code: q.reason_code, question: "What now?", options: q.choices.map((id) => ({ id })), questions: [] },
+      });
+      serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+      const { unmount } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+      const buttons = screen.getAllByTestId("devrun-choice");
+      expect(buttons.map((b) => b.dataset["choice"]).sort()).toEqual(q.choices.filter((c) => c !== "answer").sort());
+      const approve = buttons.find((b) => b.dataset["choice"] === "approve");
+      if (approve) expect(approve).toHaveTextContent(en[q.choices.includes("skip") ? "devruns.choice.approve" : "devruns.choice.approve_action"]);
+      unmount();
+    }
   });
 });

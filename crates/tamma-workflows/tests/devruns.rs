@@ -1569,6 +1569,10 @@ struct FakeBrain {
     respond_with: Mutex<Vec<tamma_workflows::devruns::DevDecision>>,
     /// The tokens every cancel was sent with.
     cancels: Mutex<Vec<String>>,
+    /// Every answer fails (the server is unreachable) while this is set.
+    respond_fails: Mutex<bool>,
+    /// Tamma AI refuses the next answer when it is an automatic one.
+    refuses_automatic: Mutex<bool>,
     /// The next cancel fails (the server is unreachable).
     cancel_fails: Mutex<bool>,
     /// What the next cancel answers instead of the run's end.
@@ -1582,6 +1586,8 @@ struct FakeBrain {
     active_calls: Mutex<Vec<Option<String>>>,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
     marks: Mutex<Vec<&'static str>>,
+    /// The open question is the local policy's `repeating`, in this server's words.
+    asked_repeating: Mutex<bool>,
     /// Signed out: no new run can start here (`available`), shared by the pair.
     signed_out: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1651,6 +1657,37 @@ impl Inject {
     }
 }
 
+/// Fails when Tamma AI has no such question: the file both sides' tests read lists them.
+fn assert_the_server_asks(kind: Kind, w: &tamma_workflows::requirements::ReqWait) {
+    let file: Value = serde_json::from_str(include_str!(
+        "../../tamma-brain-client/contracts/server-steps.v1.json"
+    ))
+    .unwrap();
+    let flow = file["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["flow"] == kind.brain_workflow_id())
+        .unwrap();
+    let has = |list: &Value, id: &str| list.as_array().unwrap().iter().any(|v| v == id);
+    let known = flow["questions"].as_array().unwrap().iter().any(|q| {
+        q["kind"] == w.kind.as_str()
+            && q["reason_code"].as_str() == w.reason_code.as_deref()
+            && has(&q["stages"], &w.stage_id)
+            && q["choices"].as_array().unwrap().len() == w.options.len()
+            && w.options.iter().all(|o| has(&q["choices"], &o.id))
+    });
+    let choices: Vec<_> = w.options.iter().map(|o| o.id.as_str()).collect();
+    assert!(
+        known,
+        "{} {} {} {:?} {choices:?}",
+        kind.brain_workflow_id(),
+        w.stage_id,
+        w.kind,
+        w.reason_code
+    );
+}
+
 impl FakeBrain {
     fn pair() -> (Vec<Arc<FakeBrain>>, Arc<Mutex<Vec<String>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -1672,7 +1709,10 @@ impl FakeBrain {
                 cancel_hold: Mutex::new(None),
                 active: Mutex::new(Active::Unsupported),
                 active_calls: Mutex::new(Vec::new()),
+                respond_fails: Mutex::new(false),
+                refuses_automatic: Mutex::new(false),
                 marks: Mutex::new(Vec::new()),
+                asked_repeating: Mutex::new(false),
                 signed_out: signed_out.clone(),
             })
         };
@@ -1685,9 +1725,30 @@ impl FakeBrain {
         mut a: tamma_workflows::devruns::DevAdvance,
     ) -> tamma_workflows::devruns::DevAdvance {
         if let tamma_workflows::devruns::DevDecision::Await(w) = &mut a.decision {
+            // The server's debug flow never offers to go back to coding.
+            w.options.retain(|o| o.id != debug::CHOICE_BACK_TO_CODING);
+            // It asks about a stopped review at a step of its own.
+            if coding::is_review_decision(w.reason_code.as_deref()) {
+                w.stage_id = "settle_orchestrator".into();
+            }
+            // It asks to go on or to stop when a step keeps coming back the same.
+            let repeating = w.reason_code.as_deref() == Some(debug::REPEATING);
+            if repeating {
+                w.reason_code = Some("evidence_missing".into());
+                for o in &mut w.options {
+                    if o.id == debug::CHOICE_MORE_INFO {
+                        o.id = coding::CHOICE_RETRY.into();
+                    }
+                }
+            }
+            *self.asked_repeating.lock().unwrap() = repeating;
+            assert_the_server_asks(self.local.kind, w);
             let marks = self.marks.lock().unwrap();
             for o in &mut w.options {
                 o.orchestrator = marks.contains(&o.id.as_str());
+                if o.orchestrator {
+                    o.action_key = Some("forge.pr.create".into());
+                }
             }
         }
         a
@@ -1805,6 +1866,38 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
         answered_by: Option<&str>,
         now_ms: i64,
     ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        if *self.respond_fails.lock().unwrap() {
+            return Err(tamma_workflows::WorkflowError::conflict(
+                "Tamma AI unreachable",
+            ));
+        }
+        if *self.refuses_automatic.lock().unwrap() && answered_by == Some("orchestrator") {
+            self.sent.lock().unwrap().push(
+                json!({"choice": choice, "answer": answer, "answered_by": answered_by}).to_string(),
+            );
+            return Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                tamma_workflows::devruns::ANSWER_IS_THE_PERSONS,
+                "Only you can answer this question.",
+            ));
+        }
+        // The client sends no text: only a document's hash may go with a choice.
+        if answer.is_some_and(|a| {
+            !a.starts_with("root cause document sha256:")
+                && !a.starts_with("direction document sha256:")
+        }) {
+            return Err(tamma_workflows::WorkflowError::invalid(
+                "only a digest reference may answer a debug or coding wait",
+            ));
+        }
+        // A failing change takes a root cause, or the person's plain "try again".
+        let needs_debug = serde_json::from_str::<Value>(token)
+            .is_ok_and(|t| t["pending"]["reason_code"] == coding::NEEDS_DEBUG);
+        if (needs_debug && !["retry", "abort"].contains(&choice))
+            || choice == debug::CHOICE_BACK_TO_CODING
+        {
+            return Err(tamma_workflows::WorkflowError::invalid("invalid_choice"));
+        }
         self.sent.lock().unwrap().push(
             json!({"choice": choice, "answer": answer, "answered_by": answered_by}).to_string(),
         );
@@ -1820,6 +1913,17 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
                 stale: false,
             });
         }
+        // The person's words never come: Tamma AI goes on knowing only that there are some.
+        let answer = answer.or_else(|| {
+            (needs_debug && choice == "retry" && answered_by == Some("person"))
+                .then_some("The person's words are on their computer.")
+        });
+        let repeating = std::mem::take(&mut *self.asked_repeating.lock().unwrap());
+        let choice = if repeating && choice == coding::CHOICE_RETRY {
+            debug::CHOICE_MORE_INFO
+        } else {
+            choice
+        };
         self.local
             .respond(token, wait_id, choice, answer, answered_by, now_ms)
             .map(Self::mark)
@@ -2039,13 +2143,12 @@ fn server_entry(run: &Value, round: u32) -> tamma_workflows::requirements::Activ
     }
 }
 
-/// A Tamma AI debug wait has no deadline. One the cell marked nothing on (its own
-/// `desktop-debug` flow) keeps the Orchestrator's answer; one it marked takes an answer on the
-/// person's behalf only for a marked choice, refused here before any request otherwise.
+/// A Tamma AI debug wait has no deadline. It takes an answer on the person's behalf only for a
+/// choice marked for it that names an action, refused here before any request otherwise.
 #[test]
 fn on_tamma_ai_the_orchestrator_answers_a_wait_with_no_deadline_only_as_its_marks_allow() {
     for (marks, accepted) in [
-        (vec![], true),
+        (vec![], false),
         (vec![debug::CHOICE_PROCEED], false),
         (vec![debug::CHOICE_ESCALATE], true),
     ] {
@@ -2055,6 +2158,7 @@ fn on_tamma_ai_the_orchestrator_answers_a_wait_with_no_deadline_only_as_its_mark
         let (wf, id) = waiting_debug_on_brain(&f, &brains);
         let r = get(&wf, &id);
         assert!(r["wait"]["expires_at_ms"].is_null(), "{marks:?}: {r}");
+        dial(&wf, 100);
         let sent_before = sent.lock().unwrap().len();
         let out = wf.devruns_answer_as_orchestrator_for_tests(json!({
             "run_id": id, "wait_id": r["wait"]["wait_id"], "choice": debug::CHOICE_ESCALATE}));
@@ -2505,6 +2609,78 @@ fn on_tamma_ai_the_needs_debug_retry_carries_the_root_cause_hash_not_its_text() 
         ],
     );
     assert!(!contains(&state_bytes(&f.h), BRIEF_MARKER));
+}
+
+/// The person tries a step again with a note: the server is sent the choice alone, and the next
+/// prompt reads the note on this computer.
+#[test]
+fn on_tamma_ai_a_note_with_a_retry_reaches_the_next_prompt_and_never_the_server() {
+    use tamma_workflows::devruns::DevDecision;
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    for _ in 0..2 {
+        f.agent.on(
+            Kind::Coding,
+            coding::DESIGN,
+            json!({"status": "succeeded", "document": "Design: greet", "checks": ok_checks_coding(coding::DESIGN)}),
+        );
+    }
+    *brains[1].inject.lock().unwrap() = Some(Inject::Then(
+        Box::new(Inject::decide(DevDecision::Await(
+            tamma_workflows::requirements::ReqWait {
+                wait_id: "wait-design-1".into(),
+                stage_id: coding::DESIGN.into(),
+                kind: "escalation".into(),
+                reason_code: Some(coding::RETRIES_EXHAUSTED.into()),
+                question: "Try the design again?".into(),
+                options: [coding::CHOICE_RETRY, coding::CHOICE_ABORT]
+                    .map(|id| tamma_workflows::requirements::WaitChoice::new(id, id))
+                    .to_vec(),
+                questions: Vec::new(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
+                expires_at_ms: None,
+            },
+        ))),
+        Box::new(Inject::decide(halt())),
+    ));
+    brains[1]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(DevDecision::Execute {
+            stage_id: coding::DESIGN.into(),
+            step_seq: 2,
+            brief: "Design again.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        });
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["engine"], "brain", "{run}");
+    assert_eq!(run["waiting_for_you"], true, "{run}");
+    let note = "Greet in PAPAYA style.";
+    wf.devruns_respond(
+        json!({"run_id": run["run_id"], "wait_id": run["wait"]["wait_id"],
+            "choice": coding::CHOICE_RETRY, "note": note}),
+        "local:test",
+    )
+    .unwrap();
+    let designs = prompts_at(&f.agent, coding::DESIGN);
+    // Later prompts are the work's next coding run, after this one ended.
+    assert!(!designs[0].contains(note));
+    assert!(designs[1].contains(note), "{}", designs[1]);
+    assert!(sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("\"choice\":\"retry\"")));
+    assert_not_sent(&sent, &[note]);
 }
 
 /// On Tamma AI the server holds the policy: a step whose red-test hash Tamma's check of the
@@ -14209,6 +14385,494 @@ fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
     assert_eq!(issues.creates().len(), 1);
 }
 
+/// An approval Tamma AI asks for; both choices name `action_key`.
+fn server_approval(action_key: Option<&str>) -> tamma_workflows::requirements::ReqWait {
+    use tamma_workflows::requirements::WaitChoice;
+    tamma_workflows::requirements::ReqWait {
+        wait_id: "wait-approval-2".into(),
+        stage_id: "review".into(),
+        kind: "action_approval".into(),
+        reason_code: Some("action_approval_required".into()),
+        question: "Go on?".into(),
+        options: vec![
+            WaitChoice::new("approve", "Yes").for_action(action_key.map(str::to_owned)),
+            WaitChoice::new("reject", "No").for_action(action_key.map(str::to_owned)),
+        ],
+        questions: Vec::new(),
+        action_key: None,
+        assumed: false,
+        assumption_reason: None,
+        expires_at_ms: None,
+    }
+}
+
+/// A debug run on Tamma AI that waits at `wait`, and that wait's id.
+fn at_server_wait(
+    f: &Fx,
+    brains: &[Arc<FakeBrain>],
+    wait: tamma_workflows::requirements::ReqWait,
+) -> (Workflows, String, String) {
+    let (wf, id) = waiting_debug_on_brain(f, brains);
+    let wait_id = wait.wait_id.clone();
+    brains[0]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(tamma_workflows::devruns::DevDecision::Await(wait));
+    let r = get(&wf, &id);
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer",
+            "answers": [{"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"}]}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["wait"]["wait_id"], wait_id.as_str());
+    (wf, id, wait_id)
+}
+
+fn dial(wf: &Workflows, value: u8) {
+    wf.governance_dial_set(json!({"value": value}), "local:test")
+        .unwrap();
+}
+
+/// What Tamma AI was sent as answers with `choice`.
+fn answers_sent(brain: &FakeBrain, choice: &str) -> Vec<Value> {
+    brain
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["choice"] == choice)
+        .collect()
+}
+
+fn answer_as_orchestrator(
+    wf: &Workflows,
+    id: &str,
+    wait_id: &str,
+    choice: &str,
+) -> tamma_workflows::Result<Value> {
+    wf.devruns_answer_as_orchestrator_for_tests(
+        json!({"run_id": id, "wait_id": wait_id, "choice": choice}),
+    )
+}
+
+/// An approval on Tamma AI is answered automatically only at a dial that covers its action's
+/// level, and the record keeps who answered, the level and the dial.
+#[test]
+fn a_server_approval_follows_its_level_and_the_dial() {
+    let f = fx();
+    let brains = FakeBrain::pair().0;
+    let key = "forge.pr.create";
+    let level = tamma_workflows::governance::shipped_catalog()
+        .get(key)
+        .expect("a built-in level")
+        .shipped_min_autonomy;
+    let (wf, id, wait) = at_server_wait(&f, &brains, server_approval(Some(key)));
+    dial(&wf, level - 1);
+    for choice in ["approve", "reject"] {
+        let e = answer_as_orchestrator(&wf, &id, &wait, choice).unwrap_err();
+        assert!(e.message.contains("Only the person"), "{}", e.message);
+        assert!(answers_sent(&brains[0], choice).is_empty());
+    }
+    dial(&wf, level);
+    brains[0].respond_with.lock().unwrap().push(halt());
+    answer_as_orchestrator(&wf, &id, &wait, "approve").unwrap();
+    let sent = answers_sent(&brains[0], "approve");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["answered_by"], "orchestrator");
+    let e = f.h.events_of("DEVRUN.RUN.ANSWERED").pop().unwrap();
+    assert_eq!(e["answeredBy"], "orchestrator", "{e}");
+    assert_eq!(e["actionKey"], key, "{e}");
+    assert_eq!(e["level"], level, "{e}");
+    assert_eq!(e["dial"], level, "{e}");
+}
+
+/// At a dial of 100: no action, one without a level, a locked one, and accepting findings that
+/// may be security or critical ones all stay with the person, who can answer each of them.
+#[test]
+fn a_server_approval_that_is_the_persons_stays_theirs_at_every_dial() {
+    for key in [
+        None,
+        Some(" "),
+        Some("no.such.action"),
+        Some("workflow.answer"),
+        Some("governance.change"),
+        Some("fs.write.agent_permissions"),
+        Some("account.credentials.change"),
+        Some("review.settle.accept_protected"),
+        Some("review.settle.diff.accept_protected"),
+        // No review ran here, so what it left open is not known.
+        Some("review.settle.diff.accept_major"),
+    ] {
+        let f = fx();
+        let brains = FakeBrain::pair().0;
+        let (wf, id, wait) = at_server_wait(&f, &brains, server_approval(key));
+        dial(&wf, 100);
+        let e = answer_as_orchestrator(&wf, &id, &wait, "approve").unwrap_err();
+        assert!(
+            e.message.contains("Only the person"),
+            "{key:?}: {}",
+            e.message
+        );
+        brains[0].respond_with.lock().unwrap().push(halt());
+        wf.devruns_respond(
+            json!({"run_id": id, "wait_id": wait, "choice": "approve"}),
+            "local:test",
+        )
+        .unwrap();
+        let sent = answers_sent(&brains[0], "approve");
+        assert_eq!(sent.len(), 1, "{key:?}");
+        assert_eq!(sent[0]["answered_by"], "person", "{key:?}");
+    }
+}
+
+/// An action on the question alone lets nobody but the person choose, whatever kind of
+/// question it is.
+#[test]
+fn an_action_on_the_question_alone_leaves_every_choice_to_the_person() {
+    for kind in ["action_approval", "plan_decision", "escalation", "question"] {
+        let f = fx();
+        let brains = FakeBrain::pair().0;
+        let mut w = server_approval(None);
+        w.kind = kind.into();
+        w.action_key = Some("forge.pr.create".into());
+        let (wf, id, wait) = at_server_wait(&f, &brains, w);
+        dial(&wf, 100);
+        for choice in ["approve", "reject"] {
+            let e = answer_as_orchestrator(&wf, &id, &wait, choice).unwrap_err();
+            assert!(
+                e.message.contains("Only the person"),
+                "{kind}: {}",
+                e.message
+            );
+            assert!(answers_sent(&brains[0], choice).is_empty(), "{kind}");
+        }
+        assert_eq!(get(&wf, &id)["waiting_for_you"], true, "{kind}");
+    }
+}
+
+/// Settings that cannot be read keep an approval for the person.
+#[test]
+fn a_server_approval_with_unreadable_settings_is_the_persons() {
+    let f = fx();
+    let brains = FakeBrain::pair().0;
+    let (wf, id, wait) = at_server_wait(&f, &brains, server_approval(Some("forge.pr.create")));
+    dial(&wf, 100);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    assert_eq!(
+        db.execute("UPDATE policy SET body = '{' WHERE id = 1", [])
+            .unwrap(),
+        1
+    );
+    let e = answer_as_orchestrator(&wf, &id, &wait, "approve").unwrap_err();
+    assert!(e.message.contains("Only the person"), "{}", e.message);
+    assert!(answers_sent(&brains[0], "approve").is_empty());
+}
+
+/// The dial is read again right before the answer goes out: lowered while Tamma AI could not
+/// be reached, the answer is not sent and the question is the person's.
+#[test]
+fn a_dial_lowered_before_the_answer_is_sent_gives_the_question_to_the_person() {
+    let f = fx();
+    let brains = FakeBrain::pair().0;
+    let (wf, id, wait) = at_server_wait(&f, &brains, server_approval(Some("forge.pr.create")));
+    // Lowered while the question is open.
+    dial(&wf, 100);
+    dial(&wf, 10);
+    answer_as_orchestrator(&wf, &id, &wait, "approve").unwrap_err();
+    // Lowered after the answer, before it was sent.
+    dial(&wf, 100);
+    *brains[0].respond_fails.lock().unwrap() = true;
+    answer_as_orchestrator(&wf, &id, &wait, "approve").unwrap();
+    dial(&wf, 10);
+    *brains[0].respond_fails.lock().unwrap() = false;
+    wf.devruns_resume(json!({})).unwrap();
+    assert!(answers_sent(&brains[0], "approve").is_empty());
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    brains[0].respond_with.lock().unwrap().push(halt());
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": wait, "choice": "reject"}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(
+        answers_sent(&brains[0], "reject")[0]["answered_by"],
+        "person"
+    );
+}
+
+/// The question Tamma AI asks about a stopped review: every choice names its own action.
+fn stopped_review(reason: &str, accept: Option<&str>) -> tamma_workflows::requirements::ReqWait {
+    use tamma_workflows::requirements::WaitChoice;
+    let accepts = |id: &str| WaitChoice::new(id, id).for_action(accept.map(str::to_owned));
+    let mut w = server_approval(None);
+    w.kind = "escalation".into();
+    w.reason_code = Some(reason.into());
+    w.options = vec![
+        WaitChoice::new("retry", "retry").for_action(Some("review.settle.revise".into())),
+        accepts("known_issue"),
+        accepts("known_issue_fix_next"),
+        accepts("tech_debt"),
+        accepts("tech_debt_fix_next"),
+        WaitChoice::new("abort", "abort"),
+    ];
+    w
+}
+
+const ACCEPTS: [&str; 4] = [
+    "known_issue",
+    "known_issue_fix_next",
+    "tech_debt",
+    "tech_debt_fix_next",
+];
+
+/// The run's facts as stored.
+fn facts_text(f: &Fx, id: &str) -> String {
+    rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Keeps what this computer's last review said about critical findings.
+fn last_review(f: &Fx, id: &str, critical: bool) {
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE dev_run_data SET facts = json_set(facts, '$.review_critical', json(?2))
+             WHERE run_id = ?1",
+            rusqlite::params![id, critical.to_string()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+fn note_as_orchestrator(
+    wf: &Workflows,
+    id: &str,
+    wait_id: &str,
+    choice: &str,
+) -> tamma_workflows::Result<Value> {
+    wf.devruns_answer_as_orchestrator_for_tests(
+        json!({"run_id": id, "wait_id": wait_id, "choice": choice, "note": "Use the shared helper."}),
+    )
+}
+
+/// Every choice at a stopped review is measured by its own action: accepting major findings at
+/// 70, not at 69; trying again at 30, not at 29; never one that names no action.
+#[test]
+fn each_choice_at_a_stopped_review_follows_its_own_level_and_the_dial() {
+    let major = Some("review.settle.diff.accept_major");
+    for reason in ["stuck", "round_cap_reached", "review_loop_stuck"] {
+        for (choice, level) in ACCEPTS.map(|c| (c, 70)).into_iter().chain([("retry", 30)]) {
+            let f = fx();
+            let brains = FakeBrain::pair().0;
+            let (wf, id, wait) = at_server_wait(&f, &brains, stopped_review(reason, major));
+            last_review(&f, &id, false);
+            dial(&wf, level - 1);
+            let e = note_as_orchestrator(&wf, &id, &wait, choice).unwrap_err();
+            assert!(
+                e.message.contains("Only the person"),
+                "{choice}: {}",
+                e.message
+            );
+            dial(&wf, level);
+            brains[0].respond_with.lock().unwrap().push(halt());
+            note_as_orchestrator(&wf, &id, &wait, choice).unwrap();
+            let sent = answers_sent(&brains[0], choice);
+            assert_eq!(sent.len(), 1, "{reason} {choice}");
+            assert_eq!(sent[0]["answered_by"], "orchestrator");
+            let answered = f.h.events_of("DEVRUN.RUN.ANSWERED").pop().unwrap();
+            assert_eq!(answered["level"], level, "{answered}");
+            assert_eq!(answered["dial"], level, "{answered}");
+            // A direction goes as its hash, never as words.
+            let direction = sent[0]["answer"].as_str().unwrap_or_default();
+            // The one form Tamma AI takes: nothing before, between or after it.
+            assert_eq!(
+                direction
+                    .strip_prefix("direction document sha256:")
+                    .is_some_and(|h| h.len() == 64
+                        && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+                choice == "retry",
+                "{direction}"
+            );
+            assert_eq!(direction.is_empty(), choice != "retry");
+            assert!(brains[0]
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|s| !s.contains("shared helper")));
+        }
+    }
+}
+
+/// At a dial of 100 the person keeps every accept that names no action, that may leave a
+/// critical or security finding open, and stopping the run.
+#[test]
+fn accepting_critical_findings_and_stopping_stay_the_persons_at_dial_100() {
+    for (accept, critical) in [
+        (None, Some(false)),
+        (Some("review.settle.diff.accept_protected"), Some(false)),
+        (Some("review.settle.diff.accept_major"), Some(true)),
+        (Some("review.settle.diff.accept_minor"), Some(true)),
+        // No review ran here, so what it left open is not known.
+        (Some("review.settle.diff.accept_major"), None),
+    ] {
+        let f = fx();
+        let brains = FakeBrain::pair().0;
+        let (wf, id, wait) = at_server_wait(&f, &brains, stopped_review("stuck", accept));
+        if let Some(critical) = critical {
+            last_review(&f, &id, critical);
+        }
+        dial(&wf, 100);
+        for choice in ACCEPTS.into_iter().chain(["abort"]) {
+            let e = note_as_orchestrator(&wf, &id, &wait, choice).unwrap_err();
+            assert!(
+                e.message.contains("Only the person"),
+                "{choice}: {}",
+                e.message
+            );
+            assert!(answers_sent(&brains[0], choice).is_empty());
+        }
+        // A direction needs its words.
+        let e = answer_as_orchestrator(&wf, &id, &wait, "retry").unwrap_err();
+        assert!(e.message.contains("needs text"), "{}", e.message);
+    }
+}
+
+/// Tamma AI does not take an automatic answer (it asks the same again, or refuses it): the
+/// person gets the question, nothing is sent again by itself, and only their answer counts.
+#[test]
+fn an_automatic_answer_that_is_not_taken_gives_the_question_to_the_person() {
+    for refused in [false, true] {
+        let f = fx();
+        let brains = FakeBrain::pair().0;
+        let question = stopped_review("stuck", Some("review.settle.diff.accept_major"));
+        let (wf, id, wait) = at_server_wait(&f, &brains, question.clone());
+        last_review(&f, &id, false);
+        dial(&wf, 100);
+        if refused {
+            *brains[0].refuses_automatic.lock().unwrap() = true;
+        } else {
+            brains[0]
+                .respond_with
+                .lock()
+                .unwrap()
+                .push(tamma_workflows::devruns::DevDecision::Await(question));
+        }
+        note_as_orchestrator(&wf, &id, &wait, "known_issue").unwrap();
+        wf.devruns_resume(json!({})).unwrap();
+        assert_eq!(answers_sent(&brains[0], "known_issue").len(), 1);
+        let r = get(&wf, &id);
+        assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        let said = f.h.events_of("DEVRUN.RUN.WAITING").pop().unwrap();
+        assert_eq!(said["waitingFor"], "human", "{said}");
+        // Words of an answer that did not count steer nothing.
+        assert!(!facts_text(&f, &id).contains("shared helper"));
+        for choice in ["known_issue", "retry"] {
+            let e = note_as_orchestrator(&wf, &id, &wait, choice).unwrap_err();
+            assert!(e.message.contains("Only the person"), "{}", e.message);
+        }
+        brains[0].respond_with.lock().unwrap().push(halt());
+        wf.devruns_respond(
+            json!({"run_id": id, "wait_id": wait, "choice": "known_issue"}),
+            "local:test",
+        )
+        .unwrap();
+        let sent = answers_sent(&brains[0], "known_issue");
+        assert_eq!(sent.len(), 2, "refused: {refused}");
+        assert_eq!(sent[1]["answered_by"], "person");
+    }
+}
+
+/// What the run's own last review found decides whether an accept may be automatic, whatever
+/// action the choice names.
+#[test]
+fn a_server_runs_own_review_decides_whether_an_accept_may_be_automatic() {
+    for (found, critical) in [
+        (finding("degraded", "specific_inputs", "major"), false),
+        (finding("data_loss", "common", "critical"), true),
+    ] {
+        for action in ["review.settle.diff.accept_major", "forge.pr.create"] {
+            let f = fx();
+            let brains = FakeBrain::pair().0;
+            let wf = f.open_on_brain(&brains);
+            let _woken = recording_waker(&wf);
+            let work = orchestrators_run(&f, &wf);
+            let id = self_review_that_sticks(&f, &work, &wf, found.clone());
+            let r = get(&wf, &id);
+            assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
+            let at = option_ids(&r)
+                .iter()
+                .position(|o| o == "tech_debt")
+                .unwrap();
+            let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+            db.execute(
+                &format!("UPDATE dev_runs SET wait = json_set(wait, '$.options[{at}].action_key', ?2) WHERE run_id = ?1"),
+                [&id, action],
+            )
+            .unwrap();
+            dial(&wf, 100);
+            brains[1].respond_with.lock().unwrap().push(halt());
+            let wait = r["wait"]["wait_id"].as_str().unwrap();
+            let out = note_as_orchestrator(&wf, &id, wait, "tech_debt");
+            assert_eq!(out.is_err(), critical, "{action}: {out:?}");
+        }
+    }
+}
+
+/// The person can answer every question about a stopped review or edited tests, and only they
+/// can when the choices name no action.
+#[test]
+fn the_person_answers_a_stopped_review_and_edited_tests_on_a_server_run() {
+    use tamma_workflows::requirements::WaitChoice;
+    let bare = |ids: &[&str]| {
+        ids.iter()
+            .map(|i| WaitChoice::new(i, i))
+            .collect::<Vec<_>>()
+    };
+    let review: &[&str] = &["retry", "known_issue", "abort"];
+    let edited: &[&str] = &["restore_red_tests", "approve_red_edit", "abort"];
+    for (reason, ids) in [
+        ("stuck", review),
+        ("review_stuck", review),
+        ("round_cap_reached", review),
+        ("red_tests_edited", edited),
+    ] {
+        for choice in &ids[..2] {
+            let f = fx();
+            let brains = FakeBrain::pair().0;
+            let mut w = stopped_review(reason, None);
+            w.options = bare(ids);
+            let (wf, id, wait) = at_server_wait(&f, &brains, w);
+            dial(&wf, 100);
+            for c in ids.iter().chain(&["replan"]) {
+                note_as_orchestrator(&wf, &id, &wait, c).unwrap_err();
+            }
+            brains[0].respond_with.lock().unwrap().push(halt());
+            wf.devruns_respond(
+                json!({"run_id": id, "wait_id": wait, "choice": choice, "note": "Fine as it is."}),
+                "local:test",
+            )
+            .unwrap();
+            let sent = answers_sent(&brains[0], choice);
+            assert_eq!(sent.len(), 1, "{reason} {choice}");
+            assert_eq!(sent[0]["answered_by"], "person", "{reason} {choice}");
+            assert_eq!(sent[0]["answer"], Value::Null, "{reason} {choice}");
+        }
+    }
+}
+
 /// #1109 review (Fable, MEDIUM 2): a filing on a run of the Orchestrator's is held for it
 /// first, but the person decides it on its card only. The wake-up offers no chat path, a
 /// `chat.ask` naming the wait, or naming none on that wake-up, is refused and posts nothing,
@@ -14925,8 +15589,234 @@ fn without_an_orchestrator_the_person_decides_the_red_test_edit() {
 fn a_hand_off_debug_run_can_send_the_work_back_to_coding() {
     let f = fx();
     let wf = f.open();
-    let _woken = recording_waker(&wf);
-    let work = orchestrators_run(&f, &wf);
+    sent_back_to_coding(&f, &wf, "local");
+}
+
+// The same on Tamma AI, chosen by the person: green still reads the direction, and the server
+// is told that the person wants another try, without a word of it.
+#[test]
+fn on_tamma_ai_a_direction_for_coding_reaches_the_next_prompt_and_never_the_server() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    // The first end of the debug run does not get through: coding waits for it.
+    *brains[0].cancel_fails.lock().unwrap() = true;
+    sent_back_to_coding(&f, &wf, "brain");
+    assert_not_sent(&sent, &["in lower case", "back_to_coding"]);
+    assert_eq!(brains[0].cancels.lock().unwrap().len(), 2);
+    let last: Value = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .rfind(|v| v["choice"].is_string())
+        .unwrap();
+    assert_eq!(
+        last,
+        json!({"choice": "retry", "answer": null, "answered_by": "person"})
+    );
+}
+
+/// On Tamma AI a debug run that ends without a root cause ends nothing by itself: the person
+/// reads so on the coding run's card, and goes on (with or without words) or stops.
+#[test]
+fn on_tamma_ai_the_person_decides_when_debugging_found_no_root_cause() {
+    for (choice, note) in [
+        ("retry", Some("Lower-case it.")),
+        ("retry", None),
+        ("abort", None),
+    ] {
+        let f = fx();
+        let (brains, sent) = FakeBrain::pair();
+        let wf = f.open_on_brain(&brains);
+        let (_, coding_id, child_id) = coding_waits_on_a_stuck_debug_run(&f, &wf);
+        // Tamma AI ends the debug run without a root cause.
+        brains[0].respond_with.lock().unwrap().push(halt());
+        let child = get(&wf, &child_id);
+        wf.devruns_respond(
+            json!({"run_id": child_id, "wait_id": child["wait"]["wait_id"], "choice": "retry", "note": "Nothing else is known."}),
+            "local:test",
+        )
+        .unwrap();
+        wf.devrun_drive(&coding_id).unwrap();
+        wf.devruns_resume(json!({})).unwrap();
+        let r = get(&wf, &coding_id);
+        assert_eq!(r["status"], "active", "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        assert!(
+            r["wait"]["question"]
+                .as_str()
+                .unwrap()
+                .contains("without a confirmed root cause"),
+            "{r}"
+        );
+        assert!(answers_sent(&brains[1], "abort").is_empty());
+        // Also when a choice names an action the dial covers.
+        let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE dev_runs SET wait = json_set(wait, '$.options[0].action_key', 'forge.pr.create') WHERE run_id = ?1",
+                [&coding_id],
+            )
+            .unwrap(),
+            1
+        );
+        dial(&wf, 100);
+        let wait_id = r["wait"]["wait_id"].as_str().unwrap();
+        assert_eq!(r["wait"]["options"][0]["id"], "retry", "{r}");
+        let e = note_as_orchestrator(&wf, &coding_id, wait_id, "retry").unwrap_err();
+        assert!(e.message.contains("Only the person"), "{}", e.message);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            &[(
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            )],
+        );
+        script_coding_rest(&f.agent, 0);
+        wf.devruns_respond(
+            json!({"run_id": coding_id, "wait_id": r["wait"]["wait_id"], "choice": choice, "note": note}),
+            "local:test",
+        )
+        .unwrap();
+        assert_not_sent(&sent, &["Lower-case it."]);
+        wf.devrun_drive(&coding_id).unwrap();
+        let r = get(&wf, &coding_id);
+        let greens = f
+            .agent
+            .calls()
+            .into_iter()
+            .filter(|c| c.stage == coding::GREEN)
+            .collect::<Vec<_>>();
+        if choice == "abort" {
+            assert_ne!(r["status"], "completed", "{r}");
+            assert_eq!(greens.len(), 3);
+            continue;
+        }
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(greens.len(), 4);
+        assert_eq!(
+            greens[3].prompt.contains("Lower-case it."),
+            note.is_some(),
+            "{}",
+            greens[3].prompt
+        );
+    }
+}
+
+/// On Tamma AI a `review_settle_person` question (`accept`, `revise`, `escalate`) forwards the
+/// person's `revise` note into the next coding prompt without sending the note to the server,
+/// and its chat notice does not describe it as a bug question.
+#[test]
+fn on_tamma_ai_review_settle_person_revise_note_reaches_coding_and_never_the_server() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::requirements::ReqWait;
+
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let settle_wait: ReqWait = serde_json::from_value(json!({
+        "wait_id": "wait-settle-1",
+        "stage_id": "settle_orchestrator",
+        "kind": "escalation",
+        "reason_code": "review_settle_person",
+        "question": "Accept the test change, have it revised once more, or escalate?",
+        "options": [
+            {"id": coding::CHOICE_ACCEPT, "label": "Accept"},
+            {"id": coding::CHOICE_REVISE, "label": "Revise"},
+            {"id": debug::CHOICE_ESCALATE, "label": "Escalate"}
+        ]
+    }))
+    .unwrap();
+    *brains[1].inject.lock().unwrap() = Some(Inject::Then(
+        Box::new(Inject::Decide(Box::new(DevDecision::Await(settle_wait)))),
+        Box::new(Inject::Decide(Box::new(DevDecision::Complete {
+            body: json!({}),
+        }))),
+    ));
+    brains[1]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(DevDecision::Execute {
+            stage_id: coding::GREEN.into(),
+            step_seq: 2,
+            brief: "Revise the change.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        });
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    f.runner.push(0, PASS4);
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "review_settle_person", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    for (_, body) in ask_wakes(&f) {
+        let s = body.to_string();
+        assert!(
+            !s.contains("about this bug"),
+            "coding settle notice mentioned a bug: {s}"
+        );
+    }
+
+    let note = "Keep the original assertion and adjust the fixture instead.";
+    wf.devruns_respond(
+        json!({
+            "run_id": id,
+            "wait_id": "wait-settle-1",
+            "choice": coding::CHOICE_REVISE,
+            "note": note,
+        }),
+        "local:test",
+    )
+    .unwrap();
+    let _ = wf.devrun_drive(&id);
+
+    let green = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == coding::GREEN)
+        .expect("green step must run after revise");
+    assert!(
+        green.prompt.contains(note),
+        "person's revise note did not reach the next coding prompt:\n{}",
+        green.prompt
+    );
+    assert_not_sent(&sent, &["adjust the fixture"]);
+    let answered: Value = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .rfind(|v| v["choice"].is_string())
+        .expect("respond call recorded");
+    assert_eq!(
+        answered,
+        json!({"choice": "revise", "answer": null, "answered_by": "person"})
+    );
+}
+
+/// A coding run whose three attempts failed and whose debug run got stuck too: the work, the
+/// coding run and the debug run.
+fn coding_waits_on_a_stuck_debug_run(f: &Fx, wf: &Workflows) -> (String, String, String) {
+    let work = orchestrators_run(f, wf);
     script_coding_design_red(&f.agent);
     f.runner.push(0, PASS4);
     f.runner.push(101, RED2);
@@ -14952,29 +15842,29 @@ fn a_hand_off_debug_run_can_send_the_work_back_to_coding() {
             json!({"status": "failed", "document": "GATHER-DOC: the logs say nothing new."}),
         );
     }
-    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    let mut spec = start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
     spec.work_workflow_id = work.clone();
     let coding_id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&coding_id).unwrap();
     assert_eq!(
-        get(&wf, &coding_id)["wait"]["reason_code"],
+        get(wf, &coding_id)["wait"]["reason_code"],
         coding::NEEDS_DEBUG
     );
-    let child = run_of(&wf, "debug");
+    let child = run_of(wf, "debug");
     let child_id = child["run_id"].as_str().unwrap().to_owned();
-    assert_eq!(child["wait"]["reason_code"], debug::REPEATING, "{child}");
-    assert_eq!(child["held_for"], "orchestrator", "{child}");
-    let (message_id, ask) = ask_for(&f, &child_id);
-    assert_eq!(ask["flow"], "debugging");
-    assert!(
-        ask["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|o| o == "back_to_coding"),
-        "{ask}"
-    );
+    // Tamma AI asks with a reason of its own; only a run on this computer says `repeating`.
+    let reason = if child["engine"] == "brain" {
+        "evidence_missing"
+    } else {
+        debug::REPEATING
+    };
+    assert_eq!(child["wait"]["reason_code"], reason, "{child}");
+    (work, coding_id, child_id)
+}
 
+fn sent_back_to_coding(f: &Fx, wf: &Workflows, engine: &str) {
+    let _woken = recording_waker(wf);
+    let (work, coding_id, child_id) = coding_waits_on_a_stuck_debug_run(f, wf);
     let direction = "greet() must return \"hi\" in lower case; the code upper-cases it.";
     f.agent.on_with_files(
         Kind::Coding,
@@ -14986,25 +15876,54 @@ fn a_hand_off_debug_run_can_send_the_work_back_to_coding() {
         )],
     );
     script_coding_rest(&f.agent, 0);
-    orc_says(
-        &f,
-        "Back to coding.",
-        vec![call(
-            "workflow.answer",
-            json!({"workflow_id": work, "choice": "back_to_coding", "note": direction}),
-        )],
-    );
-    orc_says(&f, "Coding goes on.", vec![]);
-    let out = wf.orc_wake("proj", &message_id).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let child = get(wf, &child_id);
+    let by = if engine == "local" {
+        assert_eq!(child["held_for"], "orchestrator", "{child}");
+        let (message_id, ask) = ask_for(f, &child_id);
+        assert_eq!(ask["flow"], "debugging");
+        assert!(
+            ask["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "back_to_coding"),
+            "{ask}"
+        );
+        orc_says(
+            f,
+            "Back to coding.",
+            vec![call(
+                "workflow.answer",
+                json!({"workflow_id": work, "choice": "back_to_coding", "note": direction}),
+            )],
+        );
+        orc_says(f, "Coding goes on.", vec![]);
+        let out = wf.orc_wake("proj", &message_id).unwrap();
+        assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+        ("orchestrator", "debug_handoff")
+    } else {
+        // Tamma AI's question names no action: it is the person's.
+        assert_eq!(child["waiting_for_you"], true, "{child}");
+        wf.devruns_respond(
+            json!({"run_id": child_id, "wait_id": child["wait"]["wait_id"], "choice": "back_to_coding", "note": direction}),
+            "local:test",
+        )
+        .unwrap();
+        // Its end is not confirmed yet, so coding has not gone on.
+        assert_eq!(get(wf, &child_id)["status"], "active");
+        assert_eq!(get(wf, &coding_id)["waiting_for"], "debug");
+        wf.devruns_resume(json!({})).unwrap();
+        ("person", "person")
+    };
     wf.devrun_drive(&coding_id).unwrap();
 
-    let child = get(&wf, &child_id);
+    let child = get(wf, &child_id);
     assert_eq!(child["outcome_code"], "back_to_coding", "{child}");
-    assert_eq!(child["answered_by"], "orchestrator", "{child}");
-    let coding_run = get(&wf, &coding_id);
+    assert_eq!(child["answered_by"], by.0, "{child}");
+    let coding_run = get(wf, &coding_id);
+    assert_eq!(coding_run["engine"], engine, "{coding_run}");
     assert_eq!(coding_run["status"], "completed", "{coding_run}");
-    assert_eq!(coding_run["answered_by"], "debug_handoff", "{coding_run}");
+    assert_eq!(coding_run["answered_by"], by.1, "{coding_run}");
     // The debug run did not complete (no root cause): it ended sent back, not fixed.
     assert_eq!(coding_run["summary"]["debug_rounds"], 0);
     assert_eq!(
@@ -19228,10 +20147,11 @@ fn debug_handoff_child_update_refusal_does_not_fail_coding_or_work_parent() {
         get(&wf2, dbg["run_id"].as_str().unwrap())["status"],
         "completed"
     );
-    assert_eq!(
-        get(&wf2, cod["run_id"].as_str().unwrap())["status"],
-        "completed"
-    );
+    // It named no root cause: the person decides, and nothing was answered for them.
+    let coding = get(&wf2, cod["run_id"].as_str().unwrap());
+    assert_eq!(coding["status"], "active", "{coding}");
+    assert_eq!(coding["waiting_for_you"], true, "{coding}");
+    assert!(coding_brain.respond_calls.lock().unwrap().is_empty());
 }
 
 /// A devrun row halted mid-run by an OLDER release (token and remote id still kept, pending
@@ -19493,11 +20413,10 @@ fn debug_handoff_child_refused_at_start_waits_without_aborting_coding_parent() {
             "{code}: retry at start must reuse the idempotent run id"
         );
         assert_eq!(get(&wf2, &dbg_id)["status"], "completed", "{code}");
-        assert_eq!(
-            get(&wf2, cod["run_id"].as_str().unwrap())["status"],
-            "completed",
-            "{code}"
-        );
+        let coding = get(&wf2, cod["run_id"].as_str().unwrap());
+        assert_eq!(coding["status"], "active", "{code}: {coding}");
+        assert_eq!(coding["waiting_for_you"], true, "{code}: {coding}");
+        assert!(coding_brain.respond_calls.lock().unwrap().is_empty());
     }
 }
 

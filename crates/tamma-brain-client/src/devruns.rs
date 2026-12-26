@@ -78,6 +78,7 @@ pub fn start_request(
             crate::protocol::CAPABILITY_FILE_ISSUE.to_owned(),
             crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
             crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
+            crate::protocol::CAPABILITY_SETTLE_CHOICES.to_owned(),
         ]),
         follow_up_of: None,
         client_facts: None,
@@ -427,7 +428,8 @@ impl BrainService {
 
     /// `POST /v1/workflows/respond` with the person's choice, or Desktop's own answer to a
     /// `needs_debug` wait: `answer` is only ever a digest reference to the root-cause document
-    /// (`root cause document sha256:<hex>`), never its text. `answered_by` is explicit so
+    /// (`root cause document sha256:<hex>`), or to the direction a run goes on with (`direction
+    /// sha256:<hex>`), never a text. `answered_by` is explicit so
     /// automated / Orchestrator answers are never sent as `user`.
     pub async fn devrun_respond(
         &self,
@@ -440,6 +442,7 @@ impl BrainService {
         if let Some(a) = answer {
             let ok = a
                 .strip_prefix("root cause document ")
+                .or_else(|| a.strip_prefix("direction document "))
                 .is_some_and(is_digest_ref);
             if !ok {
                 return Err(BrainClientError::Invalid(
@@ -455,7 +458,12 @@ impl BrainService {
             answered_by: Some(answered_by),
             reason_code: None,
             resume_state: None,
-            client_request_id: Some(format!("{wait_id}:{choice}")),
+            // The person may repeat a choice Tamma AI did not take from the Orchestrator: that
+            // is a new answer, never the first one sent again.
+            client_request_id: Some(match answered_by {
+                AnsweredBy::User => format!("{wait_id}:{choice}"),
+                _ => format!("{wait_id}:{choice}:auto"),
+            }),
         };
         self.check_can_run()?;
         self.client()?.respond(&req).await

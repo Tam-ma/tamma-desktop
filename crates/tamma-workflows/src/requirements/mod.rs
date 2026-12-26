@@ -64,6 +64,9 @@ pub struct WaitChoice {
     /// The cell marked this choice for the Orchestrator (`orchestrator: true` on the wire).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator: bool,
+    /// The action this choice is, as Tamma AI named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
 }
 
 impl WaitChoice {
@@ -72,7 +75,15 @@ impl WaitChoice {
             id: id.into(),
             label: label.into(),
             orchestrator: false,
+            action_key: None,
         }
+    }
+
+    /// This choice, naming the action it is.
+    #[must_use]
+    pub fn for_action(mut self, action_key: Option<String>) -> Self {
+        self.action_key = action_key;
+        self
     }
 
     /// This choice, marked (or not) for the Orchestrator as the cell sent it.

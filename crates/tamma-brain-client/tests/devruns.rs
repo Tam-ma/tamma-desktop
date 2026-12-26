@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tamma_brain_client::devruns::{
-    CodingCheck, CodingReceipt, DebugQuestion, DebugReceipt, DESKTOP_CODING_WORKFLOW_ID,
-    DESKTOP_DEBUG_WORKFLOW_ID,
+    DebugQuestion, DebugReceipt, DESKTOP_CODING_WORKFLOW_ID, DESKTOP_DEBUG_WORKFLOW_ID,
 };
 use tamma_brain_client::mock::{DevPolicy, MockBrain};
 use tamma_brain_client::protocol::{
     ActiveRunsRequest, ChildOutcome, Decision, ExactCall, NextStepRequest, RunContext, RunOrigin,
     StepReceipt, SubWorkflowSpawn,
 };
+use tamma_brain_client::server_steps::server_step;
 use tamma_brain_client::{
     BrainClientError, BrainConfig, BrainResult, BrainService, CallOutcome, ChildRun,
     ConfigureParams, ExactCallExecutor, RegisterParams, RetryPolicy, RunStartParams,
@@ -155,16 +155,9 @@ impl ExactCallExecutor for Exec {
 }
 
 fn coding_receipt() -> StepReceipt {
-    let mut r = receipt();
-    r.coding = Some(CodingReceipt {
-        checks: Some(vec![CodingCheck {
-            id: "conventions".into(),
-            status: "done".into(),
-            evidence: format!("sha256:{HEX}"),
-        }]),
-        ..CodingReceipt::default()
-    });
-    r
+    server_step(DESKTOP_CODING_WORKFLOW_ID, "design")
+        .unwrap()
+        .receipt()
 }
 
 fn receipt() -> StepReceipt {
@@ -266,12 +259,9 @@ async fn a_debug_run_starts_with_a_fixed_title_and_sends_only_closed_values() {
     assert!(matches!(err, BrainClientError::Invalid(_)), "{err:?}");
     assert_eq!(mock.count("/v1/workflows/next-step"), sent_before);
 
-    let mut closed = receipt();
-    closed.debug = Some(DebugReceipt {
-        verdict: Some("ready".into()),
-        environment: Some("target_runtime".into()),
-        ..DebugReceipt::default()
-    });
+    let closed = server_step(DESKTOP_DEBUG_WORKFLOW_ID, "intake")
+        .unwrap()
+        .receipt();
     let done = svc
         .devrun_next_step(&NextStepRequest {
             run_token: started.run_token,

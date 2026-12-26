@@ -95,6 +95,10 @@ pub const ROUND_CAP_REACHED: &str = "round_cap_reached";
 /// Re-design with a direction, then go on (the Orchestrator's choice; the person's card offers
 /// a direction only).
 pub const CHOICE_REPLAN: &str = "replan";
+/// Tamma AI's: the person takes a change its review kept refusing.
+pub const CHOICE_ACCEPT: &str = "accept";
+/// Tamma AI's: the change goes back for one more round.
+pub const CHOICE_REVISE: &str = "revise";
 /// Done: the open findings are an accepted limitation, recorded as a known issue.
 pub const CHOICE_KNOWN_ISSUE: &str = "known_issue";
 /// Done with a known issue, and its fix runs next.
@@ -121,6 +125,16 @@ pub const BY_PERSON: &str = "person";
 /// Whether a wait is a stuck or capped self-review's decision.
 pub fn is_review_decision(reason: Option<&str>) -> bool {
     matches!(reason, Some(REVIEW_STUCK | ROUND_CAP_REACHED))
+}
+
+/// Whether `wait` asks what to do about a stopped review. A question of Tamma AI's is told by
+/// its choices, whatever reason it gives.
+pub(super) fn asks_about_review(wait: &crate::requirements::ReqWait) -> bool {
+    is_review_decision(wait.reason_code.as_deref())
+        || wait
+            .options
+            .iter()
+            .any(|o| [CHOICE_KNOWN_ISSUE, CHOICE_TECH_DEBT, CHOICE_ACCEPT].contains(&o.id.as_str()))
 }
 
 /// Whether a wait is the decision on red tests edited without a reason.

@@ -760,6 +760,42 @@ pub fn extract_json_object(raw: &str) -> Option<Value> {
         .filter(Value::is_object)
 }
 
+/// The object a review replied with: the reply's own ([`extract_json_object`]), or the one it
+/// ends with when the text before it has braces of its own (quoted code).
+pub fn extract_review_object(raw: &str) -> Option<Value> {
+    extract_json_object(raw).or_else(|| {
+        closing_object(raw, |v| {
+            [&v["verdict"], &v["decision"], &v["summary"]["decision"]]
+                .iter()
+                .any(|slot| !slot.is_null())
+        })
+    })
+}
+
+/// The object `raw` ends with. Only one that starts a line, ends the reply and is the reply's
+/// only one that `answers` counts: a reply with two of them has no clear answer.
+pub(crate) fn closing_object(raw: &str, answers: impl Fn(&Value) -> bool) -> Option<Value> {
+    let mut found = None;
+    let mut from = 0;
+    let lines = std::iter::once(0).chain(raw.match_indices('\n').map(|(at, _)| at + 1));
+    for at in lines {
+        if at < from || !raw[at..].starts_with('{') {
+            continue;
+        }
+        let mut read = serde_json::Deserializer::from_str(&raw[at..]).into_iter::<Value>();
+        let Some(Ok(object)) = read.next() else {
+            continue;
+        };
+        from = at + read.byte_offset();
+        if answers(&object) && found.replace((object, from)).is_some() {
+            return None;
+        }
+    }
+    let (object, end) = found?;
+    let rest = raw[end..].trim();
+    (rest.is_empty() || rest == "```").then_some(object)
+}
+
 /// What is wrong with a reply [`extract_json_object`] found no object in, said so the repair
 /// turn can fix that one place. v0.1.46 gridcalc-sort: a ux-spec repair closed `designSystem`
 /// one brace early, so the object ended after a stray top-level `components` and the rest of
@@ -1099,7 +1135,11 @@ impl Agent for HubAgent {
             provider: identity
                 .map(|(provider, _)| provider)
                 .or_else(|| v["provider"].as_str().map(str::to_owned)),
-            body: extract_json_object(&raw),
+            body: if req.document_type == DocumentTypeKey::Review {
+                extract_review_object(&raw)
+            } else {
+                extract_json_object(&raw)
+            },
             raw,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             native_thread_id: v["native_thread_id"].as_str().map(str::to_owned),
@@ -4428,6 +4468,22 @@ mod tests {
             json_reply_problem("The design is not JSON."),
             "The reply has no JSON object. Reply with the document body as one JSON object, with no text before or after it."
         );
+    }
+
+    #[test]
+    fn a_review_is_read_from_its_closing_object_when_its_text_quotes_code() {
+        let prose = "`total` takes `{ rounded = false } = {}` now.\n\n";
+        let review = |decision: &str| format!("{{\"decision\": \"{decision}\", \"issues\": []}}");
+        let read = |raw: String| {
+            extract_review_object(&raw).map(|v| v["decision"].as_str().unwrap().to_owned())
+        };
+        let fenced = format!("```json\n{}\n```", review("approve"));
+        assert_eq!(read(review("approve")).as_deref(), Some("approve"));
+        assert_eq!(read(format!("{prose}{fenced}")).as_deref(), Some("approve"));
+        let two = format!("{prose}{}\n{fenced}", review("request-changes"));
+        assert_eq!(read(two), None);
+        assert_eq!(read(format!("{prose}{fenced}\nOr `{{x}}`.")), None);
+        assert_eq!(read(format!("{prose}{{\"a\": 1}}")), None);
     }
 
     /// Prose with braces before a whole JSON object: `extract_json_object` finds no object, and

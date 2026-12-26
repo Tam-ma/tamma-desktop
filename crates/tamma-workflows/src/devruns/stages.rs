@@ -21,7 +21,7 @@ use super::receipt::{
 };
 use super::store::{ExperimentNote, Facts, HypothesisNote, UnavailableCheck};
 use super::{coding, debug, Kind};
-use crate::ports::{extract_json_object, PortError};
+use crate::ports::{closing_object, extract_json_object, PortError};
 use crate::requirements::stages::sha256_hex;
 use crate::service::lock;
 
@@ -667,7 +667,7 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Debug, debug::EXPERIMENT) => ", \"instrumentation_added\": true | false, \"results\": [{\"id\": \"h1\", \"prediction\": \"what you expected before running it\", \"variables\": 1, \"result\": \"confirmed\" | \"ruled_out\" | \"inconclusive\", \"evidence\": \"the commands and their summarized output\"}]",
         (Kind::Debug, debug::ROOT_CAUSE) => ", \"sections\": [\"cause\", \"evidence\", \"ruled_out\", \"blast_radius\", \"instrumentation\", \"observability_followups\"]",
         (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW) => ", \"review_approved\": true | false",
-        (Kind::Debug, debug::FIX) => ", \"repro_passed\": true | false, \"instrumentation\": \"removed\" | \"kept\", \"checks\": [{\"check\": \"error_handling\", \"status\": \"done\" | \"not_applicable\", \"commands\": [\"...\"]}]",
+        (Kind::Debug, debug::FIX) => ", \"repro_passed\": true | false, \"instrumentation\": \"removed\" | \"kept\", \"checks\": [{\"check\": \"error_handling\", \"status\": \"done\" | \"failed\" | \"not_applicable\", \"commands\": [\"...\"]}]",
         (Kind::Debug, debug::VERIFY) => ", \"repro_passed\": true | false, \"matches_root_cause\": true | false, \"masking\": [\"catch_all\" | \"disabled_feature\" | \"skipped_test\" | \"weakened_test\" | \"symptom_suppressed\"], \"checks\": [{\"check\": \"repro\", \"status\": \"done\" | \"failed\", \"commands\": [\"...\"]}]",
         (Kind::Coding, coding::SESSION) if direct_fix => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
@@ -680,7 +680,20 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         _ => "",
     };
-    format!("{{{common}{extra}}}")
+    format!("{{{common}{extra}}}{}", debug_checks_rule(kind, stage))
+}
+
+/// Which checks a debug stage reports, and which of them count only once they were done.
+fn debug_checks_rule(kind: Kind, stage: &str) -> String {
+    let Some((all, must_run)) = debug::required_checks(stage).filter(|_| kind == Kind::Debug)
+    else {
+        return String::new();
+    };
+    format!(
+        "\n`checks` has one entry for each of: {}. These must have been done, so `not_applicable` or `unavailable` does not count for them: {}. Report `done` only for what you did; when there was nothing to do, say `not_applicable` and why in `document`.",
+        all.join(", "),
+        must_run.join(", ")
+    )
 }
 
 /// How the field rules a role prompt keeps after its reply example carry into this stage's
@@ -1240,7 +1253,9 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         na_claims: Vec::new(),
         assertion_decisions: Vec::new(),
     };
-    let Some(v) = extract_json_object(raw) else {
+    let reply =
+        extract_json_object(raw).or_else(|| closing_object(raw, |v| v["status"].is_string()));
+    let Some(v) = reply else {
         out.facts.notes =
             Some("The last reply was not one JSON object. Reply with only the JSON object.".into());
         return out;
@@ -2540,6 +2555,31 @@ mod tests {
             &PromptInputs::default(),
         );
         assert!(!debug.contains(UNAVAILABLE_CHECK));
+    }
+
+    #[test]
+    fn a_reply_counts_when_its_text_quotes_code_before_the_object() {
+        let raw = "`total` takes `{ rounded = false } = {}` now.\n\n```json\n{\"status\": \"succeeded\", \"review_approved\": true}\n```";
+        let p = read_reply(Kind::Coding, coding::SELF_REVIEW, 0, raw, &Facts::default());
+        assert_eq!(p.receipt.status, Status::Succeeded);
+        assert_eq!(p.receipt.review_approved, Some(true));
+    }
+
+    /// A debug step reads which checks it must have done, and is never asked to claim one.
+    #[test]
+    fn a_debug_step_reads_which_checks_count_only_when_done() {
+        let fix = reply_contract(Kind::Debug, debug::FIX, false);
+        assert!(
+            fix.contains("does not count for them: error_handling, logging"),
+            "{fix}"
+        );
+        assert!(fix.contains("Report `done` only for what you did"), "{fix}");
+        for (kind, stage) in [
+            (Kind::Debug, debug::HYPOTHESIZE),
+            (Kind::Coding, coding::VERIFY),
+        ] {
+            assert!(!reply_contract(kind, stage, false).contains("does not count"));
+        }
     }
 
     #[test]

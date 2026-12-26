@@ -46,8 +46,8 @@ const STAGES: Record<DevKind, ReadonlySet<string>> = {
   coding: new Set([...CODING_STAGES, ...CODING_SESSION_STAGES]),
 };
 
-/** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed, or go on with a direction; `known_issue`… `tech_debt_fix_next` settle a stuck self-review as done with a known issue or tech debt; `restore_red_tests` and `approve_red_edit` decide red tests a passing attempt edited without a reason; `back_to_coding` ends a debug hand-off with a direction for coding; `approve` and `skip` answer the request to file the deferred findings as an issue). */
-export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort", "known_issue", "known_issue_fix_next", "tech_debt", "tech_debt_fix_next", "restore_red_tests", "approve_red_edit", "back_to_coding", "approve", "skip"] as const;
+/** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed, or go on with a direction; `known_issue`… `tech_debt_fix_next` settle a stuck self-review as done with a known issue or tech debt; `restore_red_tests` and `approve_red_edit` decide red tests a passing attempt edited without a reason; `back_to_coding` ends a debug hand-off with a direction for coding; `approve` and `skip` answer the request to file the deferred findings as an issue, and `approve` alone lets a refused action run; `accept` and `revise` settle a review that keeps refusing the change). */
+export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort", "known_issue", "known_issue_fix_next", "tech_debt", "tech_debt_fix_next", "restore_red_tests", "approve_red_edit", "back_to_coding", "approve", "skip", "accept", "revise"] as const;
 export type DevChoice = (typeof PERSON_CHOICES)[number];
 const CHOICES = new Set<string>(PERSON_CHOICES);
 

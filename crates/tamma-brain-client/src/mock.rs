@@ -1772,13 +1772,11 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             WaitOption {
                                 id: "repair".into(),
                                 label: "Allow one more repair round".into(),
-                                orchestrator: false,
-                            },
+                                orchestrator: false, action_key: None },
                             WaitOption {
                                 id: "abort".into(),
                                 label: "Cancel request".into(),
-                                orchestrator: false,
-                            },
+                                orchestrator: false, action_key: None },
                         ],
                         action_key: None,
                         assumed: None,
@@ -1830,11 +1828,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                 id: "approve".into(),
                                 label: "Approve and run it".into(),
                                 orchestrator: false,
+                                action_key: None,
                             },
                             WaitOption {
                                 id: "reject".into(),
                                 label: "Deny (use the fallback)".into(),
                                 orchestrator: false,
+                                action_key: None,
                             },
                         ],
                         action_key: req.receipt.action_key.clone(),
@@ -1886,11 +1886,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         id: "approve".into(),
                         label: "Approve".into(),
                         orchestrator: false,
+                        action_key: None,
                     },
                     WaitOption {
                         id: "reject".into(),
                         label: "Reject".into(),
                         orchestrator: false,
+                        action_key: None,
                     },
                 ],
                 action_key: None,
@@ -3114,6 +3116,28 @@ fn dev_mint(r: &mut DevRun, run_id: &str) -> String {
 /// The wire decision for a policy decision; records how the run ended.
 fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
     r.last = d.clone();
+    if d["kind"] == "await_human" {
+        let w = &d["body"];
+        let text = |k: &str| w[k].as_str().unwrap_or_default();
+        let choices: Vec<&str> = w["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        // A test's server asks only what the real one does.
+        assert!(
+            crate::server_steps::server_asks(
+                &r.workflow,
+                text("stage_id"),
+                text("kind"),
+                text("reason_code"),
+                &choices
+            ),
+            "{} asks no such question: {w}",
+            r.workflow
+        );
+    }
     match d["kind"].as_str() {
         Some("execute") => {
             r.steps += 1;
@@ -3135,7 +3159,13 @@ fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
                     _ => Role::Implementer,
                 },
             };
-            let mut dir = directive(&ctx.marker, seq, stage, role, vec![]);
+            // The step as the server hands it out; a stage it does not have lists no calls.
+            let step = crate::server_steps::server_step(&r.workflow, stage);
+            let role = step.map_or(role, |s| s.role);
+            let calls = step.map(|s| s.calls.clone()).unwrap_or_default();
+            let mut dir = directive(&ctx.marker, seq, stage, role, calls);
+            // The number after the `@` is a counter, never a version to compare.
+            dir.workflow_version = format!("{}@1", r.workflow);
             dir.compiled_brief = format!(
                 "{}\n(brief {})",
                 d["brief"].as_str().unwrap_or_default(),
@@ -3303,6 +3333,22 @@ fn dev_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             400,
             ErrorCode::BadRequest,
             "receipt outside the cell's limits",
+        );
+    }
+    // The server hands a step out again when its report lacks a part it needs; here that is a
+    // fault of the code under test.
+    let lacks = crate::server_steps::server_step(&r.workflow, &req.stage_id)
+        .filter(|_| body["receipt"]["status"] == "succeeded")
+        .and_then(|s| {
+            s.needs
+                .iter()
+                .find(|n| body["receipt"].pointer(n).is_none_or(Value::is_null))
+        });
+    if let Some(part) = lacks {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            &format!("the report of {} lacks {part}", req.stage_id),
         );
     }
     let Some((state, decision)) = policy.next_step(
