@@ -15915,13 +15915,13 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
         assert_eq!(r1_runs.len(), 1, "{r1_runs:?}");
         assert_eq!(r1_runs[0]["status"], "halted");
 
-        // Continue while still held: bumps `devrun_r1_attempts` to 1 -> `implement/devrun_r1/c1`.
+        // Continue while still held: the same run is started once more, and refused again.
         wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
             .unwrap();
         assert_eq!(status(&wf, &work_id)["status"], "failed");
         assert_eq!(held.starts.load(Ordering::SeqCst), 3);
 
-        // Release and Continue: creates `implement/devrun_r1/c2` and advances.
+        // Release and Continue: the same run goes on.
         held.held.store(false, Ordering::SeqCst);
         wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
             .unwrap();
@@ -15929,7 +15929,7 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
         assert_eq!(status(&wf, &work_id)["status"], "waiting");
         let active_r1: Vec<Value> = devruns(&wf)
             .into_iter()
-            .filter(|r| r["work_stage"] == "implement/devrun_r1/c2" && r["status"] == "active")
+            .filter(|r| r["work_stage"] == "implement/devrun_r1" && r["status"] == "active")
             .collect();
         assert_eq!(active_r1.len(), 1, "{active_r1:?}");
     }
@@ -19397,10 +19397,17 @@ fn debug_handoff_child_refused_at_start_waits_without_aborting_coding_parent() {
         wf2.set_dev_brain(debug_brain.clone());
         wf2.recover().unwrap();
 
-        assert_eq!(debug_brain.starts.load(Ordering::SeqCst), 2, "{code}");
+        // A missing flow is tried again by the drive that started it too; a refused app version
+        // only after the restart.
+        let starts = if code == tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE {
+            3
+        } else {
+            2
+        };
+        assert_eq!(debug_brain.starts.load(Ordering::SeqCst), starts, "{code}");
         assert_eq!(
             *debug_brain.start_keys.lock().unwrap(),
-            vec![dbg_id.clone(), dbg_id.clone()],
+            vec![dbg_id.clone(); starts],
             "{code}: retry at start must reuse the idempotent run id"
         );
         assert_eq!(get(&wf2, &dbg_id)["status"], "completed", "{code}");
@@ -19695,14 +19702,8 @@ fn lost_start_reply_then_refusal_reuses_same_devrun_start_key_on_continue() {
         .unwrap();
     let work_id = started["workflow_id"].as_str().unwrap().to_owned();
     let cod_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
-    assert_eq!(status(&wf, &work_id)["status"], "waiting");
-
-    // Second start attempt hits 426 and halts the devrun (failing the parent work run).
-    wf.workflow_resume(
-        json!({"workflow_id": work_id, "wait": true}),
-        "local:person",
-    )
-    .unwrap();
+    // Nothing runs in the background here: the lost reply is tried again at once, and that
+    // second start is refused, which stops the coding run and its work run.
     assert_eq!(status(&wf, &work_id)["status"], "failed");
     assert_eq!(get(&wf, &cod_id)["status"], "halted");
 
