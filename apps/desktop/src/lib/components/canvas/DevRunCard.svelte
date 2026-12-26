@@ -9,9 +9,12 @@
 <script lang="ts">
   import GitPrograms from "../settings/GitPrograms.svelte";
   import { GIT_PROGRAMS_CODE } from "../../settings/git-programs.svelte";
+  import { guidanceFor } from "../../brain/tamma-ai";
   import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import { en, type MessageKey } from "../../i18n/catalog.en";
+  import { ui } from "../../stores/ui.svelte";
+  import { updates } from "../../stores/updates.svelte";
   import {
     CODING_SESSION_STAGES,
     CODING_STAGES,
@@ -61,6 +64,7 @@
   /** No account can run the step and none waits on a reset: the detail says why for each. */
   const gitPrograms = $derived(active && run.lastErrorCode === GIT_PROGRAMS_CODE);
   const noAccount = $derived(active && run.lastErrorCode === "provider_turn.no_ready_provider");
+  const updateRequired = $derived(active && guidanceFor(run.lastErrorCode) === "updateRequired");
   /** The last turn's outcome is unknown and it may have changed the workspace, only a weaker
    * model was left, the prompt fits no window, or no account can run it: Tamma holds the step until the person runs it
    * again. It never retries alone. */
@@ -136,6 +140,7 @@
       return i18n.t(`devruns.status.${run.kind}.${ended}` as MessageKey);
     }
     if (run.waitingFor === "debug") return i18n.t("devruns.status.handedOff");
+    if (updateRequired) return i18n.t("devruns.status.updateRequired", { name });
     if (wait) {
       const reason = wait.reasonCode;
       if (reason === "not_reproduced" || reason === "no_root_cause") return i18n.t(`devruns.status.${reason}` as MessageKey);
@@ -218,7 +223,12 @@
       <button type="button" class="btn btn-sm" aria-label={i18n.t("devruns.dismissLabel", { name })} onclick={() => devruns.dismiss(run.runId)} data-testid="devrun-dismiss">{i18n.t("devruns.dismiss")}</button>
     {/if}
   </div>
-  {#if held}
+  {#if updateRequired}
+    <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="status" data-testid="devrun-update-required">
+      <p>{i18n.t("tammaAi.guide.updateRequiredWaiting")}</p>
+      <button type="button" class="btn btn-sm btn-primary mt-1.5" data-testid="devrun-update-button" onclick={() => { ui.showSettings("updates"); void updates.check(); }}>{i18n.t("tammaAi.guide.updateButton")}</button>
+    </div>
+  {:else if held}
     <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="group" aria-labelledby="{uid}-held" data-testid="devrun-held">
       <p id="{uid}-held" class="font-medium">{i18n.t(weaker ? "devruns.weaker.title" : tooBig ? "devruns.contextTooSmall.title" : noAccount ? "devruns.noAccount.title" : "devruns.held.title")}</p>
       <p class="mt-1 text-muted">{i18n.t(weaker ? "devruns.weaker.body" : tooBig ? "devruns.contextTooSmall.body" : noAccount ? "devruns.noAccount.body" : "devruns.held.body")}</p>

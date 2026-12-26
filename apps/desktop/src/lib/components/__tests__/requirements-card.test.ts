@@ -198,4 +198,41 @@ describe("RequirementsCard", () => {
     expect(await screen.findByTestId("requirements-route")).toHaveTextContent(en["requirements.route.endedTitle"]);
     expect(screen.getByTestId("requirements-route-new")).toHaveTextContent(en["requirements.route.newRequest"]);
   });
+
+  it("shows waiting text and the Update Tamma button when refused mid-run (EN and AR)", async () => {
+    const { ui } = await import("../../stores/ui.svelte");
+    const { updates } = await import("../../stores/updates.svelte");
+    const settingsSpy = vi.spyOn(ui, "showSettings").mockImplementation(() => {});
+    const checkSpy = vi.spyOn(updates, "check").mockResolvedValue();
+
+    const waiting = {
+      ...raw("req-upd", "ask", "wait-ask-1"),
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+    };
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) =>
+      args.op.op === "requirements_get" ? { ...waiting, held_messages: [] } : { runs: [] }) as never);
+
+    render(RequirementsCard, { props: { run: normalizeRun(waiting)! } });
+    const status = screen.getByTestId("requirements-status");
+    expect(status).toHaveTextContent("Gathering requirements — waiting for update");
+    expect(status.textContent?.toLowerCase()).not.toMatch(/failed|stopped|finished/);
+    const box = screen.getByTestId("requirements-update-required");
+    expect(box).toHaveTextContent("Update Tamma to continue. This run is kept and goes on where it stopped.");
+    expect(screen.queryByTestId("requirements-retrying")).toBeNull();
+    const btn = screen.getByTestId("requirements-update-button");
+    expect(btn).toHaveTextContent("Update Tamma");
+    await userEvent.click(btn);
+    expect(settingsSpy).toHaveBeenCalledWith("updates");
+    expect(checkSpy).toHaveBeenCalled();
+
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(RequirementsCard, { props: { run: normalizeRun(waiting)! } });
+    expect(screen.getByTestId("requirements-update-required")).toHaveTextContent(ar["tammaAi.guide.updateRequiredWaiting"]);
+    expect(screen.getByTestId("requirements-update-button")).toHaveTextContent(ar["tammaAi.guide.updateButton"]);
+  });
 });

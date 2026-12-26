@@ -370,6 +370,32 @@ pub(crate) struct LocalData {
 
 /// Where who asked for a run's current change is kept.
 const CHANGE_BY_SCOPE: &str = "requirements.change_by";
+/// Where the closed code of a run's last call failure is kept (no schema migration).
+const LAST_ERROR_CODE_SCOPE: &str = "requirements.last_error_code";
+
+pub(crate) fn last_error_code(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    Ok(crate::inputs::kept(conn, LAST_ERROR_CODE_SCOPE, run_id)?
+        .and_then(|v| v.as_str().map(str::to_owned)))
+}
+
+pub(crate) fn set_last_error_code(
+    conn: &Connection,
+    run_id: &str,
+    code: Option<&str>,
+) -> Result<()> {
+    match code {
+        Some(c) => crate::inputs::keep(conn, LAST_ERROR_CODE_SCOPE, run_id, &Value::from(c)),
+        None => crate::inputs::forget(conn, LAST_ERROR_CODE_SCOPE, run_id),
+    }
+}
+
+/// Whether `run_id` is active and waiting for this app to be updated before retrying its server call.
+pub(crate) fn is_update_waiting(conn: &Connection, run_id: &str) -> Result<bool> {
+    let row = load(conn, run_id)?;
+    Ok(row.status == status::ACTIVE
+        && row.last_error.is_some()
+        && crate::inputs::is_update_required_code(last_error_code(conn, run_id)?.as_deref()))
+}
 
 /// How long after an earlier run stopped a follow-up in the same thread still inherits it.
 pub(crate) const FOLLOW_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;

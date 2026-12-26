@@ -1039,6 +1039,9 @@ pub(crate) const CODING_STALLED_CALL_FAILED: &str = "call_failed";
 /// required (`IMPLEMENT.DEPS.PENDING`) before running tests.
 pub(crate) const CODING_STALLED_DEPS_PENDING: &str = "deps_pending";
 
+/// The closed reason a waiting coding run gives when Tamma AI refused the app version mid-run.
+pub(crate) const CODING_STALLED_UPDATE_REQUIRED: &str = "update_required";
+
 /// The work run's coding (or debug) run while one is active, as status readers see it: which
 /// step it is on, whether it works on its own now, whether it stalled, whether it asks the
 /// person something, and how many tool approvals its turns wait on a person for. Ids, step
@@ -1076,10 +1079,15 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
         .then(|| crate::devruns::store::data(c, &current.run_id).ok())
         .flatten()
         .map(|d| d.facts);
+    let stalled_update_required = current_facts
+        .as_ref()
+        .is_some_and(|f| crate::inputs::is_update_required_code(f.last_error_code.as_deref()));
     let stalled_deps_pending = current_facts
         .as_ref()
         .is_some_and(|f| f.last_error_code.as_deref() == Some("IMPLEMENT.DEPS.PENDING"));
-    let stalled_reason = stalled.then_some(if stalled_deps_pending {
+    let stalled_reason = stalled.then_some(if stalled_update_required {
+        CODING_STALLED_UPDATE_REQUIRED
+    } else if stalled_deps_pending {
         CODING_STALLED_DEPS_PENDING
     } else {
         CODING_STALLED_CALL_FAILED
@@ -3840,12 +3848,62 @@ impl Workflows {
                 hub.recheck_refused_accounts();
             }
         }
+        // Active requirements or coding/debug runs waiting for an app update retry once on an
+        // explicit Continue without resetting their server run state.
+        self.kick_update_waiting_children(&p.workflow_id)?;
         if p.wait.unwrap_or(true) {
             self.drive(&p.workflow_id)?;
         } else {
             self.kick(&p.workflow_id);
         }
         self.workflow_status(json!({"workflow_id": p.workflow_id}))
+    }
+
+    /// Active coding or debug runs of `work_id` waiting for an app update (children first).
+    fn update_waiting_devruns(conn: &Connection, work_id: &str) -> Result<Vec<String>> {
+        let open = crate::devruns::store::open_for_work(conn, work_id)?;
+        let mut waiting = Vec::new();
+        for r in open.into_iter().rev() {
+            if r.last_error.is_none() {
+                continue;
+            }
+            let code = crate::devruns::store::data(conn, &r.run_id)
+                .ok()
+                .and_then(|d| d.facts.last_error_code);
+            if crate::inputs::is_update_required_code(code.as_deref()) {
+                waiting.push(r.run_id);
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// Retries active child runs of `workflow_id` that paused for an app update (called only on
+    /// explicit Continue; startup recovery drives them once via `requirements_resume` /
+    /// `devruns_resume`).
+    fn kick_update_waiting_children(&self, workflow_id: &str) -> Result<()> {
+        let req_id = self.read(|c| {
+            let wf = load_workflow(c, workflow_id)?;
+            if wf.params["requirements"]["state"] != "gathering" {
+                return Ok(None);
+            }
+            let Some(rid) = wf.params["requirements"]["run_id"].as_str() else {
+                return Ok(None);
+            };
+            Ok(crate::requirements::store::is_update_waiting(c, rid)
+                .unwrap_or(false)
+                .then(|| rid.to_owned()))
+        })?;
+        if let Some(rid) = req_id {
+            self.kick_requirements(&rid);
+        }
+        let dev_ids = self.read(|c| Self::update_waiting_devruns(c, workflow_id))?;
+        let driving = self.devruns_driving();
+        for id in dev_ids {
+            if !driving.contains(&id) {
+                self.kick_devrun(&id);
+            }
+        }
+        Ok(())
     }
 
     /// Sets a failed run running again from its archived checkout (if it had one).
@@ -3882,15 +3940,20 @@ impl Workflows {
         // once after the flow becomes available, while background resume still never retries.
         if wf.params["requirements"]["state"] == "gathering" {
             if let Some(rid) = wf.params["requirements"]["run_id"].as_str() {
-                tx.execute(
+                let reset = tx.execute(
                     "UPDATE requirements_runs
                      SET status = 'active', phase = 'start', waiting_for = 'step',
                          bookmark_token = NULL, remote_run_id = NULL,
                          outcome_code = NULL, last_error = NULL, updated_at_ms = ?2
                      WHERE run_id = ?1 AND status = 'halted'
-                       AND outcome_code IN ('workflow_not_available', 'client_update_required')",
+                       AND outcome_code IN ('workflow_not_available', 'client_update_required')
+                       AND (remote_run_id IS NULL OR remote_run_id = '')
+                       AND (bookmark_token IS NULL OR bookmark_token = '')",
                     params![rid, self.now_ms()],
                 )?;
+                if reset > 0 {
+                    crate::requirements::store::set_last_error_code(tx, rid, None)?;
+                }
             }
         }
         let escalation_code = wf.escalation.as_ref().and_then(|e| e["code"].as_str());
@@ -3919,6 +3982,8 @@ impl Workflows {
                                     r.outcome_code.as_deref(),
                                     Some("workflow_not_available" | "client_update_required")
                                 )
+                                && r.remote_run_id.as_deref().is_none_or(str::is_empty)
+                                && r.bookmark_token.as_deref().is_none_or(str::is_empty)
                         });
                         is_held_halt.then(|| k.clone())
                     })
@@ -5757,10 +5822,14 @@ impl Workflows {
                     let paused = self
                         .read(|c| crate::requirements::store::trouble(c, rid))
                         .is_ok_and(|t| t.paused_at(self.now_ms()));
+                    let update_waiting = self
+                        .read(|c| crate::requirements::store::is_update_waiting(c, rid))
+                        .unwrap_or(false);
                     if req.status == crate::requirements::store::status::ACTIVE
                         && (req.last_error.is_some()
                             || req.phase == crate::requirements::store::phase::START)
                         && !paused
+                        && !update_waiting
                     {
                         self.kick_requirements(rid);
                     }
@@ -6091,6 +6160,15 @@ impl Workflows {
                 tx.execute("UPDATE workflows SET escalation=NULL WHERE workflow_id=?1 AND generation=?2 AND status='waiting'", params![wf.workflow_id, wf.generation])?;
                 Ok(())
             })?;
+        }
+        // Waiting on an active coding or debug run paused for an app update: stay waiting
+        // without flipping to running or retrying on recovery/unrelated drives.
+        if wf.status == "waiting"
+            && self
+                .read(|c| Ok(!Self::update_waiting_devruns(c, &wf.workflow_id)?.is_empty()))
+                .unwrap_or(false)
+        {
+            return Ok(Some("waiting".into()));
         }
         if wf.status == "waiting" {
             self.tx(|tx| {
@@ -12508,14 +12586,23 @@ impl Workflows {
     /// call and that nothing drives (stalled): a debug hand-off first, then its coding run.
     /// `true` when one was started again (`workflow.resume` goes through here).
     fn kick_stalled_devruns(&self, work_id: &str) -> Result<bool> {
-        let open = self.read(|c| crate::devruns::store::open_for_work(c, work_id))?;
         let driving = self.devruns_driving();
-        let stalled: Vec<String> = open
-            .into_iter()
-            .rev()
-            .filter(|r| r.last_error.is_some() && !driving.contains(&r.run_id))
-            .map(|r| r.run_id)
-            .collect();
+        let stalled: Vec<String> = self.read(|c| {
+            let open = crate::devruns::store::open_for_work(c, work_id)?;
+            Ok(open
+                .into_iter()
+                .rev()
+                .filter(|r| {
+                    r.last_error.is_some()
+                        && !driving.contains(&r.run_id)
+                        && !crate::devruns::store::data(c, &r.run_id)
+                            .ok()
+                            .and_then(|d| d.facts.last_error_code)
+                            .is_some_and(|code| crate::inputs::is_update_required_code(Some(&code)))
+                })
+                .map(|r| r.run_id)
+                .collect())
+        })?;
         for id in &stalled {
             self.kick_devrun(id);
         }

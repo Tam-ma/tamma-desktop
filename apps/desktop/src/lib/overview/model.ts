@@ -346,11 +346,11 @@ function stageStatusToWorkStatus(status: "running" | "waiting" | "error" | "done
 
 function runStatusToWorkStatus(run: WorkflowRunState): WorkStatus {
   if (run.status === "completed" || run.status === "dry_run_completed") return "done";
-  if (run.status === "failed" || run.status === "rejected" || run.status === "cancelled" || run.codingStalled) {
+  if (run.status === "failed" || run.status === "rejected" || run.status === "cancelled" || (run.codingStalled && !run.codingStalled.updateRequired)) {
     return "blocked";
   }
   // Waiting for the flow store is Tamma's wait, not the person's (they can only cancel it).
-  if (run.status === "escalated" || run.codingAsks || (run.status === "waiting" && !run.codingWait && !run.heldForOrchestrator && !run.waitingForFlow)) {
+  if (run.status === "escalated" || run.codingAsks || run.codingStalled?.updateRequired || (run.status === "waiting" && !run.codingWait && !run.heldForOrchestrator && !run.waitingForFlow)) {
     return "waiting_on_person";
   }
   const currentStage = run.currentStageId ? run.stages[run.currentStageId] : undefined;
@@ -360,7 +360,7 @@ function runStatusToWorkStatus(run: WorkflowRunState): WorkStatus {
 
 /** A run that is still moving (not finished, failed, cancelled or stalled). */
 function runIsLive(run: WorkflowRunState): boolean {
-  return (run.status === "running" || run.status === "waiting" || run.status === "escalated") && !run.codingStalled;
+  return (run.status === "running" || run.status === "waiting" || run.status === "escalated") && (!run.codingStalled || run.codingStalled.updateRequired === true);
 }
 
 /**
@@ -392,6 +392,7 @@ function runWaitingReason(run: WorkflowRunState, t: OverviewTranslator): string 
   // Its `reason` is a code: the line said is the run line's, never the code.
   if (run.status === "waiting" && run.waitingForFlow) return t(flowWaitKey(run.waitingForFlow));
   if (run.reason) return run.reason;
+  if (run.codingStalled?.updateRequired) return t("tammaAi.guide.updateRequiredWaiting");
   if (run.codingStalled) return t("overview.reason.stalledAt", { stage: run.codingStalled.step ?? run.codingStalled.kind });
   if (run.codingAsks) return t("overview.reason.needsAnswer", { stage: run.codingAsks.step ?? run.codingAsks.kind });
   if (run.waitingForLimits) return t("overview.reason.waitingApproval");

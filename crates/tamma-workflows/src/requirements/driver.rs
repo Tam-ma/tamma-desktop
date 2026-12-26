@@ -325,6 +325,30 @@ fn thread_note(
     text: &str,
     now: &str,
 ) -> Result<Option<String>> {
+    thread_note_kind(tx, row, "requirements", text, now)
+}
+
+fn update_waiting_note(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    now: &str,
+) -> Result<Option<String>> {
+    thread_note_kind(
+        tx,
+        row,
+        "run.update_required_waiting",
+        crate::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+        now,
+    )
+}
+
+fn thread_note_kind(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    kind: &str,
+    text: &str,
+    now: &str,
+) -> Result<Option<String>> {
     if !narrates_to_project(row) {
         return Ok(None);
     }
@@ -334,7 +358,7 @@ fn thread_note(
             channel: "chat",
             direction: "outbound",
             project_id: &row.project_id,
-            kind: "requirements",
+            kind,
             body: json!({"text": text, "run_id": row.run_id}),
             correlation_id: None,
             causation_id: None,
@@ -344,11 +368,18 @@ fn thread_note(
     ev(
         "ORC.MESSAGE.APPENDED",
         json!({"projectId": row.project_id, "text": text, "author": "orc", "messageId": id,
-            "kind": "requirements", "runId": row.run_id}),
+            "kind": kind, "runId": row.run_id}),
     )
     .tag("projectId", &row.project_id)
     .emit(tx)?;
     Ok(Some(id))
+}
+
+/// Whether the server already accepted this run (past `start`, with a remote run id or token).
+fn has_server_run(row: &RequirementsRunRow) -> bool {
+    row.phase != phase::START
+        && (row.remote_run_id.as_deref().is_some_and(|s| !s.is_empty())
+            || row.bookmark_token.as_deref().is_some_and(|s| !s.is_empty()))
 }
 
 /// The digest of run `run_id`'s current document while the run waits for its approval.
@@ -692,6 +723,11 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
         .and_then(|m| m.as_array().map(Vec::len))
         .unwrap_or(0));
     v["name"] = json!("Gathering requirements");
+    if row.last_error.is_some() {
+        if let Ok(Some(code)) = store::last_error_code(conn, &row.run_id) {
+            v["last_error_code"] = json!(code);
+        }
+    }
     if let Some(work) = row.work_workflow_id.as_deref() {
         if let Ok(wf) = load_workflow(conn, work) {
             v["work_definition_id"] = json!(wf.definition_id);
@@ -1524,6 +1560,10 @@ impl Workflows {
                     }
                 }
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
+                    if has_server_run(&row) {
+                        self.requirements_error(&row, &e)?;
+                        return Ok(row.status);
+                    }
                     self.requirements_apply(
                         run_id,
                         Advance {
@@ -1539,6 +1579,16 @@ impl Workflows {
                     return Ok(status::HALTED.into());
                 }
                 Err(e) if crate::inputs::is_update_required_code(e.stable_code()) => {
+                    if has_server_run(&row) {
+                        let wait = WorkflowError::coded(
+                            tamma_core::ErrorCode::InvalidRequest,
+                            e.stable_code()
+                                .unwrap_or(crate::inputs::CLIENT_UPDATE_REQUIRED),
+                            crate::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+                        );
+                        self.requirements_error(&row, &wait)?;
+                        return Ok(row.status);
+                    }
                     self.requirements_apply(
                         run_id,
                         Advance {
@@ -1714,21 +1764,41 @@ impl Workflows {
     }
 
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
+        let code = e.stable_code().map(str::to_owned);
+        let is_update_wait = crate::inputs::is_update_required_code(code.as_deref());
         // A step no account can run carries every account in its message: the log gets only
         // its first line and a count ([`crate::ports::loggable`]).
         tracing::warn!(
             run_id = %row.run_id,
-            code = e.stable_code().unwrap_or_default(),
+            code = code.as_deref().unwrap_or_default(),
             error = %crate::ports::loggable(&e.message),
             "requirements call failed"
         );
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
+        let now_ts = self.now();
         self.tx(|tx| {
+            let was_update_wait = crate::inputs::is_update_required_code(
+                store::last_error_code(tx, &row.run_id)?.as_deref(),
+            );
+            store::set_last_error_code(tx, &row.run_id, code.as_deref())?;
             tx.execute(
                 "UPDATE requirements_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, message, now_ms],
             )?;
+            if is_update_wait && !was_update_wait {
+                let now = store::load(tx, &row.run_id)?;
+                event(
+                    tx,
+                    "REQUIREMENTS.RUN.STALLED",
+                    &now,
+                    json!({
+                        "reasonCode": crate::engine::CODING_STALLED_UPDATE_REQUIRED,
+                        "errorCode": code.as_deref().unwrap_or(crate::inputs::CLIENT_UPDATE_REQUIRED),
+                    }),
+                )?;
+                update_waiting_note(tx, &now, &now_ts)?;
+            }
             Ok(())
         })
     }
@@ -2137,6 +2207,7 @@ impl Workflows {
             }
             row.pending_receipt = None;
             row.last_error = None;
+            store::set_last_error_code(tx, run_id, None)?;
             row.updated_at_ms = now_ms;
             let mut after = WorkAfter::Nothing;
             match advance.decision {
@@ -2506,9 +2577,19 @@ impl Workflows {
                         row.outcome_code = Some(code.clone());
                         if code == "workflow_not_available" {
                             row.last_error = Some(crate::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE.into());
+                            store::set_last_error_code(
+                                tx,
+                                run_id,
+                                Some(crate::inputs::WORKFLOW_NOT_AVAILABLE),
+                            )?;
                         } else if code == "client_update_required" {
                             row.last_error =
                                 Some(crate::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE.into());
+                            store::set_last_error_code(
+                                tx,
+                                run_id,
+                                Some(crate::inputs::CLIENT_UPDATE_REQUIRED),
+                            )?;
                         }
                         event(tx, "REQUIREMENTS.RUN.HALTED", &row, json!({"code": code}))?;
                     }

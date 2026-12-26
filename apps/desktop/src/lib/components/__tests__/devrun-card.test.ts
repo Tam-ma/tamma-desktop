@@ -576,4 +576,54 @@ describe("DevRunCard", () => {
       "self_review",
     ]);
   });
+
+  it("shows waiting text and the Update Tamma button when refused mid-run (EN and AR)", async () => {
+    const { ui } = await import("../../stores/ui.svelte");
+    const { updates } = await import("../../stores/updates.svelte");
+    const settingsSpy = vi.spyOn(ui, "showSettings").mockImplementation(() => {});
+    const checkSpy = vi.spyOn(updates, "check").mockResolvedValue();
+
+    const waitingRun = {
+      run_id: "cod-upd-1",
+      kind: "coding",
+      engine: "brain",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "design",
+      round: 0,
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+      summary: {},
+    };
+    serve(() => ({ ...waitingRun, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+
+    render(DevRunCard, { props: { run: normalizeRun(waitingRun)! } });
+    const status = screen.getByTestId("devrun-status");
+    expect(status).toHaveTextContent("Test-first coding — waiting for update");
+    expect(status.textContent?.toLowerCase()).not.toMatch(/failed|stopped|finished/);
+    const box = screen.getByTestId("devrun-update-required");
+    expect(box).toHaveTextContent("Update Tamma to continue. This run is kept and goes on where it stopped.");
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+    const btn = screen.getByTestId("devrun-update-button");
+    expect(btn).toHaveTextContent("Update Tamma");
+    await userEvent.click(btn);
+    expect(settingsSpy).toHaveBeenCalledWith("updates");
+    expect(checkSpy).toHaveBeenCalled();
+
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    try {
+      render(DevRunCard, { props: { run: normalizeRun(waitingRun)! } });
+      expect(screen.getByTestId("devrun-update-required")).toHaveTextContent(ar["tammaAi.guide.updateRequiredWaiting"]);
+      expect(screen.getByTestId("devrun-update-button")).toHaveTextContent(ar["tammaAi.guide.updateButton"]);
+    } finally {
+      i18n.setExperimental([]);
+      i18n.setLocale("en");
+    }
+  });
 });

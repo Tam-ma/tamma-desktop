@@ -160,6 +160,7 @@ export const PROJECTED_TYPES = [
   "REQUIREMENTS.RUN.ESCALATED",
   "REQUIREMENTS.RUN.HALTED",
   "REQUIREMENTS.RUN.CANCELLED",
+  "REQUIREMENTS.RUN.STALLED",
   "REQUIREMENTS.ROUTE.ASKED",
   "REQUIREMENTS.ROUTE.RESOLVED",
   "DEVRUN.RUN.STARTED",
@@ -706,6 +707,7 @@ export function runChipText(run: WorkflowRunState, approvals: number): string {
   }
   if (run.status === "waiting" && run.codingWait) return codingWaitText(run.codingWait);
   if (run.status === "waiting" && run.codingStalled) {
+    if (run.codingStalled.updateRequired) return i18n.t("devruns.work.updateRequired");
     return i18n.t(run.codingStalled.kind === "debug" ? "devruns.work.debugStalled" : "devruns.work.codingStalled");
   }
   if (run.status === "waiting" && run.waitingForLimits) return formatStatusLabel("waiting_for_limits");
@@ -787,7 +789,9 @@ export function codingStatusLines(status: { waiting_on?: unknown; coding?: unkno
   if (c["waiting_for_person"] === true) lines.push(i18n.t(debug ? "devruns.workView.question.debug" : "devruns.workView.question.coding"));
   if (approvals === 1) lines.push(i18n.t("devruns.workView.approvalOne"));
   else if (approvals > 1) lines.push(i18n.t("devruns.workView.approvals", { count: approvals }));
-  if (!lines.length && c["stalled"] === true) lines.push(i18n.t("devruns.workView.stalled"));
+  if (!lines.length && c["stalled"] === true) {
+    lines.push(i18n.t(c["stalled_reason"] === "update_required" ? "tammaAi.guide.updateRequiredWaiting" : "devruns.workView.stalled"));
+  }
   if (!lines.length && status.waiting_on === "coding") {
     const step = codingStepLabel(str(c, "kind") ?? "coding", str(c, "step")) ?? i18n.t(debug ? "devruns.work.debugPlain" : "devruns.work.codingPlain");
     lines.push(i18n.t(debug ? "devruns.workView.debug" : "devruns.workView.coding", { step }));
@@ -833,8 +837,8 @@ function followCodingRun(state: DaemonState, ev: StoredEvent, p: Payload): void 
       }
       break;
     case "DEVRUN.RUN.STALLED":
-      // A call failed and nothing runs it: stopped until the run is resumed.
-      run.codingStalled = current;
+      // A call failed and nothing runs it: stopped until the run is resumed, or waiting for an app update.
+      run.codingStalled = str(p, "reasonCode") === "update_required" ? { ...current, updateRequired: true } : current;
       delete run.codingWait;
       delete run.codingAsks;
       break;
@@ -1631,6 +1635,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "REQUIREMENTS.RUN.ESCALATED":
     case "REQUIREMENTS.RUN.HALTED":
     case "REQUIREMENTS.RUN.CANCELLED":
+    case "REQUIREMENTS.RUN.STALLED":
     case "REQUIREMENTS.ROUTE.ASKED":
     case "REQUIREMENTS.ROUTE.RESOLVED": {
       // Events carry ids, stages and counts only: the run itself is read from tammad.
@@ -1749,8 +1754,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           notice === "flows.held_failed")
           ? i18n.t(notice)
           : null;
-      const updateNotice = orc && notice === "run.update_required" ? i18n.t("tammaAi.guide.updateRequired") : null;
-      const updateRequired = orc && (notice === "run.update_required" || notice === "flows.unusable");
+      const updateNotice =
+        orc && notice === "run.update_required"
+          ? i18n.t("tammaAi.guide.updateRequired")
+          : orc && notice === "run.update_required_waiting"
+            ? i18n.t("tammaAi.guide.updateRequiredWaiting")
+            : null;
+      const updateRequired =
+        orc && (notice === "run.update_required" || notice === "run.update_required_waiting" || notice === "flows.unusable");
       const asks = orc && p["asks"] === true;
       const askOptions = asks ? parseAskOptions(p["options"]) : [];
       const askQuestions = asks ? parseAskQuestions(p["questions"]) : [];
@@ -2657,7 +2668,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "person") {
         run.codingAsks = codingRun;
       } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "stalled") {
-        run.codingStalled = codingRun;
+        run.codingStalled =
+          coding && str(coding, "stalled_reason") === "update_required" ? { ...codingRun, updateRequired: true } : codingRun;
       }
       if (stageId) {
         run.currentStageId = stageId;

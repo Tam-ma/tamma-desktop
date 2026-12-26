@@ -6,9 +6,12 @@
   Tamma asked in chat, "Is this your reply to Tamma…?"). Answers go to tammad only.
 -->
 <script lang="ts">
+  import { guidanceFor } from "../../brain/tamma-ai";
   import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
+  import { ui } from "../../stores/ui.svelte";
+  import { updates } from "../../stores/updates.svelte";
   import {
     MAX_REQUIREMENTS_ANSWER,
     requirements,
@@ -29,6 +32,7 @@
   const offers = $derived(new Set(wait?.options.map((o) => o.id) ?? []));
   const held = $derived(detail?.heldMessages ?? []);
   const active = $derived(run.status === "active");
+  const updateRequired = $derived(active && guidanceFor(run.lastErrorCode) === "updateRequired");
   // The document on screen is the one this approval is about (a change rewrites it).
   const documentReady = $derived(approving && wait !== null && detail?.wait?.waitId === wait.waitId && !!detail.document);
   let section = $state<HTMLElement | null>(null);
@@ -141,6 +145,7 @@
 
   const status = $derived.by(() => {
     if (!active) return i18n.t(`requirements.status.ended.${run.status === "completed" || run.status === "cancelled" || run.status === "escalated" ? run.status : "halted"}` as MessageKey);
+    if (updateRequired) return i18n.t("requirements.status.updateRequired");
     if (run.waitingForYou && run.stage === "ask") return i18n.t("requirements.status.ask", { round: Math.max(1, run.round) });
     if (run.waitingForYou && run.stage === "approve") return i18n.t("requirements.status.approve");
     return i18n.t("requirements.status.working", { stage: i18n.t(`requirements.stage.${run.stage}` as MessageKey) });
@@ -213,7 +218,12 @@
       <button type="button" class="btn btn-sm" aria-label={i18n.t("requirements.cancelLabel")} disabled={sending !== null} onclick={() => void requirements.cancel(run.runId)} data-testid="requirements-cancel">{i18n.t("requirements.cancel")}</button>
     {/if}
   </div>
-  {#if run.lastError}
+  {#if updateRequired}
+    <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="status" data-testid="requirements-update-required">
+      <p>{i18n.t("tammaAi.guide.updateRequiredWaiting")}</p>
+      <button type="button" class="btn btn-sm btn-primary mt-1.5" data-testid="requirements-update-button" onclick={() => { ui.showSettings("updates"); void updates.check(); }}>{i18n.t("tammaAi.guide.updateButton")}</button>
+    </div>
+  {:else if run.lastError}
     <p class="mt-1 text-2xs text-faint" data-testid="requirements-retrying">{i18n.t("requirements.status.error", { message: run.lastError })}</p>
   {/if}
 

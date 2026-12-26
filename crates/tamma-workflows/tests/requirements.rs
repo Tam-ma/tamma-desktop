@@ -11515,3 +11515,338 @@ fn a_reply_to_the_one_question_a_round_shows_settles_it_beside_a_dropped_repeat(
         model.last_prompt("incorporate")
     );
 }
+
+#[derive(Debug)]
+struct UpdateRefusingReqBrain {
+    fake: Arc<FakeBrain>,
+    refuse_start: Mutex<Option<&'static str>>,
+    refuse_mid: Mutex<Option<&'static str>>,
+    starts: std::sync::atomic::AtomicUsize,
+    next_calls: Mutex<Vec<(String, u32, String)>>,
+    accepted_nexts: Mutex<Vec<(String, u32, String)>>,
+    respond_calls: Mutex<Vec<(String, String, String, String, i64)>>,
+    accepted_responds: Mutex<Vec<(String, String, String, String, i64)>>,
+}
+
+impl UpdateRefusingReqBrain {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fake: FakeBrain::new(),
+            refuse_start: Mutex::new(None),
+            refuse_mid: Mutex::new(None),
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            next_calls: Mutex::new(Vec::new()),
+            accepted_nexts: Mutex::new(Vec::new()),
+            respond_calls: Mutex::new(Vec::new()),
+            accepted_responds: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn err(code: &str) -> WorkflowError {
+        let msg = if code == tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE {
+            tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE
+        } else {
+            tamma_workflows::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE
+        };
+        WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, code, msg)
+    }
+}
+
+impl RequirementsBackend for UpdateRefusingReqBrain {
+    fn workflow_id(&self) -> &'static str {
+        "desktop-requirements"
+    }
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+    fn start(&self, run_id: &str, ctx: &RunContext, max_rounds: u32, now: i64) -> Result<Advance> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        if let Some(code) = *self.refuse_start.lock().unwrap() {
+            return Err(Self::err(code));
+        }
+        self.fake.start(run_id, ctx, max_rounds, now)
+    }
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &ReqReceipt,
+        now: i64,
+    ) -> Result<Advance> {
+        self.next_calls
+            .lock()
+            .unwrap()
+            .push((token.to_owned(), step_seq, stage_id.to_owned()));
+        if let Some(code) = *self.refuse_mid.lock().unwrap() {
+            return Err(Self::err(code));
+        }
+        let adv = self
+            .fake
+            .next_step(token, step_seq, stage_id, receipt, now)?;
+        self.accepted_nexts
+            .lock()
+            .unwrap()
+            .push((token.to_owned(), step_seq, stage_id.to_owned()));
+        Ok(adv)
+    }
+    fn respond(
+        &self,
+        run_id: &str,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answered_by: Option<&str>,
+        now: i64,
+    ) -> Result<Advance> {
+        self.respond_calls.lock().unwrap().push((
+            run_id.to_owned(),
+            token.to_owned(),
+            wait_id.to_owned(),
+            choice.to_owned(),
+            now,
+        ));
+        if let Some(code) = *self.refuse_mid.lock().unwrap() {
+            return Err(Self::err(code));
+        }
+        let adv = self
+            .fake
+            .respond(run_id, token, wait_id, choice, answered_by, now)?;
+        self.accepted_responds.lock().unwrap().push((
+            run_id.to_owned(),
+            token.to_owned(),
+            wait_id.to_owned(),
+            choice.to_owned(),
+            now,
+        ));
+        Ok(adv)
+    }
+    fn cancel(&self, token: &str) -> Result<Advance> {
+        self.fake.cancel(token)
+    }
+    fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+        if let Some(code) = *self.refuse_mid.lock().unwrap() {
+            return Err(Self::err(code));
+        }
+        self.fake.active(thread_id)
+    }
+}
+
+/// Requirements refused in the middle of a run (on both a step receipt and a person's answer)
+/// keeps the server run active without failing the parent work run, posts one waiting note even
+/// when refused twice, never resets on Continue, and resumes on restart with the same remote run
+/// id, token, step number, receipt and original answer timestamp. Refusal at the start keeps
+/// halting, and mid-run WORKFLOW.NOT_AVAILABLE also keeps the server run.
+#[test]
+fn mid_run_update_refusal_waits_and_resumes_requirements_after_restart_and_continue() {
+    // 1. Mid-run receipt refusal (426) + refused twice + Continue + restart + person answer (422).
+    {
+        let h = Harness::new();
+        let model = Model::new();
+        model.push("assess", vague());
+        let brain = UpdateRefusingReqBrain::new();
+        *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 0);
+        wf.set_requirements_brain(brain.clone());
+
+        let (work_id, run_id) = start(&wf, "Export invoices to CSV");
+        let after = get(&wf, &run_id);
+        assert_eq!(after["status"], "active", "{after}");
+        assert_eq!(after["engine"], "brain", "{after}");
+        assert_eq!(after["remote_run_id"], "srv-1", "{after}");
+        assert_eq!(after["stage"], "assess", "{after}");
+        assert_eq!(after["step_seq"], 1, "{after}");
+        assert_eq!(
+            after["last_error"],
+            tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+            "{after}"
+        );
+        assert_eq!(
+            after["last_error_code"],
+            tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+            "{after}"
+        );
+        assert_eq!(
+            wf.workflow_status(json!({"workflow_id": work_id})).unwrap()["status"],
+            "waiting",
+            "parent work run must not fail"
+        );
+        assert!(h.events_of("WORKFLOW.RUN.FAILED").is_empty());
+        assert_eq!(model.stages(), vec!["assess"]);
+
+        let waiting_notes = || {
+            h.events_of("ORC.MESSAGE.APPENDED")
+                .into_iter()
+                .filter(|p| p["kind"] == "run.update_required_waiting")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(waiting_notes().len(), 1);
+        assert_eq!(
+            waiting_notes()[0]["text"],
+            tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE
+        );
+        assert_eq!(h.events_of("REQUIREMENTS.RUN.STALLED").len(), 1);
+
+        // Continue while still refused: tries the same call again, never resets, still one note.
+        let still = wf
+            .workflow_resume(
+                json!({"workflow_id": work_id, "wait": true}),
+                "local:person",
+            )
+            .unwrap();
+        assert_eq!(still["status"], "waiting", "{still}");
+        assert_eq!(brain.starts.load(Ordering::SeqCst), 1, "must not restart");
+        assert_eq!(get(&wf, &run_id)["remote_run_id"], "srv-1");
+        assert_eq!(
+            waiting_notes().len(),
+            1,
+            "refused twice posts only one note"
+        );
+        assert_eq!(h.events_of("REQUIREMENTS.RUN.STALLED").len(), 1);
+        assert_eq!(model.stages(), vec!["assess"], "assess turn not run again");
+        assert_eq!(brain.next_calls.lock().unwrap().len(), 2);
+
+        // Drop runtime, open again on the same store as a newer app and run startup recovery.
+        drop(wf);
+        *brain.refuse_mid.lock().unwrap() = None;
+        let wf2 = open(&h, &model, None, 3);
+        wf2.set_requirements_brain(brain.clone());
+        wf2.recover().unwrap();
+
+        let at_ask = get(&wf2, &run_id);
+        assert_eq!(at_ask["status"], "active", "{at_ask}");
+        assert_eq!(at_ask["remote_run_id"], "srv-1", "{at_ask}");
+        assert_eq!(at_ask["waiting_for_you"], true, "{at_ask}");
+        assert_eq!(at_ask["stage"], "ask", "{at_ask}");
+        assert!(at_ask["last_error"].is_null(), "{at_ask}");
+        assert_eq!(brain.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            brain.accepted_nexts.lock().unwrap()[0],
+            ("srv-1".to_owned(), 1, "assess".to_owned())
+        );
+        assert_eq!(
+            model
+                .stages()
+                .iter()
+                .filter(|s| s.as_str() == "assess")
+                .count(),
+            1,
+            "assess agent turn must not run a second time"
+        );
+
+        // Now refuse the person's answer with 422 client_update_required, advance clock, restart.
+        let wait_id = at_ask["wait"]["wait_id"].as_str().unwrap().to_owned();
+        let q_id = at_ask["wait"]["questions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::CLIENT_UPDATE_REQUIRED);
+        let answered_at = h.clock_now();
+        wf2.requirements_respond(
+            json!({
+                "run_id": run_id,
+                "wait_id": wait_id,
+                "choice": "answer",
+                "answers": [{"question_id": q_id, "answer": "Admins"}],
+            }),
+            "local:person",
+        )
+        .unwrap();
+        let waiting_ans = get(&wf2, &run_id);
+        assert_eq!(waiting_ans["status"], "active", "{waiting_ans}");
+        assert_eq!(waiting_ans["remote_run_id"], "srv-1", "{waiting_ans}");
+        assert_eq!(
+            waiting_ans["last_error"],
+            tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE
+        );
+        assert_eq!(
+            wf2.workflow_status(json!({"workflow_id": work_id}))
+                .unwrap()["status"],
+            "waiting"
+        );
+        assert_eq!(brain.respond_calls.lock().unwrap().len(), 1);
+
+        h.clock.advance(5 * 60_000);
+        drop(wf2);
+        *brain.refuse_mid.lock().unwrap() = None;
+        let wf3 = open(&h, &model, None, 3);
+        wf3.set_requirements_brain(brain.clone());
+        wf3.recover().unwrap();
+
+        assert_eq!(brain.starts.load(Ordering::SeqCst), 1);
+        let accepted = brain.accepted_responds.lock().unwrap();
+        assert_eq!(accepted.len(), 1, "{accepted:?}");
+        assert_eq!(accepted[0].0, "srv-1");
+        assert_eq!(accepted[0].1, "srv-1");
+        assert_eq!(accepted[0].2, wait_id);
+        assert_eq!(accepted[0].3, "answer");
+        assert_eq!(accepted[0].4, answered_at);
+    }
+
+    // 2. Refused at START (both 426 and 422): unchanged (halted + parent work run failed).
+    for code in [
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+        tamma_workflows::inputs::CLIENT_UPDATE_REQUIRED,
+    ] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = UpdateRefusingReqBrain::new();
+        *brain.refuse_start.lock().unwrap() = Some(code);
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 0);
+        wf.set_requirements_brain(brain.clone());
+
+        let (work_id, run_id) = start(&wf, "Export invoices");
+        let after = get(&wf, &run_id);
+        assert_eq!(after["status"], "halted", "{code}: {after}");
+        assert_eq!(
+            after["outcome_code"], "client_update_required",
+            "{code}: {after}"
+        );
+        assert_eq!(
+            after["last_error"],
+            tamma_workflows::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE,
+            "{code}: {after}"
+        );
+        assert_eq!(
+            wf.workflow_status(json!({"workflow_id": work_id})).unwrap()["status"],
+            "failed",
+            "{code}"
+        );
+    }
+
+    // 3. Mid-run WORKFLOW.NOT_AVAILABLE keeps the server run and never resets on Continue.
+    {
+        let h = Harness::new();
+        let model = Model::new();
+        model.push("assess", vague());
+        let brain = UpdateRefusingReqBrain::new();
+        *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE);
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 0);
+        wf.set_requirements_brain(brain.clone());
+
+        let (work_id, run_id) = start(&wf, "Export invoices");
+        assert_eq!(get(&wf, &run_id)["status"], "active");
+        assert_eq!(get(&wf, &run_id)["remote_run_id"], "srv-1");
+        assert_eq!(
+            wf.workflow_status(json!({"workflow_id": work_id})).unwrap()["status"],
+            "waiting"
+        );
+
+        *brain.refuse_mid.lock().unwrap() = None;
+        wf.workflow_resume(
+            json!({"workflow_id": work_id, "wait": true}),
+            "local:person",
+        )
+        .unwrap();
+        assert_eq!(brain.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(get(&wf, &run_id)["remote_run_id"], "srv-1");
+        assert_eq!(
+            brain.accepted_nexts.lock().unwrap()[0],
+            ("srv-1".to_owned(), 1, "assess".to_owned())
+        );
+    }
+}

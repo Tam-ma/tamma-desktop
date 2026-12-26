@@ -1209,6 +1209,26 @@ fn narrates_to_project(row: &DevRunRow) -> bool {
 /// A Tamma message in the project's thread. Returns its recorded `message_id` when the run
 /// narrates into the project's chat stream.
 fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<Option<String>> {
+    thread_note_kind(tx, row, "devrun", text, now)
+}
+
+fn update_waiting_note(tx: &Connection, row: &DevRunRow, now: &str) -> Result<Option<String>> {
+    thread_note_kind(
+        tx,
+        row,
+        "run.update_required_waiting",
+        crate::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+        now,
+    )
+}
+
+fn thread_note_kind(
+    tx: &Connection,
+    row: &DevRunRow,
+    kind: &str,
+    text: &str,
+    now: &str,
+) -> Result<Option<String>> {
     if !narrates_to_project(row) {
         return Ok(None);
     }
@@ -1218,7 +1238,7 @@ fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Resul
             channel: "chat",
             direction: "outbound",
             project_id: &row.project_id,
-            kind: "devrun",
+            kind,
             body: json!({"text": text, "run_id": row.run_id, "run_kind": row.kind}),
             correlation_id: None,
             causation_id: None,
@@ -1228,11 +1248,18 @@ fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Resul
     ev(
         "ORC.MESSAGE.APPENDED",
         json!({"projectId": row.project_id, "text": text, "author": "orc", "messageId": id,
-            "kind": "devrun", "runId": row.run_id}),
+            "kind": kind, "runId": row.run_id}),
     )
     .tag("projectId", &row.project_id)
     .emit(tx)?;
     Ok(Some(id))
+}
+
+/// Whether the server already accepted this run (past `start`, with a remote run id or token).
+fn has_server_run(row: &DevRunRow) -> bool {
+    row.phase != phase::START
+        && (row.remote_run_id.as_deref().is_some_and(|s| !s.is_empty())
+            || row.bookmark_token.as_deref().is_some_and(|s| !s.is_empty()))
 }
 
 fn wire_context(conn: &Connection, row: &DevRunRow) -> Result<RunContext> {
@@ -2105,6 +2132,10 @@ impl Workflows {
                 }
                 Ok(advance) => self.devrun_apply(run_id, advance)?,
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
+                    if has_server_run(&row) {
+                        self.devrun_error(&row, &e)?;
+                        return Ok(row.status);
+                    }
                     self.devrun_apply(
                         run_id,
                         DevAdvance {
@@ -2120,6 +2151,16 @@ impl Workflows {
                     return Ok(status::HALTED.into());
                 }
                 Err(e) if crate::inputs::is_update_required_code(e.stable_code()) => {
+                    if has_server_run(&row) {
+                        let wait = WorkflowError::coded(
+                            tamma_core::ErrorCode::InvalidRequest,
+                            e.stable_code()
+                                .unwrap_or(crate::inputs::CLIENT_UPDATE_REQUIRED),
+                            crate::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+                        );
+                        self.devrun_error(&row, &wait)?;
+                        return Ok(row.status);
+                    }
                     self.devrun_apply(
                         run_id,
                         DevAdvance {
@@ -2145,17 +2186,21 @@ impl Workflows {
     fn devrun_error(&self, row: &DevRunRow, e: &WorkflowError) -> Result<()> {
         let code = e.stable_code().map(str::to_owned);
         let is_deps_pending = code.as_deref() == Some("IMPLEMENT.DEPS.PENDING");
+        let is_update_wait = crate::inputs::is_update_required_code(code.as_deref());
         let filtered_data = allowlisted_error_data(code.as_deref(), e.data.as_ref());
         tracing::warn!(run_id = %row.run_id, code = code.as_deref().unwrap_or("unknown"), "devrun call failed");
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
+        let now_ts = self.now();
         self.tx(|tx| {
             // Said once, when the run first stops on a failed call (or when transitioning to
-            // `IMPLEMENT.DEPS.PENDING`). The error's message stays in the store; closed code and
-            // allowlisted structured approval details are filtered BEFORE persistence and preserved
-            // on both the devrun status and `DEVRUN.RUN.STALLED`.
+            // `IMPLEMENT.DEPS.PENDING` or waiting for an app update). The error's message stays in
+            // the store; closed code and allowlisted structured approval details are filtered
+            // BEFORE persistence and preserved on both the devrun status and `DEVRUN.RUN.STALLED`.
             let was_stalled = store::load(tx, &row.run_id)?.last_error.is_some();
             let mut local = store::data(tx, &row.run_id)?;
+            let was_update_wait =
+                crate::inputs::is_update_required_code(local.facts.last_error_code.as_deref());
             let code_changed = local.facts.last_error_code != code;
             local.facts.last_error_code = code.clone();
             local.facts.last_error_data = filtered_data.clone();
@@ -2164,9 +2209,19 @@ impl Workflows {
                 "UPDATE dev_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, message, now_ms],
             )?;
-            if !was_stalled || (is_deps_pending && code_changed) {
+            let emit_stalled = if is_update_wait {
+                !was_update_wait
+            } else {
+                !was_stalled || (is_deps_pending && code_changed)
+            };
+            if emit_stalled {
                 let now = store::load(tx, &row.run_id)?;
-                let mut payload = if is_deps_pending {
+                let mut payload = if is_update_wait {
+                    json!({
+                        "reasonCode": crate::engine::CODING_STALLED_UPDATE_REQUIRED,
+                        "errorCode": code.as_deref().unwrap_or(crate::inputs::CLIENT_UPDATE_REQUIRED),
+                    })
+                } else if is_deps_pending {
                     json!({
                         "reasonCode": crate::engine::CODING_STALLED_DEPS_PENDING,
                         "errorCode": "IMPLEMENT.DEPS.PENDING",
@@ -2187,6 +2242,10 @@ impl Workflows {
                     }
                 }
                 devrun_event(tx, "DEVRUN.RUN.STALLED", &now, payload)?;
+                if is_update_wait {
+                    update_waiting_note(tx, &now, &now_ts)?;
+                    self.sync_work_sub_thread(tx, &now)?;
+                }
             }
             Ok(())
         })

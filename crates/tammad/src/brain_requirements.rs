@@ -420,6 +420,7 @@ impl RequirementsBackend for BrainRequirements {
         };
         match self.block(self.service.requirements_next_step(&req)) {
             Ok(r) => Ok(advance(r)),
+            Err(e) if e.is_update_required() => Err(remote_error(e)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
                 token: token.to_owned(),
                 decision: ReqDecision::Halt {
@@ -448,6 +449,7 @@ impl RequirementsBackend for BrainRequirements {
                 .requirements_respond(run_id, token, wait_id, choice, by),
         ) {
             Ok(r) => Ok(advance(r)),
+            Err(e) if e.is_update_required() => Err(remote_error(e)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
                 token: token.to_owned(),
                 decision: ReqDecision::Halt {
@@ -467,6 +469,7 @@ impl RequirementsBackend for BrainRequirements {
                 r.decision = cancel_answer(r.decision)?;
                 Ok(advance(r))
             }
+            Err(e) if e.is_update_required() => Err(remote_error(e)),
             // Already finished or retention-pruned on the server, or a child run its root ends:
             // nothing left to end from here.
             Err(e)
@@ -660,6 +663,7 @@ mod tests {
         for code in [
             Some(ErrorCode::ProtocolUpdateRequired),
             Some(ErrorCode::WorkflowVersionRetired),
+            Some(ErrorCode::UnknownInstance),
             None,
         ] {
             let err = remote_error(BrainClientError::Api {

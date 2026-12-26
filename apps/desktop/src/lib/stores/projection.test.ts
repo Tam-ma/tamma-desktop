@@ -679,6 +679,35 @@ describe("live projection", () => {
     expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
     expect(project().status).toBe("running");
     expect(fx).toContainEqual({ type: "devruns.refresh", projectId: "shop" });
+
+    // A mid-run update refusal shows waiting-for-update copy and keeps the Update Tamma button on the thread note.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "update_required", errorCode: "PROTOCOL.UPDATE_REQUIRED" });
+    expect(run().codingStalled).toEqual({ kind: "coding", step: "green", updateRequired: true });
+    expect(runChipText(run(), 0)).toBe("Waiting for update");
+    expect(
+      codingStatusLines({
+        waiting_on: "stalled",
+        coding: { kind: "coding", step: "green", running: false, stalled: true, stalled_reason: "update_required" },
+      }),
+    ).toEqual([en["tammaAi.guide.updateRequiredWaiting"]]);
+
+    fx.length = 0;
+    applyStoredEvents(s, [ev("REQUIREMENTS.RUN.STALLED", { projectId: "shop", runId: "req-1", reasonCode: "update_required" })], false, fx);
+    expect(fx).toContainEqual({ type: "requirements.refresh", projectId: "shop" });
+
+    applyStoredEvents(
+      s,
+      [ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.update_required_waiting", text: "ignored" })],
+      false,
+      fx,
+    );
+    const note = s.threads["shop"]!.at(-1);
+    expect(note).toMatchObject({
+      kind: "message",
+      role: "orc",
+      updateRequired: true,
+      text: en["tammaAi.guide.updateRequiredWaiting"],
+    });
   });
 
   it("a run that starts out waiting on its coding run's question or its stall still follows it", () => {

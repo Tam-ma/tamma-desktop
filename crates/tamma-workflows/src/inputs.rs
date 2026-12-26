@@ -48,6 +48,9 @@ pub const PROTOCOL_UPDATE_REQUIRED: &str = "PROTOCOL.UPDATE_REQUIRED";
 /// Plain message shown when a workflow needs a newer version of Tamma Desktop.
 pub const CLIENT_UPDATE_REQUIRED_MESSAGE: &str =
     "Tamma needs an update to run this workflow. Update Tamma and try again.";
+/// Plain message shown when a run already on Tamma AI waits for this app to be updated.
+pub const CLIENT_UPDATE_WAITING_MESSAGE: &str =
+    "Update Tamma to continue. This run is kept and goes on where it stopped.";
 
 /// Whether `code` indicates that a Brain cell or gateway refused to start because this Desktop
 /// release lacks a required capability or protocol version.
