@@ -180,6 +180,9 @@ fn main() -> ExitCode {
     }
     // A panic message can name a path or an account: print it scrubbed.
     tammad::logging::install_panic_hook();
+    // Asked early, while whoever started this process is most likely still there: a debug build
+    // started by a test keeps away from the real keychain.
+    tamma_core::os_keychain::is_test_harness();
     // Lets that `BROWSER` name this program without a space (`C:\PROGRA~1\…`) on Windows.
     #[cfg(windows)]
     tamma_providers::drivers::antigravity_login::set_short_path_lookup(

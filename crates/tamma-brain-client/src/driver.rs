@@ -1023,6 +1023,7 @@ pub fn status_for_error(e: &BrainClientError) -> &'static str {
         (BrainClientError::Cancelled, _) => status::CANCELLED,
         (BrainClientError::Stopping, _) => status::INTERRUPTED,
         (_, Some(ErrorCode::EntitlementTammaAiRequired)) => status::ENTITLEMENT_REQUIRED,
+        _ if e.is_update_required() => status::FAILED,
         (_, Some(ErrorCode::WorkflowVersionRetired)) => status::RETIRED,
         (_, Some(ErrorCode::CellUnavailable)) => status::SUSPENDED,
         _ => status::FAILED,
@@ -3571,6 +3572,16 @@ mod tests {
         assert_eq!(
             status_for_error(&api(ErrorCode::WorkflowVersionRetired)),
             status::RETIRED
+        );
+        // 426: the app is too old, the flow is not.
+        assert_eq!(
+            status_for_error(&BrainClientError::Api {
+                status: 426,
+                code: Some(ErrorCode::WorkflowVersionRetired),
+                message: String::new(),
+                retry_after_ms: None,
+            }),
+            status::FAILED
         );
         assert_eq!(
             status_for_error(&api(ErrorCode::CellUnavailable)),

@@ -160,6 +160,7 @@ export const PROJECTED_TYPES = [
   "REQUIREMENTS.RUN.ESCALATED",
   "REQUIREMENTS.RUN.HALTED",
   "REQUIREMENTS.RUN.CANCELLED",
+  "REQUIREMENTS.RUN.STALLED",
   "REQUIREMENTS.ROUTE.ASKED",
   "REQUIREMENTS.ROUTE.RESOLVED",
   "DEVRUN.RUN.STARTED",
@@ -706,6 +707,7 @@ export function runChipText(run: WorkflowRunState, approvals: number): string {
   }
   if (run.status === "waiting" && run.codingWait) return codingWaitText(run.codingWait);
   if (run.status === "waiting" && run.codingStalled) {
+    if (run.codingStalled.updateRequired) return i18n.t("devruns.work.updateRequired");
     return i18n.t(run.codingStalled.kind === "debug" ? "devruns.work.debugStalled" : "devruns.work.codingStalled");
   }
   if (run.status === "waiting" && run.waitingForLimits) return formatStatusLabel("waiting_for_limits");
@@ -787,12 +789,32 @@ export function codingStatusLines(status: { waiting_on?: unknown; coding?: unkno
   if (c["waiting_for_person"] === true) lines.push(i18n.t(debug ? "devruns.workView.question.debug" : "devruns.workView.question.coding"));
   if (approvals === 1) lines.push(i18n.t("devruns.workView.approvalOne"));
   else if (approvals > 1) lines.push(i18n.t("devruns.workView.approvals", { count: approvals }));
-  if (!lines.length && c["stalled"] === true) lines.push(i18n.t("devruns.workView.stalled"));
+  if (!lines.length && c["stalled"] === true) {
+    lines.push(i18n.t(c["stalled_reason"] === "update_required" ? "tammaAi.guide.updateRequiredWaiting" : "devruns.workView.stalled"));
+  }
   if (!lines.length && status.waiting_on === "coding") {
     const step = codingStepLabel(str(c, "kind") ?? "coding", str(c, "step")) ?? i18n.t(debug ? "devruns.work.debugPlain" : "devruns.work.codingPlain");
     lines.push(i18n.t(debug ? "devruns.workView.debug" : "devruns.workView.coding", { step }));
   }
   return lines;
+}
+
+/** Settles any active `run.update_required_waiting` note for `runId` once the run moves on or cancels. */
+function settleUpdateWaitingNotice(state: DaemonState, projectId: string | null, runId: string | null, cancelled: boolean): void {
+  if (!projectId || !runId) return;
+  const rows = state.threads[projectId];
+  if (!rows) return;
+  let changed = false;
+  const next = rows.map((row) => {
+    if (row.kind !== "message" || row.updateWaitingRunId !== runId) return row;
+    changed = true;
+    const copy = { ...row };
+    delete copy.updateRequired;
+    delete copy.updateWaitingRunId;
+    if (cancelled) copy.text = i18n.t("tammaAi.guide.updateRequiredCancelled");
+    return copy;
+  });
+  if (changed) state.threads[projectId] = next;
 }
 
 /**
@@ -833,8 +855,8 @@ function followCodingRun(state: DaemonState, ev: StoredEvent, p: Payload): void 
       }
       break;
     case "DEVRUN.RUN.STALLED":
-      // A call failed and nothing runs it: stopped until the run is resumed.
-      run.codingStalled = current;
+      // A call failed and nothing runs it: stopped until the run is resumed, or waiting for an app update.
+      run.codingStalled = str(p, "reasonCode") === "update_required" ? { ...current, updateRequired: true } : current;
       delete run.codingWait;
       delete run.codingAsks;
       break;
@@ -1631,11 +1653,24 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "REQUIREMENTS.RUN.ESCALATED":
     case "REQUIREMENTS.RUN.HALTED":
     case "REQUIREMENTS.RUN.CANCELLED":
+    case "REQUIREMENTS.RUN.STALLED":
     case "REQUIREMENTS.ROUTE.ASKED":
     case "REQUIREMENTS.ROUTE.RESOLVED": {
       // Events carry ids, stages and counts only: the run itself is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "requirements.refresh", projectId });
+      if (ev.type === "REQUIREMENTS.RUN.CANCELLED") {
+        settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), true);
+      } else if (
+        ev.type === "REQUIREMENTS.RUN.STEPPED" ||
+        ev.type === "REQUIREMENTS.RUN.WAITING" ||
+        ev.type === "REQUIREMENTS.RUN.ANSWERED" ||
+        ev.type === "REQUIREMENTS.RUN.COMPLETED" ||
+        ev.type === "REQUIREMENTS.RUN.ESCALATED" ||
+        ev.type === "REQUIREMENTS.RUN.HALTED"
+      ) {
+        settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), false);
+      }
       return;
     }
     case "DEVRUN.RUN.STARTED":
@@ -1652,6 +1687,19 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "devruns.refresh", projectId });
+      if (ev.type === "DEVRUN.RUN.CANCELLED") {
+        settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), true);
+      } else if (
+        ev.type === "DEVRUN.RUN.STEPPED" ||
+        ev.type === "DEVRUN.RUN.WAITING" ||
+        ev.type === "DEVRUN.RUN.ANSWERED" ||
+        ev.type === "DEVRUN.RUN.RETRIED" ||
+        ev.type === "DEVRUN.RUN.COMPLETED" ||
+        ev.type === "DEVRUN.RUN.ESCALATED" ||
+        ev.type === "DEVRUN.RUN.HALTED"
+      ) {
+        settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), false);
+      }
       followCodingRun(state, ev, p);
       return;
     }
@@ -1749,8 +1797,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           notice === "flows.held_failed")
           ? i18n.t(notice)
           : null;
-      const updateNotice = orc && notice === "run.update_required" ? i18n.t("tammaAi.guide.updateRequired") : null;
-      const updateRequired = orc && (notice === "run.update_required" || notice === "flows.unusable");
+      const updateNotice =
+        orc && notice === "run.update_required"
+          ? i18n.t("tammaAi.guide.updateRequired")
+          : orc && notice === "run.update_required_waiting"
+            ? i18n.t("tammaAi.guide.updateRequiredWaiting")
+            : null;
+      const updateRequired =
+        orc && (notice === "run.update_required" || notice === "run.update_required_waiting" || notice === "flows.unusable");
+      const updateWaitingRunId = orc && notice === "run.update_required_waiting" ? str(p, "runId") : null;
       const asks = orc && p["asks"] === true;
       const askOptions = asks ? parseAskOptions(p["options"]) : [];
       const askQuestions = asks ? parseAskQuestions(p["questions"]) : [];
@@ -1784,6 +1839,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
         ...(updateRequired ? { updateRequired: true } : {}),
+        ...(updateWaitingRunId ? { updateWaitingRunId } : {}),
         text: health ?? flows ?? prompts ?? updateNotice ?? text ?? "",
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         at: timestamp,
@@ -2657,7 +2713,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "person") {
         run.codingAsks = codingRun;
       } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "stalled") {
-        run.codingStalled = codingRun;
+        run.codingStalled =
+          coding && str(coding, "stalled_reason") === "update_required" ? { ...codingRun, updateRequired: true } : codingRun;
       }
       if (stageId) {
         run.currentStageId = stageId;

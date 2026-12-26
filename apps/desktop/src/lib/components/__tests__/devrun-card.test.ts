@@ -576,4 +576,139 @@ describe("DevRunCard", () => {
       "self_review",
     ]);
   });
+
+  it("shows waiting text, Update Tamma, and Continue when refused mid-run (EN and AR)", async () => {
+    const { ui } = await import("../../stores/ui.svelte");
+    const { updates } = await import("../../stores/updates.svelte");
+    const settingsSpy = vi.spyOn(ui, "showSettings").mockImplementation(() => {});
+    const checkSpy = vi.spyOn(updates, "check").mockResolvedValue();
+
+    const waitingRun = {
+      run_id: "cod-upd-1",
+      kind: "coding",
+      engine: "brain",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      work_workflow_id: "wf-cod-1",
+      status: "active",
+      stage: "design",
+      round: 0,
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+      summary: {},
+    };
+    const sent = serve(() => ({ ...waitingRun, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+
+    render(DevRunCard, { props: { run: normalizeRun(waitingRun)! } });
+    const status = screen.getByTestId("devrun-status");
+    expect(status).toHaveTextContent("Writing test-first — waiting for update");
+    expect(status.textContent?.toLowerCase()).not.toMatch(/failed|stopped|finished/);
+    const box = screen.getByTestId("devrun-update-required");
+    expect(box).toHaveTextContent("Update Tamma to continue. This run is kept and goes on where it stopped.");
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+    const btn = screen.getByTestId("devrun-update-button");
+    expect(btn).toHaveTextContent("Update Tamma");
+    await userEvent.click(btn);
+    expect(settingsSpy).toHaveBeenCalledWith("updates");
+    expect(checkSpy).toHaveBeenCalled();
+
+    await userEvent.click(screen.getByTestId("devrun-continue-button"));
+    expect(sent).toContainEqual({ op: "workflow_resume", workflow_id: "wf-cod-1", wait: false });
+
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    try {
+      render(DevRunCard, { props: { run: normalizeRun(waitingRun)! } });
+      expect(screen.getByTestId("devrun-update-required")).toHaveTextContent(ar["tammaAi.guide.updateRequiredWaiting"]);
+      expect(screen.getByTestId("devrun-update-button")).toHaveTextContent(ar["tammaAi.guide.updateButton"]);
+    } finally {
+      i18n.setExperimental([]);
+      i18n.setLocale("en");
+    }
+  });
+
+  it("shows not-available guidance and Continue on WORKFLOW.NOT_AVAILABLE", async () => {
+    const unavailable = {
+      run_id: "cod-unavail-1",
+      kind: "coding",
+      engine: "brain",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      work_workflow_id: "wf-cod-2",
+      status: "active",
+      stage: "design",
+      round: 0,
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.notAvailable"],
+      last_error_code: "WORKFLOW.NOT_AVAILABLE",
+      summary: {},
+    };
+    const sent = serve(() => ({ ...unavailable, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(unavailable)! } });
+    expect(screen.getByTestId("devrun-not-available")).toHaveTextContent(en["tammaAi.guide.notAvailable"]);
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+    await userEvent.click(screen.getByTestId("devrun-continue-button"));
+    expect(sent).toContainEqual({ op: "workflow_resume", workflow_id: "wf-cod-2", wait: false });
+  });
+
+  it("passes run_id on Continue when a devrun has no parent work run", async () => {
+    const standalone = {
+      run_id: "cod-standalone",
+      kind: "coding",
+      engine: "brain",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      work_workflow_id: null,
+      status: "active",
+      stage: "design",
+      round: 0,
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+      summary: {},
+    };
+    const sent = serve(() => ({ ...standalone, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(standalone)! } });
+    await userEvent.click(screen.getByTestId("devrun-continue-button"));
+    expect(sent).toContainEqual({
+      op: "devruns_resume",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      run_id: "cod-standalone",
+    });
+  });
+
+  it("shows no update or retrying text on a cancelled devrun that kept last_error", () => {
+    const cancelled = {
+      run_id: "cod-cancel",
+      kind: "coding",
+      engine: "brain",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      work_workflow_id: null,
+      status: "cancelled",
+      stage: "design",
+      round: 0,
+      waiting_for: "none",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+      summary: {},
+    };
+    serve(() => ({ ...cancelled, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(cancelled)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.cancelled"]);
+    expect(screen.queryByTestId("devrun-update-required")).toBeNull();
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+    expect(screen.getByTestId("devrun-card").textContent).not.toContain(en["tammaAi.guide.updateRequiredWaiting"]);
+  });
 });

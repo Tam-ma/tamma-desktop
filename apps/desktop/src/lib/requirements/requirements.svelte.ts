@@ -64,6 +64,7 @@ export interface RequirementsRun {
   title: string | null;
   origin: string;
   lastError: string | null;
+  lastErrorCode: string | null;
   /** Chat messages held for the person to route; an ended run stays listed while any remain. */
   heldCount: number;
   startedAtMs: number;
@@ -161,6 +162,7 @@ export function normalizeRun(v: unknown): RequirementsRun | null {
   const stage = s(o["stage"]);
   const title = sOrNull(o["title"]);
   const work = sOrNull(o["work_workflow_id"]);
+  const errorCode = sOrNull(o["last_error_code"]);
   return {
     runId,
     projectId,
@@ -175,6 +177,7 @@ export function normalizeRun(v: unknown): RequirementsRun | null {
     title: title ? title.slice(0, 200) : null,
     origin: s(o["origin"], "chat"),
     lastError: sOrNull(o["last_error"]),
+    lastErrorCode: errorCode && ID_RE.test(errorCode) ? errorCode : null,
     heldCount: n(o["held_count"]),
     startedAtMs: n(o["started_at_ms"]),
     updatedAtMs: n(o["updated_at_ms"]),
@@ -428,6 +431,23 @@ class RequirementsStore {
       this.details = { ...this.details, [runId]: { ...detail, heldMessages, heldCount: heldMessages.length } };
     }
     this.runs = this.runs.map((r) => (r.runId === runId ? { ...r, heldCount: Math.max(0, r.heldCount - 1) } : r));
+  }
+
+  /** Explicitly retries a waiting requirements run (never resets a server run). */
+  async continueRun(run: RequirementsRun): Promise<boolean> {
+    try {
+      const op: DaemonOp = run.workWorkflowId
+        ? { op: "workflow_resume", workflow_id: run.workWorkflowId, wait: false }
+        : { op: "requirements_resume", project_id: run.projectId, thread_id: run.threadId, run_id: run.runId };
+      await this.call(op);
+      this.error = null;
+      await this.refresh();
+      return true;
+    } catch (e) {
+      this.error = refusal(e);
+      await this.refresh();
+      return false;
+    }
   }
 
   /** Ends the run and its work, cleanly. */

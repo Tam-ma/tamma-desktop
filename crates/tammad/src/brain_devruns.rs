@@ -393,6 +393,9 @@ fn advance(r: NextStepResponse) -> DevAdvance {
 /// The protocol cannot fetch the current directive again, so resending would fail forever:
 /// the run halts and the person sees why.
 fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
+    if e.is_update_required() {
+        return Err(remote_error(e));
+    }
     let (code, message) = match e.code() {
         Some(ErrorCode::UnknownInstance) => (
             "unknown_instance",
@@ -423,6 +426,9 @@ fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
 /// A gateway that cannot cancel a child yet answers `not_a_root`: the child is left to expire
 /// there, as before, and the cancel counts as done (no retry, nothing shown to the person).
 fn cancel_refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
+    if e.is_update_required() {
+        return Err(remote_error(e));
+    }
     let (code, message) = match e.code() {
         Some(ErrorCode::InstanceFinished) => {
             ("cancelled", "The run had already finished on Tamma AI.")
@@ -678,6 +684,39 @@ mod tests {
             assert!(refused("tok", api(code)).is_err());
         }
         assert!(refused("tok", BrainClientError::Transport("down".into())).is_err());
+        // Refused in the middle of a run: "update" only when the app version is the reason.
+        let refusal = |status, code| {
+            refused(
+                "tok",
+                BrainClientError::Api {
+                    status,
+                    code: Some(code),
+                    message: "raw server detail".into(),
+                    retry_after_ms: None,
+                },
+            )
+        };
+        for code in [
+            ErrorCode::ProtocolUpdateRequired,
+            ErrorCode::WorkflowVersionRetired,
+            ErrorCode::UnknownInstance,
+            ErrorCode::InvalidRunToken,
+        ] {
+            let e = refusal(426, code).unwrap_err();
+            assert!(tamma_workflows::inputs::is_update_required_code(
+                e.stable_code()
+            ));
+        }
+        let e422 = refusal(422, ErrorCode::ClientUpdateRequired).unwrap_err();
+        assert!(tamma_workflows::inputs::is_update_required_code(
+            e422.stable_code()
+        ));
+        let halt = refusal(401, ErrorCode::InvalidRunToken).unwrap().decision;
+        assert!(
+            matches!(&halt, DevDecision::Halt { code, message }
+                if code == "run_token_rejected" && message.ends_with("Start the run again.")),
+            "{halt:?}"
+        );
     }
 
     #[test]

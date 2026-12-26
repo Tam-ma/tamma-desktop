@@ -432,6 +432,9 @@ pub struct WorkflowState {
     /// stop was asked. A child row that is not here after a restart is an orphan (its parent
     /// on Tamma AI was interrupted) and `devruns.resume` ends it.
     pub(crate) live_children: Mutex<HashMap<String, bool>>,
+    /// Active runs waiting for an app update that this process already tried once on resume
+    /// (`requirements_resume` / `devruns_resume`); explicit Continue always retries.
+    pub(crate) update_wait_tried: Mutex<std::collections::HashSet<String>>,
     /// Test harnesses only (`test-fixtures`): a caller's test command counts as the person's
     /// own on an engine with no test command card. Never set in the daemon or Desktop.
     caller_test_command_confirmed: std::sync::atomic::AtomicBool,
@@ -611,6 +614,7 @@ impl Workflows {
             review_asks: Mutex::new(HashMap::new()),
             checkout_cleanups: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
+            update_wait_tried: Mutex::new(std::collections::HashSet::new()),
             caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-fixtures")]
             blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
@@ -1675,7 +1679,16 @@ impl Workflows {
                 }
                 Err(e) => tracing::warn!(error = %e, "listing runs to continue failed"),
             }
+            // In the background where there is one, each on its own: a drive can last as long as
+            // its run (a Tamma AI run is watched until it ends), and the other runs and
+            // everything that waits for the recovery (schedules, watchers) must not wait for it.
+            let background = self.has_kicker();
             for wf in self.running_workflows()? {
+                if background {
+                    self.kick(&wf);
+                    resumed.push(serde_json::json!({"workflow_id": wf, "status": "started"}));
+                    continue;
+                }
                 match self.drive(&wf) {
                     Ok(status) => {
                         resumed.push(serde_json::json!({"workflow_id": wf, "status": status}))

@@ -269,6 +269,8 @@ export interface MessageItem {
   repairNotice?: boolean;
   /** True when the notice tells the person Tamma needs an update (shows Update button). */
   updateRequired?: boolean;
+  /** Run id of an active `run.update_required_waiting` notice (settled when the run moves on or cancels). */
+  updateWaitingRunId?: string;
   id: string;
   role: "user" | "orc" | "system";
   author: string;
@@ -589,7 +591,7 @@ export interface WorkflowRunState {
   /** Its coding (or debug) run asks you something: the run waits on you until you answer. */
   codingAsks?: { kind: string; step: string | null };
   /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
-  codingStalled?: { kind: string; step: string | null };
+  codingStalled?: { kind: string; step: string | null; updateRequired?: true };
   /** Its question (a stopped run's card) is held for the Orchestrator: not yours yet, it works. */
   heldForOrchestrator?: boolean;
   updatedAt: number;

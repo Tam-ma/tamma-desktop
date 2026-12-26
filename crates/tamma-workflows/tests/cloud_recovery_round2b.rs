@@ -589,3 +589,124 @@ fn a_cloud_planner_without_presence_support_preserves_the_owned_triage_marker() 
         );
     }
 }
+
+/// Tamma AI across a restart: every run is left when the daemon stops. Afterwards the first
+/// work waits for the person until the test lets it end, and any other work ends at once.
+#[derive(Default)]
+struct OneWaits {
+    restarted: std::sync::atomic::AtomicBool,
+    answered: std::sync::atomic::AtomicBool,
+    started: Mutex<Vec<String>>,
+}
+
+impl CloudPlanner for OneWaits {
+    fn enabled(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn validate_request(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn start(&self, row: &WorkflowRow, _: &str) -> Result<String> {
+        self.started.lock().unwrap().push(row.workflow_id.clone());
+        Ok(format!("server-run-of-{}", row.workflow_id))
+    }
+    fn status(&self, run: &str) -> Result<String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.restarted.load(SeqCst) {
+            return Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                tamma_workflows::ports::DAEMON_STOPPING,
+                "Tamma is stopping.",
+            ));
+        }
+        let waits = run.ends_with(&self.started.lock().unwrap()[0]);
+        Ok(if waits && !self.answered.load(SeqCst) {
+            "awaiting_human"
+        } else {
+            "completed"
+        }
+        .into())
+    }
+    fn cancel(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn after_a_restart_a_run_that_waits_for_the_person_holds_up_nothing_else() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::{Duration, Instant};
+    let (h, repo) = common::Harness::new().with_git();
+    let cloud = Arc::new(OneWaits::default());
+    let wf = h.open();
+    wf.set_cloud_planner(cloud.clone());
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    for brief in ["Add the invoice export.", "Show the invoice total."] {
+        wf.workflow_start(
+            json!({"definition_id":"tamma-ai.issue-to-pr","repo_path":repo,
+                "project_id":"shop","brief":brief,"test_command":["cargo","test"]}),
+            "local:test",
+        )
+        .unwrap_err();
+    }
+    wf.schedule_create(
+        json!({"schedule_id":"due","definition_id":"adl.triage",
+            "trigger":{"kind":"cron","expr":"*/5 * * * *"}}),
+        "local:test",
+    )
+    .unwrap();
+    drop(wf);
+    let ids: Vec<String> = cloud.started.lock().unwrap().clone();
+    let [waiting, other] = ids.as_slice() else {
+        panic!("{ids:?}")
+    };
+
+    h.clock.advance(6 * 60_000);
+    cloud.restarted.store(true, SeqCst);
+    let wf = Arc::new(h.open());
+    wf.set_cloud_planner(cloud.clone());
+    let drives: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::default();
+    let (weak, kept) = (Arc::downgrade(&wf), drives.clone());
+    wf.set_kicker(Arc::new(move |id: String| {
+        let weak = weak.clone();
+        let drive = std::thread::spawn(move || {
+            if let Some(wf) = weak.upgrade() {
+                let _ = wf.drive(&id);
+            }
+        });
+        kept.lock().unwrap().push(drive);
+    }));
+    // As the daemon does: the ticks start once the recovery is done.
+    let recovering = wf.clone();
+    let recovery = std::thread::spawn(move || {
+        recovering.recover().unwrap();
+        recovering.schedule_tick().unwrap()
+    });
+    let done = |id: &str| common::status(&wf, id)["stages"][0]["state"] == "done";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(recovery.is_finished() && done(other)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (recovered, other_done) = (recovery.is_finished(), done(other));
+    let waits = common::status(&wf, waiting);
+    // Whatever was found, the waiting run may end now, so no thread is left behind.
+    cloud.answered.store(true, SeqCst);
+    let ticked = recovery.join().unwrap();
+    loop {
+        let next = std::mem::take(&mut *drives.lock().unwrap());
+        if next.is_empty() {
+            break;
+        }
+        for drive in next {
+            drive.join().unwrap();
+        }
+    }
+    assert!(recovered, "the recovery waited for the person's answer");
+    assert!(other_done, "the other run went on");
+    assert_eq!(waits["status"], "running", "{waits}");
+    assert_ne!(waits["stages"][0]["state"], "done", "{waits}");
+    assert_eq!(ticked["fired"].as_array().unwrap().len(), 1, "{ticked}");
+    assert!(done(waiting), "it goes on once answered");
+    assert_eq!(cloud.started.lock().unwrap().len(), 2, "no second start");
+}

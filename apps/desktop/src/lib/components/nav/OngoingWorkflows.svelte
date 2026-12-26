@@ -4,6 +4,7 @@
   it has run. A row opens the thread where the run is waiting. Hidden when nothing is ongoing.
 -->
 <script lang="ts">
+  import { guidanceFor } from "../../brain/tamma-ai";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import { requirements, type RequirementsRun } from "../../requirements/requirements.svelte";
@@ -36,13 +37,18 @@
   }
 
   function requirementsRow(run: RequirementsRun): Row {
+    const needsUpdate = guidanceFor(run.lastErrorCode) === "updateRequired";
     return {
       runId: run.runId,
       projectId: run.projectId,
       name: i18n.t("requirements.name"),
       title: run.title,
-      stage: run.waitingForYou ? i18n.t("requirements.waitingForYou") : i18n.t(`requirements.stage.${run.stage}` as MessageKey),
-      waitingForYou: run.waitingForYou,
+      stage: needsUpdate
+        ? i18n.t("devruns.work.updateRequired")
+        : run.waitingForYou
+          ? i18n.t("requirements.waitingForYou")
+          : i18n.t(`requirements.stage.${run.stage}` as MessageKey),
+      waitingForYou: run.waitingForYou || needsUpdate,
       startedAtMs: run.startedAtMs,
       icon: "tasks",
       open: () => {
@@ -53,13 +59,18 @@
   }
 
   function devRow(run: DevRun): Row {
+    const needsUpdate = guidanceFor(run.lastErrorCode) === "updateRequired";
     return {
       runId: run.runId,
       projectId: run.projectId,
       name: i18n.t(run.kind === "debug" ? "devruns.name.debug" : "devruns.name.coding"),
       title: run.title,
-      stage: run.waitingForYou ? i18n.t("requirements.waitingForYou") : i18n.t(`devruns.stage.${run.kind}.${run.stage}` as MessageKey),
-      waitingForYou: run.waitingForYou,
+      stage: needsUpdate
+        ? i18n.t("devruns.work.updateRequired")
+        : run.waitingForYou
+          ? i18n.t("requirements.waitingForYou")
+          : i18n.t(`devruns.stage.${run.kind}.${run.stage}` as MessageKey),
+      waitingForYou: run.waitingForYou || needsUpdate,
       startedAtMs: run.startedAtMs,
       icon: run.kind === "debug" ? "target" : "code",
       open: () => {

@@ -479,6 +479,24 @@ describe("Overview review fixes (D15-26 round 2)", () => {
     expect(model.subway.stations[model.subway.currentIndex]!.status).toBe("blocked");
   });
 
+  it("a coding run waiting for an app update shows waiting_on_person (live, not blocked) with the waiting copy", () => {
+    project();
+    daemon.state.workflowRuns = {
+      "wf-u": {
+        workflowId: "wf-u", projectId: "p1", definitionId: "adl.feature", issueId: "U-1", source: "local",
+        status: "waiting", currentStageId: "implement",
+        codingStalled: { kind: "coding", step: "design", updateRequired: true },
+        stages: { implement: { stageId: "implement", title: "Implement", status: "waiting" } },
+        updatedAt: Date.now(),
+      },
+    } as unknown as typeof daemon.state.workflowRuns;
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const runNode = model.tree!.children.flatMap((e) => e.children).find((n) => n.id === "run:wf-u")!;
+    expect(runNode.status).toBe("waiting_on_person");
+    expect(runNode.reason).toBe("Update Tamma to continue. This run is kept and goes on where it stopped.");
+    expect(model.subway.stations[model.subway.currentIndex]!.status).toBe("waiting_on_person");
+  });
+
   it("a run waiting for the flow store is Tamma's wait, said in words, never its code or \"switched off\" for a switch it can't read", () => {
     project();
     for (const [waitingForFlow, reason, says] of [

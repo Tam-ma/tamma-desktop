@@ -306,6 +306,17 @@ struct ListParams {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeParams {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
 /// What Tamma saw of the tests when it last ran them: passed, failed, could not run, or did
 /// not run (no test command). Never more than it saw.
 fn test_results_sentence(facts: &Facts) -> &'static str {
@@ -1210,6 +1221,26 @@ fn narrates_to_project(row: &DevRunRow) -> bool {
 /// A Tamma message in the project's thread. Returns its recorded `message_id` when the run
 /// narrates into the project's chat stream.
 fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<Option<String>> {
+    thread_note_kind(tx, row, "devrun", text, now)
+}
+
+fn update_waiting_note(tx: &Connection, row: &DevRunRow, now: &str) -> Result<Option<String>> {
+    thread_note_kind(
+        tx,
+        row,
+        "run.update_required_waiting",
+        crate::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+        now,
+    )
+}
+
+fn thread_note_kind(
+    tx: &Connection,
+    row: &DevRunRow,
+    kind: &str,
+    text: &str,
+    now: &str,
+) -> Result<Option<String>> {
     if !narrates_to_project(row) {
         return Ok(None);
     }
@@ -1219,7 +1250,7 @@ fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Resul
             channel: "chat",
             direction: "outbound",
             project_id: &row.project_id,
-            kind: "devrun",
+            kind,
             body: json!({"text": text, "run_id": row.run_id, "run_kind": row.kind}),
             correlation_id: None,
             causation_id: None,
@@ -1229,11 +1260,17 @@ fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Resul
     ev(
         "ORC.MESSAGE.APPENDED",
         json!({"projectId": row.project_id, "text": text, "author": "orc", "messageId": id,
-            "kind": "devrun", "runId": row.run_id}),
+            "kind": kind, "runId": row.run_id}),
     )
     .tag("projectId", &row.project_id)
     .emit(tx)?;
     Ok(Some(id))
+}
+
+/// Whether the server already accepted this run (with a remote run id or token).
+fn has_server_run(row: &DevRunRow) -> bool {
+    row.remote_run_id.as_deref().is_some_and(|s| !s.is_empty())
+        || row.bookmark_token.as_deref().is_some_and(|s| !s.is_empty())
 }
 
 fn wire_context(conn: &Connection, row: &DevRunRow) -> Result<RunContext> {
@@ -2106,6 +2143,10 @@ impl Workflows {
                 }
                 Ok(advance) => self.devrun_apply(run_id, advance)?,
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
+                    if has_server_run(&row) || row.parent_run_id.is_some() {
+                        self.devrun_error(&row, &e)?;
+                        return Ok(row.status);
+                    }
                     self.devrun_apply(
                         run_id,
                         DevAdvance {
@@ -2121,6 +2162,16 @@ impl Workflows {
                     return Ok(status::HALTED.into());
                 }
                 Err(e) if crate::inputs::is_update_required_code(e.stable_code()) => {
+                    if has_server_run(&row) || row.parent_run_id.is_some() {
+                        let wait = WorkflowError::coded(
+                            tamma_core::ErrorCode::InvalidRequest,
+                            e.stable_code()
+                                .unwrap_or(crate::inputs::CLIENT_UPDATE_REQUIRED),
+                            crate::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+                        );
+                        self.devrun_error(&row, &wait)?;
+                        return Ok(row.status);
+                    }
                     self.devrun_apply(
                         run_id,
                         DevAdvance {
@@ -2146,28 +2197,43 @@ impl Workflows {
     fn devrun_error(&self, row: &DevRunRow, e: &WorkflowError) -> Result<()> {
         let code = e.stable_code().map(str::to_owned);
         let is_deps_pending = code.as_deref() == Some("IMPLEMENT.DEPS.PENDING");
+        let is_update_wait = crate::inputs::is_update_required_code(code.as_deref());
         let filtered_data = allowlisted_error_data(code.as_deref(), e.data.as_ref());
         tracing::warn!(run_id = %row.run_id, code = code.as_deref().unwrap_or("unknown"), "devrun call failed");
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
+        let now_ts = self.now();
         self.tx(|tx| {
-            // Said once, when the run first stops on a failed call (or when transitioning to
-            // `IMPLEMENT.DEPS.PENDING`). The error's message stays in the store; closed code and
-            // allowlisted structured approval details are filtered BEFORE persistence and preserved
-            // on both the devrun status and `DEVRUN.RUN.STALLED`.
+            // Said once, when the run first stops on a failed call (or when transitioning into/out
+            // of waiting for an app update or `IMPLEMENT.DEPS.PENDING`). The waiting-for-update
+            // chat note is remembered in `facts.update_wait_noted` until the next successful
+            // advance so an intervening network error cannot cause a duplicate note.
             let was_stalled = store::load(tx, &row.run_id)?.last_error.is_some();
             let mut local = store::data(tx, &row.run_id)?;
+            let was_update_wait =
+                crate::inputs::is_update_required_code(local.facts.last_error_code.as_deref());
+            let already_noted = local.facts.update_wait_noted;
             let code_changed = local.facts.last_error_code != code;
             local.facts.last_error_code = code.clone();
             local.facts.last_error_data = filtered_data.clone();
+            if is_update_wait {
+                local.facts.update_wait_noted = true;
+            }
             store::save_facts(tx, &row.run_id, &local.facts)?;
             tx.execute(
                 "UPDATE dev_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, message, now_ms],
             )?;
-            if !was_stalled || (is_deps_pending && code_changed) {
+            let emit_stalled =
+                !was_stalled || is_update_wait != was_update_wait || (is_deps_pending && code_changed);
+            if emit_stalled {
                 let now = store::load(tx, &row.run_id)?;
-                let mut payload = if is_deps_pending {
+                let mut payload = if is_update_wait {
+                    json!({
+                        "reasonCode": crate::engine::STALLED_UPDATE_REQUIRED,
+                        "errorCode": code.as_deref().unwrap_or(crate::inputs::CLIENT_UPDATE_REQUIRED),
+                    })
+                } else if is_deps_pending {
                     json!({
                         "reasonCode": crate::engine::CODING_STALLED_DEPS_PENDING,
                         "errorCode": "IMPLEMENT.DEPS.PENDING",
@@ -2188,9 +2254,19 @@ impl Workflows {
                     }
                 }
                 devrun_event(tx, "DEVRUN.RUN.STALLED", &now, payload)?;
+                if is_update_wait && !already_noted {
+                    update_waiting_note(tx, &now, &now_ts)?;
+                }
+                if is_update_wait != was_update_wait {
+                    self.sync_work_sub_thread(tx, &now)?;
+                }
             }
             Ok(())
-        })
+        })?;
+        if is_update_wait {
+            lock(&self.update_wait_tried).insert(row.run_id.clone());
+        }
+        Ok(())
     }
 
     /// A coding run waiting with `needs_debug`: Desktop starts one debug run for the wait, and
@@ -8597,6 +8673,7 @@ impl Workflows {
             let recovered = row.last_error.take().is_some();
             data.facts.last_error_code = None;
             data.facts.last_error_data = None;
+            data.facts.update_wait_noted = false;
             // The step this advance answers: its working time is now in the token.
             data.facts.work_ms = data.facts.work_ms.saturating_add(data.facts.pending_work_ms);
             data.facts.pending_work_ms = 0;
@@ -9092,6 +9169,9 @@ impl Workflows {
             }
             Ok((after, row.phase == phase::DONE, retry_delay_ms))
         })?;
+        if applied {
+            lock(&self.update_wait_tried).remove(run_id);
+        }
         if is_done {
             self.remove_run_temp_dir(run_id);
         }
@@ -9100,6 +9180,21 @@ impl Workflows {
             self.kick_after(run_id, delay_ms);
         }
         Ok(applied)
+    }
+
+    pub(crate) fn cancel_halted_devrun_remote(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        engine: &str,
+        token: &str,
+    ) {
+        self.devrun_after(After::CancelRemote(
+            run_id.to_owned(),
+            kind,
+            engine.to_owned(),
+            token.to_owned(),
+        ));
     }
 
     fn devrun_after(&self, after: After) {
@@ -9822,7 +9917,7 @@ impl Workflows {
             let remote = row
                 .bookmark_token
                 .clone()
-                .filter(|_| row.engine != "local")
+                .filter(|t| !t.is_empty() && row.engine != "local")
                 .map(|t| {
                     After::CancelRemote(row.run_id.clone(), kind_of(&row), row.engine.clone(), t)
                 });
@@ -9868,6 +9963,7 @@ impl Workflows {
         // cancelled then, not still active. Prompts that come in between drive nothing: a pass
         // of a run no longer active does nothing.
         self.forget_prompt_wait(run_id);
+        lock(&self.update_wait_tried).remove(run_id);
         // A heavy step of this run waiting at the load gate leaves the queue now.
         self.wake_load_gate();
         // Stop both the run's model turn AND any in-flight local test / base-verification command.
@@ -9920,7 +10016,7 @@ impl Workflows {
     /// `devruns.resume`: at startup and when a thread opens. Replays any call in flight and
     /// keeps every run at the step it was at: nothing restarts a run.
     pub fn devruns_resume(&self, raw: Value) -> Result<Value> {
-        let p: ListParams = parse(raw)?;
+        let p: ResumeParams = parse(raw)?;
         for r in self.read(store::cancel_pending)? {
             if let Some(token) = r.bookmark_token.clone() {
                 let kind = kind_of(&r);
@@ -9985,6 +10081,9 @@ impl Workflows {
                 tracing::warn!(workflow_id = %work, error = %e, "sub-thread resync on resume failed");
             }
         }
+        if let Some(run_id) = p.run_id.as_deref() {
+            lock(&self.update_wait_tried).remove(run_id);
+        }
         // Hand-offs first: a coding run's hand-off answer reads its debug run.
         let (children, roots): (Vec<&DevRunRow>, Vec<&DevRunRow>) =
             open.iter().partition(|r| r.parent_run_id.is_some());
@@ -9997,6 +10096,11 @@ impl Workflows {
             let waiting_person =
                 now.phase == phase::HUMAN && now.waiting_for == "human" && now.engine != "local";
             if now.status == status::ACTIVE && !waiting_person {
+                if self.read(|c| store::is_update_waiting(c, &now))?
+                    && !lock(&self.update_wait_tried).insert(row.run_id.clone())
+                {
+                    continue;
+                }
                 self.kick_devrun(&row.run_id);
             }
         }
@@ -10081,7 +10185,7 @@ impl Workflows {
         for a in &active {
             let stale = self.read(|c| store::by_remote(c, kind.as_str(), &a.remote_run_id))?;
             if let Some(r) = stale.filter(|r| r.status != status::ACTIVE) {
-                if let Some(token) = r.bookmark_token.clone() {
+                if let Some(token) = r.bookmark_token.clone().filter(|t| !t.is_empty()) {
                     self.devrun_after(After::CancelRemote(r.run_id, kind, r.engine, token));
                 }
             }

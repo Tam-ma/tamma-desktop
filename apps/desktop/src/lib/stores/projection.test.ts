@@ -679,6 +679,126 @@ describe("live projection", () => {
     expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
     expect(project().status).toBe("running");
     expect(fx).toContainEqual({ type: "devruns.refresh", projectId: "shop" });
+
+    // A mid-run update refusal shows waiting-for-update copy and keeps the Update Tamma button on the thread note.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "update_required", errorCode: "PROTOCOL.UPDATE_REQUIRED" });
+    expect(run().codingStalled).toEqual({ kind: "coding", step: "green", updateRequired: true });
+    expect(runChipText(run(), 0)).toBe("Waiting for update");
+    expect(
+      codingStatusLines({
+        waiting_on: "stalled",
+        coding: { kind: "coding", step: "green", running: false, stalled: true, stalled_reason: "update_required" },
+      }),
+    ).toEqual([en["tammaAi.guide.updateRequiredWaiting"]]);
+
+    // When another error replaces the update wait, the live chip changes to match the card.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "call_failed" });
+    expect(run().codingStalled).toEqual({ kind: "coding", step: "green" });
+    expect(runChipText(run(), 0)).toBe("Coding paused · resume to try again");
+
+    // Returning to update_required switches the chip back.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "update_required", errorCode: "PROTOCOL.UPDATE_REQUIRED" });
+    expect(runChipText(run(), 0)).toBe("Waiting for update");
+
+    fx.length = 0;
+    applyStoredEvents(s, [ev("REQUIREMENTS.RUN.STALLED", { projectId: "shop", runId: "req-1", reasonCode: "update_required" })], false, fx);
+    expect(fx).toContainEqual({ type: "requirements.refresh", projectId: "shop" });
+
+    applyStoredEvents(
+      s,
+      [ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.update_required_waiting", runId: "cod-1", text: "ignored" })],
+      false,
+      fx,
+    );
+    const note = s.threads["shop"]!.at(-1);
+    expect(note).toMatchObject({
+      kind: "message",
+      role: "orc",
+      updateRequired: true,
+      updateWaitingRunId: "cod-1",
+      text: en["tammaAi.guide.updateRequiredWaiting"],
+    });
+
+    // After a cancel, the note "This run is kept" no longer looks current and drops the Update button.
+    dev("DEVRUN.RUN.CANCELLED", { stage: "green", code: "cancelled" });
+    const settled = s.threads["shop"]!.at(-1);
+    expect(settled).toMatchObject({
+      kind: "message",
+      role: "orc",
+      text: en["tammaAi.guide.updateRequiredCancelled"],
+    });
+    expect(settled?.kind === "message" ? settled.updateRequired : undefined).toBeUndefined();
+
+    // The same cancel settling applies to requirements runs.
+    applyStoredEvents(
+      s,
+      [ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.update_required_waiting", runId: "req-1", text: "ignored" })],
+      false,
+      fx,
+    );
+    applyStoredEvents(
+      s,
+      [ev("REQUIREMENTS.RUN.CANCELLED", { projectId: "shop", runId: "req-1", code: "cancelled" })],
+      false,
+      fx,
+    );
+    const reqSettled = s.threads["shop"]!.at(-1);
+    expect(reqSettled).toMatchObject({
+      kind: "message",
+      role: "orc",
+      text: en["tammaAi.guide.updateRequiredCancelled"],
+    });
+    expect(reqSettled?.kind === "message" ? reqSettled.updateRequired : undefined).toBeUndefined();
+  });
+
+  it("clears the update-waiting note when a refused run moves into a wait or retry", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const appendWaitingNote = (runId: string) =>
+      applyStoredEvents(
+        s,
+        [ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.update_required_waiting", runId, text: "ignored" })],
+        false,
+        fx,
+      );
+
+    // Requirements run refused mid-run, then after the update the server asks a question.
+    appendWaitingNote("req-q");
+    const reqNoteBefore = s.threads["shop"]!.at(-1);
+    expect(reqNoteBefore).toMatchObject({ kind: "message", updateRequired: true, updateWaitingRunId: "req-q" });
+    applyStoredEvents(
+      s,
+      [ev("REQUIREMENTS.RUN.WAITING", { projectId: "shop", runId: "req-q", waitId: "w-1", kind: "question", questions: 2 })],
+      false,
+      fx,
+    );
+    const reqNoteAfter = s.threads["shop"]!.at(-1);
+    expect(reqNoteAfter?.kind === "message" ? reqNoteAfter.updateRequired : undefined).toBeUndefined();
+    expect(reqNoteAfter?.kind === "message" ? reqNoteAfter.updateWaitingRunId : undefined).toBeUndefined();
+
+    // Devrun refused mid-run, then after the update the server asks a question.
+    appendWaitingNote("cod-q");
+    applyStoredEvents(
+      s,
+      [ev("DEVRUN.RUN.WAITING", { projectId: "shop", runId: "cod-q", kind: "coding", stage: "green", reasonCode: "clarify", questions: 1 })],
+      false,
+      fx,
+    );
+    const devWaitAfter = s.threads["shop"]!.at(-1);
+    expect(devWaitAfter?.kind === "message" ? devWaitAfter.updateRequired : undefined).toBeUndefined();
+    expect(devWaitAfter?.kind === "message" ? devWaitAfter.updateWaitingRunId : undefined).toBeUndefined();
+
+    // Devrun refused mid-run, then retried.
+    appendWaitingNote("cod-r");
+    applyStoredEvents(
+      s,
+      [ev("DEVRUN.RUN.RETRIED", { projectId: "shop", runId: "cod-r", kind: "coding", stage: "green", retriedBy: "person" })],
+      false,
+      fx,
+    );
+    const devRetryAfter = s.threads["shop"]!.at(-1);
+    expect(devRetryAfter?.kind === "message" ? devRetryAfter.updateRequired : undefined).toBeUndefined();
+    expect(devRetryAfter?.kind === "message" ? devRetryAfter.updateWaitingRunId : undefined).toBeUndefined();
   });
 
   it("a run that starts out waiting on its coding run's question or its stall still follows it", () => {

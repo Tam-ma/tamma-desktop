@@ -91,3 +91,9 @@ command, the installed copy is too old: `uv tool install --force git+https://git
 Before any benchmark work (running, judging, adding tasks, reporting results), read
 `docs/trail/events/d20261216-benchmark-rules.md`. It holds the owner's rules: levels, gated
 runs, UI runs only for Tamma, the task types, the 5-test suite and the model sweep.
+
+## Flows
+
+Before designing, changing or documenting a flow, or how Desktop shows one, read
+`docs/guides/flows.md` in [Tam-ma/tamma](https://github.com/Tam-ma/tamma/blob/main/docs/guides/flows.md).
+Run views that draw a flow follow it: one level per map, and a sub-flow is one box.

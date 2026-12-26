@@ -420,6 +420,7 @@ impl RequirementsBackend for BrainRequirements {
         };
         match self.block(self.service.requirements_next_step(&req)) {
             Ok(r) => Ok(advance(r)),
+            Err(e) if e.is_update_required() => Err(remote_error(e)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
                 token: token.to_owned(),
                 decision: ReqDecision::Halt {
@@ -448,6 +449,7 @@ impl RequirementsBackend for BrainRequirements {
                 .requirements_respond(run_id, token, wait_id, choice, by),
         ) {
             Ok(r) => Ok(advance(r)),
+            Err(e) if e.is_update_required() => Err(remote_error(e)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
                 token: token.to_owned(),
                 decision: ReqDecision::Halt {
@@ -467,6 +469,7 @@ impl RequirementsBackend for BrainRequirements {
                 r.decision = cancel_answer(r.decision)?;
                 Ok(advance(r))
             }
+            Err(e) if e.is_update_required() => Err(remote_error(e)),
             // Already finished or retention-pruned on the server, or a child run its root ends:
             // nothing left to end from here.
             Err(e)
@@ -653,6 +656,32 @@ mod tests {
         assert_eq!(err.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
         assert_eq!(err.message, "This flow is not available yet.");
     }
+
+    /// Requirements, coding and debug runs stop on this code and offer the update.
+    #[test]
+    fn a_refused_app_version_asks_for_an_update_whatever_code_came_with_it() {
+        for code in [
+            Some(ErrorCode::ProtocolUpdateRequired),
+            Some(ErrorCode::WorkflowVersionRetired),
+            Some(ErrorCode::UnknownInstance),
+            None,
+        ] {
+            let err = remote_error(BrainClientError::Api {
+                status: 426,
+                code,
+                message: "raw server detail".into(),
+                retry_after_ms: None,
+            });
+            assert!(tamma_workflows::inputs::is_update_required_code(
+                err.stable_code()
+            ));
+            assert_eq!(
+                err.message,
+                tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_backend_task_propagates_its_error_and_leaves_the_runtime_usable() {
         let dir = tempfile::tempdir().unwrap();

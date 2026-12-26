@@ -1495,6 +1495,8 @@ pub enum DaemonOp {
         project_id: Option<String>,
         #[serde(default)]
         thread_id: Option<String>,
+        #[serde(default)]
+        run_id: Option<String>,
     },
     /// The person's answer at a wait: `answer` (answers and/or a note), `proceed`,
     /// `escalate`, `approve`, or `change` (with the change).
@@ -1543,6 +1545,8 @@ pub enum DaemonOp {
         project_id: Option<String>,
         #[serde(default)]
         thread_id: Option<String>,
+        #[serde(default)]
+        run_id: Option<String>,
     },
     /// The person's answer at a wait: `answer`, `proceed`, `more_info`, `no_repro`,
     /// `escalate` or `abort` (a coding run's `retry` comes only from its finished debug run).
@@ -4970,9 +4974,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::RequirementsResume {
             project_id,
             thread_id,
+            run_id,
         } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            put(&mut m, "run_id", opt_id("run_id", run_id)?);
             "requirements.resume"
         }
         DaemonOp::RequirementsRespond {
@@ -5058,9 +5064,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::DevrunsResume {
             project_id,
             thread_id,
+            run_id,
         } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            put(&mut m, "run_id", opt_id("run_id", run_id)?);
             "devruns.resume"
         }
         DaemonOp::DevrunsRespond {

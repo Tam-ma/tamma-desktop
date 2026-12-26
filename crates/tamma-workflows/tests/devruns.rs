@@ -15997,13 +15997,13 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
         assert_eq!(r1_runs.len(), 1, "{r1_runs:?}");
         assert_eq!(r1_runs[0]["status"], "halted");
 
-        // Continue while still held: bumps `devrun_r1_attempts` to 1 -> `implement/devrun_r1/c1`.
+        // Continue while still held: the same run is started once more, and refused again.
         wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
             .unwrap();
         assert_eq!(status(&wf, &work_id)["status"], "failed");
         assert_eq!(held.starts.load(Ordering::SeqCst), 3);
 
-        // Release and Continue: creates `implement/devrun_r1/c2` and advances.
+        // Release and Continue: the same run goes on.
         held.held.store(false, Ordering::SeqCst);
         wf.workflow_resume(json!({"workflow_id": work_id}), "user:person")
             .unwrap();
@@ -16011,7 +16011,7 @@ fn workflow_not_available_halts_devrun_without_retrying_on_resume() {
         assert_eq!(status(&wf, &work_id)["status"], "waiting");
         let active_r1: Vec<Value> = devruns(&wf)
             .into_iter()
-            .filter(|r| r["work_stage"] == "implement/devrun_r1/c2" && r["status"] == "active")
+            .filter(|r| r["work_stage"] == "implement/devrun_r1" && r["status"] == "active")
             .collect();
         assert_eq!(active_r1.len(), 1, "{active_r1:?}");
     }
@@ -18454,4 +18454,1422 @@ fn a_stage_waiting_for_its_prompt_runs_no_test_baseline_before_it() {
     // The baseline (PASS4) then red's own run (RED2): the baseline ran once.
     let run = run_of(&wf, "coding");
     assert_eq!(run["summary"]["tests_written"], 2, "{run}");
+}
+
+/// One answer sent on: token, wait, choice, answer, time.
+type RespondCall = (String, String, String, Option<String>, i64);
+
+#[derive(Debug)]
+struct RefusingDevBrain {
+    kind: Kind,
+    remote_id: String,
+    start_token: String,
+    first_decision: tamma_workflows::devruns::DevDecision,
+    /// When `Some(code)`, `start` fails with that stable code.
+    refuse_start: Mutex<Option<&'static str>>,
+    /// Queued start error codes (consumed one per `start` call before `refuse_start`).
+    start_errors: Mutex<VecDeque<&'static str>>,
+    /// When `Some(code)`, `next_step` and `respond` fail with that stable code.
+    refuse_mid: Mutex<Option<&'static str>>,
+    /// When `Some(list)`, `active()` returns `Ok(Some(list))` even while `refuse_mid` is set.
+    active_runs: Mutex<Option<Vec<tamma_workflows::requirements::ActiveRun>>>,
+    /// When true, `cancel()` returns a transport/unreachable error.
+    cancel_fails: Mutex<bool>,
+    starts: std::sync::atomic::AtomicUsize,
+    start_keys: Mutex<Vec<String>>,
+    cancel_calls: Mutex<Vec<String>>,
+    next_calls: Mutex<Vec<(String, u32, String)>>,
+    accepted_nexts: Mutex<Vec<(String, u32, String)>>,
+    respond_calls: Mutex<Vec<RespondCall>>,
+    accepted_responds: Mutex<Vec<RespondCall>>,
+}
+
+impl RefusingDevBrain {
+    fn new(
+        kind: Kind,
+        remote_id: &str,
+        start_token: &str,
+        first_decision: tamma_workflows::devruns::DevDecision,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            remote_id: remote_id.into(),
+            start_token: start_token.into(),
+            first_decision,
+            refuse_start: Mutex::new(None),
+            start_errors: Mutex::new(VecDeque::new()),
+            refuse_mid: Mutex::new(None),
+            active_runs: Mutex::new(None),
+            cancel_fails: Mutex::new(false),
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            start_keys: Mutex::new(Vec::new()),
+            cancel_calls: Mutex::new(Vec::new()),
+            next_calls: Mutex::new(Vec::new()),
+            accepted_nexts: Mutex::new(Vec::new()),
+            respond_calls: Mutex::new(Vec::new()),
+            accepted_responds: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn err(code: &str) -> tamma_workflows::WorkflowError {
+        let msg = if code == tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE {
+            tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE_MESSAGE
+        } else if tamma_workflows::inputs::is_update_required_code(Some(code)) {
+            tamma_workflows::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE
+        } else {
+            "Tamma AI could not take this step. Tamma tries again."
+        };
+        tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, code, msg)
+    }
+}
+
+impl tamma_workflows::devruns::DevBackend for RefusingDevBrain {
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+    fn workflow_id(&self) -> &'static str {
+        match self.kind {
+            Kind::Debug => "desktop-debug",
+            Kind::Coding => "desktop-coding",
+        }
+    }
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+    fn start(
+        &self,
+        run_id: &str,
+        _ctx: &tamma_workflows::requirements::RunContext,
+        _spec: &tamma_workflows::devruns::StartSpec,
+        _now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.start_keys.lock().unwrap().push(run_id.to_owned());
+        if let Some(code) = self.start_errors.lock().unwrap().pop_front() {
+            return Err(Self::err(code));
+        }
+        if let Some(code) = *self.refuse_start.lock().unwrap() {
+            return Err(Self::err(code));
+        }
+        Ok(tamma_workflows::devruns::DevAdvance {
+            token: self.start_token.clone(),
+            decision: self.first_decision.clone(),
+            remote_run_id: Some(self.remote_id.clone()),
+            stale: false,
+        })
+    }
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        _receipt: &tamma_workflows::devruns::StepReceipt,
+        _now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.next_calls
+            .lock()
+            .unwrap()
+            .push((token.to_owned(), step_seq, stage_id.to_owned()));
+        if let Some(code) = *self.refuse_mid.lock().unwrap() {
+            return Err(Self::err(code));
+        }
+        self.accepted_nexts
+            .lock()
+            .unwrap()
+            .push((token.to_owned(), step_seq, stage_id.to_owned()));
+        Ok(tamma_workflows::devruns::DevAdvance {
+            token: format!("{token}-done"),
+            decision: tamma_workflows::devruns::DevDecision::Complete {
+                body: json!({"ok": true}),
+            },
+            remote_run_id: None,
+            stale: false,
+        })
+    }
+    fn respond(
+        &self,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        _answered_by: Option<&str>,
+        now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.respond_calls.lock().unwrap().push((
+            token.to_owned(),
+            wait_id.to_owned(),
+            choice.to_owned(),
+            answer.map(str::to_owned),
+            now_ms,
+        ));
+        if let Some(code) = *self.refuse_mid.lock().unwrap() {
+            return Err(Self::err(code));
+        }
+        self.accepted_responds.lock().unwrap().push((
+            token.to_owned(),
+            wait_id.to_owned(),
+            choice.to_owned(),
+            answer.map(str::to_owned),
+            now_ms,
+        ));
+        Ok(tamma_workflows::devruns::DevAdvance {
+            token: format!("{token}-answered"),
+            decision: tamma_workflows::devruns::DevDecision::Complete {
+                body: json!({"ok": true}),
+            },
+            remote_run_id: None,
+            stale: false,
+        })
+    }
+    fn cancel(&self, token: &str) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.cancel_calls.lock().unwrap().push(token.to_owned());
+        if *self.cancel_fails.lock().unwrap() {
+            return Err(Self::err("TAMMA_AI.UNREACHABLE"));
+        }
+        Ok(tamma_workflows::devruns::DevAdvance {
+            token: token.to_owned(),
+            decision: tamma_workflows::devruns::DevDecision::Halt {
+                code: "cancelled".into(),
+                message: "Cancelled.".into(),
+            },
+            remote_run_id: None,
+            stale: false,
+        })
+    }
+    fn active(
+        &self,
+        _thread_id: Option<&str>,
+    ) -> tamma_workflows::Result<Option<Vec<tamma_workflows::requirements::ActiveRun>>> {
+        if let Some(list) = self.active_runs.lock().unwrap().clone() {
+            return Ok(Some(list));
+        }
+        if let Some(code) = *self.refuse_mid.lock().unwrap() {
+            return Err(Self::err(code));
+        }
+        Ok(None)
+    }
+}
+
+/// Coding (426) and debug (422) runs refused in the middle of a run wait without halting, post
+/// one waiting note even when refused twice, and resume on restart with the same remote run id,
+/// token and step number without running the step's agent turn a second time.
+#[test]
+fn mid_run_update_refusal_waits_and_resumes_coding_and_debug_after_restart() {
+    use std::sync::atomic::Ordering;
+    use tamma_workflows::devruns::DevDecision;
+
+    for (kind, stage, code) in [
+        (
+            Kind::Coding,
+            coding::DESIGN,
+            tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+        ),
+        (
+            Kind::Debug,
+            debug::INTAKE,
+            tamma_workflows::inputs::CLIENT_UPDATE_REQUIRED,
+        ),
+    ] {
+        let f = fx();
+        if kind == Kind::Coding {
+            f.agent.on(
+                Kind::Coding,
+                coding::DESIGN,
+                json!({"status": "succeeded", "document": "Design: add invoice summary.", "checks": ok_checks_coding(coding::DESIGN)}),
+            );
+        } else {
+            f.agent.on(
+                Kind::Debug,
+                debug::INTAKE,
+                json!({"status": "succeeded", "document": "Bug: ledger export drops empty rows.", "environment": "local", "verdict": "ready"}),
+            );
+        }
+        let brain = RefusingDevBrain::new(
+            kind,
+            "srv-mid-1",
+            "tok-mid-1",
+            DevDecision::Execute {
+                stage_id: stage.into(),
+                step_seq: 1,
+                brief: "Run the first step.".into(),
+                round: 0,
+                brain_role: None,
+                file_issue: None,
+                reads_stages: Vec::new(),
+                step_meta: None,
+            },
+        );
+        *brain.refuse_mid.lock().unwrap() = Some(code);
+
+        let wf = f.open();
+        wf.set_dev_brain(brain.clone());
+        let id = wf
+            .devrun_start(&start_spec(
+                &f,
+                kind,
+                Some(vec!["cargo".into(), "test".into()]),
+            ))
+            .unwrap();
+        assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+
+        let waiting = get(&wf, &id);
+        assert_eq!(waiting["status"], "active", "{kind:?}: {waiting}");
+        assert_eq!(waiting["remote_run_id"], "srv-mid-1", "{kind:?}: {waiting}");
+        assert_eq!(waiting["stage"], stage, "{kind:?}: {waiting}");
+        assert_eq!(waiting["step_seq"], 1, "{kind:?}: {waiting}");
+        assert_eq!(
+            waiting["last_error"],
+            tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+            "{kind:?}: {waiting}"
+        );
+        assert_eq!(waiting["last_error_code"], code, "{kind:?}: {waiting}");
+        assert_eq!(f.agent.calls().len(), 1, "{kind:?}: step ran once");
+
+        let waiting_notes = || {
+            f.h.events_of("ORC.MESSAGE.APPENDED")
+                .into_iter()
+                .filter(|p| p["kind"] == "run.update_required_waiting")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(waiting_notes().len(), 1, "{kind:?}");
+        assert_eq!(
+            waiting_notes()[0]["text"],
+            tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE
+        );
+        let stalled_events = || {
+            f.h.events_of("DEVRUN.RUN.STALLED")
+                .into_iter()
+                .filter(|p| p["reasonCode"] == "update_required")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(stalled_events().len(), 1, "{kind:?}");
+
+        // Refused a second time: still waiting, one note only, agent turn not run again.
+        assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+        assert_eq!(waiting_notes().len(), 1, "{kind:?}: still one note");
+        assert_eq!(
+            stalled_events().len(),
+            1,
+            "{kind:?}: still one stalled event"
+        );
+        assert_eq!(f.agent.calls().len(), 1, "{kind:?}: agent not re-run");
+        assert_eq!(brain.next_calls.lock().unwrap().len(), 2, "{kind:?}");
+
+        // Restart while still refused: stays waiting, one note, no tight loop.
+        drop(wf);
+        let wf2 = f.open();
+        wf2.set_dev_brain(brain.clone());
+        wf2.recover().unwrap();
+        assert_eq!(get(&wf2, &id)["status"], "active", "{kind:?}");
+        assert_eq!(
+            waiting_notes().len(),
+            1,
+            "{kind:?}: still one note after restart"
+        );
+        assert_eq!(f.agent.calls().len(), 1, "{kind:?}: agent not re-run");
+        assert_eq!(brain.next_calls.lock().unwrap().len(), 3, "{kind:?}");
+
+        // Drop runtime, open again on the same store as a newer app that the server accepts.
+        drop(wf2);
+        *brain.refuse_mid.lock().unwrap() = None;
+        let wf3 = f.open();
+        wf3.set_dev_brain(brain.clone());
+        wf3.recover().unwrap();
+
+        let finished = get(&wf3, &id);
+        assert_eq!(finished["status"], "completed", "{kind:?}: {finished}");
+        assert_eq!(
+            finished["remote_run_id"], "srv-mid-1",
+            "{kind:?}: {finished}"
+        );
+        assert!(finished["last_error"].is_null(), "{kind:?}: {finished}");
+        assert_eq!(
+            brain.starts.load(Ordering::SeqCst),
+            1,
+            "{kind:?}: never restarted"
+        );
+        assert_eq!(
+            *brain.accepted_nexts.lock().unwrap(),
+            vec![("tok-mid-1".to_owned(), 1, stage.to_owned())],
+            "{kind:?}: same token and step accepted once"
+        );
+        assert_eq!(
+            f.agent.calls().len(),
+            1,
+            "{kind:?}: recorded receipt reused without re-running agent"
+        );
+    }
+}
+
+/// A person's answer refused in the middle of a devrun with 426 is kept and delivered after
+/// restart with the same token, wait id, choice and original answer timestamp.
+#[test]
+fn mid_run_update_refusal_keeps_person_answer_and_timestamp_across_restart() {
+    use std::sync::atomic::Ordering;
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::requirements::{ReqQuestion, ReqWait, WaitChoice};
+
+    let f = fx();
+    let brain = RefusingDevBrain::new(
+        Kind::Debug,
+        "srv-ans-1",
+        "tok-ans-1",
+        DevDecision::Await(ReqWait {
+            wait_id: "wait-clarify-1".into(),
+            stage_id: debug::INTAKE.into(),
+            kind: "question".into(),
+            reason_code: Some("clarifying_questions".into()),
+            question: "Which command fails?".into(),
+            options: vec![WaitChoice::new("answer", "Answer")],
+            questions: vec![ReqQuestion {
+                id: "q1".into(),
+                text: "Which command fails?".into(),
+                options: vec!["export".into()],
+            }],
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
+            expires_at_ms: None,
+        }),
+    );
+
+    let wf = f.open();
+    wf.set_dev_brain(brain.clone());
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Debug,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["waiting_for_you"], true);
+
+    *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+    let answered_at = f.h.clock_now();
+    wf.devruns_respond(
+        json!({
+            "run_id": id,
+            "wait_id": "wait-clarify-1",
+            "choice": "answer",
+            "answers": [{"question_id": "q1", "answer": "export"}],
+        }),
+        "local:person",
+    )
+    .unwrap();
+    let waiting = get(&wf, &id);
+    assert_eq!(waiting["status"], "active", "{waiting}");
+    assert_eq!(waiting["remote_run_id"], "srv-ans-1", "{waiting}");
+    assert_eq!(
+        waiting["last_error"],
+        tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE
+    );
+    assert_eq!(brain.respond_calls.lock().unwrap().len(), 1);
+
+    // Advance the clock and restart as a newer app: the original answer timestamp is preserved.
+    f.h.clock.advance(10 * 60_000);
+    drop(wf);
+    *brain.refuse_mid.lock().unwrap() = None;
+    let wf2 = f.open();
+    wf2.set_dev_brain(brain.clone());
+    wf2.recover().unwrap();
+
+    let finished = get(&wf2, &id);
+    assert_eq!(finished["status"], "completed", "{finished}");
+    assert_eq!(brain.starts.load(Ordering::SeqCst), 1);
+    let accepted = brain.accepted_responds.lock().unwrap();
+    assert_eq!(accepted.len(), 1, "{accepted:?}");
+    assert_eq!(accepted[0].0, "tok-ans-1");
+    assert_eq!(accepted[0].1, "wait-clarify-1");
+    assert_eq!(accepted[0].2, "answer");
+    assert_eq!(accepted[0].4, answered_at);
+}
+
+/// Parent work/Orchestrator run is not failed when its coding run waits for an update; Continue
+/// retries the same server run without resetting it; refusal at the start keeps halting; and
+/// mid-run WORKFLOW.NOT_AVAILABLE also keeps the server run instead of dropping it on Continue.
+#[test]
+fn mid_run_refusal_keeps_parent_work_run_waiting_and_continue_does_not_reset() {
+    use std::sync::atomic::Ordering;
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+
+    // 1. Mid-run 426 under an Orchestrator-owned work run: parent stays waiting, Continue does not reset.
+    {
+        let f = fx();
+        let wf = open_completable(&f);
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+        f.agent.on(
+            Kind::Coding,
+            coding::DESIGN,
+            json!({"status": "succeeded", "document": "Design: add greeting.", "checks": ok_checks_coding(coding::DESIGN)}),
+        );
+        let brain = RefusingDevBrain::new(
+            Kind::Coding,
+            "srv-parent-1",
+            "tok-parent-1",
+            DevDecision::Execute {
+                stage_id: coding::DESIGN.into(),
+                step_seq: 1,
+                brief: "Design greeting.".into(),
+                round: 0,
+                brain_role: None,
+                file_issue: None,
+                reads_stages: Vec::new(),
+                step_meta: None,
+            },
+        );
+        *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+        wf.set_dev_brain(brain.clone());
+
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-WAIT-1",
+                    "project_id": "proj",
+                    "repo_path": f.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": "Add greeting",
+                    "brief": "Add greeting",
+                }),
+                "orc:proj:orc-test",
+            )
+            .unwrap();
+        let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+        let st = status(&wf, &work_id);
+        assert_eq!(st["status"], "waiting", "parent must not fail: {st}");
+        assert_eq!(st["coding"]["stalled_reason"], "update_required", "{st}");
+        assert!(f.h.events_of("WORKFLOW.RUN.FAILED").is_empty());
+
+        let cod = run_of(&wf, "coding");
+        let cod_id = cod["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(cod["status"], "active");
+        assert_eq!(cod["remote_run_id"], "srv-parent-1");
+        assert_eq!(brain.starts.load(Ordering::SeqCst), 1);
+
+        // Continue while still refused: retries the same call once, never resets, still one note.
+        let still = wf
+            .workflow_resume(
+                json!({"workflow_id": work_id, "wait": true}),
+                "local:person",
+            )
+            .unwrap();
+        assert_eq!(still["status"], "waiting", "{still}");
+        assert_eq!(devruns(&wf).len(), 1, "no replacement devrun created");
+        assert_eq!(
+            brain.starts.load(Ordering::SeqCst),
+            1,
+            "start not called again"
+        );
+        assert_eq!(brain.next_calls.lock().unwrap().len(), 2);
+        assert_eq!(get(&wf, &cod_id)["remote_run_id"], "srv-parent-1");
+        let wait_notes: Vec<_> =
+            f.h.events_of("ORC.MESSAGE.APPENDED")
+                .into_iter()
+                .filter(|p| p["kind"] == "run.update_required_waiting")
+                .collect();
+        assert_eq!(wait_notes.len(), 1, "only one waiting note");
+        assert!(f
+            .h
+            .events_of("ORC.MESSAGE.APPENDED")
+            .into_iter()
+            .all(|p| p["kind"] != "run.update_required"));
+
+        // Continue after server accepts: same remote run and token go on without resetting.
+        *brain.refuse_mid.lock().unwrap() = None;
+        let resumed = wf
+            .workflow_resume(
+                json!({"workflow_id": work_id, "wait": true}),
+                "local:person",
+            )
+            .unwrap();
+        assert_ne!(resumed["status"], "failed", "{resumed}");
+        assert_eq!(brain.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *brain.accepted_nexts.lock().unwrap(),
+            vec![("tok-parent-1".to_owned(), 1, coding::DESIGN.to_owned())]
+        );
+        assert_eq!(get(&wf, &cod_id)["status"], "completed");
+    }
+
+    // 2. Refused at START (both 426 and 422): unchanged (halted + parent work run failed).
+    for code in [
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+        tamma_workflows::inputs::CLIENT_UPDATE_REQUIRED,
+    ] {
+        let f = fx();
+        let wf = open_completable(&f);
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+        let brain = RefusingDevBrain::new(
+            Kind::Coding,
+            "srv-never",
+            "tok-never",
+            DevDecision::Complete { body: json!({}) },
+        );
+        *brain.refuse_start.lock().unwrap() = Some(code);
+        wf.set_dev_brain(brain.clone());
+
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-START-1",
+                    "project_id": "proj",
+                    "repo_path": f.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": "Add greeting",
+                    "brief": "Add greeting",
+                }),
+                "orc:proj:orc-test",
+            )
+            .unwrap();
+        let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+        assert_eq!(status(&wf, &work_id)["status"], "failed", "{code}");
+        let cod = run_of(&wf, "coding");
+        assert_eq!(cod["status"], "halted", "{code}: {cod}");
+        assert_eq!(
+            cod["outcome_code"], "client_update_required",
+            "{code}: {cod}"
+        );
+        assert_eq!(
+            cod["last_error"],
+            tamma_workflows::inputs::CLIENT_UPDATE_REQUIRED_MESSAGE,
+            "{code}: {cod}"
+        );
+    }
+
+    // 3. Mid-run WORKFLOW.NOT_AVAILABLE also keeps the server run and never drops it on Continue.
+    {
+        let f = fx();
+        let wf = open_completable(&f);
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+        f.agent.on(
+            Kind::Coding,
+            coding::DESIGN,
+            json!({"status": "succeeded", "document": "Design: add greeting.", "checks": ok_checks_coding(coding::DESIGN)}),
+        );
+        let brain = RefusingDevBrain::new(
+            Kind::Coding,
+            "srv-unavail-1",
+            "tok-unavail-1",
+            DevDecision::Execute {
+                stage_id: coding::DESIGN.into(),
+                step_seq: 1,
+                brief: "Design greeting.".into(),
+                round: 0,
+                brain_role: None,
+                file_issue: None,
+                reads_stages: Vec::new(),
+                step_meta: None,
+            },
+        );
+        *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE);
+        wf.set_dev_brain(brain.clone());
+
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-UNAVAIL-1",
+                    "project_id": "proj",
+                    "repo_path": f.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": "Add greeting",
+                    "brief": "Add greeting",
+                }),
+                "orc:proj:orc-test",
+            )
+            .unwrap();
+        let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+        assert_eq!(status(&wf, &work_id)["status"], "waiting");
+        let cod = run_of(&wf, "coding");
+        let cod_id = cod["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(cod["status"], "active");
+        assert_eq!(cod["remote_run_id"], "srv-unavail-1");
+
+        *brain.refuse_mid.lock().unwrap() = None;
+        wf.workflow_resume(
+            json!({"workflow_id": work_id, "wait": true}),
+            "local:person",
+        )
+        .unwrap();
+        assert_eq!(brain.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(get(&wf, &cod_id)["status"], "completed");
+        assert_eq!(
+            *brain.accepted_nexts.lock().unwrap(),
+            vec![("tok-unavail-1".to_owned(), 1, coding::DESIGN.to_owned())]
+        );
+    }
+}
+
+/// A debug hand-off child refused mid-run with 426 stays active and does not fail its coding
+/// parent or the work run above it; on restart as a newer app it resumes and wakes its parent.
+#[test]
+fn debug_handoff_child_update_refusal_does_not_fail_coding_or_work_parent() {
+    use std::sync::atomic::Ordering;
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+    use tamma_workflows::requirements::{ReqWait, WaitChoice};
+
+    let f = fx();
+    let wf = open_completable(&f);
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug: greeting fails.", "environment": "local", "verdict": "ready"}),
+    );
+    let coding_brain = RefusingDevBrain::new(
+        Kind::Coding,
+        "srv-cod-parent",
+        "tok-cod-parent",
+        DevDecision::Await(ReqWait {
+            wait_id: "w-needs-debug".into(),
+            stage_id: coding::GREEN.into(),
+            kind: "escalation".into(),
+            reason_code: Some(coding::NEEDS_DEBUG.into()),
+            question: "Hand off to debug".into(),
+            options: vec![
+                WaitChoice::new("retry", "Retry"),
+                WaitChoice::new("abort", "Abort"),
+            ],
+            questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
+            expires_at_ms: None,
+        }),
+    );
+    let debug_brain = RefusingDevBrain::new(
+        Kind::Debug,
+        "srv-dbg-child",
+        "tok-dbg-child",
+        DevDecision::Execute {
+            stage_id: debug::INTAKE.into(),
+            step_seq: 1,
+            brief: "Investigate greeting failure.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        },
+    );
+    *debug_brain.refuse_mid.lock().unwrap() =
+        Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+    wf.set_dev_brain(coding_brain.clone());
+    wf.set_dev_brain(debug_brain.clone());
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-HANDOFF-WAIT",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Add greeting",
+                "brief": "Add greeting",
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(status(&wf, &work_id)["status"], "waiting");
+    let cod = run_of(&wf, "coding");
+    let dbg = run_of(&wf, "debug");
+    assert_eq!(cod["status"], "active", "coding parent stays active: {cod}");
+    assert_eq!(dbg["status"], "active", "debug child stays active: {dbg}");
+    assert_eq!(dbg["parent_run_id"], cod["run_id"]);
+    assert_eq!(dbg["remote_run_id"], "srv-dbg-child");
+    assert!(coding_brain.respond_calls.lock().unwrap().is_empty());
+    assert!(f.h.events_of("WORKFLOW.RUN.FAILED").is_empty());
+
+    // Restart as a newer app: the debug child finishes at the same step and wakes its coding parent.
+    drop(wf);
+    *debug_brain.refuse_mid.lock().unwrap() = None;
+    let wf2 = open_completable(&f);
+    wf2.set_dev_brain(coding_brain.clone());
+    wf2.set_dev_brain(debug_brain.clone());
+    wf2.recover().unwrap();
+
+    assert_eq!(debug_brain.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *debug_brain.accepted_nexts.lock().unwrap(),
+        vec![("tok-dbg-child".to_owned(), 1, debug::INTAKE.to_owned())]
+    );
+    assert_eq!(
+        get(&wf2, dbg["run_id"].as_str().unwrap())["status"],
+        "completed"
+    );
+    assert_eq!(
+        get(&wf2, cod["run_id"].as_str().unwrap())["status"],
+        "completed"
+    );
+}
+
+/// A devrun row halted mid-run by an OLDER release (token and remote id still kept, pending
+/// fields cleared, phase done, parent work run failed): Continue sends CancelRemote first; if
+/// the server is unreachable the work run stays failed with its escalation intact; once the
+/// server confirms the end (clearing only bookmark_token, keeping remote_run_id), Continue
+/// restarts with a fresh continuation start key.
+#[test]
+fn old_release_mid_run_halt_cancels_remote_before_restarting_devrun() {
+    use std::sync::atomic::Ordering;
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+
+    let f = fx();
+    let wf = open_completable(&f);
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: add invoice summary.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let brain = RefusingDevBrain::new(
+        Kind::Coding,
+        "srv-fresh-2",
+        "tok-fresh-2",
+        DevDecision::Execute {
+            stage_id: coding::DESIGN.into(),
+            step_seq: 1,
+            brief: "Design invoice summary.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        },
+    );
+    *brain.refuse_start.lock().unwrap() = Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+    wf.set_dev_brain(brain.clone());
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-OLD-DEV-1",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Invoice summary",
+                "brief": "Invoice summary",
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(status(&wf, &work_id)["status"], "failed");
+    let cod_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+
+    // Rewrite the row into the exact state an older release left on a mid-run halt:
+    // halted, phase=done, token + remote_run_id kept, pending fields cleared.
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE dev_runs
+         SET status = 'halted', phase = 'done', waiting_for = 'none', wait = NULL,
+             remote_run_id = 'srv-old-1', bookmark_token = 'tok-old-1',
+             pending_receipt = NULL, pending_choice = NULL, pending_answer = NULL,
+             outcome_code = 'client_update_required'
+         WHERE run_id = ?1",
+        [&cod_id],
+    )
+    .unwrap();
+    *brain.refuse_start.lock().unwrap() = None;
+    *brain.cancel_fails.lock().unwrap() = true;
+    brain.starts.store(0, Ordering::SeqCst);
+    brain.start_keys.lock().unwrap().clear();
+
+    // Server unreachable: CancelRemote tries the old token, fails, and workflow_resume returns a
+    // conflict so nothing in the transaction commits.
+    let err = wf
+        .workflow_resume(
+            json!({
+                "workflow_id": work_id,
+                "wait": true,
+                "context": {"summary": "Do not store before cancel confirms."}
+            }),
+            "local:person",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tamma_core::ErrorCode::Conflict, "{err}");
+    assert_eq!(err.stable_code(), Some("TAMMA_AI.CANCEL.NOT_ENDED"));
+    assert_eq!(
+        err.message,
+        "Tamma AI has not confirmed that the earlier run ended. Press Continue again."
+    );
+    let still_failed = status(&wf, &work_id);
+    assert_eq!(still_failed["status"], "failed", "{still_failed}");
+    assert!(
+        still_failed["outputs"]["supplied_context"].is_null(),
+        "rolled-back resume must not save supplied_context: {still_failed}"
+    );
+    assert!(f.h.events_of("WORKFLOW.RUN.RESUMED").is_empty());
+    assert_eq!(
+        *brain.cancel_calls.lock().unwrap(),
+        vec!["tok-old-1".to_owned()]
+    );
+    assert_eq!(brain.starts.load(Ordering::SeqCst), 0);
+    let esc: Option<String> = db
+        .query_row(
+            "SELECT escalation FROM workflows WHERE workflow_id = ?1",
+            [&work_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        esc.is_some(),
+        "escalation must stay intact until cancel confirms"
+    );
+
+    // Server reachable again: CancelRemote confirms end (forget_token clears token, keeps
+    // remote_run_id), and Continue starts fresh with a bumped continuation key.
+    *brain.cancel_fails.lock().unwrap() = false;
+    let resumed = wf
+        .workflow_resume(
+            json!({"workflow_id": work_id, "wait": true}),
+            "local:person",
+        )
+        .unwrap();
+    assert_ne!(resumed["status"], "failed", "{resumed}");
+    assert_eq!(brain.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *brain.start_keys.lock().unwrap(),
+        vec![format!("{cod_id}:c1")],
+        "must use a fresh continuation key after old remote run was cancelled"
+    );
+    assert_eq!(get(&wf, &cod_id)["status"], "completed");
+}
+
+/// A debug hand-off child refused at START (426 or WORKFLOW.NOT_AVAILABLE) waits at START instead
+/// of halting and aborting its coding parent; once accepted, it retries with the same start key.
+#[test]
+fn debug_handoff_child_refused_at_start_waits_without_aborting_coding_parent() {
+    use std::sync::atomic::Ordering;
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+    use tamma_workflows::requirements::{ReqWait, WaitChoice};
+
+    for code in [
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+        tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE,
+    ] {
+        let f = fx();
+        let wf = open_completable(&f);
+        f.h.agent.push(
+            Review,
+            Scripted::Review {
+                verdict: "approve".into(),
+                issues: vec![],
+            },
+        );
+        f.agent.on(
+            Kind::Debug,
+            debug::INTAKE,
+            json!({"status": "succeeded", "document": "Bug: greeting fails.", "environment": "local", "verdict": "ready"}),
+        );
+        let coding_brain = RefusingDevBrain::new(
+            Kind::Coding,
+            "srv-cod-start",
+            "tok-cod-start",
+            DevDecision::Await(ReqWait {
+                wait_id: "w-needs-debug-start".into(),
+                stage_id: coding::GREEN.into(),
+                kind: "escalation".into(),
+                reason_code: Some(coding::NEEDS_DEBUG.into()),
+                question: "Hand off to debug".into(),
+                options: vec![
+                    WaitChoice::new("retry", "Retry"),
+                    WaitChoice::new("abort", "Abort"),
+                ],
+                questions: Vec::new(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
+                expires_at_ms: None,
+            }),
+        );
+        let debug_brain = RefusingDevBrain::new(
+            Kind::Debug,
+            "srv-dbg-start",
+            "tok-dbg-start",
+            DevDecision::Execute {
+                stage_id: debug::INTAKE.into(),
+                step_seq: 1,
+                brief: "Investigate greeting failure.".into(),
+                round: 0,
+                brain_role: None,
+                file_issue: None,
+                reads_stages: Vec::new(),
+                step_meta: None,
+            },
+        );
+        *debug_brain.refuse_start.lock().unwrap() = Some(code);
+        wf.set_dev_brain(coding_brain.clone());
+        wf.set_dev_brain(debug_brain.clone());
+
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-HANDOFF-START",
+                    "project_id": "proj",
+                    "repo_path": f.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": "Add greeting",
+                    "brief": "Add greeting",
+                }),
+                "orc:proj:orc-test",
+            )
+            .unwrap();
+        let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+        assert_eq!(status(&wf, &work_id)["status"], "waiting", "{code}");
+        let cod = run_of(&wf, "coding");
+        let dbg = run_of(&wf, "debug");
+        let dbg_id = dbg["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(cod["status"], "active", "{code}: {cod}");
+        assert_eq!(
+            dbg["status"], "active",
+            "{code}: hand-off child must wait at start: {dbg}"
+        );
+        assert_eq!(dbg["phase"], "start", "{code}: {dbg}");
+        assert!(
+            coding_brain.respond_calls.lock().unwrap().is_empty(),
+            "{code}: coding parent must not abort"
+        );
+
+        // Restart as a newer app / once available: retries the same idempotent start key.
+        drop(wf);
+        *debug_brain.refuse_start.lock().unwrap() = None;
+        let wf2 = open_completable(&f);
+        wf2.set_dev_brain(coding_brain.clone());
+        wf2.set_dev_brain(debug_brain.clone());
+        wf2.recover().unwrap();
+
+        // A missing flow is tried again by the drive that started it too; a refused app version
+        // only after the restart.
+        let starts = if code == tamma_workflows::inputs::WORKFLOW_NOT_AVAILABLE {
+            3
+        } else {
+            2
+        };
+        assert_eq!(debug_brain.starts.load(Ordering::SeqCst), starts, "{code}");
+        assert_eq!(
+            *debug_brain.start_keys.lock().unwrap(),
+            vec![dbg_id.clone(); starts],
+            "{code}: retry at start must reuse the idempotent run id"
+        );
+        assert_eq!(get(&wf2, &dbg_id)["status"], "completed", "{code}");
+        assert_eq!(
+            get(&wf2, cod["run_id"].as_str().unwrap())["status"],
+            "completed",
+            "{code}"
+        );
+    }
+}
+
+/// After a restart, `recover()` followed by repeated `devruns_resume` calls tries an
+/// update-waiting run only once per process start (even while `active()` still answers with the
+/// run), while explicit Continue always tries again. An intervening network error switches the
+/// stall event and never produces a second waiting note; cancel keeps the stored error.
+#[test]
+fn update_wait_retries_once_per_restart_intervening_error_and_cancel() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+    use tamma_workflows::requirements::ActiveRun;
+
+    let f = fx();
+    let wf = open_completable(&f);
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: add summary.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let brain = RefusingDevBrain::new(
+        Kind::Coding,
+        "srv-once-1",
+        "tok-once-1",
+        DevDecision::Execute {
+            stage_id: coding::DESIGN.into(),
+            step_seq: 1,
+            brief: "Design summary.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        },
+    );
+    *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+    *brain.active_runs.lock().unwrap() = Some(vec![ActiveRun {
+        remote_run_id: "srv-once-1".into(),
+        workflow_id: "desktop-coding".into(),
+        stage_id: coding::DESIGN.into(),
+        stage_label: "Designing".into(),
+        waiting_for: "step".into(),
+        wait: None,
+        round: 0,
+        thread_id: None,
+        updated_at_ms: 0,
+    }]);
+    wf.set_dev_brain(brain.clone());
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-ONCE-1",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Summary",
+                "brief": "Summary",
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let cod_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+
+    // Refusal -> network error -> refusal: chip transitions out and back, still ONE note.
+    *brain.refuse_mid.lock().unwrap() = Some("TAMMA_AI.UNREACHABLE");
+    wf.workflow_resume(
+        json!({"workflow_id": work_id, "wait": true}),
+        "local:person",
+    )
+    .unwrap();
+    let reasons: Vec<String> =
+        f.h.events_of("DEVRUN.RUN.STALLED")
+            .into_iter()
+            .filter_map(|p| p["reasonCode"].as_str().map(str::to_owned))
+            .collect();
+    assert_eq!(
+        reasons,
+        vec!["update_required".to_owned(), "call_failed".to_owned()]
+    );
+
+    *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+    wf.workflow_resume(
+        json!({"workflow_id": work_id, "wait": true}),
+        "local:person",
+    )
+    .unwrap();
+    let notes: Vec<_> =
+        f.h.events_of("ORC.MESSAGE.APPENDED")
+            .into_iter()
+            .filter(|p| p["kind"] == "run.update_required_waiting")
+            .collect();
+    assert_eq!(
+        notes.len(),
+        1,
+        "refusal -> network -> refusal must post one note only"
+    );
+
+    // Restart while still refused, with active() answering with the run:
+    // recover() + multiple devruns_resume() calls = ONE call to the server.
+    drop(wf);
+    brain.next_calls.lock().unwrap().clear();
+    let wf2 = open_completable(&f);
+    wf2.set_dev_brain(brain.clone());
+    wf2.recover().unwrap();
+    wf2.devruns_resume(json!({})).unwrap();
+    wf2.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(
+        brain.next_calls.lock().unwrap().len(),
+        1,
+        "at most one retry per process start across recover + devruns_resume"
+    );
+    assert_eq!(
+        get(&wf2, &cod_id)["last_error"],
+        tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE
+    );
+    assert_eq!(
+        get(&wf2, &cod_id)["last_error_code"],
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED
+    );
+
+    // Explicit Continue still tries again in the same process.
+    wf2.workflow_resume(
+        json!({"workflow_id": work_id, "wait": true}),
+        "local:person",
+    )
+    .unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 2);
+
+    // Cancel while waiting keeps last_error/last_error_code and cancels on the server.
+    wf2.devruns_cancel(json!({"run_id": cod_id}), "local:person")
+        .unwrap();
+    let cancelled = get(&wf2, &cod_id);
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+    assert_eq!(
+        cancelled["last_error"],
+        tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+        "{cancelled}"
+    );
+    assert_eq!(
+        cancelled["last_error_code"],
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+        "{cancelled}"
+    );
+    assert_eq!(
+        *brain.cancel_calls.lock().unwrap(),
+        vec!["tok-once-1".to_owned()]
+    );
+}
+
+/// Explicit Continue on a standalone devrun passes `run_id` to `devruns.resume`: after a restart,
+/// calling it twice tries twice, while resuming without `run_id` still tries only once per restart.
+#[test]
+fn devruns_resume_with_run_id_retries_twice_after_restart() {
+    use tamma_workflows::devruns::DevDecision;
+
+    let f = fx();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: add summary.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let brain = RefusingDevBrain::new(
+        Kind::Coding,
+        "srv-standalone-1",
+        "tok-standalone-1",
+        DevDecision::Execute {
+            stage_id: coding::DESIGN.into(),
+            step_seq: 1,
+            brief: "Design summary.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        },
+    );
+    *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+
+    let wf = f.open();
+    wf.set_dev_brain(brain.clone());
+    let run_id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    assert_eq!(wf.devrun_drive(&run_id).unwrap(), "active");
+    assert_eq!(get(&wf, &run_id)["status"], "active");
+
+    // Restart 1: Continue twice with `run_id` tries twice; a follow-up resume without `run_id` skips it.
+    drop(wf);
+    brain.next_calls.lock().unwrap().clear();
+    let wf2 = f.open();
+    wf2.set_dev_brain(brain.clone());
+    wf2.devruns_resume(json!({"project_id": "proj", "run_id": run_id}))
+        .unwrap();
+    wf2.devruns_resume(json!({"project_id": "proj", "run_id": run_id}))
+        .unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 2);
+    wf2.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 2);
+
+    // Restart 2: resuming without `run_id` tries once per restart; Continue twice with `run_id` tries twice more.
+    drop(wf2);
+    brain.next_calls.lock().unwrap().clear();
+    let wf3 = f.open();
+    wf3.set_dev_brain(brain.clone());
+    wf3.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    wf3.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 1);
+    wf3.devruns_resume(json!({"project_id": "proj", "run_id": run_id}))
+        .unwrap();
+    wf3.devruns_resume(json!({"project_id": "proj", "run_id": run_id}))
+        .unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 3);
+}
+
+/// A lost start reply followed by a 426 refusal: Continue re-activates the SAME devrun row at
+/// START with the same start key instead of dropping the pointer and starting a second devrun.
+#[test]
+fn lost_start_reply_then_refusal_reuses_same_devrun_start_key_on_continue() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+
+    let f = fx();
+    let wf = open_completable(&f);
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: reuse start key.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let brain = RefusingDevBrain::new(
+        Kind::Coding,
+        "srv-lost-start-1",
+        "tok-lost-start-1",
+        DevDecision::Execute {
+            stage_id: coding::DESIGN.into(),
+            step_seq: 1,
+            brief: "Design.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        },
+    );
+    brain.start_errors.lock().unwrap().extend([
+        "TAMMA_AI.UNREACHABLE",
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+    ]);
+    wf.set_dev_brain(brain.clone());
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-LOST-START-1",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Reuse start key",
+                "brief": "Reuse start key",
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let cod_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    // Nothing runs in the background here: the lost reply is tried again at once, and that
+    // second start is refused, which stops the coding run and its work run.
+    assert_eq!(status(&wf, &work_id)["status"], "failed");
+    assert_eq!(get(&wf, &cod_id)["status"], "halted");
+
+    // Continue once accepted re-activates the SAME devrun row with the EXACT same start key.
+    let resumed = wf
+        .workflow_resume(
+            json!({"workflow_id": work_id, "wait": true}),
+            "local:person",
+        )
+        .unwrap();
+    assert_ne!(resumed["status"], "failed", "{resumed}");
+    assert_eq!(devruns(&wf).len(), 1, "must not create a second devrun");
+    assert_eq!(get(&wf, &cod_id)["status"], "completed");
+    assert_eq!(
+        *brain.start_keys.lock().unwrap(),
+        vec![cod_id.clone(), cod_id.clone(), cod_id],
+        "every start attempt must use the exact same start key"
+    );
+}
+
+/// A start refused for an older app version, then Continue while Tamma AI cannot be reached: the
+/// run says that it stalled, and shows the failed call, like any other first failed call.
+#[test]
+fn continue_after_a_refused_start_says_when_the_next_start_fails() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+
+    let f = fx();
+    let wf = open_completable(&f);
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    let brain = RefusingDevBrain::new(
+        Kind::Coding,
+        "srv-refused-then-offline",
+        "tok-refused-then-offline",
+        DevDecision::Execute {
+            stage_id: coding::DESIGN.into(),
+            step_seq: 1,
+            brief: "Design.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        },
+    );
+    brain.start_errors.lock().unwrap().extend([
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+        "TAMMA_AI.UNREACHABLE",
+        "TAMMA_AI.UNREACHABLE",
+    ]);
+    wf.set_dev_brain(brain.clone());
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-REFUSED-OFFLINE-1",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Say when a start fails",
+                "brief": "Say when a start fails",
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let cod_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(status(&wf, &work_id)["status"], "failed");
+    let before = f.h.events_of("DEVRUN.RUN.STALLED").len();
+
+    wf.workflow_resume(
+        json!({"workflow_id": work_id, "wait": true}),
+        "local:person",
+    )
+    .unwrap();
+
+    let run = get(&wf, &cod_id);
+    assert_eq!(run["status"], "active", "{run}");
+    let stalled = f.h.events_of("DEVRUN.RUN.STALLED");
+    assert_eq!(stalled.len(), before + 1, "{stalled:?}");
 }

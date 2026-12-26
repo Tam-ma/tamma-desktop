@@ -362,13 +362,13 @@ cases! {
         => r#"{"run_id":"run-1","wait_id":"wait-1","choice":"approve","answered_by":"user"}"#;
     RequirementsList "requirements_list" => "requirements.list", "{}";
     RequirementsGet "requirements_get" => "requirements.get", r#"{"run_id":"req-1"}"#;
-    RequirementsResume "requirements_resume" => "requirements.resume", r#"{"project_id":"p1","thread_id":"orc:p1"}"#;
+    RequirementsResume "requirements_resume" => "requirements.resume", r#"{"project_id":"p1","thread_id":"orc:p1","run_id":"req-1"}"#;
     RequirementsRespond "requirements_respond" => "requirements.respond", r#"{"run_id":"req","wait_id":"w","choice":"answer","answers":[{"question_id":"q","answer":"Daily"}]}"#;
     RequirementsRoute "requirements_route" => "requirements.route", r#"{"run_id":"r","message_id":"m","route":"answer"}"#;
     RequirementsCancel "requirements_cancel" => "requirements.cancel", r#"{"run_id":"req-1"}"#;
     DevrunsList "devruns_list" => "devruns.list", r#"{"open_only":false,"limit":50}"#;
     DevrunsGet "devruns_get" => "devruns.get", r#"{"run_id":"dbg-1"}"#;
-    DevrunsResume "devruns_resume" => "devruns.resume", r#"{"project_id":"p1","thread_id":"orc:p1"}"#;
+    DevrunsResume "devruns_resume" => "devruns.resume", r#"{"project_id":"p1","thread_id":"orc:p1","run_id":"dbg-1"}"#;
     DevrunsRespond "devruns_respond" => "devruns.respond", r#"{"run_id":"dev","wait_id":"w","choice":"answer","answers":[{"question_id":"q","answer":"Intermittent"}]}"#;
     DevrunsCancel "devruns_cancel" => "devruns.cancel", r#"{"run_id":"dbg-1"}"#;
     DevrunsRetry "devruns_retry" => "devruns.retry", r#"{"run_id":"dbg-1","command_id":"c1"}"#;
