@@ -1235,7 +1235,7 @@ pub async fn pair(ctx: &Ctx, args: &PairArgs) -> Result<Outcome, CliError> {
     let v = s.client.call("device.pair.start", json!({})).await?;
     // The invitation URI is a bearer secret while valid: only shown when explicitly requested.
     // The 4-character confirmation code exists only once the phone has scanned it, so it is
-    // compared later through `tamma devices list` / `tamma devices approve --sas`.
+    // compared later, when the person approves the phone in Tamma Desktop.
     let mut body = json!({
         "sessionId": v["invitationId"],
         "expiresAt": v["expiresAt"],
@@ -1246,8 +1246,8 @@ pub async fn pair(ctx: &Ctx, args: &PairArgs) -> Result<Outcome, CliError> {
     });
     let mut human = format!(
         "pairing invitation {} · host {} · expires {}\n\
-         scan it on the phone, compare the 4-character code in `tamma devices list`, then \
-         `tamma devices approve <request> --sas <code>`",
+         scan it on the phone, then approve the phone in Tamma Desktop if its 4-character code \
+         is the same as on the phone",
         cell(&v, &["invitationId"]),
         cell(&v, &["signingFingerprint"]),
         v["expiresAt"]
