@@ -249,9 +249,9 @@ impl Gridcalc {
                 &spec,
                 Some(&format!("{workflow}:{stage}")),
                 true,
-                // Long enough for a loaded test machine: a card that reaches the person is
-                // denied at once below, so this only bounds the rules' own time.
-                Duration::from_secs(60),
+                // A card that reaches the person is denied at once below, so this only bounds the
+                // rules' own time: on a busy machine the many `git` starts of one ask passed 60 s.
+                super::judged_tests::ANSWERED_ASK_BOUND,
                 None,
                 None,
             )
