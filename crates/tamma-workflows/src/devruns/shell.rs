@@ -47,6 +47,8 @@ pub struct ShellTally {
     pub calls: u32,
     #[serde(default)]
     pub trailing_failures: Vec<ShellFailure>,
+    #[serde(default)]
+    pub npmrc_closed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub npmrc_failure: Option<ShellFailure>,
 }
@@ -349,9 +351,13 @@ pub fn broken(streak: &[ShellFailure]) -> Option<&ShellFailure> {
     (programs.len() >= MIN_SHELL_PROGRAMS).then(|| &last[last.len() - 1])
 }
 
-/// The `npm`, `pnpm`, or `yarn` failure in `turn` that failed because `~/.npmrc` is closed,
-/// if any. Narrowly matched so ordinary package-manager failures never trigger this stop.
+/// The `npm`, `pnpm`, or Yarn 1 install failure in `turn` that may have failed because
+/// `~/.npmrc` is closed, if any. Only matches when the turn actually closed an existing `~/.npmrc`
+/// (`turn.npmrc_closed`). Narrowly matched so ordinary package-manager failures never trigger.
 pub fn closed_npmrc(turn: &ShellTally) -> Option<&ShellFailure> {
+    if !turn.npmrc_closed {
+        return None;
+    }
     if let Some(f) = turn.npmrc_failure.as_ref() {
         if tamma_providers::shell_tally::is_closed_npmrc_failure(&f.command, &f.error) {
             return Some(f);
@@ -363,8 +369,9 @@ pub fn closed_npmrc(turn: &ShellTally) -> Option<&ShellFailure> {
         .find(|f| tamma_providers::shell_tally::is_closed_npmrc_failure(&f.command, &f.error))
 }
 
-/// Plain message shown on the wait card when a step's `npm`, `pnpm`, or `yarn` command failed
-/// because `~/.npmrc` is closed.
+/// Plain message shown on the wait card when a step's package install failed and `~/.npmrc` was
+/// closed for the turn. Uses tentative phrasing ("may be because") since a wrong or missing
+/// project `.npmrc` token yields the same 401.
 pub fn npmrc_question(seen: &ShellFailure) -> String {
     let install = match program(&seen.command).as_str() {
         "pnpm" => "pnpm install",
@@ -372,7 +379,7 @@ pub fn npmrc_question(seen: &ShellFailure) -> String {
         _ => "npm install",
     };
     format!(
-        "This step ran `{}` and could not install packages because `~/.npmrc` is closed. Tamma keeps `~/.npmrc` closed to a step's commands so they can't read your private registry tokens. Install the packages yourself in the project folder (for example with `{install}`), then choose Try again to continue, or Stop.",
+        "This step ran `{}` and could not install packages. This may be because Tamma keeps `~/.npmrc` closed to Codex's commands so they can't read your private registry tokens (or because a token in the project's `.npmrc` is missing or invalid). Install the packages yourself in the project folder (for example with `{install}`), then choose Try again to continue, or Stop.",
         clip(&seen.command, 120)
     )
 }
@@ -411,6 +418,7 @@ mod tests {
         ShellTally {
             calls,
             trailing_failures: failures.iter().map(|(c, e)| fail(c, e)).collect(),
+            npmrc_closed: false,
             npmrc_failure: None,
         }
     }
@@ -648,36 +656,44 @@ mod tests {
 
     #[test]
     fn closed_npmrc_produces_plain_message_and_ignores_ordinary_failures() {
-        let auth = turn(
+        // Without `npmrc_closed` (other driver, or no `~/.npmrc`), never triggers.
+        let other_driver = turn(
             1,
             &[(
                 "pnpm install",
                 "ERR_PNPM_FETCH_401 GET https://registry.example.test/pkg: Unauthorized - 401",
             )],
         );
-        let seen = closed_npmrc(&auth).expect("should match 401 pnpm install");
+        assert!(closed_npmrc(&other_driver).is_none());
+
+        let mut auth = other_driver;
+        auth.npmrc_closed = true;
+        let seen = closed_npmrc(&auth).expect("should match 401 pnpm install when npmrc_closed");
         let msg = npmrc_question(seen);
         assert!(msg.contains("~/.npmrc"), "{msg}");
+        assert!(msg.contains("may be because"), "{msg}");
         assert!(msg.contains("pnpm install"), "{msg}");
         assert!(msg.contains("project folder"), "{msg}");
         assert!(msg.contains("Try again"), "{msg}");
 
-        let ordinary = turn(
+        let mut ordinary = turn(
             1,
             &[(
                 "npm install nonexistent-pkg",
                 "npm error code E404\nnpm error 404 Not Found",
             )],
         );
+        ordinary.npmrc_closed = true;
         assert!(closed_npmrc(&ordinary).is_none());
 
-        let test_401 = turn(
+        let mut test_401 = turn(
             1,
             &[(
                 "npm test",
                 "FAIL test/api.test.js: expected 401 Unauthorized\nnpm ERR! code E401",
             )],
         );
+        test_401.npmrc_closed = true;
         assert!(closed_npmrc(&test_401).is_none());
     }
 }

@@ -5528,9 +5528,6 @@ impl Workflows {
         if let Some(seen) = shell::broken(&shell_streak).cloned() {
             return self.devrun_shell_stop(row, shell_streak, &seen);
         }
-        if let Some(seen) = shell::closed_npmrc(&reply.shell).cloned() {
-            return self.devrun_npmrc_stop(row, shell_streak, &seen);
-        }
         let mut parsed = if stopped {
             let mut facts = facts.clone();
             facts.notes = Some(STOPPED_TURN_NOTE.into());
@@ -5549,6 +5546,13 @@ impl Workflows {
             &mut parsed.receipt,
             StepReceipt::with_status(Status::Failed),
         );
+        // Only stop on a closed-`~/.npmrc` install failure when the step did not succeed and
+        // this turn actually closed an existing `~/.npmrc`.
+        if !stopped && receipt.status != Status::Succeeded {
+            if let Some(seen) = shell::closed_npmrc(&reply.shell).cloned() {
+                return self.devrun_npmrc_stop(row, shell_streak, &seen);
+            }
+        }
         let prior_facts = facts.clone();
         let mut facts = parsed.facts.clone();
         facts.shell_failures = shell_streak;
@@ -5992,7 +5996,7 @@ impl Workflows {
                 &r,
                 json!({"waitId": wait_id, "reasonCode": shell::CLOSED_NPMRC, "questions": 0}),
             )?;
-            let headline = "This step could not install packages because Tamma keeps `~/.npmrc` closed to a step's commands so they can't read your private registry tokens. Install the packages yourself in the project folder, then choose Try again to continue.";
+            let headline = "This step could not install packages. This may be because Tamma keeps `~/.npmrc` closed to Codex's commands so they can't read your private registry tokens (or because a token in the project's `.npmrc` is missing or invalid). Install the packages yourself in the project folder, then choose Try again to continue.";
             let chat_note = match r.wait.as_ref() {
                 Some(wait_ref) => crate::orc::asks::format_wait_chat_note(headline, wait_ref, false),
                 None => headline.to_owned(),

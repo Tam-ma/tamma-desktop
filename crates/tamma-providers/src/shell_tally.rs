@@ -24,6 +24,10 @@ pub struct ShellFailure {
     pub error: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// The shell commands of one turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ShellTally {
@@ -31,8 +35,11 @@ pub struct ShellTally {
     pub calls: u32,
     /// The failures since the last successful shell command (oldest first, bounded).
     pub trailing_failures: Vec<ShellFailure>,
-    /// The latest unresolved `npm`, `pnpm`, or `yarn` failure caused by a closed `~/.npmrc`,
-    /// preserved across unrelated commands until a later package-manager command succeeds.
+    /// True only when Codex ran this turn with its closed list AND `~/.npmrc` existed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub npmrc_closed: bool,
+    /// The latest unresolved `npm`, `pnpm`, or Yarn 1 install failure caused by a closed
+    /// `~/.npmrc`, preserved across unrelated commands until a later install succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub npmrc_failure: Option<ShellFailure>,
     #[serde(skip)]
@@ -66,18 +73,10 @@ fn clip_error(text: &str, max: usize) -> String {
 /// Wrappers that run the program named after them.
 const WRAPPERS: &[&str] = &["sudo", "env", "time", "exec", "nohup"];
 
-/// Package-manager subcommands that contact a registry or need credentials from `~/.npmrc`.
-const NPM_REGISTRY_SUBS: &[&str] = &[
-    "install", "i", "ci", "add", "update", "up", "upgrade", "dedupe", "outdated", "audit", "view",
-    "info", "show", "pack", "publish", "whoami", "ping", "login", "adduser", "dlx",
-];
-const PNPM_REGISTRY_SUBS: &[&str] = &[
-    "install", "i", "add", "update", "up", "fetch", "outdated", "audit", "view", "info", "pack",
-    "publish", "whoami", "dlx", "store",
-];
-const YARN_REGISTRY_SUBS: &[&str] = &[
-    "install", "add", "up", "upgrade", "info", "npm", "pack", "publish", "dlx",
-];
+/// Package-manager install subcommands that may need credentials from `~/.npmrc`.
+const NPM_INSTALL_SUBS: &[&str] = &["install", "i", "ci", "add", "update", "up", "upgrade"];
+const PNPM_INSTALL_SUBS: &[&str] = &["install", "i", "add", "update", "up", "fetch"];
+const YARN_INSTALL_SUBS: &[&str] = &["install", "add", "up", "upgrade"];
 
 fn split_simple_commands(command: &str) -> Vec<&str> {
     let bytes = command.as_bytes();
@@ -204,15 +203,15 @@ fn npm_manager_invocation(command: &str) -> Option<(String, bool)> {
             sub = Some(arg);
             break;
         }
-        let registry_sub = match (prog.as_str(), sub) {
-            ("npm", Some(s)) => NPM_REGISTRY_SUBS.contains(&s),
-            ("pnpm", Some(s)) => PNPM_REGISTRY_SUBS.contains(&s),
+        let install_sub = match (prog.as_str(), sub) {
+            ("npm", Some(s)) => NPM_INSTALL_SUBS.contains(&s),
+            ("pnpm", Some(s)) => PNPM_INSTALL_SUBS.contains(&s),
             // Bare `yarn` (with or without flags) runs `yarn install`.
             ("yarn", None) => true,
-            ("yarn", Some(s)) => YARN_REGISTRY_SUBS.contains(&s),
+            ("yarn", Some(s)) => YARN_INSTALL_SUBS.contains(&s),
             _ => false,
         };
-        return Some((prog, registry_sub));
+        return Some((prog, install_sub));
     }
     None
 }
@@ -242,7 +241,11 @@ fn is_direct_npmrc_permission_error(lower: &str) -> bool {
 }
 
 /// Whether `output` shows a package-manager registry authentication failure (401 / ENEEDAUTH).
+/// Yarn 2+ (`YN0041`) is excluded because Yarn Berry does not read `~/.npmrc`.
 fn is_registry_auth_error(lower: &str) -> bool {
+    if lower.contains("yn0041") {
+        return false;
+    }
     let explicit = [
         "code e401",
         "code eneedauth",
@@ -250,7 +253,6 @@ fn is_registry_auth_error(lower: &str) -> bool {
         "err_pnpm_fetch_401",
         "err_pnpm_no_auth",
         "this request requires auth credentials",
-        "yn0041",
     ]
     .iter()
     .any(|m| lower.contains(m));
@@ -273,19 +275,20 @@ fn is_registry_auth_error(lower: &str) -> bool {
     mentions_401 && pm_shaped
 }
 
-/// Narrowly recognises a failed `npm`, `pnpm`, or `yarn` command caused by `~/.npmrc` being
-/// closed: either a direct permission error reading `.npmrc`, or a registry 401/auth error on
-/// a package-manager registry command. Ordinary failures (`E404`, `ERESOLVE`, `ETIMEDOUT`,
-/// test failures in `npm test`, non-`.npmrc` `EACCES`) return `false`.
+/// Narrowly recognises a failed `npm`, `pnpm`, or Yarn 1 install command that may be caused by
+/// `~/.npmrc` being closed: either a direct permission error reading `.npmrc`, or a registry
+/// 401/auth error on a package-manager install command. Non-install commands (`npm view`,
+/// `npm audit`, `npm whoami`, `npm test`), Yarn 2+ (`YN0041`), and ordinary failures (`E404`,
+/// `ERESOLVE`, `ETIMEDOUT`, non-`.npmrc` `EACCES`) return `false`.
 pub fn is_closed_npmrc_failure(command: &str, output: &str) -> bool {
-    let Some((_, registry_sub)) = npm_manager_invocation(command) else {
+    let Some((_, install_sub)) = npm_manager_invocation(command) else {
         return false;
     };
     let lower = output.to_ascii_lowercase();
     if is_direct_npmrc_permission_error(&lower) {
         return true;
     }
-    registry_sub && is_registry_auth_error(&lower)
+    install_sub && is_registry_auth_error(&lower)
 }
 
 /// The command text of a shell tool call, or `None` when the tool is not a shell tool. Only a
@@ -421,10 +424,6 @@ mod tests {
                 "error An unexpected error occurred: \"https://registry.example.test/pkg: Request failed \\\"401 Unauthorized\\\"\"",
             ),
             (
-                "yarn add @scope/pkg",
-                "YN0041: Invalid authentication (401 Unauthorized)",
-            ),
-            (
                 "pnpm run build",
                 "Error: EACCES: permission denied, open '/home/dev/.npmrc'",
             ),
@@ -433,8 +432,25 @@ mod tests {
             assert!(is_closed_npmrc_failure(cmd, err), "should match: {cmd}");
         }
 
-        // Ordinary failures must never be misclassified as closed ~/.npmrc.
+        // Ordinary failures, non-install commands, and Yarn 2+ (which never reads ~/.npmrc) must
+        // never be misclassified.
         let cases_no_match = [
+            (
+                "yarn add @scope/pkg",
+                "YN0041: Invalid authentication (401 Unauthorized)",
+            ),
+            (
+                "npm view @scope/pkg",
+                "npm error code E401\nnpm error Unable to authenticate",
+            ),
+            (
+                "npm audit",
+                "npm error code E401\nnpm error Unable to authenticate",
+            ),
+            (
+                "npm whoami",
+                "npm error code ENEEDAUTH\nnpm error need auth",
+            ),
             (
                 "npm install missing-pkg",
                 "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/missing-pkg",

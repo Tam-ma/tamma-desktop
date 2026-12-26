@@ -2032,6 +2032,8 @@ pub struct TurnExecutionContext {
     inherited_env: InheritedEnvSlot,
     /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
     cli: CliSlot,
+    /// True when the driver closed an existing `~/.npmrc` file for this turn (Codex closed list).
+    npmrc_closed: Arc<AtomicBool>,
 }
 
 /// The environment the agent's shell inherits, once the turn's launch recorded it
@@ -2301,7 +2303,18 @@ impl TurnExecutionContext {
             claude_config_dir: Arc::default(),
             inherited_env: Arc::default(),
             cli: Arc::default(),
+            npmrc_closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Marks that this turn ran with an existing `~/.npmrc` closed by the driver's sandbox.
+    pub fn mark_npmrc_closed(&self) {
+        self.npmrc_closed.store(true, Ordering::Release);
+    }
+
+    /// Whether this turn ran with an existing `~/.npmrc` closed by the driver's sandbox.
+    pub fn npmrc_closed(&self) -> bool {
+        self.npmrc_closed.load(Ordering::Acquire)
     }
 
     pub fn with_worker_commit_grace(mut self, grace: Duration) -> Self {

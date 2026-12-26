@@ -304,6 +304,19 @@ impl ScriptedDevAgent {
         reply: Value,
         failures: &[(&str, &str)],
     ) {
+        self.on_with_shell_failures_npmrc(kind, stage, reply, failures, false);
+    }
+
+    /// Like [`Self::on_with_shell_failures`], setting whether Codex closed an existing `~/.npmrc`
+    /// for that turn.
+    pub fn on_with_shell_failures_npmrc(
+        &self,
+        kind: Kind,
+        stage: &str,
+        reply: Value,
+        failures: &[(&str, &str)],
+        npmrc_closed: bool,
+    ) {
         lock(&self.queues)
             .entry((kind.as_str().to_owned(), stage.to_owned()))
             .or_default()
@@ -320,6 +333,7 @@ impl ScriptedDevAgent {
                             error: (*error).to_owned(),
                         })
                         .collect(),
+                    npmrc_closed,
                     npmrc_failure: None,
                 },
             });

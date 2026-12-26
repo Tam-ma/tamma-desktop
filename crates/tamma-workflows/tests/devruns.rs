@@ -4629,26 +4629,49 @@ fn stopping_at_a_broken_shell_ends_the_run() {
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
 
-/// A step whose `npm`, `pnpm`, or `yarn` command fails because `~/.npmrc` is closed stops with a
-/// plain message naming `~/.npmrc` and instructing the person to install packages in the project
-/// folder and continue. Ordinary npm failures do not trigger this stop.
+/// A step whose `npm`, `pnpm`, or Yarn 1 install fails when Codex closed an existing `~/.npmrc`
+/// stops with a plain message naming `~/.npmrc` ("may be because") and instructing the person to
+/// install packages in the project folder and continue. Non-Codex / missing-`~/.npmrc` turns,
+/// successful steps, and ordinary npm failures do not trigger this stop.
 #[test]
 fn closed_npmrc_install_failure_stops_step_with_plain_message_and_continues_on_retry() {
+    // 1) Other driver or no `~/.npmrc` (`npmrc_closed = false`): even a blocked 401 install must
+    //    NOT stop on `closed_npmrc`.
+    let f0 = fx();
+    let wf0 = f0.open();
+    f0.agent.on_with_shell_failures_npmrc(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "blocked", "document": "npm install returned 401."}),
+        &[(
+            "npm install",
+            "npm error code E401\nnpm error Unable to authenticate, your authentication token seems to be invalid.",
+        )],
+        false,
+    );
+    let id0 = wf0.devrun_start(&coding_spec(&f0)).unwrap();
+    wf0.devrun_drive(&id0).unwrap();
+    assert_ne!(get(&wf0, &id0)["wait"]["reason_code"], "closed_npmrc");
+
+    // 2) With `npmrc_closed = true`:
+    //    - A SUCCEEDED step with an earlier 401 `npm install` must NOT stop.
+    //    - A non-succeeded step with a 401 `npm install` stops on `closed_npmrc` with "may be
+    //      because", and continues cleanly on retry.
     let f = fx();
     let wf = f.open();
     f.runner.push(0, PASS4); // before red
     f.runner.push(101, RED2); // after the red turn once packages are installed
-    f.agent.on_with_shell_failures(
+    f.agent.on_with_shell_failures_npmrc(
         Kind::Coding,
         coding::DESIGN,
         json!({"status": "succeeded", "document": "Design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
-        // Ordinary 404 npm failure must NOT trigger the closed-`.npmrc` stop.
         &[(
-            "npm install missing-pkg",
-            "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/missing-pkg",
+            "npm install",
+            "npm error code E401\nnpm error Unable to authenticate, your authentication token seems to be invalid.",
         )],
+        true,
     );
-    f.agent.on_with_shell_failures(
+    f.agent.on_with_shell_failures_npmrc(
         Kind::Coding,
         coding::RED,
         json!({"status": "blocked", "document": "npm install returned 401."}),
@@ -4656,6 +4679,7 @@ fn closed_npmrc_install_failure_stops_step_with_plain_message_and_continues_on_r
             "npm install",
             "npm error code E401\nnpm error Unable to authenticate, your authentication token seems to be invalid.",
         )],
+        true,
     );
     let id = wf.devrun_start(&coding_spec(&f)).unwrap();
     wf.devrun_drive(&id).unwrap();
@@ -4666,6 +4690,7 @@ fn closed_npmrc_install_failure_stops_step_with_plain_message_and_continues_on_r
     assert_eq!(r["wait"]["reason_code"], "closed_npmrc", "{r}");
     let question = r["wait"]["question"].as_str().unwrap();
     assert!(question.contains("~/.npmrc"), "{question}");
+    assert!(question.contains("may be because"), "{question}");
     assert!(question.contains("project folder"), "{question}");
     assert!(question.contains("npm install"), "{question}");
     assert!(question.contains("Try again"), "{question}");
