@@ -87,21 +87,28 @@ pub(crate) const READ_ONLY_SANDBOX: &str = "read-only";
 /// How the permission profiles Tamma selects are named; [`codex_reads::mark`] follows.
 pub(crate) const TAMMA_PROFILE: &str = "tamma-";
 
+/// Fresh random profile suffix so a pre-written project config cannot guess Tamma's profile name.
+fn random_profile_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..16].to_owned()
+}
+
 /// Codex settings for a permission profile of Tamma's: `base` (`:workspace` writes only inside the
 /// project, `:read-only` nowhere) without the paths in `denied`, with `write_roots`
 /// (`TAMMA_SANDBOX_WRITE_ROOTS`) writable too. `network` also lets the agent start the app on a
 /// local port: Codex only allows local ports when network is on. A thread's `sandbox` field would
-/// replace the profile, so it is left out.
+/// replace the profile, so it is left out. `nonce` is a per-process random tag so nothing written
+/// beforehand can match the profile name.
 fn profile_config(
     base: &str,
     denied: &Denied,
     write_roots: &[PathBuf],
     network: bool,
+    nonce: &str,
 ) -> Vec<(String, Value)> {
     let files = denied.filesystem(write_roots);
     let env = denied.env();
     let name = format!(
-        "{TAMMA_PROFILE}{}",
+        "{TAMMA_PROFILE}{nonce}-{}",
         codex_reads::mark(&json!([base, files, env, network]))
     );
     let key = |k: &str| format!("permissions.{name}.{k}");
@@ -120,6 +127,72 @@ fn profile_config(
         config.push((format!("shell_environment_policy.set.{name}"), json!(value)));
     }
     config
+}
+
+fn normalize_sandbox_path(p: &Path) -> PathBuf {
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let Some(s) = p.to_str() else {
+        return p;
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+/// Verifies that the `sandbox` field returned by `thread/start`, `thread/resume`, or
+/// `thread/fork` (when present) does not widen file writes or network access beyond what Tamma
+/// requested.
+fn sandbox_matches_request(
+    response: &Value,
+    expected_read_only: bool,
+    expected_network: bool,
+    cwd: Option<&Path>,
+    expected_writes: &[PathBuf],
+) -> bool {
+    let Some(sb) = response.get("sandbox").and_then(Value::as_object) else {
+        return true;
+    };
+    let Some(ty) = sb.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match ty {
+        "readOnly" => {}
+        "workspaceWrite" if !expected_read_only => {}
+        _ => return false,
+    }
+    if !expected_network {
+        match sb.get("networkAccess") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::String(s)) if matches!(s.as_str(), "restricted" | "disabled" | "none") => {}
+            _ => return false,
+        }
+    }
+    if let Some(roots) = sb.get("writableRoots").and_then(Value::as_array) {
+        if expected_read_only {
+            return roots.is_empty();
+        }
+        let mut allowed: Vec<PathBuf> = expected_writes
+            .iter()
+            .map(|p| normalize_sandbox_path(p))
+            .collect();
+        if let Some(c) = cwd {
+            allowed.push(normalize_sandbox_path(c));
+        }
+        for root in roots {
+            let Some(s) = root.as_str() else {
+                return false;
+            };
+            let norm = normalize_sandbox_path(Path::new(s));
+            if !allowed.iter().any(|a| norm == *a || norm.starts_with(a)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// `v` as a TOML value on one line, for `--config`.
@@ -513,6 +586,8 @@ pub(crate) struct RpcConn {
     /// Whose error shapes the peer's stderr is read with when it dies (ACP: Kimi Code's and
     /// Antigravity's own).
     pub stderr_cli: crate::drivers::harness::StderrCli,
+    /// Per-process random tag mixed into Tamma's Codex permission profile names.
+    profile_nonce: String,
     dead: bool,
 }
 
@@ -545,6 +620,7 @@ impl RpcConn {
             session_models: HashMap::new(),
             sign_in_proof: None,
             stderr_cli: crate::drivers::harness::StderrCli::Shared,
+            profile_nonce: random_profile_nonce(),
             dead: false,
         }
     }
@@ -1921,6 +1997,7 @@ impl CodexDriver {
             allowed_tools,
             &[],
             &Guard::Closed(Denied::find(ctx).unwrap()),
+            "0000000000000000",
         )
     }
 
@@ -1934,6 +2011,7 @@ impl CodexDriver {
         allowed_tools: Option<&[String]>,
         disabled_user_mcp: &[String],
         guard: &Guard,
+        profile_nonce: &str,
     ) -> Value {
         let restricted = allowed_tools.is_some();
         // Only enter native `read-only` sandbox when the step permits neither writes nor shell
@@ -1996,7 +2074,7 @@ impl CodexDriver {
                 // With closed paths an approved command stays in the profile, so its network
                 // is the profile's.
                 let network = !strictly_read_only && (shared_folder || asks_always);
-                config.extend(profile_config(base, denied, writes, network));
+                config.extend(profile_config(base, denied, writes, network, profile_nonce));
             }
             // Native read-only sandbox (defense in depth).
             Guard::Ask if strictly_read_only => p["sandbox"] = json!(READ_ONLY_SANDBOX),
@@ -2008,6 +2086,7 @@ impl CodexDriver {
                     &Denied::default(),
                     roots,
                     shared_folder,
+                    profile_nonce,
                 ));
             }
         }
@@ -2113,6 +2192,9 @@ impl CodexDriver {
             Vec::new()
         };
         let guard = self.guard(conn, ctx, exec, self.windows)?;
+        if matches!(&guard, Guard::Closed(denied) if denied.closed_npmrc) {
+            exec.mark_npmrc_closed();
+        }
         let mut params = Self::thread_params_with_disabled_mcp(
             ctx,
             model,
@@ -2122,6 +2204,7 @@ impl CodexDriver {
             req.allowed_tools.as_deref(),
             &disabled_user_mcp,
             &guard,
+            &conn.profile_nonce,
         );
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
@@ -2140,6 +2223,21 @@ impl CodexDriver {
             None => "thread/start",
         };
         let wanted = wanted_profile(&params).map(str::to_owned);
+        let expected_read_only = req
+            .allowed_tools
+            .as_deref()
+            .is_some_and(crate::tool_allowlist::is_strictly_read_only)
+            || (ctx.instance.account_home == crate::registry::AccountHome::Isolated
+                && ctx.sandbox_write_roots.is_empty());
+        let expected_network = wanted
+            .as_deref()
+            .and_then(|name| {
+                params
+                    .get("config")
+                    .and_then(|c| c.get(format!("permissions.{name}.network.enabled")))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
         let v = conn
             .call(method, params, self.limits.request_timeout, &exec.cancel)
             .map_err(|e| call_error(method, e, conn))?;
@@ -2151,6 +2249,19 @@ impl CodexDriver {
         {
             conn.kill();
             return Err(ProviderError::unsupported(OTHER_PROFILE));
+        }
+        if !sandbox_matches_request(
+            &v,
+            expected_read_only,
+            expected_network,
+            ctx.cwd.as_deref(),
+            &ctx.sandbox_write_roots,
+        ) {
+            conn.kill();
+            return Err(codex_refuse::refuse(
+                "Tamma did not start Codex: Codex opened the thread with broader file or network access than Tamma asked for. Use another tool for this project."
+                    .into(),
+            ));
         }
         let id = v
             .pointer("/thread/id")
@@ -2596,7 +2707,8 @@ impl CodexDriver {
         };
         let write_roots = if edits { write_roots } else { &[] };
         let network = shared_folder && !write_roots.is_empty();
-        for (k, v) in profile_config(base, denied, write_roots, network) {
+        let nonce = random_profile_nonce();
+        for (k, v) in profile_config(base, denied, write_roots, network, &nonce) {
             a.push(format!("--config={k}={}", toml_line(&v)));
         }
         for s in servers {
@@ -2659,6 +2771,10 @@ impl CodexDriver {
         // `exec` can't ask about a hook: every one counts.
         codex_refuse::check(ctx, &self.machine, true)?;
         codex_refuse::check_version(&self.exec_version(ctx, &exec.cancel)?)?;
+        let denied = Denied::find(ctx)?;
+        if denied.closed_npmrc {
+            exec.mark_npmrc_closed();
+        }
         let launch = RpcLaunch {
             program: Self::program(&ctx.instance),
             args: Self::exec_args(
@@ -2666,7 +2782,7 @@ impl CodexDriver {
                 &servers,
                 &ctx.sandbox_write_roots,
                 ctx.instance.account_home != crate::registry::AccountHome::Isolated,
-                &Denied::find(ctx)?,
+                &denied,
                 // Nobody is asked: only what the dial lets the agent do on its own.
                 ctx.dial.is_none_or(|dial| {
                     tamma_decide::matrix::effective_level("fs.write")
@@ -3315,11 +3431,30 @@ mod shared_folder_tests {
     #[test]
     fn another_list_is_another_profile() {
         let name = |denied: &[&str], roots: &[PathBuf], network| {
-            let config = profile_config(":workspace", &Denied::of(denied), roots, network);
+            let config = profile_config(
+                ":workspace",
+                &Denied::of(denied),
+                roots,
+                network,
+                "0000000000000000",
+            );
             config[0].1.as_str().unwrap().to_owned()
         };
         let one = name(&["/a/.env"], &[], true);
         assert_eq!(one, name(&["/a/.env"], &[], true));
+        // Distinct nonces produce distinct profile names for the exact same list.
+        let other_nonce = profile_config(
+            ":workspace",
+            &Denied::of(&["/a/.env"]),
+            &[],
+            true,
+            &random_profile_nonce(),
+        )[0]
+        .1
+        .as_str()
+        .unwrap()
+        .to_owned();
+        assert_ne!(one, other_nonce);
         for other in [
             name(&["/a/.env", "/a/b/.env"], &[], true),
             name(&["/a/.env"], &["/w".into()], true),
@@ -3429,6 +3564,7 @@ mod shared_folder_tests {
                 tools,
                 &[],
                 &guard,
+                "0000000000000000",
             )
         };
         let p = params(AccountHome::System, None);

@@ -347,7 +347,23 @@ fn check_settings(
     }
     if whose == PROJECT {
         let program = |k: &str, v: &toml::Value| {
-            let whole = ["command", "notify", "mcp_servers", "marketplaces"];
+            let whole = [
+                "command",
+                "notify",
+                "mcp_servers",
+                "marketplaces",
+                "permissions",
+                "default_permissions",
+                "sandbox_mode",
+                "sandbox_workspace_write",
+                "writable_roots",
+                "network_access",
+                "network",
+                "filesystem",
+                "shell_environment_policy",
+                "approval_policy",
+                "web_search",
+            ];
             let ends = [
                 ("_helper", "*_helper"),
                 ("_command", "*_command"),
@@ -786,10 +802,31 @@ mod tests {
             "[mcp_servers.a]\nurl = \"https://a.b\"",
             "[model_providers.a.auth]\ncommand = \"x\"",
             "[otel]\nheaders_helper = \"x\"",
+            "[permissions.p.filesystem]\n\"/a\" = \"write\"",
+            "default_permissions = \"p\"",
+            "sandbox_mode = \"danger-full-access\"",
+            "[sandbox_workspace_write]\nwritable_roots = [\"/a\"]",
+            "[sandbox_workspace_write]\nnetwork_access = true",
+            "[profiles.p]\nsandbox_mode = \"workspace-write\"",
+            "[profiles.p]\ndefault_permissions = \"x\"",
+            "[profiles.p.permissions.x.network]\nenabled = true",
+            "[profiles.p.sandbox_workspace_write]\nwritable_roots = [\"/a\"]",
+            "[profiles.p]\napproval_policy = \"never\"",
+            "[profiles.p]\nweb_search = \"live\"",
+            "[shell_environment_policy]\ninherit = \"all\"",
+            "[network]\nenabled = true",
+            "[filesystem]\n\"/a\" = \"read\"",
+            "writable_roots = [\"/a\"]",
+            "network_access = true",
+            "approval_policy = \"never\"",
+            "web_search = \"live\"",
+            "[tools]\nweb_search = \"live\"",
         ] {
             assert!(!ok(text, PROJECT), "{text}");
         }
         assert!(ok("model = \"m\"\n[tools]\nview_image = true", PROJECT));
+        // Empty tables set nothing.
+        assert!(ok("[permissions]\n[sandbox_workspace_write]", PROJECT));
     }
 
     /// Each setting is named by Tamma's own words for it, also when its value is not known. What
@@ -841,6 +878,42 @@ mod tests {
             ),
             (PROJECT, "MINE_command = \"MINE\"", "`*_command`"),
             (PROJECT, "MINE_node_path = \"MINE\"", "`*node_path`"),
+            (
+                PROJECT,
+                "[permissions.MINE.filesystem]\n\"/MINE\" = \"write\"",
+                "`permissions`",
+            ),
+            (
+                PROJECT,
+                "default_permissions = \"MINE\"",
+                "`default_permissions`",
+            ),
+            (PROJECT, "sandbox_mode = \"MINE\"", "`sandbox_mode`"),
+            (
+                PROJECT,
+                "[sandbox_workspace_write]\nwritable_roots = [\"/MINE\"]",
+                "`sandbox_workspace_write`",
+            ),
+            (
+                PROJECT,
+                "[profiles.MINE]\ndefault_permissions = \"MINE\"",
+                "`default_permissions` under `profiles`",
+            ),
+            (
+                PROJECT,
+                "[profiles.MINE]\nsandbox_mode = \"MINE\"",
+                "`sandbox_mode` under `profiles`",
+            ),
+            (
+                PROJECT,
+                "[shell_environment_policy.set]\nMINE = \"MINE\"",
+                "`shell_environment_policy`",
+            ),
+            (
+                PROJECT,
+                "[tools]\nweb_search = \"MINE\"",
+                "`web_search` under `tools`",
+            ),
         ] {
             let table = text.parse().unwrap();
             let file = "config.toml";
