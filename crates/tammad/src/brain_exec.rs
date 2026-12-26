@@ -7194,9 +7194,7 @@ fn refusal(
         };
         return not_time(format!("Refused: this {reaches} a secret file."));
     }
-    if tamma_providers::approvals::is_worktree_escape_refusal(request, &entries)
-        || attribution_policy.worktree_escape_denied(scope, request)
-    {
+    if tamma_providers::approvals::is_worktree_escape_refusal(request, &entries) {
         return not_time(tamma_providers::turns::WORKTREE_ESCAPE_REFUSAL.to_owned());
     }
     if attribution_policy.refused(scope, request)

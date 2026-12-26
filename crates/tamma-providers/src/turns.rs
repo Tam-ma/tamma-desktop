@@ -2623,7 +2623,9 @@ impl ApprovalHandler for RegistryApprovals {
                         REMEMBERED_REFUSAL
                     } else if policy.outside_project(cwd, req).is_some() {
                         OUTSIDE_REFUSAL
-                    } else if policy.worktree_escape_denied(cwd, req) {
+                    } else if policy.worktree_escape_denied(cwd, req)
+                        && !policy.net_refused(cwd, req)
+                    {
                         WORKTREE_ESCAPE_REFUSAL
                     } else if policy.env_denied(cwd, req) {
                         ENV_REFUSAL
@@ -6841,6 +6843,15 @@ mod tests {
         let entries: Vec<_> = classified.request.action.all_entries().collect();
         assert!(crate::env_access::is_worktree_escape_refusal(
             &cd_escape, &entries
+        ));
+        // Mixed command (worktree escape + another refused floor) must not use the escape text.
+        let other_refused =
+            tamma_decide::decision::ActionEntry::always_human("net.request", "Blocked site")
+                .with_refused(true, None);
+        let mut mixed = entries.clone();
+        mixed.push(&other_refused);
+        assert!(!crate::env_access::is_worktree_escape_refusal(
+            &cd_escape, &mixed
         ));
         assert!(!WORKTREE_ESCAPE_REFUSAL.contains("worktrees"));
         assert!(!WORKTREE_ESCAPE_REFUSAL.contains("settings"));
