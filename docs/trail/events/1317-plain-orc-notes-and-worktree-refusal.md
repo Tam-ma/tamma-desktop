@@ -9,7 +9,7 @@ agent: antigravity
 ---
 
 ## What happened
-1. Removed the redundant Orchestrator AI wake-up from `orc::run_fixing` (the plain-code chat update via `record_message` and `ORC.MESSAGE.APPENDED` stays unchanged) and added `orc::plain_start_announcement` so a tool round that completes `workflow.start` (alone or with lookups) announces the started run in plain code without a follow-up AI turn.
+1. Removed the redundant Orchestrator AI wake-up from `orc::run_fixing` (the plain-code chat update via `record_message` and `ORC.MESSAGE.APPENDED` stays unchanged) and added `orc::plain_start_announcement` so a turn whose only tool call is a completed non-dry-run `workflow.start` announces the started run in plain code without a follow-up AI turn.
 2. Added `WORKTREE_ESCAPE_REFUSAL` in `tamma-providers` (`turns.rs`, `approvals.rs`, `env_access.rs`) and `tammad` (`brain_exec.rs`) when a shell command is refused specifically for stepping out of its managed worktree (`StateRootTriggerKind::OpenedPath` on `dir`/`worktrees`), keeping the refusal rule unchanged and revealing nothing about Tamma's internal folder.
 
 ## What we learned

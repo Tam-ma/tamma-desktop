@@ -4815,12 +4815,9 @@ impl Workflows {
             }
             // When `workflow.start` was the only tool call in the turn and completed (not a dry
             // run), end directly without spending a follow-up AI turn just to say "I've started".
-            if let Some(started_announcement) = plain_start_announcement(
-                &tool_results,
-                reply.tool_calls.len(),
-                emitted_step_text,
-                &text,
-            ) {
+            if let Some(started_announcement) =
+                plain_start_announcement(&tool_results, emitted_step_text, &text)
+            {
                 break (started_announcement, None, None);
             }
             req.prompt
@@ -5264,11 +5261,10 @@ fn starts_work(tool: &str) -> bool {
 /// never dropped.
 fn plain_start_announcement(
     tool_results: &[Value],
-    round_count: usize,
     emitted_step_text: bool,
     user_text: &str,
 ) -> Option<String> {
-    if round_count != 1 || tool_results.len() != 1 {
+    if tool_results.len() != 1 {
         return None;
     }
     let r = &tool_results[0];
@@ -6069,24 +6065,24 @@ mod chat_attachment_tests {
             "result": {"workflow_id": "wf-123"},
         });
         assert_eq!(
-            plain_start_announcement(std::slice::from_ref(&started), 1, false, "Fix the bug"),
+            plain_start_announcement(std::slice::from_ref(&started), false, "Fix the bug"),
             Some("Started coding (run wf-123).".to_owned())
         );
         // When step text was already emitted in the person's language, emit no extra line.
         assert_eq!(
-            plain_start_announcement(std::slice::from_ref(&started), 1, true, "Fix the bug"),
+            plain_start_announcement(std::slice::from_ref(&started), true, "Fix the bug"),
             Some(String::new())
         );
         // Arabic user message gets Arabic announcement.
         assert_eq!(
-            plain_start_announcement(std::slice::from_ref(&started), 1, false, "أصلح الخطأ"),
+            plain_start_announcement(std::slice::from_ref(&started), false, "أصلح الخطأ"),
             Some("تم بدء coding (التشغيل wf-123).".to_owned())
         );
 
         // Lookups in the same round keep their follow-up turn so their answer is never dropped.
         let lookup = json!({"tool": "workflow.status", "status": "completed"});
         assert_eq!(
-            plain_start_announcement(&[lookup, started.clone()], 2, false, "Status and start"),
+            plain_start_announcement(&[lookup, started.clone()], false, "Status and start"),
             None
         );
 
@@ -6096,20 +6092,20 @@ mod chat_attachment_tests {
             "dry_run": true,
             "result": {"workflow_id": "wf-dry"},
         });
-        assert_eq!(plain_start_announcement(&[dry], 1, false, "Dry run"), None);
+        assert_eq!(plain_start_announcement(&[dry], false, "Dry run"), None);
 
         let pending_card = json!({
             "tool": "workflow.start",
             "status": "approval_required",
         });
         assert_eq!(
-            plain_start_announcement(&[pending_card], 1, false, "Start"),
+            plain_start_announcement(&[pending_card], false, "Start"),
             None
         );
 
         let denied = json!({"tool": "workflow.cancel", "status": "denied"});
         assert_eq!(
-            plain_start_announcement(&[started, denied], 2, false, "Start"),
+            plain_start_announcement(&[started, denied], false, "Start"),
             None
         );
     }

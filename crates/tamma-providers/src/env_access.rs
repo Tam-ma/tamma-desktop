@@ -1548,18 +1548,26 @@ pub fn is_worktree_escape_trigger(trigger: &StateRootTrigger) -> bool {
         && trigger.entry.name == "worktrees"
 }
 
-/// True when `req` is a shell command and at least one refused action entry carries a
-/// worktree-escape `StateRootTrigger`. Non-shell tools (`Read`, `Write`, `Edit`, `Glob`, ...)
-/// always return `false`.
+/// True when `req` is a shell command, at least one action entry is refused, and every refused
+/// entry carries a worktree-escape `StateRootTrigger`. Non-shell tools (`Read`, `Write`, `Edit`,
+/// `Glob`, ...) and mixed commands that also hit another refused floor always return `false`.
 pub fn is_worktree_escape_refusal(req: &ApprovalRequest, entries: &[&ActionEntry]) -> bool {
     let canonical = crate::tool_actions::canonical(req);
-    is_shell(&canonical)
-        && entries.iter().any(|e| {
-            e.refused
-                && e.state_root_trigger
-                    .as_ref()
-                    .is_some_and(is_worktree_escape_trigger)
-        })
+    if !is_shell(&canonical) {
+        return false;
+    }
+    let mut refused_count = 0usize;
+    for entry in entries.iter().filter(|e| e.refused) {
+        refused_count += 1;
+        if !entry
+            .state_root_trigger
+            .as_ref()
+            .is_some_and(is_worktree_escape_trigger)
+        {
+            return false;
+        }
+    }
+    refused_count > 0
 }
 
 /// True when the environment access floor refuses `req` specifically because a shell command

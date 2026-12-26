@@ -6802,13 +6802,11 @@ mod tests {
     fn cd_parent_from_managed_worktree_uses_worktree_escape_refusal_not_env_refusal() {
         static TEST_STATE: std::sync::LazyLock<std::path::PathBuf> =
             std::sync::LazyLock::new(|| {
-                if let Some(existing) = tamma_decide::env_floor::state_root() {
-                    return std::fs::canonicalize(&existing).unwrap_or(existing);
-                }
                 let dir = tempfile::tempdir().unwrap().keep();
                 let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
                 tamma_decide::env_floor::set_state_root(&canon);
-                canon
+                let active = tamma_decide::env_floor::state_root().unwrap();
+                std::fs::canonicalize(&active).unwrap_or(active)
             });
         let state = &*TEST_STATE;
         let run_dir = tempfile::Builder::new()
