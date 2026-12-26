@@ -3116,6 +3116,28 @@ fn dev_mint(r: &mut DevRun, run_id: &str) -> String {
 /// The wire decision for a policy decision; records how the run ended.
 fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
     r.last = d.clone();
+    if d["kind"] == "await_human" {
+        let w = &d["body"];
+        let text = |k: &str| w[k].as_str().unwrap_or_default();
+        let choices: Vec<&str> = w["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        // A test's server asks only what the real one does.
+        assert!(
+            crate::server_steps::server_asks(
+                &r.workflow,
+                text("stage_id"),
+                text("kind"),
+                text("reason_code"),
+                &choices
+            ),
+            "{} asks no such question: {w}",
+            r.workflow
+        );
+    }
     match d["kind"].as_str() {
         Some("execute") => {
             r.steps += 1;
@@ -3311,6 +3333,22 @@ fn dev_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             400,
             ErrorCode::BadRequest,
             "receipt outside the cell's limits",
+        );
+    }
+    // The server hands a step out again when its report lacks a part it needs; here that is a
+    // fault of the code under test.
+    let lacks = crate::server_steps::server_step(&r.workflow, &req.stage_id)
+        .filter(|_| body["receipt"]["status"] == "succeeded")
+        .and_then(|s| {
+            s.needs
+                .iter()
+                .find(|n| body["receipt"].pointer(n).is_none_or(Value::is_null))
+        });
+    if let Some(part) = lacks {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            &format!("the report of {} lacks {part}", req.stage_id),
         );
     }
     let Some((state, decision)) = policy.next_step(

@@ -170,6 +170,8 @@ pub const RESPOND_CHOICES: &[&str] = &[
     debug::CHOICE_BACK_TO_CODING,
     file_issue::CHOICE_APPROVE,
     file_issue::CHOICE_SKIP,
+    coding::CHOICE_ACCEPT,
+    coding::CHOICE_REVISE,
 ];
 pub use store::DevRunRow;
 

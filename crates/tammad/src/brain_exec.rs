@@ -4579,7 +4579,7 @@ fn open_issue(issue: &Value) -> Value {
 /// The review's decision and the findings that still need a response.
 fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, Vec<Value>)> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let doc = tamma_workflows::ports::extract_json_object(text)?;
+    let doc = tamma_workflows::ports::extract_review_object(text)?;
     let issues = doc["issues"].as_array();
     // Read as `is_polish_severity` reads polish: any case, surrounding spaces ignored.
     let blocking = |i: &Value| {
@@ -4862,22 +4862,32 @@ fn workflow_error_with_message(code: &str, message: &str) -> tamma_workflows::Wo
     tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
 }
 
+/// Why this version cannot run the flow `id`, though Tamma AI offers it. Triage works on one
+/// issue of the project's tracker, and no start here names one yet.
+fn not_startable_here(id: &str) -> Option<&'static str> {
+    (id == tamma_brain_client::triage::DESKTOP_TRIAGE_WORKFLOW_ID)
+        .then_some("Triage with Tamma AI is not available in this version yet.")
+}
+
 fn to_cloud_catalog_entries(
     catalog: tamma_brain_client::WorkflowCatalogResponse,
 ) -> Vec<tamma_workflows::service::CloudCatalogEntry> {
     catalog
         .workflows
         .into_iter()
-        .map(|e| tamma_workflows::service::CloudCatalogEntry {
-            id: e.id,
-            title: e.title,
-            description: e.description,
-            workflow_version: e.workflow_version,
-            tier: e.tier.as_str().to_owned(),
-            delivers_changes: e.delivers_changes,
-            roles: e.roles.into_iter().map(|r| r.as_str().to_owned()).collect(),
-            available: e.available,
-            unavailable_reason: e.unavailable_reason,
+        .map(|e| {
+            let here = not_startable_here(&e.id);
+            tamma_workflows::service::CloudCatalogEntry {
+                id: e.id,
+                title: e.title,
+                description: e.description,
+                workflow_version: e.workflow_version,
+                tier: e.tier.as_str().to_owned(),
+                delivers_changes: e.delivers_changes,
+                roles: e.roles.into_iter().map(|r| r.as_str().to_owned()).collect(),
+                available: e.available && here.is_none(),
+                unavailable_reason: here.map(str::to_owned).or(e.unavailable_reason),
+            }
         })
         .collect()
 }
@@ -4915,6 +4925,12 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         workflow: &tamma_workflows::engine::WorkflowRow,
         playbook: &str,
     ) -> tamma_workflows::Result<tamma_workflows::service::CloudStart> {
+        if let Some(why) = not_startable_here(playbook) {
+            return Err(workflow_error_with_message(
+                tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE,
+                why,
+            ));
+        }
         let request = workflow.params["brief"].as_str().unwrap_or_default();
         let workflows = self.workflows.upgrade();
         // Work whose requirements were settled keeps the request and the document here: each
@@ -7885,6 +7901,24 @@ mod tests {
         ));
     }
 
+    /// Tamma AI offers triage; nothing here names the issue it works on, so it is not offered.
+    #[test]
+    fn a_flow_this_version_cannot_run_is_not_offered() {
+        let entry = |id: &str| json!({"id": id, "title": id, "tier": "full", "delivers_changes": true, "available": true});
+        let catalog = serde_json::from_value(json!({
+            "protocol_version": "v2",
+            "workflows": [entry("desktop-triage"), entry("desktop-issue-cycle")]
+        }))
+        .unwrap();
+        let entries = to_cloud_catalog_entries(catalog);
+        assert!(!entries[0].available);
+        assert!(entries[0]
+            .unavailable_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("not available")));
+        assert!(entries[1].available && entries[1].unavailable_reason.is_none());
+    }
+
     #[test]
     fn only_an_explicit_approval_can_authorize_delivery() {
         assert_eq!(reviewer_verdict(br#"{"verdict":"approve"}"#), Some(true));
@@ -7897,6 +7931,22 @@ mod tests {
             Some(false)
         );
         assert_eq!(reviewer_verdict(b"probably approved"), None);
+        // Prose that quotes code with braces, then the decision.
+        let prose = "`total` takes `{ rounded = false } = {}` now.\n\n";
+        let approve = "```json\n{\n  \"verdict\": \"approve\",\n  \"issues\": []\n}\n```";
+        let refuse = "{\"verdict\": \"reject\", \"issues\": []}";
+        let read = |reply: String| reviewer_verdict(reply.as_bytes());
+        assert_eq!(read(format!("{prose}{approve}")), Some(true));
+        assert_eq!(read(format!("{prose}{refuse}\n")), Some(false));
+        // An example without a decision before it changes nothing.
+        assert_eq!(
+            read(format!("{prose}{{\"rounded\": true}}\n\n{approve}")),
+            Some(true)
+        );
+        // Two decisions, text after it, or one that is quoted inside a line: no clear decision.
+        assert_eq!(read(format!("{prose}{refuse}\n\n{approve}")), None);
+        assert_eq!(read(format!("{prose}{approve}\nif `{{a}}` holds")), None);
+        assert_eq!(read(format!("{prose}It is not {refuse}")), None);
         assert_eq!(reviewer_verdict(br#"{"summary":"approve"}"#), None);
         assert_eq!(
             reviewer_verdict_details(

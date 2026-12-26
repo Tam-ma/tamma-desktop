@@ -637,7 +637,7 @@ describe("live projection", () => {
     expect(run().codingWait).toBeDefined();
 
     // Debugging ended without a root cause and the question came to you.
-    dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "needs_debug", askedBy: "orchestrator" });
+    dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "needs_debug", waitingFor: "human" });
     expect(run().codingAsks).toEqual({ kind: "coding", step: "green" });
     expect(run().codingWait).toBeUndefined();
     dev("DEVRUN.RUN.ANSWERED", { stage: "green" });

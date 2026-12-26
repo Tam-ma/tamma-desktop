@@ -2,6 +2,7 @@
 //! `contracts/server-steps.v1.json`, which the server's own tests read too. The mock server
 //! hands these steps out, so a change on either side fails a test.
 
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -26,6 +27,18 @@ pub struct FlowSteps {
     #[serde(default)]
     pub children: Vec<ChildFlow>,
     pub steps: Vec<ServerStep>,
+    /// What the flow may ask a person.
+    pub questions: Vec<FlowQuestion>,
+}
+
+/// A question the flow asks at any of `stages`. The order of `choices` says nothing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowQuestion {
+    pub stages: Vec<String>,
+    pub kind: String,
+    pub reason_code: String,
+    pub choices: Vec<String>,
 }
 
 /// A flow started at `stage`, and the stage it begins at itself.
@@ -78,6 +91,26 @@ pub fn server_step(flow: &str, stage: &str) -> Option<&'static ServerStep> {
         .find(|s| s.stage == stage)
 }
 
+/// Whether the flow asks this question with exactly these choices, in any order.
+pub fn server_asks(flow: &str, stage: &str, kind: &str, reason: &str, choices: &[&str]) -> bool {
+    let asked: BTreeSet<&str> = choices.iter().copied().collect();
+    server_steps()
+        .flows
+        .iter()
+        .filter(|f| f.flow == flow)
+        .flat_map(|f| &f.questions)
+        .any(|q| {
+            q.kind == kind
+                && q.reason_code == reason
+                && q.stages.iter().any(|s| s == stage)
+                && q.choices
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>()
+                    == asked
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -102,11 +135,30 @@ mod tests {
                     assert!(s.report.pointer(n).is_some(), "{at} needs {n}");
                 }
             }
+            for q in &f.questions {
+                let at = format!("{} {}", f.flow, q.reason_code);
+                assert!(!q.stages.is_empty() && !q.kind.is_empty(), "{at}");
+                let choices: HashSet<_> = q.choices.iter().collect();
+                assert_eq!(choices.len(), q.choices.len(), "{at}");
+                assert!(choices.len() > 1, "{at}");
+            }
             for c in &f.children {
                 assert!(server_step(&f.flow, &c.stage).is_some(), "{}", c.stage);
                 assert!(server_step(&c.flow, &c.begins_at).is_some(), "{}", c.flow);
             }
         }
+    }
+
+    #[test]
+    fn a_question_is_known_by_its_place_reason_and_choices() {
+        let asks = |stage, reason, choices: &[&str]| {
+            server_asks("desktop-coding", stage, "escalation", reason, choices)
+        };
+        assert!(asks("green", "needs_debug", &["retry", "abort"]));
+        assert!(asks("green", "needs_debug", &["abort", "retry"]));
+        assert!(!asks("green", "needs_debug", &["retry"]));
+        assert!(!asks("design", "needs_debug", &["retry", "abort"]));
+        assert!(!asks("green", "not_a_reason", &["retry", "abort"]));
     }
 
     /// A complete report leaves Desktop exactly as the file has it: no part is unknown to its

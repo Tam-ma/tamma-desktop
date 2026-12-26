@@ -1182,7 +1182,7 @@ impl DevBackend for RecoveryDevBackend {
 }
 
 #[test]
-fn devrun_unknown_instance_restarts_cleanly_and_forwards_escalation_answer() {
+fn devrun_unknown_instance_restarts_cleanly_and_forwards_the_choice_without_its_words() {
     let (mut h, repo) = Harness::new().with_git();
     let dev_agent = ScriptedDevAgent::new();
     let runner = SeqRunner::new();
@@ -1230,7 +1230,7 @@ fn devrun_unknown_instance_restarts_cleanly_and_forwards_escalation_answer() {
     assert_eq!(r["wait"]["kind"], "escalation", "{r}");
     assert!(r["wait"]["expires_at_ms"].is_null(), "{r}");
 
-    // Answering the escalation with choice "retry" + note forwards the person's answer!
+    // The choice goes to Tamma AI; the person's words stay on this computer.
     wf.devruns_respond(
         json!({
             "run_id": run_id,
@@ -1244,12 +1244,7 @@ fn devrun_unknown_instance_restarts_cleanly_and_forwards_escalation_answer() {
     let final_run = wf.devruns_get(json!({"run_id": run_id})).unwrap();
     assert_eq!(final_run["status"], "completed", "{final_run}");
     let forwarded = backend.respond_answers.lock().unwrap().clone();
-    assert_eq!(
-        forwarded,
-        vec![Some(
-            "Use in-process HTTP client instead of curl".to_owned()
-        )]
-    );
+    assert_eq!(forwarded, vec![None]);
 }
 
 // ---------------------------------------------------------------------------------------

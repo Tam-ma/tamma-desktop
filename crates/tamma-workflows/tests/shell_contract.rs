@@ -83,6 +83,24 @@ fn offered_choices(source: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The choices of Tamma AI's own coding and debugging questions, from the shared file.
+fn asked_by_tamma_ai() -> BTreeSet<String> {
+    let file: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tamma-brain-client/contracts/server-steps.v1.json"
+    ))
+    .unwrap();
+    let flows = file["flows"].as_array().unwrap();
+    let choices: BTreeSet<String> = flows
+        .iter()
+        .filter(|f| f["flow"] == "desktop-coding" || f["flow"] == "desktop-debug")
+        .flat_map(|f| f["questions"].as_array().unwrap())
+        .flat_map(|q| q["choices"].as_array().unwrap())
+        .map(|c| c.as_str().unwrap().to_owned())
+        .collect();
+    assert!(choices.contains("retry"));
+    choices
+}
+
 #[test]
 fn the_shell_takes_every_route_and_choice_tammad_takes() {
     assert_eq!(shell_list("REQUIREMENTS_ROUTES"), set(requirements::ROUTES));
@@ -99,7 +117,9 @@ fn tammads_lists_are_the_choices_its_waits_offer() {
         offered_in("requirements"),
         set(requirements::policy::CHOICES)
     );
-    assert_eq!(offered_in("devruns"), set(devruns::RESPOND_CHOICES));
+    let mut devrun_choices = offered_in("devruns");
+    devrun_choices.extend(asked_by_tamma_ai());
+    assert_eq!(devrun_choices, set(devruns::RESPOND_CHOICES));
     // Choices are offered only where the reader above looks, and only through
     // `WaitChoice::new`: a struct literal elsewhere would offer a choice it cannot see.
     for (path, code) in daemon_sources() {
@@ -108,7 +128,7 @@ fn tammads_lists_are_the_choices_its_waits_offer() {
         }
         if path != WAIT_CHOICE_HOME {
             assert!(
-                !code.contains("WaitChoice {"),
+                !code.replace("-> WaitChoice {", "").contains("WaitChoice {"),
                 "{path} builds a WaitChoice as a struct literal; use WaitChoice::new"
             );
         }

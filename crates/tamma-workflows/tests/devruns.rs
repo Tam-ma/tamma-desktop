@@ -1586,6 +1586,8 @@ struct FakeBrain {
     active_calls: Mutex<Vec<Option<String>>>,
     /// The choices this server marks for the Orchestrator (`orchestrator: true`) on its waits.
     marks: Mutex<Vec<&'static str>>,
+    /// The open question is the local policy's `repeating`, in this server's words.
+    asked_repeating: Mutex<bool>,
     /// Signed out: no new run can start here (`available`), shared by the pair.
     signed_out: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1655,6 +1657,37 @@ impl Inject {
     }
 }
 
+/// Fails when Tamma AI has no such question: the file both sides' tests read lists them.
+fn assert_the_server_asks(kind: Kind, w: &tamma_workflows::requirements::ReqWait) {
+    let file: Value = serde_json::from_str(include_str!(
+        "../../tamma-brain-client/contracts/server-steps.v1.json"
+    ))
+    .unwrap();
+    let flow = file["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["flow"] == kind.brain_workflow_id())
+        .unwrap();
+    let has = |list: &Value, id: &str| list.as_array().unwrap().iter().any(|v| v == id);
+    let known = flow["questions"].as_array().unwrap().iter().any(|q| {
+        q["kind"] == w.kind.as_str()
+            && q["reason_code"].as_str() == w.reason_code.as_deref()
+            && has(&q["stages"], &w.stage_id)
+            && q["choices"].as_array().unwrap().len() == w.options.len()
+            && w.options.iter().all(|o| has(&q["choices"], &o.id))
+    });
+    let choices: Vec<_> = w.options.iter().map(|o| o.id.as_str()).collect();
+    assert!(
+        known,
+        "{} {} {} {:?} {choices:?}",
+        kind.brain_workflow_id(),
+        w.stage_id,
+        w.kind,
+        w.reason_code
+    );
+}
+
 impl FakeBrain {
     fn pair() -> (Vec<Arc<FakeBrain>>, Arc<Mutex<Vec<String>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -1679,6 +1712,7 @@ impl FakeBrain {
                 respond_fails: Mutex::new(false),
                 refuses_automatic: Mutex::new(false),
                 marks: Mutex::new(Vec::new()),
+                asked_repeating: Mutex::new(false),
                 signed_out: signed_out.clone(),
             })
         };
@@ -1693,6 +1727,22 @@ impl FakeBrain {
         if let tamma_workflows::devruns::DevDecision::Await(w) = &mut a.decision {
             // The server's debug flow never offers to go back to coding.
             w.options.retain(|o| o.id != debug::CHOICE_BACK_TO_CODING);
+            // It asks about a stopped review at a step of its own.
+            if coding::is_review_decision(w.reason_code.as_deref()) {
+                w.stage_id = "settle_orchestrator".into();
+            }
+            // It asks to go on or to stop when a step keeps coming back the same.
+            let repeating = w.reason_code.as_deref() == Some(debug::REPEATING);
+            if repeating {
+                w.reason_code = Some("evidence_missing".into());
+                for o in &mut w.options {
+                    if o.id == debug::CHOICE_MORE_INFO {
+                        o.id = coding::CHOICE_RETRY.into();
+                    }
+                }
+            }
+            *self.asked_repeating.lock().unwrap() = repeating;
+            assert_the_server_asks(self.local.kind, w);
             let marks = self.marks.lock().unwrap();
             for o in &mut w.options {
                 o.orchestrator = marks.contains(&o.id.as_str());
@@ -1868,6 +1918,12 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             (needs_debug && choice == "retry" && answered_by == Some("person"))
                 .then_some("The person's words are on their computer.")
         });
+        let repeating = std::mem::take(&mut *self.asked_repeating.lock().unwrap());
+        let choice = if repeating && choice == coding::CHOICE_RETRY {
+            debug::CHOICE_MORE_INFO
+        } else {
+            choice
+        };
         self.local
             .respond(token, wait_id, choice, answer, answered_by, now_ms)
             .map(Self::mark)
@@ -14574,6 +14630,18 @@ const ACCEPTS: [&str; 4] = [
     "tech_debt_fix_next",
 ];
 
+/// The run's facts as stored.
+fn facts_text(f: &Fx, id: &str) -> String {
+    rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
 /// Keeps what this computer's last review said about critical findings.
 fn last_review(f: &Fx, id: &str, critical: bool) {
     let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
@@ -14603,7 +14671,7 @@ fn note_as_orchestrator(
 #[test]
 fn each_choice_at_a_stopped_review_follows_its_own_level_and_the_dial() {
     let major = Some("review.settle.diff.accept_major");
-    for reason in ["stuck", "round_cap_reached"] {
+    for reason in ["stuck", "round_cap_reached", "review_loop_stuck"] {
         for (choice, level) in ACCEPTS.map(|c| (c, 70)).into_iter().chain([("retry", 30)]) {
             let f = fx();
             let brains = FakeBrain::pair().0;
@@ -14707,6 +14775,10 @@ fn an_automatic_answer_that_is_not_taken_gives_the_question_to_the_person() {
         let r = get(&wf, &id);
         assert_eq!(r["wait"]["wait_id"], wait.as_str(), "{r}");
         assert_eq!(r["waiting_for_you"], true, "{r}");
+        let said = f.h.events_of("DEVRUN.RUN.WAITING").pop().unwrap();
+        assert_eq!(said["waitingFor"], "human", "{said}");
+        // Words of an answer that did not count steer nothing.
+        assert!(!facts_text(&f, &id).contains("shared helper"));
         for choice in ["known_issue", "retry"] {
             let e = note_as_orchestrator(&wf, &id, &wait, choice).unwrap_err();
             assert!(e.message.contains("Only the person"), "{}", e.message);
@@ -14720,6 +14792,42 @@ fn an_automatic_answer_that_is_not_taken_gives_the_question_to_the_person() {
         let sent = answers_sent(&brains[0], "known_issue");
         assert_eq!(sent.len(), 2, "refused: {refused}");
         assert_eq!(sent[1]["answered_by"], "person");
+    }
+}
+
+/// What the run's own last review found decides whether an accept may be automatic, whatever
+/// action the choice names.
+#[test]
+fn a_server_runs_own_review_decides_whether_an_accept_may_be_automatic() {
+    for (found, critical) in [
+        (finding("degraded", "specific_inputs", "major"), false),
+        (finding("data_loss", "common", "critical"), true),
+    ] {
+        for action in ["review.settle.diff.accept_major", "forge.pr.create"] {
+            let f = fx();
+            let brains = FakeBrain::pair().0;
+            let wf = f.open_on_brain(&brains);
+            let _woken = recording_waker(&wf);
+            let work = orchestrators_run(&f, &wf);
+            let id = self_review_that_sticks(&f, &work, &wf, found.clone());
+            let r = get(&wf, &id);
+            assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
+            let at = option_ids(&r)
+                .iter()
+                .position(|o| o == "tech_debt")
+                .unwrap();
+            let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+            db.execute(
+                &format!("UPDATE dev_runs SET wait = json_set(wait, '$.options[{at}].action_key', ?2) WHERE run_id = ?1"),
+                [&id, action],
+            )
+            .unwrap();
+            dial(&wf, 100);
+            brains[1].respond_with.lock().unwrap().push(halt());
+            let wait = r["wait"]["wait_id"].as_str().unwrap();
+            let out = note_as_orchestrator(&wf, &id, wait, "tech_debt");
+            assert_eq!(out.is_err(), critical, "{action}: {out:?}");
+        }
     }
 }
 
@@ -15526,7 +15634,7 @@ fn on_tamma_ai_the_person_decides_when_debugging_found_no_root_cause() {
         brains[0].respond_with.lock().unwrap().push(halt());
         let child = get(&wf, &child_id);
         wf.devruns_respond(
-            json!({"run_id": child_id, "wait_id": child["wait"]["wait_id"], "choice": "more_info", "note": "Nothing else is known."}),
+            json!({"run_id": child_id, "wait_id": child["wait"]["wait_id"], "choice": "retry", "note": "Nothing else is known."}),
             "local:test",
         )
         .unwrap();
@@ -15543,6 +15651,21 @@ fn on_tamma_ai_the_person_decides_when_debugging_found_no_root_cause() {
             "{r}"
         );
         assert!(answers_sent(&brains[1], "abort").is_empty());
+        // Also when a choice names an action the dial covers.
+        let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE dev_runs SET wait = json_set(wait, '$.options[0].action_key', 'forge.pr.create') WHERE run_id = ?1",
+                [&coding_id],
+            )
+            .unwrap(),
+            1
+        );
+        dial(&wf, 100);
+        let wait_id = r["wait"]["wait_id"].as_str().unwrap();
+        assert_eq!(r["wait"]["options"][0]["id"], "retry", "{r}");
+        let e = note_as_orchestrator(&wf, &coding_id, wait_id, "retry").unwrap_err();
+        assert!(e.message.contains("Only the person"), "{}", e.message);
         f.agent.on_with_files(
             Kind::Coding,
             coding::GREEN,
@@ -15622,7 +15745,13 @@ fn coding_waits_on_a_stuck_debug_run(f: &Fx, wf: &Workflows) -> (String, String,
     );
     let child = run_of(wf, "debug");
     let child_id = child["run_id"].as_str().unwrap().to_owned();
-    assert_eq!(child["wait"]["reason_code"], debug::REPEATING, "{child}");
+    // Tamma AI asks with a reason of its own; only a run on this computer says `repeating`.
+    let reason = if child["engine"] == "brain" {
+        "evidence_missing"
+    } else {
+        debug::REPEATING
+    };
+    assert_eq!(child["wait"]["reason_code"], reason, "{child}");
     (work, coding_id, child_id)
 }
 

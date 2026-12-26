@@ -122,6 +122,73 @@
             "/documents/0"
           ]
         }
+      ],
+      "questions": [
+        {
+          "stages": [
+            "assess",
+            "ask",
+            "incorporate",
+            "write"
+          ],
+          "kind": "escalation",
+          "reason_code": "blocked",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "assess",
+            "ask",
+            "incorporate",
+            "write"
+          ],
+          "kind": "escalation",
+          "reason_code": "step_failed",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "assess",
+            "ask",
+            "incorporate",
+            "write"
+          ],
+          "kind": "escalation",
+          "reason_code": "same_result_after_answer",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "ask"
+          ],
+          "kind": "question",
+          "reason_code": "clarifying_questions",
+          "choices": [
+            "answer",
+            "proceed",
+            "escalate"
+          ]
+        },
+        {
+          "stages": [
+            "approve"
+          ],
+          "kind": "plan_decision",
+          "reason_code": "requirements_review",
+          "choices": [
+            "approve",
+            "change"
+          ]
+        }
       ]
     },
     {
@@ -458,6 +525,70 @@
           },
           "needs": []
         }
+      ],
+      "questions": [
+        {
+          "stages": [
+            "triage.mark",
+            "triage.context",
+            "ambiguity.score",
+            "ambiguity.ask",
+            "ambiguity.fold",
+            "decision.ac",
+            "decision.draft",
+            "decision.review.developer",
+            "decision.review.tester",
+            "decision.review.security",
+            "decision.review.devops",
+            "split.decompose",
+            "split.create",
+            "labels.write",
+            "triage.unmark"
+          ],
+          "kind": "escalation",
+          "reason_code": "step_failed",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "triage.mark",
+            "triage.context",
+            "ambiguity.score",
+            "ambiguity.ask",
+            "ambiguity.fold",
+            "decision.ac",
+            "decision.draft",
+            "decision.review.developer",
+            "decision.review.tester",
+            "decision.review.security",
+            "decision.review.devops",
+            "split.decompose",
+            "split.create",
+            "labels.write",
+            "triage.unmark"
+          ],
+          "kind": "escalation",
+          "reason_code": "same_result_after_answer",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "ambiguity.ask"
+          ],
+          "kind": "question",
+          "reason_code": "clarifying_questions",
+          "choices": [
+            "answer",
+            "skip",
+            "needs-human"
+          ]
+        }
       ]
     },
     {
@@ -711,6 +842,42 @@
             "action_outcome": "done"
           },
           "needs": []
+        },
+        {
+          "stage": "file_issue",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [
+            {
+              "type": "file_issue",
+              "kind": "known-issue",
+              "title": "Known issue: example",
+              "body": "An example.",
+              "labels": [
+                "known-issue"
+              ],
+              "doc_location_hint": "none",
+              "code_comment": {
+                "prefix": "KNOWN ISSUE",
+                "sites": []
+              },
+              "when": "backlog",
+              "finding_ids": [
+                "example-1"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "action_outcome": "done",
+            "filed_issue": {
+              "number": 1,
+              "reused": false,
+              "doc_location": "none"
+            }
+          },
+          "needs": []
         }
       ],
       "children": [
@@ -723,6 +890,212 @@
           "stage": "implement",
           "flow": "desktop-subtask",
           "begins_at": "implement"
+        }
+      ],
+      "questions": [
+        {
+          "stages": [
+            "plan"
+          ],
+          "kind": "plan_decision",
+          "reason_code": "plan_decision_required",
+          "choices": [
+            "approve",
+            "revise",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "plan",
+            "implement",
+            "verify",
+            "repair",
+            "sync",
+            "review",
+            "push",
+            "open_pull_request",
+            "merge"
+          ],
+          "kind": "escalation",
+          "reason_code": "blocked",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "plan",
+            "implement",
+            "verify",
+            "repair",
+            "sync",
+            "review"
+          ],
+          "kind": "escalation",
+          "reason_code": "retries_exhausted",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "plan",
+            "implement",
+            "verify",
+            "repair",
+            "sync",
+            "review",
+            "push",
+            "open_pull_request",
+            "merge"
+          ],
+          "kind": "escalation",
+          "reason_code": "step_failed",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "plan",
+            "implement",
+            "verify",
+            "repair",
+            "sync",
+            "review",
+            "push",
+            "open_pull_request",
+            "merge"
+          ],
+          "kind": "escalation",
+          "reason_code": "same_result_after_answer",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "implement"
+          ],
+          "kind": "escalation",
+          "reason_code": "child_escalated",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "plan",
+            "implement",
+            "verify",
+            "repair",
+            "sync",
+            "review",
+            "merge"
+          ],
+          "kind": "action_approval",
+          "reason_code": "action_approval_required",
+          "choices": [
+            "approve",
+            "deny"
+          ]
+        },
+        {
+          "stages": [
+            "push",
+            "open_pull_request"
+          ],
+          "kind": "action_approval",
+          "reason_code": "action_approval_required",
+          "choices": [
+            "approve",
+            "skip",
+            "deny"
+          ]
+        },
+        {
+          "stages": [
+            "implement",
+            "repair"
+          ],
+          "kind": "action_approval",
+          "reason_code": "action_denied",
+          "choices": [
+            "approve",
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "push",
+            "open_pull_request",
+            "merge"
+          ],
+          "kind": "escalation",
+          "reason_code": "unverified_change",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "stuck",
+          "choices": [
+            "retry",
+            "tech_debt",
+            "tech_debt_fix_next",
+            "known_issue",
+            "known_issue_fix_next",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "round_cap_reached",
+          "choices": [
+            "retry",
+            "tech_debt",
+            "tech_debt_fix_next",
+            "known_issue",
+            "known_issue_fix_next",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "file_issue"
+          ],
+          "kind": "action_approval",
+          "reason_code": "action_approval_required",
+          "choices": [
+            "approve",
+            "skip"
+          ]
+        },
+        {
+          "stages": [
+            "implement"
+          ],
+          "kind": "escalation",
+          "reason_code": "child_not_completed",
+          "choices": [
+            "retry",
+            "abort"
+          ]
         }
       ]
     },
@@ -805,8 +1178,45 @@
             "/tests_passed",
             "/lint_passed"
           ]
+        },
+        {
+          "stage": "repair",
+          "protocol": "v2",
+          "role": "repairer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "repairer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "patch",
+                "sha256": "4de80d71962b58a468c70570c9e11eabca31b9a470e19bdea5b0801181bfb9df",
+                "byte_len": 10
+              }
+            ],
+            "action_outcome": "done"
+          },
+          "needs": []
         }
-      ]
+      ],
+      "questions": []
     },
     {
       "flow": "desktop-coding",
@@ -1261,6 +1671,173 @@
             }
           },
           "needs": []
+        }
+      ],
+      "questions": [
+        {
+          "stages": [
+            "design",
+            "red",
+            "green",
+            "red_review",
+            "refactor",
+            "verify",
+            "self_review",
+            "settle",
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "blocked",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "red",
+            "green",
+            "refactor"
+          ],
+          "kind": "escalation",
+          "reason_code": "action_needs_approval",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "red",
+            "green",
+            "refactor"
+          ],
+          "kind": "action_approval",
+          "reason_code": "action_denied",
+          "choices": [
+            "approve",
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "design",
+            "red",
+            "green",
+            "refactor",
+            "verify",
+            "self_review"
+          ],
+          "kind": "escalation",
+          "reason_code": "retries_exhausted",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "design",
+            "red",
+            "green",
+            "refactor",
+            "verify",
+            "self_review"
+          ],
+          "kind": "escalation",
+          "reason_code": "same_result_after_answer",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "green"
+          ],
+          "kind": "escalation",
+          "reason_code": "needs_debug",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "green"
+          ],
+          "kind": "escalation",
+          "reason_code": "red_tests_edited",
+          "choices": [
+            "restore_red_tests",
+            "approve_red_edit",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "review_settle_person",
+          "choices": [
+            "accept",
+            "revise",
+            "escalate"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "review_settle_person",
+          "choices": [
+            "accept",
+            "escalate"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "stuck",
+          "choices": [
+            "retry",
+            "tech_debt",
+            "tech_debt_fix_next",
+            "known_issue",
+            "known_issue_fix_next",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "round_cap_reached",
+          "choices": [
+            "retry",
+            "tech_debt",
+            "tech_debt_fix_next",
+            "known_issue",
+            "known_issue_fix_next",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "file_issue"
+          ],
+          "kind": "action_approval",
+          "reason_code": "action_approval_required",
+          "choices": [
+            "approve",
+            "skip"
+          ]
         }
       ]
     },
@@ -1842,6 +2419,198 @@
           },
           "needs": []
         }
+      ],
+      "questions": [
+        {
+          "stages": [
+            "intake"
+          ],
+          "kind": "question",
+          "reason_code": "clarifying_questions",
+          "choices": [
+            "answer",
+            "proceed",
+            "escalate"
+          ]
+        },
+        {
+          "stages": [
+            "reproduce"
+          ],
+          "kind": "escalation",
+          "reason_code": "not_reproduced",
+          "choices": [
+            "more_info",
+            "no_repro",
+            "escalate"
+          ]
+        },
+        {
+          "stages": [
+            "hypothesize"
+          ],
+          "kind": "escalation",
+          "reason_code": "no_root_cause",
+          "choices": [
+            "more_info",
+            "escalate"
+          ]
+        },
+        {
+          "stages": [
+            "intake",
+            "gather",
+            "instrument",
+            "reproduce",
+            "hypothesize",
+            "experiment",
+            "root_cause",
+            "root_cause_review",
+            "fix",
+            "verify",
+            "review",
+            "settle",
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "blocked",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "intake",
+            "gather",
+            "instrument",
+            "reproduce",
+            "hypothesize",
+            "experiment",
+            "root_cause",
+            "root_cause_review",
+            "fix",
+            "verify",
+            "review",
+            "settle",
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "step_failed",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "intake",
+            "gather",
+            "instrument",
+            "reproduce",
+            "hypothesize",
+            "experiment",
+            "root_cause",
+            "root_cause_review",
+            "fix",
+            "verify",
+            "review",
+            "settle",
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "evidence_missing",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "intake",
+            "gather",
+            "instrument",
+            "reproduce",
+            "hypothesize",
+            "experiment",
+            "root_cause",
+            "root_cause_review",
+            "fix",
+            "verify",
+            "review",
+            "settle",
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "same_result_after_answer",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "fix"
+          ],
+          "kind": "escalation",
+          "reason_code": "fix_rejected",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "fix"
+          ],
+          "kind": "escalation",
+          "reason_code": "fix_masks_symptom",
+          "choices": [
+            "retry",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "stuck",
+          "choices": [
+            "retry",
+            "tech_debt",
+            "tech_debt_fix_next",
+            "known_issue",
+            "known_issue_fix_next",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "round_cap_reached",
+          "choices": [
+            "retry",
+            "tech_debt",
+            "tech_debt_fix_next",
+            "known_issue",
+            "known_issue_fix_next",
+            "abort"
+          ]
+        },
+        {
+          "stages": [
+            "file_issue"
+          ],
+          "kind": "action_approval",
+          "reason_code": "action_approval_required",
+          "choices": [
+            "approve",
+            "skip"
+          ]
+        }
       ]
     },
     {
@@ -2085,7 +2854,8 @@
             "/executed_role"
           ]
         }
-      ]
+      ],
+      "questions": []
     }
   ]
 }

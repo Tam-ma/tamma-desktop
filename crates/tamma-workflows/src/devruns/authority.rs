@@ -8,7 +8,7 @@
 use rusqlite::Connection;
 
 use super::store::Facts;
-use super::{coding, review_loop};
+use super::{coding, debug, review_loop};
 use crate::error::{Result, WorkflowError};
 use crate::governance::Decision;
 use crate::lifecycle::settle;
@@ -20,19 +20,6 @@ pub(super) struct Authority {
     pub action_key: String,
     pub level: u8,
     pub dial: u8,
-}
-
-/// Whether `reason` is Tamma AI asking what to do about a stopped review.
-pub(super) fn asks_about_review(reason: Option<&str>) -> bool {
-    reason.is_some_and(|r| {
-        [
-            "stuck",
-            "review_settle",
-            coding::REVIEW_STUCK,
-            coding::ROUND_CAP_REACHED,
-        ]
-        .contains(&r)
-    })
 }
 
 fn persons() -> WorkflowError {
@@ -70,6 +57,11 @@ pub(super) fn orchestrator_may_answer(
         persons()
     })?;
     let settles = settle_accept(&r.action_key);
+    // An accept is told by its action or by the choice itself, whatever action it names.
+    let accepts = settles.is_some()
+        || choice == coding::CHOICE_ACCEPT
+        || choice.starts_with(coding::CHOICE_KNOWN_ISSUE)
+        || choice.starts_with(coding::CHOICE_TECH_DEBT);
     if r.always_escalate
         || r.decision != Decision::Automated
         // Plumbing runs at every dial: it has no level a choice could be measured by.
@@ -77,7 +69,7 @@ pub(super) fn orchestrator_may_answer(
         // Accepting protected findings is the person's.
         || matches!(settles, Some(settle::Risk::Protected))
         // So is accepting any while this computer's last review left a critical one open.
-        || (settles.is_some() && facts.review_critical != Some(false))
+        || (accepts && facts.review_critical != Some(false))
     {
         return Err(persons());
     }
@@ -98,17 +90,28 @@ fn settle_accept(action: &str) -> Option<settle::Risk> {
     }
 }
 
-/// Whether a review leaves a critical or security finding open. A review that asks for changes
-/// without a readable list of findings counts as one that does.
-pub(super) fn review_critical(receipt: &super::receipt::StepReceipt) -> Option<bool> {
-    let approved = receipt.review_approved?;
-    Some(match &receipt.review_issues {
-        Some(issues) => issues.iter().any(|i| {
-            review_loop::is_critical_by_reviewer(i)
-                || i.assessment.as_ref().is_some_and(review_loop::is_critical)
-        }),
-        None => !approved,
-    })
+/// Whether the review of the change (or of the cause) at `stage` leaves a critical or security
+/// finding open; outer `None` for any other step. Without a readable verdict it is not known
+/// (`Some(None)`), whatever an earlier review said. A review that asks for changes without
+/// naming a finding counts as one that does.
+pub(super) fn review_critical(
+    stage: &str,
+    receipt: &super::receipt::StepReceipt,
+) -> Option<Option<bool>> {
+    if ![coding::SELF_REVIEW, debug::ROOT_CAUSE_REVIEW, debug::REVIEW].contains(&stage) {
+        return None;
+    }
+    let Some(approved) = receipt.review_approved else {
+        return Some(None);
+    };
+    let issues = receipt.review_issues.as_deref().unwrap_or_default();
+    Some(Some(
+        (issues.is_empty() && !approved)
+            || issues.iter().any(|i| {
+                review_loop::is_critical_by_reviewer(i)
+                    || i.assessment.as_ref().is_some_and(review_loop::is_critical)
+            }),
+    ))
 }
 
 #[cfg(test)]
@@ -117,11 +120,32 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn review(approved: Option<bool>, issues: Option<serde_json::Value>) -> Option<bool> {
+    fn review_at(
+        stage: &str,
+        approved: Option<bool>,
+        issues: Option<serde_json::Value>,
+    ) -> Option<Option<bool>> {
         let mut r = StepReceipt::succeeded();
         r.review_approved = approved;
         r.review_issues = issues.map(|v| read_review_issues(&v).expect("a readable list"));
-        review_critical(&r)
+        review_critical(stage, &r)
+    }
+
+    fn review(approved: Option<bool>, issues: Option<serde_json::Value>) -> Option<bool> {
+        review_at(coding::SELF_REVIEW, approved, issues).expect("a review step")
+    }
+
+    /// Only a review of the change or the cause says what is left open: the look at changed red
+    /// tests does not, and a review without a verdict forgets the earlier one.
+    #[test]
+    fn only_a_review_of_the_change_or_the_cause_counts() {
+        for stage in [coding::SELF_REVIEW, debug::ROOT_CAUSE_REVIEW, debug::REVIEW] {
+            assert_eq!(review_at(stage, Some(true), None), Some(Some(false)));
+            assert_eq!(review_at(stage, None, None), Some(None), "{stage}");
+        }
+        for stage in [coding::RED_REVIEW, coding::GREEN, coding::VERIFY] {
+            assert_eq!(review_at(stage, Some(true), None), None, "{stage}");
+        }
     }
 
     #[test]
@@ -132,6 +156,7 @@ mod tests {
         assert_eq!(review(None, None), None, "not a review");
         assert_eq!(review(Some(true), None), Some(false));
         assert_eq!(review(Some(false), None), Some(true));
+        assert_eq!(review(Some(false), Some(json!([]))), Some(true));
         assert_eq!(review(Some(false), finding("major", "style")), Some(false));
         assert_eq!(
             review(Some(false), finding("critical", "style")),

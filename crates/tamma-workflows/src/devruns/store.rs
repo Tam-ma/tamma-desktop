@@ -529,6 +529,14 @@ pub struct CachedCommandRun {
     pub test_source: Option<String>,
 }
 
+/// The person's and Tamma's words of a run before an automatic answer added its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WordsBefore {
+    pub answers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -770,10 +778,14 @@ pub struct Facts {
     /// Whether the last review left a critical or security finding open; `None` before one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_critical: Option<bool>,
-    /// The question (its wait id) an automatic answer was not taken for: only the person
-    /// answers it from here on.
+    /// The question (its wait id) only the person answers from here on: an automatic
+    /// answer was not taken, or debugging ended without a root cause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persons_wait: Option<String>,
+    /// What `answers` and `notes` held before the last automatic answer's words, to take them
+    /// back when the answer is not taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words_before_auto: Option<WordsBefore>,
     /// The filing (its command id) this computer asked the person to approve through the
     /// server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -893,6 +905,18 @@ pub struct Facts {
     /// files. Always ignored by reviews and cleared when a new round begins or a turn fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_session: Option<RoundCodingSession>,
+}
+
+impl Facts {
+    /// The question `wait_id` is the person's from here on: an automatic answer was not taken,
+    /// so its words go too.
+    pub(super) fn give_wait_to_person(&mut self, wait_id: &str) {
+        self.persons_wait = Some(wait_id.to_owned());
+        if let Some(before) = self.words_before_auto.take() {
+            self.answers.truncate(before.answers);
+            self.notes = before.notes;
+        }
+    }
 }
 
 /// Provider session kept across non-review coding stages of the same round and routing role.

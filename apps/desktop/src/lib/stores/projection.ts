@@ -846,7 +846,7 @@ function followCodingRun(state: DaemonState, ev: StoredEvent, p: Payload): void 
       // debugging ended without a cause and Tamma gave you the question).
       if (str(p, "heldFor") === "orchestrator") {
         break;
-      } else if (str(p, "reasonCode") === "needs_debug" && !str(p, "askedBy")) {
+      } else if (str(p, "reasonCode") === "needs_debug" && str(p, "waitingFor") !== "human") {
         if (!run.codingAsks) run.codingWait = current;
         delete run.codingStalled;
       } else {

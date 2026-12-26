@@ -463,6 +463,7 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
                 "brief": "Add greet helper for roombook",
                 "base_ref": "main",
                 "test_command": ["sh", "./run_tests.sh"],
+                "lint_command": ["git", "diff", "--check"],
                 "wait": false,
             }),
         )
@@ -509,8 +510,10 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
         .await
         .unwrap();
     assert_eq!(
-        wf_done["outputs"]["cloud_review"]["verdict"], "approve",
-        "brain run did not finish through review:\nwf={wf_done}\nbrain={br}"
+        wf_done["outputs"]["cloud_review"]["verdict"],
+        "approve",
+        "brain run did not finish through review:\nwf={wf_done}\nbrain={br}\nreports={:?}",
+        mock.receipts()
     );
 
     // Read `workflow.timing` before shutting down to assert the timing reader surfaces the

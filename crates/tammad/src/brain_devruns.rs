@@ -297,9 +297,13 @@ pub(crate) fn decision(kind: Kind, d: Decision) -> DevDecision {
                 }
             }
             let is_file_issue = file_issue.is_some();
-            // A stage of these flows' own has its own reply format and receipt, whatever calls
-            // the step lists. Any other stage runs as a general step.
-            let own_stage = kind.knows_stage(&step.stage_id);
+            // A stage of these flows' own has its own reply format and receipt. Any other stage
+            // runs as a general step, and so does one that edits here while the server's step
+            // only reads.
+            let own_stage = kind.knows_stage(&step.stage_id)
+                && (!has_provider_turn
+                    || provider_turn_allows_write
+                    || !tamma_workflows::devruns::stages::edits(kind, &step.stage_id));
             if !own_stage {
                 tracing::info!(
                     stage = %step.stage_id,
@@ -521,16 +525,7 @@ impl DevBackend for BrainDev {
                 .devrun_respond(token, wait_id, choice, answer, by),
         ) {
             Ok(r) => Ok(advance(self.kind, r)),
-            Err(BrainClientError::Api { status: 400, .. })
-                if answered_by == Some("orchestrator") =>
-            {
-                Err(WorkflowError::coded(
-                    tamma_core::ErrorCode::InvalidRequest,
-                    tamma_workflows::devruns::ANSWER_IS_THE_PERSONS,
-                    "Only you can answer this question.",
-                ))
-            }
-            Err(e) => refused(token, e),
+            Err(e) => answer_refused(token, answered_by, e),
         }
     }
 
@@ -578,6 +573,23 @@ impl DevBackend for BrainDev {
     }
 }
 
+/// Tamma AI refused an answer. One it never takes from the Orchestrator is the person's.
+fn answer_refused(
+    token: &str,
+    answered_by: Option<&str>,
+    e: BrainClientError,
+) -> Result<DevAdvance> {
+    if answered_by == Some("orchestrator") && matches!(e, BrainClientError::Api { status: 400, .. })
+    {
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            tamma_workflows::devruns::ANSWER_IS_THE_PERSONS,
+            "Only you can answer this question.",
+        ));
+    }
+    refused(token, e)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -599,6 +611,25 @@ mod tests {
     /// An `n/a` Tamma did not accept goes to the cell as `n/a` with no evidence (an evidence gap
     /// there, a refusal), never as `failed`; a build Tamma ran that failed still goes as
     /// `failed`, and Tamma's measured `tests_passed` goes as it is.
+    #[test]
+    fn a_refused_automatic_answer_is_the_persons_and_a_lost_one_is_not() {
+        let kept = tamma_workflows::devruns::ANSWER_IS_THE_PERSONS;
+        let refusal = |status: u16| BrainClientError::Api {
+            status,
+            code: Some(ErrorCode::BadRequest),
+            message: "no".into(),
+            retry_after_ms: None,
+        };
+        for (by, status, persons) in [
+            ("orchestrator", 400, true),
+            ("orchestrator", 503, false),
+            ("person", 400, false),
+        ] {
+            let e = answer_refused("t", Some(by), refusal(status)).unwrap_err();
+            assert_eq!(e.stable_code() == Some(kept), persons, "{by} {status}");
+        }
+    }
+
     #[test]
     fn a_refused_na_goes_as_an_evidence_gap_and_a_real_failure_as_failed() {
         // Hex digits only: a digest reference is `sha256:<64 hex>`.
@@ -1065,15 +1096,7 @@ mod tests {
             let mut seen = self.seen.lock().unwrap();
             let mut token = child.child_run_token.clone();
             if self.end == End::Finished {
-                let mut receipt = StepReceipt::with_status(Status::Succeeded);
-                receipt.coding = Some(CodingReceipt {
-                    checks: Some(vec![CodingCheck {
-                        id: "conventions".into(),
-                        status: "done".into(),
-                        evidence: format!("sha256:{}", "a".repeat(64)),
-                    }]),
-                    ..CodingReceipt::default()
-                });
+                let receipt = complete_report(&child.directive.stage_id);
                 let done = backend
                     .next_step(
                         &token,
@@ -1108,6 +1131,12 @@ mod tests {
                 cancelled: matches!(first.decision, DevDecision::Halt { ref code, .. } if code == "cancelled"),
             })
         }
+    }
+
+    /// The complete report of a coding step, as the shared file has it.
+    fn complete_report(stage: &str) -> StepReceipt {
+        let step = tamma_brain_client::server_steps::server_step("desktop-coding", stage).unwrap();
+        serde_json::from_value(step.report.clone()).unwrap()
     }
 
     async fn connected(end: End) -> (tempfile::TempDir, Arc<Exec>, Arc<BrainService>) {
@@ -1213,32 +1242,40 @@ mod tests {
         (seen, exec.mock.clone())
     }
 
-    /// A design receipt finishes the mock run unless the stage requested an approval.
+    /// The design finishes an issue cycle's child; any other run goes on to the red tests, and
+    /// asks when an action there was refused.
     #[derive(Debug)]
     struct ChildPolicy;
 
     impl tamma_brain_client::mock::DevPolicy for ChildPolicy {
-        fn start(&self, _: &str, _: &[String], _: u64) -> (String, serde_json::Value) {
+        fn start(&self, _: &str, labels: &[String], _: u64) -> (String, serde_json::Value) {
+            let child = labels.iter().any(|l| l == "tamma:revision");
             (
-                "design".into(),
+                if child { "child" } else { "design" }.into(),
                 json!({"kind": "execute", "stage_id": "design", "step_seq": 1, "brief": "Design."}),
             )
         }
         fn next_step(
             &self,
             _: &str,
-            _: &str,
+            state: &str,
             _: u32,
             _: &str,
             receipt: &serde_json::Value,
             now_ms: u64,
         ) -> Option<(String, serde_json::Value)> {
+            if state == "design" {
+                return Some((
+                    "red".into(),
+                    json!({"kind": "execute", "stage_id": "red", "step_seq": 2, "brief": "Write the tests."}),
+                ));
+            }
             if receipt["action_outcome"] == "needs_approval" {
                 return Some((
                     "approval".into(),
                     json!({"kind":"await_human","body":{
-                    "wait_id":"design-review","step_seq":1,"stage_id":"design","kind":"action_approval",
-                    "question":"Continue with the design?","options":[{"id":"approve","label":"Continue"},{"id":"deny","label":"Stop"}],
+                    "wait_id":"red-action","step_seq":2,"stage_id":"red","kind":"action_approval","reason_code":"action_denied",
+                    "question":"Allow it?","options":[{"id":"approve","label":"Allow"},{"id":"retry","label":"Again"},{"id":"abort","label":"Stop"}],
                     "expires_at_ms":now_ms+60000}}),
                 ));
             }
@@ -1257,15 +1294,15 @@ mod tests {
             _: Option<&str>,
             _: u64,
         ) -> (String, serde_json::Value) {
-            assert_eq!((state, wait), ("approval", "design-review"));
+            assert_eq!((state, wait), ("approval", "red-action"));
             match choice {
                 "approve" => (
-                    "implement".into(),
-                    json!({"kind":"execute","stage_id":"implement","step_seq":2,"brief":"Implement the reviewed design."}),
+                    "green".into(),
+                    json!({"kind":"execute","stage_id":"green","step_seq":3,"brief":"Make them pass."}),
                 ),
-                "deny" => (
+                "abort" => (
                     "stopped".into(),
-                    json!({"kind":"halt","body":{"code":"cancelled","message":"The person declined the design."}}),
+                    json!({"kind":"halt","body":{"code":"cancelled","message":"The person stopped it."}}),
                 ),
                 _ => panic!("unoffered approval choice"),
             }
@@ -1275,16 +1312,28 @@ mod tests {
         }
     }
 
+    /// A run whose red step was refused an action.
+    fn refused_action(backend: &BrainDev, token: &str) -> DevAdvance {
+        let red = backend
+            .next_step(token, 1, "design", &complete_report("design"), 0)
+            .unwrap();
+        let mut receipt = complete_report("red");
+        receipt.action_outcome =
+            Some(tamma_workflows::devruns::receipt::ActionOutcome::NeedsApproval);
+        backend
+            .next_step(&red.token, 2, "red", &receipt, 0)
+            .unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_coding_cell_reads_the_persons_choice_at_the_same_open_wait() {
-        use tamma_workflows::devruns::receipt::ActionOutcome;
         let (_dir, _exec, service) = connected(End::Cancel).await;
         let backend = BrainDev {
             kind: Kind::Coding,
             service,
             runtime: tokio::runtime::Handle::current(),
         };
-        for choice in ["approve", "deny"] {
+        for choice in ["approve", "abort"] {
             let ctx = RunContext {
                 device_id: String::new(),
                 thread_id: format!("thread-{choice}"),
@@ -1295,13 +1344,9 @@ mod tests {
             let run = backend
                 .start(&format!("run-{choice}"), &ctx, &StartSpec::default(), 0)
                 .unwrap();
-            let mut receipt = StepReceipt::succeeded();
-            receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
-            let next = backend
-                .next_step(&run.token, 1, "design", &receipt, 0)
-                .unwrap();
+            let next = refused_action(&backend, &run.token);
             let DevDecision::Await(wait) = next.decision else {
-                panic!("expected design approval")
+                panic!("expected the question")
             };
             let offered = wait
                 .options
@@ -1321,9 +1366,9 @@ mod tests {
             let active = backend.active(Some(&ctx.thread_id)).unwrap().unwrap();
             if choice == "approve" {
                 assert!(
-                    matches!(result.decision, DevDecision::Execute {ref stage_id,..} if stage_id=="implement")
+                    matches!(result.decision, DevDecision::Execute {ref stage_id,..} if stage_id=="green")
                 );
-                assert_eq!(active[0].stage_id, "implement");
+                assert_eq!(active[0].stage_id, "green");
             } else {
                 assert!(
                     matches!(result.decision, DevDecision::Halt {ref code,..} if code=="cancelled")
@@ -1335,7 +1380,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn devrun_respond_sends_auto_for_orchestrator_without_note_and_user_for_person() {
-        use tamma_workflows::devruns::receipt::ActionOutcome;
         let (_dir, exec, service) = connected(End::Cancel).await;
         let backend = BrainDev {
             kind: Kind::Coding,
@@ -1361,13 +1405,9 @@ mod tests {
             let run = backend
                 .start(&format!("run-by-{idx}"), &ctx, &StartSpec::default(), 0)
                 .unwrap();
-            let mut receipt = StepReceipt::succeeded();
-            receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
-            let next = backend
-                .next_step(&run.token, 1, "design", &receipt, 0)
-                .unwrap();
+            let next = refused_action(&backend, &run.token);
             let DevDecision::Await(wait) = next.decision else {
-                panic!("expected design approval")
+                panic!("expected the question")
             };
             backend
                 .respond(&next.token, &wait.wait_id, "approve", None, local_by, 0)
@@ -1423,7 +1463,7 @@ mod tests {
     /// keeps its stage's reply format and receipt; an unknown stage runs as a general step.
     #[test]
     fn a_known_stage_with_a_provider_turn_keeps_its_own_reply_format() {
-        use tamma_workflows::devruns::{coding, debug};
+        use tamma_workflows::devruns::debug;
         let general = |kind: Kind, flow: &str, stage: &str, calls: serde_json::Value| {
             let step: Decision = serde_json::from_value(json!({"kind": "execute", "body": {
                 "step_id": "s-1", "step_seq": 1, "stage_id": stage,
@@ -1439,53 +1479,31 @@ mod tests {
                 other => panic!("{stage}: {other:?}"),
             }
         };
-        let own: [(Kind, &str, &[&str]); 2] = [
-            (
-                Kind::Coding,
-                "desktop-coding@7",
-                &[
-                    coding::SESSION,
-                    coding::DESIGN,
-                    coding::RED,
-                    coding::GREEN,
-                    coding::RED_REVIEW,
-                    coding::REFACTOR,
-                    coding::VERIFY,
-                    coding::SELF_REVIEW,
-                ],
-            ),
-            (
-                Kind::Debug,
-                "desktop-debug@6",
-                &[
-                    debug::INTAKE,
-                    debug::GATHER,
-                    debug::INSTRUMENT,
-                    debug::REPRODUCE,
-                    debug::HYPOTHESIZE,
-                    debug::EXPERIMENT,
-                    debug::ROOT_CAUSE,
-                    debug::ROOT_CAUSE_REVIEW,
-                    debug::FIX,
-                    debug::VERIFY,
-                    debug::REVIEW,
-                ],
-            ),
-        ];
         let turn = |tools: &[&str]| json!({"type": "provider_turn", "role": "developer", "allowed_tools": tools});
         let read = turn(&["read", "grep", "glob"]);
-        let write = turn(&["read", "grep", "glob", "edit", "write", "bash"]);
-        let gate = json!({"type": "verify_gate", "gate_id": "verify",
-            "required_checks": ["build", "test", "lint"]});
-        let commit = json!({"type": "git_action", "action_key": "commit"});
-        for (kind, flow, stages) in own {
-            for stage in stages {
-                // As the server sends them: a review, a check and an editing step.
-                for calls in [json!([read]), json!([gate, read]), json!([write, commit])] {
-                    assert!(!general(kind, flow, stage, calls), "{flow} {stage}");
+        for (kind, flow) in [
+            (Kind::Coding, "desktop-coding"),
+            (Kind::Debug, "desktop-debug"),
+        ] {
+            let shared = &tamma_brain_client::server_steps::server_steps().flows;
+            let steps = &shared.iter().find(|f| f.flow == flow).unwrap().steps;
+            let mut own = 0;
+            for s in steps {
+                let at = format!("{flow} {}", s.stage);
+                let calls = serde_json::to_value(&s.calls).unwrap();
+                if s.stage == "file_issue" {
+                    continue;
                 }
-                assert!(!general(kind, flow, stage, json!([])), "{flow} {stage}");
+                own += 1;
+                assert!(!general(kind, flow, &s.stage, calls), "{at}");
+                // Without write tools an editing stage never runs here as one that edits.
+                assert_eq!(
+                    general(kind, flow, &s.stage, json!([read])),
+                    tamma_workflows::devruns::stages::edits(kind, &s.stage),
+                    "{at}"
+                );
             }
+            assert!(own >= 7, "{flow}: {own}");
             for stage in ["settle_orchestrator", "polish_copy"] {
                 assert!(general(kind, flow, stage, json!([read])), "{flow} {stage}");
             }
