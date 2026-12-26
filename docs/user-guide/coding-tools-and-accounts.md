@@ -23,11 +23,12 @@ A full fix is coming: Codex will then run in Tamma without these entries, and yo
 Commands that Codex runs in Tamma can't read your keys and sign-in files, your browser's and other tools' data, Tamma's own data, or `.env` files of this and your other projects. This also holds for a command you allowed. If a command needs a value from such a file, run it yourself.
 
 - Tamma looks for `.env` files before each message. One that is made while Codex works is closed from the next message on. `.env.example`, `.env.sample` and `.env.template` stay readable.
+- Outside the project, on Linux and Windows, Tamma searches up to three folders deep (and stops after 100,000 entries) when looking for other projects' `.env` files.
 - Your Git settings are closed too, because they can hold passwords. Codex's commands get your name, your email and what a commit needs, but no passwords and no aliases.
 - If you sign your commits, Codex can't make one: the commit stops with a message, and you can make it yourself.
-- `~/.npmrc` is closed, so a private package may not install. Install it yourself first.
+- `~/.npmrc` stays closed so steps can't read your private registry tokens. If an `npm`, `pnpm` or `yarn` command fails to install a private package, install the packages yourself in the project folder, then continue.
 - With too many private files to close, Tamma does not start Codex and says so.
-- On Windows this needs Codex's sandbox with administrator setup. Without it, Tamma checks every command Codex wants to run, but a command you allow can read everything you can read.
+- This applies on macOS, on Linux, and on Windows with Codex's elevated sandbox (administrator setup).
 
 ## Sign in
 
