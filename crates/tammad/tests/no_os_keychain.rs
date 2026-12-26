@@ -48,7 +48,7 @@ mod spawned_daemon {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
             if strip_runner_env {
-                cmd.env_remove("NEXTEST").env_remove("CARGO_TARGET_TMPDIR");
+                cmd.env_remove("NEXTEST");
                 for (key, _) in std::env::vars_os() {
                     if key
                         .to_str()
@@ -60,7 +60,7 @@ mod spawned_daemon {
             } else if !tamma_core::os_keychain::has_test_runner_env(std::env::vars_os()) {
                 // Direct test-binary runs (without cargo/nextest) have no inherited runner
                 // variables; supply one so this case tests the runner-env path everywhere.
-                cmd.env("CARGO_TARGET_TMPDIR", home);
+                cmd.env("NEXTEST", "1");
             }
             let mut child = cmd.spawn().expect("spawn tammad");
             child

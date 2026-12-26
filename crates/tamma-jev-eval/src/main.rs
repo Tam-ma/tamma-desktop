@@ -195,6 +195,9 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
+    // Asked early, while whoever started this process is most likely still there: a debug build
+    // started by a test keeps away from the real keychain.
+    tamma_core::os_keychain::is_test_harness();
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => run(args),

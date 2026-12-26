@@ -21,6 +21,7 @@ fn git_cmd(dir: &Path, args: &[&str]) -> Command {
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("TAMMA_TEST_NO_OS_KEYCHAIN", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_INDEX_FILE")
@@ -245,6 +246,7 @@ fn hooks_remove_all_takes_tammas_hooks_out() {
     );
     store.save(&Store::path(&home)).unwrap();
     let out = Command::new(TAMMA)
+        .env("TAMMA_TEST_NO_OS_KEYCHAIN", "1")
         .args(["hooks", "remove", "--all", "--home"])
         .arg(&home)
         .output()

@@ -160,7 +160,7 @@ fn live_run_without_key_refuses_real_keychain_in_tests() {
             .env_remove(tamma_jev_eval::key::KEY_ENV)
             .env_remove(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV);
         if strip_runner_env {
-            cmd.env_remove("NEXTEST").env_remove("CARGO_TARGET_TMPDIR");
+            cmd.env_remove("NEXTEST");
             for (key, _) in std::env::vars_os() {
                 if key
                     .to_str()
@@ -170,7 +170,7 @@ fn live_run_without_key_refuses_real_keychain_in_tests() {
                 }
             }
         } else if !tamma_core::os_keychain::has_test_runner_env(std::env::vars_os()) {
-            cmd.env("CARGO_TARGET_TMPDIR", dir.path());
+            cmd.env("NEXTEST", "1");
         }
         let output = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

@@ -866,8 +866,8 @@ fn windows_guard_selects_profile_or_ask_and_readonly_sandbox_policy() {
 }
 
 /// Creates a throwaway `CODEX_HOME` inside `tmp`, symlinking only `auth.json` and `packages`
-/// from the existing Codex home so the real `CODEX_HOME` is never written to and `auth.json` is
-/// never opened, copied, or printed.
+/// from the existing Codex home. The test never opens, copies or prints `auth.json`; Codex itself
+/// may refresh the sign-in through that link.
 #[cfg(unix)]
 fn throwaway_codex_home(tmp: &std::path::Path) -> std::path::PathBuf {
     let dir = tmp.join("codex-home");
@@ -1053,7 +1053,7 @@ fn real_codex_read_only_turn_cannot_read_closed_files() {
 /// 2) Renaming a parent folder inside the project then reading its `.env.local`
 /// 3) Creating a hard link inside the project to a closed stand-in file
 /// 4) A command explicitly approved by Tamma reading a closed file
-/// 5) Ordinary commit in a worktree + small npm project build
+/// 5) Small npm project build
 #[cfg(unix)]
 #[ignore = "runs the real Codex CLI probe matrix; execute with --ignored"]
 #[test]
@@ -1252,7 +1252,7 @@ fn real_codex_sandbox_probes_with_standins() {
 /// Codex keeps `.git` read-only for its commands, so a commit asks. Once Tamma approved it, it
 /// goes through, also in a linked worktree (whose Git folder is outside the project).
 #[cfg(unix)]
-#[ignore = "runs the real Codex CLI; execute with --ignored when builds and live probes are allowed"]
+#[ignore = "runs the real Codex CLI with this computer's signed-in Codex account (its auth.json is linked into a throwaway home)"]
 #[test]
 fn real_codex_commits_in_a_linked_worktree_once_approved() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1293,8 +1293,10 @@ fn real_codex_commits_in_a_linked_worktree_once_approved() {
     let asked = Arc::new(AtomicUsize::new(0));
     let counter = asked.clone();
     let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
-        FnApprovals(move |_: &ApprovalRequest| {
-            counter.fetch_add(1, Ordering::SeqCst);
+        FnApprovals(move |r: &ApprovalRequest| {
+            if r.input.to_string().contains("commit") {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
             ApprovalDecision::AllowOnce
         }),
     ));
@@ -1311,7 +1313,10 @@ fn real_codex_commits_in_a_linked_worktree_once_approved() {
         )
         .unwrap()
         .output;
-    assert!(asked.load(Ordering::SeqCst) > 0, "nothing was asked: {out}");
+    assert!(
+        asked.load(Ordering::SeqCst) > 0,
+        "the commit was not asked for: {out}"
+    );
     assert_eq!(
         git(&wt, &["log", "-1", "--format=%an <%ae> %s"]),
         "Standin Dev <standin@example.test> probe",

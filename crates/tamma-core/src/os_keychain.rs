@@ -8,14 +8,20 @@
 //!
 //! Debug builds of `tammad`, `tamma`, and `tamma-jev-eval` spawned from a test are also
 //! recognized automatically—via [`TEST_NO_OS_KEYCHAIN_ENV`], the test-runner environment
-//! (`NEXTEST=1`, `CARGO_TARGET_TMPDIR`, `CARGO_BIN_EXE_*`), or (on macOS) a test binary in
-//! the process's ancestor chain—without changing ordinary `cargo run` / `tauri dev` or release
-//! builds. Release builds ignore all of those signals so a shipped program can never be talked
-//! out of the keychain.
+//! (`NEXTEST=1`, `CARGO_BIN_EXE_*`), or (on macOS) a test binary among the processes that
+//! started it, without changing ordinary `cargo run` / `tauri dev` or release builds. Release
+//! builds ignore all of those signals so a shipped program can never be talked out of the
+//! keychain.
+//!
+//! Those signals are a backstop, not a replacement for the switch. A test that clears the
+//! environment and starts a program whose parent is already gone is recognized nowhere, and
+//! without the environment nothing is recognized outside macOS: such tests set the switch. The
+//! programs ask [`is_test_harness`] early in `main`, while their parent is most likely alive.
 
 #[cfg(any(target_os = "macos", test))]
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::Write as _;
 use std::path::Path;
 #[cfg(any(target_os = "macos", test))]
 use std::path::PathBuf;
@@ -67,7 +73,6 @@ where
         }
         match key.as_ref().to_str() {
             Some("NEXTEST") => value == OsStr::new("1"),
-            Some("CARGO_TARGET_TMPDIR") => true,
             Some(name) => name.starts_with("CARGO_BIN_EXE_"),
             None => false,
         }
@@ -76,27 +81,47 @@ where
 
 fn has_test_binary_ancestor() -> bool {
     static ANCESTOR: OnceLock<bool> = OnceLock::new();
-    *ANCESTOR.get_or_init(detect_test_binary_ancestor)
+    *ANCESTOR.get_or_init(|| {
+        let found = detect_test_binary_ancestor();
+        if found != Some(false) {
+            let why = match found {
+                Some(_) => "a test started it",
+                None => "it can't tell whether a test started it",
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "This debug build keeps secrets in memory only, because {why}."
+            );
+        }
+        found.unwrap_or(true)
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn detect_test_binary_ancestor() -> bool {
-    let Ok(out) = crate::process::Cmd::new("/bin/ps")
-        .part_of_another()
-        .args(["-ww", "-A", "-o", "pid=,ppid=,comm="])
-        .env_clear()
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return true;
-    };
+fn detect_test_binary_ancestor() -> Option<bool> {
+    // On its own thread, so a `ps` that never answers can't hold the program up.
+    let (send, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(
+            crate::process::Cmd::new("/bin/ps")
+                .part_of_another()
+                .args(["-ww", "-A", "-o", "pid=,ppid=,comm="])
+                .env_clear()
+                .env("LC_ALL", "C")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output(),
+        );
+    });
+    let out = answer
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .ok()?
+        .ok()?;
     if !out.status.success() {
-        return true;
+        return None;
     }
     let table = parse_ps_table(&String::from_utf8_lossy(&out.stdout));
-    ancestry_has_test_binary(std::process::id(), &table).unwrap_or(true)
+    ancestry_has_test_binary(std::process::id(), &table)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -147,8 +172,8 @@ fn ancestry_has_test_binary(start_pid: u32, table: &HashMap<u32, (u32, PathBuf)>
 }
 
 #[cfg(not(target_os = "macos"))]
-fn detect_test_binary_ancestor() -> bool {
-    false
+fn detect_test_binary_ancestor() -> Option<bool> {
+    Some(false)
 }
 
 /// Cargo places hashed test executables in `deps/` or `build/<crate>/<hash>/out/`.
@@ -233,10 +258,6 @@ mod tests {
     fn test_runner_env_matches_cargo_test_and_nextest_but_not_cargo_run() {
         assert!(has_test_runner_env([("NEXTEST", "1")]));
         assert!(has_test_runner_env([(
-            "CARGO_TARGET_TMPDIR",
-            "/repo/target/tmp"
-        )]));
-        assert!(has_test_runner_env([(
             "CARGO_BIN_EXE_tammad",
             "/repo/target/debug/tammad"
         )]));
@@ -247,7 +268,6 @@ mod tests {
             ("CARGO_PKG_NAME", "tammad"),
             ("CARGO_CRATE_NAME", "tammad"),
             ("NEXTEST", "0"),
-            ("CARGO_TARGET_TMPDIR", ""),
             ("CARGO_BIN_EXE_tammad", ""),
         ]));
     }
