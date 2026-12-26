@@ -18374,6 +18374,9 @@ fn a_stage_waiting_for_its_prompt_runs_no_test_baseline_before_it() {
     assert_eq!(run["summary"]["tests_written"], 2, "{run}");
 }
 
+/// One answer sent on: token, wait, choice, answer, time.
+type RespondCall = (String, String, String, Option<String>, i64);
+
 #[derive(Debug)]
 struct RefusingDevBrain {
     kind: Kind,
@@ -18395,8 +18398,8 @@ struct RefusingDevBrain {
     cancel_calls: Mutex<Vec<String>>,
     next_calls: Mutex<Vec<(String, u32, String)>>,
     accepted_nexts: Mutex<Vec<(String, u32, String)>>,
-    respond_calls: Mutex<Vec<(String, String, String, Option<String>, i64)>>,
-    accepted_responds: Mutex<Vec<(String, String, String, Option<String>, i64)>>,
+    respond_calls: Mutex<Vec<RespondCall>>,
+    accepted_responds: Mutex<Vec<RespondCall>>,
 }
 
 impl RefusingDevBrain {

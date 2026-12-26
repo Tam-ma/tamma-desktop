@@ -11516,6 +11516,9 @@ fn a_reply_to_the_one_question_a_round_shows_settles_it_beside_a_dropped_repeat(
     );
 }
 
+/// One answer sent on: run, token, wait, choice, time.
+type RespondCall = (String, String, String, String, i64);
+
 #[derive(Debug)]
 struct UpdateRefusingReqBrain {
     fake: Arc<FakeBrain>,
@@ -11528,8 +11531,8 @@ struct UpdateRefusingReqBrain {
     cancel_calls: Mutex<Vec<String>>,
     next_calls: Mutex<Vec<(String, u32, String)>>,
     accepted_nexts: Mutex<Vec<(String, u32, String)>>,
-    respond_calls: Mutex<Vec<(String, String, String, String, i64)>>,
-    accepted_responds: Mutex<Vec<(String, String, String, String, i64)>>,
+    respond_calls: Mutex<Vec<RespondCall>>,
+    accepted_responds: Mutex<Vec<RespondCall>>,
 }
 
 impl UpdateRefusingReqBrain {
