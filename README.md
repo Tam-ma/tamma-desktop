@@ -37,7 +37,7 @@ In-app updates are different: each update file carries Tamma's own signature, an
 
 1. **Add a project.** Add an existing local Git folder, create a new project, or clone a repository from the main window, the File menu, or **Settings → Projects**. Tamma lists only folders you add — it does not scan your disk.
 2. **Connect your coding tools.** Open **Settings → AI accounts → Accounts**. Detect installed CLIs (or pick a binary with **Choose the file…**), reuse an existing sign-in or sign in through the tool's official flow. Tamma uses your own subscriptions and never sees your password or token.
-3. **Set the autonomy dial.** The range is **0–100** (default **75**). At **0**, nothing is automatic and every action asks. Higher numbers let Tamma do more without asking; critical actions always ask.
+3. **Set the autonomy dial.** The range is **0–100** (default **75**). At **0**, Tamma asks before every action it controls. A coding tool can also run commands by its own rules, inside its own sandbox. Higher numbers let Tamma do more without asking; critical actions always ask.
 4. **Send a request.** Use the main message box to describe what you want. Tamma streams progress, questions, plans, reviews, and approval requests in order. You can steer or queue follow-ups while work is running.
 
 Read the full [Getting started guide](docs/user-guide/getting-started.md) and [Coding tools and accounts](docs/user-guide/coding-tools-and-accounts.md).
@@ -46,7 +46,7 @@ Read the full [Getting started guide](docs/user-guide/getting-started.md) and [C
 
 These are the default rules. Custom approval settings and environment labels can make more actions ask.
 
-- **0:** Nothing is automatic; every action asks.
+- **0:** Tamma asks before every action it controls. A coding tool can also run commands by its own rules, inside its own sandbox.
 - **75:** Tamma can edit its own working copy, run declared/confirmed tests and linters, and perform safe reads. It still asks to accept plans and reviews, push branches, update issues, open pull requests, run arbitrary commands, send external messages, and merge pull requests.
 - **94:** Tamma still asks to merge pull requests and for actions that always need approval.
 - **95–100:** Tamma can merge pull requests without asking. Actions that always need approval still ask.

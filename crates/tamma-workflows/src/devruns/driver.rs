@@ -1034,6 +1034,7 @@ fn stop_not_cancelled(
                     | coding::RETRIES_EXHAUSTED
                     | missing_tool::SAME_AFTER_ANSWER
                     | shell::CANNOT_RUN_COMMANDS
+                    | shell::CLOSED_NPMRC
                     | missing_tool::MISSING_TOOL
                     | NO_BASE_COMMIT
                     | BASE_VERIFY_UNAVAILABLE
@@ -5642,6 +5643,13 @@ impl Workflows {
             &mut parsed.receipt,
             StepReceipt::with_status(Status::Failed),
         );
+        // Only stop on a closed-`~/.npmrc` install failure when the step did not succeed and
+        // this turn actually closed an existing `~/.npmrc`.
+        if !stopped && receipt.status != Status::Succeeded {
+            if let Some(seen) = shell::closed_npmrc(&reply.shell).cloned() {
+                return self.devrun_npmrc_stop(row, shell_streak, &seen);
+            }
+        }
         let prior_facts = facts.clone();
         let mut facts = parsed.facts.clone();
         facts.shell_failures = shell_streak;
@@ -6018,6 +6026,77 @@ impl Workflows {
                     false,
                 ),
                 None => "The agent cannot run commands: its shell keeps refusing every command, whatever it runs. Tamma stopped instead of retrying; the card shows the error it saw.".to_owned(),
+            };
+            let shown_msg_id = thread_note(tx, &r, &chat_note, &now)?;
+            if let Some(mid) = shown_msg_id.as_deref() {
+                crate::orc::asks::record_wait_shown(
+                    tx,
+                    crate::orc::asks::DEVRUN,
+                    &r.run_id,
+                    &wait_id,
+                    &r.project_id,
+                    mid,
+                    None,
+                )?;
+            }
+            Ok(None)
+        })
+    }
+
+    /// Stops the run at a wait for the person when a step's `npm`, `pnpm`, or `yarn` command
+    /// failed because `~/.npmrc` is closed. The card and thread note carry plain text naming
+    /// `~/.npmrc` and telling the person to install packages in the project folder and continue.
+    fn devrun_npmrc_stop(
+        &self,
+        row: &DevRunRow,
+        streak: Vec<shell::ShellFailure>,
+        seen: &shell::ShellFailure,
+    ) -> Result<Option<StepReceipt>> {
+        let now_ms = self.now_ms();
+        let now = self.now();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE
+                || r.phase != phase::STEP
+                || r.step_seq != row.step_seq
+                || r.pending_receipt.is_some()
+            {
+                return Ok(None);
+            }
+            let mut data = store::data(tx, &row.run_id)?;
+            data.facts.shell_failures = streak.clone();
+            let wait_id = format!("wait-npmrc-{}", r.step_seq);
+            r.phase = phase::HUMAN.into();
+            r.waiting_for = "human".into();
+            r.wait = Some(crate::requirements::ReqWait {
+                wait_id: wait_id.clone(),
+                stage_id: r.stage.clone(),
+                kind: "escalation".into(),
+                reason_code: Some(shell::CLOSED_NPMRC.into()),
+                question: shell::npmrc_question(seen),
+                options: vec![
+                    crate::requirements::WaitChoice::new(coding::CHOICE_RETRY, "Try again"),
+                    crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
+                ],
+                questions: Vec::new(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
+                expires_at_ms: None,
+            });
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            store::save_facts(tx, &row.run_id, &data.facts)?;
+            devrun_event(
+                tx,
+                "DEVRUN.RUN.WAITING",
+                &r,
+                json!({"waitId": wait_id, "reasonCode": shell::CLOSED_NPMRC, "questions": 0}),
+            )?;
+            let headline = "This step could not install packages. This may be because Tamma keeps `~/.npmrc` closed to Codex's commands so they can't read your private registry tokens (or because a token in the project's `.npmrc` is missing or invalid). Install the packages yourself in the project folder, then choose Try again to continue.";
+            let chat_note = match r.wait.as_ref() {
+                Some(wait_ref) => crate::orc::asks::format_wait_chat_note(headline, wait_ref, false),
+                None => headline.to_owned(),
             };
             let shown_msg_id = thread_note(tx, &r, &chat_note, &now)?;
             if let Some(mid) = shown_msg_id.as_deref() {
@@ -8875,7 +8954,11 @@ impl Workflows {
                             } else if let Some(wait_ref) = row.wait.as_ref() {
                                 let include_body = !matches!(
                                     reason.as_deref(),
-                                    Some(shell::CANNOT_RUN_COMMANDS | coding::RED_TESTS_EDITED)
+                                    Some(
+                                        shell::CANNOT_RUN_COMMANDS
+                                            | shell::CLOSED_NPMRC
+                                            | coding::RED_TESTS_EDITED
+                                    )
                                 );
                                 let chat_note = crate::orc::asks::format_wait_chat_note(
                                     note,
@@ -9436,7 +9519,11 @@ impl Workflows {
                 } else if choice == coding::CHOICE_RETRY
                     && matches!(
                         wait.reason_code.as_deref(),
-                        Some(shell::CANNOT_RUN_COMMANDS | BASE_VERIFY_UNAVAILABLE)
+                        Some(
+                            shell::CANNOT_RUN_COMMANDS
+                                | shell::CLOSED_NPMRC
+                                | BASE_VERIFY_UNAVAILABLE
+                        )
                     )
                 {
                     crate::orc::asks::PersonReplyIntent::RetryRun
@@ -9479,6 +9566,7 @@ impl Workflows {
                         | coding::RETRIES_EXHAUSTED
                         | missing_tool::SAME_AFTER_ANSWER
                         | shell::CANNOT_RUN_COMMANDS
+                        | shell::CLOSED_NPMRC
                         | missing_tool::MISSING_TOOL
                         | coding::REVIEW_STUCK
                         | coding::ROUND_CAP_REACHED
@@ -9520,12 +9608,19 @@ impl Workflows {
                 cancel_root = Some(root_run_id(tx, &row)?);
             } else if matches!(
                 reason,
-                Some(shell::CANNOT_RUN_COMMANDS | BASE_VERIFY_UNAVAILABLE)
+                Some(
+                    shell::CANNOT_RUN_COMMANDS
+                        | shell::CLOSED_NPMRC
+                        | BASE_VERIFY_UNAVAILABLE
+                )
             ) {
                 // A stop made on this computer: the backend (Tamma AI too) still holds the
                 // step, never a wait, so "Try again" runs the step again here. The worktree is
                 // as the step left it: a stop after the model keeps what it wrote.
-                if reason == Some(shell::CANNOT_RUN_COMMANDS) {
+                if matches!(
+                    reason,
+                    Some(shell::CANNOT_RUN_COMMANDS | shell::CLOSED_NPMRC)
+                ) {
                     let mut d = store::data(tx, &p.run_id)?;
                     d.facts.shell_failures.clear();
                     store::save_facts(tx, &p.run_id, &d.facts)?;
@@ -9700,7 +9795,7 @@ impl Workflows {
         )?;
         let include_body = !matches!(
             wait.reason_code.as_deref(),
-            Some(shell::CANNOT_RUN_COMMANDS | coding::RED_TESTS_EDITED)
+            Some(shell::CANNOT_RUN_COMMANDS | shell::CLOSED_NPMRC | coding::RED_TESTS_EDITED)
         );
         let chat_note = crate::orc::asks::format_wait_chat_note(note, wait, include_body);
         let shown_msg_id = thread_note(tx, &row, &chat_note, now)?;
@@ -10121,7 +10216,12 @@ impl Workflows {
             let local_stop = r.phase == phase::HUMAN
                 && matches!(
                     r.wait.as_ref().and_then(|w| w.reason_code.as_deref()),
-                    Some(shell::CANNOT_RUN_COMMANDS | NO_BASE_COMMIT | BASE_VERIFY_UNAVAILABLE)
+                    Some(
+                        shell::CANNOT_RUN_COMMANDS
+                            | shell::CLOSED_NPMRC
+                            | NO_BASE_COMMIT
+                            | BASE_VERIFY_UNAVAILABLE
+                    )
                 );
             match (a.waiting_for.as_str(), &a.wait) {
                 ("human", Some(w)) if r.phase == phase::HUMAN && held == Some(w.wait_id.as_str()) => {

@@ -104,7 +104,8 @@ if "app-server" in sys.argv:
                 os.chdir(req["params"]["cwd"])
             if req["params"].get("model"):
                 thread_model = req["params"]["model"]
-        response = {"thread": {"id": "fixture-thread"}} if method.startswith("thread/") else {}
+        profile = (req.get("params") or {}).get("config", {}).get("default_permissions")
+        response = {"thread": {"id": "fixture-thread"}, "activePermissionProfile": {"id": profile}} if method.startswith("thread/") else {}
         if method == "turn/start":
             response = {"turn": {"id": "fixture-turn"}}
         if method == "initialize":

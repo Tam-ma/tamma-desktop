@@ -38,8 +38,8 @@ const MAX_TAR_ENTRIES: usize = 4096;
 const MAX_REDIRECTS: usize = 5;
 const USER_AGENT: &str = "Tamma";
 
-/// Minimum Codex semver floor matching the official `codex-package-*.tar.gz` release layout.
-const CODEX_MIN_VERSION: (u64, u64, u64) = (0, 150, 0);
+/// Oldest Codex Tamma installs: the oldest it starts.
+const CODEX_MIN_VERSION: (u64, u64, u64) = (0, 161, 0);
 
 const CODEX_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@openai/codex/latest";
 const CODEX_RELEASES_BASE: &str = "https://github.com/openai/codex/releases/download";
@@ -208,7 +208,7 @@ pub fn parse_agy_manifest(body: &[u8], os: &str, arch: &str) -> Option<AgyReleas
 }
 
 /// Parses `{"version": "X.Y.Z"}` from npm's `@openai/codex/latest` endpoint and enforces a
-/// minimum known-good semver floor (`>= 0.150.0`). One newer than Tamma starts is answered with
+/// minimum known-good semver floor (`>= 0.161.0`). One newer than Tamma starts is answered with
 /// the newest it does.
 pub fn parse_codex_npm_latest(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -1043,7 +1043,7 @@ mod tests {
             parse_codex_npm_latest(br#"{"version":"0.177.0"}"#).as_deref(),
             Some("0.177.0")
         );
-        assert_eq!(parse_codex_npm_latest(br#"{"version":"0.149.9"}"#), None);
+        assert_eq!(parse_codex_npm_latest(br#"{"version":"0.160.9"}"#), None);
         for (latest, installed) in [
             ("0.180.3", "0.180.3"),
             ("0.181.0", "0.180.0"),
