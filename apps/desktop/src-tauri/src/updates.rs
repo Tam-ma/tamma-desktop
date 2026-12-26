@@ -37,6 +37,8 @@ pub async fn check_update<R: Runtime>(
     let update = app
         .updater_builder()
         .restart_after_install(true)
+        // The check only: a stuck one would hold up the next. A download has no limit.
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|_| ())?
         .check()
