@@ -27,6 +27,8 @@ fn global(dir: &Path) -> PathBuf {
 fn try_git(dir: &Path, args: &[&str]) -> Output {
     Command::new("git")
         .current_dir(dir)
+        // Git's own clean-up runs on after the command and changes files a case is copying.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", global(dir))
