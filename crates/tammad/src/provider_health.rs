@@ -52,6 +52,14 @@ pub(crate) enum Signal {
         to_model: String,
         role: String,
     },
+    /// This account's tool has hooks that do not run in Tamma.
+    HooksOff { id: String },
+    /// Files were left out of this account's turn.
+    FilesLeftOut {
+        id: String,
+        files: Vec<String>,
+        more: u64,
+    },
     /// The hub and the Orchestrator are open: handle what waited, look at known issues.
     Wake,
 }
@@ -92,6 +100,27 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
             .unwrap_or_default(),
         ev::QUOTA_RECOVERED => s("accountId")
             .map(|id| vec![account(id, s("switchedFrom").is_some())])
+            .unwrap_or_default(),
+        ev::ACCOUNT_FILES_LEFT_OUT => {
+            let files: Vec<String> = p["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect();
+            s("accountId")
+                .filter(|_| !files.is_empty())
+                .map(|id| {
+                    vec![Signal::FilesLeftOut {
+                        id: id.to_owned(),
+                        files,
+                        more: p["more"].as_u64().unwrap_or(0),
+                    }]
+                })
+                .unwrap_or_default()
+        }
+        ev::ACCOUNT_HOOKS_OFF => s("accountId")
+            .map(|id| vec![Signal::HooksOff { id: id.to_owned() }])
             .unwrap_or_default(),
         t if t.starts_with("PROVIDER.") && t != ev::ACCOUNT_REMOVED => s("accountId")
             .map(|id| vec![account(id, false)])
@@ -292,6 +321,10 @@ impl Tracker {
                 self.announced.remove(&key);
                 self.posted.insert((key, state), now);
             }
+            ProviderNotice::HooksOff { .. } | ProviderNotice::FilesLeftOut { .. } => {
+                self.unposted_notices
+                    .retain(|n| !(key_of(n) == key && n.state() == state));
+            }
             ProviderNotice::Switched { .. } => {
                 self.posted.insert((key, state), now);
             }
@@ -307,6 +340,11 @@ impl Tracker {
     /// once the person has a chat; nothing is recorded as told.
     pub(crate) fn not_posted(&mut self, notice: &ProviderNotice) {
         match notice {
+            ProviderNotice::HooksOff { .. } | ProviderNotice::FilesLeftOut { .. } => {
+                if !self.unposted_notices.contains(notice) && self.unposted_notices.len() < 64 {
+                    self.unposted_notices.push(notice.clone());
+                }
+            }
             ProviderNotice::Issue(_) => {
                 self.unposted.insert(key_of(notice));
             }
@@ -507,21 +545,30 @@ fn run_with_recheck(
         let (retry_notices, batch) =
             collect_wakeup(&mut tracker, &mut waiting, signal, recheck_due);
         for notice in retry_notices {
-            post(&mut tracker, &wf, &notice);
+            post(&mut tracker, &hub, &wf, &notice);
         }
         for s in batch {
             if let Some(notice) = decide(&mut tracker, &hub, &wf, s) {
-                post(&mut tracker, &wf, &notice);
+                post(&mut tracker, &hub, &wf, &notice);
             }
         }
     }
 }
 
 /// Posts `notice` and records it only once it is in the chat.
-fn post(tracker: &mut Tracker, wf: &Workflows, notice: &ProviderNotice) {
+fn post(tracker: &mut Tracker, hub: &ProviderHub, wf: &Workflows, notice: &ProviderNotice) {
     let now = now_ms();
+    let mut posted = || {
+        tracker.record_posted(notice, now);
+        let id = &notice.account().account_id;
+        match notice {
+            ProviderNotice::HooksOff { .. } => hub.notice_posted(id, None),
+            ProviderNotice::FilesLeftOut { files, .. } => hub.notice_posted(id, Some(files)),
+            _ => {}
+        }
+    };
     match wf.post_provider_notice(notice) {
-        Ok(Some(_)) => tracker.record_posted(notice, now),
+        Ok(Some(_)) => posted(),
         // The chat already says this (the store's own dedupe): the person knows.
         Ok(None)
             if wf
@@ -530,7 +577,7 @@ fn post(tracker: &mut Tracker, wf: &Workflows, notice: &ProviderNotice) {
                 .flatten()
                 == Some(notice.state()) =>
         {
-            tracker.record_posted(notice, now);
+            posted();
         }
         // Nobody has chatted yet: say it once they have.
         Ok(None) => tracker.not_posted(notice),
@@ -555,6 +602,14 @@ fn decide(
             let h = hub.account_health(&id)?;
             tracker.observe(&h, switched_back, || last(&id), now)
         }
+        Signal::FilesLeftOut { id, files, more } => Some(ProviderNotice::FilesLeftOut {
+            account: hub.account_health(&id)?.account,
+            files,
+            more,
+        }),
+        Signal::HooksOff { id } => Some(ProviderNotice::HooksOff {
+            account: hub.account_health(&id)?.account,
+        }),
         Signal::Switched { from, to, reason } => {
             let from = hub.account_health(&from)?;
             let to = hub.account_health(&to)?.account;
@@ -1062,6 +1117,47 @@ mod tests {
     }
 
     #[test]
+    fn a_hooks_notice_waits_for_a_chat_and_is_not_an_issue_of_the_account() {
+        let e = ProviderEvent::new(
+            tamma_providers::events::ACCOUNT_HOOKS_OFF,
+            json!({"accountId": "claude-msd"}),
+        );
+        assert_eq!(
+            signals(&e),
+            vec![Signal::HooksOff {
+                id: "claude-msd".into()
+            }]
+        );
+        let left_out = json!({"accountId": "claude-msd", "files": ["CLAUDE.md"], "more": 1});
+        assert_eq!(
+            signals(&ProviderEvent::new(
+                tamma_providers::events::ACCOUNT_FILES_LEFT_OUT,
+                left_out
+            )),
+            vec![Signal::FilesLeftOut {
+                id: "claude-msd".into(),
+                files: vec!["CLAUDE.md".into()],
+                more: 1
+            }]
+        );
+        let mut t = Tracker::default();
+        let notice = ProviderNotice::HooksOff {
+            account: named("claude-msd"),
+        };
+        t.not_posted(&notice);
+        t.not_posted(&notice);
+        assert_eq!(t.take_unposted_notices(), vec![notice.clone()]);
+        t.not_posted(&notice);
+        t.record_posted(&notice, 1);
+        assert!(t.take_unposted_notices().is_empty());
+        assert!(t.to_recheck().is_empty());
+        assert_eq!(
+            tell(&mut t, &health("claude-msd", None), false, none, 2),
+            None
+        );
+    }
+
+    #[test]
     fn restrictions_skipped_is_queued_when_no_chat_exists_yet_and_flushed_later() {
         let mut t = Tracker::default();
         let codex = health("codex", None);
@@ -1287,5 +1383,49 @@ mod tests {
 
         drop(tx);
         handle.join().unwrap();
+    }
+
+    /// Hooks are said once they are in the chat, not once they were seen: a restart before the
+    /// first chat says them again.
+    #[test]
+    fn a_notice_counts_as_told_only_once_it_is_in_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+        let mut providers = crate::DaemonConfig::new(root).providers;
+        providers.ambient = tamma_providers::AmbientEnv::Fixed(Vec::new());
+        providers.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+        providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+        let hub = Arc::new(
+            ProviderHub::open(
+                providers,
+                tamma_providers::events::null_sink(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        let account = json!({"instance_id": "claude-msd", "driver": "claude",
+            "account_home": "isolated", "models": ["m"]});
+        hub.register(serde_json::from_value(account).unwrap())
+            .unwrap();
+        let wf = Workflows::open(
+            tamma_workflows::WorkflowsConfig::new(
+                dir.path().into(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        let notice = ProviderNotice::HooksOff {
+            account: named("claude-msd"),
+        };
+        let mut tracker = Tracker::default();
+        post(&mut tracker, &hub, &wf, &notice);
+        assert!(!hub.hooks_off_told("claude-msd"), "there is no chat yet");
+        assert_eq!(tracker.take_unposted_notices(), vec![notice.clone()]);
+        // The message is stored whether or not a model answers it.
+        let _ = wf.orc_chat(json!({"text": "hello", "project_id": "p"}), "local:test");
+        post(&mut tracker, &hub, &wf, &notice);
+        assert!(hub.hooks_off_told("claude-msd"));
+        assert!(tracker.take_unposted_notices().is_empty());
     }
 }

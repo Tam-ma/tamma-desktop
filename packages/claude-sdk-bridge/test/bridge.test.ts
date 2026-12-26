@@ -17,6 +17,7 @@ import {
   parseInbound,
   runBridge,
 } from "../src/index.js";
+import { MESSAGE_END, userMessage } from "../src/bridge.js";
 
 it("accepts UTF-8 frames at the byte limit and rejects larger ones", () => {
   const empty = JSON.stringify({ type: "user", text: "" });
@@ -73,12 +74,19 @@ function startFrame(extra: Record<string, unknown> = {}): string {
   });
 }
 
-function session(sdk: SdkModule, opts: { approvalTimeoutMs?: number; interruptGraceMs?: number } = {}) {
+function session(
+  sdk: SdkModule,
+  opts: {
+    approvalTimeoutMs?: number;
+    interruptGraceMs?: number;
+    versionOf?: (binary: string) => Promise<string | null>;
+  } = {},
+) {
   const lines = new AsyncQueue<string>();
   const out: OutboundFrame[] = [];
   const done = runBridge(
     { lines, write: (f) => out.push(f) },
-    { loadSdk: async () => ({ sdk, version: "0.0.0-test" }), ...opts },
+    { loadSdk: async () => ({ sdk, version: "0.0.0-test", claudeVersion: "9.8.7" }), ...opts },
   );
   const waitFor = async <T extends OutboundFrame["type"]>(type: T): Promise<Extract<OutboundFrame, { type: T }>> => {
     for (let i = 0; i < 400; i += 1) {
@@ -167,6 +175,13 @@ describe("protocol", () => {
 });
 
 describe("runBridge", () => {
+  it("never ends a message with a text that mentions a path or starts with a slash", () => {
+    const texts = (text: string) => userMessage(text).message.content.map((b) => b.text);
+    expect(texts("go")).toEqual(["go"]);
+    expect(texts("see a/b")).toEqual(["see a/b"]);
+    for (const text of ["see @.env", "/review", " /help"]) expect(texts(text)).toEqual([text, MESSAGE_END]);
+  });
+
   it("streams SDK messages and maps start onto SDK options", async () => {
     const { sdk, calls } = mockSdk(async function* (_args, prompts) {
       const first = await prompts.next();
@@ -184,7 +199,7 @@ describe("runBridge", () => {
         forkSession: true,
         cwd: "/work/repo",
         claudeBinary: "/opt/claude/bin/claude",
-        mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" } } },
+        mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" }, timeout: 2_073_600_000 } },
       }),
     );
     expect(await s.done).toBe(0);
@@ -203,7 +218,7 @@ describe("runBridge", () => {
       cwd: "/work/repo",
       pathToClaudeCodeExecutable: "/opt/claude/bin/claude",
       includePartialMessages: true,
-      mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" } } },
+      mcpServers: { tamma: { type: "stdio", command: "tamma", args: ["mcp"], env: { TAMMA_HOME: "/srv/t" }, timeout: 2_073_600_000 } },
     });
     expect(options?.abortController).toBeInstanceOf(AbortController);
     s.lines.close();
@@ -316,14 +331,16 @@ describe("runBridge", () => {
     });
     const s = session(sdk);
     s.lines.push(startFrame({ allowedTools: ["Read"], maxTurns: 3 }));
-    // Only the allowlisted tool reaches the driver as an approval request.
+    // Tamma hears of every call and refuses one outside the list itself: a refusal it does not
+    // know of looks like a call that never asked.
     const req = await s.waitFor("approval_request");
-    expect(req.toolName).toBe("Read");
-    s.lines.push('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once"}');
+    expect(req.toolName).toBe("Bash");
+    s.lines.push('{"type":"approval","requestId":"a1","behavior":"deny","message":"not in the list"}');
+    s.lines.push('{"type":"approval","requestId":"a2","behavior":"allow","scope":"once"}');
     expect(await s.done).toBe(0);
-    expect(s.out.filter((f) => f.type === "approval_request")).toHaveLength(1);
+    expect(s.out.filter((f) => f.type === "approval_request").map((f) => f.toolName)).toEqual(["Bash", "Read"]);
     expect(decisions).toEqual([
-      { behavior: "deny", message: "the tool is not in this turn's allowlist" },
+      { behavior: "deny", message: "not in the list" },
       { behavior: "allow", updatedInput: { file: "a" } },
     ]);
     expect(calls[0]?.options).toMatchObject({
@@ -375,6 +392,93 @@ describe("runBridge", () => {
     expect(free.calls[0]?.options).not.toHaveProperty("maxTurns");
     expect(free.calls[0]?.options).not.toHaveProperty("settingSources");
     u.lines.close();
+  });
+
+  it("holds the prompt until the driver has seen the settings", async () => {
+    const settings = JSON.stringify({ permissions: { ask: ["*"] } });
+    const run = (getSettings?: () => Promise<unknown>) => {
+      const seen: string[] = [];
+      const mock = mockSdk(async function* (_args, prompts) {
+        seen.push(textOf((await prompts.next()).value as SdkUserMessage));
+        yield result("ok");
+      });
+      const sdk: SdkModule = {
+        query: (args) => Object.assign(mock.sdk.query(args), getSettings ? { getSettings } : {}),
+      };
+      return { seen, calls: mock.calls, s: session(sdk) };
+    };
+
+    const held = run(async () => ({ effective: { permissions: { ask: ["*"] } } }));
+    held.s.lines.push(startFrame({ settings, allowedTools: ["Read"] }));
+    expect((await held.s.waitFor("settings")).settings).toEqual({ effective: { permissions: { ask: ["*"] } } });
+    held.s.lines.push(JSON.stringify({ type: "user", text: "too early" }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(held.seen).toEqual([]);
+    held.s.lines.push(JSON.stringify({ type: "proceed" }));
+    expect(await held.s.done).toBe(0);
+    expect(held.seen).toEqual(["hello"]);
+    expect(held.calls[0]?.options).toMatchObject({ extraArgs: { settings }, allowedTools: [], permissionMode: "default" });
+    held.s.lines.close();
+
+    // An SDK that cannot say, or fails to: the driver gets `null` and refuses the session.
+    for (const cannot of [undefined, async () => Promise.reject(new Error("no"))]) {
+      const t = run(cannot);
+      t.s.lines.push(startFrame({ settings }));
+      expect((await t.s.waitFor("settings")).settings).toBeNull();
+      expect(t.seen).toEqual([]);
+      t.s.lines.close();
+      await t.s.done;
+    }
+  });
+
+  it("names the version of the Claude Code it runs before the prompt goes", async () => {
+    const start = async (claudeBinary: string | null, versionOf: (b: string) => Promise<string | null>) => {
+      const { sdk } = mockSdk(async function* (_args, prompts) {
+        await prompts.next();
+        yield result("ok");
+      });
+      const s = session(sdk, { versionOf });
+      s.lines.push(startFrame({ settings: "{}", claudeBinary }));
+      const { claudeVersion } = await s.waitFor("settings");
+      s.lines.close();
+      await s.done;
+      return claudeVersion;
+    };
+    expect(await start("/opt/claude", async (b) => (b === "/opt/claude" ? "2.3.4" : null))).toBe("2.3.4");
+    expect(await start(null, async () => "2.3.4")).toBe("9.8.7");
+    expect(await start("/opt/claude", async () => Promise.reject(new Error("no")))).toBeNull();
+  });
+
+  it("keeps an approval open for days, until the driver answers", async () => {
+    const decisions: unknown[] = [];
+    const { sdk } = mockSdk(async function* (args) {
+      const { signal } = new AbortController();
+      decisions.push(await args.options.canUseTool("Bash", { command: "ls" }, { signal }));
+      decisions.push(await args.options.canUseTool("Bash", { command: "ls" }, { signal }));
+      yield result("ok");
+    });
+    const s = session(sdk);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      s.lines.push(startFrame());
+      for (const [id, answer] of [
+        ["a1", '"behavior":"allow","scope":"once"'],
+        ["a2", '"behavior":"deny","message":"no"'],
+      ]) {
+        await vi.advanceTimersByTimeAsync(3 * 86_400_000);
+        expect(s.out.at(-1)).toMatchObject({ type: "approval_request", requestId: id });
+        expect(decisions).toHaveLength(id === "a1" ? 0 : 1);
+        s.lines.push(`{"type":"approval","requestId":"${id}",${answer}}`);
+      }
+      expect(await s.done).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(decisions).toEqual([
+      { behavior: "allow", updatedInput: { command: "ls" } },
+      { behavior: "deny", message: "no" },
+    ]);
+    s.lines.close();
   });
 
   it("fails closed when an approval times out", async () => {

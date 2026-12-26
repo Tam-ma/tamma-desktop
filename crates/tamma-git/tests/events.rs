@@ -222,6 +222,7 @@ fn git_errors_keep_the_client_visibility_and_protocol_code_for_each_variant() {
             path: "folder".into(),
             nested: false,
         },
+        GitError::ChangedSince,
         GitError::ParentNested(vec!["folder".into()]),
         GitError::Unstable,
         GitError::RestoreRefused(RestoreRefusal::Conflicted),
@@ -251,7 +252,9 @@ fn git_errors_keep_the_client_visibility_and_protocol_code_for_each_variant() {
             | GitError::UnsafePath(_) => (ErrorCode::InvalidParams, true),
             GitError::NotFound(_) => (ErrorCode::NotFound, true),
             GitError::Conflict(_)
+            | GitError::RepositoryPrograms(_)
             | GitError::Dirty { .. }
+            | GitError::ChangedSince
             | GitError::ParentNested(_)
             | GitError::Unstable
             | GitError::RestoreRefused(_)

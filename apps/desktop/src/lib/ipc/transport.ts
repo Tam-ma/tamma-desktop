@@ -1,4 +1,5 @@
 import type { ServerHello } from "@tamma/document-contracts";
+import { i18n } from "../i18n/i18n.svelte";
 import type { CommandArgs, CommandName, CommandResult, DaemonEvent, DaemonStatus } from "./types";
 
 export type Unsubscribe = () => void;
@@ -65,5 +66,6 @@ export function toTransportError(e: unknown): TransportError {
 /** Preserve actionable start refusals while keeping uncertain transport outcomes generic. */
 export function startFailureMessage(error: unknown, fallback: string): string {
   const reason = toTransportError(error);
+  if (reason.code === "PROJECT.GIT_PROGRAMS") return i18n.t("gitPrograms.startRefused");
   return reason.code === "PROJECT.GIT_IDENTITY_MISSING" ? reason.message : fallback;
 }

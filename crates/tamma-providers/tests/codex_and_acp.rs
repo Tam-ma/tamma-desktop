@@ -440,6 +440,11 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
         // Context-level and turn-level MCP servers are injected per thread.
         assert_eq!(p["config"]["mcp_servers.tamma"]["command"], "tamma");
         assert_eq!(p["config"]["mcp_servers.tamma"]["args"], json!(["mcp"]));
+        // A person's answer inside a call has no deadline.
+        assert_eq!(
+            p["config"]["mcp_servers.tamma"]["tool_timeout_sec"],
+            24 * 86_400
+        );
         assert_eq!(p["config"]["mcp_servers.extra"]["command"], "extra-mcp");
         let text = ts["params"]["input"][0]["text"].as_str().unwrap();
         assert!(
@@ -1648,6 +1653,79 @@ fn codex_command_and_file_approvals_allow_deny_and_fail_closed() {
     assert_eq!(run(slow), vec!["decline", "decline"]);
 }
 
+/// Approvals a person answers three days later, by the turn's own clock.
+#[cfg(feature = "test-fixtures")]
+fn answered_days_later(decision: ApprovalDecision) -> TurnExecutionContext {
+    let clock = Arc::new(tamma_providers::driver::PersonWaitClock::default());
+    let asked = clock.clone();
+    TurnExecutionContext::new(Arc::new(CollectingSink::new()))
+        .with_person_wait(clock)
+        .with_approvals(Arc::new(FnApprovals(move |_: &ApprovalRequest| {
+            let wait = asked.begin();
+            asked.advance(Duration::from_secs(72 * 3600));
+            std::thread::sleep(Duration::from_millis(250));
+            wait.answered();
+            decision.clone()
+        })))
+}
+
+/// Codex and ACP agents go on with the person's answer, however late it comes.
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn an_answer_days_later_still_decides_the_call() {
+    for (decision, codex_word, acp_option) in [
+        (ApprovalDecision::AllowOnce, "accept", "yes"),
+        (ApprovalDecision::deny("no"), "decline", "no"),
+    ] {
+        let f = fixture("codex", json!({}));
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-1", "tu-1");
+            a.request(
+                900,
+                "item/commandExecution/requestApproval",
+                json!({"threadId": "th-1", "turnId": "tu-1", "itemId": "c1", "command": "make"}),
+            );
+            assert_eq!(a.recv()["result"]["decision"], codex_word);
+            codex_complete(&a, "th-1", "tu-1");
+            a.wait_eof();
+        })]);
+        let driver = codex(&launcher);
+        driver
+            .run_turn_streaming(
+                &f.ctx,
+                &turn("m", "go"),
+                &answered_days_later(decision.clone()),
+            )
+            .unwrap();
+        drop(driver);
+        launcher.join();
+
+        let f = fixture("antigravity", json!({}));
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            acp_handshake(&a, json!({}));
+            let new = a.expect("session/new");
+            a.reply(&new, json!({"sessionId": "s-1"}));
+            let p = a.expect("session/prompt");
+            a.request(5, "session/request_permission", json!({"sessionId": "s-1",
+                "toolCall": {"toolCallId": "t9", "title": "Run `make`", "kind": "execute", "rawInput": {"command": "make"}},
+                "options": [
+                    {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+                ]}));
+            assert_eq!(a.recv()["result"]["outcome"]["optionId"], acp_option);
+            a.reply(&p, json!({"stopReason": "end_turn"}));
+            a.wait_eof();
+        })]);
+        let driver = acp(DriverKind::Antigravity, &launcher);
+        driver
+            .run_turn_streaming(&f.ctx, &turn("", "build"), &answered_days_later(decision))
+            .unwrap();
+        drop(driver);
+        launcher.join();
+    }
+}
+
 #[test]
 fn codex_mid_turn_steering_uses_turn_steer() {
     let f = fixture("codex", json!({}));
@@ -2700,6 +2778,7 @@ fn codex_exec_transport_and_auto_fallback() {
     );
     assert!(args.contains(&"--config=mcp_servers.tamma.command=\"tamma\"".to_owned()));
     assert!(args.contains(&"--config=mcp_servers.tamma.args=[\"mcp\"]".to_owned()));
+    assert!(args.contains(&"--config=mcp_servers.tamma.tool_timeout_sec=2073600".to_owned()));
     let dd = args.iter().position(|a| a == "--").unwrap();
     assert_eq!(
         dd,

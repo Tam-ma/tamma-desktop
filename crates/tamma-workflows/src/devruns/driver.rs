@@ -813,7 +813,8 @@ const RECONCILE_TURN: &str = "DEVRUN.AGENT.RECONCILE_REQUIRED";
 /// Whether the run holds its step until the person runs it again (`devruns.retry`): the last
 /// turn's outcome is unknown, so it may have changed the workspace, or only a much weaker
 /// model was left for it ([`crate::ports::WEAKER_MODEL_ONLY`]), which the person decides on, or
-/// the prompt fits no available model's window ([`crate::ports::CONTEXT_TOO_SMALL`]).
+/// the prompt fits no available model's window ([`crate::ports::CONTEXT_TOO_SMALL`]), or no
+/// account can run it ([`crate::ports::NO_ACCOUNT`]).
 /// The drive loop stops on it and `devruns.retry` lifts only this hold.
 fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
     Ok(row.status == status::ACTIVE
@@ -826,7 +827,10 @@ fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
                 .last_error_code
                 .as_deref(),
             Some(
-                RECONCILE_TURN | crate::ports::WEAKER_MODEL_ONLY | crate::ports::CONTEXT_TOO_SMALL
+                RECONCILE_TURN
+                    | crate::ports::WEAKER_MODEL_ONLY
+                    | crate::ports::CONTEXT_TOO_SMALL
+                    | crate::ports::NO_ACCOUNT
             )
         ))
 }
@@ -4576,6 +4580,18 @@ impl Workflows {
                     e.message,
                 ));
             }
+            // No account can run it and none waits on a reset: held until the person runs the
+            // step again ([`held`]).
+            Err(e) if !floor_failed && e.reason.as_deref() == Some(crate::ports::NO_ACCOUNT) => {
+                if turn_mutated {
+                    self.tx(|tx| store::save_facts(tx, &row.run_id, &facts))?;
+                }
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::NO_ACCOUNT,
+                    crate::ports::without_accounts(&e.message),
+                ));
+            }
             Err(e) => {
                 if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
                     return Ok(None);
@@ -5481,24 +5497,29 @@ impl Workflows {
                     e.message,
                 ));
             }
-            // Only a much weaker model is left, or the prompt fits no model's window: the step
+            // Only a much weaker model is left, the prompt fits no model's window, or no account
+            // can run it and none waits on a reset (Tamma stopped the last one, say): the step
             // holds, with the reason, until the person runs it again ([`held`]); it is never an
             // empty reply or a failed attempt.
             Err(e)
                 if matches!(
                     e.reason.as_deref(),
-                    Some(crate::ports::WEAKER_MODEL_ONLY | crate::ports::CONTEXT_TOO_SMALL)
+                    Some(
+                        crate::ports::WEAKER_MODEL_ONLY
+                            | crate::ports::CONTEXT_TOO_SMALL
+                            | crate::ports::NO_ACCOUNT
+                    )
                 ) =>
             {
-                let code = if e.reason.as_deref() == Some(crate::ports::WEAKER_MODEL_ONLY) {
-                    crate::ports::WEAKER_MODEL_ONLY
-                } else {
-                    crate::ports::CONTEXT_TOO_SMALL
+                let code = match e.reason.as_deref() {
+                    Some(crate::ports::WEAKER_MODEL_ONLY) => crate::ports::WEAKER_MODEL_ONLY,
+                    Some(crate::ports::NO_ACCOUNT) => crate::ports::NO_ACCOUNT,
+                    _ => crate::ports::CONTEXT_TOO_SMALL,
                 };
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     code,
-                    e.message,
+                    crate::ports::without_accounts(&e.message),
                 ));
             }
             // No account now: the step waits and runs again on the next drive.

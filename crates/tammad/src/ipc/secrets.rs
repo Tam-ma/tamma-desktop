@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
+use tamma_providers::driver::PersonWaitClock;
 
 use super::router::{params, ServerState};
 use super::rpc::RpcError;
@@ -139,6 +140,21 @@ fn tie_to_turn<T>(
     }
 }
 
+/// Awaits a card's `answer`; the time until it comes is not the turn's own.
+async fn waiting(
+    clock: Option<Arc<PersonWaitClock>>,
+    answer: impl std::future::Future<Output = Result<Value, SecretsError>>,
+) -> Result<Value, RpcError> {
+    let wait = clock.as_ref().map(|clock| clock.begin());
+    let answer = answer.await;
+    if let (Some(wait), Ok(answer)) = (wait, &answer) {
+        if answer["status"] != "timed_out" {
+            wait.answered();
+        }
+    }
+    answer.map_err(err)
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -182,12 +198,16 @@ pub(crate) async fn dispatch(
         "orc.agent.secret.request" => {
             let caller = caller(state, root, &mut raw)?;
             let p = params(Some(raw))?;
-            svc.request(caller, p).await.map_err(err)
+            let turn = caller.turn_id.as_deref();
+            let clock = turn.and_then(|id| state.turns.person_wait(id));
+            waiting(clock, svc.request(caller, p)).await
         }
         "orc.agent.secret.store_to" => {
             let caller = caller(state, root, &mut raw)?;
             let p = params(Some(raw))?;
-            svc.store_to(caller, p).await.map_err(err)
+            let turn = caller.turn_id.as_deref();
+            let clock = turn.and_then(|id| state.turns.person_wait(id));
+            waiting(clock, svc.store_to(caller, p)).await
         }
         "orc.agent.secret.release" => {
             let caller = caller(state, root, &mut raw)?;
@@ -285,6 +305,22 @@ mod tests {
             std::time::Duration::from_secs(5),
         );
         (dir, state)
+    }
+
+    /// The time a card waits is the person's, not the turn's, unless nobody answered.
+    #[tokio::test]
+    async fn a_card_does_not_use_up_the_turns_time() {
+        const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        for (status, theirs) in [("saved", true), ("declined", true), ("timed_out", false)] {
+            let clock = Arc::new(PersonWaitClock::default());
+            let c = clock.clone();
+            let card = async move {
+                c.advance(DAY);
+                Ok(json!({"status": status}))
+            };
+            waiting(Some(clock.clone()), card).await.unwrap();
+            assert_eq!(clock.waited(clock.now()) >= DAY, theirs, "{status}");
+        }
     }
 
     #[test]

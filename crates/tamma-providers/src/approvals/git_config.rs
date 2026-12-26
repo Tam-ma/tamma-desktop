@@ -426,6 +426,10 @@ impl Source {
     /// or anywhere but on Unix. Elsewhere a file's times can be set back and it has no inode,
     /// so a rewrite of the same length might not show; there each decision reads again.
     fn recent(&self) -> bool {
+        #[cfg(test)]
+        if LEFT_TO_GIT.with(std::cell::Cell::get) {
+            return true;
+        }
         if cfg!(not(unix)) {
             return true;
         }
@@ -546,6 +550,25 @@ pub(crate) fn reads() -> usize {
     READS.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LEFT_TO_GIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` as off Unix on this thread: no folder's owner is known, so git is asked for the
+/// settings, and nothing is kept past one decision.
+#[cfg(test)]
+pub(crate) fn as_off_unix<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LEFT_TO_GIT.with(|l| l.set(self.0));
+        }
+    }
+    let _back = Back(LEFT_TO_GIT.with(|l| l.replace(true)));
+    f()
+}
+
 /// Whether this process's environment lets the files be read here (else git is asked).
 #[cfg(test)]
 pub(crate) fn read_in_process() -> bool {
@@ -565,6 +588,7 @@ fn read(cwd: &Path, env: &Env) -> Option<Read> {
         sources: Vec::new(),
         entries: Vec::new(),
         exact: true,
+        owned: true,
     };
     let repo = r.discover(cwd).ok()?;
     if let Some(builtin) = &paths.builtin {
@@ -593,10 +617,28 @@ fn read(cwd: &Path, env: &Env) -> Option<Read> {
         }
     }
     Some(Read {
-        exact: r.exact,
+        exact: r.exact && r.owned,
         entries: finish(r.entries),
         sources: r.sources,
     })
+}
+
+/// The `hooks` folder of the repository `cwd` is in (`Ok(None)`: in none). `Err` when that is
+/// git's to say. Whose the repository is does not matter here: git reads that one, or refuses
+/// it and starts nothing. So it is answered off Unix too, where no owner is known.
+pub(super) fn hooks_dir(cwd: &Path) -> Result<Option<PathBuf>, ()> {
+    let mut r = Reader {
+        home: None,
+        sources: Vec::new(),
+        entries: Vec::new(),
+        exact: true,
+        owned: true,
+    };
+    let repo = r.discover(cwd)?;
+    if !r.exact {
+        return Err(());
+    }
+    Ok(repo.map(|repo| repo.common.join("hooks")))
 }
 
 struct Repo {
@@ -610,6 +652,8 @@ struct Reader {
     entries: Vec<Entry>,
     /// Whether the entries are exactly what git reads (else git is asked).
     exact: bool,
+    /// Whether the repository is the current user's (else git may not read it: git is asked).
+    owned: bool,
 }
 
 /// Top-level settings in a file, by their place in [`Reader::entries`], marked when they came
@@ -703,7 +747,7 @@ impl Reader {
         };
         // `safe.directory`: git reads no repository config of a repository someone else owns.
         if !owned(worktree)? || !owned(&gitdir)? || !owned(&common)? {
-            self.exact = false;
+            self.owned = false;
         }
         Ok(Some(Repo { gitdir, common }))
     }
@@ -1109,6 +1153,10 @@ impl Chars {
 #[cfg(unix)]
 fn owned(path: &Path) -> Result<bool, ()> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    if LEFT_TO_GIT.with(std::cell::Cell::get) {
+        return Ok(false);
+    }
     let euid = nix::unistd::geteuid();
     // Under sudo git checks against `SUDO_UID`: left to git.
     if euid.is_root() && std::env::var_os("SUDO_UID").is_some() {

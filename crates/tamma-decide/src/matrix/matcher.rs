@@ -1019,6 +1019,13 @@ pub struct Classification {
 /// not know. The part fails closed: it asks at every dial value and counts as a failure.
 pub const ACTION_MISSING: &str = "ACTION.MISSING";
 
+/// Stable code for a container command Tamma cannot fully read ([`super::containers`]). The part
+/// is [`CONTAINER_HOST`], the riskiest container action, or what the rules made it above that.
+pub const CONTAINER_UNREAD: &str = "container.unread";
+
+/// The action of a container given access to the computer beyond the project.
+pub const CONTAINER_HOST: &str = "container.run.host";
+
 /// The action a classification fails closed as when it can't name the call: a check that
 /// stopped (out of time, over its budget) or a call no rule knows. It asks at every dial value.
 pub const UNKNOWN_ACTION: &str = "unknown";
@@ -6869,7 +6876,9 @@ fn classify_bash(
     if let Some((action_id, part, reason, cause)) = unsupported {
         if whole.level < ALWAYS_HUMAN || whole.action_id == UNKNOWN_ACTION {
             let opaque = cause.map(|c| (c, Some(command)));
-            return unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
+            let mut cls = unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
+            mark_unread_containers(matrix, resolver, command, &mut cls.part_decisions);
+            return cls;
         }
         reader_cause = cause;
     }
@@ -7027,6 +7036,8 @@ fn classify_bash(
         }
     }
 
+    mark_unread_containers(matrix, resolver, command, &mut parts);
+
     // The highest part decides: a part the whole-command pass placed lower raises it.
     if let Some(top) = parts.iter().max_by_key(|p| p.level) {
         if top.level > whole.level {
@@ -7115,6 +7126,32 @@ fn classify_bash(
         whole.net_target = ctx.net_target.clone();
     }
     whole
+}
+
+/// Marks the container commands among `parts` of `command` that Tamma cannot fully read
+/// ([`super::containers`]).
+fn mark_unread_containers(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    command: &str,
+    parts: &mut [PartDecision],
+) {
+    let words = |text: &str| {
+        let parsed = parse_segment_redirects(text);
+        let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+        let changed = !stripped.env_assignments.is_empty()
+            || stripped.env_cleared
+            || !stripped.env_unset.is_empty()
+            || stripped.chdir_override.is_some();
+        (stripped.argv, changed)
+    };
+    // A matrix without the action has no level to give: always ask.
+    let level_of = |action: &str| {
+        matrix
+            .effective_level_with(action, resolver)
+            .map_or(ALWAYS_HUMAN, |(level, _)| level)
+    };
+    super::containers::mark_unread(command, parts, words, level_of);
 }
 
 /// The words of each command a shell request runs, as the part-by-part pass reads them
@@ -14635,6 +14672,57 @@ fn perl_option_takes_next_word(opt: char) -> bool {
     matches!(opt, 'e' | 'E' | 'I')
 }
 
+/// Whether a git line prints or sorts by a commit's signature, which makes git start the
+/// program its settings name for checking one: a `%G…` field (also `%+GS`, `%-G?`), the
+/// `signature` field of a list of refs, or `--show-signature`. Only the values of `--format`,
+/// `--pretty` and `--sort` count, attached or as the next word: a message, a search pattern or
+/// a date format with the same letters checks nothing. A shortened option (`--form=…`) is in
+/// no form of the command map, so such a line is no plain read either way.
+fn git_checks_signatures(argv: &[String]) -> bool {
+    let mut words = argv.iter().peekable();
+    while let Some(word) = words.next() {
+        let (name, attached) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (word.as_str(), None),
+        };
+        let value = attached.or_else(|| words.peek().map(|w| w.as_str()));
+        let checks = match name {
+            "--show-signature" => true,
+            "--format" | "--pretty" => value.is_some_and(git_format_checks_signatures),
+            "--sort" => {
+                value.is_some_and(|v| v.contains("signature") && !v.contains("contents:signature"))
+            }
+            _ => false,
+        };
+        if checks {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a git format has a field that checks a signature ([`git_checks_signatures`]).
+pub fn git_format_checks_signatures(format: &str) -> bool {
+    if format.contains("%(signature") || format.contains("%(*signature") {
+        return true;
+    }
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        // `%%` is a percent sign.
+        if chars.next_if_eq(&'%').is_some() {
+            continue;
+        }
+        chars.next_if(|c| matches!(c, '+' | '-' | ' '));
+        if chars.peek() == Some(&'G') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a `git diff` line turns both the external diff and the text conversion programs off
 /// itself (`--no-ext-diff --no-textconv`). Only words before `--` are options: after it the
 /// same words are paths, and the repository's programs still run (#591). As in git, the last of
@@ -15320,6 +15408,8 @@ impl FormValidationHost for MatcherFormHost<'_> {
             {
                 false
             }
+            // Every git read has this guard: one that starts a program is no plain read.
+            FormGuard::RequiresSameRepo if git_checks_signatures(argv) => false,
             FormGuard::RequiresSameRepo => {
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
                     return true;

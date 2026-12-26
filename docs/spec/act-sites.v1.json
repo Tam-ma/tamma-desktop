@@ -2523,6 +2523,38 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-git/src/program_answers.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": ".and_then(|()| std::fs::rename(&beside, file));"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/program_answers.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&beside);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/program_answers.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": "let mut options = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/program_answers.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(folder)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-git/src/registry.rs",
       "function": "save",
       "kind": "fs_write",
@@ -2711,6 +2743,14 @@
       "function": "spawn_setup",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/unsaved.rs",
+      "function": "remove_junk",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(checkout.join(rel))?;"
     },
     {
       "count": 1,
@@ -4308,9 +4348,29 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-providers/src/hub.rs",
+      "function": "run_turn_inner",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir(&temp).ok().map(|()| (f, temp))"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-providers/src/hub.rs",
       "function": "save",
       "kind": "fs_write",
       "site": "crate::persist::write_atomic(&self.state_path, &inner.state)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-providers/src/hub.rs",
+      "function": "sweep_own_turn_folders",
+      "kind": "fs_write",
+      "site": "&& std::fs::remove_file(&path).is_ok()"
     },
     {
       "count": 1,
@@ -7423,6 +7483,16 @@
       "file": "crates/tamma-workflows/src/devruns/tracked_guard.rs",
       "function": "restore_paths_from_baseline",
       "kind": "fs_write",
+      "site": "let _ = std::fs::set_permissions("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/tracked_guard.rs",
+      "function": "restore_paths_from_baseline",
+      "kind": "fs_write",
       "site": "let ok = std::os::unix::fs::symlink(&link_target, &target).is_ok();"
     },
     {
@@ -7628,7 +7698,7 @@
       "site": "let changed = tx.execute("
     },
     {
-      "count": 8,
+      "count": 9,
       "events": [
         "CHECKPOINT.CAPTURE.SUCCEEDED",
         "SUBTHREAD.SPAWN.RECORDED",
@@ -7902,6 +7972,16 @@
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "resume_failed",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "resume_flow_off_waits",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -8817,7 +8897,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 4,
+      "count": 5,
       "events": [
         "(event via helper)"
       ],
@@ -8960,6 +9040,22 @@
       "function": "save_outbound",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/orc/person_first.rs",
+      "function": "lift",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/orc/person_first.rs",
+      "function": "overtake",
+      "kind": "durable_state",
+      "site": "conn.execute("
     },
     {
       "count": 1,

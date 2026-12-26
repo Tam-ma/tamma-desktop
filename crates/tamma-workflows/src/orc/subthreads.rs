@@ -925,6 +925,13 @@ impl Workflows {
                 original_request: None,
                 asked_from: None,
                 queued: None,
+                // No tool of a side task starts work; held like a wake-up if one ever does.
+                gate: super::person_first::StartGate {
+                    project,
+                    message_id: &parent_message,
+                    wake: true,
+                    failed_run: None,
+                },
             };
             let r = self.orc_tool(&orc_id, project, &call, &chat, start, root.as_ref());
             let status = match r["status"].as_str() {

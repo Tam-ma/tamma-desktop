@@ -60,6 +60,9 @@ pub enum GitError {
     /// `nested`: only a repository nested in it makes it dirty.
     #[error("{}", dirty(path, *nested))]
     Dirty { path: PathBuf, nested: bool },
+    /// The checkout holds something else than when its removal was decided. Nothing was removed.
+    #[error("the working copy changed since Tamma looked at it; nothing was removed")]
+    ChangedSince,
     /// Repositories nested in the checkout to merge into hold changes, or can't be checked.
     /// The message names none: it can reach an event or a model ([`GitError::nested`]).
     #[error("a repository nested in the parent checkout has uncommitted changes or can't be checked safely; nothing was merged")]
@@ -74,6 +77,11 @@ pub enum GitError {
     /// recorded or sent. Nothing was. Counts only, never a name.
     #[error("blocked-secret: a secret file would be committed or pushed, so nothing was")]
     SecretBlocked(crate::hygiene::Blocked),
+    /// The command needs programs only the repository's own settings name, so it wasn't
+    /// started ([`crate::programs`]). Setting names, for the person at this computer: they can
+    /// hold text the repository chose, so the message holds none.
+    #[error("{REPOSITORY_PROGRAMS}")]
+    RepositoryPrograms(Vec<String>),
     #[error("registry: {0}")]
     Registry(String),
     #[error("simulated crash at fail point `{0}`")]
@@ -109,7 +117,9 @@ impl GitError {
             GitError::NotFound(_) => ErrorCode::NotFound,
             GitError::Conflict(_)
             | GitError::SecretBlocked(_)
+            | GitError::RepositoryPrograms(_)
             | GitError::Dirty { .. }
+            | GitError::ChangedSince
             | GitError::ParentNested(_)
             | GitError::Unstable
             | GitError::RestoreRefused(_) => ErrorCode::Conflict,
@@ -144,6 +154,12 @@ impl GitError {
     }
 }
 
+/// What stopped and who can go on. An agent reads this too, so it says who answers.
+pub const REPOSITORY_PROGRAMS: &str = "this project's own git settings name programs this step would start, so it was not started and nothing was lost; only the person can allow them, in Tamma Desktop under Settings → Projects, and then start the work again";
+
+/// Stable machine code (`data.code`) for [`GitError::RepositoryPrograms`].
+pub const REPOSITORY_PROGRAMS_CODE: &str = "PROJECT.GIT_PROGRAMS";
+
 /// Stable machine code (`data.code`) for a folder that isn't a Git checkout.
 pub const NOT_A_REPOSITORY_CODE: &str = "PROJECT.NOT_A_REPOSITORY";
 
@@ -152,6 +168,7 @@ impl GitError {
     pub fn stable_code(&self) -> Option<&'static str> {
         match self {
             GitError::NotARepository { .. } => Some(NOT_A_REPOSITORY_CODE),
+            GitError::RepositoryPrograms(_) => Some(REPOSITORY_PROGRAMS_CODE),
             GitError::SecretBlocked(_) => Some(crate::hygiene::BLOCKED_SECRET_CODE),
             _ => None,
         }

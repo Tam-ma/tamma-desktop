@@ -1819,7 +1819,7 @@ fn drive(
                 "OpenCode serve_bridge timed out before confirming effective `permission: {\"*\": \"ask\"}` policy (legacy bridge?); failing closed without sending prompt",
             ));
         }
-        if exec.working_time(now, started) >= limits.turn_timeout {
+        if exec.turn_time(started) >= limits.turn_timeout {
             peer.control.kill();
             return Err(attach_partial(
                 ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),

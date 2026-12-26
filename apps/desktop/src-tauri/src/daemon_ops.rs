@@ -571,6 +571,8 @@ pub enum DaemonOp {
     #[serde(alias = "provider_quota_probe")]
     QuotaProbe {
         instance_id: String,
+        #[serde(default)]
+        person: bool,
     },
     /// Try again: is this out-of-usage account back? (One quiet read, or one small request.)
     #[serde(alias = "provider_limits_try_again")]
@@ -1005,6 +1007,17 @@ pub enum DaemonOp {
     /// Whether a project's folder has Git now, and its branch.
     ProjectGitStatus {
         project_id: String,
+    },
+    /// The programs a project's own Git settings name, and the person's answer about them.
+    ProjectGitProgramsGet {
+        project_id: String,
+    },
+    /// The person's answer to exactly the question shown (its fingerprint).
+    ProjectGitProgramsAnswer {
+        project_id: String,
+        fingerprint: String,
+        #[serde(rename = "use")]
+        uses: bool,
     },
     /// "Make this a Git repo": `git init` in the project's own folder (`git.init`), the
     /// person's own request.
@@ -3149,8 +3162,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "instance_id", opt_id("instance_id", instance_id)?);
             "provider.quota.snapshot"
         }
-        DaemonOp::QuotaProbe { instance_id } => {
+        DaemonOp::QuotaProbe {
+            instance_id,
+            person,
+        } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            if *person {
+                m.insert("person".into(), json!(true));
+            }
             "provider.quota.probe"
         }
         DaemonOp::LimitsTryAgain { instance_id } => {
@@ -3944,6 +3963,20 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ProjectGitStatus { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.git_status"
+        }
+        DaemonOp::ProjectGitProgramsGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.git_programs.get"
+        }
+        DaemonOp::ProjectGitProgramsAnswer {
+            project_id,
+            fingerprint,
+            uses,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("fingerprint".into(), json!(id("fingerprint", fingerprint)?));
+            m.insert("use".into(), json!(uses));
+            "project.git_programs.answer"
         }
         DaemonOp::ProjectGitInit { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
@@ -6095,6 +6128,14 @@ mod tests {
                 "project.git_status",
             ),
             (
+                json!({"op":"project_git_programs_get","project_id":"p"}),
+                "project.git_programs.get",
+            ),
+            (
+                json!({"op":"project_git_programs_answer","project_id":"p","fingerprint":"f1","use":true}),
+                "project.git_programs.answer",
+            ),
+            (
                 json!({"op":"project_git_init","project_id":"p"}),
                 "project.git_init",
             ),
@@ -6568,6 +6609,15 @@ mod tests {
         let empty_title =
             op(json!({"op": "brain_run_start", "workflow_id": "w", "title": "  "})).unwrap();
         assert!(plan(&empty_title).is_err());
+    }
+
+    #[test]
+    fn a_check_says_when_the_person_asked_for_it() {
+        for person in [true, false] {
+            let raw = json!({"op": "quota_probe", "instance_id": "a", "person": person});
+            let (_, params) = plan(&op(raw).unwrap()).unwrap();
+            assert_eq!(params.get("person").is_some(), person);
+        }
     }
 
     #[test]

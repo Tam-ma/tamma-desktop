@@ -15,6 +15,7 @@ pub mod logbook;
 pub mod ops_cloud;
 pub mod schema;
 pub mod text_tools;
+mod worktree_remove;
 
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
@@ -24,6 +25,8 @@ use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
 use crate::service::Workflows;
 use crate::tools::{BuiltinTool, Governed, ToolCaller};
+
+pub use worktree_remove::PersonRemoval;
 
 pub use schema::{
     coded_error, existing_tool_schema, OrchToolSpec, PageRequest, RefusalCode, ToolGroup,
@@ -100,7 +103,7 @@ pub const ORCH_TOOLS: &[OrchToolSpec] = &[
         read_only: false,
         paginated: false,
         step: "Remove Git worktree",
-        description: "Remove a managed or project-relative Git worktree safely.",
+        description: "Remove a managed or project-relative Git worktree. Its branch and checkpoints stay. It stays when it holds unsaved work and the automation level doesn't allow removing that; the answer says what is there and where the person removes it. Without force, unsaved work always stops it. Refused while its run is not finished, when it can't be read, and for the project folder itself.",
         schema: git_ops::worktree_remove_schema,
     },
     OrchToolSpec {
@@ -664,6 +667,10 @@ impl Workflows {
             ));
         }
         let planned = plan_orch(spec, args)?;
+        // Rated by what the working copy holds, not by the call's arguments.
+        if let PlannedOrch::WorktreeRemove(a) = &planned {
+            return self.worktree_remove_call(caller, spec, a);
+        }
         let action_id = planned.action_id(spec);
         let builtin = as_builtin(spec, action_id);
         let (req, dial) = self.tool_request(&project_id, &builtin, planned.subject())?;
@@ -730,14 +737,10 @@ impl Workflows {
                 &decision_id,
                 page,
             ),
-            PlannedOrch::WorktreeRemove(a) => git_ops::run_worktree_remove(
-                self,
-                project_root.as_deref(),
-                spec.name,
-                action_id,
-                &decision_id,
-                a,
-            ),
+            // Answered above.
+            PlannedOrch::WorktreeRemove(_) => {
+                return Err(WorkflowError::invalid("worktree.remove was not handled"))
+            }
             PlannedOrch::CheckpointRestore(a) => {
                 git_ops::run_checkpoint_restore(self, spec.name, action_id, &decision_id, a)
             }

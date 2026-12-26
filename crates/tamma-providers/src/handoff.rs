@@ -344,6 +344,7 @@ impl Interruption {
         let why = match self.reason.as_str() {
             "quota_exhausted" => "the account ran out of usage",
             "model_unavailable" => "the account could not use its model",
+            "cannot_run" => "Tamma stopped it, because its tool did not ask before a call",
             _ => "the account stopped",
         };
         let model = if model.is_empty() {

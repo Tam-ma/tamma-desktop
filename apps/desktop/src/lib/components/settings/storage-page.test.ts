@@ -355,3 +355,55 @@ it("stops asking once the page is closed", async () => {
   await vi.advanceTimersByTimeAsync(10_000);
   expect(vi.mocked(daemon.request)).toHaveBeenCalledTimes(2);
 });
+
+it("a clear names the files that Git ignores before it happens", async () => {
+  serve((op) => {
+    if (op.op === "storage_report") return { report: report(), measuring: false };
+    if (op.op === "storage_clear_preview") return { token: "p-3", paths: ["/state/wt/a"], ignored: [".env", 7], ignored_total: 140, bytes: MIB, files: 3 };
+    throw new Error(`unexpected ${op.op}`);
+  });
+  render(StoragePanel);
+  const row = await screen.findByTestId("storage-row-logs/old_logs");
+  await fireEvent.click(within(row).getByTestId("storage-clear"));
+  const line = await within(row).findByTestId("storage-confirm-ignored");
+  expect(line).toHaveTextContent("Files that Git ignores are deleted too: .env");
+  // The daemon names the first ones and says how many there are.
+  expect(line).toHaveTextContent(/and \d+ more/);
+});
+
+it("the copy of a run that didn't finish says so before it goes", async () => {
+  serve((op) => {
+    if (op.op === "storage_report") {
+      const r = report();
+      for (const s of r.sections) for (const w of s.rows as { id: string; note?: string }[]) if (w.id === "worktree:wt-2") w.note = "run_unfinished";
+      return { report: r, measuring: false };
+    }
+    if (op.op === "storage_clear_preview") return { token: "p-4", paths: ["/state/wt/2"], note: "run_unfinished", bytes: MIB, files: 3 };
+    throw new Error(`unexpected ${op.op}`);
+  });
+  render(StoragePanel);
+  const row = await screen.findByTestId("storage-row-worktrees/worktree:wt-2");
+  expect(within(row).getByTestId("storage-note")).toHaveTextContent("Run didn't finish");
+  await fireEvent.click(within(row).getByTestId("storage-clear"));
+  expect(await within(row).findByTestId("storage-confirm-unfinished")).toHaveTextContent("Its branch stays.");
+});
+
+it.each([
+  ["STORAGE.UNREADABLE", "Tamma can't read this working copy"],
+  ["STORAGE.UNSAVED", "This working copy has unsaved work, so it stays."],
+])("a working copy that stays (%s) names its folder and the next step", async (code, text) => {
+  serve((op) => {
+    if (op.op === "storage_report") {
+      const r = report();
+      for (const s of r.sections) for (const w of s.rows as { id: string; path?: string }[]) if (w.id === "worktree:wt-2") w.path = "/state/wt/2";
+      return { report: r, measuring: false };
+    }
+    throw new TransportError(code, "kept");
+  });
+  render(StoragePanel);
+  const row = await screen.findByTestId("storage-row-worktrees/worktree:wt-2");
+  await fireEvent.click(within(row).getByTestId("storage-clear"));
+  const error = await within(row).findByTestId("storage-clear-error");
+  expect(error).toHaveTextContent(text);
+  expect(error).toHaveTextContent("/state/wt/2");
+});

@@ -624,7 +624,17 @@ if "--version" in sys.argv:
     print("2.1.0")
     sys.exit(0)
 
-_prompt = sys.stdin.readline()
+def first_prompt():
+    """Answers the questions a turn opens with, then returns the prompt's line."""
+    settings = {{"permissions": {{"ask": ["*"]}}, "disableAllHooks": True, "sandbox": {{"autoAllowBashIfSandboxed": False}}}}
+    for _ in range(2):
+        asked = json.loads(sys.stdin.readline())
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {{"version": "99.0.0"}} if version else {{"effective": settings, "sources": []}}
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": asked["request_id"], "response": answer}}}}), flush=True)
+    return sys.stdin.readline()
+
+_prompt = first_prompt()
 print(json.dumps({{"type": "system", "subtype": "init", "session_id": "probe"}}), flush=True)
 
 sock_path = {sock_path:?}

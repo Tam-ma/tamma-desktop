@@ -40,6 +40,8 @@
   import Icon from "../primitives/Icon.svelte";
   import MergeCommand from "./MergeCommand.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
+  import GitPrograms from "../settings/GitPrograms.svelte";
+  import { GIT_PROGRAMS_CODE } from "../../settings/git-programs.svelte";
   import RunCostLine from "./RunCostLine.svelte";
   import RunTimingPanel from "./RunTimingPanel.svelte";
   import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
@@ -60,6 +62,7 @@
   const doneWithOutsideChecks = $derived(isCompletionDoneWithOutsideChecks(completion));
   const ready = $derived(completionReadyToMerge(completion));
   const reason = $derived(notFinishedReason(completion));
+  const gitPrograms = $derived(completion.checks.some((c) => c.code === GIT_PROGRAMS_CODE));
   // A run that waits on the person carries the warning border, like other notices, and its step.
   // Once the run moved on, the step is gone; merge work keeps its "Check again".
   const awaitsPerson = $derived(completionAwaitsPerson(completion));
@@ -219,12 +222,13 @@
         <MergeCommand message={ready.message || completion.summary} command={ready.command} />
       {:else}
         <p class="text-[13px] font-semibold text-fg" data-testid="completion-not-finished">
-          {i18n.t("completion.notFinished", { reason })}
+          {i18n.t("completion.notFinished", { reason: gitPrograms ? i18n.t("gitPrograms.stopped") : reason })}
         </p>
+        {#if gitPrograms && completion.projectId}<GitPrograms projectId={completion.projectId} notice />{/if}
         {#if missingTool}
           <ToolInstallHelp tool={missingTool} compact />
         {/if}
-        {#if completion.summary && completion.summary !== reason}
+        {#if completion.summary && completion.summary !== reason && !gitPrograms}
           <p class="text-muted" data-testid="completion-summary">{completion.summary}</p>
         {/if}
         {#if openTasks.length > 0}

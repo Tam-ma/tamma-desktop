@@ -371,6 +371,8 @@ export interface CompletionCheck {
   reason: string;
   /** The work a failing check found still open, by name (plan tasks, requested items) or criterion id. */
   open?: string[];
+  /** Why, for a failure this app explains itself (`PROJECT.GIT_PROGRAMS`). */
+  code?: string;
 }
 
 export interface CompletionAskedItem {

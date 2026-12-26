@@ -61,4 +61,4 @@ These actions need a person at every dial setting:
 - Revealing or rotating a secret.
 - Calling a dynamic external tool.
 
-Unanswered tool approval requests are denied. Fast decisions, when enabled, can make a command ask; they cannot make an unsafe command run automatically.
+An approval card waits until you answer it, cancel the turn or quit Tamma; a call you did not answer never runs. Fast decisions, when enabled, can make a command ask; they cannot make an unsafe command run automatically.

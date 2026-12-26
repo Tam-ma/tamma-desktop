@@ -14,10 +14,11 @@ use serde_json::{json, Value};
 use tamma_core::{ErrorCode, EventType, NewEvent};
 use tamma_git::diff::{DiffCursor, Layout};
 use tamma_git::{
-    CheckoutMode, CreateRequest, DiffRequest, GitError, IntegrationMode, RemoveOptions,
-    RepoIdentity, RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
+    CheckoutMode, CreateRequest, DiffRequest, GitError, IntegrationMode, RepoIdentity,
+    RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
 };
 use tamma_store::{AppendRequest, Store};
+use tamma_workflows::orch_tools::PersonRemoval;
 
 use super::router::{params, ServerState};
 use super::rpc::RpcError;
@@ -167,6 +168,9 @@ struct RemoveParams {
     worktree_id: String,
     #[serde(default)]
     force: bool,
+    /// The token of the refusal that named what goes; `force` counts only with it.
+    #[serde(default)]
+    seen: Option<String>,
     #[serde(default)]
     expected_generation: Option<u64>,
 }
@@ -458,11 +462,48 @@ async fn remove(state: &Arc<ServerState>, p: RemoveParams) -> Result<Value, RpcE
         let id = id.clone();
         on_workspace(state, move |ws| ws.get(&id)).await?
     };
-    let opts = RemoveOptions {
-        force: p.force,
-        expected_generation: p.expected_generation,
-    };
-    let result = on_workspace(state, move |ws| ws.remove(&id, &opts)).await;
+    let wf = state.workflows.clone().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Internal,
+            "Tamma can't tell whether a run still uses this working copy; nothing was removed",
+        )
+    })?;
+    let result = on_workspace(state, move |ws| {
+        wf.worktree_remove_by_person(ws, &id, p.force, p.seen.as_deref(), p.expected_generation)
+    })
+    .await
+    .and_then(|removal| match removal {
+        PersonRemoval::Removed(out) => Ok(out),
+        PersonRemoval::RunNotFinished => Err(RpcError::new(
+            ErrorCode::Conflict,
+            "a run that is not finished still uses this working copy; nothing was removed",
+        )
+        .with_data(json!({"code": "WORKTREE.RUN_NOT_FINISHED"}))),
+        // The names go to the person who called, never into the event below.
+        PersonRemoval::Unsaved {
+            unsaved,
+            owner_known,
+        } => Err(RpcError::new(
+            ErrorCode::Conflict,
+            if unsaved.unreadable {
+                "this working copy can't be read, so nobody can say what would be lost; nothing was removed. Look at its folder first, then remove it yourself with `git worktree remove --force`"
+            } else {
+                "this working copy may hold unsaved work; nothing was removed. To remove it anyway, call again with `force` and `seen` set to this answer's token"
+            },
+        )
+        .with_data(json!({
+            "code": "WORKTREE.UNSAVED",
+            "token": unsaved.token(),
+            "files": unsaved.files,
+            "commits": unsaved.commits,
+            "loose_commits": unsaved.loose_commits,
+            "repositories": unsaved.repositories,
+            "ignored": unsaved.named_ignored(),
+            "ignored_total": unsaved.ignored.len(),
+            "unreadable": unsaved.unreadable,
+            "owner_known": owner_known,
+        }))),
+    });
     let (ty, payload) = match &result {
         Ok(out) => ("WORKTREE.REMOVE.SUCCEEDED", to_value(out)?),
         Err(e) => (

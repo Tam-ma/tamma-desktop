@@ -501,6 +501,8 @@ pub struct WorkflowState {
     /// Orchestrator wake-ups for asks held for it ([`crate::orc::asks`]), recorded inside a
     /// transaction and dispatched once it commits.
     pub(crate) ask_wakes: Mutex<Vec<(String, String)>>,
+    /// The works a failed run's wake-up reads about now ([`crate::orc::person_first`]).
+    pub(crate) wakes_reading: crate::orc::person_first::Works,
     /// Runs the Orchestrator's background threads (installed by the host; `None` = a side task
     /// runs inside the turn that asked for it).
     pub(crate) side_quest_runner: Mutex<Option<crate::orc::subthreads::SideQuestRunner>>,
@@ -644,6 +646,7 @@ impl Workflows {
             cloud: Default::default(),
             waker: Mutex::new(None),
             ask_wakes: Mutex::new(Vec::new()),
+            wakes_reading: Mutex::default(),
             side_quest_runner: Mutex::new(None),
             max_concurrent_subthreads: Mutex::new(initial_subthread_cap),
             chat_queue_runner: Mutex::new(None),
@@ -1134,16 +1137,18 @@ impl Workflows {
         })
     }
 
-    /// Runs `f` with the finished runs while holding this service's database, so no run can
+    /// Runs `f` with the ended runs while holding this service's database, so no run can
     /// start, resume or finish until `f` returns: whatever `f` deletes for a finished run can't
     /// race the run coming back (a failed run can be resumed). Keep `f` short, and never call
     /// back into this service from it.
-    pub fn with_finished_runs<T>(
-        &self,
-        f: impl FnOnce(&std::collections::HashSet<String>) -> T,
-    ) -> T {
+    pub fn with_ended_runs<T>(&self, f: impl FnOnce(&crate::EndedRuns) -> T) -> T {
         let conn = lock(&self.store.conn);
-        f(&crate::evidence::finished_ids(&conn))
+        f(&self.ended_in(&conn))
+    }
+
+    /// Runs `f` while holding this service's database, like [`Self::with_ended_runs`].
+    pub(crate) fn with_runs_held<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        f(&lock(&self.store.conn))
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -1841,20 +1846,50 @@ mod tests {
     }
 
     #[test]
-    fn finished_runs_are_read_with_the_database_held() {
+    fn ended_runs_are_read_with_the_database_held() {
         let (_dir, wf) = open_test_workflows();
         insert_workflow(&wf, "wf-done", "completed");
         insert_workflow(&wf, "wf-failed", "failed");
         insert_workflow(&wf, "wf-live", "waiting");
-        let seen = wf.with_finished_runs(|runs| {
+        for (id, verdict) in [("wf-open", "not_finished"), ("wf-merge", "ready_to_merge")] {
+            insert_workflow(&wf, id, "completed");
+            wf.tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_object('completion_check',
+                        json_object('verdict', ?2)) WHERE workflow_id = ?1",
+                    params![id, verdict],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        // Its coding run still works.
+        insert_workflow(&wf, "wf-parent", "completed");
+        insert_dev_run(
+            &wf,
+            "dr-1",
+            "coding",
+            None,
+            Some("wf-parent"),
+            "active",
+            "work",
+            "",
+            None,
+        );
+        let seen = wf.with_ended_runs(|runs| {
             // No run can start, resume or finish while the caller looks.
             assert!(wf.store.conn.try_lock().is_err());
             runs.clone()
         });
-        let want: std::collections::HashSet<String> =
-            ["wf-done".to_owned(), "wf-failed".to_owned()].into();
+        let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        let want = crate::EndedRuns {
+            ended: set(&["wf-done", "wf-failed", "wf-open", "wf-merge", "wf-parent"]),
+            // Something still works for the one whose coding run is open.
+            at_rest: set(&["wf-done", "wf-failed", "wf-open", "wf-merge"]),
+            can_go_on: set(&["wf-failed", "wf-open", "wf-merge"]),
+        };
         assert_eq!(seen, want);
-        assert_eq!(wf.finished_run_ids(), want);
+        assert_eq!(wf.ended_runs(), want);
         // Released afterwards.
         assert!(wf.store.conn.try_lock().is_ok());
     }

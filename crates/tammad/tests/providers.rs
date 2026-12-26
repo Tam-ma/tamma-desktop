@@ -1000,3 +1000,49 @@ async fn threshold_and_return_apply_to_other_companies_and_paid_keys() {
         daemon.shutdown().await;
     }
 }
+
+/// Only the person, in the app, brings back an account set aside for its approvals.
+#[tokio::test]
+async fn only_the_apps_own_check_brings_a_set_aside_account_back() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let mut app = client(&daemon).await;
+    app.call(
+        "provider.account.register",
+        json!({"instance_id": "work", "driver": "claude", "account_home": "isolated", "models": ["m"]}),
+    )
+    .await
+    .unwrap();
+    rank_every_role(&mut app, &[("work", "m")]).await;
+    let account = factory.account("work");
+    account.set_probe(Ok(weekly(10.0, now_ms())));
+    account.fail_next_turn(ProviderError::refused(
+        tamma_providers::driver::ReasonCode::ClaudeCodeDidNotAsk,
+        "x",
+    ));
+    let turn = |wf: &str| json!({"workflow_id": wf, "role": "coder", "input": "go"});
+    let first = app.call("provider.turn.run", turn("wf-1")).await;
+    assert!(first.map_or(true, |r| r["status"] != "completed"));
+
+    let mut other = Client::connect_and_hello(daemon.endpoint(), "other")
+        .await
+        .unwrap();
+    let check = |person: bool| json!({"instance_id": "work", "person": person});
+    let refused = other.call("provider.quota.probe", check(true)).await;
+    let refused = format!("{:?}", refused.unwrap_err());
+    assert!(refused.contains("only Tamma Desktop can"), "{refused}");
+    // Its quiet check stays open, and changes nothing.
+    other
+        .call("provider.quota.probe", check(false))
+        .await
+        .unwrap();
+    let set_aside = app.call("provider.turn.run", turn("wf-2")).await;
+    assert!(set_aside.map_or(true, |r| r["status"] != "completed"));
+    assert_eq!(account.requests().len(), 1, "still set aside");
+
+    app.call("provider.quota.probe", check(true)).await.unwrap();
+    let r = app.call("provider.turn.run", turn("wf-3")).await.unwrap();
+    assert_eq!(r["selected"]["instance_id"], "work", "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+}

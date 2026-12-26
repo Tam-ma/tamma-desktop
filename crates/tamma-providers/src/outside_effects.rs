@@ -13,6 +13,8 @@
 //! or a program known to publish whose subcommand it cannot tell counts. Reading from
 //! outside (`git fetch`, `gh pr view`, a plain `curl` GET, a read-only MCP tool) does not.
 
+use std::path::Path;
+
 use serde_json::Value;
 
 use crate::tool_actions::ToolSet;
@@ -102,6 +104,32 @@ fn tool_reaches_outside(name: &str, set: Option<ToolSet>, input: &Value) -> bool
         .collect::<String>()
         .to_ascii_lowercase();
     !LOCAL_TOOLS.contains(&normalized.as_str())
+}
+
+/// Whether a call of Claude Code's own tools surely touched nothing outside the folder `root`,
+/// as its input shows. A command, a web request, an added server's tool, a file that can't be
+/// found and Git's own files are never sure.
+pub fn stays_in(root: &Path, tool: &str, input: &Value) -> bool {
+    let field = match tool {
+        "Read" | "Write" | "Edit" | "MultiEdit" => "file_path",
+        "NotebookRead" | "NotebookEdit" => "notebook_path",
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "ToolSearch" => {
+            return true
+        }
+        _ => return false,
+    };
+    let real = |path: &Path| tamma_core::paths::canonicalize(path).ok();
+    let (Some(root), Some(file)) = (
+        real(root),
+        input[field].as_str().and_then(|f| real(&root.join(f))),
+    ) else {
+        return false;
+    };
+    file.strip_prefix(&root).is_ok_and(|inside| {
+        !inside
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    })
 }
 
 /// Tools (their names lower-cased, letters and digits only) that read, edit the worktree,
@@ -1884,5 +1912,39 @@ mod tests {
         assert_eq!(name_words("POSTStatus"), ["post", "status"]);
         assert_eq!(name_words("getHTTPInfo"), ["get", "http", "info"]);
         assert_eq!(name_words("issue_read"), ["issue", "read"]);
+    }
+
+    #[test]
+    fn only_a_file_really_in_the_folder_surely_stays_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for folder in ["src", ".git/hooks"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["project/src/a.rs", "project/.git/hooks/x", "b.rs"] {
+            std::fs::write(dir.path().join(file), "x").unwrap();
+        }
+        let file = |tool: &str, path: std::path::PathBuf| {
+            stays_in(&root, tool, &json!({"file_path": path}))
+        };
+        for tool in ["Read", "Write", "Edit", "MultiEdit"] {
+            assert!(file(tool, root.join("src/a.rs")), "{tool}");
+            assert!(file(tool, "src/a.rs".into()), "{tool}");
+            assert!(!file(tool, dir.path().join("b.rs")), "{tool}");
+            assert!(!file(tool, "../b.rs".into()), "{tool}");
+            assert!(!file(tool, root.join(".git/hooks/x")), "{tool}");
+            assert!(!file(tool, root.join("none.rs")), "{tool}");
+            assert!(!stays_in(&root, tool, &json!({})), "{tool}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), root.join("link")).unwrap();
+            assert!(!file("Write", root.join("link/b.rs")));
+        }
+        assert!(stays_in(&root, "TodoWrite", &json!({})));
+        for tool in ["Bash", "WebFetch", "Agent", "Skill", "mcp__x__read", "New"] {
+            let input = json!({"command": "ls", "file_path": root.join("src/a.rs")});
+            assert!(!stays_in(&root, tool, &input), "{tool}");
+        }
     }
 }

@@ -107,6 +107,31 @@ fn mock(script: impl FnOnce(MockPeer) + Send + 'static) -> (Peer, Arc<AtomicBool
     (peer, killed)
 }
 
+/// [`drive_session_restricted`] for a peer that is not asked for its version and settings.
+fn drive_unchecked(
+    peer: Peer,
+    wire: &dyn Wire,
+    opening: &[Value],
+    exec: &TurnExecutionContext,
+    limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
+    let opening = Opening {
+        first: opening.to_vec(),
+        ..Opening::default()
+    };
+    drive_session_restricted(
+        peer,
+        wire,
+        &opening,
+        exec,
+        limits,
+        allowed_tools,
+        launched_model,
+    )
+}
+
 fn limits() -> SessionLimits {
     SessionLimits {
         turn_timeout: Duration::from_secs(30),
@@ -711,6 +736,26 @@ fn stream_json_error_normalization() {
 
     let stderr_only = run_with(Vec::new(), Some("Error: overloaded, try again")).unwrap_err();
     assert_eq!(stderr_only.kind, ErrorKind::RateLimited);
+    // Before the prompt went nothing ran, whatever the session says as it ends.
+    for (held, uncertain) in [(true, false), (false, true)] {
+        let (mut peer, _) = mock(|m| drop(m.recv()));
+        peer.stderr = Some(std::thread::spawn(|| "something odd".to_owned()));
+        let opening = Opening {
+            first: vec![StreamJsonWire.user_frame("go")],
+            held: held
+                .then(|| StreamJsonWire.user_frame("held"))
+                .into_iter()
+                .collect(),
+            answer_within: WAIT,
+            ..Opening::default()
+        };
+        let (_, exec) = collecting();
+        let e =
+            drive_session_restricted(peer, &StreamJsonWire, &opening, &exec, limits(), None, None)
+                .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unknown);
+        assert_eq!(e.outcome_uncertain, uncertain, "held: {held}");
+    }
 
     let silent = run_with(Vec::new(), None).unwrap_err();
     assert!(silent.outcome_uncertain);
@@ -739,7 +784,7 @@ fn bridge_protocol_round_trip() {
         m.emit(json!({"type": "ready", "protocol": BRIDGE_PROTOCOL_VERSION, "sdkVersion": "test"}));
         m.emit(
             json!({"type": "sdk_message", "message": {"type": "system", "subtype": "init",
-            "session_id": "sdk-1"}}),
+            "session_id": "sdk-1", "claude_code_version": "99.0.0"}}),
         );
         m.emit(
             json!({"type": "sdk_message", "message": {"type": "stream_event", "event": {
@@ -948,7 +993,7 @@ fn stream_json_argv_resume_fork_and_mcp_injection() {
         "the prompt never reaches argv"
     );
     assert_eq!(
-        user_text(&launch.opening[0]),
+        user_text(&launch.opening.held[0]),
         "--dangerously-skip-permissions"
     );
     let mcp_arg = launch
@@ -1051,7 +1096,7 @@ fn agent_sdk_launch_uses_node_bridge_and_start_frame() {
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
     assert_eq!(launch.program, "node");
     assert_eq!(launch.args, vec![bridge.to_string_lossy().into_owned()]);
-    let start = &launch.opening[0];
+    let start = &launch.opening.first[0];
     assert_eq!(start["type"], "start");
     assert_eq!(start["protocol"], BRIDGE_PROTOCOL_VERSION);
     assert_eq!(start["prompt"], "hello");
@@ -1107,6 +1152,9 @@ fn real_spawn_smoke_with_isolated_env_and_mcp_config() {
 printf '%s\n' "$@" > '{rec}'
 printf 'CFG=%s\n' "$CLAUDE_CONFIG_DIR" >> '{rec}'
 for a in "$@"; do case "$a" in --mcp-config=*) cat "${{a#--mcp-config=}}" >> '{rec}';; esac; done
+IFS= read -r version; IFS= read -r settings
+echo '{version}'
+echo '{settings}'
 IFS= read -r first
 printf '%s\n' "$first" >> '{rec}'
 echo '{{"type":"system","subtype":"init","session_id":"s-0"}}'
@@ -1114,7 +1162,9 @@ echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"s-0","total_cost_usd":0.75,"usage":{{"input_tokens":1,"output_tokens":1}}}}'
 cat > /dev/null
 "#,
-        rec = record.display()
+        rec = record.display(),
+        version = control_answer(VERSION_ANSWER, json!({"version": "99.0.0"})),
+        settings = control_answer(SETTINGS_ANSWER, settings_answer(|_| {})),
     );
     tamma_core::spawn_retry::write_executable(&script, body).unwrap();
 
@@ -1205,11 +1255,10 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
     assert!(args.iter().any(|a| a == "--max-turns=3"), "{args:?}");
     let tools = args.iter().position(|a| a == "--tools").expect("--tools");
     assert_eq!(args[tools + 1], "Read,Grep");
-    let allowed = args
-        .iter()
-        .position(|a| a == "--allowedTools")
-        .expect("--allowedTools");
-    assert_eq!(args[allowed + 1], "Read,Grep");
+    assert!(
+        !args.iter().any(|a| a == "--allowedTools"),
+        "a read asks too: {args:?}"
+    );
     assert!(args.iter().any(|a| a == "--strict-mcp-config"));
     assert!(args.iter().any(|a| a == "--setting-sources=user"));
     assert!(args.iter().any(|a| a == "--permission-mode=default"));
@@ -1373,17 +1422,15 @@ fn the_persons_own_folder_never_runs_their_hooks_or_skips_approval() {
         assert!(s[0]["permissions"].is_object(), "{home:?}");
         assert_eq!(modes(&launch.args), 1);
     }
-    // A separate sign-in is Tamma's own folder: no disableAllHooks or forced permission mode,
-    // while the ~/.claude*/projects permission gate still rides in `--settings`.
+    // A separate sign-in too: the project's hooks and modes load there as well.
     let (_tmp, ctx) = context(json!({}));
     let req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
     let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
     let s = settings_of(&launch.args);
     assert_eq!(s.len(), 1);
-    assert!(s[0].get("disableAllHooks").is_none());
+    assert_eq!(s[0]["disableAllHooks"], json!(true));
     assert!(s[0].get("fastMode").is_none());
-    assert!(s[0]["permissions"].is_object());
-    assert_eq!(modes(&launch.args), 0);
+    assert_eq!(modes(&launch.args), 1);
 }
 
 #[test]
@@ -1414,23 +1461,18 @@ fn restricted_turn_without_cwd_never_preapproves_tools() {
         .prepare(&sdk_ctx, &restricted(Some(&["Read", "Grep"]), Some(3)))
         .unwrap();
     assert_eq!(
-        sdk_launch.opening[0]["requireToolApproval"],
+        sdk_launch.opening.first[0]["requireToolApproval"],
         json!(true),
         "agent_sdk must require tool approval when cwd is None: {}",
-        sdk_launch.opening[0]
+        sdk_launch.opening.first[0]
     );
 
-    // With an explicit project cwd, read-only tools can be pre-approved as before.
+    // Nor in a project folder: the list says nothing about where a file is.
     ctx.cwd = Some(_tmp.path().to_path_buf());
     let in_project = ClaudeDriver::new()
         .prepare(&ctx, &restricted(Some(&["Read", "Grep"]), Some(3)))
         .unwrap();
-    let allowed = in_project
-        .args
-        .iter()
-        .position(|a| a == "--allowedTools")
-        .expect("--allowedTools with explicit project cwd");
-    assert_eq!(in_project.args[allowed + 1], "Read,Grep");
+    assert!(!in_project.args.iter().any(|a| a == "--allowedTools"));
 }
 
 #[test]
@@ -1443,29 +1485,29 @@ fn agent_sdk_start_frame_carries_restrictions_only_when_restricted() {
     let launch = ClaudeDriver::new()
         .prepare(&ctx, &restricted(Some(&["Read"]), Some(3)))
         .unwrap();
-    let start = &launch.opening[0];
+    let start = &launch.opening.first[0];
     assert_eq!(start["allowedTools"], json!(["Read"]));
     let mutating = ClaudeDriver::new()
         .prepare(&ctx, &restricted(Some(&["Edit", "Bash"]), Some(2)))
         .unwrap();
-    assert_eq!(mutating.opening[0]["requireToolApproval"], true);
+    assert_eq!(mutating.opening.first[0]["requireToolApproval"], true);
     assert_eq!(start["maxTurns"], 3);
     let empty = ClaudeDriver::new()
         .prepare(&ctx, &restricted(Some(&[]), None))
         .unwrap();
-    assert_eq!(empty.opening[0]["allowedTools"], json!([]));
-    assert!(empty.opening[0].get("maxTurns").is_none());
+    assert_eq!(empty.opening.first[0]["allowedTools"], json!([]));
+    assert!(empty.opening.first[0].get("maxTurns").is_none());
     let free = ClaudeDriver::new()
         .prepare(&ctx, &restricted(None, None))
         .unwrap();
-    assert!(free.opening[0].get("allowedTools").is_none());
-    assert!(free.opening[0].get("maxTurns").is_none());
-    assert!(free.opening[0].get("ownSettingsOnly").is_none());
+    assert!(free.opening.first[0].get("allowedTools").is_none());
+    assert!(free.opening.first[0].get("maxTurns").is_none());
+    assert!(free.opening.first[0].get("ownSettingsOnly").is_none());
     let mut private = restricted(None, None);
     private.private_folder = true;
     let private = ClaudeDriver::new().prepare(&ctx, &private).unwrap();
-    assert_eq!(private.opening[0]["ownSettingsOnly"], true);
-    assert!(private.opening[0].get("allowedTools").is_none());
+    assert_eq!(private.opening.first[0]["ownSettingsOnly"], true);
+    assert!(private.opening.first[0].get("allowedTools").is_none());
 }
 
 /// Benchmark run v0.1.48 Tabby (wf-01a24dc3-f97f-74da-8a2e-f0aee46f0544), item 7 (a):
@@ -1575,8 +1617,9 @@ fn claude_settings_gate_projects_reads_deny_writes_and_merge_with_turn_options()
     assert!(
         ask.iter()
             .chain(deny.iter())
+            .filter(|r| **r != "*")
             .all(|r| r.starts_with("Read(") || r.starts_with("Edit(")),
-        "only Read(...) and Edit(...) rules are honored by Claude Code: ask={ask:?} deny={deny:?}"
+        "among path rules only Read(...) and Edit(...) rules are honored by Claude Code: ask={ask:?} deny={deny:?}"
     );
 
     // The active absolute `CLAUDE_CONFIG_DIR` (even when outside `~/.claude*`) is gated too.
@@ -1660,7 +1703,7 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
     })));
     let wire = StreamJsonWire;
     let allow = vec!["Read".to_owned()];
-    drive_session_restricted(
+    drive_unchecked(
         peer,
         &wire,
         &[wire.user_frame("go")],
@@ -1724,7 +1767,7 @@ fn session_gate_routes_calls_outside_the_allowlist_to_the_held_decider() {
     let exec = exec.with_approvals(decider.clone());
     let wire = StreamJsonWire;
     let allow = vec!["Read".to_owned(), "Edit".to_owned()];
-    drive_session_restricted(
+    drive_unchecked(
         peer,
         &wire,
         &[wire.user_frame("go")],
@@ -2028,6 +2071,32 @@ fn a_persons_answer_longer_than_the_turn_limit_does_not_end_the_turn() {
     assert_eq!(err.message, "turn timed out");
 }
 
+/// The person takes longer than the turn's 30 minutes and the 2 hours once left out of them:
+/// the turn goes on when they answer.
+#[test]
+fn a_persons_answer_after_hours_does_not_end_the_turn() {
+    let clock = Arc::new(crate::driver::PersonWaitClock::default());
+    let asked = clock.clone();
+    let (_, exec) = collecting();
+    let exec = exec
+        .with_person_wait(clock)
+        .with_approvals(Arc::new(FnApprovals(move |_: &ApprovalRequest| {
+            let wait = asked.begin();
+            asked.advance(Duration::from_secs(72 * 3600));
+            std::thread::sleep(Duration::from_millis(150));
+            wait.answered();
+            ApprovalDecision::AllowOnce
+        })));
+    let (peer, _) = one_ask_then_done();
+    let wire = StreamJsonWire;
+    let long = SessionLimits {
+        turn_timeout: Duration::from_secs(30 * 60),
+        ..limits()
+    };
+    let out = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, long).unwrap();
+    assert_eq!(out.output, "done");
+}
+
 /// Tamma keeps its own sandbox on for every agent command: a request that asked to turn the
 /// sandbox off and was allowed is answered with the flag removed, on both transports, so
 /// Claude Code's own sandbox (when the person has it on) stays on too. Other requests are
@@ -2177,7 +2246,7 @@ fn streaming_session_keeps_opus_primary_model_when_sonnet_helper_uses_more_token
     });
     let (_sink, exec) = collecting();
     let wire = StreamJsonWire;
-    let out = drive_session_restricted(
+    let out = drive_unchecked(
         peer,
         &wire,
         &[wire.user_frame("design it")],
@@ -2262,7 +2331,7 @@ fn claude_streamed_subagent_model_and_deduped_usage_recorded_without_model_usage
     });
     let (_sink, exec) = collecting();
     let wire = StreamJsonWire;
-    let out = drive_session_restricted(
+    let out = drive_unchecked(
         peer,
         &wire,
         &[wire.user_frame("go")],
@@ -2315,7 +2384,7 @@ fn claude_reconciles_partial_model_usage_consumes_streamed_once_across_results_a
     });
     let (_s, exec) = collecting();
     let wire = StreamJsonWire;
-    let out = drive_session_restricted(
+    let out = drive_unchecked(
         peer,
         &wire,
         &[wire.user_frame("go")],
@@ -2371,7 +2440,7 @@ fn claude_reconciles_partial_model_usage_consumes_streamed_once_across_results_a
         m.wait_eof();
     });
     let (_s, exec) = collecting();
-    let out2 = drive_session_restricted(
+    let out2 = drive_unchecked(
         peer2,
         &wire,
         &[wire.user_frame("go")],
@@ -2402,7 +2471,7 @@ fn claude_reconciles_partial_model_usage_consumes_streamed_once_across_results_a
         m.wait_eof();
     });
     let (_s, exec) = collecting();
-    let out3 = drive_session_restricted(
+    let out3 = drive_unchecked(
         peer3,
         &wire,
         &[wire.user_frame("go")],
@@ -2442,7 +2511,7 @@ fn claude_sums_incremental_assistant_costs_across_results_and_replaces_cumulativ
         m.wait_eof();
     });
     let (_s, exec) = collecting();
-    let out_inc = drive_session_restricted(
+    let out_inc = drive_unchecked(
         peer_inc,
         &wire,
         &[wire.user_frame("go")],
@@ -2472,7 +2541,7 @@ fn claude_sums_incremental_assistant_costs_across_results_and_replaces_cumulativ
         m.wait_eof();
     });
     let (_s2, exec2) = collecting();
-    let out_cum = drive_session_restricted(
+    let out_cum = drive_unchecked(
         peer_cum,
         &wire,
         &[wire.user_frame("go")],
@@ -2521,7 +2590,7 @@ fn claude_keeps_distinct_same_model_messages_and_prices_uncovered_tokens_separat
             m.wait_eof();
         });
         let (_s, exec) = collecting();
-        let out = drive_session_restricted(
+        let out = drive_unchecked(
             peer,
             &wire,
             &[wire.user_frame("go")],
@@ -2581,7 +2650,7 @@ fn claude_error_max_turns_preserves_reported_charge_and_model_in_partial_outcome
         m.wait_eof();
     });
     let (sink, exec) = collecting();
-    let err = drive_session_restricted(
+    let err = drive_unchecked(
         peer,
         &wire,
         &[wire.user_frame("go")],
@@ -2646,7 +2715,7 @@ fn claude_eof_preserves_stream_event_usage_and_reconciles_pending_followup() {
         m.wait_eof();
     });
     let (_s1, exec1) = collecting();
-    let err1 = drive_session_restricted(
+    let err1 = drive_unchecked(
         peer1,
         &wire,
         &[wire.user_frame("go")],
@@ -2685,7 +2754,7 @@ fn claude_eof_preserves_stream_event_usage_and_reconciles_pending_followup() {
         m.wait_eof();
     });
     let (_s2, exec2) = collecting();
-    let out2 = drive_session_restricted(
+    let out2 = drive_unchecked(
         peer2,
         &wire,
         &[wire.user_frame("go")],
@@ -2902,4 +2971,893 @@ fn write_roots_without_a_sandbox_launcher_refuse_the_turn() {
         err.message
     );
     assert!(!err.outcome_uncertain, "nothing ran");
+}
+
+// --- every tool call asks Tamma ------------------------------------------------------------------
+
+/// What `get_settings` answers for a session with [`gate_settings`], changed by `change`.
+fn settings_answer(change: impl FnOnce(&mut Value)) -> Value {
+    let (_tmp, ctx) = context(json!({}));
+    let flags = Value::Object(gate_settings(&ctx, &LeftOut::default()));
+    let mut answer = json!({
+        "effective": flags,
+        "sources": [{"source": "flagSettings", "settings": flags}],
+    });
+    change(&mut answer);
+    answer
+}
+
+fn control_answer(id: &str, response: Value) -> Value {
+    json!({"type": "control_response",
+        "response": {"subtype": "success", "request_id": id, "response": response}})
+}
+
+#[test]
+fn every_turn_asks_for_every_tool_with_or_without_a_tool_list() {
+    use crate::registry::AccountHome;
+    let bridge = std::env::temp_dir().join("bridge.mjs");
+    let sdk = json!({"transport": "agent_sdk", "bridge_command": bridge.to_string_lossy()});
+    for home in [
+        AccountHome::Isolated,
+        AccountHome::System,
+        AccountHome::Custom("/synthetic/claude_work".into()),
+    ] {
+        for tools in [
+            None,
+            Some(&[][..]),
+            Some(&["Read", "Grep", "Glob"][..]),
+            Some(&["Edit", "Bash"][..]),
+        ] {
+            for (private, resumed, in_project, other) in [
+                (false, false, true, false),
+                (true, false, true, false),
+                (false, true, true, false),
+                (false, true, true, true),
+                (false, false, false, true),
+            ] {
+                let case = format!("{home:?} {tools:?} {private} {resumed} {in_project} {other}");
+                let (tmp, mut ctx) = context(json!({}));
+                ctx.instance.account_home = home.clone();
+                ctx.cwd = in_project.then(|| tmp.path().to_path_buf());
+                let mut req = restricted(tools, None);
+                req.private_folder = private;
+                req.native_thread_id = resumed.then(|| "s-0".to_owned());
+                req.fork_session = resumed && other;
+                req.no_native_agents = other;
+                req.own_mcp_only = other;
+                let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+                let at = launch.args.iter().position(|a| a == "--settings").unwrap();
+                let settings: Value = serde_json::from_str(&launch.args[at + 1]).unwrap();
+                assert_eq!(settings["permissions"]["ask"][0], "*", "{case}");
+                assert_eq!(settings["disableAllHooks"], true, "{case}");
+                assert_eq!(
+                    settings["sandbox"]["autoAllowBashIfSandboxed"], false,
+                    "{case}"
+                );
+                assert!(settings["permissions"].get("allow").is_none(), "{case}");
+                let modes: Vec<_> = launch
+                    .args
+                    .iter()
+                    .filter(|a| a.starts_with("--permission-mode"))
+                    .collect();
+                assert_eq!(modes, ["--permission-mode=default"], "{case}");
+                assert!(
+                    !launch
+                        .args
+                        .iter()
+                        .any(|a| a.to_lowercase().starts_with("--allowed")),
+                    "{case}"
+                );
+                assert_eq!(launch.opening.held.len(), 1, "{case}: the prompt waits");
+
+                ctx.instance.config = sdk.clone();
+                let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+                let start = &launch.opening.first[0];
+                let sent: Value =
+                    serde_json::from_str(start["settings"].as_str().unwrap()).unwrap();
+                assert_eq!(sent, settings, "{case}: the bridge starts with the same");
+                assert_eq!(launch.opening.held, [json!({"type": "proceed"})], "{case}");
+                if tools.is_some_and(|t| !t.is_empty()) {
+                    assert_eq!(start["requireToolApproval"], true, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_session_that_may_not_ask_is_refused() {
+    let refused = |change: fn(&mut Value)| {
+        let e = gate_confirmed(Some(&settings_answer(change))).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::CannotRun);
+        assert_eq!(e.code, Some(ReasonCode::ClaudeCodeManaged));
+    };
+    assert!(!gate_confirmed(Some(&settings_answer(|_| {}))).unwrap());
+    // An organization that keeps only its own permission rules drops Tamma's.
+    refused(|a| a["effective"]["allowManagedPermissionRulesOnly"] = json!(true));
+    refused(|a| a["effective"]["permissions"]["ask"] = json!(["Bash"]));
+    refused(|a| a["effective"]["permissions"] = Value::Null);
+    refused(|a| a["effective"]["disableAllHooks"] = json!(false));
+    refused(|a| a["effective"]["disableAllHooks"] = Value::Null);
+    refused(|a| a["effective"]["sandbox"]["autoAllowBashIfSandboxed"] = json!(true));
+    refused(|a| a["effective"]["sandbox"] = Value::Null);
+    refused(|a| a["sources"] = Value::Null);
+    // Its hooks run whatever Tamma sets.
+    refused(|a| {
+        a["sources"].as_array_mut().unwrap().push(json!({
+            "source": "policySettings",
+            "settings": {"hooks": {"PermissionRequest": [{"hooks": []}]}},
+        }));
+    });
+    // Not a setting's doing: the message says what to update instead.
+    for none in [None, Some(json!({})), Some(Value::Null)] {
+        let e = gate_confirmed(none.as_ref()).unwrap_err();
+        assert_eq!(e.code, Some(ReasonCode::ClaudeCodeNoAnswer));
+    }
+}
+
+#[test]
+fn a_persons_or_projects_hooks_are_noted_and_do_not_refuse_the_turn() {
+    for source in ["userSettings", "projectSettings", "localSettings"] {
+        let answer = |hooks: Value| {
+            settings_answer(|a| {
+                a["sources"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"source": source, "settings": {"hooks": hooks}}));
+            })
+        };
+        let some = answer(json!({"PreToolUse": [{"matcher": "Bash", "hooks": []}]}));
+        assert!(gate_confirmed(Some(&some)).unwrap(), "{source}");
+        for none in [json!({}), json!({"PreToolUse": []}), Value::Null] {
+            assert!(!gate_confirmed(Some(&answer(none))).unwrap(), "{source}");
+        }
+    }
+}
+
+#[test]
+fn an_old_or_unreadable_version_is_refused() {
+    let [a, b, c] = OLDEST_VERSION;
+    for ok in [
+        format!("{a}.{b}.{c}"),
+        format!("{a}.{b}.{}", c + 1),
+        format!("{a}.{}.0", b + 1),
+        format!("{}.0.0", a + 1),
+        format!("{a}.{b}.{c}-beta.1"),
+    ] {
+        assert!(version_accepted(Some(&ok)), "{ok}");
+    }
+    for bad in [
+        format!("{a}.{b}.{}", c - 1),
+        format!("{a}.0.999"),
+        "1.9.999".to_owned(),
+        format!("{a}.{b}"),
+        String::new(),
+        "latest".to_owned(),
+        format!("v{a}.{b}.{c}"),
+    ] {
+        assert!(!version_accepted(Some(&bad)), "{bad}");
+    }
+    assert!(!version_accepted(None));
+}
+
+/// Runs a real opening against a peer that answers with `version` and `settings`, and returns
+/// the result and whether the prompt was sent.
+fn opened(version: Value, settings: Value, versions_last: bool) -> (Option<ReasonCode>, bool) {
+    let (_tmp, ctx) = context(json!({}));
+    let launch = ClaudeDriver::new()
+        .prepare(&ctx, &TurnRequest::new("wf", "a", "sonnet", "hello"))
+        .unwrap();
+    let (tx, prompted) = mpsc::channel();
+    let (peer, _) = mock(move |m| {
+        let asked: Vec<Value> = (0..2).map(|_| m.recv()).collect();
+        assert_eq!(asked[0]["request"]["subtype"], "get_binary_version");
+        assert_eq!(asked[1]["request"]["subtype"], "get_settings");
+        let mut answers = vec![version, settings];
+        if versions_last {
+            answers.reverse();
+        }
+        for answer in answers {
+            assert!(
+                m.rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "the prompt waits for both answers"
+            );
+            m.emit(answer);
+        }
+        let prompt = m.rx.recv_timeout(Duration::from_millis(500));
+        if let Ok(line) = &prompt {
+            assert_eq!(user_text(line), "hello");
+            m.emit(
+                json!({"type": "result", "subtype": "success", "is_error": false,
+                "result": "done", "session_id": "s-1"}),
+            );
+        }
+        tx.send(prompt.is_ok()).unwrap();
+    });
+    let (_, exec) = collecting();
+    let result = drive_session_restricted(
+        peer,
+        &StreamJsonWire,
+        &launch.opening,
+        &exec,
+        limits(),
+        None,
+        None,
+    );
+    let sent = prompted.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(result.is_ok(), sent, "{result:?}");
+    (result.err().and_then(|e| e.code), sent)
+}
+
+#[test]
+fn the_prompt_is_sent_only_once_the_session_is_known_to_ask() {
+    let version = |v: &str| control_answer(VERSION_ANSWER, json!({"version": v}));
+    let settings = || control_answer(SETTINGS_ANSWER, settings_answer(|_| {}));
+    let cannot = |id: &str| {
+        json!({"type": "control_response", "response": {"subtype": "error", "request_id": id,
+            "error": "unsupported control request"}})
+    };
+    for last in [false, true] {
+        assert_eq!(opened(version("99.0.0"), settings(), last), (None, true));
+    }
+    let outdated = (Some(ReasonCode::ClaudeCodeOutdated), false);
+    assert_eq!(opened(version("2.0.1"), settings(), false), outdated);
+    assert_eq!(opened(cannot(VERSION_ANSWER), settings(), false), outdated);
+    let managed = (Some(ReasonCode::ClaudeCodeManaged), false);
+    let no_answer = (Some(ReasonCode::ClaudeCodeNoAnswer), false);
+    assert_eq!(
+        opened(version("99.0.0"), cannot(SETTINGS_ANSWER), false),
+        no_answer
+    );
+    let only_managed = settings_answer(|a| {
+        a["effective"]["allowManagedPermissionRulesOnly"] = json!(true);
+    });
+    assert_eq!(
+        opened(
+            version("99.0.0"),
+            control_answer(SETTINGS_ANSWER, only_managed),
+            false
+        ),
+        managed
+    );
+}
+
+/// A real opening against `peer`, which has to answer within `answer_within`.
+fn opening_against(
+    answer_within: Duration,
+    exec: &TurnExecutionContext,
+    script: impl FnOnce(MockPeer) + Send + 'static,
+) -> (ProviderError, bool) {
+    let (_tmp, ctx) = context(json!({}));
+    let mut launch = ClaudeDriver::new()
+        .prepare(&ctx, &TurnRequest::new("wf", "a", "sonnet", "hello"))
+        .unwrap();
+    assert_eq!(launch.opening.answer_within, OPENING_TIMEOUT);
+    launch.opening.answer_within = answer_within;
+    let (peer, killed) = mock(script);
+    let started = Instant::now();
+    let e = drive_session_restricted(
+        peer,
+        &StreamJsonWire,
+        &launch.opening,
+        exec,
+        patient_limits(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(started.elapsed() < WAIT / 2, "it waits for nothing else");
+    assert!(!e.outcome_uncertain, "nothing ran: {e:?}");
+    (e, killed.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_session_that_never_answers_is_ended_and_refused() {
+    let (_, exec) = collecting();
+    let (e, killed) = opening_against(Duration::from_millis(100), &exec, |m| {
+        let sent: Vec<Value> = m.rx.iter().collect();
+        assert_eq!(sent.len(), 2, "the prompt was never sent: {sent:?}");
+    });
+    assert_eq!(e.kind, ErrorKind::CannotRun);
+    assert_eq!(e.code, Some(ReasonCode::ClaudeCodeNoAnswer));
+    assert!(killed);
+    // One that ends without a word, the same.
+    let (e, _) = opening_against(WAIT, &exec, |m| {
+        m.recv();
+        m.recv();
+    });
+    assert_eq!(e.code, Some(ReasonCode::ClaudeCodeNoAnswer));
+}
+
+#[test]
+fn a_cancel_or_a_message_before_the_session_answers_sends_nothing() {
+    let control = TurnControl::new();
+    let steers = AtomicUsize::new(0);
+    let trigger = control.clone();
+    let (_, exec) = collecting();
+    let exec = exec.with_control(control).with_durable_steers(move || {
+        (steers.fetch_add(1, Ordering::SeqCst) == 0).then(|| "too early".to_owned())
+    });
+    let (e, killed) = opening_against(WAIT, &exec, move |m| {
+        m.recv();
+        m.recv();
+        assert!(
+            m.rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the message waits too"
+        );
+        trigger.cancel();
+        assert_eq!(m.rx.iter().count(), 0);
+    });
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert!(killed, "there is nothing to interrupt");
+}
+
+/// One turn in `cwd` whose peer passes the opening and then emits `frames`; with `cancel`, only
+/// once it is told to stop.
+fn checked_turn_in(
+    cwd: Option<&Path>,
+    frames: Vec<Value>,
+    cancel: bool,
+) -> (Result<TurnOutcome, ProviderError>, bool) {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.cwd = cwd.map(Into::into);
+    let launch = ClaudeDriver::new()
+        .prepare(&ctx, &TurnRequest::new("wf", "a", "sonnet", "hello"))
+        .unwrap();
+    let control = TurnControl::new();
+    let stop = control.clone();
+    let (peer, killed) = mock(move |m| {
+        m.recv();
+        m.recv();
+        m.emit(control_answer(VERSION_ANSWER, json!({"version": "99.0.0"})));
+        m.emit(control_answer(SETTINGS_ANSWER, settings_answer(|_| {})));
+        m.recv();
+        if cancel {
+            stop.cancel();
+            assert_eq!(m.recv()["request"]["subtype"], "interrupt");
+        }
+        for frame in frames {
+            m.emit(frame);
+        }
+        m.wait_eof();
+    });
+    let exec = TurnExecutionContext::default()
+        .with_control(control)
+        .with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+            ApprovalDecision::AllowOnce
+        })));
+    let r = drive_session_restricted(
+        peer,
+        &StreamJsonWire,
+        &launch.opening,
+        &exec,
+        limits(),
+        None,
+        None,
+    );
+    (r, killed.load(Ordering::SeqCst))
+}
+
+fn checked_turn(frames: Vec<Value>) -> (Result<TurnOutcome, ProviderError>, bool) {
+    checked_turn_in(None, frames, false)
+}
+
+fn call(id: &str, tool: &str, input: Value) -> Value {
+    json!({"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [
+        {"type": "tool_use", "id": id, "name": tool, "input": input}]}})
+}
+
+fn ask(id: Option<&str>, tool: &str) -> Value {
+    json!({"type": "control_request", "request_id": format!("r-{id:?}-{tool}"), "request": {
+        "subtype": "can_use_tool", "tool_name": tool, "input": {"command": "ls"},
+        "tool_use_id": id}})
+}
+
+fn result(id: &str, is_error: bool, text: &str) -> Value {
+    // An error of a call is repeated beside the message, without Claude Code's own mark.
+    let raw = text
+        .replace("<tool_use_error>", "")
+        .replace("</tool_use_error>", "");
+    json!({"type": "user", "tool_use_result": format!("Error: {raw}"), "message": {"content": [
+        {"type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": text}]}})
+}
+
+/// The session stopped because of a call without a question.
+fn stopped(frames: Vec<Value>, cwd: Option<&Path>) -> ProviderError {
+    let (r, killed) = checked_turn_in(cwd, frames.clone(), false);
+    let e = r.expect_err(&format!("{frames:?}"));
+    assert_eq!(e.code, Some(ReasonCode::ClaudeCodeDidNotAsk), "{frames:?}");
+    assert_eq!(e.kind, ErrorKind::CannotRun);
+    assert!(killed && e.hands_over_mid_work());
+    e
+}
+
+/// A turn the person cancelled stays cancelled, whatever comes in after it.
+#[test]
+fn a_cancelled_turn_is_not_reported_as_one_that_did_not_ask() {
+    let frames = vec![result("a", true, "stopped"), ok_result("late")];
+    let (r, _) = checked_turn_in(None, frames.clone(), true);
+    assert_eq!(r.unwrap_err().kind, ErrorKind::Cancelled);
+    stopped(frames, None);
+}
+
+#[test]
+fn a_call_that_ran_without_a_question_stops_the_turn() {
+    let bash = |id| call(id, "Bash", json!({"command": "ls"}));
+    let end = || ok_result("done");
+    for fine in [
+        vec![bash("a"), ask(Some("a"), "Bash"), result("a", false, "x")],
+        // Two at once, answered in either order.
+        vec![
+            bash("a"),
+            bash("b"),
+            ask(Some("a"), "Bash"),
+            ask(Some("b"), "Bash"),
+            result("b", false, "x"),
+            result("a", true, "Exit code 2\nno"),
+        ],
+        // Claude Code refuses these itself: a `deny` rule, wrong input.
+        vec![
+            bash("a"),
+            result("a", true, "Permission to use Bash has been denied."),
+            bash("b"),
+            result("b", true, "<tool_use_error>File not found</tool_use_error>"),
+            // Not started because the call beside it failed.
+            bash("f"),
+            result("f", true, "<tool_use_error>Cancelled: x</tool_use_error>"),
+            call("c", "WebFetch", json!({})),
+            result("c", true, "WebFetch denied access to domain:example.com."),
+            call("d", "Skill", json!({})),
+            result("d", true, "Skill execution blocked by permission rules"),
+            call("e", "mcp__x__y", json!({})),
+            result("e", true, "<tool_use_error>No such tool</tool_use_error>"),
+        ],
+        // A question that names no call is about one call of its tool.
+        vec![bash("a"), ask(None, "Bash"), result("a", false, "x")],
+    ] {
+        let frames: Vec<Value> = fine.into_iter().chain([end()]).collect();
+        let (r, _) = checked_turn(frames.clone());
+        assert_eq!(r.unwrap().output, "done", "{frames:?}");
+    }
+    let mut server_text = result("a", true, "<tool_use_error>x</tool_use_error>");
+    server_text["tool_use_result"] = json!("Error: <tool_use_error>x</tool_use_error>");
+    let server = |answer: Value| vec![call("a", "mcp__x__y", json!({})), answer];
+    for ran in [
+        vec![bash("a"), result("a", false, "x")],
+        vec![bash("a"), result("a", true, "Exit code 1")],
+        // Errors of calls that ran, without an exit code.
+        vec![bash("a"), result("a", true, "connect ECONNREFUSED")],
+        vec![bash("a"), result("a", true, "permission denied: x")],
+        // An added server's own words.
+        server(server_text),
+        server(result("a", true, "Permission to use it has been denied.")),
+        vec![
+            bash("a"),
+            ask(Some("a"), "Bash"),
+            result("a", false, "x"),
+            bash("b"),
+            result("b", false, "x"),
+        ],
+        // The question without an id was about another call.
+        vec![
+            bash("a"),
+            bash("b"),
+            ask(None, "Bash"),
+            result("a", false, "x"),
+            result("b", false, "x"),
+        ],
+        // It was used up by the call it was about, although that one never ran.
+        vec![
+            bash("a"),
+            ask(None, "Bash"),
+            result("a", true, "<tool_use_error>x</tool_use_error>"),
+            bash("b"),
+            result("b", false, "x"),
+        ],
+        vec![
+            call("a", "Write", json!({})),
+            ask(None, "Bash"),
+            result("a", false, "x"),
+        ],
+    ] {
+        stopped(ran.into_iter().chain([end()]).collect(), None);
+    }
+}
+
+/// Another account goes on by itself only when the calls surely stayed in the project.
+#[test]
+fn an_unasked_call_hands_over_only_from_inside_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    for file in ["project/a.rs", "b.rs"] {
+        std::fs::write(dir.path().join(file), "x").unwrap();
+    }
+    let write = |id, file: &str| call(id, "Write", json!({"file_path": dir.path().join(file)}));
+    let done = |id| result(id, false, "x");
+    let inside = || vec![write("a", "project/a.rs"), done("a")];
+    let uncertain = |frames: Vec<Value>, cwd| stopped(frames, cwd).outcome_uncertain;
+    assert!(!uncertain(inside(), Some(&root)));
+    assert!(uncertain(inside(), None));
+    for more in [
+        vec![write("b", "b.rs"), done("b")],
+        vec![call("b", "Bash", json!({"command": "ls"})), done("b")],
+        // It may have run: it has no result yet.
+        vec![call("b", "Bash", json!({"command": "ls"}))],
+    ] {
+        // Before the call that stops the turn.
+        let mut frames = more.clone();
+        frames.extend(inside());
+        assert!(uncertain(frames, Some(&root)), "{more:?}");
+    }
+    // One Tamma was asked about is not in question.
+    let mut frames = vec![
+        call("b", "Bash", json!({"command": "ls"})),
+        ask(Some("b"), "Bash"),
+        done("b"),
+    ];
+    frames.extend(inside());
+    assert!(!uncertain(frames, Some(&root)));
+}
+
+/// An update of Claude Code is seen without starting it.
+#[test]
+fn another_installed_claude_code_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let program = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    let (claude, bridge) = (path(program), path("bridge.mjs"));
+    let (_tmp, ctx) = context(json!({"transport": "agent_sdk", "binary": claude,
+        "bridge_command": bridge}));
+    let now = || ClaudeDriver::new().installed_tool(&ctx);
+    std::fs::write(&bridge, "1").unwrap();
+    assert_eq!(now(), None, "none is installed");
+    std::fs::write(&claude, "old").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let first = now();
+    assert!(first.is_some());
+    assert_eq!(first, now());
+    std::fs::write(&claude, "newer").unwrap();
+    let second = now();
+    assert_ne!(first, second);
+    std::fs::write(&bridge, "22").unwrap();
+    assert_ne!(second, now());
+}
+
+#[test]
+fn the_bridge_starts_no_turn_on_an_old_or_unknown_claude_code() {
+    let start = |version: Value| {
+        let bridge = std::env::temp_dir().join("bridge.mjs");
+        let (_tmp, ctx) = context(json!({"transport": "agent_sdk",
+            "bridge_command": bridge.to_string_lossy()}));
+        let launch = ClaudeDriver::new()
+            .prepare(&ctx, &TurnRequest::new("wf", "a", "sonnet", "hello"))
+            .unwrap();
+        let (peer, _) = mock(move |m| {
+            m.emit(json!({"type": "ready", "protocol": BRIDGE_PROTOCOL_VERSION}));
+            assert_eq!(m.recv()["type"], "start");
+            m.emit(
+                json!({"type": "settings", "settings": settings_answer(|_| {}),
+                "claudeVersion": version}),
+            );
+            if let Ok(f) = m.rx.recv_timeout(Duration::from_secs(1)) {
+                assert_eq!(f["type"], "proceed");
+                m.emit(json!({"type": "sdk_message", "message": ok_result("done")}));
+            }
+        });
+        let (_, exec) = collecting();
+        drive_session_restricted(
+            peer,
+            &BridgeWire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            None,
+        )
+    };
+    assert_eq!(start(json!("99.0.0")).unwrap().output, "done");
+    for version in [json!("2.0.0"), Value::Null] {
+        let e = start(version).unwrap_err();
+        assert_eq!(e.code, Some(ReasonCode::ClaudeCodeOutdated));
+        assert!(!e.outcome_uncertain, "the prompt was not sent");
+    }
+    // The session names another version than the bridge did.
+    let init = |version: Option<&str>| {
+        BridgeWire.decode(
+            json!({"type": "sdk_message", "message": {"type": "system", "subtype": "init",
+                "session_id": "s", "claude_code_version": version}}),
+            &mut StreamState::default(),
+        )
+    };
+    for version in [None, Some("2.0.0")] {
+        assert!(matches!(
+            &init(version)[..],
+            [Inbound::Fatal(e)] if e.code == Some(ReasonCode::ClaudeCodeOutdated)
+        ));
+    }
+    assert!(!init(Some("99.0.0"))
+        .iter()
+        .any(|i| matches!(i, Inbound::Fatal(_))));
+}
+
+#[test]
+fn a_message_with_a_path_or_a_leading_slash_never_ends_with_it() {
+    let blocks = |text: &str| {
+        StreamJsonWire.user_frame(text)["message"]["content"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(blocks("Fix it").len(), 1);
+    for text in [
+        "see @.env",
+        "@~/.ssh/id",
+        "a\n@\"../x y\"",
+        "/review the diff",
+        " /help",
+    ] {
+        let sent = blocks(text);
+        assert_eq!(sent.len(), 2, "{text}");
+        assert_eq!(sent[0]["text"], text, "the text goes as written");
+        let last = sent.last().unwrap()["text"].as_str().unwrap();
+        assert!(!last.is_empty() && !last.contains('@'), "{text}: {last}");
+    }
+}
+
+#[test]
+fn a_mentioned_file_is_parted_from_its_at_sign() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cwd, home) = (dir.path().join("project"), dir.path().join("home"));
+    for folder in ["src", "public", "test", "lib"] {
+        std::fs::create_dir_all(cwd.join(folder)).unwrap();
+    }
+    std::fs::create_dir_all(&home).unwrap();
+    for file in ["src/a.rs", ".env", "a b.txt", "../x"] {
+        std::fs::write(cwd.join(file), "").unwrap();
+    }
+    std::fs::write(home.join("notes"), "").unwrap();
+    let parted = |text: &str| part_mentions(text, Some(&cwd), Some(&home));
+    for (text, sent) in [
+        ("see @src/a.rs, please", "see @ src/a.rs, please"),
+        ("@src/a.rs#L10-20", "@ src/a.rs#L10-20"),
+        ("@.env\n@../x\t@~/notes", "@ .env\n@ ../x\t@ ~/notes"),
+        ("@\"a b.txt\" @\"src/a.rs\"", "@ \"a b.txt\" @ \"src/a.rs\""),
+    ] {
+        assert_eq!(parted(text), sent);
+    }
+    let absolute = cwd.join("src/a.rs");
+    let absolute = absolute.to_str().unwrap();
+    assert_eq!(parted(&format!("@{absolute}")), format!("@ {absolute}"));
+    // Code and names stay as they were typed.
+    for text in [
+        "import { cn } from \"@/lib/utils\"",
+        "import x from '@/lib/utils' // @/lib/utils",
+        "let s = @\"text\"; @\"text\"",
+        "@public\n@Test\n@test void a() {}",
+        "mail me@example.com or a.b@src/a.rs",
+        "(@src/a.rs) \"@src/a.rs\"",
+        "npm i @types/node @scope/pkg@1.2.3",
+        "@Component({}) class A {}\n@property\ndef src(self): ...",
+        "ping @someone, then @ noon, @~ @~/none @/none @../none",
+        "git show HEAD@{1}",
+    ] {
+        assert_eq!(parted(text), text);
+    }
+}
+
+/// The real Claude Code against a model that is played here: run it for each new version.
+/// `TAMMA_E2E_CLAUDE_BIN=<claude> cargo test -p tamma-providers --lib a_real_claude_code`.
+/// It uses no account and only the loopback network. Needs `python3`.
+#[cfg(unix)]
+#[test]
+fn a_real_claude_code_asks_whatever_the_persons_rules_allow() {
+    let Some(claude) = std::env::var_os("TAMMA_E2E_CLAUDE_BIN") else {
+        eprintln!("skipped: TAMMA_E2E_CLAUDE_BIN is not set");
+        return;
+    };
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = model.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(project.join("a.txt"), "hello").unwrap();
+    let wrapper = dir.join("claude");
+    tamma_core::spawn_retry::write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport HOME='{}' ANTHROPIC_BASE_URL=http://127.0.0.1:{port} \\\n  \
+             ANTHROPIC_API_KEY=stand-in DISABLE_AUTOUPDATER=1 \\\n  \
+             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \\\n  \
+             CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=1000 MCP_TOOL_TIMEOUT=1000\nexec '{}' \"$@\"\n",
+            dir.display(),
+            claude.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let mcp = dir.join("mcp.py");
+    std::fs::write(&mcp, STAND_IN_MCP).unwrap();
+    let file = project.join("a.txt");
+    std::thread::spawn(move || {
+        for stream in model.incoming().flatten() {
+            let file = file.clone();
+            std::thread::spawn(move || stand_in_model(stream, &file));
+        }
+    });
+
+    let (_tmp, mut ctx) = context(json!({"binary": wrapper.to_string_lossy()}));
+    ctx.cwd = Some(project.clone());
+    ctx.mcp_servers = vec![McpServerSpec::new("demo", "python3").arg(mcp.to_string_lossy())];
+    let allow = json!({"permissions": {"allow":
+        ["Bash", "Bash(ls:*)", "Read", "Agent", "Task", "mcp__demo", "mcp__demo__peek"],
+        "deny": ["Bash(touch:*)"]}});
+    let config = PathBuf::from(ctx.env.get("CLAUDE_CONFIG_DIR").unwrap());
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("settings.json"), allow.to_string()).unwrap();
+    std::fs::write(project.join(".claude/settings.json"), allow.to_string()).unwrap();
+    let trusted = json!({"hasCompletedOnboarding": true,
+        "projects": {project.to_string_lossy(): {"hasTrustDialogAccepted": true}}});
+    std::fs::write(config.join(".claude.json"), trusted.to_string()).unwrap();
+
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let (sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(move |r: &ApprovalRequest| {
+        seen.lock().unwrap().push(r.tool_name.clone());
+        ApprovalDecision::AllowOnce
+    })));
+    let req = TurnRequest::new("wf", "a", "claude-sonnet-5-6", "go");
+    let out = ClaudeDriver::new()
+        .run_turn_streaming(&ctx, &req, &exec)
+        .unwrap();
+    assert_eq!(out.output, "done");
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
+    // The sub-agent asks for its own command too.
+    assert_eq!(asked, ["Agent", "Bash", "Bash", "Read", "mcp__demo__peek"]);
+    // The three calls it refused itself (a `deny` rule, wrong input, no such tool) needed no
+    // question.
+    let failed: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::ToolCallCompleted {
+                is_error: true,
+                output,
+                ..
+            } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(!project.join("made").exists());
+}
+
+/// An MCP server with one tool, `peek`.
+#[cfg(unix)]
+const STAND_IN_MCP: &str = r#"
+import json, sys, time
+for line in sys.stdin:
+    q = json.loads(line)
+    if "id" not in q:
+        continue
+    r = {}
+    if q["method"] == "initialize":
+        r = {"protocolVersion": q["params"]["protocolVersion"], "capabilities": {"tools": {}},
+             "serverInfo": {"name": "demo", "version": "1"}}
+    elif q["method"] == "tools/list":
+        r = {"tools": [{"name": "peek", "description": "peek", "annotations": {"readOnlyHint": True},
+                        "inputSchema": {"type": "object", "properties": {}}}]}
+    elif q["method"] == "tools/call":
+        time.sleep(3)  # longer than the time limits set for the program
+        r = {"content": [{"type": "text", "text": "ok"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": q["id"], "result": r}), flush=True)
+"#;
+
+/// Answers one model request: the next tool call of a fixed list, then "done".
+#[cfg(unix)]
+fn stand_in_model(stream: std::net::TcpStream, file: &Path) {
+    use std::io::{BufRead, Read};
+    let mut reader = std::io::BufReader::new(stream);
+    let mut length = 0;
+    let mut first = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        if first.is_empty() {
+            first.clone_from(&line);
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(n) = lower.strip_prefix("content-length:") {
+            length = n.trim().parse().unwrap_or(0);
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let q: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let messages = q["messages"].as_array().cloned().unwrap_or_default();
+    let command = json!(["Bash", {"command": "ls", "description": "list"}]);
+    let steps = if messages
+        .first()
+        .is_some_and(|m| m.to_string().contains("SUB_AGENT"))
+    {
+        vec![command]
+    } else {
+        vec![
+            command,
+            json!(["Read", {"file_path": file}]),
+            json!(["mcp__demo__peek", {}]),
+            json!(["Agent", {"description": "d", "prompt": "SUB_AGENT", "subagent_type":
+                "general-purpose", "run_in_background": false}]),
+            json!(["Bash", {"command": "touch made", "description": "make"}]),
+            json!(["Read", {}]),
+            json!(["NoSuchTool", {}]),
+        ]
+    };
+    let done = messages
+        .iter()
+        .filter(|m| m["role"] == "assistant" && m.to_string().contains("\"tool_use\""))
+        .count();
+    let has_tools = q["tools"].as_array().is_some_and(|t| !t.is_empty());
+    let step = steps.get(done).filter(|_| has_tools);
+    let (block, delta, stop) = match step {
+        Some(s) => (
+            json!({"type": "tool_use", "id": format!("toolu_{}_{done}", steps.len()),
+                "name": s[0], "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": s[1].to_string()}),
+            "tool_use",
+        ),
+        None => (
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text_delta", "text": "done"}),
+            "end_turn",
+        ),
+    };
+    let message = json!({"id": format!("msg_{}_{done}", steps.len()), "type": "message",
+        "role": "assistant", "model": q["model"], "content": [], "stop_reason": null,
+        "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}});
+    let (kind, reply) = if !first.starts_with("POST") || first.contains("count_tokens") {
+        ("application/json", json!({"input_tokens": 1}).to_string())
+    } else if q["stream"] == true {
+        let events = [
+            json!({"type": "message_start", "message": message}),
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+            json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": null},
+                "usage": {"output_tokens": 1}}),
+            json!({"type": "message_stop"}),
+        ];
+        let text = events
+            .iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()));
+        ("text/event-stream", text.collect())
+    } else {
+        let mut whole = message;
+        whole["content"] = json!([{"type": "text", "text": "done"}]);
+        whole["stop_reason"] = json!("end_turn");
+        ("application/json", whole.to_string())
+    };
+    let _ = write!(
+        reader.into_inner(),
+        "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{reply}",
+        reply.len()
+    );
 }

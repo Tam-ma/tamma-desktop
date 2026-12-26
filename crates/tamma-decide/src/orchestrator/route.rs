@@ -44,6 +44,9 @@
 //!   policy or scope guard holds it too. The engine decides by the levels of the actions the
 //!   model names (`mcp.read.unverified`, `mcp.write.unverified`, ...).
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
+//! - A container command Tamma cannot fully read (`container.unread`) counts as
+//!   `container.run.host` (95), or as what the rules made it above that. Whatever holds it, it
+//!   goes to the person, with no model call ([`crate::matrix::containers`]).
 //! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
 //!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
 //!   every dial, and goes to the person as a guard, with no model call
@@ -112,6 +115,7 @@ pub fn route(ask: &Ask<'_>) -> Routing {
     if to_person
         && ask.rules.action_id != ASK_PERSON_ACTION
         && !(ask.shell && super::shell::elevates(ask.input))
+        && !unread_container(ask)
         && unknown_folder_only(ask)
     {
         routing.to = RouteTo::Judge;
@@ -120,6 +124,13 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         routing.answer = None;
     }
     routing
+}
+
+/// Whether a shell ask runs containers in a way Tamma cannot fully read
+/// ([`super::shell::unread_container`]).
+pub fn unread_container(ask: &Ask<'_>) -> bool {
+    let parts = ask.rules.shape.as_ref().map_or(&[][..], |s| &s.parts);
+    ask.shell && super::shell::unread_container(ask.input, parts)
 }
 
 /// [`route`], by the rules alone.
@@ -152,6 +163,18 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
     // rules hold it as `shell.run.elevated` (101), and the person answers.
     if ask.shell && super::shell::elevates(ask.input) {
         return routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None);
+    }
+    // The person answers for a container command Tamma cannot fully read, never the model: the
+    // call does not show what the container may reach.
+    if unread_container(ask) {
+        let rule = if ask.level >= ALWAYS_HUMAN || guard == ReasonCode::ActionMissing {
+            RouteRule::AlwaysAsk
+        } else if ask.level > ask.rules.dial {
+            RouteRule::AboveDial
+        } else {
+            RouteRule::GuardNeedsPerson
+        };
+        return routing(RouteTo::Person, rule, None);
     }
     // Unclear to the rules: the model maps it, unless the engine reads a command in it above
     // the dial itself.

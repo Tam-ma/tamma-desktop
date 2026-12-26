@@ -122,7 +122,17 @@ fn write_fake_claude(
         r#"#!/usr/bin/env python3
 import json, os, subprocess, sys
 
-line = sys.stdin.readline()
+def first_prompt():
+    """Answers the questions a turn opens with, then returns the prompt's line."""
+    settings = {{"permissions": {{"ask": ["*"]}}, "disableAllHooks": True, "sandbox": {{"autoAllowBashIfSandboxed": False}}}}
+    for _ in range(2):
+        asked = json.loads(sys.stdin.readline())
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {{"version": "99.0.0"}} if version else {{"effective": settings, "sources": []}}
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": asked["request_id"], "response": answer}}}}), flush=True)
+    return sys.stdin.readline()
+
+line = first_prompt()
 if not line:
     sys.exit(2)
 
@@ -981,7 +991,17 @@ fn confined_claude_turn_succeeds_with_default_tamma_mcp_bridge() {
     let script = r#"#!/usr/bin/env python3
 import json, os, subprocess, sys
 
-_ = sys.stdin.readline()
+def first_prompt():
+    """Answers the questions a turn opens with, then returns the prompt's line."""
+    settings = {"permissions": {"ask": ["*"]}, "disableAllHooks": True, "sandbox": {"autoAllowBashIfSandboxed": False}}
+    for _ in range(2):
+        asked = json.loads(sys.stdin.readline())
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {"version": "99.0.0"} if version else {"effective": settings, "sources": []}
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": answer}}), flush=True)
+    return sys.stdin.readline()
+
+_ = first_prompt()
 prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
 mcp_cfg_path = None
 for a in sys.argv[1:]:
@@ -1087,7 +1107,17 @@ fn claude_binary_ignoring_shell_prefix_never_relaxes_approvals() {
     let script = r#"#!/usr/bin/env python3
 import json, os, subprocess, sys
 
-_ = sys.stdin.readline()
+def first_prompt():
+    """Answers the questions a turn opens with, then returns the prompt's line."""
+    settings = {"permissions": {"ask": ["*"]}, "disableAllHooks": True, "sandbox": {"autoAllowBashIfSandboxed": False}}
+    for _ in range(2):
+        asked = json.loads(sys.stdin.readline())
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {"version": "99.0.0"} if version else {"effective": settings, "sources": []}
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": answer}}), flush=True)
+    return sys.stdin.readline()
+
+_ = first_prompt()
 prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
 
 def ask_bash(req_id, tool_use_id, command):
@@ -1166,7 +1196,17 @@ fn subsequent_turn_and_other_account_require_own_live_handshake() {
     let script = r#"#!/usr/bin/env python3
 import json, os, subprocess, sys
 
-prompt_line = sys.stdin.readline()
+def first_prompt():
+    """Answers the questions a turn opens with, then returns the prompt's line."""
+    settings = {"permissions": {"ask": ["*"]}, "disableAllHooks": True, "sandbox": {"autoAllowBashIfSandboxed": False}}
+    for _ in range(2):
+        asked = json.loads(sys.stdin.readline())
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {"version": "99.0.0"} if version else {"effective": settings, "sources": []}
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": answer}}), flush=True)
+    return sys.stdin.readline()
+
+prompt_line = first_prompt()
 prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
 
 def ask_bash(req_id, tool_use_id, command):
@@ -1291,9 +1331,19 @@ fn cancelling_confined_claude_turn_kills_lingering_confined_sleep() {
     let pid_file = f.run.join("sleep.pid");
     let script = format!(
         r#"#!/usr/bin/env python3
-import os, subprocess, sys
+import json, os, subprocess, sys
 
-_ = sys.stdin.readline()
+def first_prompt():
+    """Answers the questions a turn opens with, then returns the prompt's line."""
+    settings = {{"permissions": {{"ask": ["*"]}}, "disableAllHooks": True, "sandbox": {{"autoAllowBashIfSandboxed": False}}}}
+    for _ in range(2):
+        asked = json.loads(sys.stdin.readline())
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {{"version": "99.0.0"}} if version else {{"effective": settings, "sources": []}}
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": asked["request_id"], "response": answer}}}}), flush=True)
+    return sys.stdin.readline()
+
+_ = first_prompt()
 prefix = os.environ["CLAUDE_CODE_SHELL_PREFIX"]
 p = subprocess.Popen([prefix, "echo $$ > {pid_file}; exec /bin/sleep 60"])
 p.wait()

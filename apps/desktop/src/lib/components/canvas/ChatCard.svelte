@@ -1,6 +1,6 @@
 <!--
   One live card as a row of the main chat, where it happened among the messages: a
-  requirements run, a debug or coding run, a tool approval or a caller-info notice. The row
+  requirements run, a debug or coding run, a tool approval, a caller-info notice or a question about the project's Git settings. The row
   keeps only which card it is; the card reads its current state from its store, so it stays
   answerable in place. A card whose data has gone renders nothing until the row drops out.
 -->
@@ -12,6 +12,7 @@
   import ApprovalCard from "./ApprovalCard.svelte";
   import CallerInfoCard from "./CallerInfoCard.svelte";
   import DevRunCard from "./DevRunCard.svelte";
+  import GitPrograms from "../settings/GitPrograms.svelte";
   import RequirementsCard from "./RequirementsCard.svelte";
 
   let { row }: { row: ChatCardRow } = $props();
@@ -46,5 +47,7 @@
     />
   {:else if notice}
     <CallerInfoCard {notice} />
+  {:else if row.card === "git_programs"}
+    <GitPrograms projectId={row.projectId} notice />
   {/if}
 </div>

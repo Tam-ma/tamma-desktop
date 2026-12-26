@@ -542,7 +542,7 @@ pub(crate) fn local_only(stages: &[StageDef]) -> bool {
 
 /// Whether `wf` is driven by Tamma AI (Full/Cloud mode), where Brain alone owns forks,
 /// retries, gates and verdicts and Desktop must never invoke local Jev `WorkflowFork`s (D15-2b).
-fn is_cloud_workflow(wf: &WorkflowRow) -> bool {
+pub(crate) fn is_cloud_workflow(wf: &WorkflowRow) -> bool {
     wf.definition_id.starts_with("tamma-ai.")
         || wf.graph.iter().any(|s| matches!(s, StageDef::Cloud { .. }))
 }
@@ -2773,13 +2773,30 @@ impl Workflows {
         }
     }
 
-    /// `workflow.start`.
-    pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false, None)
+    /// The project's own Git settings name no program, or the person said to use them: otherwise
+    /// a run would stop at its first step that needs one. While that question is open nobody
+    /// starts work here, the Orchestrator included.
+    fn require_git_programs(&self, repo: &std::path::Path) -> Result<()> {
+        let result = match &self.cfg.ports.workspace {
+            Some(ws) => ws.git().programs_ready(repo),
+            None => tamma_git::Git::system().and_then(|git| git.programs_ready(repo)),
+        };
+        result.map_err(WorkflowError::from_git)
     }
 
-    pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true, None)
+    /// `workflow.start`.
+    pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.start_workflow(raw, principal, false, None, None)
+    }
+
+    /// `gate`: the Orchestrator's turn that starts it (`None`: the person's own approval).
+    pub(crate) fn start_with_approved_lint(
+        &self,
+        raw: Value,
+        principal: &str,
+        gate: Option<&crate::orc::person_first::StartGate<'_>>,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, true, None, gate)
     }
 
     /// Starts the shared flow `flow`, from the definitions the caller provided;
@@ -2790,7 +2807,7 @@ impl Workflows {
         principal: &str,
         flow: WorkflowDefinition,
     ) -> Result<Value> {
-        self.start_workflow(raw, principal, false, Some(flow))
+        self.start_workflow(raw, principal, false, Some(flow), None)
     }
 
     fn start_workflow(
@@ -2799,6 +2816,7 @@ impl Workflows {
         principal: &str,
         approved_proposal: bool,
         shared_flow: Option<WorkflowDefinition>,
+        gate: Option<&crate::orc::person_first::StartGate<'_>>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
         // A shared flow starts only through `workflow.shared.run`, which checks its trigger and
@@ -2942,6 +2960,7 @@ impl Workflows {
                 ));
             }
             self.require_git_identity(repo)?;
+            self.require_git_programs(repo)?;
         }
         // A caller's test command is never confirmed by being passed. Where the host asks the
         // person (it has a test command store), it is a suggestion for the project's test
@@ -3048,11 +3067,11 @@ impl Workflows {
         }
         let now = self.now();
         // Requirements come first for real work: never for a dry run or a local-only check.
-        let gate = p
+        let requirements_gate = p
             .requirements
             .clone()
             .filter(|_| !p.dry_run.unwrap_or(false) && !def.local_only());
-        let requirements_run = gate
+        let requirements_run = requirements_gate
             .as_ref()
             .map(|_| crate::requirements::driver::new_run_id());
         let (workflow_id, replay) = self.tx(|tx| {
@@ -3060,6 +3079,12 @@ impl Workflows {
                 if let (_, Some(previous)) = receipt_lookup(tx, "workflow.start", cid, &normalized)? {
                     return Ok((previous["workflow_id"].as_str().unwrap_or_default().to_owned(), Some(previous)));
                 }
+            }
+            // In this transaction, so a question stored a moment before is always seen. A dry
+            // run starts no work.
+            if let Some(gate) = gate.filter(|_| !p.dry_run.unwrap_or(false)) {
+                gate.check(tx, None)?;
+                gate.started(tx)?;
             }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
@@ -3116,7 +3141,7 @@ impl Workflows {
             if let Some(from) = wf.params["input"]["asked_from"].as_str() {
                 crate::asked::carry(tx, &wf, from)?;
             }
-            if let (Some(run_id), Some(gate)) = (&requirements_run, &gate) {
+            if let (Some(run_id), Some(gate)) = (&requirements_run, &requirements_gate) {
                 let request = [&wf.params["input"]["original_request"], &wf.params["brief"], &wf.params["title"]]
                     .into_iter()
                     .filter_map(Value::as_str)
@@ -3656,7 +3681,7 @@ impl Workflows {
     /// `workflow.resume`: re-drives a waiting or failed workflow from its latest committed
     /// state (completed stages and committed operations are never re-run).
     pub fn workflow_resume(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.workflow_resume_written(raw, principal, None)
+        self.workflow_resume_written(raw, principal, None, None)
     }
 
     /// [`Self::workflow_resume`] on a turn for a queued message the person wrote (`written`):
@@ -3667,6 +3692,7 @@ impl Workflows {
         raw: Value,
         principal: &str,
         written: Option<&crate::orc::queue::Written>,
+        gate: Option<&crate::orc::person_first::StartGate<'_>>,
     ) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
@@ -3730,6 +3756,10 @@ impl Workflows {
         }
         let stopped_by_tamma = self.tx(|tx| {
             let wf = load_workflow(tx, &p.workflow_id)?;
+            if let Some(gate) = gate {
+                gate.check(tx, Some(&wf.workflow_id))?;
+                gate.started(tx)?;
+            }
             if let Some(context) = p.context.clone() {
                 let previous = Self::read_supplied_context(wf.outputs.get("supplied_context"));
                 let context = serde_json::to_string(&context.with_previous(previous.unwrap_or_default()))?;
@@ -7604,7 +7634,7 @@ impl Workflows {
         let Some(ws) = &self.cfg.ports.workspace else {
             return Ok(repo);
         };
-        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let git_err = WorkflowError::from_git;
         if let Some(id) = wf.outputs.values().find_map(|s| s["worktree_id"].as_str()) {
             // Re-check lockfile/config hashes at the start of each step; non-test stages never
             // block on pending installs, but cleanup/integrity errors fail closed.
@@ -9866,9 +9896,10 @@ impl Workflows {
         let repo = wf.params["repo_path"].as_str().ok_or_else(|| {
             WorkflowError::invalid("Choose a repository folder for this project.")
         })?;
-        let git_error = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let git_error = WorkflowError::from_git;
         let repo = std::path::Path::new(repo);
         self.require_git_identity(repo)?;
+        self.require_git_programs(repo)?;
         if let Some(record) = existing_checkout(ws, wf).map_err(git_error)? {
             return ws.active_path(&record.worktree_id).map_err(git_error);
         }
@@ -10182,7 +10213,7 @@ impl Workflows {
                 .as_str()
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
-        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let git_err = WorkflowError::from_git;
         let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
             .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
@@ -10386,7 +10417,7 @@ impl Workflows {
                 .as_str()
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
-        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let git_err = WorkflowError::from_git;
         let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
             .map_err(git_err)?;
         if let Some(ch) = change {
@@ -11833,13 +11864,7 @@ impl Workflows {
             .ok()
             .filter(|a: &Vec<String>| !a.is_empty());
         let lint: Option<Vec<String>> = serde_json::from_value(wf.params["lint_command"].clone())?;
-        let git_err = |e: tamma_git::GitError| {
-            WorkflowError::coded(
-                tamma_core::ErrorCode::Conflict,
-                "IMPLEMENT.GIT.FAILED",
-                e.to_string(),
-            )
-        };
+        let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.GIT.FAILED", e);
         let mut state = wf
             .outputs
             .get(stage_id)

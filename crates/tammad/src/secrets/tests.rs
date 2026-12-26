@@ -1420,3 +1420,21 @@ fn the_pipe_is_owner_only_under_any_umask() {
         assert!(stdout.contains("1 passed"), "umask {mask}: {stdout}");
     }
 }
+
+/// A card is for the person: without a limit the agent named, it waits for them.
+#[tokio::test]
+async fn a_card_waits_however_long_the_person_takes() {
+    let f = fx();
+    let svc = f.svc.clone();
+    let p = serde_json::from_value(json!({"label": "Deploy token", "reason": "To deploy."}));
+    let task = tokio::spawn(async move { svc.request(agent("a"), p.unwrap()).await });
+    let id = pending_id(&f.svc).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3 * 24 * 60 * 60)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!task.is_finished());
+    assert_eq!(pending_id(&f.svc).await, id);
+    answer(&f.svc, &id, json!({"value": "a-late-value-0001"})).unwrap();
+    assert_eq!(task.await.unwrap().unwrap()["status"], "saved");
+}

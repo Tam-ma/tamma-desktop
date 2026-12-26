@@ -1177,6 +1177,24 @@ pub async fn storage(ctx: &Ctx, args: &StorageArgs, json_mode: bool) -> Result<O
                 for p in array(&plan, "paths") {
                     eprintln!("  {}", format::clean(p.as_str().unwrap_or("")));
                 }
+                if plan["note"] == "run_unfinished" {
+                    eprintln!("This run didn't finish. Its branch stays.");
+                }
+                let ignored: Vec<String> = array(&plan, "ignored")
+                    .iter()
+                    .filter_map(|p| p.as_str().map(format::clean))
+                    .collect();
+                if !ignored.is_empty() {
+                    let total = plan["ignored_total"].as_u64().unwrap_or(0) as usize;
+                    let more = match total.saturating_sub(ignored.len()) {
+                        0 => String::new(),
+                        n => format!(" and {n} more"),
+                    };
+                    eprintln!(
+                        "Files that Git ignores are deleted too: {}{more}",
+                        ignored.join(", ")
+                    );
+                }
                 let ok = confirm_or(
                     &format!("Clear {bytes}?"),
                     "refusing to clear without confirmation; pass --yes in scripts",

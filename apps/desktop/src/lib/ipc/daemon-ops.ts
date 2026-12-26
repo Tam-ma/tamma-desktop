@@ -170,7 +170,7 @@ export type DaemonOp =
       group_by?: ("run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week")[];
     }
   | { op: "usage_widget"; refresh?: boolean }
-    | { op: "quota_probe"; instance_id: string }
+    | { op: "quota_probe"; instance_id: string; person?: boolean }
   | { op: "limits_try_again"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
   // Wave 13D provider setup / official sign-in / streaming turns & BYOK account management.
@@ -245,6 +245,8 @@ export type DaemonOp =
   | { op: "project_remove"; project_id:string }
   | { op: "project_rename"; project_id:string; name:string }
   | { op: "project_git_status"; project_id: string }
+  | { op: "project_git_programs_get"; project_id: string }
+  | { op: "project_git_programs_answer"; project_id: string; fingerprint: string; use: boolean }
   | { op: "project_git_init"; project_id: string }
   | { op: "project_repos_list"; project_id: string }
   | { op: "project_repos_add"; project_id: string; path: string }

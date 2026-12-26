@@ -90,7 +90,7 @@
       await onRefreshDetection();
       if (detection?.authState === "authenticated") {
         terminalOpen = false;
-        void usage.checkAccount(instance.instanceId);
+        void usage.checkAccount(instance.instanceId, true);
       }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);

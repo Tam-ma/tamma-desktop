@@ -1111,9 +1111,13 @@ fn an_investigation_checks_git_settings_before_running_status_in_the_live_folder
         assert!(!workspace.is_dirty(&repo).unwrap());
         std::fs::remove_file(&marker).expect("the control git status should create the marker");
         h.workspace = Some(Arc::new(workspace));
-        git(&repo, &["config", setting, "cat"]);
 
         let (wf, investigation) = Investigation::open(&h, &Model::new());
+        // Set once the run has started: a start with a filter already there is refused.
+        let at = repo.clone();
+        investigation.on_begin.set(move || {
+            git(&at, &["config", setting, "cat"]);
+        });
         let started = wf
             .workflow_start(export_request(&repo), "local:test")
             .unwrap();

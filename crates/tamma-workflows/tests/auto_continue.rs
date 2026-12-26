@@ -690,3 +690,59 @@ fn actions_past_the_limit_are_refused_out_loud() {
     let turn = h.chat.calls().last().cloned().unwrap();
     assert!(turn.prompt.contains("limit for actions"), "{}", turn.prompt);
 }
+
+/// The project's own Git settings name programs only the person can allow: a run that stops
+/// there says so, on the run and to the Orchestrator, which doesn't start it again.
+#[test]
+fn a_run_stopped_for_the_projects_git_programs_says_why_and_waits_for_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    let code = tamma_git::error::REPOSITORY_PROGRAMS_CODE;
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(Some(code), tamma_git::error::REPOSITORY_PROGRAMS),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    let ended = &run["completion_check"]["checks"][0];
+    assert_eq!(ended["code"], code, "{ended}");
+    assert!(ended["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Settings → Projects"));
+    assert!(resumed_by(&h).is_empty());
+    let stopped = notes(&h, "run.stopped");
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert!(stopped[0].contains("Settings → Projects"), "{}", stopped[0]);
+    assert_eq!(failed_wakes(&h)[0]["must_ask"], true);
+}
+
+/// Named from the start, the question comes before any work: no run is made.
+#[test]
+fn a_start_is_refused_while_the_question_about_git_programs_is_open() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    let git = tamma_git::Git::system().unwrap();
+    let set = |args: &[&str]| git.cmd(&repo).args(args.to_vec()).run().unwrap();
+    set(&["config", "filter.own.clean", "cat"]);
+    for _ in 0..2 {
+        let refused = wf
+            .workflow_start(
+                json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-7",
+                    "project_id": "proj", "repo_path": repo, "title": "Add greeting",
+                    "test_command": ["cargo", "test"]}),
+                "local:test",
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused.stable_code(),
+            Some(tamma_git::error::REPOSITORY_PROGRAMS_CODE)
+        );
+        assert!(!refused.message.contains("filter.own"));
+    }
+    assert!(notes(&h, "run.stopped").is_empty());
+    set(&["config", "--unset", "filter.own.clean"]);
+    assert_eq!(start(&wf, &repo)["definition_id"], "adl.issue-to-pr");
+}

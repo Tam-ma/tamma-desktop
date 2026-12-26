@@ -1818,7 +1818,20 @@ pub struct TammaStdioTools;
 /// How long Tamma's `tamma_mcp_call` may take, as Tamma's MCP server bounds it
 /// (`tamma_mcp::MCP_CALL_TIMEOUT_MS`): the person's approval, starting the added server and
 /// the tool itself.
-pub const TAMMA_MCP_CALL_TIMEOUT: Duration = Duration::from_secs(16 * 60);
+pub const TAMMA_MCP_CALL_TIMEOUT: Duration = crate::mcp_config::TOOL_TIMEOUT;
+
+/// A turn's time limit: how long it may work ([`TurnExecutionContext::turn_time`]).
+#[derive(Debug, Clone, Copy)]
+struct TurnLimit {
+    started: std::time::Instant,
+    most: Duration,
+}
+
+impl TurnLimit {
+    fn left(self, exec: &TurnExecutionContext) -> Duration {
+        self.most.saturating_sub(exec.turn_time(self.started))
+    }
+}
 
 /// How long a direct API turn waits for one of Tamma's tools: `tamma_mcp_call` a little
 /// longer than the server's own bound (so the server's answer, a timeout included, arrives),
@@ -2052,10 +2065,13 @@ impl HttpApiDriver {
         validate_servers(&servers)?;
         let budget = req.max_turns.map(|n| u64::from(n.max(1)));
         let tools_allowed = req.allowed_tools.is_none() && budget.is_none_or(|b| b > 1);
-        // One absolute deadline across the entire turn (tool host setup, all HTTP rounds,
-        // error body reads, approvals, and tool executions). Rounds inside this window are
+        // One limit across the entire turn, a person's time to answer left out (tool host
+        // setup, all HTTP rounds, error body reads, approvals, and tool executions). Rounds inside this window are
         // unlimited when `max_turns` is `None`.
-        let loop_deadline = std::time::Instant::now() + self.limits.turn_timeout;
+        let limit = TurnLimit {
+            started: exec.now(),
+            most: self.limits.turn_timeout,
+        };
         let mut host = if tools_allowed {
             self.tools.open(ctx, &servers)?
         } else {
@@ -2132,7 +2148,7 @@ impl HttpApiDriver {
                 }
                 return Err(e);
             }
-            let remaining = loop_deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = limit.left(exec);
             if remaining.is_zero() {
                 let mut e =
                     ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain();
@@ -2311,7 +2327,7 @@ impl HttpApiDriver {
                     tool_activity,
                 ));
             }
-            if std::time::Instant::now() >= loop_deadline {
+            if limit.left(exec).is_zero() {
                 return Err(attach_partial(
                     ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
                     usage,
@@ -2350,7 +2366,7 @@ impl HttpApiDriver {
                         tool_activity,
                     ));
                 }
-                if std::time::Instant::now() >= loop_deadline {
+                if limit.left(exec).is_zero() {
                     return Err(attach_partial(
                         ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
                         usage,
@@ -2364,7 +2380,7 @@ impl HttpApiDriver {
                     ));
                 }
                 tool_activity = true;
-                let res = match run_tool(exec, tools.as_mut(), &catalog, call, loop_deadline) {
+                let res = match run_tool(exec, tools.as_mut(), &catalog, call, limit) {
                     Ok(r) => r,
                     Err(e) => {
                         return Err(attach_partial(
@@ -2411,13 +2427,13 @@ impl HttpApiDriver {
 /// Runs one tool the model asked for: the turn's approvals decide it as
 /// `mcp__tamma__<tool>` (as any harness would ask), then the `tamma` server runs it. Returns
 /// the text handed back to the model and whether it is an error, or a timeout error if
-/// `loop_deadline` is reached.
+/// `limit` is reached.
 fn run_tool(
     exec: &TurnExecutionContext,
     host: &mut dyn ToolHost,
     catalog: &[McpTool],
     call: &ToolCall,
-    loop_deadline: std::time::Instant,
+    limit: TurnLimit,
 ) -> Result<(String, bool), ProviderError> {
     if !catalog.iter().any(|t| t.name == call.name) {
         return Ok((format!("unknown tool `{}`", call.name), true));
@@ -2425,7 +2441,7 @@ fn run_tool(
     let Ok(arguments) = call_arguments(&call.arguments) else {
         return Ok(("the tool arguments are not a JSON object".to_owned(), true));
     };
-    let remaining = loop_deadline.saturating_duration_since(std::time::Instant::now());
+    let remaining = limit.left(exec);
     if remaining.is_zero() {
         return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
     }
@@ -2445,7 +2461,7 @@ fn run_tool(
     } else {
         exec.decide_within(&req, remaining)
     };
-    if std::time::Instant::now() >= loop_deadline {
+    if limit.left(exec).is_zero() {
         return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
     }
     if let crate::driver::ApprovalDecision::Deny { reason } = decision {
@@ -2460,12 +2476,12 @@ fn run_tool(
     // A cancelled or timed-out turn stops waiting on the call within a moment.
     let cancel = &exec.cancel;
     let (text, is_error) = match host.call_cancellable(&call.name, &arguments, &|| {
-        cancel.is_cancelled() || std::time::Instant::now() >= loop_deadline
+        cancel.is_cancelled() || limit.left(exec).is_zero()
     }) {
         Ok(r) => (r.text(), r.is_error),
         Err(e) => (e.to_string(), true),
     };
-    if std::time::Instant::now() >= loop_deadline {
+    if limit.left(exec).is_zero() {
         return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
     }
     let text = tamma_core::redact::truncate_to_budget(&text, MAX_TOOL_RESULT).into_owned();
@@ -2677,11 +2693,14 @@ mod tests {
     use super::*;
 
     /// `tamma_mcp_call` can wait for the person's approval: the driver waits a little longer
-    /// than Tamma's server does (16 minutes), every other tool the ordinary call limit.
+    /// than Tamma's server does, every other tool the ordinary call limit.
     #[test]
     fn tamma_mcp_call_waits_longer_than_the_servers_own_bound() {
         let limits = StdioLimits::default();
-        assert_eq!(TAMMA_MCP_CALL_TIMEOUT, Duration::from_millis(16 * 60_000));
+        assert_eq!(
+            TAMMA_MCP_CALL_TIMEOUT,
+            Duration::from_secs(24 * 24 * 60 * 60)
+        );
         let call = tamma_tool_timeout("tamma_mcp_call", &limits);
         assert!(
             call > TAMMA_MCP_CALL_TIMEOUT

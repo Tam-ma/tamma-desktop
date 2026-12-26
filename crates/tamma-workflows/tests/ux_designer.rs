@@ -1913,6 +1913,16 @@ fn lfs_pointers_export_ignore_and_submodules_are_handled() {
         .unwrap();
     }
 
+    // The person said to use the project's filter: the run's own worktree needs it.
+    let answers = tempfile::tempdir().unwrap();
+    tamma_git::program_answers::keep_in(answers.path().join("git-programs"));
+    let runner = tamma_git::Git::system().unwrap();
+    let asked = runner.programs_standing(&repo).unwrap();
+    let use_them = tamma_git::program_answers::Answer::Use;
+    runner
+        .answer_programs(&repo, &asked.fingerprint.unwrap(), use_them)
+        .unwrap();
+
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let run = status(&wf, run["workflow_id"].as_str().unwrap());

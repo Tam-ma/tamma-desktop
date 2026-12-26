@@ -264,6 +264,8 @@ cases! {
     ProjectRename "project_rename" => "project.rename", r#"{"project_id":"p1","name":"Updated name"}"#;
     ProjectRemove "project_remove" => "project.remove", r#"{"project_id":"p2"}"#;
     ProjectGitStatus "project_git_status" => "project.git_status", r#"{"project_id":"p"}"#;
+    ProjectGitProgramsGet "project_git_programs_get" => "project.git_programs.get", r#"{"project_id":"p"}"#;
+    ProjectGitProgramsAnswer "project_git_programs_answer" => "project.git_programs.answer", r#"{"project_id":"p","fingerprint":"f1","use":true}"#;
     ProjectGitInit "project_git_init" => "project.git_init", r#"{"project_id":"p"}"#;
     ProjectReposList "project_repos_list" => "project.repos.list", r#"{"project_id":"p"}"#;
     ProjectReposAdd "project_repos_add" => "project.repos.add", r#"{"project_id":"p","path":"/work/shop/web"}"#;

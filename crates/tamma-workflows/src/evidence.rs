@@ -572,22 +572,35 @@ impl Workflows {
     /// Driver ids in `self.driving` that may still be using `workflow_id`'s temp/scratch folder:
     /// the workflow, its asked-item reads, completion/outside-judge turns, and any child devrun.
     fn driver_ids_for_run(&self, workflow_id: &str) -> Vec<String> {
-        let mut ids = vec![
+        self.read(|c| Ok(Self::driver_ids(c, workflow_id)))
+            .unwrap_or_else(|_| Self::own_driver_ids(workflow_id))
+    }
+
+    fn own_driver_ids(workflow_id: &str) -> Vec<String> {
+        vec![
             workflow_id.to_owned(),
             crate::completion::review_ask_key(workflow_id),
             crate::completion::premerge_ask_key(workflow_id),
             crate::completion::completion_ask_key(workflow_id),
-        ];
-        if let Ok(children) = self.read(|c| {
+        ]
+    }
+
+    fn driver_ids(c: &Connection, workflow_id: &str) -> Vec<String> {
+        let mut ids = Self::own_driver_ids(workflow_id);
+        let children = || -> rusqlite::Result<Vec<String>> {
             let mut stmt = c.prepare("SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1")?;
-            let rows = stmt
-                .query_map([workflow_id], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        }) {
-            ids.extend(children);
-        }
+            let rows = stmt.query_map([workflow_id], |r| r.get::<_, String>(0))?;
+            rows.collect()
+        };
+        ids.extend(children().unwrap_or_default());
         ids
+    }
+
+    /// Whether something here still works for `workflow_id`, asked while holding `c`.
+    pub(crate) fn is_driving_run(&self, c: &Connection, workflow_id: &str) -> bool {
+        let watched = Self::driver_ids(c, workflow_id);
+        let driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
+        Self::active_driver_for_watched(&driving, &watched).is_some()
     }
 
     fn active_driver_for_watched(
@@ -658,17 +671,83 @@ impl Workflows {
         false
     }
 
-    /// Every run this database knows to be finished: workflows in a terminal status and
-    /// debugging or coding runs that are done. A run that isn't listed may still be running
-    /// (or isn't a workflow at all), so callers must treat it as active.
-    pub fn finished_run_ids(&self) -> std::collections::HashSet<String> {
-        self.read(|c| Ok(finished_ids(c))).unwrap_or_default()
+    /// The runs this database knows to have ended. A run that isn't listed may still be
+    /// running (or isn't a workflow at all), so callers must treat it as active.
+    pub fn ended_runs(&self) -> EndedRuns {
+        self.read(|c| Ok(self.ended_in(c))).unwrap_or_default()
+    }
+
+    /// The ended runs in `c` (see [`Self::ended_runs`]); empty when they can't be read, so
+    /// nothing a run owns is treated as over.
+    pub(crate) fn ended_in(&self, c: &Connection) -> EndedRuns {
+        let open_coding_runs = || -> rusqlite::Result<std::collections::HashSet<String>> {
+            let mut stmt = c.prepare(
+                "SELECT run_id FROM dev_runs WHERE phase <> 'done'
+                 UNION SELECT work_workflow_id FROM dev_runs
+                    WHERE phase <> 'done' AND work_workflow_id IS NOT NULL",
+            )?;
+            let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            ids.collect()
+        };
+        let in_use = || -> rusqlite::Result<Vec<String>> {
+            let mut stmt = c.prepare(
+                "SELECT d.worktree FROM dev_run_data d JOIN dev_runs r USING (run_id)
+                 WHERE r.phase <> 'done' AND d.worktree IS NOT NULL",
+            )?;
+            let paths = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            paths.collect()
+        };
+        let can_go_on = || -> rusqlite::Result<Vec<String>> {
+            let mut stmt = c.prepare(&format!(
+                "SELECT workflow_id FROM workflows WHERE NOT ({OVER})"
+            ))?;
+            let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            ids.collect()
+        };
+        let ended = ended_ids(c);
+        let mut runs = EndedRuns {
+            ended,
+            ..Default::default()
+        };
+        let (Ok(open), Ok(in_use), Ok(can_go_on)) = (open_coding_runs(), in_use(), can_go_on())
+        else {
+            return runs;
+        };
+        let mut ids: std::collections::HashSet<String> =
+            runs.ended.difference(&open).cloned().collect();
+        // An unfinished coding run can work in the working copy of a run that is over.
+        if let (false, Some(ws)) = (in_use.is_empty(), self.cfg.ports.workspace.as_ref()) {
+            let Ok(copies) = ws.list(None) else {
+                return runs;
+            };
+            for rec in copies {
+                if in_use.iter().any(|p| Path::new(p) == rec.worktree_path) {
+                    ids.remove(&rec.workflow_id);
+                }
+            }
+        }
+        if !self.nothing_driving() {
+            ids.retain(|id| !self.is_driving_run(c, id));
+        }
+        runs.can_go_on = can_go_on
+            .into_iter()
+            .filter(|id| ids.contains(id))
+            .collect();
+        runs.at_rest = ids;
+        runs
+    }
+
+    fn nothing_driving(&self) -> bool {
+        self.driving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     /// Reconciles leftover private temp folders on startup: removes `<workflows_dir>/runs/<id>/tmp`
     /// and managed worktree scratch folders for any run already in a terminal database state.
     pub(crate) fn reconcile_terminal_temp_dirs(&self) {
-        let terminal = self.finished_run_ids();
+        let terminal = self.read(|c| Ok(ended_ids(c))).unwrap_or_default();
         if terminal.is_empty() {
             return;
         }
@@ -734,9 +813,29 @@ impl Workflows {
     }
 }
 
-/// The finished runs in `c` (see [`Workflows::finished_run_ids`]); empty when they can't be
-/// read, so nothing a run owns is treated as finished.
-pub(crate) fn finished_ids(c: &Connection) -> std::collections::HashSet<String> {
+/// The runs that ended, by what may still happen to them (see [`Workflows::ended_runs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndedRuns {
+    /// Every run in a terminal status, and coding runs that are done: their temporary files,
+    /// logs and caches can go.
+    pub ended: std::collections::HashSet<String>,
+    /// Those nothing works for right now, a coding run they started included: only their
+    /// working copies can go, and only what is unsaved keeps one.
+    pub at_rest: std::collections::HashSet<String>,
+    /// Those of `at_rest` that didn't finish: they failed, or their last check left them open.
+    /// They can go on, so only the person clears their working copies.
+    pub can_go_on: std::collections::HashSet<String>,
+}
+
+/// A stored workflow is over and can't go on from where it is: not one that failed (it can be
+/// resumed), and not one its last check left open or ready for the person to merge.
+pub(crate) const OVER: &str =
+    "status IN ('completed', 'cancelled', 'rejected', 'dry_run_completed')
+     AND COALESCE(json_extract(outputs, '$.completion_check.verdict'), '')
+         NOT IN ('not_finished', 'ready_to_merge')";
+
+/// The runs in `c` that ended, also those that can go on ([`EndedRuns::ended`]).
+fn ended_ids(c: &Connection) -> std::collections::HashSet<String> {
     let read = || -> rusqlite::Result<std::collections::HashSet<String>> {
         let mut ids = std::collections::HashSet::new();
         let mut stmt = c.prepare(

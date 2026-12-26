@@ -47,6 +47,8 @@ fn guard_words(reason: AskReason) -> &'static str {
         | AskReason::UnknownTool
         | AskReason::AlwaysAsks
         | AskReason::ActionMissing
+        | AskReason::ContainerUnread
+        | AskReason::ContainerHost
         | AskReason::ProtectedDependency
         | AskReason::ExtraPermissions
         | AskReason::CheckChanged

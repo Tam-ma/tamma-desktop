@@ -234,6 +234,12 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // `git.init` from Desktop is the person's own click ("Make this a Git repo"), never an
         // agent's: Tamma asks for one through `project_create` with `git`, which the dial gates.
         "project.git_init" => Some("make a project's folder a Git repository"),
+        // Which programs a project's own Git settings may start: only the person in Tamma
+        // Desktop, at every level. Reading them is theirs too: the text is the project's own.
+        "project.git_programs.get" => Some("read the programs a project's git settings name"),
+        "project.git_programs.answer" => {
+            Some("say whether a project's git settings may start programs")
+        }
         // The check that keeps secret files out of the person's own commits: only the person
         // turns it off, never an agent (it would take the guard off its own commits).
         "secret_hook.set" | "project.secret_hook.set" => {
@@ -344,6 +350,14 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.sandbox.local_server.set" => Some("turn local servers on or off"),
         // A person's check of an out-of-usage account: it may send one small real request.
         "provider.limits.try_again" => Some("check whether an account is available again"),
+        // The person's own check of an account: it lifts what set the account aside.
+        "provider.quota.probe"
+            if raw
+                .and_then(|v| v.get("person"))
+                .is_some_and(|v| !v.is_null() && v != &json!(false)) =>
+        {
+            Some("give a set-aside account work again")
+        }
         // A benchmark run's Jev act thresholds and context mode: never from an agent. (With a
         // turn pick as well, the pick's Desktop-only rule below applies.)
         "orc.chat"
@@ -385,6 +399,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
 pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
     match method {
         "governance.dial.request" => Some("request automation level changes"),
+        // Agents and the Orchestrator remove one only through their governed tool.
+        "worktree.remove" => Some("remove a working copy"),
         "pty.lease.handoff" => Some("claim or release a workflow terminal handoff lease"),
         "brain.auth.set_session" => Some("store a Tamma AI sign-in"),
         // Signing in spends the sign-in service's refresh token in the keychain; signing out
@@ -1233,6 +1249,12 @@ mod tests {
                 "{method} must require a Desktop capability session"
             );
         }
+        let probe = |person: Value| {
+            let raw = json!({"instance_id": "a", "person": person});
+            required_action("provider.quota.probe", Some(&raw)).is_some()
+        };
+        assert!(probe(json!(true)) && probe(json!("true")));
+        assert!(!probe(json!(false)) && !probe(Value::Null));
         for key in GOVERNANCE_CONFIG_KEYS {
             assert!(
                 required_action(
@@ -1268,6 +1290,8 @@ mod tests {
         );
         assert_eq!(required_action("project.jev_reasoning.get", None), None);
         assert!(required_action("project.git_init", None).is_some());
+        assert!(required_action("project.git_programs.get", None).is_some());
+        assert!(required_action("project.git_programs.answer", None).is_some());
         assert_eq!(required_action("project.git_status", None), None);
 
         assert!(required_action(
@@ -1885,12 +1909,14 @@ while True:
         let start = json!({"definition_id": "adl.issue-to-pr", "test_command": ["sh", "-c", "x"]});
         let schedule = json!({"definition_id": "adl.triage", "cron": "0 9 * * *"});
         let status = json!({"project_id": "p1"});
+        let copy = json!({"worktree_id": "wt-1", "force": true});
         // A person's own client (`tamma run`, `tamma schedule`, Desktop's Overview) needs no
         // Desktop session.
         for (method, raw) in [
             ("workflow.start", &start),
             ("schedule.create", &schedule),
             ("workflow.status_answer", &status),
+            ("worktree.remove", &copy),
         ] {
             assert!(enforce_if_required(&state, &peer, method, Some(raw))
                 .await
@@ -1907,6 +1933,7 @@ while True:
                 ("workflow.start", &start),
                 ("schedule.create", &schedule),
                 ("workflow.status_answer", &status),
+                ("worktree.remove", &copy),
             ] {
                 let err = enforce_if_required(&state, &agent, method, Some(raw))
                     .await

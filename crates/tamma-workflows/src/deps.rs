@@ -176,13 +176,7 @@ impl Workflows {
         let Some(ws) = &self.cfg.ports.workspace else {
             return Ok(DepsGate::Proceed);
         };
-        let git_err = |e: tamma_git::GitError| {
-            WorkflowError::coded(
-                tamma_core::ErrorCode::Conflict,
-                "IMPLEMENT.DEPS.FAILED",
-                e.to_string(),
-            )
-        };
+        let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.DEPS.FAILED", e);
 
         // 1. Always re-check lockfile, manifest, and config hashes at the start of each step.
         let _ = ws.recheck_deps(worktree_id).map_err(git_err)?;
@@ -378,13 +372,7 @@ impl Workflows {
         let Some(ws) = &self.cfg.ports.workspace else {
             return Ok(());
         };
-        let git_err = |e: tamma_git::GitError| {
-            WorkflowError::coded(
-                tamma_core::ErrorCode::Conflict,
-                "IMPLEMENT.DEPS.FAILED",
-                e.to_string(),
-            )
-        };
+        let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.DEPS.FAILED", e);
         let _ = ws.recheck_deps(worktree_id).map_err(git_err)?;
         let rec = ws.get(worktree_id).map_err(git_err)?;
         let Some(deps) = &rec.deps else {
@@ -468,13 +456,7 @@ impl Workflows {
         let Some(ws) = &self.cfg.ports.workspace else {
             return Ok(());
         };
-        let git_err = |e: tamma_git::GitError| {
-            WorkflowError::coded(
-                tamma_core::ErrorCode::Conflict,
-                "IMPLEMENT.DEPS.FAILED",
-                e.to_string(),
-            )
-        };
+        let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.DEPS.FAILED", e);
         let _ = ws.recheck_deps(worktree_id).map_err(git_err)?;
         let rec = ws.get(worktree_id).map_err(git_err)?;
         let Some(mut deps) = rec.deps else {

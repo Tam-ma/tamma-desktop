@@ -111,6 +111,7 @@ struct Script {
     login: Option<LoginScript>,
     models: Option<Result<Vec<String>, ProviderError>>,
     probe_runs_model: bool,
+    installed_tool: Option<String>,
     auth: Option<AuthStatus>,
     mcp_seen: Vec<Vec<String>>,
     /// The working folder each turn ran in, in order.
@@ -212,6 +213,7 @@ impl ScriptedAccount {
                 login: None,
                 models: None,
                 probe_runs_model: false,
+                installed_tool: None,
                 auth: None,
                 mcp_seen: Vec::new(),
                 cwd_seen: Vec::new(),
@@ -283,6 +285,11 @@ impl ScriptedAccount {
     /// Makes the usage probe count as starting the model (as Claude Code's does).
     pub fn set_probe_runs_model(&self, runs_model: bool) {
         self.lock().probe_runs_model = runs_model;
+    }
+
+    /// Which program the account runs from now on.
+    pub fn set_installed_tool(&self, tool: &str) {
+        self.lock().installed_tool = Some(tool.to_owned());
     }
 
     pub fn set_capabilities(&self, caps: Capabilities) {
@@ -604,6 +611,10 @@ impl ProviderDriver for ScriptedDriver {
             exec.sink.on_event(TurnEvent::TurnFailed(e.clone()));
         }
         result
+    }
+
+    fn installed_tool(&self, _ctx: &DriverContext) -> Option<String> {
+        self.account.lock().installed_tool.clone()
     }
 
     fn probe_runs_model(&self) -> bool {

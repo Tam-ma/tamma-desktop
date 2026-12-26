@@ -24,6 +24,12 @@ pub const ACCOUNT_MODELS_REFRESHED: &str = "PROVIDER.ACCOUNT.MODELS_REFRESHED";
 /// An account's harness started or stopped hiding Tamma's own MCP tools from the model
 /// (`accountId`, `hidden`, `reason`).
 pub const ACCOUNT_TOOLS_HIDDEN: &str = "PROVIDER.ACCOUNT.TOOLS_HIDDEN";
+/// The person's or the project's settings for an account's tool have hooks, which do not run in
+/// Tamma (`accountId`). Once per account.
+pub const ACCOUNT_HOOKS_OFF: &str = "PROVIDER.ACCOUNT.HOOKS_OFF";
+/// Files the project's instructions lead to were left out of an account's turn (`accountId`,
+/// `files`: as the project names them, `more`: how many are not listed). Once per set of files.
+pub const ACCOUNT_FILES_LEFT_OUT: &str = "PROVIDER.ACCOUNT.FILES_LEFT_OUT";
 pub const CREDENTIAL_REPLACED: &str = "PROVIDER.CREDENTIAL.REPLACED";
 pub const QUOTA_UPDATED: &str = "PROVIDER.QUOTA.UPDATED";
 pub const QUOTA_EXHAUSTED: &str = "PROVIDER.QUOTA.EXHAUSTED";

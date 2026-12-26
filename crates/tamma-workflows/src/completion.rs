@@ -98,6 +98,9 @@ pub(crate) struct Check {
     /// measuring the work (a test command failed, a reply could not be read).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open: Vec<String>,
+    /// Why, for a failure Tamma Desktop explains itself and links to where it is answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl Check {
@@ -107,6 +110,7 @@ impl Check {
             ok: result.is_ok(),
             reason: result.err().map(|r| tamma_core::redact::sanitize(&r, 512)),
             open: Vec::new(),
+            code: None,
         }
     }
 
@@ -7938,6 +7942,17 @@ pub(crate) fn commit_decision(
 /// Records an interrupted (cancelled / failed / rejected) completion check through the shared
 /// decision module so interrupted runs never show `all_done`.
 pub(crate) fn interrupted(c: &Connection, wf: &WorkflowRow, state: &str, now: &str) -> Result<()> {
+    // The failure is recorded just before, in the same transaction.
+    let stopped: Option<String> = c
+        .query_row(
+            "SELECT json_extract(escalation, '$.code') FROM workflows WHERE workflow_id = ?1",
+            [&wf.workflow_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let programs =
+        state == "failed" && stopped.as_deref() == Some(tamma_git::error::REPOSITORY_PROGRAMS_CODE);
     let checks: Vec<Check> = [
         DoneGate::EndState,
         DoneGate::Tasks,
@@ -7949,6 +7964,12 @@ pub(crate) fn interrupted(c: &Connection, wf: &WorkflowRow, state: &str, now: &s
     ]
     .into_iter()
     .map(|id| {
+        if programs && id == DoneGate::EndState {
+            let why = tamma_git::error::REPOSITORY_PROGRAMS;
+            let mut check = Check::new(id, Err(format!("Tamma stopped: {why}.")));
+            check.code = stopped.clone();
+            return check;
+        }
         Check::new(
             id,
             Err(if id == DoneGate::EndState {
