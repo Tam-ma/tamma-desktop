@@ -278,11 +278,11 @@ mod tests {
             "\
     1     0 /sbin/launchd
   100     1 /bin/zsh
-  200   100 /Users/dev/.cargo/bin/cargo
-  300   200 /Users/dev/My Projects/target/debug/deps/process-0123456789abcdef
+  200   100 /work/dev/.cargo/bin/cargo
+  300   200 /work/dev/My Projects/target/debug/deps/process-0123456789abcdef
   400   300 /bin/sh
-  500   400 /Users/dev/My Projects/target/debug/tammad
-  600   200 /Users/dev/My Projects/target/debug/tammad
+  500   400 /work/dev/My Projects/target/debug/tammad
+  600   200 /work/dev/My Projects/target/debug/tammad
 ",
         );
         // Direct child of a test binary and grandchild behind /bin/sh both match.
