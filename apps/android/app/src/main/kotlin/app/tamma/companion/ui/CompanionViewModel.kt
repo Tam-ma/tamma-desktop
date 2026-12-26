@@ -316,6 +316,17 @@ class CompanionViewModel(app: Application) : AndroidViewModel(app) {
         val d = inbox.cards.firstOrNull { it.id == decisionId } ?: return
         if (!d.pending) return
         if (d.alwaysEscalateClass != null && d.id !in inbox.acknowledged) return
+        if (d.computerOnlyKind != null && response is DecisionResponse.Approve) {
+            inbox.applyReceipt(
+                decisionId,
+                CommandReceipt.Rejected(
+                    gateway.newCommandId(),
+                    "Approve this in Tamma Desktop on the computer where the work runs. From your phone you can decline, stop the run, or ask for a change.",
+                ),
+            )
+            bump()
+            return
+        }
         val commandId = gateway.newCommandId()
         val payload = buildMap {
             put("decisionId", d.id)

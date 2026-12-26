@@ -312,6 +312,14 @@ fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = 
                 }
                 if (pendingDecision != null) {
                     val actionable = pendingDecision.blockReason == null && vm.route.online
+                    val computerOnly = pendingDecision.card.computerOnlyKind
+                    if (computerOnly != null) {
+                        Text(
+                            "${computerOnly.label} · ${stringResource(R.string.action_approve_on_computer)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(
                             onClick = { requestChangesDialogOpen = true },
@@ -321,13 +329,24 @@ fun DiffReader(vm: CompanionViewModel, cursor: DiffCursor, modifier: Modifier = 
                         ) {
                             Text(stringResource(R.string.diff_request_changes))
                         }
-                        Button(
-                            onClick = { vm.respond(pendingDecision.card.id, DecisionResponse.Approve) },
-                            enabled = actionable,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(24.dp),
-                        ) {
-                            Text(stringResource(R.string.action_approve))
+                        if (computerOnly != null) {
+                            OutlinedButton(
+                                onClick = { vm.respond(pendingDecision.card.id, DecisionResponse.Reject(null)) },
+                                enabled = actionable,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(24.dp),
+                            ) {
+                                Text(stringResource(R.string.action_decline_or_stop))
+                            }
+                        } else {
+                            Button(
+                                onClick = { vm.respond(pendingDecision.card.id, DecisionResponse.Approve) },
+                                enabled = actionable,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(24.dp),
+                            ) {
+                                Text(stringResource(R.string.action_approve))
+                            }
                         }
                     }
                 }

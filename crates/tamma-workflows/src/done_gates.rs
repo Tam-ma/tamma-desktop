@@ -1685,7 +1685,7 @@ pub(crate) const APPROVAL_COMPUTER_ONLY: &str = "APPROVAL.COMPUTER_ONLY";
 /// True when `principal` identifies a paired remote device (phone or remote companion)
 /// rather than a local Tamma Desktop session on this computer.
 pub(crate) fn is_paired_device_principal(principal: &str) -> bool {
-    principal.trim().starts_with("device:")
+    tamma_core::origin::remote_device(principal.trim()).is_some()
 }
 
 /// Strict fail-closed allowlist of human principal forms permitted to confirm or override a
@@ -5894,6 +5894,103 @@ mod tests {
         assert!(override_for(&active, "tests_kept").is_none());
         assert!(override_for(&active, "test_count").is_none());
         assert!(override_for(&active, "acceptance").is_none());
+    }
+
+    #[test]
+    fn paired_device_revision_note_cannot_confirm_changed_commands_in_answers_or_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("workflows.sqlite");
+        let conn = crate::db::open(&db_path, "2026-12-26T00:00:00Z").unwrap();
+        let wf_id = "wf-confirm-guard";
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                graph, accepted, outputs, created_at, updated_at)
+             VALUES (?1, 'coding', 1, 'iss-1', 'proj-1', ?1, 'escalated', 0, 1, 0, '{}',
+                '[]', '[]',
+                '{\"completion_check\":{\"verdict\":\"not_done\"},\"completion_test_cache\":{\"head\":\"abc\"}}',
+                '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
+            [wf_id],
+        )
+        .unwrap();
+        let request = json!({
+            "kind": NOT_DONE,
+            "revision": "rev-1",
+            "failed_checks": ["acceptance"],
+            "needs_confirmation": ["sha256:cmd-1"],
+            "no_plan": true,
+        });
+        let resp = json!({
+            "decision": "request_revision",
+            "feedback": "I confirm the commands",
+        });
+        conn.execute(
+            "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                consumed_by, response)
+             VALUES ('bm-phone', ?1, 1, 'user_escalation', ?2, 'rev-1', 1, ?3, 'done-gate/v1',
+                '2026-12-26T00:00:00Z', '2026-12-26T00:01:00Z', 'device:phone-1', ?4)",
+            rusqlite::params![wf_id, NOT_DONE, request.to_string(), resp.to_string()],
+        )
+        .unwrap();
+
+        // 1. Guard in `answers()`: a paired phone's "confirm" note must NOT confirm commands.
+        let wf = crate::engine::load_workflow(&conn, wf_id).unwrap();
+        let phone_answers = answers(&conn, &wf).unwrap();
+        assert!(
+            phone_answers.confirmed.is_empty(),
+            "paired device note must not confirm changed commands: {:?}",
+            phone_answers.confirmed
+        );
+
+        // 2. Guard in `resume()`: with a paired device principal and non-test gate, `confirms`
+        // stays false so `completion_test_cache` is preserved (it is only cleared when
+        // `confirms == true`).
+        let bm = crate::tasks::get_bookmark(&conn, "bm-phone")
+            .unwrap()
+            .unwrap();
+        resume(
+            &conn,
+            &wf,
+            &bm,
+            "device:phone-1",
+            Some("I confirm the commands"),
+            false,
+            "2026-12-26T00:01:00Z",
+        )
+        .unwrap();
+        let after_phone = crate::engine::load_workflow(&conn, wf_id).unwrap();
+        assert!(
+            after_phone.outputs.get("completion_test_cache").is_some(),
+            "paired device note must not trigger command-confirmation cache invalidation"
+        );
+
+        // 3. Contrast with local computer principal: both `answers()` and `resume()` honor it.
+        conn.execute(
+            "UPDATE bookmarks SET consumed_by = 'local-uid:501' WHERE bookmark_id = 'bm-phone'",
+            [],
+        )
+        .unwrap();
+        let local_answers = answers(&conn, &after_phone).unwrap();
+        assert_eq!(
+            local_answers.confirmed,
+            vec![("rev-1".to_owned(), "sha256:cmd-1".to_owned())]
+        );
+        resume(
+            &conn,
+            &after_phone,
+            &bm,
+            "local-uid:501",
+            Some("I confirm the commands"),
+            false,
+            "2026-12-26T00:02:00Z",
+        )
+        .unwrap();
+        let after_local = crate::engine::load_workflow(&conn, wf_id).unwrap();
+        assert!(
+            after_local.outputs.get("completion_test_cache").is_none(),
+            "local computer confirmation must clear completion_test_cache"
+        );
     }
 
     #[test]
