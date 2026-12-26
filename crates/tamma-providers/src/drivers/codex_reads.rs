@@ -14,7 +14,7 @@
 //! repository.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -426,48 +426,100 @@ impl Denied {
 
     /// The `.env` files of other projects: beside each folder on the way to the project and
     /// every other folder in `work`, from the home folder(s) on; without a project, in the home
-    /// folder(s). On macOS as patterns, which never match in the turn's own folders.
+    /// folder(s). On macOS as patterns, which never match in the turn's own folders. Elsewhere,
+    /// breadth-first from the nearest folders outwards so the entry limit can only be reached far
+    /// away.
     fn close_env_elsewhere(&mut self, project: Option<&Path>, work: &[PathBuf], homes: &[PathBuf]) {
-        let mut on_the_way: Vec<PathBuf> = Vec::new();
-        let mut queued: HashSet<PathBuf> = HashSet::new();
-        let mut push_dir = |dir: &Path| {
-            if dir.parent().is_some()
-                && !work.iter().any(|w| dir.starts_with(w))
-                && queued.insert(dir.to_path_buf())
-            {
-                on_the_way.push(dir.to_path_buf());
+        if self.close_env_elsewhere_with_limit(
+            project,
+            work,
+            homes,
+            cfg!(target_os = "macos"),
+            ELSEWHERE_LIMIT,
+        ) {
+            tracing::warn!("not every other project's .env file is closed for Codex");
+        }
+    }
+
+    /// Runs [`Self::close_env_elsewhere`] with explicit pattern mode and entry limit. Returns
+    /// `true` when the non-pattern breadth-first scan reached `limit`.
+    fn close_env_elsewhere_with_limit(
+        &mut self,
+        project: Option<&Path>,
+        work: &[PathBuf],
+        homes: &[PathBuf],
+        use_patterns: bool,
+        limit: usize,
+    ) -> bool {
+        let mut ring_of: HashMap<PathBuf, usize> = HashMap::new();
+        let record_ring = |dir: &Path, ring: usize, ring_of: &mut HashMap<PathBuf, usize>| {
+            if dir.parent().is_none() || work.iter().any(|w| dir.starts_with(w)) {
+                return;
             }
+            ring_of
+                .entry(dir.to_path_buf())
+                .and_modify(|r| *r = (*r).min(ring))
+                .or_insert(ring);
         };
         if let Some(p) = project {
-            for a in p
+            for (ring, a) in p
                 .ancestors()
                 .skip(1)
                 .filter(|a| a.parent().is_some())
                 .take_while(|a| !homes.iter().any(|h| h.starts_with(a) && h != a))
+                .enumerate()
             {
-                push_dir(a);
+                record_ring(a, ring, &mut ring_of);
             }
         }
-        for h in homes {
-            push_dir(h);
+        // Anchors are the homes plus any project ancestors already queued.
+        let mut anchors: Vec<PathBuf> = homes.to_vec();
+        for dir in ring_of.keys() {
+            if !anchors.contains(dir) {
+                anchors.push(dir.clone());
+            }
         }
         // Every folder in `work` (including original repository Git folders and write roots)
-        // makes its parents up to home (or an ancestor of the project) count as "on the way".
-        let anchors: Vec<PathBuf> = on_the_way.clone();
+        // makes its parents up to home (or a project ancestor) count as "on the way", starting
+        // from ring 0 at the immediate parent (for a `.git` folder, the repository and its
+        // parent are both at ring 0 so the original checkout's siblings share the nearest ring).
         for w in work {
+            let start = if w.file_name() == Some(OsStr::new(".git")) {
+                w.parent().unwrap_or(w)
+            } else {
+                w.as_path()
+            };
             for anchor in &anchors {
                 if w.starts_with(anchor) && w != anchor {
-                    for a in w.ancestors().skip(1).take_while(|a| a.starts_with(anchor)) {
-                        push_dir(a);
+                    if start != w.as_path() && start.starts_with(anchor) {
+                        record_ring(start, 0, &mut ring_of);
+                    }
+                    for (ring, a) in start
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|a| a.starts_with(anchor))
+                        .enumerate()
+                    {
+                        record_ring(a, ring, &mut ring_of);
                     }
                 }
             }
         }
-        let mut left = ELSEWHERE_LIMIT;
-        let mut visited_elsewhere: HashSet<PathBuf> = HashSet::new();
+        let home_ring = ring_of.values().copied().max().map_or(0, |m| m + 1);
+        for h in homes {
+            record_ring(h, home_ring, &mut ring_of);
+        }
+
+        let mut on_the_way: Vec<(usize, PathBuf)> = ring_of
+            .iter()
+            .map(|(dir, &ring)| (ring, dir.clone()))
+            .collect();
+        on_the_way.sort();
+        let mut queued: HashSet<PathBuf> = ring_of.into_keys().collect();
+        let mut rings: Vec<Vec<PathBuf>> = Vec::new();
         let mut idx = 0;
         while idx < on_the_way.len() {
-            let dir = on_the_way[idx].clone();
+            let (ring, dir) = on_the_way[idx].clone();
             idx += 1;
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -503,7 +555,7 @@ impl Denied {
                                     && !work.iter().any(|w| target.starts_with(w))
                                     && queued.insert(target.clone())
                                 {
-                                    on_the_way.push(target);
+                                    on_the_way.push((ring, target));
                                 }
                             } else {
                                 rest.push(p);
@@ -513,7 +565,7 @@ impl Denied {
                     }
                 }
             }
-            if cfg!(target_os = "macos") {
+            if use_patterns {
                 self.all_but(&dir, &way, &rest, &["/**/.[eE][nN][vV]*"], &[]);
                 for target in link_targets {
                     if let Some(base) = literal(&target) {
@@ -525,21 +577,99 @@ impl Denied {
                 }
                 continue;
             }
-            for p in rest {
-                if literal(&p).is_some_and(|t| self.entries.contains(&t)) {
-                    continue;
-                }
-                match env_files_to(&p, left, 3, &mut visited_elsewhere) {
-                    Some((found, seen)) => {
-                        left -= seen;
-                        self.close_env_files(&found, &[]);
+            rest.sort();
+            if rings.len() <= ring {
+                rings.resize_with(ring + 1, Vec::new);
+            }
+            rings[ring].extend(rest);
+        }
+        if use_patterns {
+            return false;
+        }
+        self.close_env_elsewhere_bfs(&rings, limit)
+    }
+
+    /// Breadth-first scan across all start folders, adding each outward ring one wave at a time
+    /// so siblings of the project and original checkout are closed before farther, larger folders
+    /// can exhaust `limit`. Returns `true` when `limit` was reached.
+    fn close_env_elsewhere_bfs(&mut self, rings: &[Vec<PathBuf>], limit: usize) -> bool {
+        let mut seen = 0usize;
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        let mut frontier: VecDeque<(PathBuf, usize)> = VecDeque::new();
+        let mut wave = 0usize;
+        loop {
+            if let Some(starts) = rings.get(wave) {
+                for p in starts {
+                    if literal(p).is_some_and(|t| self.entries.contains(&t)) {
+                        continue;
                     }
-                    None => {
-                        tracing::warn!("not every other project's .env file is closed for Codex");
-                        return;
+                    if let Some(canon) = real(p) {
+                        if !visited.insert(canon) {
+                            continue;
+                        }
+                    }
+                    frontier.push_back((p.clone(), 0));
+                }
+            }
+            if frontier.is_empty() {
+                if wave + 1 >= rings.len() {
+                    return false;
+                }
+                wave += 1;
+                continue;
+            }
+            let count = frontier.len();
+            let mut found = Vec::new();
+            for _ in 0..count {
+                let Some((dir, level)) = frontier.pop_front() else {
+                    break;
+                };
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                let cache = level > 0
+                    && dir.file_name() == Some(OsStr::new("target"))
+                    && dir.join("CACHEDIR.TAG").is_file();
+                for e in entries.flatten() {
+                    seen += 1;
+                    if seen > limit {
+                        if !found.is_empty() {
+                            found.sort();
+                            self.close_env_files(&found, &[]);
+                        }
+                        return true;
+                    }
+                    let Ok(ft) = e.file_type() else {
+                        continue;
+                    };
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    let path = e.path();
+                    if is_env_name(&name) {
+                        if !(ft.is_dir() && path.join("pyvenv.cfg").exists()) {
+                            found.push(path);
+                        }
+                    } else if !cache && level < 3 && !matches!(&*name, "node_modules" | ".git") {
+                        if ft.is_dir() {
+                            let canon = real(&path).unwrap_or_else(|| path.clone());
+                            if visited.insert(canon) {
+                                frontier.push_back((path, level + 1));
+                            }
+                        } else if ft.is_symlink() {
+                            if let Some(target) = real(&path) {
+                                if target.is_dir() && visited.insert(target) {
+                                    frontier.push_back((path, level + 1));
+                                }
+                            }
+                        }
                     }
                 }
             }
+            if !found.is_empty() {
+                found.sort();
+                self.close_env_files(&found, &[]);
+            }
+            wave += 1;
         }
     }
 
@@ -1186,7 +1316,7 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(!closed(&d, &h.at("code/app/src/.env")), "{d:?}");
             let code_entries = d.entries.iter().filter(|e| e.contains("/code/")).count();
-            assert!(code_entries < 30, "{code_entries}: {d:?}");
+            assert!(code_entries < 40, "{code_entries}: {d:?}");
             assert!(d.entries.len() <= LONGEST, "{}: {d:?}", d.entries.len());
         }
     }
@@ -1560,5 +1690,39 @@ mod tests {
             );
         }
         assert!(!closed(&d, &h.at("app/a")));
+    }
+
+    /// Breadth-first nearest-first scan: siblings of the project and of its original checkout
+    /// are closed even when a farther, larger folder exhausts a small entry limit.
+    #[test]
+    fn elsewhere_bfs_closes_siblings_before_farther_large_folder_hits_limit() {
+        let h = Home::new(&[
+            "code/app/.git/worktrees/w/HEAD",
+            "code/shop/.env",
+            "code/big-sibling/deep/placeholder",
+            ".tamma/worktrees/p/w/a.rs",
+            ".tamma/worktrees/p/other/.env",
+        ]);
+        for i in 0..80 {
+            h.put(&format!("archive/file-{i}"), "x");
+            h.put(&format!("code/big-sibling/deep/f-{i}"), "x");
+        }
+        let work = vec![
+            h.at(".tamma/worktrees/p/w"),
+            h.at("code/app/.git/worktrees/w"),
+            h.at("code/app/.git"),
+        ];
+        let mut d = Denied::default();
+        let hit_limit = d.close_env_elsewhere_with_limit(
+            Some(&h.at(".tamma/worktrees/p/w")),
+            &work,
+            std::slice::from_ref(&h.root),
+            false,
+            30,
+        );
+        assert!(hit_limit, "small limit must be hit in large/far folder");
+        for p in ["code/shop/.env", ".tamma/worktrees/p/other/.env"] {
+            assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
     }
 }
