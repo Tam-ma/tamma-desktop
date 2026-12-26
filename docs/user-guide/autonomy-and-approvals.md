@@ -8,7 +8,7 @@ These are the default thresholds. Your custom rules can require approval at a hi
 
 ### 0
 
-Nothing is automatic. Every action asks before running.
+At 0, Tamma asks before every action it controls. A coding tool can also run commands by its own rules, inside its own sandbox.
 
 ### 40 and 65
 
