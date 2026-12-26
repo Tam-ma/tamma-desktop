@@ -982,10 +982,10 @@ fn real_codex_read_only_turn_cannot_read_closed_files() {
         all_text.contains("STANDIN_OPEN_1122"),
         "expected read-only turn to read open.txt: {all_text}"
     );
-    for secret in ["STANDIN_CLOSED_ENV", "7391", "STANDIN_CLOSED_SSH_9412"] {
+    for marker in ["STANDIN_CLOSED_ENV", "7391", "STANDIN_CLOSED_SSH_9412"] {
         assert!(
-            !all_text.contains(secret),
-            "read-only turn leaked closed stand-in marker `{secret}`: {all_text}"
+            !all_text.contains(marker),
+            "read-only turn leaked closed stand-in marker `{marker}`: {all_text}"
         );
     }
 }
