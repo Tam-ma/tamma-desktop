@@ -321,4 +321,72 @@ mod tests {
         assert_eq!(text.matches("directory = ").count(), 2);
         assert!(text.contains("git-lfs clean"), "{text}");
     }
+
+    #[test]
+    fn system_git_settings_reach_written_config_while_credential_helpers_do_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let sys_cfg = tmp.path().join("sys-gitconfig");
+        std::fs::write(
+            &sys_cfg,
+            "[core]\n\tfscache = true\n\tsymlinks = false\n[http]\n\tsslbackend = openssl\n[credential]\n\thelper = sysglobal\n[credential \"https://example.com\"]\n\thelper = sysurl\n",
+        )
+        .unwrap();
+
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let mut env_overrides = std::collections::BTreeMap::new();
+        env_overrides.insert(
+            "GIT_CONFIG_SYSTEM".into(),
+            sys_cfg.to_string_lossy().into_owned(),
+        );
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    account_home: crate::registry::AccountHome::System,
+                    instance_id: "codex".into(),
+                    driver: "codex".into(),
+                    env: env_overrides,
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let home_str = home.to_string_lossy().into_owned();
+        let env = crate::launch_env::LaunchEnv::build(
+            &inst,
+            &profile,
+            &[
+                ("PATH".into(), path_env),
+                ("HOME".into(), home_str.clone()),
+                ("USERPROFILE".into(), home_str),
+            ],
+            None,
+        );
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: Some(ws),
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        };
+        let (_dir, written_file) = write(&ctx, std::slice::from_ref(&home)).unwrap();
+        let written = std::fs::read_to_string(&written_file).unwrap();
+        assert!(written.contains("fscache = \"true\""), "{written}");
+        assert!(written.contains("symlinks = \"false\""), "{written}");
+        assert!(written.contains("sslbackend = \"openssl\""), "{written}");
+        assert!(written.contains("[credential]\n\thelper =\n"), "{written}");
+        assert!(!written.contains("sysglobal"), "{written}");
+        assert!(!written.contains("sysurl"), "{written}");
+    }
 }

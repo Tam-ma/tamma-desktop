@@ -76,23 +76,41 @@ const MORE_AT_HOME: &[&str] = &[
     ".local/share/cursor-agent",
     ".mozilla",
     ".thunderbird",
+    #[cfg(target_os = "linux")]
     "snap/firefox",
+    #[cfg(target_os = "macos")]
     "Library/Safari",
+    #[cfg(target_os = "macos")]
     "Library/Containers",
+    #[cfg(target_os = "macos")]
     "Library/Group Containers",
+    #[cfg(target_os = "macos")]
     "Library/HTTPStorages",
+    #[cfg(target_os = "macos")]
     "Library/Mail",
+    #[cfg(target_os = "macos")]
     "Library/Messages",
+    #[cfg(windows)]
     "AppData/Roaming/gcloud",
+    #[cfg(windows)]
     "AppData/Roaming/GitHub CLI",
+    #[cfg(windows)]
     "AppData/Roaming/NuGet",
+    #[cfg(windows)]
     "AppData/Roaming/Mozilla",
+    #[cfg(windows)]
     "AppData/Roaming/gnupg",
+    #[cfg(windows)]
     "AppData/Roaming/Microsoft/Credentials",
+    #[cfg(windows)]
     "AppData/Roaming/Microsoft/Protect",
+    #[cfg(windows)]
     "AppData/Local/Microsoft/Credentials",
+    #[cfg(windows)]
     "AppData/Local/Google/Chrome/User Data",
+    #[cfg(windows)]
     "AppData/Local/Microsoft/Edge/User Data",
+    #[cfg(windows)]
     "AppData/Local/BraveSoftware",
 ];
 
@@ -103,6 +121,8 @@ pub(crate) struct Denied {
     entries: BTreeSet<String>,
     /// Git's settings for the commands ([`codex_git`]).
     git: Option<PathBuf>,
+    /// True when `~/.npmrc` existed and was closed for this turn.
+    pub(super) closed_npmrc: bool,
     /// A path isn't text, so Codex can't be told to close it: the turn is refused.
     unnamed: bool,
     /// A closed folder containing an open one could not be listed: the turn is refused.
@@ -131,6 +151,7 @@ impl Denied {
         Self {
             entries: paths.iter().map(|p| (*p).to_owned()).collect(),
             git: None,
+            closed_npmrc: false,
             unnamed: false,
             unreadable: false,
         }
@@ -254,7 +275,10 @@ impl Denied {
                 _ => open.push(dir),
             }
         }
-        let mut denied = Self::default();
+        let mut denied = Self {
+            closed_npmrc: homes.iter().any(|h| h.join(".npmrc").exists()),
+            ..Self::default()
+        };
         for p in closed {
             if let Some(there) = resolve_for_deny(&p) {
                 denied.close(&there, &open);
@@ -280,14 +304,16 @@ impl Denied {
         }
         let mut looked: BTreeSet<PathBuf> = read_roots.into_iter().collect();
         looked.extend(project.as_deref().map(|p| scan_root(p, &homes)));
+        let mut external_links: Vec<PathBuf> = Vec::new();
         for root in &looked {
             // Not twice for a folder in another one.
             if !looked.iter().any(|o| o != root && root.starts_with(o)) {
-                let found = env_files(root, SCAN_LIMIT).ok_or_else(too_many)?;
+                let (found, ext) = env_files(root, SCAN_LIMIT).ok_or_else(too_many)?;
                 denied.close_env_files(&found, &open);
+                external_links.extend(ext);
             }
         }
-        denied.close_env_elsewhere(project.as_deref(), &work, &homes);
+        denied.close_env_elsewhere(project.as_deref(), &work, &homes, &external_links);
         if denied.unreadable {
             return Err(unreadable_folder());
         }
@@ -442,14 +468,21 @@ impl Denied {
 
     /// The `.env` files of other projects: beside each folder on the way to the project and
     /// every other folder in `work`, from the home folder(s) on; without a project, in the home
-    /// folder(s). On macOS as patterns, which never match in the turn's own folders. Elsewhere,
-    /// breadth-first from the nearest folders outwards so the entry limit can only be reached far
-    /// away.
-    fn close_env_elsewhere(&mut self, project: Option<&Path>, work: &[PathBuf], homes: &[PathBuf]) {
+    /// folder(s), plus folder symlink targets outside the project (`external_links`). On macOS as
+    /// patterns, which never match in the turn's own folders. Elsewhere, breadth-first from the
+    /// nearest non-home parents outwards first, then home folders with any remaining budget.
+    fn close_env_elsewhere(
+        &mut self,
+        project: Option<&Path>,
+        work: &[PathBuf],
+        homes: &[PathBuf],
+        external_links: &[PathBuf],
+    ) {
         if self.close_env_elsewhere_with_limit(
             project,
             work,
             homes,
+            external_links,
             cfg!(target_os = "macos"),
             ELSEWHERE_LIMIT,
         ) {
@@ -464,6 +497,7 @@ impl Denied {
         project: Option<&Path>,
         work: &[PathBuf],
         homes: &[PathBuf],
+        external_links: &[PathBuf],
         use_patterns: bool,
         limit: usize,
     ) -> bool {
@@ -532,7 +566,37 @@ impl Denied {
             .collect();
         on_the_way.sort();
         let mut queued: HashSet<PathBuf> = ring_of.into_keys().collect();
-        let mut rings: Vec<Vec<PathBuf>> = Vec::new();
+        let mut non_home_rings: Vec<Vec<PathBuf>> = Vec::new();
+        let mut home_starts: Vec<PathBuf> = Vec::new();
+
+        // External folder symlink targets discovered in the project scan: never emit patterns
+        // inside a `work` folder; treat targets containing `work` as `on_the_way`, and other
+        // external targets like sibling folders (patterns on macOS, bounded ring-0 BFS elsewhere).
+        let mut ext_targets: Vec<PathBuf> = Vec::new();
+        for target in external_links {
+            if work.iter().any(|w| target.starts_with(w)) {
+                continue;
+            }
+            if work.iter().any(|w| w.starts_with(target)) {
+                if target.parent().is_some() && queued.insert(target.clone()) {
+                    on_the_way.push((0, target.clone()));
+                }
+            } else if !ext_targets.contains(target) {
+                ext_targets.push(target.clone());
+            }
+        }
+        if use_patterns {
+            for target in &ext_targets {
+                self.close_env_pattern_at(target);
+            }
+        } else if !ext_targets.is_empty() {
+            ext_targets.sort();
+            if non_home_rings.is_empty() {
+                non_home_rings.push(Vec::new());
+            }
+            non_home_rings[0].extend(ext_targets);
+        }
+
         let mut idx = 0;
         while idx < on_the_way.len() {
             let (ring, dir) = on_the_way[idx].clone();
@@ -562,10 +626,9 @@ impl Denied {
                 } else if ft.is_symlink() {
                     if let Some(target) = real(&p) {
                         if target.is_dir() {
-                            if work
-                                .iter()
-                                .any(|w| w.starts_with(&p) || w.starts_with(&target))
-                            {
+                            if work.iter().any(|w| {
+                                w.starts_with(&p) || w.starts_with(&target) || target.starts_with(w)
+                            }) {
                                 way.push(p);
                                 if target.parent().is_some()
                                     && !work.iter().any(|w| target.starts_with(w))
@@ -582,35 +645,65 @@ impl Denied {
                 }
             }
             if use_patterns {
-                self.all_but(&dir, &way, &rest, &["/**/.[eE][nN][vV]*"], &[]);
+                self.all_but(
+                    &dir,
+                    &way,
+                    &rest,
+                    &["/**/.[eE][nN][vV]*", "/**/.[eE][nN][vV]*/**"],
+                    &[],
+                );
                 for target in link_targets {
-                    if let Some(base) = literal(&target) {
-                        let base = base.trim_end_matches(['/', '\\']);
-                        self.entries.insert(format!("{base}/**/.[eE][nN][vV]*"));
-                    } else {
-                        self.unnamed = true;
-                    }
+                    self.close_env_pattern_at(&target);
                 }
                 continue;
             }
             rest.sort();
-            if rings.len() <= ring {
-                rings.resize_with(ring + 1, Vec::new);
+            if homes.iter().any(|h| h == &dir) {
+                home_starts.extend(rest);
+            } else {
+                if non_home_rings.len() <= ring {
+                    non_home_rings.resize_with(ring + 1, Vec::new);
+                }
+                non_home_rings[ring].extend(rest);
             }
-            rings[ring].extend(rest);
         }
         if use_patterns {
             return false;
         }
-        self.close_env_elsewhere_bfs(&rings, limit)
+        // Scan all parents of the project, original checkout and other work folders first, so a
+        // huge folder under home can never starve siblings of the project or original checkout.
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        let (seen, hit_non_home) =
+            self.close_env_elsewhere_bfs(&non_home_rings, limit, &mut visited);
+        if hit_non_home {
+            return true;
+        }
+        let home_rings = [home_starts];
+        let (_, hit_home) =
+            self.close_env_elsewhere_bfs(&home_rings, limit.saturating_sub(seen), &mut visited);
+        hit_home
     }
 
-    /// Breadth-first scan across all start folders, adding each outward ring one wave at a time
-    /// so siblings of the project and original checkout are closed before farther, larger folders
-    /// can exhaust `limit`. Returns `true` when `limit` was reached.
-    fn close_env_elsewhere_bfs(&mut self, rings: &[Vec<PathBuf>], limit: usize) -> bool {
+    /// Emits macOS `.env*` file and `.env*/**` folder patterns under `target`.
+    fn close_env_pattern_at(&mut self, target: &Path) {
+        if let Some(base) = literal(target) {
+            let base = base.trim_end_matches(['/', '\\']);
+            self.entries.insert(format!("{base}/**/.[eE][nN][vV]*"));
+            self.entries.insert(format!("{base}/**/.[eE][nN][vV]*/**"));
+        } else {
+            self.unnamed = true;
+        }
+    }
+
+    /// Breadth-first scan across `rings`, adding each outward ring one wave at a time. Returns
+    /// `(entries_seen, hit_limit)`. Canonicalizes only symbolic links, not regular folders.
+    fn close_env_elsewhere_bfs(
+        &mut self,
+        rings: &[Vec<PathBuf>],
+        limit: usize,
+        visited: &mut HashSet<PathBuf>,
+    ) -> (usize, bool) {
         let mut seen = 0usize;
-        let mut visited: HashSet<PathBuf> = HashSet::new();
         let mut frontier: VecDeque<(PathBuf, usize)> = VecDeque::new();
         let mut wave = 0usize;
         loop {
@@ -619,17 +712,25 @@ impl Denied {
                     if literal(p).is_some_and(|t| self.entries.contains(&t)) {
                         continue;
                     }
-                    if let Some(canon) = real(p) {
-                        if !visited.insert(canon) {
+                    let is_link =
+                        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+                    let key = if is_link {
+                        let Some(canon) = real(p) else {
                             continue;
-                        }
+                        };
+                        canon
+                    } else {
+                        p.clone()
+                    };
+                    if !visited.insert(key) {
+                        continue;
                     }
                     frontier.push_back((p.clone(), 0));
                 }
             }
             if frontier.is_empty() {
                 if wave + 1 >= rings.len() {
-                    return false;
+                    return (seen, false);
                 }
                 wave += 1;
                 continue;
@@ -653,7 +754,7 @@ impl Denied {
                             found.sort();
                             self.close_env_files(&found, &[]);
                         }
-                        return true;
+                        return (seen, true);
                     }
                     let Ok(ft) = e.file_type() else {
                         continue;
@@ -667,8 +768,7 @@ impl Denied {
                         }
                     } else if !cache && level < 3 && !matches!(&*name, "node_modules" | ".git") {
                         if ft.is_dir() {
-                            let canon = real(&path).unwrap_or_else(|| path.clone());
-                            if visited.insert(canon) {
+                            if visited.insert(path.clone()) {
                                 frontier.push_back((path, level + 1));
                             }
                         } else if ft.is_symlink() {
@@ -709,6 +809,7 @@ impl Denied {
             Some(g) => vec![
                 ("GIT_CONFIG_GLOBAL", g.to_string_lossy().into_owned()),
                 ("GIT_CONFIG_NOSYSTEM", "1".into()),
+                ("GIT_TERMINAL_PROMPT", "0".into()),
             ],
             None => Vec::new(),
         }
@@ -756,9 +857,16 @@ fn resolve_homes(raw: &[PathBuf]) -> Result<Vec<PathBuf>, ProviderError> {
     }
     let mut out = Vec::with_capacity(raw.len());
     for h in raw {
-        let r = real(h).ok_or_else(no_home)?;
-        if !out.contains(&r) {
-            out.push(r);
+        let resolved = match std::fs::canonicalize(h) {
+            Ok(r) => r,
+            // A HOME that does not exist yet does not refuse the turn when it is an absolute path.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && h.is_absolute() => {
+                resolve_missing(h).unwrap_or_else(|| h.clone())
+            }
+            Err(_) => return Err(no_home()),
+        };
+        if !out.contains(&resolved) {
+            out.push(resolved);
         }
     }
     Ok(out)
@@ -917,31 +1025,16 @@ fn is_env_name(name: &str) -> bool {
         )
 }
 
-/// Every `.env` file below `root`; none when it has more than `limit` entries. Leaves out
-/// installed packages, Git's folder and what is below cargo's `target`.
-fn env_files(root: &Path, limit: usize) -> Option<Vec<PathBuf>> {
-    let mut visited = HashSet::new();
-    env_files_to(root, limit, usize::MAX, &mut visited).map(|(found, _)| found)
-}
-
-/// [`env_files`] down to `depth` folders, with how many entries it looked at. Resolves symbolic
-/// links to folders, guards against loops through `visited`, and counts linked entries toward
-/// `limit`.
-fn env_files_to(
-    root: &Path,
-    limit: usize,
-    depth: usize,
-    visited: &mut HashSet<PathBuf>,
-) -> Option<(Vec<PathBuf>, usize)> {
-    if let Some(canon) = real(root) {
-        if !visited.insert(canon) {
-            return Some((Vec::new(), 0));
-        }
-    }
+/// Every `.env` file below `root`, plus resolved targets of folder symbolic links pointing
+/// outside `root` (never walked inside the project scan so linked build outputs or datasets
+/// cannot trigger the project scan limit); `None` when `root` has more than `limit` entries.
+/// Leaves out installed packages, Git's folder and what is below cargo's `target`.
+fn env_files(root: &Path, limit: usize) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut found = Vec::new();
+    let mut external_links = Vec::new();
     let mut seen = 0;
-    let mut dirs = vec![(root.to_path_buf(), 0)];
-    while let Some((dir, level)) = dirs.pop() {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -965,16 +1058,18 @@ fn env_files_to(
                 if !(ft.is_dir() && path.join("pyvenv.cfg").exists()) {
                     found.push(path);
                 }
-            } else if !cache && level < depth && !matches!(&*name, "node_modules" | ".git") {
+            } else if !cache && !matches!(&*name, "node_modules" | ".git") {
                 if ft.is_dir() {
-                    let canon = real(&path).unwrap_or_else(|| path.clone());
-                    if visited.insert(canon) {
-                        dirs.push((path, level + 1));
-                    }
+                    dirs.push(path);
                 } else if ft.is_symlink() {
+                    // Never follow folder links inside the project scan: collect external targets
+                    // to be covered like other folders (pattern on macOS, bounded BFS elsewhere).
                     if let Some(target) = real(&path) {
-                        if target.is_dir() && visited.insert(target) {
-                            dirs.push((path, level + 1));
+                        if target.is_dir()
+                            && !target.starts_with(root)
+                            && !external_links.contains(&target)
+                        {
+                            external_links.push(target);
                         }
                     }
                 }
@@ -982,7 +1077,8 @@ fn env_files_to(
         }
     }
     found.sort();
-    Some((found, seen))
+    external_links.sort();
+    Some((found, external_links))
 }
 
 #[cfg(test)]
@@ -1053,14 +1149,17 @@ mod tests {
     }
 
     /// Whether Codex keeps `p` closed: an entry is the path, a folder above it or a pattern for
-    /// one, where `*` stays within a name.
+    /// one, where `*` stays within a name. Strips Windows verbatim prefixes before matching so
+    /// stripped entries match canonical paths on Windows too.
     fn closed(d: &Denied, p: &Path) -> bool {
+        let stripped = PathBuf::from(strip_verbatim(p.to_str().unwrap()).into_owned());
         d.entries.iter().any(|e| {
             let glob = globset_like(e);
             // As Codex: any pattern character anywhere in an entry makes it match only the
             // matched path itself, not descendants (unless it ends with `/**`).
             let only_it = e.contains(['*', '?', '[', '{', '}']);
-            p.ancestors()
+            stripped
+                .ancestors()
                 .take(if only_it { 1 } else { usize::MAX })
                 .any(|a| glob.is_match(a.to_str().unwrap()))
         })
@@ -1075,17 +1174,17 @@ mod tests {
                     chars.next();
                     // `**/` is also no folder at all.
                     if chars.next_if_eq(&'/').is_some() {
-                        out.push_str("(.*/)?");
+                        out.push_str("(.*[/\\\\])?");
                     } else {
                         out.push_str(".*");
                     }
                 }
-                '*' => out.push_str("[^/]*"),
-                '?' => out.push_str("[^/]"),
+                '*' => out.push_str("[^/\\\\]*"),
+                '?' => out.push_str("[^/\\\\]"),
                 '[' => {
                     let set: String = chars.by_ref().take_while(|c| *c != ']').collect();
                     match set.strip_prefix('!') {
-                        Some(not) => out.push_str(&format!("[^/{}]", regex::escape(not))),
+                        Some(not) => out.push_str(&format!("[^/\\\\{}]", regex::escape(not))),
                         None => out.push_str(&format!("[{}]", regex::escape(&set))),
                     }
                 }
@@ -1266,13 +1365,14 @@ mod tests {
             "app/target/.env",
             "app/web/target/v1/.env",
         ]);
-        let found = env_files(&h.at("app"), 1_000).unwrap();
+        let (found, ext) = env_files(&h.at("app"), 1_000).unwrap();
         let want = [
             "app/api/v1/.env",
             "app/target/.env",
             "app/web/target/v1/.env",
         ];
         assert_eq!(found, want.map(|p| h.at(p)));
+        assert!(ext.is_empty());
         assert_eq!(env_files(&h.at("app"), 3), None);
     }
 
@@ -1334,7 +1434,8 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(!closed(&d, &h.at("code/app/src/.env")), "{d:?}");
             let code_entries = d.entries.iter().filter(|e| e.contains("/code/")).count();
-            assert!(code_entries < 40, "{code_entries}: {d:?}");
+            // Two pattern endings (`/**/.[eE][nN][vV]*` and `/**/.[eE][nN][vV]*/**`) per entry.
+            assert!(code_entries < 80, "{code_entries}: {d:?}");
             assert!(d.entries.len() <= LONGEST, "{}: {d:?}", d.entries.len());
         }
     }
@@ -1414,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_unresolvable_home_refuses_the_turn() {
+    fn missing_or_unresolvable_home_refuses_but_nonexistent_absolute_home_does_not() {
         let h = Home::new(&["app/a"]);
         let empty = Places {
             homes: &[],
@@ -1428,8 +1529,23 @@ mod tests {
         let e = Denied::build(&empty, &|_| None).unwrap_err();
         assert!(e.message.contains("home folder"), "{e:?}");
 
+        // A relative home path cannot be resolved safely and refuses.
+        let rel = [PathBuf::from("relative-home")];
+        let bad_rel = Places {
+            homes: &rel,
+            state: None,
+            codex: None,
+            cwd: Some(&h.at("app")),
+            closed: &[],
+            write_roots: &[],
+            read_roots: &[],
+        };
+        let e = Denied::build(&bad_rel, &|_| None).unwrap_err();
+        assert!(e.message.contains("home folder"), "{e:?}");
+
+        // A nonexistent absolute HOME does not refuse the turn.
         let missing = [h.at("missing-home")];
-        let bad = Places {
+        let ok = Places {
             homes: &missing,
             state: None,
             codex: None,
@@ -1438,8 +1554,25 @@ mod tests {
             write_roots: &[],
             read_roots: &[],
         };
-        let e = Denied::build(&bad, &|_| None).unwrap_err();
-        assert!(e.message.contains("home folder"), "{e:?}");
+        assert!(Denied::build(&ok, &|_| None).is_ok());
+
+        // An unresolvable symlink loop home still refuses.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(h.at("loop-home"), h.at("loop-home")).unwrap();
+            let loop_home = [h.at("loop-home")];
+            let bad_loop = Places {
+                homes: &loop_home,
+                state: None,
+                codex: None,
+                cwd: Some(&h.at("app")),
+                closed: &[],
+                write_roots: &[],
+                read_roots: &[],
+            };
+            let e = Denied::build(&bad_loop, &|_| None).unwrap_err();
+            assert!(e.message.contains("home folder"), "{e:?}");
+        }
     }
 
     #[test]
@@ -1524,46 +1657,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_folders_are_searched_with_loop_protection_and_limit() {
+    fn symlinked_folders_are_covered_without_walking_large_links_in_project_scan() {
         let h = Home::new(&[
             "app/src/a.rs",
             "ext-in-proj/.env",
             "ext-other/.env",
             "ext-other/README",
             "loop-root/sub/.env",
-            "many/f1",
-            "many/f2",
-            "many/f3",
-            "many/f4",
-            "many/f5",
-            "many/f6",
         ]);
         std::os::unix::fs::symlink(h.at("ext-in-proj"), h.at("app/linked")).unwrap();
         std::os::unix::fs::symlink(h.at("ext-other"), h.at("code-link")).unwrap();
-        // Self-loop and mutual loop must terminate cleanly.
+        // Self-loop must terminate cleanly.
         std::os::unix::fs::symlink(h.at("loop-root"), h.at("loop-root/sub/back")).unwrap();
         std::os::unix::fs::symlink(h.at("loop-root"), h.at("app/loop-entry")).unwrap();
 
         let d = h.denied("app");
-        for p in [
-            "app/linked/.env",
-            "ext-in-proj/.env",
-            "ext-other/.env",
-            "loop-root/sub/.env",
-        ] {
+        for p in ["ext-in-proj/.env", "ext-other/.env", "loop-root/sub/.env"] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
         }
         assert!(!closed(&d, &h.at("app/src/a.rs")));
         assert!(!closed(&d, &h.at("ext-other/README")));
 
-        // Entries reached through a symlink count toward the scan limit.
-        let h_lim = Home::new(&["proj/ok"]);
-        for i in 0..8 {
-            h_lim.put(&format!("target/f{i}"), "x");
+        // A large external folder linked from inside the project (such as Bazel outputs or a
+        // dataset) must NOT be walked by the project scan or trigger its refusal limit, while its
+        // target is still returned as an external link for bounded/pattern handling.
+        let h_lim = Home::new(&["proj/ok", "big-dataset/.env"]);
+        for i in 0..20 {
+            h_lim.put(&format!("big-dataset/f{i}"), "x");
         }
-        std::os::unix::fs::symlink(h_lim.at("target"), h_lim.at("proj/link")).unwrap();
-        assert_eq!(env_files(&h_lim.at("proj"), 4), None);
-        assert!(env_files(&h_lim.at("proj"), 50).is_some());
+        std::os::unix::fs::symlink(h_lim.at("big-dataset"), h_lim.at("proj/bazel-out")).unwrap();
+        let (found, ext) = env_files(&h_lim.at("proj"), 5).expect("project scan ignores link size");
+        assert!(found.is_empty());
+        assert_eq!(ext, vec![h_lim.at("big-dataset")]);
+        // And in the bounded non-pattern BFS scan, entries inside a linked folder count toward
+        // the elsewhere limit and terminate on loops.
+        let mut bfs = Denied::default();
+        let hit = bfs.close_env_elsewhere_with_limit(
+            Some(&h_lim.at("proj")),
+            &[h_lim.at("proj")],
+            std::slice::from_ref(&h_lim.root),
+            &ext,
+            false,
+            5,
+        );
+        assert!(hit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_pointing_inside_project_or_write_root_emits_no_pattern_there() {
+        let h = Home::new(&["code/app/sub/ok.rs", "out/run1/a.txt"]);
+        std::os::unix::fs::symlink(h.at("code/app/sub"), h.at("shortcut-proj")).unwrap();
+        std::os::unix::fs::symlink(h.at("out/run1"), h.at("shortcut-out")).unwrap();
+        let out_run = h.at("out/run1");
+        let d = h.denied_with_writes("code/app", std::slice::from_ref(&out_run), &[], &|_| None);
+        // No pattern may match inside `code/app` or `out/run1` (that would break folder renames).
+        assert!(!closed(&d, &h.at("code/app/sub/.env")), "{d:?}");
+        assert!(!closed(&d, &h.at("out/run1/.env")), "{d:?}");
     }
 
     #[cfg(unix)]
@@ -1671,11 +1821,12 @@ mod tests {
     }
 
     #[test]
-    fn uppercase_env_and_hidden_folders_in_home_are_closed() {
+    fn uppercase_env_hidden_folders_and_env_dirs_are_closed() {
         let h = Home::new(&[
             "code/app/a.rs",
             "code/shop/.ENV",
             "code/shop/.Env.local",
+            "code/shop/.env.d/prod",
             "code/shop/README",
             ".hidden-proj/.env",
             ".hidden-proj/settings.json",
@@ -1684,6 +1835,7 @@ mod tests {
         for p in [
             "code/shop/.ENV",
             "code/shop/.Env.local",
+            "code/shop/.env.d/prod",
             ".hidden-proj/.env",
         ] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
@@ -1691,6 +1843,15 @@ mod tests {
         for p in ["code/shop/README", ".hidden-proj/settings.json"] {
             assert!(!closed(&d, &h.at(p)), "{p}: {d:?}");
         }
+    }
+
+    #[test]
+    fn closed_npmrc_flag_reflects_whether_home_npmrc_exists() {
+        let without = Home::new(&["app/a"]);
+        assert!(!without.denied("app").closed_npmrc);
+
+        let with = Home::new(&[".npmrc", "app/a"]);
+        assert!(with.denied("app").closed_npmrc);
     }
 
     #[test]
@@ -1710,20 +1871,20 @@ mod tests {
         assert!(!closed(&d, &h.at("app/a")));
     }
 
-    /// Breadth-first nearest-first scan: siblings of the project and of its original checkout
-    /// are closed even when a farther, larger folder exhausts a small entry limit.
+    /// Breadth-first nearest-first scan: all parents of the project and of its original checkout
+    /// (including nested `.env` files inside siblings) are scanned BEFORE home folders, so a huge
+    /// home folder hitting the limit never stops the original checkout's siblings from closing.
     #[test]
     fn elsewhere_bfs_closes_siblings_before_farther_large_folder_hits_limit() {
         let h = Home::new(&[
             "code/app/.git/worktrees/w/HEAD",
             "code/shop/.env",
-            "code/big-sibling/deep/placeholder",
+            "code/shop/a/b/.env",
             ".tamma/worktrees/p/w/a.rs",
             ".tamma/worktrees/p/other/.env",
         ]);
         for i in 0..80 {
-            h.put(&format!("archive/file-{i}"), "x");
-            h.put(&format!("code/big-sibling/deep/f-{i}"), "x");
+            h.put(&format!("huge-home/file-{i}"), "x");
         }
         let work = vec![
             h.at(".tamma/worktrees/p/w"),
@@ -1735,12 +1896,59 @@ mod tests {
             Some(&h.at(".tamma/worktrees/p/w")),
             &work,
             std::slice::from_ref(&h.root),
+            &[],
             false,
             30,
         );
-        assert!(hit_limit, "small limit must be hit in large/far folder");
-        for p in ["code/shop/.env", ".tamma/worktrees/p/other/.env"] {
+        assert!(hit_limit, "small limit must be hit in huge home folder");
+        for p in [
+            "code/shop/.env",
+            "code/shop/a/b/.env",
+            ".tamma/worktrees/p/other/.env",
+        ] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
         }
+    }
+
+    /// Times `Denied::find` before a turn on this machine, printing only numbers (no file names).
+    #[ignore = "times Denied::find on the local machine; execute with --ignored --nocapture"]
+    #[test]
+    fn time_denied_find_on_this_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    account_home: crate::registry::AccountHome::System,
+                    instance_id: "codex-time".into(),
+                    driver: "codex".into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let ambient: Vec<(String, String)> = std::env::vars().collect();
+        let env = crate::launch_env::LaunchEnv::build(&inst, &profile, &ambient, None);
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: Some(std::env::current_dir().unwrap()),
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        };
+        let t0 = std::time::Instant::now();
+        let d = Denied::find(&ctx).unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        println!(
+            "TIMING_RESULT elapsed_ms={elapsed_ms} entries={}",
+            d.entries.len()
+        );
     }
 }
