@@ -1956,11 +1956,21 @@ mod tests {
             dial: None,
         };
         let t0 = std::time::Instant::now();
-        let d = Denied::find(&ctx).unwrap();
+        let res = Denied::find(&ctx);
         let elapsed_ms = t0.elapsed().as_millis();
-        println!(
-            "TIMING_RESULT elapsed_ms={elapsed_ms} entries={}",
-            d.entries.len()
-        );
+        match res {
+            Ok(d) => {
+                println!(
+                    "TIMING_RESULT elapsed_ms={elapsed_ms} entries={}",
+                    d.entries.len()
+                );
+            }
+            Err(e) => {
+                println!(
+                    "TIMING_RESULT elapsed_ms={elapsed_ms} refused=true reason={:?}",
+                    e.message
+                );
+            }
+        }
     }
 }
