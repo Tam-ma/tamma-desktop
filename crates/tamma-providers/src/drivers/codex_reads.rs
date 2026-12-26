@@ -193,8 +193,24 @@ impl Denied {
             .filter(|o| !read_roots.contains(*o))
             .cloned()
             .collect();
-        // Codex's commands read the skills there.
-        open.extend(codex.and_then(|c| real(&c.join("skills"))));
+        // Codex's commands read skills from `CODEX_HOME/skills`, and its standalone installer
+        // keeps the `codex` binary (which Codex's sandbox helper re-execs) under `.codex/packages`.
+        if let Some(c) = codex {
+            for sub in ["skills", "packages"] {
+                if let Some(dir) = real(&c.join(sub)) {
+                    if !open.contains(&dir) {
+                        open.push(dir);
+                    }
+                }
+            }
+        }
+        for h in &homes {
+            if let Some(dir) = real(&h.join(".codex/packages")) {
+                if !open.contains(&dir) {
+                    open.push(dir);
+                }
+            }
+        }
 
         // `defaults::deny_read` names both in every rule; omit the placeholder when `state` is
         // absent so it is never listed as a closed path on macOS.
@@ -1091,6 +1107,7 @@ mod tests {
             ".gitconfig",
             ".codex/auth.json",
             ".codex/skills/a/SKILL.md",
+            ".codex/packages/standalone/current/bin/codex",
             ".tamma/tamma.db",
             "code/app/.git/HEAD",
             "code/app/.env",
@@ -1122,6 +1139,7 @@ mod tests {
             }
             for p in [
                 ".codex/skills/a/SKILL.md",
+                ".codex/packages/standalone/current/bin/codex",
                 "code/app/.env.example",
                 "code/app/src/main.rs",
                 "code/app/web/.env/pyvenv.cfg",
