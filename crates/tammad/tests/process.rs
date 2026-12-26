@@ -385,7 +385,8 @@ async fn spawn_desktop_child(
     let holder_file = home.dir.path().join("pipe-holder.pid");
     let (reader, writer) = std::io::pipe().unwrap();
     let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
+    cmd.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
+        .arg("-c")
         .arg(
             r#"h="$1"; f="$2"; sib="$3"
 exec 3<&0 4>&1 </dev/null >/dev/null
@@ -501,7 +502,8 @@ async fn the_parent_death_pipe_alone_stops_a_desktop_child() {
 #[allow(clippy::zombie_processes)]
 async fn spawn_naming_fd(home: &Home, fd3: Stdio, extra: &[&str]) -> (Child, u32) {
     let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
+    cmd.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
+        .arg("-c")
         .arg(
             r#"h="$1"; shift
 exec 3<&0 </dev/null

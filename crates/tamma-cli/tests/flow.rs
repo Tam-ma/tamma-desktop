@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 /// Runs `tamma <args>` in `dir`, with no home folder.
 fn tamma(dir: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tamma"));
-    cmd.args(args).current_dir(dir);
+    cmd.args(args)
+        .current_dir(dir)
+        .env("TAMMA_TEST_NO_OS_KEYCHAIN", "1");
     for var in [
         "HOME",
         "USERPROFILE",

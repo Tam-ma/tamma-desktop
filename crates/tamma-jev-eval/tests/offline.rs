@@ -28,6 +28,7 @@ fn records_file_has_no_line_when_the_point_filter_matches_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records.jsonl");
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_tamma-jev-eval"))
+        .env("TAMMA_TEST_NO_OS_KEYCHAIN", "1")
         .args(["run", "--points", "unmatched", "--records"])
         .arg(&path)
         .output()

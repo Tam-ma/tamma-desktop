@@ -13,6 +13,9 @@ fn main() -> ExitCode {
     if let Some(code) = tammad::maybe_run_sandbox_subcommand() {
         std::process::exit(code);
     }
+    // Asked early, while whoever started this process is most likely still there: a debug build
+    // started by a test keeps away from the real keychain.
+    tamma_core::os_keychain::is_test_harness();
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
