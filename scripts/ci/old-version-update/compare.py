@@ -656,9 +656,11 @@ def compare_live_states(
     ]
     if len(b_msgs) < 2:
         errors.append(f"before state has too few thread messages ({len(b_msgs)} < 2)")
-    a_msgs_by_id = {m.get("entry_id"): m for m in a_msgs}
+    a_msgs_by_id = {m.get("message_id"): m for m in a_msgs}
     for m in b_msgs:
-        mid = m.get("entry_id")
+        mid = m.get("message_id")
+        if not mid:
+            errors.append("before state has a thread message without message_id")
         found = a_msgs_by_id.get(mid)
         if found is None:
             errors.append(f"thread message {mid} missing after upgrade")

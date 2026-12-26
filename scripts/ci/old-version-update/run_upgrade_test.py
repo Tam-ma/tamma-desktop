@@ -617,7 +617,7 @@ def _collect_live_state(
         daemon_status = rpc.call("daemon.status", {})
         orc = rpc.call("orc.status", {"project_id": project_id})
         jev_reasoning = rpc.call("project.jev_reasoning.get", {"project_id": project_id})
-        thread = rpc.call("thread.get", {"thread_id": thread_id})
+        thread = rpc.call("thread.get", {"thread_id": thread_id})["thread"]
         threads_list = rpc.call("thread.list", {"project_id": project_id}).get("threads", [])
         thread_messages = rpc.call(
             "thread.messages", {"thread_id": thread_id, "limit": 100}

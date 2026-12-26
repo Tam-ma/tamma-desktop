@@ -249,8 +249,8 @@ def _sample_live_state(version: str = "0.1.26", boots: int = 1, role_id: str = "
         },
         "threads_list": [{"thread_id": "th-1"}],
         "thread_messages": [
-            {"kind": "message", "entry_id": "msg-1", "body": "First neutral message."},
-            {"kind": "message", "entry_id": "msg-2", "body": "Second neutral message."},
+            {"kind": "message", "message_id": "msg-1", "body": "First neutral message."},
+            {"kind": "message", "message_id": "msg-2", "body": "Second neutral message."},
         ],
         "workflows": {
             "waiting": {
