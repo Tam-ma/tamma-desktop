@@ -83,7 +83,7 @@ impl BrainDev {
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
 /// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
 /// `turn_stopped`, `tests_measured` and the coding receipt's `already_passing`,
-/// `head_red_tests_sha256`, `na_refused` and `red_edit_unconfirmed`, which are cleared first (none
+/// `head_red_tests_sha256`, `na_refused`, `red_edit_unconfirmed` and `passes_on_reviewed`, which are cleared first (none
 /// is serialized when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
 /// A `false` `tests_passed` goes only when Tamma measured it (ran the test command itself): the
 /// agent's word that its tests fail is no result for the cell to count. A `true` goes as it is:
@@ -113,6 +113,8 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
                 head_red_tests_sha256: None,
                 // The local policy's fact; Tamma AI gets the step's own hash as it is.
                 red_edit_unconfirmed: None,
+                // The names of the project's tests stay on this computer.
+                passes_on_reviewed: None,
                 ..c
             }
         }),
@@ -835,6 +837,7 @@ mod tests {
                 held_sha256: "e".repeat(64),
                 files: vec!["data/rooms.json".into()],
             }),
+            passes_on_reviewed: Some(vec!["test/sort.test.js > keeps order".into()]),
         };
         let kinds = [
             DocKind::Plan,
@@ -910,6 +913,7 @@ mod tests {
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
             assert!(!wire_json.contains("na_refused"));
             assert!(!wire_json.contains("red_edit_unconfirmed"));
+            assert!(!wire_json.contains("passes_on_reviewed"), "{wire_json}");
             assert!(!wire_json.contains(&"e".repeat(64)));
             assert!(!wire_json.contains("worktree_changed"), "{wire_json}");
             assert!(!wire_json.contains("ui_changed"), "{wire_json}");
