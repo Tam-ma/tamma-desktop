@@ -269,4 +269,47 @@ describe("RequirementsCard", () => {
     await userEvent.click(screen.getByTestId("requirements-continue-button"));
     expect(sent).toContainEqual({ op: "workflow_resume", workflow_id: "wf-unavail-1", wait: false });
   });
+
+  it("passes run_id on Continue when a requirements run has no parent work run", async () => {
+    const sent: DaemonOp[] = [];
+    const standalone = {
+      ...raw("req-standalone", "ask", "wait-ask-1"),
+      work_workflow_id: null,
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+    };
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      sent.push(args.op);
+      return args.op.op === "requirements_get" ? { ...standalone, held_messages: [] } : { runs: [] };
+    }) as never);
+
+    render(RequirementsCard, { props: { run: normalizeRun(standalone)! } });
+    await userEvent.click(screen.getByTestId("requirements-continue-button"));
+    expect(sent).toContainEqual({
+      op: "requirements_resume",
+      project_id: "b",
+      thread_id: "orc:b",
+      run_id: "req-standalone",
+    });
+  });
+
+  it("shows no update or retrying text on a cancelled requirements run that kept last_error", () => {
+    const cancelled = {
+      ...raw("req-cancel", "ask", "wait-ask-1"),
+      status: "cancelled",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+    };
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...cancelled, held_messages: [] } as never);
+
+    render(RequirementsCard, { props: { run: normalizeRun(cancelled)! } });
+    expect(screen.getByTestId("requirements-status")).toHaveTextContent(en["requirements.status.ended.cancelled"]);
+    expect(screen.queryByTestId("requirements-update-required")).toBeNull();
+    expect(screen.queryByTestId("requirements-retrying")).toBeNull();
+    expect(screen.getByTestId("requirements-card").textContent).not.toContain(en["tammaAi.guide.updateRequiredWaiting"]);
+  });
 });

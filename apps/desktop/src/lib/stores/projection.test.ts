@@ -751,6 +751,56 @@ describe("live projection", () => {
     expect(reqSettled?.kind === "message" ? reqSettled.updateRequired : undefined).toBeUndefined();
   });
 
+  it("clears the update-waiting note when a refused run moves into a wait or retry", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const appendWaitingNote = (runId: string) =>
+      applyStoredEvents(
+        s,
+        [ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.update_required_waiting", runId, text: "ignored" })],
+        false,
+        fx,
+      );
+
+    // Requirements run refused mid-run, then after the update the server asks a question.
+    appendWaitingNote("req-q");
+    const reqNoteBefore = s.threads["shop"]!.at(-1);
+    expect(reqNoteBefore).toMatchObject({ kind: "message", updateRequired: true, updateWaitingRunId: "req-q" });
+    applyStoredEvents(
+      s,
+      [ev("REQUIREMENTS.RUN.WAITING", { projectId: "shop", runId: "req-q", waitId: "w-1", kind: "question", questions: 2 })],
+      false,
+      fx,
+    );
+    const reqNoteAfter = s.threads["shop"]!.at(-1);
+    expect(reqNoteAfter?.kind === "message" ? reqNoteAfter.updateRequired : undefined).toBeUndefined();
+    expect(reqNoteAfter?.kind === "message" ? reqNoteAfter.updateWaitingRunId : undefined).toBeUndefined();
+
+    // Devrun refused mid-run, then after the update the server asks a question.
+    appendWaitingNote("cod-q");
+    applyStoredEvents(
+      s,
+      [ev("DEVRUN.RUN.WAITING", { projectId: "shop", runId: "cod-q", kind: "coding", stage: "green", reasonCode: "clarify", questions: 1 })],
+      false,
+      fx,
+    );
+    const devWaitAfter = s.threads["shop"]!.at(-1);
+    expect(devWaitAfter?.kind === "message" ? devWaitAfter.updateRequired : undefined).toBeUndefined();
+    expect(devWaitAfter?.kind === "message" ? devWaitAfter.updateWaitingRunId : undefined).toBeUndefined();
+
+    // Devrun refused mid-run, then retried.
+    appendWaitingNote("cod-r");
+    applyStoredEvents(
+      s,
+      [ev("DEVRUN.RUN.RETRIED", { projectId: "shop", runId: "cod-r", kind: "coding", stage: "green", retriedBy: "person" })],
+      false,
+      fx,
+    );
+    const devRetryAfter = s.threads["shop"]!.at(-1);
+    expect(devRetryAfter?.kind === "message" ? devRetryAfter.updateRequired : undefined).toBeUndefined();
+    expect(devRetryAfter?.kind === "message" ? devRetryAfter.updateWaitingRunId : undefined).toBeUndefined();
+  });
+
   it("a run that starts out waiting on its coding run's question or its stall still follows it", () => {
     const s = live();
     const fx: Effect[] = [];

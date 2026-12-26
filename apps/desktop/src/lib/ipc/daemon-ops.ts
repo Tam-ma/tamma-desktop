@@ -348,7 +348,7 @@ export type DaemonOp =
   // The requirements stage before planning: questions in the thread, answers, the document.
   | { op: "requirements_list"; project_id?: string; thread_id?: string; open_only?: boolean }
   | { op: "requirements_get"; run_id: string }
-  | { op: "requirements_resume"; project_id?: string; thread_id?: string }
+  | { op: "requirements_resume"; project_id?: string; thread_id?: string; run_id?: string }
   | {
       op: "requirements_respond";
       run_id: string;
@@ -363,7 +363,7 @@ export type DaemonOp =
   | { op: "requirements_cancel"; run_id: string }
   | { op: "devruns_list"; project_id?: string; thread_id?: string; open_only?: boolean; limit?: number }
   | { op: "devruns_get"; run_id: string }
-  | { op: "devruns_resume"; project_id?: string; thread_id?: string }
+  | { op: "devruns_resume"; project_id?: string; thread_id?: string; run_id?: string }
   | {
       op: "devruns_respond";
       run_id: string;

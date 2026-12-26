@@ -1663,6 +1663,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), true);
       } else if (
         ev.type === "REQUIREMENTS.RUN.STEPPED" ||
+        ev.type === "REQUIREMENTS.RUN.WAITING" ||
         ev.type === "REQUIREMENTS.RUN.ANSWERED" ||
         ev.type === "REQUIREMENTS.RUN.COMPLETED" ||
         ev.type === "REQUIREMENTS.RUN.ESCALATED" ||
@@ -1690,7 +1691,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), true);
       } else if (
         ev.type === "DEVRUN.RUN.STEPPED" ||
+        ev.type === "DEVRUN.RUN.WAITING" ||
         ev.type === "DEVRUN.RUN.ANSWERED" ||
+        ev.type === "DEVRUN.RUN.RETRIED" ||
         ev.type === "DEVRUN.RUN.COMPLETED" ||
         ev.type === "DEVRUN.RUN.ESCALATED" ||
         ev.type === "DEVRUN.RUN.HALTED"

@@ -243,7 +243,7 @@
       <p>{i18n.t("tammaAi.guide.notAvailable")}</p>
       <button type="button" class="btn btn-sm mt-1.5" disabled={sending !== null} data-testid="requirements-continue-button" onclick={() => void continueRun()}>{i18n.t("completion.nextStep.continue")}</button>
     </div>
-  {:else if run.lastError}
+  {:else if run.lastError && active}
     <p class="mt-1 text-2xs text-faint" data-testid="requirements-retrying">{i18n.t("requirements.status.error", { message: run.lastError })}</p>
   {/if}
 

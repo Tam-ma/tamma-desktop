@@ -656,4 +656,59 @@ describe("DevRunCard", () => {
     await userEvent.click(screen.getByTestId("devrun-continue-button"));
     expect(sent).toContainEqual({ op: "workflow_resume", workflow_id: "wf-cod-2", wait: false });
   });
+
+  it("passes run_id on Continue when a devrun has no parent work run", async () => {
+    const standalone = {
+      run_id: "cod-standalone",
+      kind: "coding",
+      engine: "brain",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      work_workflow_id: null,
+      status: "active",
+      stage: "design",
+      round: 0,
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+      summary: {},
+    };
+    const sent = serve(() => ({ ...standalone, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(standalone)! } });
+    await userEvent.click(screen.getByTestId("devrun-continue-button"));
+    expect(sent).toContainEqual({
+      op: "devruns_resume",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      run_id: "cod-standalone",
+    });
+  });
+
+  it("shows no update or retrying text on a cancelled devrun that kept last_error", () => {
+    const cancelled = {
+      run_id: "cod-cancel",
+      kind: "coding",
+      engine: "brain",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      work_workflow_id: null,
+      status: "cancelled",
+      stage: "design",
+      round: 0,
+      waiting_for: "none",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.updateRequiredWaiting"],
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+      summary: {},
+    };
+    serve(() => ({ ...cancelled, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(cancelled)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.cancelled"]);
+    expect(screen.queryByTestId("devrun-update-required")).toBeNull();
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+    expect(screen.getByTestId("devrun-card").textContent).not.toContain(en["tammaAi.guide.updateRequiredWaiting"]);
+  });
 });

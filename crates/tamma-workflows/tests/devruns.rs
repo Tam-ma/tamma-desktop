@@ -19228,14 +19228,31 @@ fn old_release_mid_run_halt_cancels_remote_before_restarting_devrun() {
     brain.starts.store(0, Ordering::SeqCst);
     brain.start_keys.lock().unwrap().clear();
 
-    // Server unreachable: CancelRemote tries the old token, work run stays failed with escalation.
-    let still_failed = wf
+    // Server unreachable: CancelRemote tries the old token, fails, and workflow_resume returns a
+    // conflict so nothing in the transaction commits.
+    let err = wf
         .workflow_resume(
-            json!({"workflow_id": work_id, "wait": true}),
+            json!({
+                "workflow_id": work_id,
+                "wait": true,
+                "context": {"summary": "Do not store before cancel confirms."}
+            }),
             "local:person",
         )
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(err.code, tamma_core::ErrorCode::Conflict, "{err}");
+    assert_eq!(err.stable_code(), Some("TAMMA_AI.CANCEL.NOT_ENDED"));
+    assert_eq!(
+        err.message,
+        "Tamma AI has not confirmed that the earlier run ended. Press Continue again."
+    );
+    let still_failed = status(&wf, &work_id);
     assert_eq!(still_failed["status"], "failed", "{still_failed}");
+    assert!(
+        still_failed["outputs"]["supplied_context"].is_null(),
+        "rolled-back resume must not save supplied_context: {still_failed}"
+    );
+    assert!(f.h.events_of("WORKFLOW.RUN.RESUMED").is_empty());
     assert_eq!(
         *brain.cancel_calls.lock().unwrap(),
         vec!["tok-old-1".to_owned()]
@@ -19395,7 +19412,7 @@ fn debug_handoff_child_refused_at_start_waits_without_aborting_coding_parent() {
 /// After a restart, `recover()` followed by repeated `devruns_resume` calls tries an
 /// update-waiting run only once per process start (even while `active()` still answers with the
 /// run), while explicit Continue always tries again. An intervening network error switches the
-/// stall event and never produces a second waiting note; cancel clears the waiting error.
+/// stall event and never produces a second waiting note; cancel keeps the stored error.
 #[test]
 fn update_wait_retries_once_per_restart_intervening_error_and_cancel() {
     use tamma_workflows::devruns::DevDecision;
@@ -19527,17 +19544,94 @@ fn update_wait_retries_once_per_restart_intervening_error_and_cancel() {
     .unwrap();
     assert_eq!(brain.next_calls.lock().unwrap().len(), 2);
 
-    // Cancel while waiting clears last_error/last_error_code and cancels on the server.
+    // Cancel while waiting keeps last_error/last_error_code and cancels on the server.
     wf2.devruns_cancel(json!({"run_id": cod_id}), "local:person")
         .unwrap();
     let cancelled = get(&wf2, &cod_id);
     assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
-    assert!(cancelled["last_error"].is_null(), "{cancelled}");
-    assert!(cancelled["last_error_code"].is_null(), "{cancelled}");
+    assert_eq!(
+        cancelled["last_error"],
+        tamma_workflows::inputs::CLIENT_UPDATE_WAITING_MESSAGE,
+        "{cancelled}"
+    );
+    assert_eq!(
+        cancelled["last_error_code"],
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+        "{cancelled}"
+    );
     assert_eq!(
         *brain.cancel_calls.lock().unwrap(),
         vec!["tok-once-1".to_owned()]
     );
+}
+
+/// Explicit Continue on a standalone devrun passes `run_id` to `devruns.resume`: after a restart,
+/// calling it twice tries twice, while resuming without `run_id` still tries only once per restart.
+#[test]
+fn devruns_resume_with_run_id_retries_twice_after_restart() {
+    use tamma_workflows::devruns::DevDecision;
+
+    let f = fx();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: add summary.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let brain = RefusingDevBrain::new(
+        Kind::Coding,
+        "srv-standalone-1",
+        "tok-standalone-1",
+        DevDecision::Execute {
+            stage_id: coding::DESIGN.into(),
+            step_seq: 1,
+            brief: "Design summary.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        },
+    );
+    *brain.refuse_mid.lock().unwrap() = Some(tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED);
+
+    let wf = f.open();
+    wf.set_dev_brain(brain.clone());
+    let run_id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    assert_eq!(wf.devrun_drive(&run_id).unwrap(), "active");
+    assert_eq!(get(&wf, &run_id)["status"], "active");
+
+    // Restart 1: Continue twice with `run_id` tries twice; a follow-up resume without `run_id` skips it.
+    drop(wf);
+    brain.next_calls.lock().unwrap().clear();
+    let wf2 = f.open();
+    wf2.set_dev_brain(brain.clone());
+    wf2.devruns_resume(json!({"project_id": "proj", "run_id": run_id}))
+        .unwrap();
+    wf2.devruns_resume(json!({"project_id": "proj", "run_id": run_id}))
+        .unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 2);
+    wf2.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 2);
+
+    // Restart 2: resuming without `run_id` tries once per restart; Continue twice with `run_id` tries twice more.
+    drop(wf2);
+    brain.next_calls.lock().unwrap().clear();
+    let wf3 = f.open();
+    wf3.set_dev_brain(brain.clone());
+    wf3.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    wf3.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 1);
+    wf3.devruns_resume(json!({"project_id": "proj", "run_id": run_id}))
+        .unwrap();
+    wf3.devruns_resume(json!({"project_id": "proj", "run_id": run_id}))
+        .unwrap();
+    assert_eq!(brain.next_calls.lock().unwrap().len(), 3);
 }
 
 /// A lost start reply followed by a 426 refusal: Continue re-activates the SAME devrun row at

@@ -244,6 +244,17 @@ struct ListParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ResumeParams {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RouteParams {
     run_id: String,
     message_id: String,
@@ -1801,8 +1812,6 @@ impl Workflows {
                 let now = store::load(tx, &row.run_id)?;
                 let reason = if is_update_wait {
                     crate::engine::STALLED_UPDATE_REQUIRED
-                } else if is_not_available {
-                    crate::engine::STALLED_NOT_AVAILABLE
                 } else {
                     crate::engine::CODING_STALLED_CALL_FAILED
                 };
@@ -3488,11 +3497,8 @@ impl Workflows {
             row.wait = None;
             row.pending_receipt = None;
             row.pending_choice = None;
-            row.last_error = None;
             row.outcome_code = Some("cancelled".into());
             row.updated_at_ms = now_ms;
-            store::set_last_error_code(tx, run_id, None)?;
-            store::set_update_wait_noted(tx, run_id, false)?;
             store::save(tx, &row)?;
             event(
                 tx,
@@ -3532,7 +3538,7 @@ impl Workflows {
     /// with the server's open runs (the server wins on what a run waits for), replays any call
     /// that was in flight, and keeps waiting at the same step: nothing restarts a run.
     pub fn requirements_resume(&self, raw: Value) -> Result<Value> {
-        let p: ListParams = parse(raw)?;
+        let p: ResumeParams = parse(raw)?;
         self.requirements_settle_pairs(p.project_id.as_deref());
         let open: Vec<RequirementsRunRow> = self.read(|c| {
             store::list(
@@ -3626,6 +3632,9 @@ impl Workflows {
             if self.requirements_end_missing(run_id, wait_id.as_deref())? {
                 gone.push(run_id.clone());
             }
+        }
+        if let Some(run_id) = p.run_id.as_deref() {
+            lock(&self.update_wait_tried).remove(run_id);
         }
         for row in &open {
             if gone.contains(&row.run_id) {

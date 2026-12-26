@@ -306,6 +306,17 @@ struct ListParams {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeParams {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
 /// What Tamma saw of the tests when it last ran them: passed, failed, could not run, or did
 /// not run (no test command). Never more than it saw.
 fn test_results_sentence(facts: &Facts) -> &'static str {
@@ -9822,19 +9833,8 @@ impl Workflows {
             row.pending_receipt = None;
             row.pending_choice = None;
             row.pending_answer = None;
-            row.last_error = None;
             row.outcome_code = Some("cancelled".into());
             row.updated_at_ms = now_ms;
-            let mut data = store::data(tx, run_id)?;
-            if data.facts.last_error_code.is_some()
-                || data.facts.last_error_data.is_some()
-                || data.facts.update_wait_noted
-            {
-                data.facts.last_error_code = None;
-                data.facts.last_error_data = None;
-                data.facts.update_wait_noted = false;
-                store::save_facts(tx, run_id, &data.facts)?;
-            }
             store::save(tx, &row)?;
             devrun_event(
                 tx,
@@ -9921,7 +9921,7 @@ impl Workflows {
     /// `devruns.resume`: at startup and when a thread opens. Replays any call in flight and
     /// keeps every run at the step it was at: nothing restarts a run.
     pub fn devruns_resume(&self, raw: Value) -> Result<Value> {
-        let p: ListParams = parse(raw)?;
+        let p: ResumeParams = parse(raw)?;
         for r in self.read(store::cancel_pending)? {
             if let Some(token) = r.bookmark_token.clone() {
                 let kind = kind_of(&r);
@@ -9985,6 +9985,9 @@ impl Workflows {
             if let Err(e) = self.tx(|tx| self.sync_coding_sub_thread(tx, work)) {
                 tracing::warn!(workflow_id = %work, error = %e, "sub-thread resync on resume failed");
             }
+        }
+        if let Some(run_id) = p.run_id.as_deref() {
+            lock(&self.update_wait_tried).remove(run_id);
         }
         // Hand-offs first: a coding run's hand-off answer reads its debug run.
         let (children, roots): (Vec<&DevRunRow>, Vec<&DevRunRow>) =

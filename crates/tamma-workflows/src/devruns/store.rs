@@ -189,7 +189,7 @@ pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<DevRunRow> {
         .ok_or_else(|| WorkflowError::not_found("No debugging or coding run with that id."))
 }
 
-/// The open runs of a work run (a cancelled work run ends them).
+/// Whether `row` is active and waiting for an app update.
 pub(crate) fn is_update_waiting(conn: &Connection, row: &DevRunRow) -> Result<bool> {
     if row.status != status::ACTIVE || row.last_error.is_none() {
         return Ok(false);
@@ -199,6 +199,7 @@ pub(crate) fn is_update_waiting(conn: &Connection, row: &DevRunRow) -> Result<bo
     ))
 }
 
+/// The open runs of a work run (a cancelled work run ends them).
 pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
         "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active'

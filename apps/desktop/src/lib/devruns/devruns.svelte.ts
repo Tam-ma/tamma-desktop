@@ -617,7 +617,7 @@ class DevRunsStore {
     try {
       const op: DaemonOp = run.workWorkflowId
         ? { op: "workflow_resume", workflow_id: run.workWorkflowId, wait: false }
-        : { op: "devruns_resume", project_id: run.projectId, thread_id: run.threadId };
+        : { op: "devruns_resume", project_id: run.projectId, thread_id: run.threadId, run_id: run.runId };
       await this.call(op);
       this.error = null;
       await this.refresh();
