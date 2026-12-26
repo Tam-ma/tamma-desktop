@@ -564,7 +564,7 @@ impl DaemonExecutor {
         delivery: &mut Delivery,
         extra_input: Option<&str>,
     ) -> CallOutcome {
-        let permissions = match TurnPermissions::for_call(role, allowed_tools) {
+        let permissions = match TurnPermissions::for_turn(ctx.directive, role, allowed_tools) {
             Ok(p) => p,
             Err(err) => {
                 let detail = err.to_string();
@@ -613,6 +613,11 @@ impl DaemonExecutor {
         let is_review_vote = d.is_review_vote()
             || tamma_brain_client::triage::is_desktop_triage_review_stage(&d.stage_id);
         let is_review = d.is_review_operation(role);
+        // The flow says what the answer is (`is_review`); the role says who answers and what
+        // it is shown. A `reviewer` step that only reports still reads the change and the
+        // checks, starts fresh, runs on an account that did not write the change, and does not
+        // become one of its authors.
+        let as_reviewer = is_review || role == Role::Reviewer;
         // A triage or review turn never records a plan for the run.
         let plans = role.canonical() == CanonicalRole::Architect
             && d.stage_id != "clarify"
@@ -659,7 +664,7 @@ impl DaemonExecutor {
         }
         // The change under work, read before an implementing step starts a new one: a review
         // operation reviews it and the repairer repairs it.
-        let diff = if (is_review || role == Role::Repairer) && delivery.change.is_some() {
+        let diff = if (as_reviewer || role == Role::Repairer) && delivery.change.is_some() {
             match self.review_diff(ctx, delivery) {
                 Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
                 Err(()) => return CallOutcome::blocked("git_action.failed"),
@@ -682,11 +687,12 @@ impl DaemonExecutor {
                     .then_some(delivery.check_output.as_str());
                 let step = tamma_workflows::cloud_inputs::CloudStep {
                     role: role.as_str(),
+                    review: is_review,
                     stage_id: &d.stage_id,
                     step_seq: d.step_seq,
                     run_id: &run_id,
                     diff: diff.as_deref().map(String::as_str),
-                    checks: (is_review || role == Role::Repairer)
+                    checks: (as_reviewer || role == Role::Repairer)
                         .then_some(checks)
                         .flatten(),
                     live_turn_id: Some(live_turn_id.as_str()),
@@ -751,7 +757,7 @@ impl DaemonExecutor {
                 input.push_str("\nLocal verification output:\n");
                 input.push_str(&delivery.check_output);
             }
-            if is_review {
+            if as_reviewer {
                 if let Some(diff) = &diff {
                     input.push_str("\nLocal diff to review:\n");
                     input.push_str(diff);
@@ -813,7 +819,7 @@ Return a JSON object with:
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
-        let review_authors = if is_review && !is_triage {
+        let review_authors = if as_reviewer && !is_triage {
             tamma_providers::model_kinds::author_lists(&delivery.authors)
         } else {
             Default::default()
@@ -863,7 +869,7 @@ Return a JSON object with:
             review_author_reported_models: review_authors.2,
             start_at: None,
             ephemeral: true,
-            fresh_session: is_review,
+            fresh_session: as_reviewer,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns,
@@ -1110,7 +1116,7 @@ Return a JSON object with:
                         .map(str::to_owned);
                     // Every step that produced content (a plan, a spec, a change, a test) is an
                     // author: a later review must not be one of them, nor resume their session.
-                    if !is_review && !is_triage {
+                    if !as_reviewer && !is_triage {
                         let vendor = v
                             .get("vendor")
                             .and_then(Value::as_str)
@@ -1149,9 +1155,13 @@ Return a JSON object with:
                         .flatten()
                         .map(|(_, open)| open)
                         .unwrap_or_default();
-                    delivery.approved = verdict == Some(Some(true));
-                    if delivery.approved {
-                        delivery.refused = false;
+                    // A step that only reports neither gives nor clears an approval (one that
+                    // may write already cleared it, before its turn).
+                    if is_review || !d.declares_report() {
+                        delivery.approved = verdict == Some(Some(true));
+                        if delivery.approved {
+                            delivery.refused = false;
+                        }
                     }
                     // A plan or step output this computer could not save would leave later steps
                     // or completion checks reading stale or missing state: fail closed instead of
@@ -1186,12 +1196,15 @@ Return a JSON object with:
                         };
                         if !output_unsaved && verdict != Some(None) {
                             // Kept on this computer for later steps (the server gets a hash).
-                            if let Err(e) = w.keep_cloud_output(
+                            if let Err(e) = w.keep_cloud_step(
                                 wf,
                                 ctx.run_id,
-                                role.as_str(),
-                                &d.stage_id,
-                                d.step_seq,
+                                &tamma_workflows::cloud_inputs::StepRow {
+                                    stage_id: d.stage_id.clone(),
+                                    step_seq: d.step_seq,
+                                    role: role.as_str().to_owned(),
+                                },
+                                Some(is_review),
                                 &text_to_keep,
                             ) {
                                 tracing::warn!(
@@ -2510,6 +2523,7 @@ impl DaemonExecutor {
             (Some(w), Some(wf)) => {
                 let step = tamma_workflows::cloud_inputs::CloudStep {
                     role: d.role.as_str(),
+                    review: d.is_review_operation(d.role),
                     stage_id: &d.stage_id,
                     step_seq: d.step_seq,
                     run_id: ctx.run_id,
@@ -3061,12 +3075,15 @@ impl ExactCallExecutor for DaemonExecutor {
             if let Ok(Some(parent_step)) =
                 w.cloud_step_output_by_stage(&wf.workflow_id, parent_run_id, stage)
             {
-                let _ = w.keep_cloud_output(
+                let _ = w.keep_cloud_step(
                     wf,
                     child_run_id,
-                    &parent_step.role,
-                    stage,
-                    parent_step.step_seq,
+                    &tamma_workflows::cloud_inputs::StepRow {
+                        stage_id: stage.clone(),
+                        step_seq: parent_step.step_seq,
+                        role: parent_step.role,
+                    },
+                    parent_step.review,
                     &parent_step.text,
                 );
             }
@@ -3448,6 +3465,7 @@ impl DaemonExecutor {
                 let checks = (!check_output.trim().is_empty()).then_some(check_output.as_str());
                 let step = tamma_workflows::cloud_inputs::CloudStep {
                     role: routed,
+                    review: true,
                     stage_id: &d.stage_id,
                     step_seq: d.step_seq,
                     run_id: &run_id,
@@ -3813,12 +3831,15 @@ Return a JSON object with:
         let mut persistence_failed = false;
         match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
-                if let Err(e) = w.keep_cloud_output(
+                if let Err(e) = w.keep_cloud_step(
                     wf,
                     ctx.run_id,
-                    d.role.as_str(),
-                    &d.stage_id,
-                    d.step_seq,
+                    &tamma_workflows::cloud_inputs::StepRow {
+                        stage_id: d.stage_id.clone(),
+                        step_seq: d.step_seq,
+                        role: d.role.as_str().to_owned(),
+                    },
+                    Some(true),
                     combined.as_str(),
                 ) {
                     tracing::warn!(
@@ -4119,6 +4140,24 @@ impl TurnPermissions {
         if !self.actions.contains(&action) {
             self.actions.push(action);
         }
+    }
+
+    /// [`Self::for_call`] for a step's turn. The review question of a step that only reports asks
+    /// for that; the action it is judged by stays the same.
+    pub(crate) fn for_turn(
+        d: &tamma_brain_client::protocol::StepDirective,
+        role: Role,
+        names: &[String],
+    ) -> Result<Self, tamma_workflows::brain_tools::ToolAllowlistError> {
+        let mut p = Self::for_call(role, names)?;
+        if d.declares_report() && !d.is_review_operation(role) {
+            for (action, title) in &mut p.actions {
+                if *action == "agent-action:review-diff" {
+                    *title = "Read the project changes and report on them?";
+                }
+            }
+        }
+        Ok(p)
     }
 
     pub(crate) fn for_call(
@@ -9421,6 +9460,7 @@ mod tests {
     mod probe816;
     mod reads_stages;
     mod refused_test_edit;
+    mod reporting_step;
     mod review_progress;
     mod role_floor;
     mod seats;

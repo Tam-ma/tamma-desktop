@@ -8138,7 +8138,7 @@ impl Workflows {
             if let Some(s) = kept
                 .iter()
                 .rev()
-                .find(|s| s.role == role && s.stage_id != "clarify")
+                .find(|s| s.role == role && s.stage_id != "clarify" && !s.is_review())
             {
                 out.push((
                     kind,
@@ -8199,7 +8199,7 @@ impl Workflows {
                     ),
                 ));
             }
-        } else if let Some(s) = kept.iter().rev().find(|s| s.role == "reviewer") {
+        } else if let Some(s) = kept.iter().rev().find(|s| s.is_review()) {
             out.push((
                 InputKind::ReviewHistory,
                 format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq),

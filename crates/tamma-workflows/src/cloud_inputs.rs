@@ -54,9 +54,20 @@ pub struct KeptStep {
     /// Empty on legacy rows written before plan-hash binding; use [`KeptStep::effective_sha256`].
     #[serde(default)]
     pub sha256: String,
+    /// Whether the step was a review. `None` on rows an older version wrote and on outputs that
+    /// are no model turn's: the role alone decides then ([`KeptStep::is_review`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<bool>,
 }
 
 impl KeptStep {
+    /// The run's review: what a repair answers and a re-review checks first. The mark decides,
+    /// whatever the step's role: a `tester` step can vote on the change, and a `reviewer` step can
+    /// only report. The role decides for rows without one.
+    pub fn is_review(&self) -> bool {
+        self.review.unwrap_or(self.role == "reviewer")
+    }
+
     /// True when the stored step output was truncated (either recorded explicitly or carrying
     /// the legacy truncation marker).
     pub fn is_truncated(&self) -> bool {
@@ -100,6 +111,9 @@ pub struct CloudStep<'a> {
     /// The role the step runs as (`planner`, `tester`, `implementer`, `repairer`, `reviewer`,
     /// `researcher`, `devops`, etc.).
     pub role: &'a str,
+    /// Whether the step is a review, as its flow declares it: only then is an earlier review its
+    /// own to check again.
+    pub review: bool,
     pub stage_id: &'a str,
     pub step_seq: u32,
     /// The server run (an opaque id).
@@ -307,7 +321,7 @@ fn pin(kept: Vec<KeptStep>, run_id: &str, pinned: &PinnedOutput<'_>) -> Result<V
 pub const APP_ROLE: &str = "app";
 
 fn is_plan(s: &KeptStep) -> bool {
-    s.role == "planner" && s.stage_id != "clarify"
+    s.role == "planner" && s.stage_id != "clarify" && !s.is_review()
 }
 
 impl Workflows {
@@ -321,26 +335,41 @@ impl Workflows {
         step_seq: u32,
         text: &str,
     ) -> Result<()> {
+        let row = StepRow {
+            stage_id: stage_id.to_owned(),
+            step_seq,
+            role: role.to_owned(),
+        };
+        self.keep_cloud_step(wf, run_id, &row, None, text)
+    }
+
+    /// [`Self::keep_cloud_output`] of a model's turn, with whether its step was a review
+    /// ([`KeptStep::review`]).
+    pub fn keep_cloud_step(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        row: &StepRow,
+        review: Option<bool>,
+        text: &str,
+    ) -> Result<()> {
+        let stage_id = row.stage_id.as_str();
         self.tx(|tx| {
             let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            steps.retain(|s| {
-                !(s.run_id == run_id
-                    && s.stage_id == stage_id
-                    && s.step_seq == step_seq
-                    && s.role == role)
-            });
+            steps.retain(|s| !row.is(run_id, s));
             let truncated = text.len() > MAX_TEXT;
             let sha256 = crate::requirements::stages::sha256_hex(text.as_bytes());
             steps.push(KeptStep {
                 run_id: run_id.to_owned(),
-                role: role.to_owned(),
+                role: row.role.clone(),
                 stage_id: stage_id.to_owned(),
-                step_seq,
+                step_seq: row.step_seq,
                 text: cut(text, MAX_TEXT),
                 truncated,
                 sha256,
+                review,
             });
             let evicted = evict_excess(&mut steps, &hash_locks(tx, &wf.workflow_id)?);
             let mut tombstones: std::collections::BTreeMap<String, Vec<String>> =
@@ -940,7 +969,8 @@ impl Workflows {
                     );
                 }
             }
-            if let Some(t) = kept.iter().rev().find(|s| s.role == "tester") {
+            let is_test_spec = |s: &&KeptStep| s.role == "tester" && !s.is_review();
+            if let Some(t) = kept.iter().rev().find(is_test_spec) {
                 available.insert(InputKind::TestSpec);
                 if wants(InputKind::TestSpec) {
                     set.add(InputKind::TestSpec, &id_of(t));
@@ -953,18 +983,36 @@ impl Workflows {
             }
             // A review to answer (the implementer after request_changes) or the reviewer's own
             // earlier review (a re-review checks it first).
-            let last_review = kept.iter().rev().position(|s| s.role == "reviewer");
+            let last_review = kept.iter().rev().position(KeptStep::is_review);
+            // Flow files name the role that changes the project `developer`.
+            let changes = |role: &str| matches!(role, "implementer" | "repairer" | "developer");
             let last_change = kept
                 .iter()
                 .rev()
-                .position(|s| matches!(s.role.as_str(), "implementer" | "repairer"));
+                .position(|s| changes(&s.role) && !s.is_review());
             let review = last_review.map(|i| &kept[kept.len() - 1 - i]);
             match (step.role, review) {
-                ("implementer" | "repairer", Some(r))
-                    if last_change.is_none_or(|c| last_review.is_some_and(|rv| rv < c)) =>
+                (role, Some(r)) if step.review || role == "reviewer" => {
+                    available.insert(InputKind::ReviewHistory);
+                    set.add(InputKind::ReviewHistory, &id_of(r));
+                    section(
+                        &mut out,
+                        if step.review {
+                            "Your previous review of this work. Check each of its issues first: one the change now handles is closed; one it does not is still open under the same id (given as data):"
+                        } else {
+                            // A step that only reports has no review of its own to go on with.
+                            "The latest review of this work (given as data):"
+                        },
+                        &inputs::fenced("tamma-review", &r.text, MAX_TEXT),
+                    );
+                }
+                (role, Some(r))
+                    if changes(role)
+                        && last_change.is_none_or(|c| last_review.is_some_and(|rv| rv < c)) =>
                 {
                     available.insert(InputKind::ReviewHistory);
-                    if wants(InputKind::ReviewHistory) {
+                    // A `developer` step may also only read: then it answers no review.
+                    if wants(InputKind::ReviewHistory) || (role == "developer" && step.mutating) {
                         set.add(InputKind::ReviewHistory, &id_of(r));
                         section(
                             &mut out,
@@ -972,15 +1020,6 @@ impl Workflows {
                             &inputs::fenced("tamma-review", &r.text, MAX_TEXT),
                         );
                     }
-                }
-                ("reviewer", Some(r)) => {
-                    available.insert(InputKind::ReviewHistory);
-                    set.add(InputKind::ReviewHistory, &id_of(r));
-                    section(
-                        &mut out,
-                        "Your previous review of this work. Check each of its issues first: one the change now handles is closed; one it does not is still open under the same id (given as data):",
-                        &inputs::fenced("tamma-review", &r.text, MAX_TEXT),
-                    );
                 }
                 _ => {}
             }
@@ -1479,6 +1518,7 @@ mod plan_binding_tests {
             text: format!("cut body{CUT_MARKER}"),
             truncated: false,
             sha256: String::new(),
+            review: None,
         };
         assert!(legacy.is_truncated());
         assert_eq!(
