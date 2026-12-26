@@ -317,7 +317,7 @@ impl Denied {
         for root in &looked {
             // Not twice for a folder in another one.
             if !looked.iter().any(|o| o != root && root.starts_with(o)) {
-                let (found, ext) = env_files(root, SCAN_LIMIT).ok_or_else(too_many)?;
+                let (found, ext) = env_files(root, &open, SCAN_LIMIT).ok_or_else(too_many)?;
                 denied.close_env_files(&found, &open, &mut covered);
                 external_links.extend(ext);
             }
@@ -396,7 +396,7 @@ impl Denied {
             } else {
                 &["", "/**"]
             };
-            self.all_but(p, &way, &rest, ends, &[]);
+            self.all_but(p, &way, &rest, ends);
         } else if cfg!(target_os = "macos") {
             let refs: Vec<&PathBuf> = rest.iter().collect();
             self.emit_left(p, &refs, &[MACOS_TREE_END]);
@@ -412,17 +412,9 @@ impl Denied {
 
     /// Closes everything in `dir` but `way`, or what `ends` names in it: names that start
     /// differently as patterns, the few that start the same grouped in braces on macOS or one by
-    /// one. The patterns cover names added later too. A name that starts with one of `skip` stays
-    /// as it is.
-    fn all_but(
-        &mut self,
-        dir: &Path,
-        way: &[PathBuf],
-        rest: &[PathBuf],
-        ends: &[&str],
-        skip: &[char],
-    ) {
-        if way.is_empty() && skip.is_empty() && ends == [MACOS_ENV_END] {
+    /// one. The patterns cover names added later too.
+    fn all_but(&mut self, dir: &Path, way: &[PathBuf], rest: &[PathBuf], ends: &[&str]) {
+        if way.is_empty() && ends == [MACOS_ENV_END] {
             if !rest.is_empty() {
                 self.close_env_pattern_at(dir);
             }
@@ -434,10 +426,7 @@ impl Denied {
                 .map(|n| n.chars().collect::<Vec<_>>())
         };
         let keep: Vec<Vec<char>> = way.iter().filter_map(name).collect();
-        let mut left: Vec<&PathBuf> = rest
-            .iter()
-            .filter(|p| !name(p).is_some_and(|n| n.first().is_some_and(|c| skip.contains(c))))
-            .collect();
+        let mut left: Vec<&PathBuf> = rest.iter().collect();
         let mut starts: BTreeSet<Vec<char>> = BTreeSet::from([Vec::new()]);
         for at in 0..LETTERS {
             if left.len() <= MANY {
@@ -459,9 +448,6 @@ impl Denied {
                     s.push(*c);
                     s
                 }));
-                if at == 0 {
-                    letters.extend(skip);
-                }
                 // At the end `-` is that letter.
                 let dash = letters.remove(&'-');
                 let mut not: String = letters.iter().collect();
@@ -553,10 +539,16 @@ impl Denied {
 
     fn close_env_files(&mut self, found: &[PathBuf], open: &[PathBuf], covered: &mut Vec<PathBuf>) {
         for f in found {
-            self.add(f);
-            // Where a link leads.
             if let Some(there) = real(f).filter(|t| t != f) {
                 self.close(&there, open, covered);
+                if !open
+                    .iter()
+                    .any(|o| o.starts_with(f) || o.starts_with(&there))
+                {
+                    self.add(f);
+                }
+            } else {
+                self.close(f, open, covered);
             }
         }
     }
@@ -717,41 +709,47 @@ impl Denied {
                 };
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if is_env_name(&name) {
-                    if !(ft.is_dir() && p.join("pyvenv.cfg").exists()) {
-                        self.close_env_files(&[p], &[], &mut Vec::new());
-                    }
-                } else if ft.is_dir() {
-                    if work.iter().any(|w| w.starts_with(&p)) {
-                        way.push(p);
-                    } else {
-                        rest.push(p);
-                    }
+                // Check whether this folder leads to (or is) a `work` folder BEFORE matching
+                // `.env*` names, so projects inside or named `.env*` stay open on the way.
+                if ft.is_dir() && work.iter().any(|w| w.starts_with(&p)) {
+                    way.push(p);
                 } else if ft.is_symlink() {
                     if let Some(target) = real(&p) {
-                        if target.is_dir() {
-                            if work.iter().any(|w| {
+                        if target.is_dir()
+                            && work.iter().any(|w| {
                                 w.starts_with(&p) || w.starts_with(&target) || target.starts_with(w)
-                            }) {
-                                way.push(p);
-                                if target.parent().is_some()
-                                    && !work.iter().any(|w| target.starts_with(w))
-                                    && queued.insert(target.clone())
-                                {
-                                    on_the_way.push((ring, target));
-                                }
-                            } else {
-                                rest.push(p);
-                                if !covered.iter().any(|c| target.starts_with(c)) {
-                                    link_targets.push(target);
-                                }
+                            })
+                        {
+                            way.push(p);
+                            if target.parent().is_some()
+                                && !work.iter().any(|w| target.starts_with(w))
+                                && queued.insert(target.clone())
+                            {
+                                on_the_way.push((ring, target));
+                            }
+                        } else if is_env_name(&name) {
+                            if !(target.is_dir() && target.join("pyvenv.cfg").exists()) {
+                                self.close_env_files(&[p], work, &mut Vec::new());
+                            }
+                        } else if target.is_dir() {
+                            rest.push(p);
+                            if !covered.iter().any(|c| target.starts_with(c)) {
+                                link_targets.push(target);
                             }
                         }
+                    } else if is_env_name(&name) {
+                        self.close_env_files(&[p], work, &mut Vec::new());
                     }
+                } else if is_env_name(&name) {
+                    if !(ft.is_dir() && p.join("pyvenv.cfg").exists()) {
+                        self.close_env_files(&[p], work, &mut Vec::new());
+                    }
+                } else if ft.is_dir() {
+                    rest.push(p);
                 }
             }
             if use_patterns {
-                self.all_but(&dir, &way, &rest, &[MACOS_ENV_END], &[]);
+                self.all_but(&dir, &way, &rest, &[MACOS_ENV_END]);
                 for target in link_targets {
                     self.close_env_pattern_at(&target);
                 }
@@ -774,13 +772,17 @@ impl Denied {
         // huge folder under home can never starve siblings of the project or original checkout.
         let mut visited: HashSet<PathBuf> = HashSet::new();
         let (seen, hit_non_home) =
-            self.close_env_elsewhere_bfs(&non_home_rings, limit, &mut visited);
+            self.close_env_elsewhere_bfs(&non_home_rings, work, limit, &mut visited);
         if hit_non_home {
             return true;
         }
         let home_rings = [home_starts];
-        let (_, hit_home) =
-            self.close_env_elsewhere_bfs(&home_rings, limit.saturating_sub(seen), &mut visited);
+        let (_, hit_home) = self.close_env_elsewhere_bfs(
+            &home_rings,
+            work,
+            limit.saturating_sub(seen),
+            &mut visited,
+        );
         hit_home
     }
 
@@ -967,6 +969,7 @@ impl Denied {
     fn close_env_elsewhere_bfs(
         &mut self,
         rings: &[Vec<PathBuf>],
+        work: &[PathBuf],
         limit: usize,
         visited: &mut HashSet<PathBuf>,
     ) -> (usize, bool) {
@@ -1019,7 +1022,7 @@ impl Denied {
                     if seen > limit {
                         if !found.is_empty() {
                             found.sort();
-                            self.close_env_files(&found, &[], &mut Vec::new());
+                            self.close_env_files(&found, work, &mut Vec::new());
                         }
                         return (seen, true);
                     }
@@ -1050,7 +1053,7 @@ impl Denied {
             }
             if !found.is_empty() {
                 found.sort();
-                self.close_env_files(&found, &[], &mut Vec::new());
+                self.close_env_files(&found, work, &mut Vec::new());
             }
             wave += 1;
         }
@@ -1305,8 +1308,9 @@ fn is_env_name(name: &str) -> bool {
 /// Every `.env` file below `root`, plus resolved targets of folder symbolic links pointing
 /// outside `root` (never walked inside the project scan so linked build outputs or datasets
 /// cannot trigger the project scan limit); `None` when `root` has more than `limit` entries.
+/// Folders that lead to (or are) an `open` path stay open even if named `.env*`.
 /// Leaves out installed packages, Git's folder and what is below cargo's `target`.
-fn env_files(root: &Path, limit: usize) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+fn env_files(root: &Path, open: &[PathBuf], limit: usize) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut found = Vec::new();
     let mut external_links = Vec::new();
     let mut seen = 0;
@@ -1330,26 +1334,39 @@ fn env_files(root: &Path, limit: usize) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> 
             let name = e.file_name();
             let name = name.to_string_lossy();
             let path = e.path();
-            if is_env_name(&name) {
+            if ft.is_dir() && open.iter().any(|o| o.starts_with(&path)) {
+                dirs.push(path);
+            } else if ft.is_symlink() {
+                if let Some(target) = real(&path) {
+                    if target.is_dir()
+                        && open.iter().any(|o| {
+                            o.starts_with(&path) || o.starts_with(&target) || target.starts_with(o)
+                        })
+                    {
+                        continue;
+                    }
+                    if is_env_name(&name) {
+                        if !(target.is_dir() && target.join("pyvenv.cfg").exists()) {
+                            found.push(path);
+                        }
+                    } else if !cache
+                        && !matches!(&*name, "node_modules" | ".git")
+                        && target.is_dir()
+                        && !target.starts_with(root)
+                        && !external_links.contains(&target)
+                    {
+                        external_links.push(target);
+                    }
+                } else if is_env_name(&name) {
+                    found.push(path);
+                }
+            } else if is_env_name(&name) {
                 // A Python environment can have that name.
                 if !(ft.is_dir() && path.join("pyvenv.cfg").exists()) {
                     found.push(path);
                 }
-            } else if !cache && !matches!(&*name, "node_modules" | ".git") {
-                if ft.is_dir() {
-                    dirs.push(path);
-                } else if ft.is_symlink() {
-                    // Never follow folder links inside the project scan: collect external targets
-                    // to be covered like other folders (pattern on macOS, bounded BFS elsewhere).
-                    if let Some(target) = real(&path) {
-                        if target.is_dir()
-                            && !target.starts_with(root)
-                            && !external_links.contains(&target)
-                        {
-                            external_links.push(target);
-                        }
-                    }
-                }
+            } else if !cache && !matches!(&*name, "node_modules" | ".git") && ft.is_dir() {
+                dirs.push(path);
             }
         }
     }
@@ -1697,7 +1714,7 @@ mod tests {
             "app/target/.env",
             "app/web/target/v1/.env",
         ]);
-        let (found, ext) = env_files(&h.at("app"), 1_000).unwrap();
+        let (found, ext) = env_files(&h.at("app"), &[], 1_000).unwrap();
         let want = [
             "app/api/v1/.env",
             "app/target/.env",
@@ -1705,7 +1722,7 @@ mod tests {
         ];
         assert_eq!(found, want.map(|p| h.at(p)));
         assert!(ext.is_empty());
-        assert_eq!(env_files(&h.at("app"), 3), None);
+        assert_eq!(env_files(&h.at("app"), &[], 3), None);
     }
 
     /// Other projects' `.env` files are closed too, by patterns that can't match in the project:
@@ -2017,7 +2034,8 @@ mod tests {
             h_lim.put(&format!("big-dataset/f{i}"), "x");
         }
         std::os::unix::fs::symlink(h_lim.at("big-dataset"), h_lim.at("proj/bazel-out")).unwrap();
-        let (found, ext) = env_files(&h_lim.at("proj"), 5).expect("project scan ignores link size");
+        let (found, ext) =
+            env_files(&h_lim.at("proj"), &[], 5).expect("project scan ignores link size");
         assert!(found.is_empty());
         assert_eq!(ext, vec![h_lim.at("big-dataset")]);
         // And in the bounded non-pattern BFS scan, entries inside a linked folder count toward
@@ -2474,6 +2492,135 @@ mod tests {
             assert!(!closed(&d, &h.at(&format!("nested-{i:03}/open.txt"))));
         }
         assert!(!closed(&d, &h.at("app/main.rs")));
+    }
+
+    /// A folder named `.env*` that leads to the project, or is the project itself, must stay open
+    /// across `close_env_elsewhere`, `env_files`, and `close_env_files`, while sibling `.env*`
+    /// names beside it stay closed.
+    #[test]
+    fn project_in_or_named_dot_env_folder_stays_open_while_sibling_envs_close() {
+        // 1. Project under a `.env*` parent folder (`code/.envs/myproj`).
+        let h1 = Home::new(&[
+            "code/.envs/myproj/src/main.rs",
+            "code/.envs/myproj/.env",
+            "code/.envs/myproj/.env.example",
+            "code/.envs/.env",
+            "code/.envs/other/.env",
+            "code/.env",
+            "code/.env-sibling/secret",
+            "code/other/.env",
+        ]);
+        let d1 = h1.denied("code/.envs/myproj");
+        for p in [
+            "code/.envs/myproj/src/main.rs",
+            "code/.envs/myproj/.env.example",
+        ] {
+            assert!(!closed(&d1, &h1.at(p)), "parent .envs open {p}: {d1:?}");
+        }
+        for p in [
+            "code/.envs/myproj/.env",
+            "code/.envs/.env",
+            "code/.envs/other/.env",
+            "code/.env",
+            "code/.env-sibling/secret",
+            "code/other/.env",
+        ] {
+            assert!(closed(&d1, &h1.at(p)), "parent .envs closed {p}: {d1:?}");
+        }
+        // Same check on the non-pattern (Linux/Windows) BFS path.
+        let mut d1_bfs = Denied::default();
+        d1_bfs.close_env_elsewhere_with_limit(
+            Some(&h1.at("code/.envs/myproj")),
+            &[h1.at("code/.envs/myproj")],
+            std::slice::from_ref(&h1.root),
+            &[],
+            &[],
+            false,
+            1_000,
+        );
+        assert!(
+            !closed(&d1_bfs, &h1.at("code/.envs/myproj/src/main.rs")),
+            "bfs parent .envs open: {d1_bfs:?}"
+        );
+        for p in [
+            "code/.envs/.env",
+            "code/.envs/other/.env",
+            "code/.env",
+            "code/.env-sibling/secret",
+            "code/other/.env",
+        ] {
+            assert!(
+                closed(&d1_bfs, &h1.at(p)),
+                "bfs parent .envs closed {p}: {d1_bfs:?}"
+            );
+        }
+
+        // 2. Project folder itself named `.env-tools`.
+        let h2 = Home::new(&[
+            "code/.env-tools/src/lib.rs",
+            "code/.env-tools/.env",
+            "code/.env-tools/.env.example",
+            "code/.env",
+            "code/.env-other/secret",
+            "code/shop/.env",
+        ]);
+        let d2 = h2.denied("code/.env-tools");
+        for p in ["code/.env-tools/src/lib.rs", "code/.env-tools/.env.example"] {
+            assert!(!closed(&d2, &h2.at(p)), "self .env-tools open {p}: {d2:?}");
+        }
+        for p in [
+            "code/.env-tools/.env",
+            "code/.env",
+            "code/.env-other/secret",
+            "code/shop/.env",
+        ] {
+            assert!(closed(&d2, &h2.at(p)), "self .env-tools closed {p}: {d2:?}");
+        }
+
+        // 3. Project subfolder under `.envs` inside a Git repository (`env_files` scan root is `repo`).
+        let h3 = Home::new(&[
+            "repo/.git/HEAD",
+            "repo/.envs/subproj/src/app.rs",
+            "repo/.envs/subproj/.env",
+            "repo/.envs/.env",
+            "repo/.envs/other/.env",
+            "repo/.env",
+            "repo/.env-other/secret",
+        ]);
+        let d3 = h3.denied("repo/.envs/subproj");
+        assert!(
+            !closed(&d3, &h3.at("repo/.envs/subproj/src/app.rs")),
+            "repo .envs open: {d3:?}"
+        );
+        for p in [
+            "repo/.envs/subproj/.env",
+            "repo/.envs/.env",
+            "repo/.envs/other/.env",
+            "repo/.env",
+            "repo/.env-other/secret",
+        ] {
+            assert!(closed(&d3, &h3.at(p)), "repo .envs closed {p}: {d3:?}");
+        }
+
+        // 4. `close_env_files` itself keeps open paths inside a `.env*` folder open.
+        let mut d4 = Denied::default();
+        d4.close_env_files(
+            &[h1.at("code/.envs")],
+            &[h1.at("code/.envs/myproj")],
+            &mut Vec::new(),
+        );
+        assert!(
+            !closed(&d4, &h1.at("code/.envs/myproj/src/main.rs")),
+            "close_env_files open: {d4:?}"
+        );
+        assert!(
+            closed(&d4, &h1.at("code/.envs/.env")),
+            "close_env_files sibling .env: {d4:?}"
+        );
+        assert!(
+            closed(&d4, &h1.at("code/.envs/other/.env")),
+            "close_env_files sibling other: {d4:?}"
+        );
     }
 
     /// Times `Denied::find` before a turn on this machine, printing only numbers (no file names).
