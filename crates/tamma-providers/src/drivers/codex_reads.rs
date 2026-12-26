@@ -29,10 +29,10 @@ use crate::driver::{DriverContext, ProviderError};
 
 /// From this many entries a folder is written as patterns. Only macOS needs it: elsewhere Codex
 /// covers each path on its own, and patterns there are looked up on the disk.
-const MANY: usize = if cfg!(target_os = "macos") {
-    12
+const MANY: Option<usize> = if cfg!(target_os = "macos") {
+    Some(12)
 } else {
-    usize::MAX
+    None
 };
 /// The longest list Codex starts with in good time (macOS: 150 paths half a second, 300 five).
 const LONGEST: usize = if cfg!(target_os = "macos") {
@@ -390,7 +390,7 @@ impl Denied {
         let (way, rest): (Vec<PathBuf>, Vec<PathBuf>) = children
             .into_iter()
             .partition(|c| open.iter().any(|o| o.starts_with(c)));
-        if rest.len() > MANY {
+        if MANY.is_some_and(|many| rest.len() > many) {
             let ends: &[&str] = if cfg!(target_os = "macos") {
                 &[MACOS_TREE_END]
             } else {
@@ -429,7 +429,7 @@ impl Denied {
         let mut left: Vec<&PathBuf> = rest.iter().collect();
         let mut starts: BTreeSet<Vec<char>> = BTreeSet::from([Vec::new()]);
         for at in 0..LETTERS {
-            if left.len() <= MANY {
+            if MANY.is_none_or(|many| left.len() <= many) {
                 break;
             }
             let mut next = BTreeSet::new();
