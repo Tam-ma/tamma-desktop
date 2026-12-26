@@ -199,21 +199,25 @@ describe("RequirementsCard", () => {
     expect(screen.getByTestId("requirements-route-new")).toHaveTextContent(en["requirements.route.newRequest"]);
   });
 
-  it("shows waiting text and the Update Tamma button when refused mid-run (EN and AR)", async () => {
+  it("shows waiting text, Update Tamma, and Continue when refused mid-run (EN and AR)", async () => {
     const { ui } = await import("../../stores/ui.svelte");
     const { updates } = await import("../../stores/updates.svelte");
     const settingsSpy = vi.spyOn(ui, "showSettings").mockImplementation(() => {});
     const checkSpy = vi.spyOn(updates, "check").mockResolvedValue();
 
+    const sent: DaemonOp[] = [];
     const waiting = {
       ...raw("req-upd", "ask", "wait-ask-1"),
+      work_workflow_id: "wf-req-1",
       waiting_for_you: false,
       wait: null,
       last_error: en["tammaAi.guide.updateRequiredWaiting"],
       last_error_code: "PROTOCOL.UPDATE_REQUIRED",
     };
-    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) =>
-      args.op.op === "requirements_get" ? { ...waiting, held_messages: [] } : { runs: [] }) as never);
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      sent.push(args.op);
+      return args.op.op === "requirements_get" ? { ...waiting, held_messages: [] } : { runs: [] };
+    }) as never);
 
     render(RequirementsCard, { props: { run: normalizeRun(waiting)! } });
     const status = screen.getByTestId("requirements-status");
@@ -228,11 +232,41 @@ describe("RequirementsCard", () => {
     expect(settingsSpy).toHaveBeenCalledWith("updates");
     expect(checkSpy).toHaveBeenCalled();
 
+    const cont = screen.getByTestId("requirements-continue-button");
+    expect(cont).toHaveTextContent("Continue");
+    await userEvent.click(cont);
+    expect(sent).toContainEqual({ op: "workflow_resume", workflow_id: "wf-req-1", wait: false });
+
     cleanup();
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
     render(RequirementsCard, { props: { run: normalizeRun(waiting)! } });
     expect(screen.getByTestId("requirements-update-required")).toHaveTextContent(ar["tammaAi.guide.updateRequiredWaiting"]);
     expect(screen.getByTestId("requirements-update-button")).toHaveTextContent(ar["tammaAi.guide.updateButton"]);
+    expect(screen.getByTestId("requirements-continue-button")).toHaveTextContent(ar["completion.nextStep.continue"]);
+  });
+
+  it("shows not-available guidance and a working Continue instead of retrying text on WORKFLOW.NOT_AVAILABLE", async () => {
+    const sent: DaemonOp[] = [];
+    const unavailable = {
+      ...raw("req-unavail", "ask", "wait-ask-1"),
+      work_workflow_id: "wf-unavail-1",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.notAvailable"],
+      last_error_code: "WORKFLOW.NOT_AVAILABLE",
+    };
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      sent.push(args.op);
+      return args.op.op === "requirements_get" ? { ...unavailable, held_messages: [] } : { runs: [] };
+    }) as never);
+
+    render(RequirementsCard, { props: { run: normalizeRun(unavailable)! } });
+    expect(screen.getByTestId("requirements-status")).toHaveTextContent("Gathering requirements — waiting");
+    const box = screen.getByTestId("requirements-not-available");
+    expect(box).toHaveTextContent(en["tammaAi.guide.notAvailable"]);
+    expect(screen.queryByTestId("requirements-retrying")).toBeNull();
+    await userEvent.click(screen.getByTestId("requirements-continue-button"));
+    expect(sent).toContainEqual({ op: "workflow_resume", workflow_id: "wf-unavail-1", wait: false });
   });
 });

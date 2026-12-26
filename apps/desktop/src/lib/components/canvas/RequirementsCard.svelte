@@ -33,6 +33,7 @@
   const held = $derived(detail?.heldMessages ?? []);
   const active = $derived(run.status === "active");
   const updateRequired = $derived(active && guidanceFor(run.lastErrorCode) === "updateRequired");
+  const notAvailable = $derived(active && guidanceFor(run.lastErrorCode) === "notAvailable");
   // The document on screen is the one this approval is about (a change rewrites it).
   const documentReady = $derived(approving && wait !== null && detail?.wait?.waitId === wait.waitId && !!detail.document);
   let section = $state<HTMLElement | null>(null);
@@ -146,10 +147,21 @@
   const status = $derived.by(() => {
     if (!active) return i18n.t(`requirements.status.ended.${run.status === "completed" || run.status === "cancelled" || run.status === "escalated" ? run.status : "halted"}` as MessageKey);
     if (updateRequired) return i18n.t("requirements.status.updateRequired");
+    if (notAvailable) return i18n.t("requirements.status.notAvailable");
     if (run.waitingForYou && run.stage === "ask") return i18n.t("requirements.status.ask", { round: Math.max(1, run.round) });
     if (run.waitingForYou && run.stage === "approve") return i18n.t("requirements.status.approve");
     return i18n.t("requirements.status.working", { stage: i18n.t(`requirements.stage.${run.stage}` as MessageKey) });
   });
+
+  async function continueRun(): Promise<void> {
+    if (sending) return;
+    sending = "continue";
+    try {
+      await requirements.continueRun(run);
+    } finally {
+      sending = null;
+    }
+  }
 
   async function send(choice: "answer" | "proceed" | "escalate" | "approve" | "change"): Promise<void> {
     sending = choice;
@@ -221,7 +233,15 @@
   {#if updateRequired}
     <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="status" data-testid="requirements-update-required">
       <p>{i18n.t("tammaAi.guide.updateRequiredWaiting")}</p>
-      <button type="button" class="btn btn-sm btn-primary mt-1.5" data-testid="requirements-update-button" onclick={() => { ui.showSettings("updates"); void updates.check(); }}>{i18n.t("tammaAi.guide.updateButton")}</button>
+      <div class="mt-1.5 flex flex-wrap gap-1.5">
+        <button type="button" class="btn btn-sm btn-primary" data-testid="requirements-update-button" onclick={() => { ui.showSettings("updates"); void updates.check(); }}>{i18n.t("tammaAi.guide.updateButton")}</button>
+        <button type="button" class="btn btn-sm" disabled={sending !== null} data-testid="requirements-continue-button" onclick={() => void continueRun()}>{i18n.t("completion.nextStep.continue")}</button>
+      </div>
+    </div>
+  {:else if notAvailable}
+    <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="status" data-testid="requirements-not-available">
+      <p>{i18n.t("tammaAi.guide.notAvailable")}</p>
+      <button type="button" class="btn btn-sm mt-1.5" disabled={sending !== null} data-testid="requirements-continue-button" onclick={() => void continueRun()}>{i18n.t("completion.nextStep.continue")}</button>
     </div>
   {:else if run.lastError}
     <p class="mt-1 text-2xs text-faint" data-testid="requirements-retrying">{i18n.t("requirements.status.error", { message: run.lastError })}</p>

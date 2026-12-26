@@ -691,13 +691,22 @@ describe("live projection", () => {
       }),
     ).toEqual([en["tammaAi.guide.updateRequiredWaiting"]]);
 
+    // When another error replaces the update wait, the live chip changes to match the card.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "call_failed" });
+    expect(run().codingStalled).toEqual({ kind: "coding", step: "green" });
+    expect(runChipText(run(), 0)).toBe("Coding paused · resume to try again");
+
+    // Returning to update_required switches the chip back.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "update_required", errorCode: "PROTOCOL.UPDATE_REQUIRED" });
+    expect(runChipText(run(), 0)).toBe("Waiting for update");
+
     fx.length = 0;
     applyStoredEvents(s, [ev("REQUIREMENTS.RUN.STALLED", { projectId: "shop", runId: "req-1", reasonCode: "update_required" })], false, fx);
     expect(fx).toContainEqual({ type: "requirements.refresh", projectId: "shop" });
 
     applyStoredEvents(
       s,
-      [ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.update_required_waiting", text: "ignored" })],
+      [ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.update_required_waiting", runId: "cod-1", text: "ignored" })],
       false,
       fx,
     );
@@ -706,8 +715,40 @@ describe("live projection", () => {
       kind: "message",
       role: "orc",
       updateRequired: true,
+      updateWaitingRunId: "cod-1",
       text: en["tammaAi.guide.updateRequiredWaiting"],
     });
+
+    // After a cancel, the note "This run is kept" no longer looks current and drops the Update button.
+    dev("DEVRUN.RUN.CANCELLED", { stage: "green", code: "cancelled" });
+    const settled = s.threads["shop"]!.at(-1);
+    expect(settled).toMatchObject({
+      kind: "message",
+      role: "orc",
+      text: en["tammaAi.guide.updateRequiredCancelled"],
+    });
+    expect(settled?.kind === "message" ? settled.updateRequired : undefined).toBeUndefined();
+
+    // The same cancel settling applies to requirements runs.
+    applyStoredEvents(
+      s,
+      [ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "run.update_required_waiting", runId: "req-1", text: "ignored" })],
+      false,
+      fx,
+    );
+    applyStoredEvents(
+      s,
+      [ev("REQUIREMENTS.RUN.CANCELLED", { projectId: "shop", runId: "req-1", code: "cancelled" })],
+      false,
+      fx,
+    );
+    const reqSettled = s.threads["shop"]!.at(-1);
+    expect(reqSettled).toMatchObject({
+      kind: "message",
+      role: "orc",
+      text: en["tammaAi.guide.updateRequiredCancelled"],
+    });
+    expect(reqSettled?.kind === "message" ? reqSettled.updateRequired : undefined).toBeUndefined();
   });
 
   it("a run that starts out waiting on its coding run's question or its stall still follows it", () => {

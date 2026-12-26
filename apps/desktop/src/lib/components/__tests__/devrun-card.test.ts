@@ -577,7 +577,7 @@ describe("DevRunCard", () => {
     ]);
   });
 
-  it("shows waiting text and the Update Tamma button when refused mid-run (EN and AR)", async () => {
+  it("shows waiting text, Update Tamma, and Continue when refused mid-run (EN and AR)", async () => {
     const { ui } = await import("../../stores/ui.svelte");
     const { updates } = await import("../../stores/updates.svelte");
     const settingsSpy = vi.spyOn(ui, "showSettings").mockImplementation(() => {});
@@ -589,6 +589,7 @@ describe("DevRunCard", () => {
       engine: "brain",
       project_id: "shop",
       thread_id: "orc:shop",
+      work_workflow_id: "wf-cod-1",
       status: "active",
       stage: "design",
       round: 0,
@@ -599,7 +600,7 @@ describe("DevRunCard", () => {
       last_error_code: "PROTOCOL.UPDATE_REQUIRED",
       summary: {},
     };
-    serve(() => ({ ...waitingRun, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    const sent = serve(() => ({ ...waitingRun, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
 
     render(DevRunCard, { props: { run: normalizeRun(waitingRun)! } });
     const status = screen.getByTestId("devrun-status");
@@ -614,6 +615,9 @@ describe("DevRunCard", () => {
     expect(settingsSpy).toHaveBeenCalledWith("updates");
     expect(checkSpy).toHaveBeenCalled();
 
+    await userEvent.click(screen.getByTestId("devrun-continue-button"));
+    expect(sent).toContainEqual({ op: "workflow_resume", workflow_id: "wf-cod-1", wait: false });
+
     cleanup();
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
@@ -625,5 +629,31 @@ describe("DevRunCard", () => {
       i18n.setExperimental([]);
       i18n.setLocale("en");
     }
+  });
+
+  it("shows not-available guidance and Continue on WORKFLOW.NOT_AVAILABLE", async () => {
+    const unavailable = {
+      run_id: "cod-unavail-1",
+      kind: "coding",
+      engine: "brain",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      work_workflow_id: "wf-cod-2",
+      status: "active",
+      stage: "design",
+      round: 0,
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      last_error: en["tammaAi.guide.notAvailable"],
+      last_error_code: "WORKFLOW.NOT_AVAILABLE",
+      summary: {},
+    };
+    const sent = serve(() => ({ ...unavailable, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(unavailable)! } });
+    expect(screen.getByTestId("devrun-not-available")).toHaveTextContent(en["tammaAi.guide.notAvailable"]);
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+    await userEvent.click(screen.getByTestId("devrun-continue-button"));
+    expect(sent).toContainEqual({ op: "workflow_resume", workflow_id: "wf-cod-2", wait: false });
   });
 });

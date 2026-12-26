@@ -38,3 +38,32 @@ it.each([
   expect(daemon.state.activeProjectId).toBe(project);
   expect(ui.view).toBe("orc");
 });
+
+it("shows Waiting for update on ongoing requirements and devruns paused for an app update", () => {
+  requirements.runs = [
+    requirementsRun({
+      run_id: "ask-upd",
+      thread_id: "orc:alpha",
+      project_id: "alpha",
+      title: "Export format",
+      started_at_ms: 1,
+      waiting_for_you: false,
+      last_error: "Update Tamma to continue.",
+      last_error_code: "PROTOCOL.UPDATE_REQUIRED",
+    })!,
+  ];
+  devruns.runs = [
+    devRun({
+      run_id: "code-upd",
+      kind: "coding",
+      project_id: "alpha",
+      title: "Add tests",
+      started_at_ms: 2,
+      last_error: "Update Tamma to continue.",
+      last_error_code: "TAMMA_AI.CLIENT_UPDATE_REQUIRED",
+    })!,
+  ];
+  render(OngoingWorkflows);
+  const stages = screen.getAllByTestId("nav-ongoing-stage").map((el) => el.textContent);
+  expect(stages).toEqual(["Waiting for update", "Waiting for update"]);
+});

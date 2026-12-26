@@ -190,6 +190,15 @@ pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<DevRunRow> {
 }
 
 /// The open runs of a work run (a cancelled work run ends them).
+pub(crate) fn is_update_waiting(conn: &Connection, row: &DevRunRow) -> Result<bool> {
+    if row.status != status::ACTIVE || row.last_error.is_none() {
+        return Ok(false);
+    }
+    Ok(crate::inputs::is_update_required_code(
+        data(conn, &row.run_id)?.facts.last_error_code.as_deref(),
+    ))
+}
+
 pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
         "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active'
@@ -862,6 +871,9 @@ pub struct Facts {
     /// cleared on recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_data: Option<serde_json::Value>,
+    /// Whether the thread already received the waiting-for-update note since the last advance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_wait_noted: bool,
     /// Active provider session for the current coding round + routing role so same-role,
     /// same-model stages within one coding round continue the same session without re-reading
     /// files. Always ignored by reviews and cleared when a new round begins or a turn fails.

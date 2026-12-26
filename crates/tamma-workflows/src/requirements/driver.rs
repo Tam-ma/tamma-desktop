@@ -375,11 +375,10 @@ fn thread_note_kind(
     Ok(Some(id))
 }
 
-/// Whether the server already accepted this run (past `start`, with a remote run id or token).
+/// Whether the server already accepted this run (with a remote run id or token).
 fn has_server_run(row: &RequirementsRunRow) -> bool {
-    row.phase != phase::START
-        && (row.remote_run_id.as_deref().is_some_and(|s| !s.is_empty())
-            || row.bookmark_token.as_deref().is_some_and(|s| !s.is_empty()))
+    row.remote_run_id.as_deref().is_some_and(|s| !s.is_empty())
+        || row.bookmark_token.as_deref().is_some_and(|s| !s.is_empty())
 }
 
 /// The digest of run `run_id`'s current document while the run waits for its approval.
@@ -1485,7 +1484,13 @@ impl Workflows {
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
-                    backend.start(&row.run_id, &ctx, row.max_rounds, now_ms)
+                    let seq = self.read(|c| store::restart_seq(c, &row.run_id))?;
+                    let start_key = if seq == 0 {
+                        row.run_id.clone()
+                    } else {
+                        format!("{}:c{seq}", row.run_id)
+                    };
+                    backend.start(&start_key, &ctx, row.max_rounds, now_ms)
                 }
                 phase::STEP => {
                     let receipt: ReqReceipt = match &row.pending_receipt {
@@ -1766,6 +1771,7 @@ impl Workflows {
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
         let code = e.stable_code().map(str::to_owned);
         let is_update_wait = crate::inputs::is_update_required_code(code.as_deref());
+        let is_not_available = code.as_deref() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE);
         // A step no account can run carries every account in its message: the log gets only
         // its first line and a count ([`crate::ports::loggable`]).
         tracing::warn!(
@@ -1778,29 +1784,48 @@ impl Workflows {
         let now_ms = self.now_ms();
         let now_ts = self.now();
         self.tx(|tx| {
-            let was_update_wait = crate::inputs::is_update_required_code(
-                store::last_error_code(tx, &row.run_id)?.as_deref(),
-            );
+            let was_code = store::last_error_code(tx, &row.run_id)?;
+            let was_update_wait = crate::inputs::is_update_required_code(was_code.as_deref());
+            let was_not_available =
+                was_code.as_deref() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE);
+            let already_noted = store::update_wait_noted(tx, &row.run_id)?;
             store::set_last_error_code(tx, &row.run_id, code.as_deref())?;
+            if is_update_wait {
+                store::set_update_wait_noted(tx, &row.run_id, true)?;
+            }
             tx.execute(
                 "UPDATE requirements_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, message, now_ms],
             )?;
-            if is_update_wait && !was_update_wait {
+            if is_update_wait != was_update_wait || is_not_available != was_not_available {
                 let now = store::load(tx, &row.run_id)?;
+                let reason = if is_update_wait {
+                    crate::engine::STALLED_UPDATE_REQUIRED
+                } else if is_not_available {
+                    crate::engine::STALLED_NOT_AVAILABLE
+                } else {
+                    crate::engine::CODING_STALLED_CALL_FAILED
+                };
                 event(
                     tx,
                     "REQUIREMENTS.RUN.STALLED",
                     &now,
                     json!({
-                        "reasonCode": crate::engine::CODING_STALLED_UPDATE_REQUIRED,
-                        "errorCode": code.as_deref().unwrap_or(crate::inputs::CLIENT_UPDATE_REQUIRED),
+                        "reasonCode": reason,
+                        "errorCode": code.as_deref().unwrap_or_default(),
                     }),
                 )?;
+            }
+            if is_update_wait && !already_noted {
+                let now = store::load(tx, &row.run_id)?;
                 update_waiting_note(tx, &now, &now_ts)?;
             }
             Ok(())
-        })
+        })?;
+        if is_update_wait {
+            lock(&self.update_wait_tried).insert(row.run_id.clone());
+        }
+        Ok(())
     }
 
     /// Runs the current stage here and records its receipt before it is sent, so a retry
@@ -2208,6 +2233,7 @@ impl Workflows {
             row.pending_receipt = None;
             row.last_error = None;
             store::set_last_error_code(tx, run_id, None)?;
+            store::set_update_wait_noted(tx, run_id, false)?;
             row.updated_at_ms = now_ms;
             let mut after = WorkAfter::Nothing;
             match advance.decision {
@@ -2599,8 +2625,22 @@ impl Workflows {
             store::save_data(tx, run_id, &data)?;
             Ok(after)
         })?;
+        lock(&self.update_wait_tried).remove(run_id);
         self.requirements_after(after);
         Ok(())
+    }
+
+    pub(crate) fn cancel_halted_requirements_remote(
+        &self,
+        run_id: &str,
+        engine: &str,
+        token: &str,
+    ) {
+        self.requirements_after(WorkAfter::CancelRemote(
+            run_id.to_owned(),
+            engine.to_owned(),
+            token.to_owned(),
+        ));
     }
 
     fn requirements_after(&self, after: WorkAfter) {
@@ -3427,6 +3467,7 @@ impl Workflows {
 
     fn requirements_cancel_run(&self, run_id: &str, by: &str, with_reason: bool) -> Result<()> {
         self.forget_prompt_wait(run_id);
+        lock(&self.update_wait_tried).remove(run_id);
         let now_ms = self.now_ms();
         let mut remote = None;
         let after = self.tx(|tx| {
@@ -3439,6 +3480,7 @@ impl Workflows {
             remote = row
                 .bookmark_token
                 .clone()
+                .filter(|t| !t.is_empty())
                 .map(|t| WorkAfter::CancelRemote(row.run_id.clone(), row.engine.clone(), t));
             row.status = status::CANCELLED.into();
             row.phase = phase::DONE.into();
@@ -3446,8 +3488,11 @@ impl Workflows {
             row.wait = None;
             row.pending_receipt = None;
             row.pending_choice = None;
+            row.last_error = None;
             row.outcome_code = Some("cancelled".into());
             row.updated_at_ms = now_ms;
+            store::set_last_error_code(tx, run_id, None)?;
+            store::set_update_wait_noted(tx, run_id, false)?;
             store::save(tx, &row)?;
             event(
                 tx,
@@ -3465,8 +3510,22 @@ impl Workflows {
         if let Some(remote) = remote {
             self.requirements_after(remote);
         }
+        lock(&self.update_wait_tried).remove(run_id);
         self.requirements_after(after);
         Ok(())
+    }
+
+    pub(crate) fn cancel_halted_requirements_remote(
+        &self,
+        run_id: &str,
+        engine: &str,
+        token: &str,
+    ) {
+        self.requirements_after(WorkAfter::CancelRemote(
+            run_id.to_owned(),
+            engine.to_owned(),
+            token.to_owned(),
+        ));
     }
 
     /// The work run was cancelled: its open requirements run ends too.
@@ -3560,7 +3619,8 @@ impl Workflows {
                     for a in &active {
                         let stale = self.read(|c| store::by_remote(c, &a.remote_run_id))?;
                         if let Some(r) = stale.filter(|r| r.status != status::ACTIVE) {
-                            if let Some(token) = r.bookmark_token.clone() {
+                            if let Some(token) = r.bookmark_token.clone().filter(|t| !t.is_empty())
+                            {
                                 self.requirements_after(WorkAfter::CancelRemote(
                                     r.run_id, r.engine, token,
                                 ));
@@ -3589,6 +3649,11 @@ impl Workflows {
             let now = self.read(|c| store::load(c, &row.run_id))?;
             let waiting = now.phase == phase::HUMAN && now.engine != "local";
             if now.status == status::ACTIVE && !waiting {
+                if self.read(|c| store::is_row_update_waiting(c, &now))?
+                    && !lock(&self.update_wait_tried).insert(row.run_id.clone())
+                {
+                    continue;
+                }
                 self.kick_requirements(&row.run_id);
             }
         }

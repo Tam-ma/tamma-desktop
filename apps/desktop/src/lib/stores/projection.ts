@@ -799,6 +799,24 @@ export function codingStatusLines(status: { waiting_on?: unknown; coding?: unkno
   return lines;
 }
 
+/** Settles any active `run.update_required_waiting` note for `runId` once the run moves on or cancels. */
+function settleUpdateWaitingNotice(state: DaemonState, projectId: string | null, runId: string | null, cancelled: boolean): void {
+  if (!projectId || !runId) return;
+  const rows = state.threads[projectId];
+  if (!rows) return;
+  let changed = false;
+  const next = rows.map((row) => {
+    if (row.kind !== "message" || row.updateWaitingRunId !== runId) return row;
+    changed = true;
+    const copy = { ...row };
+    delete copy.updateRequired;
+    delete copy.updateWaitingRunId;
+    if (cancelled) copy.text = i18n.t("tammaAi.guide.updateRequiredCancelled");
+    return copy;
+  });
+  if (changed) state.threads[projectId] = next;
+}
+
 /**
  * The work run a coding (or debug) run works for follows it: its step while it works, waiting on
  * you while it asks you something, and nothing of it once the coding run ends.
@@ -1641,6 +1659,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Events carry ids, stages and counts only: the run itself is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "requirements.refresh", projectId });
+      if (ev.type === "REQUIREMENTS.RUN.CANCELLED") {
+        settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), true);
+      } else if (
+        ev.type === "REQUIREMENTS.RUN.STEPPED" ||
+        ev.type === "REQUIREMENTS.RUN.ANSWERED" ||
+        ev.type === "REQUIREMENTS.RUN.COMPLETED" ||
+        ev.type === "REQUIREMENTS.RUN.ESCALATED" ||
+        ev.type === "REQUIREMENTS.RUN.HALTED"
+      ) {
+        settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), false);
+      }
       return;
     }
     case "DEVRUN.RUN.STARTED":
@@ -1657,6 +1686,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "devruns.refresh", projectId });
+      if (ev.type === "DEVRUN.RUN.CANCELLED") {
+        settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), true);
+      } else if (
+        ev.type === "DEVRUN.RUN.STEPPED" ||
+        ev.type === "DEVRUN.RUN.ANSWERED" ||
+        ev.type === "DEVRUN.RUN.COMPLETED" ||
+        ev.type === "DEVRUN.RUN.ESCALATED" ||
+        ev.type === "DEVRUN.RUN.HALTED"
+      ) {
+        settleUpdateWaitingNotice(state, projectId, str(p, "runId") ?? tag(ev, "runId"), false);
+      }
       followCodingRun(state, ev, p);
       return;
     }
@@ -1762,6 +1802,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             : null;
       const updateRequired =
         orc && (notice === "run.update_required" || notice === "run.update_required_waiting" || notice === "flows.unusable");
+      const updateWaitingRunId = orc && notice === "run.update_required_waiting" ? str(p, "runId") : null;
       const asks = orc && p["asks"] === true;
       const askOptions = asks ? parseAskOptions(p["options"]) : [];
       const askQuestions = asks ? parseAskQuestions(p["questions"]) : [];
@@ -1795,6 +1836,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
         ...(updateRequired ? { updateRequired: true } : {}),
+        ...(updateWaitingRunId ? { updateWaitingRunId } : {}),
         text: health ?? flows ?? prompts ?? updateNotice ?? text ?? "",
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         at: timestamp,

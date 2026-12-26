@@ -433,6 +433,23 @@ class RequirementsStore {
     this.runs = this.runs.map((r) => (r.runId === runId ? { ...r, heldCount: Math.max(0, r.heldCount - 1) } : r));
   }
 
+  /** Explicitly retries a waiting requirements run (never resets a server run). */
+  async continueRun(run: RequirementsRun): Promise<boolean> {
+    try {
+      const op: DaemonOp = run.workWorkflowId
+        ? { op: "workflow_resume", workflow_id: run.workWorkflowId, wait: false }
+        : { op: "requirements_resume", project_id: run.projectId, thread_id: run.threadId };
+      await this.call(op);
+      this.error = null;
+      await this.refresh();
+      return true;
+    } catch (e) {
+      this.error = refusal(e);
+      await this.refresh();
+      return false;
+    }
+  }
+
   /** Ends the run and its work, cleanly. */
   async cancel(runId: string): Promise<boolean> {
     try {

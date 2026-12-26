@@ -269,6 +269,8 @@ export interface MessageItem {
   repairNotice?: boolean;
   /** True when the notice tells the person Tamma needs an update (shows Update button). */
   updateRequired?: boolean;
+  /** Run id of an active `run.update_required_waiting` notice (settled when the run moves on or cancels). */
+  updateWaitingRunId?: string;
   id: string;
   role: "user" | "orc" | "system";
   author: string;

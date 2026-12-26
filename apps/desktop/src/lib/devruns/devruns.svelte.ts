@@ -612,6 +612,23 @@ class DevRunsStore {
     }
   }
 
+  /** Explicitly retries a waiting debug/coding run (never resets a server run). */
+  async continueRun(run: DevRun): Promise<boolean> {
+    try {
+      const op: DaemonOp = run.workWorkflowId
+        ? { op: "workflow_resume", workflow_id: run.workWorkflowId, wait: false }
+        : { op: "devruns_resume", project_id: run.projectId, thread_id: run.threadId };
+      await this.call(op);
+      this.error = null;
+      await this.refresh();
+      return true;
+    } catch (e) {
+      this.error = toTransportError(e).message;
+      await this.refresh();
+      return false;
+    }
+  }
+
   /** Runs a held step again, once the person has checked the workspace. */
   async retry(runId: string): Promise<boolean> {
     try {

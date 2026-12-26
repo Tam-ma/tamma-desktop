@@ -372,6 +372,10 @@ pub(crate) struct LocalData {
 const CHANGE_BY_SCOPE: &str = "requirements.change_by";
 /// Where the closed code of a run's last call failure is kept (no schema migration).
 const LAST_ERROR_CODE_SCOPE: &str = "requirements.last_error_code";
+/// Whether the thread already received the waiting-for-update note since the last advance.
+const UPDATE_WAIT_NOTED_SCOPE: &str = "requirements.update_wait_noted";
+/// Monotonic continuation counter when an ended remote run is started again on the same row.
+const RESTART_SEQ_SCOPE: &str = "requirements.restart_seq";
 
 pub(crate) fn last_error_code(conn: &Connection, run_id: &str) -> Result<Option<String>> {
     Ok(crate::inputs::kept(conn, LAST_ERROR_CODE_SCOPE, run_id)?
@@ -389,12 +393,41 @@ pub(crate) fn set_last_error_code(
     }
 }
 
-/// Whether `run_id` is active and waiting for this app to be updated before retrying its server call.
-pub(crate) fn is_update_waiting(conn: &Connection, run_id: &str) -> Result<bool> {
-    let row = load(conn, run_id)?;
-    Ok(row.status == status::ACTIVE
-        && row.last_error.is_some()
-        && crate::inputs::is_update_required_code(last_error_code(conn, run_id)?.as_deref()))
+pub(crate) fn update_wait_noted(conn: &Connection, run_id: &str) -> Result<bool> {
+    Ok(crate::inputs::kept(conn, UPDATE_WAIT_NOTED_SCOPE, run_id)?
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false))
+}
+
+pub(crate) fn set_update_wait_noted(conn: &Connection, run_id: &str, noted: bool) -> Result<()> {
+    if noted {
+        crate::inputs::keep(conn, UPDATE_WAIT_NOTED_SCOPE, run_id, &Value::Bool(true))
+    } else {
+        crate::inputs::forget(conn, UPDATE_WAIT_NOTED_SCOPE, run_id)
+    }
+}
+
+pub(crate) fn restart_seq(conn: &Connection, run_id: &str) -> Result<u32> {
+    Ok(crate::inputs::kept(conn, RESTART_SEQ_SCOPE, run_id)?
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0))
+}
+
+pub(crate) fn bump_restart_seq(conn: &Connection, run_id: &str) -> Result<u32> {
+    let next = restart_seq(conn, run_id)?.saturating_add(1);
+    crate::inputs::keep(conn, RESTART_SEQ_SCOPE, run_id, &Value::from(next))?;
+    Ok(next)
+}
+
+/// Whether `row` is active and waiting for this app to be updated before retrying its server call.
+pub(crate) fn is_row_update_waiting(conn: &Connection, row: &RequirementsRunRow) -> Result<bool> {
+    if row.status != status::ACTIVE || row.last_error.is_none() {
+        return Ok(false);
+    }
+    Ok(crate::inputs::is_update_required_code(
+        last_error_code(conn, &row.run_id)?.as_deref(),
+    ))
 }
 
 /// How long after an earlier run stopped a follow-up in the same thread still inherits it.

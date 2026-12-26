@@ -1255,11 +1255,10 @@ fn thread_note_kind(
     Ok(Some(id))
 }
 
-/// Whether the server already accepted this run (past `start`, with a remote run id or token).
+/// Whether the server already accepted this run (with a remote run id or token).
 fn has_server_run(row: &DevRunRow) -> bool {
-    row.phase != phase::START
-        && (row.remote_run_id.as_deref().is_some_and(|s| !s.is_empty())
-            || row.bookmark_token.as_deref().is_some_and(|s| !s.is_empty()))
+    row.remote_run_id.as_deref().is_some_and(|s| !s.is_empty())
+        || row.bookmark_token.as_deref().is_some_and(|s| !s.is_empty())
 }
 
 fn wire_context(conn: &Connection, row: &DevRunRow) -> Result<RunContext> {
@@ -2132,7 +2131,7 @@ impl Workflows {
                 }
                 Ok(advance) => self.devrun_apply(run_id, advance)?,
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
-                    if has_server_run(&row) {
+                    if has_server_run(&row) || row.parent_run_id.is_some() {
                         self.devrun_error(&row, &e)?;
                         return Ok(row.status);
                     }
@@ -2151,7 +2150,7 @@ impl Workflows {
                     return Ok(status::HALTED.into());
                 }
                 Err(e) if crate::inputs::is_update_required_code(e.stable_code()) => {
-                    if has_server_run(&row) {
+                    if has_server_run(&row) || row.parent_run_id.is_some() {
                         let wait = WorkflowError::coded(
                             tamma_core::ErrorCode::InvalidRequest,
                             e.stable_code()
@@ -2193,32 +2192,33 @@ impl Workflows {
         let now_ms = self.now_ms();
         let now_ts = self.now();
         self.tx(|tx| {
-            // Said once, when the run first stops on a failed call (or when transitioning to
-            // `IMPLEMENT.DEPS.PENDING` or waiting for an app update). The error's message stays in
-            // the store; closed code and allowlisted structured approval details are filtered
-            // BEFORE persistence and preserved on both the devrun status and `DEVRUN.RUN.STALLED`.
+            // Said once, when the run first stops on a failed call (or when transitioning into/out
+            // of waiting for an app update or `IMPLEMENT.DEPS.PENDING`). The waiting-for-update
+            // chat note is remembered in `facts.update_wait_noted` until the next successful
+            // advance so an intervening network error cannot cause a duplicate note.
             let was_stalled = store::load(tx, &row.run_id)?.last_error.is_some();
             let mut local = store::data(tx, &row.run_id)?;
             let was_update_wait =
                 crate::inputs::is_update_required_code(local.facts.last_error_code.as_deref());
+            let already_noted = local.facts.update_wait_noted;
             let code_changed = local.facts.last_error_code != code;
             local.facts.last_error_code = code.clone();
             local.facts.last_error_data = filtered_data.clone();
+            if is_update_wait {
+                local.facts.update_wait_noted = true;
+            }
             store::save_facts(tx, &row.run_id, &local.facts)?;
             tx.execute(
                 "UPDATE dev_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, message, now_ms],
             )?;
-            let emit_stalled = if is_update_wait {
-                !was_update_wait
-            } else {
-                !was_stalled || (is_deps_pending && code_changed)
-            };
+            let emit_stalled =
+                !was_stalled || is_update_wait != was_update_wait || (is_deps_pending && code_changed);
             if emit_stalled {
                 let now = store::load(tx, &row.run_id)?;
                 let mut payload = if is_update_wait {
                     json!({
-                        "reasonCode": crate::engine::CODING_STALLED_UPDATE_REQUIRED,
+                        "reasonCode": crate::engine::STALLED_UPDATE_REQUIRED,
                         "errorCode": code.as_deref().unwrap_or(crate::inputs::CLIENT_UPDATE_REQUIRED),
                     })
                 } else if is_deps_pending {
@@ -2242,13 +2242,19 @@ impl Workflows {
                     }
                 }
                 devrun_event(tx, "DEVRUN.RUN.STALLED", &now, payload)?;
-                if is_update_wait {
+                if is_update_wait && !already_noted {
                     update_waiting_note(tx, &now, &now_ts)?;
+                }
+                if is_update_wait != was_update_wait {
                     self.sync_work_sub_thread(tx, &now)?;
                 }
             }
             Ok(())
-        })
+        })?;
+        if is_update_wait {
+            lock(&self.update_wait_tried).insert(row.run_id.clone());
+        }
+        Ok(())
     }
 
     /// A coding run waiting with `needs_debug`: Desktop starts one debug run for the wait, and
@@ -8577,6 +8583,7 @@ impl Workflows {
             let recovered = row.last_error.take().is_some();
             data.facts.last_error_code = None;
             data.facts.last_error_data = None;
+            data.facts.update_wait_noted = false;
             // The step this advance answers: its working time is now in the token.
             data.facts.work_ms = data.facts.work_ms.saturating_add(data.facts.pending_work_ms);
             data.facts.pending_work_ms = 0;
@@ -9068,6 +9075,9 @@ impl Workflows {
             }
             Ok((after, row.phase == phase::DONE, retry_delay_ms))
         })?;
+        if applied {
+            lock(&self.update_wait_tried).remove(run_id);
+        }
         if is_done {
             self.remove_run_temp_dir(run_id);
         }
@@ -9076,6 +9086,21 @@ impl Workflows {
             self.kick_after(run_id, delay_ms);
         }
         Ok(applied)
+    }
+
+    pub(crate) fn cancel_halted_devrun_remote(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        engine: &str,
+        token: &str,
+    ) {
+        self.devrun_after(After::CancelRemote(
+            run_id.to_owned(),
+            kind,
+            engine.to_owned(),
+            token.to_owned(),
+        ));
     }
 
     fn devrun_after(&self, after: After) {
@@ -9786,7 +9811,7 @@ impl Workflows {
             let remote = row
                 .bookmark_token
                 .clone()
-                .filter(|_| row.engine != "local")
+                .filter(|t| !t.is_empty() && row.engine != "local")
                 .map(|t| {
                     After::CancelRemote(row.run_id.clone(), kind_of(&row), row.engine.clone(), t)
                 });
@@ -9797,8 +9822,19 @@ impl Workflows {
             row.pending_receipt = None;
             row.pending_choice = None;
             row.pending_answer = None;
+            row.last_error = None;
             row.outcome_code = Some("cancelled".into());
             row.updated_at_ms = now_ms;
+            let mut data = store::data(tx, run_id)?;
+            if data.facts.last_error_code.is_some()
+                || data.facts.last_error_data.is_some()
+                || data.facts.update_wait_noted
+            {
+                data.facts.last_error_code = None;
+                data.facts.last_error_data = None;
+                data.facts.update_wait_noted = false;
+                store::save_facts(tx, run_id, &data.facts)?;
+            }
             store::save(tx, &row)?;
             devrun_event(
                 tx,
@@ -9832,6 +9868,7 @@ impl Workflows {
         // cancelled then, not still active. Prompts that come in between drive nothing: a pass
         // of a run no longer active does nothing.
         self.forget_prompt_wait(run_id);
+        lock(&self.update_wait_tried).remove(run_id);
         // A heavy step of this run waiting at the load gate leaves the queue now.
         self.wake_load_gate();
         // Stop both the run's model turn AND any in-flight local test / base-verification command.
@@ -9961,6 +9998,11 @@ impl Workflows {
             let waiting_person =
                 now.phase == phase::HUMAN && now.waiting_for == "human" && now.engine != "local";
             if now.status == status::ACTIVE && !waiting_person {
+                if self.read(|c| store::is_update_waiting(c, &now))?
+                    && !lock(&self.update_wait_tried).insert(row.run_id.clone())
+                {
+                    continue;
+                }
                 self.kick_devrun(&row.run_id);
             }
         }
@@ -10045,7 +10087,7 @@ impl Workflows {
         for a in &active {
             let stale = self.read(|c| store::by_remote(c, kind.as_str(), &a.remote_run_id))?;
             if let Some(r) = stale.filter(|r| r.status != status::ACTIVE) {
-                if let Some(token) = r.bookmark_token.clone() {
+                if let Some(token) = r.bookmark_token.clone().filter(|t| !t.is_empty()) {
                     self.devrun_after(After::CancelRemote(r.run_id, kind, r.engine, token));
                 }
             }

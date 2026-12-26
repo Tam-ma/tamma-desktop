@@ -1039,8 +1039,11 @@ pub(crate) const CODING_STALLED_CALL_FAILED: &str = "call_failed";
 /// required (`IMPLEMENT.DEPS.PENDING`) before running tests.
 pub(crate) const CODING_STALLED_DEPS_PENDING: &str = "deps_pending";
 
-/// The closed reason a waiting coding run gives when Tamma AI refused the app version mid-run.
-pub(crate) const CODING_STALLED_UPDATE_REQUIRED: &str = "update_required";
+/// The closed reason a waiting run gives when Tamma AI refused the app version mid-run.
+pub(crate) const STALLED_UPDATE_REQUIRED: &str = "update_required";
+
+/// The closed reason a waiting run gives when Tamma AI reported the flow unavailable mid-run.
+pub(crate) const STALLED_NOT_AVAILABLE: &str = "not_available";
 
 /// The work run's coding (or debug) run while one is active, as status readers see it: which
 /// step it is on, whether it works on its own now, whether it stalled, whether it asks the
@@ -1086,7 +1089,7 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
         .as_ref()
         .is_some_and(|f| f.last_error_code.as_deref() == Some("IMPLEMENT.DEPS.PENDING"));
     let stalled_reason = stalled.then_some(if stalled_update_required {
-        CODING_STALLED_UPDATE_REQUIRED
+        STALLED_UPDATE_REQUIRED
     } else if stalled_deps_pending {
         CODING_STALLED_DEPS_PENDING
     } else {
@@ -3762,7 +3765,19 @@ impl Workflows {
                 | crate::triage_markers::TriageReconcileOutcome::NotOwned => {}
             }
         }
-        let stopped_by_tamma = self.tx(|tx| {
+        // If a failed work run has a halted requirements or coding/debug row from an older release
+        // that still holds a server token, ask Tamma AI to end that server run first (outside the
+        // DB transaction, after verifying this caller is allowed to resume) so `resume_failed`
+        // only restarts once the server confirms the end.
+        self.read(|c| {
+            let wf = load_workflow(c, &p.workflow_id)?;
+            if let Some(gate) = gate {
+                gate.check(c, Some(&wf.workflow_id))?;
+            }
+            crate::orc::asks::resume_after_stop(&wf, written)
+        })?;
+        self.cancel_halted_remote_children(&p.workflow_id)?;
+        let (stopped_by_tamma, resumed) = self.tx(|tx| {
             let wf = load_workflow(tx, &p.workflow_id)?;
             if let Some(gate) = gate {
                 gate.check(tx, Some(&wf.workflow_id))?;
@@ -3787,13 +3802,13 @@ impl Workflows {
                 crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
                 let resumed = load_workflow(tx, &wf.workflow_id)?;
                 wf_event(tx, "WORKFLOW.RUN.RESUMED", &resumed, "running", json!({"resumed_by": principal}))?;
-                return Ok(false);
+                return Ok((false, true));
             }
             // Tamma stopped or paused this run itself (no account could run it, or a
             // requirements step kept failing): accounts refused by their own tool are tried
             // again too (below, before the drive).
             let stopped_by_tamma = stopped_by_tamma(&wf);
-            match wf.status.as_str() {
+            let resumed = match wf.status.as_str() {
                 "waiting" if paused_after_stage_failures(&wf) => {
                     let changed = tx.execute(
                         "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1 AND generation = ?3 AND status = 'waiting'",
@@ -3802,7 +3817,7 @@ impl Workflows {
                     if changed == 1 {
                         wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))?;
                     }
-                    Ok(())
+                    Ok(true)
                 }
                 "waiting"
                     if self.cfg.ports.hub.is_none()
@@ -3816,9 +3831,10 @@ impl Workflows {
                         "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1 AND generation = ?3 AND status = 'waiting'",
                         params![wf.workflow_id, now, wf.generation],
                     )?;
-                    wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
+                    wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))?;
+                    Ok(true)
                 }
-                "running" | "waiting" | "escalated" => Ok(()),
+                "running" | "waiting" | "escalated" => Ok(true),
                 "failed" => self.resume_failed(tx, &wf, principal, &now),
                 "completed"
                     if wf
@@ -3834,13 +3850,17 @@ impl Workflows {
                     };
                     tx.execute(sql, params![wf.workflow_id, now])?;
                     crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
-                    wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
+                    wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))?;
+                    Ok(true)
                 }
                 other => Err(WorkflowError::conflict(format!("workflow {} is {other} and cannot resume", wf.workflow_id))
                     .with_data(json!({"code": "WORKFLOW.STATE.TERMINAL", "status": other}))),
             }?;
-            Ok(stopped_by_tamma)
+            Ok((stopped_by_tamma, resumed))
         })?;
+        if !resumed {
+            return self.workflow_status(json!({"workflow_id": p.workflow_id}));
+        }
         // Accounts set aside because their own tool refused them (billing, sign-in) are tried
         // again on this resume, before the first drive below picks an account.
         if stopped_by_tamma {
@@ -3850,13 +3870,111 @@ impl Workflows {
         }
         // Active requirements or coding/debug runs waiting for an app update retry once on an
         // explicit Continue without resetting their server run state.
-        self.kick_update_waiting_children(&p.workflow_id)?;
-        if p.wait.unwrap_or(true) {
-            self.drive(&p.workflow_id)?;
-        } else {
-            self.kick(&p.workflow_id);
+        let retried_still_stalled = self.kick_update_waiting_children(&p.workflow_id)?;
+        if !retried_still_stalled {
+            if p.wait.unwrap_or(true) {
+                self.drive(&p.workflow_id)?;
+            } else {
+                self.kick(&p.workflow_id);
+            }
         }
         self.workflow_status(json!({"workflow_id": p.workflow_id}))
+    }
+
+    /// Halted devrun ids pointed to by `wf`'s current stage outputs whose outcome was
+    /// `workflow_not_available` or `client_update_required`.
+    fn held_halted_devruns(
+        conn: &Connection,
+        wf: &WorkflowRow,
+    ) -> Result<Vec<crate::devruns::DevRunRow>> {
+        let Some(stage) = wf.graph.get(wf.stage_index) else {
+            return Ok(Vec::new());
+        };
+        let Some(obj) = wf.outputs.get(stage.id()).and_then(|v| v.as_object()) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (k, v) in obj {
+            let is_devrun_key = *k == "devrun"
+                || k.strip_prefix("devrun_r")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if !is_devrun_key {
+                continue;
+            }
+            let Some(rid) = v.as_str() else {
+                continue;
+            };
+            match crate::devruns::store::load(conn, rid) {
+                Ok(r)
+                    if r.status == crate::devruns::store::status::HALTED
+                        && matches!(
+                            r.outcome_code.as_deref(),
+                            Some("workflow_not_available" | "client_update_required")
+                        ) =>
+                {
+                    out.push(r);
+                }
+                Ok(_) => {}
+                Err(e) if e.code == tamma_core::ErrorCode::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// For a failed work run with a halted requirements or coding/debug row from an older release
+    /// that still keeps a server token, sends `CancelRemote` with that token so the server
+    /// confirms the run's end before `resume_failed` restarts it.
+    fn cancel_halted_remote_children(&self, workflow_id: &str) -> Result<()> {
+        let (req_cancel, dev_cancels) = self.read(|c| {
+            let wf = load_workflow(c, workflow_id)?;
+            if wf.status != "failed" {
+                return Ok((None, Vec::new()));
+            }
+            let req_cancel = if wf.params["requirements"]["state"] == "gathering" {
+                match wf.params["requirements"]["run_id"].as_str() {
+                    Some(rid) => match crate::requirements::store::load(c, rid) {
+                        Ok(r)
+                            if r.status == crate::requirements::store::status::HALTED
+                                && r.engine != "local"
+                                && matches!(
+                                    r.outcome_code.as_deref(),
+                                    Some("workflow_not_available" | "client_update_required")
+                                ) =>
+                        {
+                            r.bookmark_token
+                                .filter(|t| !t.is_empty())
+                                .map(|tok| (r.run_id, r.engine, tok))
+                        }
+                        Ok(_) => None,
+                        Err(e) if e.code == tamma_core::ErrorCode::NotFound => None,
+                        Err(e) => return Err(e),
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let mut dev_cancels = Vec::new();
+            for r in Self::held_halted_devruns(c, &wf)? {
+                if r.engine == "local" {
+                    continue;
+                }
+                if let Some(tok) = r.bookmark_token.filter(|t| !t.is_empty()) {
+                    let kind = crate::devruns::Kind::parse(&r.kind)
+                        .unwrap_or(crate::devruns::Kind::Coding);
+                    dev_cancels.push((r.run_id, kind, r.engine, tok));
+                }
+            }
+            Ok((req_cancel, dev_cancels))
+        })?;
+        if let Some((rid, engine, tok)) = req_cancel {
+            self.cancel_halted_requirements_remote(&rid, &engine, &tok);
+        }
+        for (rid, kind, engine, tok) in dev_cancels {
+            self.cancel_halted_devrun_remote(&rid, kind, &engine, &tok);
+        }
+        Ok(())
     }
 
     /// Active coding or debug runs of `work_id` waiting for an app update (children first).
@@ -3864,13 +3982,7 @@ impl Workflows {
         let open = crate::devruns::store::open_for_work(conn, work_id)?;
         let mut waiting = Vec::new();
         for r in open.into_iter().rev() {
-            if r.last_error.is_none() {
-                continue;
-            }
-            let code = crate::devruns::store::data(conn, &r.run_id)
-                .ok()
-                .and_then(|d| d.facts.last_error_code);
-            if crate::inputs::is_update_required_code(code.as_deref()) {
+            if crate::devruns::store::is_update_waiting(conn, &r)? {
                 waiting.push(r.run_id);
             }
         }
@@ -3879,8 +3991,9 @@ impl Workflows {
 
     /// Retries active child runs of `workflow_id` that paused for an app update (called only on
     /// explicit Continue; startup recovery drives them once via `requirements_resume` /
-    /// `devruns_resume`).
-    fn kick_update_waiting_children(&self, workflow_id: &str) -> Result<()> {
+    /// `devruns_resume`). Returns `true` when a retried child is still active and stalled so
+    /// `workflow_resume` does not immediately kick it a second time in the same call.
+    fn kick_update_waiting_children(&self, workflow_id: &str) -> Result<bool> {
         let req_id = self.read(|c| {
             let wf = load_workflow(c, workflow_id)?;
             if wf.params["requirements"]["state"] != "gathering" {
@@ -3889,31 +4002,89 @@ impl Workflows {
             let Some(rid) = wf.params["requirements"]["run_id"].as_str() else {
                 return Ok(None);
             };
-            Ok(crate::requirements::store::is_update_waiting(c, rid)
-                .unwrap_or(false)
-                .then(|| rid.to_owned()))
+            match crate::requirements::store::load(c, rid) {
+                Ok(req) => Ok(crate::requirements::store::is_row_update_waiting(c, &req)?
+                    .then(|| rid.to_owned())),
+                Err(e) if e.code == tamma_core::ErrorCode::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
         })?;
+        let mut still_stalled = false;
         if let Some(rid) = req_id {
             self.kick_requirements(&rid);
+            if !self.has_kicker() {
+                still_stalled |= self.read(|c| {
+                    let r = crate::requirements::store::load(c, &rid)?;
+                    Ok(r.status == crate::requirements::store::status::ACTIVE
+                        && r.last_error.is_some())
+                })?;
+            }
         }
         let dev_ids = self.read(|c| Self::update_waiting_devruns(c, workflow_id))?;
         let driving = self.devruns_driving();
         for id in dev_ids {
             if !driving.contains(&id) {
                 self.kick_devrun(&id);
+                if !self.has_kicker() {
+                    still_stalled |= self.read(|c| {
+                        let r = crate::devruns::store::load(c, &id)?;
+                        Ok(r.status == crate::devruns::store::status::ACTIVE
+                            && r.last_error.is_some())
+                    })?;
+                }
             }
         }
-        Ok(())
+        Ok(still_stalled)
     }
 
-    /// Sets a failed run running again from its archived checkout (if it had one).
+    /// Sets a failed run running again from its archived checkout (if it had one). Returns
+    /// `Ok(false)` (leaving the run `failed` with its escalation intact) when an older halted
+    /// child row still holds an unconfirmed server token whose remote cancel has not succeeded yet.
     fn resume_failed(
         &self,
         tx: &Connection,
         wf: &WorkflowRow,
         principal: &str,
         now: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // Check for any halted requirements or devrun row that still holds a non-empty server
+        // token (from an older release whose remote cancel did not confirm yet). Keep the work run
+        // `failed` with its escalation so the person can press Continue again once reachable.
+        let held_req = if wf.params["requirements"]["state"] == "gathering" {
+            match wf.params["requirements"]["run_id"].as_str() {
+                Some(rid) => match crate::requirements::store::load(tx, rid) {
+                    Ok(r)
+                        if r.status == crate::requirements::store::status::HALTED
+                            && matches!(
+                                r.outcome_code.as_deref(),
+                                Some("workflow_not_available" | "client_update_required")
+                            ) =>
+                    {
+                        Some(r)
+                    }
+                    Ok(_) => None,
+                    Err(e) if e.code == tamma_core::ErrorCode::NotFound => None,
+                    Err(e) => return Err(e),
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        if held_req
+            .as_ref()
+            .is_some_and(|r| r.bookmark_token.as_deref().is_some_and(|t| !t.is_empty()))
+        {
+            return Ok(false);
+        }
+        let held_devs = Self::held_halted_devruns(tx, wf)?;
+        if held_devs
+            .iter()
+            .any(|r| r.bookmark_token.as_deref().is_some_and(|t| !t.is_empty()))
+        {
+            return Ok(false);
+        }
+
         if let (Some(ws), Some(error)) = (&self.cfg.ports.workspace, &wf.escalation) {
             if let Some(cp) = error["checkpoint_id"].as_str() {
                 let row = serde_json::from_value(error["archived_worktree"].clone())?;
@@ -3934,79 +4105,46 @@ impl Workflows {
             "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
             params![wf.workflow_id, now],
         )?;
-        // An explicit Continue on a work run stopped by `WORKFLOW.NOT_AVAILABLE` resets a
-        // halted requirements run (or clears a halted `devrun` / `devrun_r{n}` pointer and bumps
-        // `{key}_attempts` so `devrun_start_inner` creates a fresh run) so the person can retry
-        // once after the flow becomes available, while background resume still never retries.
-        if wf.params["requirements"]["state"] == "gathering" {
-            if let Some(rid) = wf.params["requirements"]["run_id"].as_str() {
-                let reset = tx.execute(
-                    "UPDATE requirements_runs
-                     SET status = 'active', phase = 'start', waiting_for = 'step',
-                         bookmark_token = NULL, remote_run_id = NULL,
-                         outcome_code = NULL, last_error = NULL, updated_at_ms = ?2
-                     WHERE run_id = ?1 AND status = 'halted'
-                       AND outcome_code IN ('workflow_not_available', 'client_update_required')
-                       AND (remote_run_id IS NULL OR remote_run_id = '')
-                       AND (bookmark_token IS NULL OR bookmark_token = '')",
-                    params![rid, self.now_ms()],
-                )?;
-                if reset > 0 {
-                    crate::requirements::store::set_last_error_code(tx, rid, None)?;
-                }
+        // An explicit Continue on a work run stopped by `WORKFLOW.NOT_AVAILABLE` or
+        // `client_update_required` re-activates the halted requirements or coding/debug row at
+        // `start` (keeping the same start key when the server never confirmed a run, or bumping
+        // `restart_seq` when `CancelRemote` just confirmed an older release's server run ended).
+        if let Some(r) = held_req {
+            if r.remote_run_id.as_deref().is_some_and(|id| !id.is_empty()) {
+                crate::requirements::store::bump_restart_seq(tx, &r.run_id)?;
             }
+            tx.execute(
+                "UPDATE requirements_runs
+                 SET status = 'active', phase = 'start', waiting_for = 'step',
+                     bookmark_token = NULL, remote_run_id = NULL,
+                     outcome_code = NULL, last_error = NULL, updated_at_ms = ?2
+                 WHERE run_id = ?1 AND status = 'halted'
+                   AND outcome_code IN ('workflow_not_available', 'client_update_required')
+                   AND (bookmark_token IS NULL OR bookmark_token = '')",
+                params![r.run_id, self.now_ms()],
+            )?;
+            crate::requirements::store::set_last_error_code(tx, &r.run_id, None)?;
+            crate::requirements::store::set_update_wait_noted(tx, &r.run_id, false)?;
         }
-        let escalation_code = wf.escalation.as_ref().and_then(|e| e["code"].as_str());
-        if escalation_code == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE)
-            || crate::inputs::is_update_required_code(escalation_code)
-        {
-            if let Some(stage) = wf.graph.get(wf.stage_index) {
-                let stage_id = stage.id();
-                let mut outputs = load_workflow(tx, &wf.workflow_id)?.outputs;
-                let held_keys: Vec<String> = outputs
-                    .get(stage_id)
-                    .and_then(|v| v.as_object())
-                    .into_iter()
-                    .flat_map(|obj| obj.iter())
-                    .filter(|(k, _)| {
-                        *k == "devrun"
-                            || k.strip_prefix("devrun_r").is_some_and(|n| {
-                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-                            })
-                    })
-                    .filter_map(|(k, v)| {
-                        let rid = v.as_str()?;
-                        let is_held_halt = crate::devruns::store::load(tx, rid).is_ok_and(|r| {
-                            r.status == crate::devruns::store::status::HALTED
-                                && matches!(
-                                    r.outcome_code.as_deref(),
-                                    Some("workflow_not_available" | "client_update_required")
-                                )
-                                && r.remote_run_id.as_deref().is_none_or(str::is_empty)
-                                && r.bookmark_token.as_deref().is_none_or(str::is_empty)
-                        });
-                        is_held_halt.then(|| k.clone())
-                    })
-                    .collect();
-                if !held_keys.is_empty() {
-                    if let Some(s) = outputs.get_mut(stage_id).and_then(|v| v.as_object_mut()) {
-                        for key in held_keys {
-                            s.remove(&key);
-                            let attempts_key = format!("{key}_attempts");
-                            let next = s
-                                .get(&attempts_key)
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0)
-                                .saturating_add(1);
-                            s.insert(attempts_key, json!(next));
-                        }
-                    }
-                    tx.execute(
-                        "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
-                        params![wf.workflow_id, serde_json::to_string(&outputs)?],
-                    )?;
-                }
+        for r in held_devs {
+            let mut data = crate::devruns::store::data(tx, &r.run_id)?;
+            if r.remote_run_id.as_deref().is_some_and(|id| !id.is_empty()) {
+                data.facts.restart_seq = data.facts.restart_seq.saturating_add(1);
             }
+            data.facts.last_error_code = None;
+            data.facts.last_error_data = None;
+            data.facts.update_wait_noted = false;
+            crate::devruns::store::save_facts(tx, &r.run_id, &data.facts)?;
+            tx.execute(
+                "UPDATE dev_runs
+                 SET status = 'active', phase = 'start', waiting_for = 'step',
+                     bookmark_token = NULL, remote_run_id = NULL,
+                     outcome_code = NULL, last_error = NULL, updated_at_ms = ?2
+                 WHERE run_id = ?1 AND status = 'halted'
+                   AND outcome_code IN ('workflow_not_available', 'client_update_required')
+                   AND (bookmark_token IS NULL OR bookmark_token = '')",
+                params![r.run_id, self.now_ms()],
+            )?;
         }
         // A resume of the failed stage: its next drive records a new start (the event below
         // says the run resumed).
@@ -4024,7 +4162,8 @@ impl Workflows {
             wf,
             "running",
             json!({"resumed_by": principal}),
-        )
+        )?;
+        Ok(true)
     }
 
     /// `workflow.ask_person`: the Orchestrator decided that the person is needed on a run
@@ -5816,15 +5955,19 @@ impl Workflows {
                 }
             }
             if let Some(rid) = wf.params["requirements"]["run_id"].as_str() {
-                if let Ok(req) = self.read(|c| crate::requirements::store::load(c, rid)) {
+                let req = match self.read(|c| crate::requirements::store::load(c, rid)) {
+                    Ok(r) => Some(r),
+                    Err(e) if e.code == tamma_core::ErrorCode::NotFound => None,
+                    Err(e) => return Err(e),
+                };
+                if let Some(req) = req {
                     // A step paused after repeated failures waits out its delay (or the
                     // person's Continue): this drive (a recovery, a resume) never runs it early.
                     let paused = self
-                        .read(|c| crate::requirements::store::trouble(c, rid))
-                        .is_ok_and(|t| t.paused_at(self.now_ms()));
-                    let update_waiting = self
-                        .read(|c| crate::requirements::store::is_update_waiting(c, rid))
-                        .unwrap_or(false);
+                        .read(|c| crate::requirements::store::trouble(c, rid))?
+                        .paused_at(self.now_ms());
+                    let update_waiting =
+                        self.read(|c| crate::requirements::store::is_row_update_waiting(c, &req))?;
                     if req.status == crate::requirements::store::status::ACTIVE
                         && (req.last_error.is_some()
                             || req.phase == crate::requirements::store::phase::START)
@@ -6164,9 +6307,9 @@ impl Workflows {
         // Waiting on an active coding or debug run paused for an app update: stay waiting
         // without flipping to running or retrying on recovery/unrelated drives.
         if wf.status == "waiting"
-            && self
-                .read(|c| Ok(!Self::update_waiting_devruns(c, &wf.workflow_id)?.is_empty()))
-                .unwrap_or(false)
+            && !self
+                .read(|c| Self::update_waiting_devruns(c, &wf.workflow_id))?
+                .is_empty()
         {
             return Ok(Some("waiting".into()));
         }
@@ -12589,19 +12732,18 @@ impl Workflows {
         let driving = self.devruns_driving();
         let stalled: Vec<String> = self.read(|c| {
             let open = crate::devruns::store::open_for_work(c, work_id)?;
-            Ok(open
-                .into_iter()
-                .rev()
-                .filter(|r| {
-                    r.last_error.is_some()
-                        && !driving.contains(&r.run_id)
-                        && !crate::devruns::store::data(c, &r.run_id)
-                            .ok()
-                            .and_then(|d| d.facts.last_error_code)
-                            .is_some_and(|code| crate::inputs::is_update_required_code(Some(&code)))
-                })
-                .map(|r| r.run_id)
-                .collect())
+            let mut out = Vec::new();
+            for r in open.into_iter().rev() {
+                if (r.last_error.is_none() && r.phase != crate::devruns::store::phase::START)
+                    || driving.contains(&r.run_id)
+                {
+                    continue;
+                }
+                if !crate::devruns::store::is_update_waiting(c, &r)? {
+                    out.push(r.run_id);
+                }
+            }
+            Ok(out)
         })?;
         for id in &stalled {
             self.kick_devrun(id);
