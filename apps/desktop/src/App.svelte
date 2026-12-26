@@ -9,7 +9,9 @@
   (DESKTOP-VISUAL-SYSTEM §6).
 -->
 <script lang="ts">
+  import { isTauri } from "@tauri-apps/api/core";
   import { usage } from "./lib/stores/usage.svelte";
+  import { updates } from "./lib/stores/updates.svelte";
   import { onMount, untrack } from "svelte";
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
   import { openExternal } from "./lib/shell/open-external";
@@ -150,11 +152,26 @@
       if (!loadProgress(storage).finished) ui.openView("welcome");
     }
     void daemon.start(transport ?? selectTransport());
+    const offUpdates = isTauri()
+      ? updates.startAutoCheck((release) => {
+          if (ui.notice) return false;
+          ui.notice = {
+            level: "info",
+            message: i18n.t("updates.notice", { version: release.version }),
+            action: {
+              label: i18n.t("updates.notice.action"),
+              run: () => ui.showSettings("updates"),
+            },
+          };
+          return true;
+        })
+      : () => {};
     // A tool installed while Tamma was in the background is found when it comes back.
     const onFocus = () => onWindowFocus();
     window.addEventListener("focus", onFocus);
     return () => {
       window.removeEventListener("focus", onFocus);
+      offUpdates();
       offEffects();
       offChrome();
       daemon.stop();

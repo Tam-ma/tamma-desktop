@@ -319,7 +319,10 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         label: "Updates",
         summary: "The installed version and new releases.",
         keywords: "update version release download restart",
-        settings: [{ key: "updates.check", label: "Check for updates", keywords: "new release download restart" }],
+        settings: [
+          { key: "updates.check", label: "Check for updates", keywords: "new release download restart" },
+          { key: "updates.auto-check", label: en["updates.autoCheck"], keywords: "automatic daily background check" },
+        ],
       },
     ],
   },
