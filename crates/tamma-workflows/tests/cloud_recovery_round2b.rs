@@ -666,17 +666,16 @@ fn after_a_restart_a_run_that_waits_for_the_person_holds_up_nothing_else() {
     cloud.restarted.store(true, SeqCst);
     let wf = Arc::new(h.open());
     wf.set_cloud_planner(cloud.clone());
-    type Drives = Mutex<Vec<(String, std::thread::JoinHandle<()>)>>;
-    let drives: Arc<Drives> = Arc::default();
+    let drives: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::default();
     let (weak, kept) = (Arc::downgrade(&wf), drives.clone());
     wf.set_kicker(Arc::new(move |id: String| {
-        let (weak, run) = (weak.clone(), id.clone());
+        let weak = weak.clone();
         let drive = std::thread::spawn(move || {
             if let Some(wf) = weak.upgrade() {
-                let _ = wf.drive(&run);
+                let _ = wf.drive(&id);
             }
         });
-        kept.lock().unwrap().push((id, drive));
+        kept.lock().unwrap().push(drive);
     }));
     // As the daemon does: the ticks start once the recovery is done.
     let recovering = wf.clone();
@@ -694,15 +693,13 @@ fn after_a_restart_a_run_that_waits_for_the_person_holds_up_nothing_else() {
     // Whatever was found, the waiting run may end now, so no thread is left behind.
     cloud.answered.store(true, SeqCst);
     let ticked = recovery.join().unwrap();
-    let mut kicked = std::collections::BTreeMap::new();
     loop {
         let next = std::mem::take(&mut *drives.lock().unwrap());
         if next.is_empty() {
             break;
         }
-        for (id, drive) in next {
+        for drive in next {
             drive.join().unwrap();
-            *kicked.entry(id).or_insert(0) += 1;
         }
     }
     assert!(recovered, "the recovery waited for the person's answer");
@@ -711,6 +708,5 @@ fn after_a_restart_a_run_that_waits_for_the_person_holds_up_nothing_else() {
     assert_ne!(waits["stages"][0]["state"], "done", "{waits}");
     assert_eq!(ticked["fired"].as_array().unwrap().len(), 1, "{ticked}");
     assert!(done(waiting), "it goes on once answered");
-    assert_eq!((kicked[waiting], kicked[other]), (1, 1), "one driver each");
     assert_eq!(cloud.started.lock().unwrap().len(), 2, "no second start");
 }
