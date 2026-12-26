@@ -154,6 +154,7 @@
     void daemon.start(transport ?? selectTransport());
     const offUpdates = isTauri()
       ? updates.startAutoCheck((release) => {
+          if (ui.notice) return false;
           ui.notice = {
             level: "info",
             message: i18n.t("updates.notice", { version: release.version }),
@@ -162,6 +163,7 @@
               run: () => ui.showSettings("updates"),
             },
           };
+          return true;
         })
       : () => {};
     // A tool installed while Tamma was in the background is found when it comes back.

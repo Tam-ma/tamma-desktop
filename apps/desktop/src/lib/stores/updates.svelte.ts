@@ -11,7 +11,7 @@ type Phase = "idle" | "checking" | "current" | "available" | "downloading" | "re
 
 export const UPDATES_STORAGE_KEY = "tamma.desktop.updates.v1";
 export const DAILY_CHECK_MS = 24 * 60 * 60 * 1000;
-/** Short timer slice so wall-clock checks catch up promptly after computer sleep. */
+/** Short timer slice so wall-clock checks catch up after sleep or retry a deferred notice/check. */
 export const WAKE_CHECK_MS = 15 * 60 * 1000;
 
 interface PersistedUpdates {
@@ -19,20 +19,12 @@ interface PersistedUpdates {
   announcedVersion: string | null;
 }
 
-const DEFAULTS: PersistedUpdates = {
-  autoCheck: true,
-  announcedVersion: null,
-};
-
 function sanitize(raw: unknown): PersistedUpdates {
-  const out: PersistedUpdates = { ...DEFAULTS };
-  if (typeof raw !== "object" || raw === null) return out;
-  const r = raw as Record<string, unknown>;
-  if (typeof r["autoCheck"] === "boolean") out.autoCheck = r["autoCheck"];
-  if (typeof r["announcedVersion"] === "string" && r["announcedVersion"].length > 0) {
-    out.announcedVersion = r["announcedVersion"];
-  }
-  return out;
+  const r = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  return {
+    autoCheck: typeof r["autoCheck"] === "boolean" ? r["autoCheck"] : true,
+    announcedVersion: typeof r["announcedVersion"] === "string" && r["announcedVersion"].length > 0 ? r["announcedVersion"] : null,
+  };
 }
 
 export class Updates {
@@ -41,16 +33,14 @@ export class Updates {
   percent = $state<number | null>(null);
   working = $state(0);
   failed = $state<"check" | "download" | "install" | "link">("check");
-  autoCheck = $state<boolean>(DEFAULTS.autoCheck);
+  autoCheck = $state(true);
 
-  private announcedVersion: string | null = DEFAULTS.announcedVersion;
-  private foundByPerson = false;
-  private generation = 0;
+  private announcedVersion: string | null = null;
   private autoInFlight: Promise<Release | null> | null = null;
   private nextCheckAt: number | null = null;
+  private retryOnOnline = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private activeAuto = false;
-  private onAvailable: ((release: Release) => void) | null = null;
+  private onAvailable: ((release: Release) => boolean) | null = null;
   private stopActive: (() => void) | null = null;
 
   constructor(
@@ -74,12 +64,8 @@ export class Updates {
   }
 
   private save(): void {
-    const payload: PersistedUpdates = {
-      autoCheck: this.autoCheck,
-      announcedVersion: this.announcedVersion,
-    };
     try {
-      this.storage?.setItem(UPDATES_STORAGE_KEY, JSON.stringify(payload));
+      this.storage?.setItem(UPDATES_STORAGE_KEY, JSON.stringify({ autoCheck: this.autoCheck, announcedVersion: this.announcedVersion }));
     } catch {
       // Storage may be unavailable; setting still applies for this session.
     }
@@ -88,32 +74,25 @@ export class Updates {
   setAutoCheck(enabled: boolean): void {
     this.autoCheck = enabled;
     this.save();
-    if (!this.activeAuto) return;
-    if (!enabled) {
-      this.clearTimer();
-      return;
-    }
-    if (this.nextCheckAt === null || this.now() >= this.nextCheckAt) {
-      void this.runScheduledCheck();
-    } else {
-      this.scheduleTimer();
-    }
+    if (!this.onAvailable) return;
+    if (!enabled) return this.clearTimer();
+    if (this.due()) void this.runScheduledCheck();
+    else this.scheduleTimer();
   }
 
   /**
-   * Check once on app start and once a day while running (including after sleep past the
-   * scheduled time). Never downloads or installs, and never disturbs user-initiated work.
+   * Check once on app start and once a day while running (catching up after sleep or clock
+   * rollback, and retrying silently after offline failures). Never downloads or installs.
    */
-  startAutoCheck(onAvailable: (release: Release) => void): () => void {
+  startAutoCheck(onAvailable: (release: Release) => boolean): () => void {
     this.stopAutoCheck();
-    this.activeAuto = true;
     this.onAvailable = onAvailable;
 
     const onWake = () => {
-      if (!this.activeAuto || !this.autoCheck) return;
-      if (this.nextCheckAt !== null && this.now() >= this.nextCheckAt) {
-        void this.runScheduledCheck();
-      }
+      if (this.onAvailable && this.autoCheck && this.due()) void this.runScheduledCheck();
+    };
+    const onOnline = () => {
+      if (this.onAvailable && this.autoCheck && (this.retryOnOnline || this.due())) void this.runScheduledCheck();
     };
     const onVisibility = () => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") onWake();
@@ -121,31 +100,25 @@ export class Updates {
 
     if (typeof window !== "undefined") {
       window.addEventListener("focus", onWake);
-      window.addEventListener("online", onWake);
+      window.addEventListener("online", onOnline);
     }
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibility);
-    }
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
 
-    if (this.autoCheck) {
-      void this.runScheduledCheck();
-    }
+    if (this.autoCheck) void this.runScheduledCheck();
 
     const stop = () => {
       if (this.stopActive === stop) {
-        this.activeAuto = false;
         this.onAvailable = null;
         this.nextCheckAt = null;
+        this.retryOnOnline = false;
         this.clearTimer();
         this.stopActive = null;
       }
       if (typeof window !== "undefined") {
         window.removeEventListener("focus", onWake);
-        window.removeEventListener("online", onWake);
+        window.removeEventListener("online", onOnline);
       }
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibility);
-      }
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
     this.stopActive = stop;
     return stop;
@@ -155,16 +128,29 @@ export class Updates {
     this.stopActive?.();
   }
 
-  private canAutoCheck(): boolean {
-    if (!this.autoCheck || this.autoInFlight) return false;
-    if (this.phase === "idle" || this.phase === "current") return true;
-    if (this.phase === "available") return !this.foundByPerson;
-    if (this.phase === "error") return this.failed === "check";
-    return false;
+  private canAutoCheckPhase(): boolean {
+    return this.phase === "idle" || this.phase === "current" || this.phase === "available"
+      || (this.phase === "error" && this.failed === "check");
+  }
+
+  private due(): boolean {
+    if (this.nextCheckAt === null) return true;
+    const now = this.now();
+    return now >= this.nextCheckAt || this.nextCheckAt - now > DAILY_CHECK_MS;
+  }
+
+  private announce(): void {
+    if (!this.onAvailable || !this.autoCheck) return;
+    if (this.phase !== "available" || !this.release || this.release.version === this.announcedVersion) return;
+    if (this.onAvailable(this.release)) {
+      this.announcedVersion = this.release.version;
+      this.save();
+    }
   }
 
   private runScheduledCheck(): Promise<void> {
-    if (!this.activeAuto || !this.autoCheck || this.autoInFlight) return Promise.resolve();
+    if (!this.onAvailable || !this.autoCheck) return Promise.resolve();
+    if (this.autoInFlight && this.nextCheckAt !== null) return Promise.resolve();
     this.nextCheckAt = this.now() + DAILY_CHECK_MS;
     this.scheduleTimer();
     return this.checkAutomatically();
@@ -172,15 +158,15 @@ export class Updates {
 
   private scheduleTimer(): void {
     this.clearTimer();
-    if (!this.activeAuto || !this.autoCheck || this.nextCheckAt === null) return;
-    const remaining = Math.max(0, this.nextCheckAt - this.now());
-    const delay = Math.min(remaining, WAKE_CHECK_MS);
+    if (!this.onAvailable || !this.autoCheck || this.nextCheckAt === null) return;
+    const delay = Math.min(Math.max(0, this.nextCheckAt - this.now()), WAKE_CHECK_MS);
     this.timer = setTimeout(() => {
       this.timer = null;
-      if (!this.activeAuto || !this.autoCheck || this.nextCheckAt === null) return;
-      if (this.now() >= this.nextCheckAt) {
+      if (!this.onAvailable || !this.autoCheck || this.nextCheckAt === null) return;
+      if (this.due()) {
         void this.runScheduledCheck();
       } else {
+        this.announce();
         this.scheduleTimer();
       }
     }, delay);
@@ -193,35 +179,31 @@ export class Updates {
     }
   }
 
-  async checkAutomatically(): Promise<void> {
-    if (!this.canAutoCheck()) return;
-    const gen = this.generation;
+  private async checkAutomatically(): Promise<void> {
+    if (!this.autoCheck || this.autoInFlight || !this.canAutoCheckPhase()) return;
     const request = invoke<Release | null>("check_update");
     this.autoInFlight = request;
     try {
       const release = await request;
-      if (gen !== this.generation || !this.autoCheck) return;
-      if (this.phase === "available" && this.foundByPerson) return;
-      if (["checking", "downloading", "ready", "confirm", "installing"].includes(this.phase)) return;
-      if (this.phase === "error" && this.failed !== "check") return;
-
+      this.retryOnOnline = false;
+      if (!this.canAutoCheckPhase()) return;
       if (!release) {
-        if (this.phase === "available" && !this.foundByPerson) {
+        if (this.phase === "available") {
           this.release = null;
           this.phase = "idle";
         }
         return;
       }
+      if (!this.autoCheck) return;
       this.release = release;
       this.phase = "available";
-      this.foundByPerson = false;
-      if (release.version !== this.announcedVersion && this.onAvailable) {
-        this.announcedVersion = release.version;
-        this.save();
-        this.onAvailable(release);
-      }
+      this.announce();
     } catch {
-      // Offline or feed error: stay silent and keep current panel state untouched.
+      if (this.onAvailable && this.autoCheck && this.canAutoCheckPhase()) {
+        this.retryOnOnline = true;
+        this.nextCheckAt = this.now() + WAKE_CHECK_MS;
+        this.scheduleTimer();
+      }
     } finally {
       if (this.autoInFlight === request) this.autoInFlight = null;
     }
@@ -229,17 +211,17 @@ export class Updates {
 
   async check() {
     if (!["idle", "current", "available", "error"].includes(this.phase)) return;
-    this.generation += 1;
-    const gen = this.generation;
     this.phase = "checking";
     try {
       const release = await (this.autoInFlight ?? invoke<Release | null>("check_update"));
-      if (gen !== this.generation) return;
+      this.retryOnOnline = false;
       this.release = release;
-      this.foundByPerson = Boolean(release);
-      this.phase = this.release ? "available" : "current";
+      this.phase = release ? "available" : "current";
+      if (release && release.version !== this.announcedVersion) {
+        this.announcedVersion = release.version;
+        this.save();
+      }
     } catch {
-      if (gen !== this.generation) return;
       this.fail("check");
     }
   }
@@ -254,7 +236,6 @@ export class Updates {
       }
       return;
     }
-    this.generation += 1;
     this.phase = "downloading";
     this.percent = null;
     try {
@@ -270,7 +251,6 @@ export class Updates {
   async install() {
     if (this.phase !== "ready" && this.phase !== "confirm") return;
     const confirmed = this.phase === "confirm";
-    this.generation += 1;
     this.phase = "installing";
     try {
       const count = await invoke<number | null>("install_update", { confirmed });

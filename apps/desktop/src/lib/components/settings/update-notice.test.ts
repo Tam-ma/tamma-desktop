@@ -7,7 +7,7 @@ import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
-import { UPDATES_STORAGE_KEY, updates } from "../../stores/updates.svelte";
+import { UPDATES_STORAGE_KEY, WAKE_CHECK_MS, updates } from "../../stores/updates.svelte";
 import UpdatesPanel from "./UpdatesPanel.svelte";
 
 const tauri = vi.hoisted(() => ({
@@ -47,6 +47,7 @@ describe("automatic update notice and settings switch", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     updates.stopAutoCheck();
     ui.notice = null;
@@ -54,6 +55,38 @@ describe("automatic update notice and settings switch", () => {
     i18n.setExperimental([]);
     i18n.setLocale("en");
     Object.assign(daemon.state, initialDaemonState());
+  });
+
+  it("never replaces an existing notice and shows the update notice on the next 15-minute step after it clears", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let finishCheck!: (value: unknown) => void;
+    let checks = 0;
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === "check_update") {
+        checks += 1;
+        return new Promise((resolve) => { finishCheck = resolve; });
+      }
+      return null;
+    });
+
+    await renderApp();
+    ui.notice = { level: "error", message: "Existing notice" };
+    finishCheck({ version: "2.0.0", notes: null, manual: false });
+    await waitFor(() => expect(updates.phase).toBe("available"));
+
+    // Existing notice stays untouched and version is not recorded as announced yet.
+    expect(screen.getByTestId("notice-toast")).toHaveTextContent("Existing notice");
+    expect(localStorage.getItem(UPDATES_STORAGE_KEY)).toBeNull();
+
+    // Clearing the existing notice lets the next 15-minute step show the update notice without re-fetching.
+    ui.notice = null;
+    await vi.advanceTimersByTimeAsync(WAKE_CHECK_MS);
+    const notice = await screen.findByTestId("notice-toast");
+    expect(notice).toHaveTextContent("Tamma 2.0.0 is available.");
+    expect(checks).toBe(1);
+    expect(JSON.parse(localStorage.getItem(UPDATES_STORAGE_KEY) ?? "{}")).toMatchObject({
+      announcedVersion: "2.0.0",
+    });
   });
 
   it("shows one quiet dismissible notice without stealing focus and opens Settings > Updates", async () => {

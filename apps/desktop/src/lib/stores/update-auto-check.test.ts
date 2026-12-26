@@ -56,9 +56,10 @@ describe("automatic update checks", () => {
     call.mockResolvedValueOnce(release("2.0.0"));
 
     const store = new Updates(storage);
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
-      await vi.waitFor(() => expect(announced).toEqual(["2.0.0"]));
+      await flush();
+      expect(announced).toEqual(["2.0.0"]);
       expect(store.phase).toBe("available");
       expect(store.release?.version).toBe("2.0.0");
       expect(call).toHaveBeenCalledTimes(1);
@@ -78,9 +79,10 @@ describe("automatic update checks", () => {
     call.mockResolvedValueOnce(release("2.0.0", true));
 
     const store = new Updates(storage);
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
-      await vi.waitFor(() => expect(announced).toEqual(["2.0.0"]));
+      await flush();
+      expect(announced).toEqual(["2.0.0"]);
       expect(call).toHaveBeenCalledTimes(1);
       expect(call).toHaveBeenCalledWith("check_update");
       expect(openExternal).not.toHaveBeenCalled();
@@ -98,9 +100,10 @@ describe("automatic update checks", () => {
       .mockResolvedValueOnce(release("2.1.0"));
 
     const store = new Updates(storage);
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
-      await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(1));
+      await flush();
+      expect(call).toHaveBeenCalledTimes(1);
 
       await vi.advanceTimersByTimeAsync(DAILY_CHECK_MS - 1_000);
       expect(call).toHaveBeenCalledTimes(1);
@@ -126,7 +129,7 @@ describe("automatic update checks", () => {
       .mockResolvedValueOnce(release("2.3.0"));
 
     const store = new Updates(storage);
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
       await flush();
       expect(call).toHaveBeenCalledTimes(1);
@@ -154,6 +157,74 @@ describe("automatic update checks", () => {
     }
   });
 
+  it("re-checks promptly when the system clock moves backwards past a day from the scheduled time", async () => {
+    const storage = createMemoryStorage();
+    const announced: string[] = [];
+    call
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(release("2.6.0"));
+
+    const store = new Updates(storage);
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
+    try {
+      await flush();
+      expect(call).toHaveBeenCalledTimes(1);
+
+      // System clock jumps backwards 2 hours -> nextCheckAt - now > DAILY_CHECK_MS -> due immediately.
+      vi.setSystemTime(Date.now() - 2 * 60 * 60 * 1000);
+      await vi.advanceTimersByTimeAsync(WAKE_CHECK_MS);
+      await flush();
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(announced).toEqual(["2.6.0"]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("defers saving announcedVersion when the notice slot is busy and retries at the next 15-minute step without a new request", async () => {
+    const storage = createMemoryStorage();
+    let slotBusy = true;
+    const announced: string[] = [];
+    call.mockResolvedValueOnce(release("2.0.0"));
+
+    const store = new Updates(storage);
+    const stop = store.startAutoCheck((r) => {
+      if (slotBusy) return false;
+      announced.push(r.version);
+      return true;
+    });
+    try {
+      await flush();
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(store.phase).toBe("available");
+      expect(announced).toEqual([]);
+      expect(storage.getItem(UPDATES_STORAGE_KEY)).toBeNull();
+
+      // Still busy at 15 min: still not announced, still no second request.
+      await vi.advanceTimersByTimeAsync(WAKE_CHECK_MS);
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(announced).toEqual([]);
+      expect(storage.getItem(UPDATES_STORAGE_KEY)).toBeNull();
+
+      // Notice slot clears -> next 15 min step shows notice and persists announcedVersion, zero extra requests.
+      slotBusy = false;
+      await vi.advanceTimersByTimeAsync(WAKE_CHECK_MS);
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(announced).toEqual(["2.0.0"]);
+      expect(JSON.parse(storage.getItem(UPDATES_STORAGE_KEY) ?? "{}")).toEqual({
+        autoCheck: true,
+        announcedVersion: "2.0.0",
+      });
+
+      // Later 15-minute steps do not re-announce the same version.
+      await vi.advanceTimersByTimeAsync(WAKE_CHECK_MS);
+      expect(announced).toEqual(["2.0.0"]);
+      expect(call).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+
   it("announces each version at most once across restarts and announces again for a newer version", async () => {
     const storage = createMemoryStorage();
     const announced: string[] = [];
@@ -164,8 +235,9 @@ describe("automatic update checks", () => {
 
     // First run announces 2.0.0 and persists it.
     const first = new Updates(storage);
-    const stop1 = first.startAutoCheck((r) => announced.push(r.version));
-    await vi.waitFor(() => expect(announced).toEqual(["2.0.0"]));
+    const stop1 = first.startAutoCheck((r) => { announced.push(r.version); return true; });
+    await flush();
+    expect(announced).toEqual(["2.0.0"]);
     stop1();
 
     expect(JSON.parse(storage.getItem(UPDATES_STORAGE_KEY) ?? "{}")).toEqual({
@@ -175,7 +247,7 @@ describe("automatic update checks", () => {
 
     // Restart: same version is staged for Settings > Updates, but NOT announced again.
     const second = new Updates(storage);
-    const stop2 = second.startAutoCheck((r) => announced.push(r.version));
+    const stop2 = second.startAutoCheck((r) => { announced.push(r.version); return true; });
     await flush();
     expect(call).toHaveBeenCalledTimes(2);
     expect(second.phase).toBe("available");
@@ -200,14 +272,14 @@ describe("automatic update checks", () => {
     const store = new Updates(storage);
     expect(store.autoCheck).toBe(false);
     const announced: string[] = [];
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
-      await Promise.resolve();
+      await flush();
       await vi.advanceTimersByTimeAsync(2 * DAILY_CHECK_MS);
       vi.setSystemTime(Date.now() + 2 * DAILY_CHECK_MS);
       window.dispatchEvent(new Event("focus"));
       window.dispatchEvent(new Event("online"));
-      await Promise.resolve();
+      await flush();
 
       expect(call).not.toHaveBeenCalled();
       expect(announced).toEqual([]);
@@ -223,7 +295,7 @@ describe("automatic update checks", () => {
     }
   });
 
-  it("shows nothing on offline or failed automatic checks and retries at the next daily time", async () => {
+  it("stays silent when offline at start and retries after WAKE_CHECK_MS", async () => {
     const storage = createMemoryStorage();
     const announced: string[] = [];
     call
@@ -231,23 +303,22 @@ describe("automatic update checks", () => {
       .mockResolvedValueOnce(release("2.5.0"));
 
     const store = new Updates(storage);
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
-      await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(1));
-      await Promise.resolve();
-
+      await flush();
+      expect(call).toHaveBeenCalledTimes(1);
       expect(store.phase).toBe("idle");
       expect(store.release).toBeNull();
       expect(announced).toEqual([]);
 
-      // Coming back online before the next scheduled time does not retry early.
-      window.dispatchEvent(new Event("online"));
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(WAKE_CHECK_MS - 1_000);
       expect(call).toHaveBeenCalledTimes(1);
 
-      // Next regular daily check succeeds.
-      await vi.advanceTimersByTimeAsync(DAILY_CHECK_MS);
-      await vi.waitFor(() => expect(announced).toEqual(["2.5.0"]));
+      // Retries silently at WAKE_CHECK_MS and finds the update.
+      await vi.advanceTimersByTimeAsync(1_000);
+      await flush();
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(announced).toEqual(["2.5.0"]);
       expect(store.phase).toBe("available");
       expect(store.release?.version).toBe("2.5.0");
     } finally {
@@ -255,7 +326,37 @@ describe("automatic update checks", () => {
     }
   });
 
-  it("never disturbs a manual check, a person-found update, a download, or an install in progress", async () => {
+  it("retries silently as soon as the connection returns after a failed automatic check", async () => {
+    const storage = createMemoryStorage();
+    const announced: string[] = [];
+    call
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(release("2.5.1"));
+
+    const store = new Updates(storage);
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
+    try {
+      await flush();
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(store.phase).toBe("idle");
+      expect(announced).toEqual([]);
+
+      // Coming back online retries silently right away.
+      window.dispatchEvent(new Event("online"));
+      await flush();
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(announced).toEqual(["2.5.1"]);
+
+      // Another online event once healthy does not trigger a duplicate check.
+      window.dispatchEvent(new Event("online"));
+      await flush();
+      expect(call).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+    }
+  });
+
+  it("never disturbs manual check, download, ready, confirm, or install in progress, and records manual finds as announced", async () => {
     const storage = createMemoryStorage();
     const announced: string[] = [];
     const store = new Updates(storage);
@@ -266,24 +367,26 @@ describe("automatic update checks", () => {
     const manualCheck = store.check();
     expect(store.phase).toBe("checking");
 
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
-      await Promise.resolve();
-      // Only the manual check call exists; automatic check did not fire.
+      await flush();
       expect(call).toHaveBeenCalledTimes(1);
       expect(store.phase).toBe("checking");
 
-      // Manual check finishes with 2.0.0 (found by the person).
+      // Manual check finishes with 2.0.0 and stores 2.0.0 as announced.
       finishManualCheck(release("2.0.0"));
       await manualCheck;
       expect(store.phase).toBe("available");
       expect(store.release?.version).toBe("2.0.0");
+      expect(JSON.parse(storage.getItem(UPDATES_STORAGE_KEY) ?? "{}")).toMatchObject({
+        announcedVersion: "2.0.0",
+      });
 
-      // 2. Next day: must NOT replace the update already found by the person.
-      call.mockResolvedValueOnce(release("9.9.9"));
+      // 2. Next day while still available: daily check runs, does not re-announce 2.0.0.
+      call.mockResolvedValueOnce(release("2.0.0"));
       await vi.advanceTimersByTimeAsync(DAILY_CHECK_MS);
-      expect(call).toHaveBeenCalledTimes(1);
-      expect(store.release?.version).toBe("2.0.0");
+      await flush();
+      expect(call).toHaveBeenCalledTimes(2);
       expect(announced).toEqual([]);
 
       // 3. Download in progress: daily check must not disturb it.
@@ -348,7 +451,7 @@ describe("automatic update checks", () => {
     expect([store.phase, store.failed]).toEqual(["error", "download"]);
 
     const announced: string[] = [];
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
       await vi.advanceTimersByTimeAsync(DAILY_CHECK_MS);
       expect(call).toHaveBeenCalledTimes(2);
@@ -359,14 +462,14 @@ describe("automatic update checks", () => {
     }
   });
 
-  it("promotes an in-flight automatic check cleanly when the person triggers a manual check", async () => {
+  it("promotes an in-flight automatic check cleanly when the person triggers a manual check and lets later daily checks find newer versions", async () => {
     const storage = createMemoryStorage();
     const announced: string[] = [];
     let finish!: (value: ReturnType<typeof release> | null) => void;
     call.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
 
     const store = new Updates(storage);
-    const stop = store.startAutoCheck((r) => announced.push(r.version));
+    const stop = store.startAutoCheck((r) => { announced.push(r.version); return true; });
     try {
       expect(call).toHaveBeenCalledTimes(1);
       expect(store.phase).toBe("idle");
@@ -380,12 +483,75 @@ describe("automatic update checks", () => {
       expect(store.phase).toBe("available");
       expect(store.release?.version).toBe("2.4.0");
       expect(announced).toEqual([]);
+      expect(JSON.parse(storage.getItem(UPDATES_STORAGE_KEY) ?? "{}")).toMatchObject({
+        announcedVersion: "2.4.0",
+      });
 
-      // Because the person owns this update, the next day's check does not replace it.
+      // Later daily checks may look again while available: same version stays quiet, newer version announces.
       call.mockResolvedValueOnce(release("9.9.9"));
       await vi.advanceTimersByTimeAsync(DAILY_CHECK_MS);
+      await flush();
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(store.release?.version).toBe("9.9.9");
+      expect(announced).toEqual(["9.9.9"]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("keeps the daily schedule when stopped and restarted while an automatic check is still in flight", async () => {
+    const storage = createMemoryStorage();
+    const announced: string[] = [];
+    let finishFirst!: (value: ReturnType<typeof release> | null) => void;
+    call
+      .mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }))
+      .mockResolvedValueOnce(release("3.1.0"));
+
+    const store = new Updates(storage);
+    const stop1 = store.startAutoCheck(() => true);
+    expect(call).toHaveBeenCalledTimes(1);
+
+    // Stop and restart while the first check is still running.
+    stop1();
+    const stop2 = store.startAutoCheck((r) => { announced.push(r.version); return true; });
+    try {
       expect(call).toHaveBeenCalledTimes(1);
-      expect(store.release?.version).toBe("2.4.0");
+      finishFirst(null);
+      await flush();
+
+      // Daily schedule is still armed and fires the next day.
+      await vi.advanceTimersByTimeAsync(DAILY_CHECK_MS);
+      await flush();
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(announced).toEqual(["3.1.0"]);
+    } finally {
+      stop2();
+    }
+  });
+
+  it("clears a staged available release when the switch is turned off during a check that answers no update", async () => {
+    const storage = createMemoryStorage();
+    let finishSecond!: (value: ReturnType<typeof release> | null) => void;
+    call
+      .mockResolvedValueOnce(release("2.0.0"))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishSecond = resolve; }));
+
+    const store = new Updates(storage);
+    const stop = store.startAutoCheck(() => true);
+    try {
+      await flush();
+      expect(store.phase).toBe("available");
+      expect(store.release?.version).toBe("2.0.0");
+
+      // Next day check starts, then the user switches automatic checks off before it resolves with null.
+      await vi.advanceTimersByTimeAsync(DAILY_CHECK_MS);
+      expect(call).toHaveBeenCalledTimes(2);
+      store.setAutoCheck(false);
+
+      finishSecond(null);
+      await flush();
+      expect(store.phase).toBe("idle");
+      expect(store.release).toBeNull();
     } finally {
       stop();
     }
@@ -395,9 +561,10 @@ describe("automatic update checks", () => {
     const storage = createMemoryStorage();
     call.mockResolvedValue(null);
     const store = new Updates(storage);
-    const stop = store.startAutoCheck(() => {});
+    const stop = store.startAutoCheck(() => true);
     try {
-      await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(1));
+      await flush();
+      expect(call).toHaveBeenCalledTimes(1);
 
       store.setAutoCheck(false);
       await vi.advanceTimersByTimeAsync(2 * DAILY_CHECK_MS);
@@ -405,12 +572,13 @@ describe("automatic update checks", () => {
 
       // Past due when re-enabled -> checks once and resumes daily cadence.
       store.setAutoCheck(true);
-      await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(2));
+      await flush();
+      expect(call).toHaveBeenCalledTimes(2);
 
       // Toggling off and right back on before the next due time does not make an extra request.
       store.setAutoCheck(false);
       store.setAutoCheck(true);
-      await Promise.resolve();
+      await flush();
       expect(call).toHaveBeenCalledTimes(2);
     } finally {
       stop();
