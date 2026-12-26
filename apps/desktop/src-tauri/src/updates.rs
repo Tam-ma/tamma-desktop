@@ -62,7 +62,8 @@ fn stage_update(
         manual: manual_download(bundle),
     });
     if let Some(u) = update {
-        if !matches!(pending, Some((old, Some(_))) if old.version == u.version) {
+        if !matches!(pending, Some((old, Some(_))) if old.version == u.version && old.signature == u.signature)
+        {
             *pending = Some((u, None));
         }
     } else {
@@ -213,7 +214,7 @@ async fn offline_release_metadata_controls_what_settings_can_download_and_instal
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[test]
-fn stage_update_keeps_downloaded_bytes_for_the_same_version() {
+fn stage_update_keeps_downloaded_bytes_only_for_the_same_file() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
@@ -230,15 +231,15 @@ fn stage_update_keeps_downloaded_bytes_for_the_same_version() {
         .executable_path(dir.path().join("Tamma.app/Contents/MacOS/Tamma"))
         .build()
         .unwrap();
-    let restore = |version: &str| {
+    let restore = |version: &str, signature: &str| {
         updater
-            .restore_update(json!({"version":version,"notes":"notes","url":"fixture://offline/package","signature":"fixture"}))
+            .restore_update(json!({"version":version,"notes":"notes","url":"fixture://offline/package","signature":signature}))
             .unwrap()
             .unwrap()
     };
 
     let mut pending = None;
-    stage_update(&mut pending, Some(restore("99.2.3")), None);
+    stage_update(&mut pending, Some(restore("99.2.3", "fixture")), None);
     stage_download(
         &mut pending.as_mut().unwrap().1,
         Ok::<_, ()>(b"downloaded package".to_vec()),
@@ -246,15 +247,24 @@ fn stage_update_keeps_downloaded_bytes_for_the_same_version() {
     .unwrap();
 
     // Re-checking the same version keeps the already-downloaded bytes.
-    stage_update(&mut pending, Some(restore("99.2.3")), None);
+    stage_update(&mut pending, Some(restore("99.2.3", "fixture")), None);
     assert_eq!(pending.as_ref().unwrap().0.version, "99.2.3");
     assert_eq!(
         pending.as_ref().unwrap().1.as_deref(),
         Some(b"downloaded package".as_slice())
     );
 
+    // The same version published again with another file is downloaded again.
+    stage_update(&mut pending, Some(restore("99.2.3", "other")), None);
+    assert!(pending.as_ref().unwrap().1.is_none());
+    stage_download(
+        &mut pending.as_mut().unwrap().1,
+        Ok::<_, ()>(b"downloaded package".to_vec()),
+    )
+    .unwrap();
+
     // A different version replaces the staged entry and drops the old bytes.
-    stage_update(&mut pending, Some(restore("99.2.4")), None);
+    stage_update(&mut pending, Some(restore("99.2.4", "fixture")), None);
     assert_eq!(pending.as_ref().unwrap().0.version, "99.2.4");
     assert!(pending.as_ref().unwrap().1.is_none());
 }

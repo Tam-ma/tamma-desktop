@@ -529,6 +529,63 @@ describe("automatic update checks", () => {
     }
   });
 
+  it("keeps its schedule, without a loop, when the time comes while a check still runs", async () => {
+    let answer!: (r: null) => void;
+    call.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; })).mockResolvedValue(null);
+    const store = new Updates(createMemoryStorage());
+    const stop = store.startAutoCheck(() => true);
+    try {
+      vi.setSystemTime(Date.now() + 2 * DAILY_CHECK_MS);
+      await vi.advanceTimersByTimeAsync(WAKE_CHECK_MS);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(call).toHaveBeenCalledTimes(1);
+      answer(null);
+      await vi.advanceTimersByTimeAsync(WAKE_CHECK_MS);
+      expect(call).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(DAILY_CHECK_MS);
+      expect(call).toHaveBeenCalledTimes(3);
+    } finally {
+      stop();
+    }
+  });
+
+  it("shows the version it would install when the switch goes off during a check, without a notice", async () => {
+    const seen = vi.fn(() => true);
+    call.mockResolvedValueOnce(release("2.0.0"));
+    const store = new Updates(createMemoryStorage());
+    await store.check();
+    let answer!: (r: ReturnType<typeof release>) => void;
+    call.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const stop = store.startAutoCheck(seen);
+    try {
+      store.setAutoCheck(false);
+      answer(release("3.0.0"));
+      await flush();
+      expect(store.release?.version).toBe("3.0.0");
+      expect(seen).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
+  it("corrects a person's failed check once the connection is back", async () => {
+    let refuse!: (e: Error) => void;
+    call.mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; })).mockResolvedValue(release("2.0.0"));
+    const store = new Updates(createMemoryStorage());
+    const stop = store.startAutoCheck(() => true);
+    try {
+      const check = store.check();
+      refuse(new Error());
+      await check;
+      expect(store.phase).toBe("error");
+      window.dispatchEvent(new Event("online"));
+      await flush();
+      expect(store.phase).toBe("available");
+    } finally {
+      stop();
+    }
+  });
+
   it("clears a staged available release when the switch is turned off during a check that answers no update", async () => {
     const storage = createMemoryStorage();
     let finishSecond!: (value: ReturnType<typeof release> | null) => void;

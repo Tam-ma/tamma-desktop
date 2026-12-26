@@ -150,7 +150,12 @@ export class Updates {
 
   private runScheduledCheck(): Promise<void> {
     if (!this.onAvailable || !this.autoCheck) return Promise.resolve();
-    if (this.autoInFlight && this.nextCheckAt !== null) return Promise.resolve();
+    if (this.autoInFlight && this.nextCheckAt !== null) {
+      // The time came while a check still runs: look again at the next step, not in a loop.
+      if (this.due()) this.nextCheckAt = this.now() + WAKE_CHECK_MS;
+      this.scheduleTimer();
+      return Promise.resolve();
+    }
     this.nextCheckAt = this.now() + DAILY_CHECK_MS;
     this.scheduleTimer();
     return this.checkAutomatically();
@@ -194,7 +199,6 @@ export class Updates {
         }
         return;
       }
-      if (!this.autoCheck) return;
       this.release = release;
       this.phase = "available";
       this.announce();
@@ -222,6 +226,7 @@ export class Updates {
         this.save();
       }
     } catch {
+      this.retryOnOnline = true;
       this.fail("check");
     }
   }
