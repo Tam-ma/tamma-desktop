@@ -2017,8 +2017,18 @@ async fn lite_delivery_run(
     let workflow = started["workflow_id"].as_str().unwrap();
     let mut seen_action_keys: Vec<String> = Vec::new();
     // Every card the run puts before the person is accepted unless `twist` denies it.
-    let ended = tokio::time::timeout(Duration::from_secs(60), async {
+    // It hangs when a minute brings no further step. How long all its steps take together is the
+    // computer's affair: a run with two repairs does about ten.
+    let ended = tokio::time::timeout(Duration::from_secs(600), async {
+        let mut steps = 0;
+        let mut last_step = Instant::now();
         loop {
+            let done = mock.receipts().len();
+            if done > steps {
+                (steps, last_step) = (done, Instant::now());
+            } else if last_step.elapsed() > Duration::from_secs(60) {
+                break None;
+            }
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
             if let Some(task) = acceptable(&inbox) {
                 let id = task["task_id"].as_str().unwrap();
@@ -2070,7 +2080,7 @@ async fn lite_delivery_run(
                 .iter()
                 .any(|t| t["subject"]["kind"] == "not_done");
             if run["status"] != "running" || stopped || held || waiting {
-                break run;
+                break Some(run);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2099,7 +2109,8 @@ async fn lite_delivery_run(
     }
     let receipts = mock.receipts();
     daemon.shutdown().await;
-    let mut run = ended.unwrap_or_else(|_| panic!("the run hung at delivery: {receipts:?}"));
+    let ended = ended.ok().flatten();
+    let mut run = ended.unwrap_or_else(|| panic!("the run hung at delivery: {receipts:?}"));
     run["test_seen_action_keys"] = json!(seen_action_keys);
     run["test_chat_messages"] = json!(chat_messages);
     (run, receipts, repo, home)

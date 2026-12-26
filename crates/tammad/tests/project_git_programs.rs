@@ -35,6 +35,10 @@ fn repository() -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, dir)
 }
 
+/// Where the answers are kept is one setting per process, and each service sets it when it
+/// starts. In this process one service runs at a time, as on a person's computer.
+static ONE_SERVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn plain(daemon: &tammad::RunningDaemon) -> Client {
     Client::connect_and_hello(daemon.endpoint(), "kit")
         .await
@@ -51,6 +55,7 @@ async fn refused(c: &mut Client, project: &str, fingerprint: &str, want: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_desktop_answers_for_the_programs_of_a_project() {
+    let _one = ONE_SERVICE.lock().await;
     let home = Home::new();
     let daemon = home.start().await;
     let mut desktop = client(&daemon).await;
@@ -110,6 +115,7 @@ async fn only_desktop_answers_for_the_programs_of_a_project() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_of_an_unattended_folder_answers_nothing() {
+    let _one = ONE_SERVICE.lock().await;
     let tmp = tempfile::Builder::new().prefix("ua").tempdir().unwrap();
     let state = tamma_core::unattended::init(Some(&tmp.path().join("h"))).unwrap();
     let daemon = tammad::start(tammad::DaemonConfig::new(StateRoot::open(&state).unwrap()))
