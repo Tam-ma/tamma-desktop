@@ -361,6 +361,42 @@ class UpgradeComparisonSelfTest(unittest.TestCase):
             res_bad = compare_snapshots(snap_after, snap_bad_second, phase="second_start")
             self.assertFalse(res_bad["ok"])
 
+    def test_start_times_may_only_move_forward_and_alone(self) -> None:
+        good = (
+            "UPDATE schedules SET cursor_ms = 200, updated_at = '2026-01-02'",
+            "UPDATE workflows SET updated_at = '2026-01-02' WHERE status = 'waiting'",
+        )
+        bad = (
+            ("cursor_ms", "UPDATE schedules SET cursor_ms = 50"),
+            ("enabled", "UPDATE schedules SET cursor_ms = 200, enabled = 0"),
+            ("updated_at", "UPDATE workflows SET updated_at = '2025-01-01' WHERE status = 'waiting'"),
+            ("updated_at", "UPDATE workflows SET updated_at = '2026-01-02' WHERE status = 'cancelled'"),
+            ("status", "UPDATE workflows SET updated_at = '2026-01-02', status = 'failed' WHERE status = 'waiting'"),
+        )
+        for column, sql in [(None, "; ".join(good)), *bad]:
+            for phase in ("upgrade", "second_start"):
+                with self.subTest(sql=sql, phase=phase), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp) / "state"
+                    _create_invented_from_state(root)
+                    c = sqlite3.connect(root / "workflows" / "workflows.sqlite")
+                    c.executescript(
+                        """
+                        ALTER TABLE workflows ADD COLUMN updated_at TEXT;
+                        UPDATE workflows SET updated_at = '2026-01-01';
+                        CREATE TABLE schedules (schedule_id TEXT PRIMARY KEY, enabled INTEGER, cursor_ms INTEGER, updated_at TEXT);
+                        INSERT INTO schedules VALUES ('s-1', 1, 100, '2026-01-01');
+                        """
+                    )
+                    c.commit()
+                    before = snapshot_state_dir(root)
+                    c.executescript(sql)
+                    c.commit()
+                    c.close()
+                    res = compare_snapshots(before, snapshot_state_dir(root), phase=phase)
+                    self.assertEqual(res["ok"], column is None, res["errors"])
+                    if column:
+                        self.assertTrue(any(f"column={column}" in e for e in res["errors"]), res["errors"])
+
     def test_deleting_one_row_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "state"

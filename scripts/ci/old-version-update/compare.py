@@ -155,6 +155,16 @@ def _workflow_projection_state_ok(
     return True
 
 
+def _only_moved_forward(*columns: str) -> Callable[[dict[str, Any], dict[str, Any], Any, Any], bool]:
+    """Nothing else in the row changed, and `columns` did not go back."""
+
+    def _check(before_row: dict[str, Any], after_row: dict[str, Any], b: Any, a: Any) -> bool:
+        same = all(after_row.get(k) == v for k, v in before_row.items() if k not in columns)
+        return same and type(a) is type(b) and a >= b
+
+    return _check
+
+
 # Every allowed change between `from` and `to` is named here one by one with its reason.
 # Anything outside this list fails the comparison.
 ALLOWED_CELL_CHANGES: tuple[AllowedCellChange, ...] = (
@@ -192,6 +202,24 @@ ALLOWED_CELL_CHANGES: tuple[AllowedCellChange, ...] = (
         reason="orc_boot refreshes orc_state.updated_at on each daemon start while keeping orc_id unchanged.",
         phases=("upgrade", "second_start"),
         validator=_orc_state_updated_at,
+    ),
+    AllowedCellChange(
+        table_key="workflows/workflows.sqlite:workflows",
+        column="updated_at",
+        reason="A run that waits for the person is picked up at every start and waits again at the same step.",
+        phases=("upgrade", "second_start"),
+        validator=lambda br, ar, b, a: br.get("status") == "waiting"
+        and _only_moved_forward("updated_at")(br, ar, b, a),
+    ),
+    *(
+        AllowedCellChange(
+            table_key="workflows/workflows.sqlite:schedules",
+            column=column,
+            reason="The schedule tick records how far it has looked; the cursor only moves forward.",
+            phases=("upgrade", "second_start"),
+            validator=_only_moved_forward("cursor_ms", "updated_at"),
+        )
+        for column in ("cursor_ms", "updated_at")
     ),
     AllowedCellChange(
         table_key="threads/threads.sqlite:meta",
