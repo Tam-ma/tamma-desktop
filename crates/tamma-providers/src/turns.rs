@@ -2517,6 +2517,12 @@ pub const ENV_REFUSAL: &str = "refused by Tamma's environment access rules: this
 production (or unlabeled) server or database, or Tamma's own settings, and no one can allow \
 that here";
 
+/// Told to the harness when a shell command is refused because it steps out of the project's
+/// working copy (e.g. `cd ..` from a managed worktree). The rule is unchanged; this explains
+/// what happened without revealing anything about Tamma's own folder.
+pub const WORKTREE_ESCAPE_REFUSAL: &str = "refused: this command leaves the project's working \
+copy. Each command starts in the project's working copy; run it there without `cd ..`.";
+
 /// Told to the harness when the secret scan refuses a curl/wget request (H6).
 pub const NET_REFUSAL: &str = "refused by Tamma's network rules: this sends one of Tamma's own \
 tokens, or goes to a site on this project's block list (it asked for credentials). Only the \
@@ -2617,6 +2623,8 @@ impl ApprovalHandler for RegistryApprovals {
                         REMEMBERED_REFUSAL
                     } else if policy.outside_project(cwd, req).is_some() {
                         OUTSIDE_REFUSAL
+                    } else if policy.worktree_escape_denied(cwd, req) {
+                        WORKTREE_ESCAPE_REFUSAL
                     } else if policy.env_denied(cwd, req) {
                         ENV_REFUSAL
                     } else if policy.net_refused(cwd, req) {
@@ -6788,6 +6796,51 @@ mod tests {
             .filter_map(|e| e["event"]["text"].as_str())
             .collect();
         assert_eq!(texts, vec!["Top-level non-streamed output."]);
+    }
+
+    #[test]
+    fn cd_parent_from_managed_worktree_uses_worktree_escape_refusal_not_env_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::fs::canonicalize(dir.path()).unwrap();
+        let wt = state.join("worktrees").join("proj-a").join("run-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let prev_state = tamma_decide::env_floor::state_root();
+        tamma_decide::env_floor::set_state_root(&state);
+
+        let policy = crate::approvals::ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        let cd_escape = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "cd .. && python3 -c 'print(1)'"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert!(policy.env_denied(Some(&wt), &cd_escape));
+        assert!(policy.worktree_escape_denied(Some(&wt), &cd_escape));
+        assert!(!WORKTREE_ESCAPE_REFUSAL.contains("worktrees"));
+        assert!(!WORKTREE_ESCAPE_REFUSAL.contains("settings"));
+        assert!(WORKTREE_ESCAPE_REFUSAL.contains("cd .."));
+
+        // Direct Tamma state / settings access still stays refused with ENV_REFUSAL (not worktree escape).
+        let tamma_db = ApprovalRequest {
+            request_id: "r2".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": format!("cat {}/tamma.db", state.display())}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert!(policy.env_denied(Some(&wt), &tamma_db));
+        assert!(!policy.worktree_escape_denied(Some(&wt), &tamma_db));
+
+        if let Some(prev) = prev_state {
+            tamma_decide::env_floor::set_state_root(&prev);
+        }
     }
 }
 

@@ -7194,6 +7194,17 @@ fn refusal(
         };
         return not_time(format!("Refused: this {reaches} a secret file."));
     }
+    if entries.iter().any(|e| {
+        e.refused
+            && e.state_root_trigger.as_ref().is_some_and(|t| {
+                t.kind == tamma_decide::decision::StateRootTriggerKind::OpenedPath
+                    && t.entry.kind == "dir"
+                    && t.entry.name == "worktrees"
+            })
+    }) || attribution_policy.worktree_escape_denied(scope, request)
+    {
+        return not_time(tamma_providers::turns::WORKTREE_ESCAPE_REFUSAL.to_owned());
+    }
     if attribution_policy.refused(scope, request)
         || attribution_policy.floor_holds(scope, request)
         || entries.iter().any(|e| e.refused)

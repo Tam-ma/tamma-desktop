@@ -1539,6 +1539,45 @@ pub(crate) fn denied(
     .is_some_and(|v| refuses(&v))
 }
 
+/// True when `trigger` is a shell command stepping out of a managed worktree into the
+/// worktrees parent directory (`OpenedPath` on `dir`/`worktrees`), rather than targeting a
+/// production endpoint or Tamma's own settings/database.
+pub(crate) fn is_worktree_escape_trigger(trigger: &StateRootTrigger) -> bool {
+    trigger.kind == StateRootTriggerKind::OpenedPath
+        && trigger.entry.kind == "dir"
+        && trigger.entry.name == "worktrees"
+}
+
+/// True when the environment access floor refuses `req` specifically because a shell command
+/// stepped out of its working copy into the worktrees parent directory. The refusal itself is
+/// unchanged; this selects a clearer explanation that reveals nothing about Tamma's own folder.
+pub(crate) fn worktree_escape_denied(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    harness_session_id: Option<&str>,
+    claude_config_dir: Option<&Path>,
+) -> bool {
+    is_shell(req)
+        && matches!(
+            verdict(
+                root,
+                req,
+                read_roots,
+                scratch_dir,
+                false,
+                harness_session_id,
+                claude_config_dir,
+                false,
+            ),
+            Some(Verdict::StateRoot {
+                trigger: Some(ref t),
+                ..
+            }) if is_worktree_escape_trigger(t)
+        )
+}
+
 /// True for a verdict no person can overrule.
 fn refuses(verdict: &Verdict) -> bool {
     matches!(

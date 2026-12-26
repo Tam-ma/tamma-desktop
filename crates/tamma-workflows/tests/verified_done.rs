@@ -1194,14 +1194,16 @@ fn a_check_failing_before_merge_gets_one_automatic_fix_round_limited_to_it() {
     );
     // The evidence stays on this computer.
     nothing_leaks(&h, &["test result: FAILED"]);
-    // The Orchestrator was woken about the fix round.
-    let fixing_wakes = wakes(&h, "run.fixing");
-    assert_eq!(fixing_wakes.len(), 1);
-    assert!(woken
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(_, id)| *id == fixing_wakes[0]));
+    // The plain-code fixing status message was posted directly without waking the AI model.
+    assert!(wakes(&h, "run.fixing").is_empty());
+    assert!(woken.lock().unwrap().is_empty());
+    assert_eq!(
+        h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .filter(|e| e["kind"] == "run.fixing")
+            .count(),
+        1
+    );
     assert!(wakes(&h, "run.not_done").is_empty());
 }
 
@@ -1225,19 +1227,23 @@ fn a_check_still_failing_after_the_fix_round_blocks_the_merge_and_goes_to_the_pe
     // One fix round only, then the person.
     assert_eq!(fix_turns(&h).len(), 1);
     assert_eq!(h.events_of("WORKFLOW.RUN.FIXING").len(), 1);
-    // The Orchestrator was woken both times.
+    // The fixing status update is plain code (no AI wake-up); the not-done escalation still wakes.
     let (fixing, not_done_wakes) = (wakes(&h, "run.fixing"), wakes(&h, "run.not_done"));
-    assert_eq!((fixing.len(), not_done_wakes.len()), (1, 1));
+    assert_eq!((fixing.len(), not_done_wakes.len()), (0, 1));
+    assert_eq!(
+        h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .filter(|e| e["kind"] == "run.fixing")
+            .count(),
+        1
+    );
     let woken: Vec<String> = woken
         .lock()
         .unwrap()
         .iter()
         .map(|(_, id)| id.clone())
         .collect();
-    assert!(
-        woken.contains(&fixing[0]) && woken.contains(&not_done_wakes[0]),
-        "{woken:?}"
-    );
+    assert!(woken.contains(&not_done_wakes[0]), "{woken:?}");
     // Those wake-ups tell the person; they cannot start another run for the same work, even
     // when the model tries.
     let project = s["project_id"].as_str().unwrap().to_owned();
@@ -1247,17 +1253,15 @@ fn a_check_still_failing_after_the_fix_round_blocks_the_merge_and_goes_to_the_pe
             .unwrap()
     };
     let before = runs();
-    for wake in [&fixing[0], &not_done_wakes[0]] {
-        let out = wf.orc_wake(&project, wake).unwrap();
-        assert_eq!(out["tool_results"][0]["status"], "denied", "{out}");
-        assert!(
-            out["tool_results"][0]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("Tell the person"),
-            "{out}"
-        );
-    }
+    let out = wf.orc_wake(&project, &not_done_wakes[0]).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "denied", "{out}");
+    assert!(
+        out["tool_results"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Tell the person"),
+        "{out}"
+    );
     assert_eq!(runs(), before, "no run started from a wake-up");
     nothing_leaks(&h, &["test result: FAILED"]);
 
@@ -1672,13 +1676,15 @@ fn check_combined_round(read: ReviewRead) {
     assert_eq!(fixing.len(), 1);
     assert_eq!(fixing[0]["failed_checks"], json!(["ask_completed"]));
     assert_eq!(fixing[0]["round"], 1);
-    let fixing_wakes = wakes(&h, "run.fixing");
-    assert_eq!(fixing_wakes.len(), 1);
-    assert!(woken
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(_, id)| *id == fixing_wakes[0]));
+    assert!(wakes(&h, "run.fixing").is_empty());
+    assert!(woken.lock().unwrap().is_empty());
+    assert_eq!(
+        h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .filter(|e| e["kind"] == "run.fixing")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1702,7 +1708,14 @@ fn a_second_review_sendback_for_the_same_open_item_does_not_announce_another_rou
     }
     assert_eq!(s["outputs"]["fix_rounds"], 1);
     assert_eq!(h.events_of("WORKFLOW.RUN.FIXING").len(), 1);
-    assert_eq!(wakes(&h, "run.fixing").len(), 1);
+    assert!(wakes(&h, "run.fixing").is_empty());
+    assert_eq!(
+        h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .filter(|e| e["kind"] == "run.fixing")
+            .count(),
+        1
+    );
 }
 
 #[test]
