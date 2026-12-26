@@ -312,4 +312,14 @@ describe("RequirementsCard", () => {
     expect(screen.queryByTestId("requirements-retrying")).toBeNull();
     expect(screen.getByTestId("requirements-card").textContent).not.toContain(en["tammaAi.guide.updateRequiredWaiting"]);
   });
+
+  it("says why a stopped requirements run stopped, without promising another try", () => {
+    const why = "The project folder is gone.";
+    const halted = { ...raw("req-halt", "ask", "wait-ask-1"), status: "halted", waiting_for_you: false, wait: null, last_error: why };
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...halted, held_messages: [] } as never);
+
+    render(RequirementsCard, { props: { run: normalizeRun(halted)! } });
+    expect(screen.getByTestId("requirements-stopped-why").textContent).toBe(why);
+    expect(screen.queryByTestId("requirements-retrying")).toBeNull();
+  });
 });

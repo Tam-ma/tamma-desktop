@@ -505,6 +505,34 @@ fn resuming_a_thread_only_schedules_its_own_open_runs() {
     );
 }
 
+/// A run whose data is missing (an older release, a restored store) and that failed a call does
+/// not stop the runs after it from going on after a restart.
+#[test]
+fn missing_run_data_does_not_keep_other_runs_from_going_on_after_a_restart() {
+    use std::sync::{Arc, Mutex};
+    let h = Harness::new();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for id in ["no-data", "whole"] {
+        seed_debug_wait(&db, id, "parent", "billing");
+    }
+    db.execute(
+        "UPDATE dev_runs SET phase='step', waiting_for='step', wait=NULL, last_error='offline'",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM dev_run_data WHERE run_id='no-data'", [])
+        .unwrap();
+    let scheduled = Arc::new(Mutex::new(Vec::new()));
+    let calls = scheduled.clone();
+    wf.set_kicker(Arc::new(move |id| calls.lock().unwrap().push(id)));
+    wf.devruns_resume(json!({"project_id":"shop","thread_id":"billing"}))
+        .unwrap();
+    let mut scheduled = scheduled.lock().unwrap().clone();
+    scheduled.sort();
+    assert_eq!(scheduled, ["no-data", "whole"]);
+}
+
 #[test]
 fn missing_run_data_leaves_a_debug_wait_answerable_after_the_data_is_restored() {
     let h = Harness::new();

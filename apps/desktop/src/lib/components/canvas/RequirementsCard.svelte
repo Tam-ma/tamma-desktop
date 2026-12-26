@@ -245,6 +245,8 @@
     </div>
   {:else if run.lastError && active}
     <p class="mt-1 text-2xs text-faint" data-testid="requirements-retrying">{i18n.t("requirements.status.error", { message: run.lastError })}</p>
+  {:else if run.lastError && run.status === "halted"}
+    <p class="mt-1 text-2xs text-faint" data-testid="requirements-stopped-why">{run.lastError}</p>
   {/if}
 
   {#if asking && wait}

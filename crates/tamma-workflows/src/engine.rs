@@ -3871,7 +3871,7 @@ impl Workflows {
         self.workflow_status(json!({"workflow_id": p.workflow_id}))
     }
 
-    /// Halted remote requirements and coding/debug rows of `wf` whose outcome was
+    /// Halted requirements and coding/debug rows of `wf` whose outcome was
     /// `workflow_not_available` or `client_update_required`.
     fn held_halted_children(
         conn: &Connection,
@@ -3885,7 +3885,6 @@ impl Workflows {
                 Some(rid) => {
                     let r = crate::requirements::store::load(conn, rid)?;
                     (r.status == crate::requirements::store::status::HALTED
-                        && r.engine != "local"
                         && matches!(
                             r.outcome_code.as_deref(),
                             Some("workflow_not_available" | "client_update_required")
@@ -3916,7 +3915,6 @@ impl Workflows {
                 };
                 let r = crate::devruns::store::load(conn, rid)?;
                 if r.status == crate::devruns::store::status::HALTED
-                    && r.engine != "local"
                     && matches!(
                         r.outcome_code.as_deref(),
                         Some("workflow_not_available" | "client_update_required")

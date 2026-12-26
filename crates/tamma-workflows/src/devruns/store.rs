@@ -194,9 +194,15 @@ pub(crate) fn is_update_waiting(conn: &Connection, row: &DevRunRow) -> Result<bo
     if row.status != status::ACTIVE || row.last_error.is_none() {
         return Ok(false);
     }
-    Ok(crate::inputs::is_update_required_code(
-        data(conn, &row.run_id)?.facts.last_error_code.as_deref(),
-    ))
+    match data(conn, &row.run_id) {
+        Ok(d) => Ok(crate::inputs::is_update_required_code(
+            d.facts.last_error_code.as_deref(),
+        )),
+        // An older release or a restored store can lack the run's data: nothing says it waits
+        // for an update.
+        Err(e) if e.code == tamma_core::ErrorCode::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The open runs of a work run (a cancelled work run ends them).
