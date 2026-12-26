@@ -68,8 +68,6 @@ const MAX_ANSWER_CHARS: usize = 8_000;
 pub struct RequirementsConfig {
     /// Chat, issue and connector work starts go through the requirements stage.
     pub gate_work: bool,
-    /// Question rounds before the document is written on stated assumptions.
-    pub max_rounds: u32,
     /// How long a question waits for the person (seconds; the local engine).
     pub wait_secs: u64,
 }
@@ -78,7 +76,6 @@ impl Default for RequirementsConfig {
     fn default() -> Self {
         RequirementsConfig {
             gate_work: true,
-            max_rounds: policy::DEFAULT_MAX_ROUNDS,
             wait_secs: policy::DEFAULT_WAIT_SECS,
         }
     }
@@ -715,6 +712,12 @@ enum ApprovalBlock {
     NoActionKey,
 }
 
+/// Whether the person's settings let Tamma answer a requirements question itself now.
+fn may_resolve_ambiguity(conn: &Connection) -> Result<bool> {
+    let d = crate::policy::decide(conn, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
+    Ok(!d.always_escalate && d.decision == crate::governance::Decision::Automated)
+}
+
 /// Whether the document rests on assumptions (from local state, Brain's wait flag, or the
 /// document text) or leaves points open that only the person can settle.
 fn approval_on_assumptions(
@@ -733,7 +736,7 @@ fn approval_on_assumptions(
             .document
             .as_deref()
             .is_some_and(stages::states_assumptions);
-    (assumes && !stages::decides_open_points(reason))
+    (assumes && !stages::left_by_person(reason))
         || data
             .document
             .as_deref()
@@ -1163,8 +1166,7 @@ pub(crate) fn approved_requirements(
         });
     }
     // Only the person's own answer settles a point, and only a point that is the question
-    // itself. A point the writer linked to an answered question (`restates`) was written as
-    // Tamma's assumption, never left open (`stages::read_write`). What Tamma chose for a
+    // itself. What Tamma chose for a
     // question it was asked is its assumption (#1113), and a round with no `by` settles nothing. The person's chat message
     // passed on settles no point (`passed_on`), whatever the round asked: the open-points card
     // asks again. A reply to the whole round answers its question only when the round asked
@@ -1372,7 +1374,6 @@ impl Workflows {
                 wire_project_id: Some(&wire_project),
                 request_id: gate.request_id.as_deref(),
                 origin: gate.origin.as_str(),
-                max_rounds: self.cfg.requirements.max_rounds,
                 request,
                 is_bug,
                 now_ms,
@@ -1449,7 +1450,7 @@ impl Workflows {
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
-                    backend.start(&row.run_id, &ctx, row.max_rounds, now_ms)
+                    backend.start(&row.run_id, &ctx, now_ms)
                 }
                 phase::STEP => {
                     let receipt: ReqReceipt = match &row.pending_receipt {
@@ -1753,18 +1754,37 @@ impl Workflows {
         } else {
             None
         };
+        // Points are left to Tamma only while the person's settings let it settle them: with the
+        // dial lowered since the assessment, the writer leaves them open for the person.
+        let mut assumption_reason = data.assumption_reason.clone();
+        if row.stage == WRITE
+            && assumption_reason.as_deref() == Some(stages::LEFT_TO_TAMMA)
+            && !self.read(may_resolve_ambiguity)?
+        {
+            assumption_reason = Some("no_new_questions".into());
+        }
+        // Skipping the questions leaves Tamma the points known then. With others open too, those
+        // stay the person's, and so does the approval.
+        if row.stage == WRITE
+            && assumption_reason.as_deref() == Some(policy::REASON_USER_SKIPPED)
+            && !stages::skip_covers_all(&data)
+        {
+            assumption_reason = Some("no_new_questions".into());
+        }
         let inp = StageInputs {
             issue_id: work.as_ref().map(|w| w.issue_id.clone()),
             request: data.request.clone(),
             clarified: data.clarified.clone(),
             seeds: data.seeds.clone(),
+            asked_points: data.asked_points.clone(),
+            skipped_points: data.skipped_points.clone(),
             asked: data.questions.clone(),
             answers: data.answers.clone(),
             change: data.change_request.clone(),
             change_by: data.change_by.clone(),
             is_change: row.stage == INCORPORATE && data.change_request.is_some(),
             assumed: row.assumed,
-            assumption_reason: data.assumption_reason.clone(),
+            assumption_reason,
             cause_unknown: row.cause_unknown,
             round: row.round,
             is_bug: data.is_bug,
@@ -1971,6 +1991,11 @@ impl Workflows {
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
             }
+            for p in &out.asked_points {
+                if !d.asked_points.contains(p) {
+                    d.asked_points.push(p.clone());
+                }
+            }
             // The person already answered Tamma's questions in chat before this work started,
             // and their setting accepts requirements: what the assessment still finds unclear
             // is Tamma's to decide, stated under assumptions, never a second round of
@@ -1995,11 +2020,41 @@ impl Workflows {
                     &self.now(),
                 )?;
             }
+            // Once Tamma answered a round itself, and while the person's settings still let it,
+            // it asks no more: it would only answer itself again, round after round. What the
+            // assessment still finds is Tamma's to decide and to list. A request only a person
+            // can settle is written with its points open for them. (Tamma AI ends its own
+            // rounds.)
+            if row.stage == ASSESS
+                && r.engine == "local"
+                && matches!(receipt.verdict, Some(Verdict::Clarify | Verdict::Escalate))
+                && stages::answered_a_round_itself(&inp.answers)
+                && may_resolve_ambiguity(tx)?
+            {
+                r.assumed = true;
+                if receipt.verdict == Some(Verdict::Clarify) {
+                    receipt.verdict = Some(Verdict::Proceed);
+                    if d.assumption_reason.as_deref() != Some(stages::LEFT_TO_TAMMA) {
+                        thread_note(
+                            tx,
+                            &r,
+                            "Tamma answered its own questions, as your settings allow, so it does not ask more: it decides the details left and lists them as assumptions in the requirements.",
+                            &self.now(),
+                        )?;
+                    }
+                    d.assumption_reason = Some(stages::LEFT_TO_TAMMA.into());
+                } else {
+                    receipt.new_questions = Some(false);
+                    d.assumption_reason = Some("needs_person".into());
+                }
+            }
             if let Some(c) = &out.clarified {
                 d.clarified = Some(c.clone());
             }
             if let Some(doc) = &out.document {
                 d.document = Some(doc.clone());
+                // Why this document rests on assumptions, as its writer was told.
+                d.assumption_reason.clone_from(&inp.assumption_reason);
                 // The work run keeps the asked items its requirements were checked against,
                 // with any the person must keep or drop.
                 if let Some(work_id) = row.work_workflow_id.as_deref() {
@@ -2172,7 +2227,6 @@ impl Workflows {
                                     Some(policy::REASON_SKIPPED_NOT_BY_PERSON)
                                 }
                             }
-                            (phase::STEP, ASSESS) if clarify_or_escalate && row.round >= row.max_rounds => Some("round_cap"),
                             (phase::STEP, ASSESS) if clarify_or_escalate => Some("no_new_questions"),
                             (phase::STEP, ASK) => Some("no_new_questions"),
                             _ => None,
@@ -3291,6 +3345,19 @@ impl Workflows {
                 data.change_request = Some(text.to_owned());
             }
             data.assumed.extend(assumed);
+            if row.stage == ASK
+                && choice == policy::CHOICE_PROCEED
+                && by == crate::orc::asks::PERSON
+            {
+                let known: Vec<String> = data
+                    .seeds
+                    .iter()
+                    .chain(data.questions.iter().map(|q| &q.text))
+                    .filter(|p| !stages::is_same_as_any(p, &data.skipped_points))
+                    .cloned()
+                    .collect();
+                data.skipped_points.extend(known);
+            }
             if let Some(message_id) = held {
                 take_held(&mut data, message_id);
             }

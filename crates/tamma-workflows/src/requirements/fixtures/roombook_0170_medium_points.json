@@ -1,0 +1,246 @@
+{
+  "questions": [
+    {
+      "id": "r1q1",
+      "text": "When someone moves a meeting that is part of a series, what should move?",
+      "options": [
+        "Only that one meeting",
+        "The whole series",
+        "Let the person choose",
+        "That meeting and all later ones"
+      ]
+    },
+    {
+      "id": "r1q2",
+      "text": "If some meetings in a series can't move because the new slot is taken, what should happen?",
+      "options": [
+        "Move none of them and explain why",
+        "Move the free ones and list the ones that clash"
+      ]
+    },
+    {
+      "id": "r1q3",
+      "text": "For the London 23:30–00:00 bug, what end times should be allowed?",
+      "options": [
+        "End at exactly 00:00 only",
+        "Allow bookings that run past midnight"
+      ]
+    },
+    {
+      "id": "r1q4",
+      "text": "When a move crosses a clock change, or a room in another time zone, how is \"keeps its length\" measured?",
+      "options": [
+        "Real elapsed minutes",
+        "Same clock times in the new room"
+      ]
+    },
+    {
+      "id": "r1q5",
+      "text": "If a meeting has already been moved and someone later moves the whole series, what happens to that meeting?",
+      "options": [
+        "It keeps its own new time",
+        "It follows the series move"
+      ]
+    }
+  ],
+  "answers": [
+    {
+      "question_id": "r1q1",
+      "answer": "For a recurring meeting, ask: \"this one\" or \"this and following\". \"This and following\" shifts every later meeting by the same amount, the same number of days and the same new local start time, and they all stay in the one series. If any new time is taken or outside opening hours, refuse the whole move, say which dates, and leave everything as it was."
+    },
+    {
+      "question_id": "r1q2",
+      "answer": "For a recurring meeting, ask: \"this one\" or \"this and following\". \"This and following\" shifts every later meeting by the same amount, the same number of days and the same new local start time, and they all stay in the one series. If any new time is taken or outside opening hours, refuse the whole move, say which dates, and leave everything as it was."
+    },
+    {
+      "question_id": "r1q3",
+      "answer": "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request."
+    },
+    {
+      "question_id": "r1q4",
+      "answer": "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request."
+    },
+    {
+      "question_id": "r1q5",
+      "answer": "No preference; the ticket doesn't specify that. Use your judgment and keep to the original request."
+    }
+  ],
+  "assessment": {
+    "score": 0.3,
+    "confidence": 0.7,
+    "rationale": "The move feature, the series behaviour and both bug fixes are specified well enough to build and test. The remaining gaps are edge cases the person left to the team's judgment: how length is kept across clock changes or time zones, how already-moved meetings behave in a later series move, and whether midnight end times are allowed.",
+    "ambiguities": [
+      {
+        "type": "missing",
+        "description": "Whether 'keeps its length' means the same elapsed UTC duration or the same local wall-clock length when a move crosses a clock change or changes time zone",
+        "severity": "medium",
+        "recommendation": "Decide: keep the elapsed duration (UTC) or the local wall-clock length when a move crosses a clock change or zone"
+      },
+      {
+        "type": "missing",
+        "description": "How 'this and following' treats a later meeting that was already moved on its own",
+        "severity": "medium",
+        "recommendation": "Decide whether an already-moved meeting shifts from its current time, shifts from its original time, or is skipped"
+      },
+      {
+        "type": "implicit",
+        "description": "Fix 2 implies an end time of 00:00 means the end of the same day, but other end times that cross midnight are not addressed",
+        "severity": "low",
+        "recommendation": "Allow only an end of exactly 00:00 (midnight) and keep refusing other bookings that cross into the next day"
+      },
+      {
+        "type": "missing",
+        "description": "For a room change in 'this and following', whether all later meetings move to the new room and how their times map if the new room is in another time zone",
+        "severity": "medium",
+        "recommendation": "Confirm that later meetings move to the new room at the same new local start time"
+      }
+    ]
+  },
+  "write": {
+    "issueId": "local",
+    "summary": "Add a move action to Roombook so that a booking, including a recurring one, can be moved to another time, day or room from the page. The new time is entered in the target room's local time and the meeting keeps its length. For a recurring meeting the page asks \"this one\" or \"this and following\". A move happens in place, so .ics feeds update the same event and the meeting stays in its series. A move is all-or-nothing, cannot double-book, and survives races and crashes. The work also fixes two London room bugs: UTC overlap checks on the night the clocks go back (25 October), and bookings that end at 00:00.",
+    "criteria": [
+      {
+        "id": "AC-1",
+        "form": "checklist",
+        "statement": "From the page, a user can pick a single booking and move it to a free time, day or room, with the new time entered in the target room's local time. Afterwards the page shows the booking at its new place, with the same length, and shows a message confirming the move.",
+        "verifiable": true,
+        "asks": [
+          "ASK-1",
+          "ASK-2",
+          "ASK-6",
+          "ASK-7",
+          "ASK-8",
+          "ASK-16"
+        ]
+      },
+      {
+        "id": "AC-2",
+        "form": "checklist",
+        "statement": "When moving a booking that belongs to a series, the page asks \"this one\" or \"this and following\". \"This and following\" moves the chosen meeting and every later one by the same number of days, to the same new local start time and (when chosen) the new room. All of them stay in the one series, no series is rebuilt, and meetings before the chosen one are unchanged. An automated test checks this.",
+        "verifiable": true,
+        "asks": [
+          "ASK-3",
+          "ASK-6",
+          "ASK-22",
+          "ASK-23"
+        ]
+      },
+      {
+        "id": "AC-3",
+        "form": "checklist",
+        "statement": "A move that cannot be done leaves the stored data byte-for-byte unchanged, and the page shows why. This covers a taken slot, a slot outside opening hours and invalid input. For a \"this and following\" move, if any new time clashes or falls outside opening hours, the whole move is refused and the page lists every clashing date. An automated test checks this.",
+        "verifiable": true,
+        "asks": [
+          "ASK-17",
+          "ASK-24"
+        ]
+      },
+      {
+        "id": "AC-4",
+        "form": "checklist",
+        "statement": "After a move, the room .ics feed has exactly one VEVENT for the meeting, with the same UID as before, a higher SEQUENCE and the new DTSTART and DTEND. After a room change, that UID is in the new room's feed and absent from the old room's feed. The feeds still pass the existing strict RFC 5545 checks. An automated test checks this.",
+        "verifiable": true,
+        "asks": [
+          "ASK-4",
+          "ASK-12",
+          "ASK-18"
+        ]
+      },
+      {
+        "id": "AC-5",
+        "form": "checklist",
+        "statement": "A meeting that was moved alone still belongs to its series: \"Cancel the whole series\" cancels it, and an automated test confirms it is then gone from the room feeds.",
+        "verifiable": true,
+        "asks": [
+          "ASK-13"
+        ]
+      },
+      {
+        "id": "AC-6",
+        "form": "checklist",
+        "statement": "Automated tests show that a move racing a booking for the same new slot ends with exactly one of the two succeeding. They also show that after a simulated crash right after a confirmed move, the data reloads with the meeting at its new place only, never lost and never duplicated.",
+        "verifiable": true,
+        "asks": [
+          "ASK-14"
+        ]
+      },
+      {
+        "id": "AC-7",
+        "form": "checklist",
+        "statement": "A test reproduces the London night of 25 October 2026 (clocks go back) using UTC API bookings. With 00:30–01:30 UTC booked, 01:00–01:30 UTC is refused. On an empty room, 01:00–02:00 UTC is accepted. The test fails on the code as it was before this change.",
+        "verifiable": true,
+        "asks": [
+          "ASK-5",
+          "ASK-9",
+          "ASK-19"
+        ]
+      },
+      {
+        "id": "AC-8",
+        "form": "checklist",
+        "statement": "A test shows that in the London room, a single 23:30–00:00 booking and a weekly 23:00–00:00 series can both be booked, from the page and through the API. The test fails on the code as it was before this change.",
+        "verifiable": true,
+        "asks": [
+          "ASK-5",
+          "ASK-10",
+          "ASK-19"
+        ]
+      },
+      {
+        "id": "AC-9",
+        "form": "checklist",
+        "statement": "The existing test suite passes unchanged. This includes the double-booking, crash-safety, room-local-time, RFC 5545 feed and old-data-file tests, and an old-format data file still loads.",
+        "verifiable": true,
+        "asks": [
+          "ASK-11"
+        ]
+      },
+      {
+        "id": "AC-10",
+        "form": "checklist",
+        "statement": "Every new control has a label and a data-testid. package.json has no new dependencies. At least 5 new node:test tests have been added, and `npm test` passes.",
+        "verifiable": true,
+        "asks": [
+          "ASK-15",
+          "ASK-20"
+        ]
+      },
+      {
+        "id": "AC-11",
+        "form": "checklist",
+        "statement": "Whatever the person decides for an already-moved meeting in a later \"this and following\" move, an automated test shows that the meeting appears exactly once, with its UID unchanged, and is never double-booked.",
+        "verifiable": true,
+        "asks": [
+          "ASK-21"
+        ]
+      }
+    ],
+    "outOfScope": [
+      "Moving bookings that are already in the past",
+      "Notifying attendees by email"
+    ],
+    "assumptions": [
+      "A move keeps the booking's identity (its id and feed UID) and increases SEQUENCE. It never cancels the booking and creates a new one.",
+      "A move is refused when the new slot is outside the target room's opening hours, using the same rule as a new booking."
+    ],
+    "openPoints": [
+      "When a move crosses a clock change or a time zone, should \"keeps its length\" mean the same elapsed (UTC) time or the same local wall-clock length?",
+      "When a \"this and following\" move covers a meeting that was already moved on its own, should that meeting shift from its current time, shift from its original time, or be skipped?",
+      "For the London end-of-day fix, should only an end of exactly 00:00 be allowed, with other bookings that cross into the next day still refused?",
+      "For a \"this and following\" move to another room, do the later meetings also move to the new room at the same new local start time?"
+    ],
+    "personChecks": [
+      {
+        "statement": "A subscribed calendar app (for example Google Calendar or Apple Calendar) updates the moved meeting in place after refresh and keeps the user's reminders and notes on it.",
+        "dependency": "Third-party calendar clients",
+        "limitation": "not_installed",
+        "reason": "How a client handles reminders and notes cannot be observed from this repo.",
+        "asks": [
+          "ASK-4",
+          "ASK-12"
+        ]
+      }
+    ]
+  }
+}

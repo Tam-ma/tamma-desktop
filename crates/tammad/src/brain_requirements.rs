@@ -190,7 +190,8 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
                     })
                     .collect()
             }),
-            new_questions: r.new_questions,
+            // Incorporate's report only: the server has no rule yet for an assessment's (#1232).
+            new_questions: r.new_questions.filter(|_| r.verdict.is_none()),
             cause_unknown: r.cause_unknown,
         }),
         debug: None,
@@ -391,8 +392,8 @@ impl RequirementsBackend for BrainRequirements {
         self.service.requirements_available()
     }
 
-    fn start(&self, run_id: &str, ctx: &RunContext, _max_rounds: u32, _: i64) -> Result<Advance> {
-        // The round cap of a server run is the server workflow's own setting.
+    fn start(&self, run_id: &str, ctx: &RunContext, _: i64) -> Result<Advance> {
+        // A server run's round limit is the server workflow's own setting.
         let ctx = self.wire_context(ctx)?;
         let started = self
             .block(self.service.requirements_start(ctx, run_id))
@@ -571,6 +572,31 @@ mod tests {
                 "requirements": {"verdict": "clarify", "cause_unknown": true,
                     "questions": [{"id": "r1q1", "text": "q-0123", "options": ["option 1"]}]}})
         );
+    }
+
+    /// What is new reaches the server from `incorporate` alone: it has no rule for an
+    /// assessment's.
+    #[test]
+    fn only_a_receipt_without_a_verdict_carries_new_questions() {
+        for new in [None, Some(true), Some(false)] {
+            for verdict in [
+                None,
+                Some(Verdict::Proceed),
+                Some(Verdict::Clarify),
+                Some(Verdict::Escalate),
+            ] {
+                let sent = wire_receipt(&ReqReceipt {
+                    verdict,
+                    new_questions: new,
+                    ..ReqReceipt::succeeded()
+                });
+                assert_eq!(
+                    sent.requirements.unwrap().new_questions,
+                    new.filter(|_| verdict.is_none()),
+                    "{verdict:?} {new:?}"
+                );
+            }
+        }
     }
 
     #[test]

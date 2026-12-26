@@ -72,7 +72,6 @@ fn open_with_requirements(h: &Harness) -> Workflows {
     let mut cfg = h.config();
     cfg.ports.requirements = Arc::new(VagueRequirementsModel);
     cfg.requirements.gate_work = true;
-    cfg.requirements.max_rounds = 3;
     let events = h.events.clone();
     let wf = Workflows::open(
         cfg,

@@ -377,7 +377,7 @@ fn asking_for_changes_invalidates_the_old_requirements_approval() {
         policy, DocRef, LocalBackend, ReqDecision, ReqReceipt, RequirementsBackend, Verdict,
     };
     let backend = LocalBackend { wait_secs: 60 };
-    let initial = serde_json::to_string(&policy::State::initial(1, 60)).unwrap();
+    let initial = serde_json::to_string(&policy::State::initial(60)).unwrap();
     let proceed = ReqReceipt {
         verdict: Some(Verdict::Proceed),
         ..ReqReceipt::succeeded()

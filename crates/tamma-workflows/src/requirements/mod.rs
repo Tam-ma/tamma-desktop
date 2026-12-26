@@ -2,7 +2,7 @@
 //!
 //! A chat message to Tamma, an issue or a connector item that starts work first gathers its
 //! requirements: Tamma asks the person plain questions (only what changes the work), folds the
-//! answers in, asks again only when a real new question came up (at most `max_rounds` rounds),
+//! answers in, asks again only when a real new question came up (with no limit on rounds),
 //! then writes a requirements document (what is built, acceptance criteria, out of scope,
 //! assumptions) for the person to approve. Planning reads the approved document and the final
 //! review checks the result against it.
@@ -270,13 +270,7 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     fn workflow_id(&self) -> &'static str;
     /// `local` or `brain`.
     fn engine(&self) -> &'static str;
-    fn start(
-        &self,
-        run_id: &str,
-        ctx: &RunContext,
-        max_rounds: u32,
-        now_ms: i64,
-    ) -> Result<Advance>;
+    fn start(&self, run_id: &str, ctx: &RunContext, now_ms: i64) -> Result<Advance>;
     fn next_step(
         &self,
         token: &str,
@@ -336,8 +330,8 @@ impl RequirementsBackend for LocalBackend {
         "local"
     }
 
-    fn start(&self, _: &str, _: &RunContext, max_rounds: u32, _: i64) -> Result<Advance> {
-        Self::advance(policy::State::initial(max_rounds, self.wait_secs))
+    fn start(&self, _: &str, _: &RunContext, _: i64) -> Result<Advance> {
+        Self::advance(policy::State::initial(self.wait_secs))
     }
 
     fn next_step(

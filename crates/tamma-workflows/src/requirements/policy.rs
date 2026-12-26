@@ -1,7 +1,7 @@
 //! The requirements policy: which stage runs next, when the person is asked, and when the flow
 //! ends. A field-for-field port of Tamma's `DesktopRequirementsPolicy` (Tam-ma/tamma #626), so a
-//! run without a seat (`adl.requirements`) follows exactly the rules the server applies to
-//! `desktop-requirements`.
+//! run without a seat (`adl.requirements`) follows the rules the server applies to
+//! `desktop-requirements`, with one difference: no round limit (#1232). The server still has one.
 //!
 //! ```text
 //! assess → proceed | clarify | escalate
@@ -10,8 +10,9 @@
 //!   clarify  → ask → WAIT: answer | proceed | escalate
 //!                answer  → incorporate → assess
 //!                proceed → write, on stated assumptions
-//!              A follow-up round runs only when incorporate reported new_questions;
-//!              at max_rounds (default 1) the flow writes on stated assumptions.
+//!              A follow-up round runs only when a point is new: one no question already
+//!              asked covers. Otherwise the flow writes on stated assumptions. There is no
+//!              limit on rounds.
 //! write → approve WAIT: approve | change
 //!   approve → complete (the document hash; Desktop then starts planning)
 //!   change  → incorporate → assess → …
@@ -40,7 +41,6 @@ const COMPLETE: &str = "complete";
 const ESCALATE: &str = "escalate";
 const HALT: &str = "halt";
 
-pub const DEFAULT_MAX_ROUNDS: u32 = 1;
 pub const DEFAULT_WAIT_SECS: u64 = 86_400;
 pub const MAX_STEPS: u32 = 40;
 pub const MAX_RETRIES: u32 = 2;
@@ -98,7 +98,6 @@ pub struct State {
     #[serde(default)]
     pub attempts: BTreeMap<String, u32>,
     pub rounds: u32,
-    pub max_rounds: u32,
     pub wait_secs: u64,
     #[serde(default)]
     pub open_questions: Vec<ReqQuestion>,
@@ -131,18 +130,13 @@ pub struct State {
 }
 
 impl State {
-    /// A new run at `assess`. `max_rounds` is clamped to 1–10, the wait to 60 s–24 h.
-    pub fn initial(max_rounds: u32, wait_secs: u64) -> Self {
+    /// A new run at `assess`. The wait is clamped to 60 s–24 h.
+    pub fn initial(wait_secs: u64) -> Self {
         State {
             stage: ASSESS.into(),
             steps: 0,
             attempts: BTreeMap::new(),
             rounds: 0,
-            max_rounds: if max_rounds == 0 {
-                DEFAULT_MAX_ROUNDS
-            } else {
-                max_rounds.clamp(1, 10)
-            },
             wait_secs: if wait_secs == 0 {
                 DEFAULT_WAIT_SECS
             } else {
@@ -232,14 +226,19 @@ impl State {
                 if receipt.cause_unknown == Some(true) {
                     next.cause_unknown = true;
                 }
+                // The assessment has the last word on what is new: it read the answers and the
+                // clarified request. One that does not say leaves it to incorporate's report.
+                if let Some(new) = receipt.new_questions {
+                    next.new_questions = new;
+                }
                 match receipt.verdict {
                     Some(Verdict::Proceed) => next.go(WRITE),
                     Some(Verdict::Escalate) => {
                         // Never terminate/cancel parent work on Verdict::Escalate: ask the
-                        // person concrete clarifying questions if a round remains, or write a
+                        // person concrete clarifying questions if something is new, or write a
                         // concrete requirements draft with stated assumptions/open points for
                         // the person to approve or revise.
-                        if next.rounds < next.max_rounds {
+                        if next.has_new_questions() {
                             next.go(ASK)
                         } else {
                             next.into_write("needs_person")
@@ -341,16 +340,19 @@ impl State {
         next.terminal(HALT, "cancelled", "Cancelled by the user.")
     }
 
-    /// Asks only while a round is left and, after the first round, only when the last answers
-    /// opened a new question; otherwise writes the document on stated assumptions.
+    /// Whether there is something the person was not asked yet: always before the first round.
+    fn has_new_questions(&self) -> bool {
+        self.rounds == 0 || self.new_questions
+    }
+
+    /// Asks, after the first round only when a question is new; otherwise writes the document
+    /// on stated assumptions.
     fn after_clarify(self) -> State {
-        if self.rounds >= self.max_rounds {
-            return self.into_write("round_cap");
+        if self.has_new_questions() {
+            self.go(ASK)
+        } else {
+            self.into_write("no_new_questions")
         }
-        if self.rounds > 0 && !self.new_questions {
-            return self.into_write("no_new_questions");
-        }
-        self.go(ASK)
     }
 
     fn go(mut self, stage: &str) -> State {
@@ -475,23 +477,16 @@ impl State {
     }
 }
 
-/// Letters and digits (any script), lower-cased, single spaces: two wordings of one question
-/// that differ only in case and punctuation match.
+/// What makes two questions or open points the same one: their text, ignoring case, spacing and
+/// a closing `?` or `.`. Every other sign counts ("amounts >= 100" is not "amounts <= 100"). The
+/// one test for it, wherever a text is compared with a question or a point.
 pub fn question_key(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut gap = false;
-    for c in text.chars().flat_map(char::to_lowercase) {
-        if c.is_alphanumeric() {
-            if gap && !out.is_empty() {
-                out.push(' ');
-            }
-            gap = false;
-            out.push(c);
-        } else {
-            gap = true;
-        }
-    }
-    out
+    text.trim()
+        .trim_end_matches(['?', '.'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// A short label for the stage, for the thread's status line.
@@ -548,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_clear_request_skips_the_questions() {
-        let s = State::initial(3, 0).advance(&verdict(Verdict::Proceed), 0);
+        let s = State::initial(0).advance(&verdict(Verdict::Proceed), 0);
         assert_eq!(s.stage, WRITE);
         assert!(!s.assumed);
         let s = s.advance(&doc(), 0);
@@ -561,8 +556,8 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_up_round_runs_only_on_new_questions_and_the_cap_holds() {
-        let s = State::initial(2, 0).advance(&verdict(Verdict::Clarify), 0);
+    fn a_follow_up_round_runs_only_on_new_questions() {
+        let s = State::initial(0).advance(&verdict(Verdict::Clarify), 0);
         assert_eq!(s.stage, ASK);
         let s = s.advance(&questions(&["Which users?", "Which format?"]), 0);
         assert_eq!(s.rounds, 1);
@@ -595,25 +590,11 @@ mod tests {
         };
         assert_eq!(w.questions.len(), 1, "a repeated question is dropped");
         assert_eq!(w.questions[0].text, "Which locale?");
-        // Round cap (2): the next clarify writes on stated assumptions.
-        let capped = round2
-            .apply_human(Some(CHOICE_ANSWER))
-            .advance(
-                &ReqReceipt {
-                    new_questions: Some(true),
-                    ..ok()
-                },
-                0,
-            )
-            .advance(&verdict(Verdict::Clarify), 0);
-        assert_eq!(capped.stage, WRITE);
-        assert!(capped.assumed);
-        assert_eq!(capped.assumption_reason.as_deref(), Some("round_cap"));
     }
 
     #[test]
     fn choices_escalation_retries_and_cancel() {
-        let asked = State::initial(3, 0)
+        let asked = State::initial(0)
             .advance(&verdict(Verdict::Clarify), 0)
             .advance(&questions(&["Q?"]), 0);
         assert_eq!(asked.apply_human(Some(CHOICE_PROCEED)).stage, WRITE);
@@ -630,14 +611,14 @@ mod tests {
             status: ReceiptStatus::Failed,
             ..ok()
         };
-        let mut s = State::initial(3, 0);
+        let mut s = State::initial(0);
         for _ in 0..=MAX_RETRIES {
             s = s.advance(&failed, 0);
             assert_eq!(s.stage, ASSESS);
         }
         // Verdict::Escalate keeps the run active (asking concrete questions or writing a draft)
         // instead of terminating and cancelling parent work.
-        let esc = State::initial(2, 0).advance(&verdict(Verdict::Escalate), 0);
+        let esc = State::initial(0).advance(&verdict(Verdict::Escalate), 0);
         assert_eq!(esc.stage, ASK);
         assert!(!esc.is_terminal());
         assert!(matches!(
@@ -645,7 +626,7 @@ mod tests {
             ReqDecision::Halt { ref code, .. } if code == "cancelled"
         ));
         // A change at approve goes back through incorporate.
-        let approve = State::initial(3, 0)
+        let approve = State::initial(0)
             .advance(&verdict(Verdict::Proceed), 0)
             .advance(&doc(), 0);
         let change = approve.apply_human(Some(CHOICE_CHANGE));
@@ -654,42 +635,72 @@ mod tests {
     }
 
     #[test]
-    fn question_keys_ignore_case_and_punctuation() {
-        assert_eq!(question_key("Which users, exactly?"), "which users exactly");
+    fn question_keys_ignore_only_case_spacing_and_the_closing_mark() {
         assert_eq!(
-            question_key("  which USERS exactly "),
-            "which users exactly"
+            question_key("  which USERS,\n exactly "),
+            question_key("Which users, exactly?")
         );
-        assert_eq!(question_key("أي المستخدمين؟"), "أي المستخدمين");
+        for (a, b) in [
+            ("Reject amounts >= 100", "Reject amounts <= 100"),
+            ("Is the fee 10%?", "Is the fee $10?"),
+            ("Support C++?", "Support C#?"),
+            ("Offset -1?", "Offset 1?"),
+        ] {
+            assert_ne!(question_key(a), question_key(b));
+        }
     }
 
+    /// No number of rounds ends the questions (#1232): a new one is asked in round 3 and in
+    /// round 12, and what the assessment says is new counts over incorporate's report.
     #[test]
-    fn default_max_rounds_caps_questions_to_one_round() {
-        assert_eq!(DEFAULT_MAX_ROUNDS, 1);
-        let s = State::initial(0, 0)
-            .advance(&verdict(Verdict::Clarify), 0)
-            .advance(&questions(&["Which format?"]), 0);
-        assert_eq!(s.rounds, 1);
-        assert_eq!(s.max_rounds, 1);
-        // Even if incorporate reports new questions, round 1 hits DEFAULT_MAX_ROUNDS and writes.
-        let after = s
-            .apply_human(Some(CHOICE_ANSWER))
-            .advance(
-                &ReqReceipt {
-                    new_questions: Some(true),
-                    ..ok()
-                },
-                0,
-            )
-            .advance(&verdict(Verdict::Clarify), 0);
-        assert_eq!(after.stage, WRITE);
-        assert!(after.assumed);
-        assert_eq!(after.assumption_reason.as_deref(), Some("round_cap"));
+    fn a_new_question_is_asked_in_any_round_and_nothing_new_ends_them() {
+        let clarify = |new: Option<bool>| ReqReceipt {
+            new_questions: new,
+            ..verdict(Verdict::Clarify)
+        };
+        let mut s = State::initial(0)
+            .advance(&clarify(None), 0)
+            .advance(&questions(&["Question 1?"]), 0);
+        for round in 2..=12 {
+            s = s
+                .apply_human(Some(CHOICE_ANSWER))
+                .advance(
+                    &ReqReceipt {
+                        new_questions: Some(false),
+                        ..ok()
+                    },
+                    0,
+                )
+                .advance(&clarify(Some(true)), 0);
+            assert_eq!(s.stage, ASK, "round {round}");
+            s = s.advance(&questions(&[&format!("Question {round}?")]), 0);
+            assert_eq!(s.rounds, round);
+        }
+        for v in [Verdict::Clarify, Verdict::Escalate] {
+            let end = s
+                .apply_human(Some(CHOICE_ANSWER))
+                .advance(
+                    &ReqReceipt {
+                        new_questions: Some(true),
+                        ..ok()
+                    },
+                    0,
+                )
+                .advance(
+                    &ReqReceipt {
+                        verdict: Some(v),
+                        ..clarify(Some(false))
+                    },
+                    0,
+                );
+            assert_eq!(end.stage, WRITE);
+            assert!(end.assumed);
+        }
     }
 
     #[test]
     fn proceed_records_user_skipped_only_for_person() {
-        let asked = State::initial(3, 0)
+        let asked = State::initial(0)
             .advance(&verdict(Verdict::Clarify), 0)
             .advance(&questions(&["Which format?"]), 0);
         let by_person = asked.apply_human_by(Some(CHOICE_PROCEED), Some("person"));
