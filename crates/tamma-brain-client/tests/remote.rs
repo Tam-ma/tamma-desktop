@@ -434,6 +434,19 @@ async fn structured_brain_errors_map_to_run_states() {
     assert_eq!(v["status"], "retired");
     assert_eq!(v["last_error_code"], "WORKFLOW.VERSION_RETIRED");
 
+    // 426: the gateway refuses this app as too old. The run says so and is not tried again.
+    mock.inject(
+        "/v1/workflows/next-step",
+        426,
+        ErrorCode::WorkflowVersionRetired,
+    );
+    let v = svc
+        .run_start(start_params("simple.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "failed");
+    assert_eq!(v["last_error_code"], "PROTOCOL.UPDATE_REQUIRED");
+
     // 503: the cell stays unavailable through every retry → suspended (resumable later).
     for _ in 0..3 {
         mock.inject("/v1/workflows/next-step", 503, ErrorCode::CellUnavailable);

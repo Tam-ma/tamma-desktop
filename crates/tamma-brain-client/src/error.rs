@@ -103,11 +103,12 @@ impl BrainClientError {
             BrainClientError::ConsentRequired => "BRAIN.CONSENT_REQUIRED".to_owned(),
             BrainClientError::NotSignedIn => "BRAIN.NOT_SIGNED_IN".to_owned(),
             BrainClientError::DeviceNotRegistered => "BRAIN.DEVICE_NOT_REGISTERED".to_owned(),
+            // Too old for the gateway, whatever code came with it.
+            BrainClientError::Api { status: 426, .. } => PROTOCOL_UPDATE_REQUIRED.to_owned(),
             BrainClientError::Api { code: Some(c), .. } => c.stable(),
             BrainClientError::Api { status, .. } => match status {
                 401 => "BRAIN.UNAUTHORIZED".to_owned(),
                 403 => "BRAIN.FORBIDDEN".to_owned(),
-                426 => PROTOCOL_UPDATE_REQUIRED.to_owned(),
                 429 => "BRAIN.RATE_LIMITED".to_owned(),
                 _ => "BRAIN.HTTP_ERROR".to_owned(),
             },
@@ -264,6 +265,16 @@ mod tests {
         };
         assert!(gw_426_typed.is_update_required());
         assert_eq!(gw_426_typed.stable_code(), PROTOCOL_UPDATE_REQUIRED);
+
+        // A gateway that names the refused version "retired" means the app, not the flow.
+        let gw_426_retired = BrainClientError::Api {
+            status: 426,
+            code: Some(ErrorCode::WorkflowVersionRetired),
+            message: "raw server detail".into(),
+            retry_after_ms: None,
+        };
+        assert!(gw_426_retired.is_update_required());
+        assert_eq!(gw_426_retired.stable_code(), PROTOCOL_UPDATE_REQUIRED);
 
         let gw_426_untyped = BrainClientError::Api {
             status: 426,

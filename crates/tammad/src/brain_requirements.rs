@@ -653,6 +653,31 @@ mod tests {
         assert_eq!(err.stable_code(), Some("WORKFLOW.NOT_AVAILABLE"));
         assert_eq!(err.message, "This flow is not available yet.");
     }
+
+    /// Requirements, coding and debug runs stop on this code and offer the update.
+    #[test]
+    fn a_refused_app_version_asks_for_an_update_whatever_code_came_with_it() {
+        for code in [
+            Some(ErrorCode::ProtocolUpdateRequired),
+            Some(ErrorCode::WorkflowVersionRetired),
+            None,
+        ] {
+            let err = remote_error(BrainClientError::Api {
+                status: 426,
+                code,
+                message: "raw server detail".into(),
+                retry_after_ms: None,
+            });
+            assert!(tamma_workflows::inputs::is_update_required_code(
+                err.stable_code()
+            ));
+            assert_eq!(
+                err.message,
+                tamma_brain_client::error::CLIENT_UPDATE_REQUIRED_MESSAGE
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_backend_task_propagates_its_error_and_leaves_the_runtime_usable() {
         let dir = tempfile::tempdir().unwrap();
