@@ -525,7 +525,8 @@ fn codex_auto_does_not_fall_back_to_exec_when_allowed_tools_is_set() {
     launcher.fail_launch.store(true, Ordering::SeqCst);
     let driver = CodexDriver::new()
         .with_launcher(launcher.clone())
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
 
     let mut req = TurnRequest::new("wf-plan", "a1", "gpt-5", "plan");
     req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
@@ -1735,7 +1736,8 @@ fn codex_read_run_is_not_strictly_read_only_runs_test_command_and_denies_edit() 
 
     let driver = CodexDriver::new()
         .with_launcher(launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let (_sink, exec) = allow_all_exec();
     let mut req = TurnRequest::new("wf-codex-rr", "a1", "gpt-5", "run tests");
     req.allowed_tools = Some(vec![
@@ -1965,7 +1967,8 @@ fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_c
     })]);
     let driver = CodexDriver::new()
         .with_launcher(launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let (_sink, exec) = allow_all_exec();
     let mut req = TurnRequest::new("wf-proj-mcp", "a1", "gpt-5", "plan");
     req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
@@ -1982,7 +1985,8 @@ fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_c
     })]);
     let fail_driver = CodexDriver::new()
         .with_launcher(fail_launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let err = fail_driver
         .run_turn_streaming(&f.ctx, &req, &exec)
         .expect_err("config/read failure must fail closed");
@@ -2144,7 +2148,8 @@ fn codex_excludes_allowlists_narrower_than_full_read_set() {
     let launcher = MockLauncher::with(Vec::new());
     let driver = CodexDriver::new()
         .with_launcher(launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let caps = driver.capabilities(&f.ctx);
     let (_sink, exec) = allow_all_exec();
 
