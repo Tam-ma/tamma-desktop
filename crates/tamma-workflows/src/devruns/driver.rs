@@ -19,7 +19,7 @@ use super::runner_report;
 use super::stages::{self, DevTurn, PromptInputs};
 use super::store::{self, phase, status, DevRunRow, Facts, LocalDoc, NewRun};
 use super::{
-    coding, debug, missing_tool, shell, test_report, tracked_guard, trusted, DevAdvance,
+    authority, coding, debug, missing_tool, shell, test_report, tracked_guard, trusted, DevAdvance,
     DevBackend, DevDecision, Kind, LocalBackend, StartSpec,
 };
 use crate::docs::parse;
@@ -805,6 +805,32 @@ fn clip_prose(text: &str, max: usize) -> String {
 
 /// The most of a diff a stage prompt carries.
 const MAX_DIFF: usize = 48 * 1024;
+/// Whether every question of this run also offers to end it and go back to coding: a debug run
+/// on Tamma AI that a coding run started. (A local one offers it by its own policy.)
+fn offers_back_to_coding(row: &DevRunRow) -> bool {
+    row.engine != "local" && kind_of(row) == Kind::Debug && row.parent_run_id.is_some()
+}
+
+/// What the next coding prompt reads when debugging gave the work back.
+fn sent_back_note(direction: &str) -> String {
+    format!("Debugging sent the work back to coding without a root cause. Direction: {direction}")
+}
+
+/// What the person reads when Tamma AI did not take an automatic answer.
+const TAMMA_AI_KEEPS_IT_FOR_YOU: &str = "Tamma AI keeps this decision for you.";
+/// Whether the Orchestrator gave the answer that is on its way to Tamma AI.
+fn answered_by_orchestrator(row: &DevRunRow) -> bool {
+    row.engine != "local"
+        && row.phase == phase::RESPOND
+        && row.answered_by.as_deref() == Some(crate::orc::asks::BY)
+}
+
+/// How an answer names the root cause document by its hash.
+const ROOT_CAUSE_REF: &str = "root cause document sha256:";
+/// What stands for the Orchestrator's direction in its answer to Tamma AI: the text's hash.
+const DIRECTION_REF: &str = "direction document sha256:";
+/// Tamma AI refused an automatic answer: only the person can answer that question.
+pub const ANSWER_IS_THE_PERSONS: &str = "TAMMA_AI.ANSWER_IS_THE_PERSONS";
 /// The most of the person's request a declarative step's prompt carries.
 const MAX_REQUEST_IN_PROMPT: usize = 32 * 1024;
 /// The most of an earlier stage's saved result a declarative step's prompt carries: a kept
@@ -2094,22 +2120,60 @@ impl Workflows {
                         .read(|c| store::data(c, &row.run_id))?
                         .facts
                         .pending_work_ms;
+                    self.keep_review_critical(&row.run_id, &receipt)?;
                     let token = backend.charge_work(&token, 0, work_ms)?;
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {
+                    if !self.devrun_answer_still_allowed(&row)? {
+                        self.devrun_back_to_person(
+                            &row,
+                            "Your settings changed before this answer was sent, so the decision is yours.",
+                        )?;
+                        return Ok(status::ACTIVE.into());
+                    }
                     let wait_id = row
                         .wait
                         .as_ref()
                         .map(|w| w.wait_id.clone())
                         .unwrap_or_default();
                     let choice = row.pending_choice.clone().unwrap_or_default();
+                    if offers_back_to_coding(&row) && choice == debug::CHOICE_BACK_TO_CODING {
+                        // Tamma AI has no such choice: its debug run is ended there first, and
+                        // only then does coding go on, so two runs never share the worktree.
+                        // An end that could not be confirmed is sent again on the next drive.
+                        match backend.cancel(&token) {
+                            Ok(_) => self.devrun_apply(
+                                run_id,
+                                DevAdvance {
+                                    token,
+                                    decision: DevDecision::Escalate {
+                                        stage_id: row.stage.clone(),
+                                        reason_code: debug::BACK_TO_CODING.into(),
+                                        message: row.pending_answer.clone().unwrap_or_default(),
+                                    },
+                                    remote_run_id: None,
+                                    stale: false,
+                                },
+                            )?,
+                            Err(e) => {
+                                self.devrun_error(&row, &e)?;
+                                return Ok(row.status);
+                            }
+                        }
+                        continue;
+                    }
                     let at = row.choice_at_ms.unwrap_or(now_ms);
+                    let answer = if row.engine == "local" {
+                        row.pending_answer.clone()
+                    } else {
+                        self.answer_for_server(&row)?
+                    };
                     backend.respond(
                         &token,
                         &wait_id,
                         &choice,
-                        row.pending_answer.as_deref(),
+                        answer.as_deref(),
                         row.answered_by.as_deref(),
                         at,
                     )
@@ -2141,7 +2205,23 @@ impl Workflows {
                     )?;
                     return Ok(row.status);
                 }
-                Ok(advance) => self.devrun_apply(run_id, advance)?,
+                Ok(advance) => {
+                    // The same question again after an automatic answer: it was not taken.
+                    let asked_again = answered_by_orchestrator(&row)
+                        && matches!(&advance.decision, DevDecision::Await(w)
+                            if row.wait.as_ref().is_some_and(|x| x.wait_id == w.wait_id));
+                    self.devrun_apply(run_id, advance)?;
+                    if asked_again {
+                        self.devrun_back_to_person(&row, TAMMA_AI_KEEPS_IT_FOR_YOU)?;
+                    }
+                }
+                Err(e)
+                    if answered_by_orchestrator(&row)
+                        && e.stable_code() == Some(ANSWER_IS_THE_PERSONS) =>
+                {
+                    self.devrun_back_to_person(&row, TAMMA_AI_KEEPS_IT_FOR_YOU)?;
+                    return Ok(status::ACTIVE.into());
+                }
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
                     if has_server_run(&row) || row.parent_run_id.is_some() {
                         self.devrun_error(&row, &e)?;
@@ -2284,6 +2364,8 @@ impl Workflows {
         if kind_of(row) != Kind::Coding
             || wait.reason_code.as_deref() != Some(coding::NEEDS_DEBUG)
             || row.pending_choice.is_some()
+            // Its debug run ended and the person decides how to go on.
+            || row.waiting_for != "debug"
         {
             return Ok(false);
         }
@@ -2466,7 +2548,14 @@ impl Workflows {
             } else {
                 None
             };
-            let choice = if root_cause.is_some() {
+            // Tamma AI takes a root cause here, or the person's own choice to go on. Without
+            // either, the question is the person's.
+            let by_person = child.answered_by.as_deref() == Some(crate::orc::asks::PERSON);
+            if r.engine != "local" && root_cause.is_none() && !(direction.is_some() && by_person) {
+                return self.devrun_undebugged_to_person(tx, r, direction.as_deref());
+            }
+            let sent_back = r.engine != "local" && root_cause.is_none();
+            let choice = if root_cause.is_some() || sent_back {
                 coding::CHOICE_RETRY
             } else if direction.is_some() {
                 coding::CHOICE_BACK_TO_CODING
@@ -2481,9 +2570,9 @@ impl Workflows {
                     d.facts.last_test_output.clone_from(&child_tests);
                 }
                 store::save_facts(tx, &r.run_id, &d.facts)?;
-                r.pending_answer = Some(format!("root cause document sha256:{}", doc.sha256));
+                r.pending_answer = Some(format!("{ROOT_CAUSE_REF}{}", doc.sha256));
             } else if let Some(d) = direction {
-                r.pending_answer = Some(d);
+                r.pending_answer = Some(if sent_back { sent_back_note(&d) } else { d });
             } else {
                 // No confirmed root cause: green would only try again the same way. The coding
                 // run stops escalated, and the summary says which debug run and how it ended.
@@ -2497,14 +2586,52 @@ impl Workflows {
             r.phase = phase::RESPOND.into();
             r.pending_choice = Some(choice.into());
             r.choice_at_ms = Some(now_ms);
-            r.answered_by = Some(HANDOFF.into());
-            // No computer answered this round; an earlier person's device is stale.
-            r.answered_on_device_id = None;
+            // The person's own choice in the debug run is their answer here too.
+            let by = if sent_back { crate::orc::asks::PERSON } else { HANDOFF };
+            r.answered_by = Some(by.into());
+            // Otherwise no computer answered this round; an earlier person's device is stale.
+            r.answered_on_device_id = if sent_back {
+                child.answered_on_device_id.clone()
+            } else {
+                None
+            };
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
-            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": HANDOFF, "debugRunId": child.run_id}))
+            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": by, "debugRunId": child.run_id}))
         })?;
         Ok(true)
+    }
+
+    /// The debug run of the coding run `r` ended without a root cause: the person decides
+    /// whether coding goes on. A `direction` the Orchestrator gave waits for them on the card.
+    fn devrun_undebugged_to_person(
+        &self,
+        tx: &Connection,
+        mut r: DevRunRow,
+        direction: Option<&str>,
+    ) -> Result<()> {
+        let Some(wait) = r.wait.as_mut() else {
+            return Ok(());
+        };
+        let wait_id = wait.wait_id.clone();
+        wait.question = "Debugging ended without a confirmed root cause. Try the change again, or stop? A note with your answer tells coding what to do differently.".into();
+        if let Some(d) = direction {
+            wait.question = format!("{} Tamma suggests: {d}", wait.question);
+            let mut d_run = store::data(tx, &r.run_id)?;
+            d_run.facts.notes = Some(sent_back_note(d));
+            store::save_facts(tx, &r.run_id, &d_run.facts)?;
+        }
+        r.waiting_for = "human".into();
+        r.updated_at_ms = self.now_ms();
+        store::save(tx, &r)?;
+        self.devrun_release_held(
+            tx,
+            &r.run_id,
+            &wait_id,
+            "Debugging ended without a confirmed root cause, so the decision is yours.",
+            &self.now(),
+        )?;
+        self.sync_work_sub_thread(tx, &r)
     }
 
     /// Puts the guarded test files back to the red tests the run is held to, when they differ
@@ -3930,6 +4057,104 @@ impl Workflows {
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })
+    }
+
+    /// Keeps whether this review left a critical or security finding open: a later approval
+    /// that accepts the work reads it.
+    fn keep_review_critical(&self, run_id: &str, receipt: &StepReceipt) -> Result<()> {
+        let Some(critical) = authority::review_critical(receipt) else {
+            return Ok(());
+        };
+        self.tx(|tx| {
+            let mut facts = store::data(tx, run_id)?.facts;
+            if facts.review_critical == Some(critical) {
+                return Ok(());
+            }
+            facts.review_critical = Some(critical);
+            store::save_facts(tx, run_id, &facts)
+        })
+    }
+
+    /// Whether the answer about to be sent may still go out: the Orchestrator's to Tamma AI is
+    /// checked once more, since the settings may have changed since it was given.
+    fn devrun_answer_still_allowed(&self, row: &DevRunRow) -> Result<bool> {
+        let Some(wait) = row.wait.as_ref().filter(|_| answered_by_orchestrator(row)) else {
+            return Ok(true);
+        };
+        let choice = row.pending_choice.as_deref().unwrap_or_default();
+        self.read(|c| {
+            let facts = store::data(c, &row.run_id)?.facts;
+            Ok(authority::orchestrator_may_answer(c, wait, choice, &facts).is_ok())
+        })
+    }
+
+    /// Gives the question `row` answered automatically to the person, who alone can answer it
+    /// from here on. `note` says why.
+    fn devrun_back_to_person(&self, row: &DevRunRow, note: &str) -> Result<()> {
+        let now_ms = self.now_ms();
+        let now = self.now();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            let Some(wait_id) = r.wait.as_ref().map(|w| w.wait_id.clone()).filter(|id| {
+                r.status == status::ACTIVE && row.wait.as_ref().is_some_and(|w| w.wait_id == *id)
+            }) else {
+                return Ok(());
+            };
+            let mut facts = store::data(tx, &r.run_id)?.facts;
+            facts.persons_wait = Some(wait_id.clone());
+            store::save_facts(tx, &r.run_id, &facts)?;
+            r.phase = phase::HUMAN.into();
+            r.pending_choice = None;
+            r.pending_answer = None;
+            r.choice_at_ms = None;
+            r.choice_command_id = None;
+            r.answered_by = None;
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            self.devrun_release_held(tx, &r.run_id, &wait_id, note, &now)?;
+            Ok(())
+        })
+    }
+
+    /// What goes to Tamma AI with a choice: a document's hash, never words. Words stay on this
+    /// computer, for the next prompt to read (a debug prompt reads every answer anyway).
+    fn answer_for_server(&self, row: &DevRunRow) -> Result<Option<String>> {
+        let Some(answer) = row.pending_answer.clone() else {
+            return Ok(None);
+        };
+        if answer.starts_with(ROOT_CAUSE_REF) || answer.starts_with(DIRECTION_REF) {
+            return Ok(Some(answer));
+        }
+        // Tamma AI goes on with an automatic "try again" only when it carries a direction.
+        let reason = row.wait.as_ref().and_then(|w| w.reason_code.as_deref());
+        let reference = (answered_by_orchestrator(row)
+            && row.pending_choice.as_deref() == Some(coding::CHOICE_RETRY)
+            && authority::asks_about_review(reason))
+        .then(|| {
+            format!(
+                "{DIRECTION_REF}{}",
+                DocSummary::of(DocKind::Summary, &answer).sha256
+            )
+        });
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            // Taken once: a call that failed is sent again without them.
+            if r.pending_answer.as_ref() != Some(&answer) {
+                return Ok(());
+            }
+            r.pending_answer.clone_from(&reference);
+            if kind_of(&r) == Kind::Coding {
+                let mut d = store::data(tx, &row.run_id)?;
+                let notes = d.facts.notes.take().unwrap_or_default();
+                d.facts.notes = Some(clip(
+                    format!("{answer}\n\n{notes}").trim_end(),
+                    coding::MAX_NOTES_CHARS,
+                ));
+                store::save_facts(tx, &row.run_id, &d.facts)?;
+            }
+            store::save(tx, &r)
+        })?;
+        Ok(reference)
     }
 
     /// Runs a declarative / Brain 2.0.0 `verify_gate` call with ZERO model turns.
@@ -8855,6 +9080,12 @@ impl Workflows {
                             q.options.clone_from(&l.options);
                         }
                     }
+                    if offers_back_to_coding(&row)
+                        && !w.options.iter().any(|o| o.id == debug::CHOICE_BACK_TO_CODING)
+                    {
+                        let at = w.options.len().saturating_sub(1);
+                        w.options.insert(at, debug::back_to_coding_choice());
+                    }
                     // The person approves the filing this computer holds: the question names
                     // that call, not the server's text. Never infer filing from a stale
                     // `file_issue_asked` key left over from an earlier skipped step.
@@ -8917,7 +9148,9 @@ impl Workflows {
                     }
                     row.stage = w.stage_id.clone();
                     row.phase = phase::HUMAN.into();
-                    row.waiting_for = if handoff { "debug".into() } else { "human".into() };
+                    // The same question again, once its debug run has ended, stays the person's.
+                    let debugging = handoff && (fresh || row.waiting_for != "human");
+                    row.waiting_for = if debugging { "debug".into() } else { "human".into() };
                     let (wait_id, reason, questions) = (w.wait_id.clone(), w.reason_code.clone(), w.questions.len());
                     row.wait = Some(w);
                     // Its work run's stage now waits on the person (or, for a hand-off, not).
@@ -9404,10 +9637,14 @@ impl Workflows {
             if row.phase != phase::HUMAN {
                 return Err(WorkflowError::conflict("Tamma is no longer waiting for this answer."));
             }
-            let review_decision = coding::is_review_decision(wait.reason_code.as_deref());
+            let review_decision = coding::is_review_decision(wait.reason_code.as_deref())
+                || (row.engine != "local"
+                    && authority::asks_about_review(wait.reason_code.as_deref()));
             let by_orchestrator = by == crate::orc::asks::BY;
             // A re-design is the Orchestrator's choice only; it is not on the person's card.
-            let orc_replan = review_decision && by_orchestrator && choice == coding::CHOICE_REPLAN;
+            let local = row.engine == "local";
+            let orc_replan =
+                local && review_decision && by_orchestrator && choice == coding::CHOICE_REPLAN;
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
                 // On a red-edit card the refusal says what the card decides and its choices
                 // (the benchmark's `proceed`, meant for a missing program, landed on one).
@@ -9438,8 +9675,11 @@ impl Workflows {
                         "Stuck-review and edited-test decisions must be chosen on the card (or by the Orchestrator within policy); only an explicit stop can be forwarded from chat.",
                     ));
                 }
+            }
+            // Tamma AI holds its own run's state; only a run on this computer keeps it here.
+            if local && (review_decision || red_edit_decision) {
                 let Some(mut state) = local_coding_state(&row) else {
-                    return Err(WorkflowError::invalid("This decision is not this computer's to answer."));
+                    return Err(WorkflowError::internal("the coding run has no state"));
                 };
                 if by_orchestrator && review_decision {
                     state
@@ -9477,6 +9717,21 @@ impl Workflows {
             if file_issue_wait && by_orchestrator {
                 return Err(WorkflowError::invalid("Only the person can approve filing this issue, or skip it: give it to them with workflow.ask_person."));
             }
+            if by_orchestrator
+                && !local
+                && review_decision
+                && choice == coding::CHOICE_RETRY
+                && p.note.as_deref().map(str::trim).is_none_or(str::is_empty)
+            {
+                return Err(WorkflowError::invalid(
+                    "A direction needs text: give it as the note.",
+                ));
+            }
+            let authority = (by_orchestrator && !local)
+                .then(|| {
+                    authority::orchestrator_may_answer(tx, &wait, &choice, &run_facts.facts)
+                })
+                .transpose()?;
             if file_issue_wait && choice == super::file_issue::CHOICE_APPROVE {
                 // The person's approval of a filing is recorded here, on this computer: it is
                 // what lets the step the server sends again file the issue.
@@ -9496,7 +9751,10 @@ impl Workflows {
             {
                 return Err(WorkflowError::invalid("Back to coding needs a direction: give it as the note."));
             }
-            if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) && choice != coding::CHOICE_ABORT {
+            if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG)
+                && row.waiting_for == "debug"
+                && choice != coding::CHOICE_ABORT
+            {
                 return Err(WorkflowError::invalid("Tamma retries with the root cause once debugging finds it. You can stop the run."));
             }
             let answers: Vec<String> = p
@@ -9638,10 +9896,7 @@ impl Workflows {
                     || choice == debug::CHOICE_BACK_TO_CODING
                     || review_decision
                     || red_edit_decision;
-                if forwards
-                    && reason != Some(coding::NEEDS_DEBUG)
-                    && !(person_message_id.is_some() && row.engine != "local")
-                {
+                if forwards && row.waiting_for != "debug" {
                     row.pending_answer = forwarded_answer;
                 }
             }
@@ -9649,6 +9904,11 @@ impl Workflows {
             let mut answered_payload = json!({"waitId": p.wait_id, "choice": choice, "answeredBy": by, "answeredOnDeviceId": on_device, "answers": count});
             if let Some(msg_id) = person_message_id {
                 answered_payload["messageId"] = json!(msg_id);
+            }
+            if let Some(a) = authority {
+                answered_payload["actionKey"] = json!(a.action_key);
+                answered_payload["level"] = json!(a.level);
+                answered_payload["dial"] = json!(a.dial);
             }
             devrun_event(tx, "DEVRUN.RUN.ANSWERED", &row, answered_payload)?;
             self.sync_work_sub_thread(tx, &row)?;
@@ -9744,6 +10004,17 @@ impl Workflows {
             .is_some_and(|m| m.is_file_issue)
             && row.stage == wait.stage_id;
         let card_only = super::file_issue::is_approval_wait_for(wait, step_is_file_issue);
+        // A question of Tamma AI's the Orchestrator may not answer goes to the person at once.
+        if row.engine != "local" && !card_only {
+            let facts = store::data(tx, &row.run_id)?.facts;
+            let may = |choice: &str| {
+                crate::requirements::auto_answer_allowed(wait, choice)
+                    && authority::orchestrator_may_answer(tx, wait, choice, &facts).is_ok()
+            };
+            if !wait.options.iter().any(|o| may(&o.id)) {
+                return Ok(false);
+            }
+        }
         let message_id = crate::orc::asks::hold(
             tx,
             &wf,

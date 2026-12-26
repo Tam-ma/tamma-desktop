@@ -11,7 +11,7 @@ use tamma_brain_client::protocol::{
     ActiveRun as WireActiveRun, ActiveRunsRequest, ActiveWait, AnsweredBy, AwaitHumanDirective,
     Decision, DocumentKind, DocumentSummary, ErrorCode, HumanWaitKind, NextStepRequest,
     NextStepResponse, ReceiptStatus as WireStatus, RequirementsReceipt, RequirementsVerdict,
-    RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion, WaitingFor,
+    RunContext as WireContext, RunOrigin, StepReceipt, WaitOption, WaitQuestion, WaitingFor,
 };
 use tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID;
 use tamma_brain_client::{BrainClientError, BrainService};
@@ -239,6 +239,13 @@ fn waiting_for_str(waiting_for: WaitingFor) -> String {
     .to_owned()
 }
 
+/// A choice of a wait in the runtime's terms.
+fn choice(o: &WaitOption) -> WaitChoice {
+    WaitChoice::new(&o.id, &o.label)
+        .for_orchestrator(o.orchestrator)
+        .for_action(o.action_key.clone())
+}
+
 pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
     ReqWait {
         wait_id: a.wait_id.clone(),
@@ -246,11 +253,7 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
         kind: wait_kind_str(a.kind),
         reason_code: a.reason_code.clone(),
         question: a.question.clone(),
-        options: a
-            .options
-            .iter()
-            .map(|o| WaitChoice::new(&o.id, &o.label).for_orchestrator(o.orchestrator))
-            .collect(),
+        options: a.options.iter().map(choice).collect(),
         questions: questions(&a.questions),
         action_key: a.action_key.clone(),
         assumed: a.assumed == Some(true),
@@ -268,11 +271,7 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
         kind: wait_kind_str(a.kind),
         reason_code: a.reason_code.clone(),
         question: a.question.clone(),
-        options: a
-            .options
-            .iter()
-            .map(|o| WaitChoice::new(&o.id, &o.label).for_orchestrator(o.orchestrator))
-            .collect(),
+        options: a.options.iter().map(choice).collect(),
         questions: questions(&a.questions),
         action_key: a.action_key.clone(),
         assumed: a.assumed == Some(true),

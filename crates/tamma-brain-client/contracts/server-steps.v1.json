@@ -1,0 +1,2091 @@
+{
+  "schema": "tamma.server-steps.v1",
+  "flows": [
+    {
+      "flow": "desktop-requirements",
+      "capabilities": [
+        "optional_max_turns",
+        "reads_stages"
+      ],
+      "steps": [
+        {
+          "stage": "assess",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "requirements": {
+              "verdict": "clarify"
+            }
+          },
+          "needs": [
+            "/requirements/verdict"
+          ]
+        },
+        {
+          "stage": "ask",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "requirements": {
+              "questions": [
+                {
+                  "text": "Which name should the helper have?",
+                  "options": [
+                    "The short one",
+                    "The long one"
+                  ]
+                }
+              ]
+            }
+          },
+          "needs": [
+            "/requirements/questions"
+          ]
+        },
+        {
+          "stage": "incorporate",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": []
+          },
+          "needs": []
+        },
+        {
+          "stage": "write",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "other",
+                "sha256": "681cedede36cd272e3fb0fe510dad60722fb1a55d1a563c1f2ca8daa54b7936d",
+                "byte_len": 10
+              }
+            ]
+          },
+          "needs": [
+            "/documents/0"
+          ]
+        }
+      ]
+    },
+    {
+      "flow": "desktop-triage",
+      "capabilities": [
+        "file_issue",
+        "optional_max_turns",
+        "reads_stages",
+        "for_each",
+        "calls_and_fill",
+        "seats",
+        "stage_prompts"
+      ],
+      "steps": [
+        {
+          "stage": "triage.mark",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [],
+          "report": {
+            "status": "succeeded",
+            "documents": []
+          },
+          "needs": []
+        },
+        {
+          "stage": "triage.context",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": []
+          },
+          "needs": []
+        },
+        {
+          "stage": "ambiguity.score",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "triage": {
+              "clarity": "ambiguous"
+            }
+          },
+          "needs": [
+            "/triage/clarity"
+          ]
+        },
+        {
+          "stage": "ambiguity.ask",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": []
+          },
+          "needs": []
+        },
+        {
+          "stage": "ambiguity.fold",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": []
+          },
+          "needs": []
+        },
+        {
+          "stage": "decision.ac",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": []
+          },
+          "needs": []
+        },
+        {
+          "stage": "decision.draft",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "triage": {
+              "priority": "p2",
+              "automation": "assist",
+              "kind": "feature"
+            }
+          },
+          "needs": [
+            "/triage/priority",
+            "/triage/automation",
+            "/triage/kind"
+          ]
+        },
+        {
+          "stage": "decision.review.developer",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "review_approved": true
+          },
+          "needs": [
+            "/review_approved"
+          ]
+        },
+        {
+          "stage": "decision.review.tester",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "review_approved": true
+          },
+          "needs": [
+            "/review_approved"
+          ]
+        },
+        {
+          "stage": "decision.review.security",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "review_approved": true
+          },
+          "needs": [
+            "/review_approved"
+          ]
+        },
+        {
+          "stage": "decision.review.devops",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "review_approved": true
+          },
+          "needs": [
+            "/review_approved"
+          ]
+        },
+        {
+          "stage": "split.decompose",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "triage": {
+              "child_count": 2
+            }
+          },
+          "needs": [
+            "/triage/child_count"
+          ]
+        },
+        {
+          "stage": "split.create",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "triage": {
+              "child_count": 2
+            }
+          },
+          "needs": [
+            "/triage/child_count"
+          ]
+        },
+        {
+          "stage": "labels.write",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [],
+          "report": {
+            "status": "succeeded",
+            "documents": []
+          },
+          "needs": []
+        },
+        {
+          "stage": "triage.unmark",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [],
+          "report": {
+            "status": "succeeded",
+            "documents": []
+          },
+          "needs": []
+        }
+      ]
+    },
+    {
+      "flow": "desktop-issue-cycle",
+      "capabilities": [
+        "file_issue",
+        "optional_max_turns",
+        "reads_stages",
+        "for_each",
+        "calls_and_fill",
+        "seats",
+        "stage_prompts"
+      ],
+      "steps": [
+        {
+          "stage": "plan",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "plan",
+                "sha256": "48ea4ca7c00783c2feba6615bc268a82da536b350bf07454b2d9898704f86ff2",
+                "byte_len": 10
+              }
+            ]
+          },
+          "needs": []
+        },
+        {
+          "stage": "implement",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "patch",
+                "sha256": "4de80d71962b58a468c70570c9e11eabca31b9a470e19bdea5b0801181bfb9df",
+                "byte_len": 10
+              }
+            ],
+            "action_outcome": "done"
+          },
+          "needs": []
+        },
+        {
+          "stage": "verify",
+          "protocol": "v2",
+          "role": "tester",
+          "calls": [
+            {
+              "type": "verify_gate",
+              "gate_id": "verify",
+              "required_checks": [
+                "build",
+                "test",
+                "lint"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "test_report",
+                "sha256": "f611afd4f82489717754de4e1d77baa0af70990ff397e5d4d3c03ae4e51918e0",
+                "byte_len": 10
+              }
+            ],
+            "tests_passed": true,
+            "lint_passed": true
+          },
+          "needs": [
+            "/tests_passed",
+            "/lint_passed"
+          ]
+        },
+        {
+          "stage": "repair",
+          "protocol": "v2",
+          "role": "repairer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "repairer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "patch",
+                "sha256": "4de80d71962b58a468c70570c9e11eabca31b9a470e19bdea5b0801181bfb9df",
+                "byte_len": 10
+              }
+            ],
+            "action_outcome": "done"
+          },
+          "needs": []
+        },
+        {
+          "stage": "sync",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "action_outcome": "done"
+          },
+          "needs": []
+        },
+        {
+          "stage": "review",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "review",
+                "sha256": "08d298a7bf7a0a1004ce1968739db7845eff797331f9455ed055e9ce26b672ac",
+                "byte_len": 10
+              }
+            ],
+            "review_approved": true
+          },
+          "needs": [
+            "/review_approved"
+          ]
+        },
+        {
+          "stage": "push",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [
+            {
+              "type": "git_action",
+              "action_key": "push"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "action_outcome": "done"
+          },
+          "needs": []
+        },
+        {
+          "stage": "open_pull_request",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [
+            {
+              "type": "git_action",
+              "action_key": "open_pull_request"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "action_outcome": "done"
+          },
+          "needs": []
+        },
+        {
+          "stage": "merge",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [
+            {
+              "type": "git_action",
+              "action_key": "merge"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "action_outcome": "done"
+          },
+          "needs": []
+        }
+      ],
+      "children": [
+        {
+          "stage": "implement",
+          "flow": "desktop-coding",
+          "begins_at": "design"
+        },
+        {
+          "stage": "implement",
+          "flow": "desktop-subtask",
+          "begins_at": "implement"
+        }
+      ]
+    },
+    {
+      "flow": "desktop-subtask",
+      "capabilities": [
+        "file_issue",
+        "optional_max_turns",
+        "reads_stages",
+        "for_each",
+        "calls_and_fill",
+        "seats",
+        "stage_prompts"
+      ],
+      "steps": [
+        {
+          "stage": "implement",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "patch",
+                "sha256": "4de80d71962b58a468c70570c9e11eabca31b9a470e19bdea5b0801181bfb9df",
+                "byte_len": 10
+              }
+            ],
+            "action_outcome": "done"
+          },
+          "needs": []
+        },
+        {
+          "stage": "verify",
+          "protocol": "v2",
+          "role": "tester",
+          "calls": [
+            {
+              "type": "verify_gate",
+              "gate_id": "verify",
+              "required_checks": [
+                "build",
+                "test",
+                "lint"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "test_report",
+                "sha256": "f611afd4f82489717754de4e1d77baa0af70990ff397e5d4d3c03ae4e51918e0",
+                "byte_len": 10
+              }
+            ],
+            "tests_passed": true,
+            "lint_passed": true
+          },
+          "needs": [
+            "/tests_passed",
+            "/lint_passed"
+          ]
+        }
+      ]
+    },
+    {
+      "flow": "desktop-coding",
+      "capabilities": [
+        "file_issue",
+        "optional_max_turns",
+        "reads_stages"
+      ],
+      "steps": [
+        {
+          "stage": "design",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "coding": {
+              "checks": [
+                {
+                  "id": "conventions",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "error_handling",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "logging",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "observability",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "data",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                }
+              ]
+            }
+          },
+          "needs": [
+            "/coding/checks/0",
+            "/coding/checks/1",
+            "/coding/checks/2",
+            "/coding/checks/3",
+            "/coding/checks/4"
+          ]
+        },
+        {
+          "stage": "red",
+          "protocol": "v2",
+          "role": "tester",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "tester",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "test_report",
+                "sha256": "f611afd4f82489717754de4e1d77baa0af70990ff397e5d4d3c03ae4e51918e0",
+                "byte_len": 10
+              }
+            ],
+            "coding": {
+              "checks": [
+                {
+                  "id": "acceptance",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "edge_cases",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "invalid_input",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "failure_paths",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "logs_traces",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                }
+              ],
+              "tests_written": 1,
+              "tests_failed": 1,
+              "fail_reason": "missing_code",
+              "red_tests_sha256": "e155682bd39593a7d2822284b561ac63560e7a08478f2a2134ee588f5c96ac81"
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/coding/checks/0",
+            "/coding/checks/1",
+            "/coding/checks/2",
+            "/coding/checks/3",
+            "/coding/checks/4",
+            "/coding/tests_written",
+            "/coding/tests_failed",
+            "/coding/fail_reason",
+            "/coding/red_tests_sha256"
+          ]
+        },
+        {
+          "stage": "green",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "tests_passed": true,
+            "coding": {
+              "checks": [
+                {
+                  "id": "red_tests_pass",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "design_followed",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                }
+              ],
+              "red_tests_sha256": "e155682bd39593a7d2822284b561ac63560e7a08478f2a2134ee588f5c96ac81"
+            }
+          },
+          "needs": [
+            "/tests_passed",
+            "/coding/checks/0",
+            "/coding/checks/1",
+            "/coding/red_tests_sha256"
+          ]
+        },
+        {
+          "stage": "red_review",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "review_approved": true
+          },
+          "needs": [
+            "/review_approved"
+          ]
+        },
+        {
+          "stage": "refactor",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "tests_passed": true,
+            "coding": {
+              "checks": [
+                {
+                  "id": "behaviour_kept",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                }
+              ],
+              "red_tests_sha256": "e155682bd39593a7d2822284b561ac63560e7a08478f2a2134ee588f5c96ac81"
+            }
+          },
+          "needs": [
+            "/tests_passed",
+            "/coding/checks/0",
+            "/coding/red_tests_sha256"
+          ]
+        },
+        {
+          "stage": "verify",
+          "protocol": "v2",
+          "role": "tester",
+          "calls": [
+            {
+              "type": "verify_gate",
+              "gate_id": "verify",
+              "required_checks": [
+                "build",
+                "test",
+                "lint"
+              ]
+            },
+            {
+              "type": "provider_turn",
+              "role": "tester",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "bash"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "tests_passed": true,
+            "lint_passed": true,
+            "coding": {
+              "checks": [
+                {
+                  "id": "build",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "tests",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "lint",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "run",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "logs",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "traces",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "data",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                }
+              ]
+            }
+          },
+          "needs": [
+            "/tests_passed",
+            "/lint_passed",
+            "/coding/checks/0",
+            "/coding/checks/1",
+            "/coding/checks/2",
+            "/coding/checks/3",
+            "/coding/checks/4",
+            "/coding/checks/5",
+            "/coding/checks/6"
+          ]
+        },
+        {
+          "stage": "self_review",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "bash"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "review_approved": true,
+            "coding": {
+              "checks": [
+                {
+                  "id": "error_handling",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "logging",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "traces",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "data",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "tests",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "docs",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                },
+                {
+                  "id": "config",
+                  "status": "done",
+                  "evidence": "sha256:a59ba7faac45b5663de69c9050f21fc04ee99a39fba52cebc08003fc009b9b69"
+                }
+              ]
+            }
+          },
+          "needs": [
+            "/review_approved",
+            "/coding/checks/0",
+            "/coding/checks/1",
+            "/coding/checks/2",
+            "/coding/checks/3",
+            "/coding/checks/4",
+            "/coding/checks/5",
+            "/coding/checks/6"
+          ]
+        },
+        {
+          "stage": "file_issue",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [
+            {
+              "type": "file_issue",
+              "kind": "known-issue",
+              "title": "Known issue: example",
+              "body": "An example.",
+              "labels": [
+                "known-issue"
+              ],
+              "doc_location_hint": "none",
+              "code_comment": {
+                "prefix": "KNOWN ISSUE",
+                "sites": []
+              },
+              "when": "backlog",
+              "finding_ids": [
+                "example-1"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "action_outcome": "done",
+            "filed_issue": {
+              "number": 1,
+              "reused": false,
+              "doc_location": "none"
+            }
+          },
+          "needs": []
+        }
+      ]
+    },
+    {
+      "flow": "desktop-debug",
+      "capabilities": [
+        "file_issue",
+        "optional_max_turns",
+        "reads_stages"
+      ],
+      "steps": [
+        {
+          "stage": "intake",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "debug": {
+              "verdict": "ready",
+              "environment": "local"
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/debug/verdict",
+            "/debug/environment"
+          ]
+        },
+        {
+          "stage": "gather",
+          "protocol": "v2",
+          "role": "tester",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "tester",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "bash"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "debug": {
+              "checks": [
+                {
+                  "check": "logs",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "data",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "config",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "changes",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "traces",
+                  "status": "done",
+                  "commands": 1
+                }
+              ],
+              "evidence": "enough"
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/debug/checks/0",
+            "/debug/checks/1",
+            "/debug/checks/2",
+            "/debug/checks/3",
+            "/debug/checks/4",
+            "/debug/evidence"
+          ]
+        },
+        {
+          "stage": "instrument",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "debug": {
+              "checks": [
+                {
+                  "check": "instrumentation",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "request_ids",
+                  "status": "done",
+                  "commands": 1
+                }
+              ],
+              "instrumentation_added": true
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/debug/checks/0",
+            "/debug/checks/1",
+            "/debug/instrumentation_added"
+          ]
+        },
+        {
+          "stage": "reproduce",
+          "protocol": "v2",
+          "role": "tester",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "tester",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "test_report",
+                "sha256": "f611afd4f82489717754de4e1d77baa0af70990ff397e5d4d3c03ae4e51918e0",
+                "byte_len": 10
+              }
+            ],
+            "debug": {
+              "checks": [
+                {
+                  "check": "repro",
+                  "status": "done",
+                  "commands": 1
+                }
+              ],
+              "reproduced": true
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/debug/checks/0",
+            "/debug/reproduced"
+          ]
+        },
+        {
+          "stage": "hypothesize",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "debug": {
+              "hypotheses": [
+                {
+                  "id": "h1",
+                  "rank": 1
+                }
+              ]
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/debug/hypotheses"
+          ]
+        },
+        {
+          "stage": "experiment",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "debug": {
+              "instrumentation_added": true,
+              "results": [
+                {
+                  "id": "h1",
+                  "result": "confirmed",
+                  "predicted": true,
+                  "variables": 1
+                }
+              ]
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/debug/instrumentation_added",
+            "/debug/results"
+          ]
+        },
+        {
+          "stage": "root_cause",
+          "protocol": "v2",
+          "role": "planner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "planner",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "debug": {
+              "sections": [
+                "cause",
+                "evidence",
+                "ruled_out",
+                "blast_radius",
+                "instrumentation",
+                "observability_followups"
+              ]
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/debug/sections"
+          ]
+        },
+        {
+          "stage": "root_cause_review",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "review_approved": true
+          },
+          "needs": [
+            "/review_approved"
+          ]
+        },
+        {
+          "stage": "fix",
+          "protocol": "v2",
+          "role": "implementer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "edit",
+                "write",
+                "bash"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit"
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "patch",
+                "sha256": "4de80d71962b58a468c70570c9e11eabca31b9a470e19bdea5b0801181bfb9df",
+                "byte_len": 10
+              },
+              {
+                "kind": "test_report",
+                "sha256": "f611afd4f82489717754de4e1d77baa0af70990ff397e5d4d3c03ae4e51918e0",
+                "byte_len": 10
+              }
+            ],
+            "tests_passed": true,
+            "debug": {
+              "checks": [
+                {
+                  "check": "error_handling",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "logging",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "tracing",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "regression_test",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "failure_path_tests",
+                  "status": "done",
+                  "commands": 1
+                }
+              ],
+              "repro_passed": true,
+              "instrumentation": "removed"
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/documents/1",
+            "/tests_passed",
+            "/debug/checks/0",
+            "/debug/checks/1",
+            "/debug/checks/2",
+            "/debug/checks/3",
+            "/debug/checks/4",
+            "/debug/repro_passed",
+            "/debug/instrumentation"
+          ]
+        },
+        {
+          "stage": "verify",
+          "protocol": "v2",
+          "role": "tester",
+          "calls": [
+            {
+              "type": "verify_gate",
+              "gate_id": "verify",
+              "required_checks": [
+                "build",
+                "test",
+                "lint"
+              ]
+            },
+            {
+              "type": "provider_turn",
+              "role": "tester",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "bash"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "tests_passed": true,
+            "debug": {
+              "checks": [
+                {
+                  "check": "repro",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "logs",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "data",
+                  "status": "done",
+                  "commands": 1
+                },
+                {
+                  "check": "traces",
+                  "status": "done",
+                  "commands": 1
+                }
+              ],
+              "repro_passed": true,
+              "matches_root_cause": true,
+              "masking": []
+            }
+          },
+          "needs": [
+            "/documents/0",
+            "/tests_passed",
+            "/debug/checks/0",
+            "/debug/checks/1",
+            "/debug/checks/2",
+            "/debug/checks/3",
+            "/debug/repro_passed",
+            "/debug/matches_root_cause",
+            "/debug/masking"
+          ]
+        },
+        {
+          "stage": "review",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "review_approved": true
+          },
+          "needs": [
+            "/review_approved"
+          ]
+        },
+        {
+          "stage": "file_issue",
+          "protocol": "v2",
+          "role": "orchestrator",
+          "calls": [
+            {
+              "type": "file_issue",
+              "kind": "known-issue",
+              "title": "Known issue: example",
+              "body": "An example.",
+              "labels": [
+                "known-issue"
+              ],
+              "doc_location_hint": "none",
+              "code_comment": {
+                "prefix": "KNOWN ISSUE",
+                "sites": []
+              },
+              "when": "backlog",
+              "finding_ids": [
+                "example-1"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [],
+            "action_outcome": "done",
+            "filed_issue": {
+              "number": 1,
+              "reused": false,
+              "doc_location": "none"
+            }
+          },
+          "needs": []
+        }
+      ]
+    },
+    {
+      "flow": "research",
+      "capabilities": [
+        "file_issue",
+        "optional_max_turns",
+        "reads_stages",
+        "for_each",
+        "calls_and_fill",
+        "seats",
+        "stage_prompts"
+      ],
+      "steps": [
+        {
+          "stage": "scope_question",
+          "protocol": "v2",
+          "role": "researcher",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "researcher",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "git_read",
+                "tracker_read"
+              ]
+            }
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "executed_role": "researcher"
+          },
+          "needs": [
+            "/documents/0",
+            "/executed_role"
+          ]
+        },
+        {
+          "stage": "scan_notes_and_code",
+          "protocol": "v2",
+          "role": "researcher",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "researcher",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob"
+              ]
+            }
+          ],
+          "reads_stages": [
+            "scope_question"
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "executed_role": "researcher"
+          },
+          "needs": [
+            "/documents/0",
+            "/executed_role"
+          ]
+        },
+        {
+          "stage": "history_owners_and_docs",
+          "protocol": "v2",
+          "role": "researcher",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "researcher",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "git_read",
+                "forge_read",
+                "tracker_read",
+                "web_search",
+                "web_fetch"
+              ]
+            }
+          ],
+          "reads_stages": [
+            "scope_question",
+            "scan_notes_and_code"
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "executed_role": "researcher"
+          },
+          "needs": [
+            "/documents/0",
+            "/executed_role"
+          ]
+        },
+        {
+          "stage": "verify_at_head",
+          "protocol": "v2",
+          "role": "researcher",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "researcher",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "git_read",
+                "forge_read",
+                "tracker_read",
+                "web_fetch"
+              ]
+            }
+          ],
+          "reads_stages": [
+            "scope_question",
+            "scan_notes_and_code",
+            "history_owners_and_docs"
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "executed_role": "researcher"
+          },
+          "needs": [
+            "/documents/0",
+            "/executed_role"
+          ]
+        },
+        {
+          "stage": "write_brief",
+          "protocol": "v2",
+          "role": "product_owner",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "product_owner",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read"
+              ]
+            }
+          ],
+          "reads_stages": [
+            "scope_question",
+            "verify_at_head"
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "summary",
+                "sha256": "2a65d13aed71484b14b14693343ddf6c55fb94d605852278ad236aedce476f25",
+                "byte_len": 10
+              }
+            ],
+            "executed_role": "product_owner"
+          },
+          "needs": [
+            "/documents/0",
+            "/executed_role"
+          ]
+        },
+        {
+          "stage": "review_brief",
+          "protocol": "v2",
+          "role": "reviewer",
+          "calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read",
+                "grep",
+                "glob",
+                "git_read",
+                "forge_read",
+                "tracker_read",
+                "web_fetch"
+              ]
+            }
+          ],
+          "reads_stages": [
+            "scope_question",
+            "scan_notes_and_code",
+            "history_owners_and_docs",
+            "verify_at_head",
+            "write_brief"
+          ],
+          "report": {
+            "status": "succeeded",
+            "documents": [
+              {
+                "kind": "review",
+                "sha256": "08d298a7bf7a0a1004ce1968739db7845eff797331f9455ed055e9ce26b672ac",
+                "byte_len": 10
+              }
+            ],
+            "review_approved": true,
+            "executed_role": "reviewer"
+          },
+          "needs": [
+            "/review_approved",
+            "/executed_role"
+          ]
+        }
+      ]
+    }
+  ]
+}

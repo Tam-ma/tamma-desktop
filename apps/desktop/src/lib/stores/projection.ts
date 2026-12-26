@@ -842,10 +842,11 @@ function followCodingRun(state: DaemonState, ev: StoredEvent, p: Payload): void 
   switch (type) {
     case "DEVRUN.RUN.WAITING":
       // A coding run waiting on its own debug hand-off still works, and a question held for
-      // the Orchestrator is not yours yet; anything else asks you.
+      // the Orchestrator is not yours yet; anything else asks you (that hand-off too, once
+      // debugging ended without a cause and Tamma gave you the question).
       if (str(p, "heldFor") === "orchestrator") {
         break;
-      } else if (str(p, "reasonCode") === "needs_debug") {
+      } else if (str(p, "reasonCode") === "needs_debug" && !str(p, "askedBy")) {
         if (!run.codingAsks) run.codingWait = current;
         delete run.codingStalled;
       } else {

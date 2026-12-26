@@ -36,8 +36,8 @@ use tammad::{Client, RunningDaemon};
 const SEAT: &str = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
 
 /// Brain coding policy backed by the local coding state machine, emitting each step's raw Brain
-/// role on the wire (`planner` for `design`/`verify`/`self_review`, `tester` for `red`,
-/// `implementer` for `green`/`refactor`).
+/// role on the wire (`planner` for `design`, `tester` for `red`/`verify`, `implementer`
+/// for `green`/`refactor`/`self_review`).
 #[derive(Debug)]
 struct CodingPolicy;
 
@@ -51,8 +51,9 @@ fn local_coding() -> LocalBackend {
 
 fn brain_role_for(stage: &str) -> &'static str {
     match stage {
-        coding::DESIGN | coding::RED_REVIEW | coding::VERIFY | coding::SELF_REVIEW => "planner",
-        coding::RED => "tester",
+        coding::DESIGN => "planner",
+        coding::RED | coding::VERIFY => "tester",
+        coding::RED_REVIEW => "reviewer",
         _ => "implementer",
     }
 }
@@ -551,12 +552,12 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
             "acct-developer",
             "implementer",
         ),
-        (coding::VERIFY, "architect", "acct-architect", "planner"),
+        (coding::VERIFY, "architect", "acct-architect", "tester"),
         (
             coding::SELF_REVIEW,
             "architect",
             "acct-architect",
-            "planner",
+            "implementer",
         ),
     ];
 
@@ -749,12 +750,12 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
             "acct-developer",
             "implementer",
         ),
-        (coding::VERIFY, "architect", "acct-architect", "planner"),
+        (coding::VERIFY, "architect", "acct-architect", "tester"),
         (
             coding::SELF_REVIEW,
             "architect",
             "acct-architect",
-            "planner",
+            "implementer",
         ),
         ("review", "reviewer", "acct-reviewer", "reviewer"),
     ] {

@@ -1772,13 +1772,11 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             WaitOption {
                                 id: "repair".into(),
                                 label: "Allow one more repair round".into(),
-                                orchestrator: false,
-                            },
+                                orchestrator: false, action_key: None },
                             WaitOption {
                                 id: "abort".into(),
                                 label: "Cancel request".into(),
-                                orchestrator: false,
-                            },
+                                orchestrator: false, action_key: None },
                         ],
                         action_key: None,
                         assumed: None,
@@ -1830,11 +1828,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                 id: "approve".into(),
                                 label: "Approve and run it".into(),
                                 orchestrator: false,
+                                action_key: None,
                             },
                             WaitOption {
                                 id: "reject".into(),
                                 label: "Deny (use the fallback)".into(),
                                 orchestrator: false,
+                                action_key: None,
                             },
                         ],
                         action_key: req.receipt.action_key.clone(),
@@ -1886,11 +1886,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         id: "approve".into(),
                         label: "Approve".into(),
                         orchestrator: false,
+                        action_key: None,
                     },
                     WaitOption {
                         id: "reject".into(),
                         label: "Reject".into(),
                         orchestrator: false,
+                        action_key: None,
                     },
                 ],
                 action_key: None,
@@ -3135,7 +3137,13 @@ fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
                     _ => Role::Implementer,
                 },
             };
-            let mut dir = directive(&ctx.marker, seq, stage, role, vec![]);
+            // The step as the server hands it out; a stage it does not have lists no calls.
+            let step = crate::server_steps::server_step(&r.workflow, stage);
+            let role = step.map_or(role, |s| s.role);
+            let calls = step.map(|s| s.calls.clone()).unwrap_or_default();
+            let mut dir = directive(&ctx.marker, seq, stage, role, calls);
+            // The number after the `@` is a counter, never a version to compare.
+            dir.workflow_version = format!("{}@1", r.workflow);
             dir.compiled_brief = format!(
                 "{}\n(brief {})",
                 d["brief"].as_str().unwrap_or_default(),

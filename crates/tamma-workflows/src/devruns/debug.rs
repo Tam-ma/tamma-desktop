@@ -103,6 +103,10 @@ pub const CHOICE_ABORT: &str = "abort";
 /// A run a coding run handed its failure to, at any of its waits: end it and send the work back
 /// to coding with a direction (no root cause). The Orchestrator may pick it, as the person may.
 pub const CHOICE_BACK_TO_CODING: &str = "back_to_coding";
+/// The choice as the card shows it.
+pub(super) fn back_to_coding_choice() -> WaitChoice {
+    WaitChoice::new(CHOICE_BACK_TO_CODING, "Back to coding with a direction")
+}
 /// How a hand-off run ends when it sent the work back to coding; its message is the direction.
 pub const BACK_TO_CODING: &str = "back_to_coding";
 
@@ -1042,10 +1046,7 @@ impl State {
         let mut options = options;
         if self.handoff {
             let at = options.len().saturating_sub(1);
-            options.insert(
-                at,
-                WaitChoice::new(CHOICE_BACK_TO_CODING, "Back to coding with a direction"),
-            );
+            options.insert(at, back_to_coding_choice());
         }
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{stage}-{}", self.wait_seq),

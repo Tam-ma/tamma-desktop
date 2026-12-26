@@ -767,6 +767,13 @@ pub struct Facts {
     /// Why Tamma did not accept red's last measured result, `None` once it is accepted.
     #[serde(default)]
     pub red_refused: Option<super::trusted::RedRefusal>,
+    /// Whether the last review left a critical or security finding open; `None` before one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_critical: Option<bool>,
+    /// The question (its wait id) an automatic answer was not taken for: only the person
+    /// answers it from here on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persons_wait: Option<String>,
     /// The filing (its command id) this computer asked the person to approve through the
     /// server.
     #[serde(default, skip_serializing_if = "Option::is_none")]

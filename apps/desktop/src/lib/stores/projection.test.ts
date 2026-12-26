@@ -636,6 +636,13 @@ describe("live projection", () => {
     applyStoredEvents(s, [ev("DEVRUN.RUN.COMPLETED", { runId: "dbg-1", kind: "debug", projectId: "shop", workId: "wf-1", parentRunId: "cod-1", stage: "review" })], false, fx);
     expect(run().codingWait).toBeDefined();
 
+    // Debugging ended without a root cause and the question came to you.
+    dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "needs_debug", askedBy: "orchestrator" });
+    expect(run().codingAsks).toEqual({ kind: "coding", step: "green" });
+    expect(run().codingWait).toBeUndefined();
+    dev("DEVRUN.RUN.ANSWERED", { stage: "green" });
+    expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
+
     // The coding run ends: nothing of it is left.
     dev("DEVRUN.RUN.COMPLETED", { stage: "self_review", status: "completed" });
     expect(run().codingWait).toBeUndefined();

@@ -1092,11 +1092,13 @@ impl DevBackend for RecoveryDevBackend {
                             id: "retry".into(),
                             label: "Continue with my answer".into(),
                             orchestrator: false,
+                            action_key: None,
                         },
                         WaitChoice {
                             id: "abort".into(),
                             label: "Stop this work".into(),
                             orchestrator: false,
+                            action_key: None,
                         },
                     ],
                     questions: Vec::new(),

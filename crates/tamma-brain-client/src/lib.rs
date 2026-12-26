@@ -46,6 +46,8 @@ pub mod requirements;
 pub mod scrub;
 pub mod seat_refresh;
 pub mod seat_vault;
+#[cfg(any(test, feature = "mock"))]
+pub mod server_steps;
 pub mod service;
 pub mod step_output;
 pub mod store;

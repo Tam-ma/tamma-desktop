@@ -622,13 +622,17 @@ async fn specialized_drivers_and_coding_child_reject_reads_stages_and_omit_capab
     // requirements mapper passes its own earlier stages and halts on any other.
     let d_with_reads = directive_for(1, "step", Role::Developer, &["read"], &["prior"]);
     assert!(matches!(
-        crate::brain_devruns::decision(Decision::Execute(d_with_reads.clone())),
+        crate::brain_devruns::decision(
+            tamma_workflows::devruns::Kind::Coding,
+            Decision::Execute(d_with_reads.clone())),
         tamma_workflows::devruns::DevDecision::Execute { reads_stages, .. }
             if reads_stages == ["prior"]
     ));
     let d_reads_itself = directive_for(1, "step", Role::Developer, &["read"], &["step"]);
     assert!(matches!(
-        crate::brain_devruns::decision(Decision::Execute(d_reads_itself)),
+        crate::brain_devruns::decision(
+            tamma_workflows::devruns::Kind::Coding,
+            Decision::Execute(d_reads_itself)),
         tamma_workflows::devruns::DevDecision::Halt { code, .. }
             if code == "inputs.invalid_reads_stages"
     ));

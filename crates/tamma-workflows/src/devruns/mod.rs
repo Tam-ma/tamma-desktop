@@ -22,6 +22,7 @@
 //! failed, the red tests' hash, tests passing) come from the real test run and the files on
 //! disk ([`trusted`]), never from the model's reply.
 
+mod authority;
 pub mod coding;
 pub mod debug;
 pub(crate) mod driver;
@@ -44,8 +45,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use driver::{
-    labels_of, route_for, DebugRoute, DevChild, DevRunsConfig, DevStart, CAUSE_UNKNOWN_LABEL,
-    MAX_INTERRUPTED_TURNS,
+    labels_of, route_for, DebugRoute, DevChild, DevRunsConfig, DevStart, ANSWER_IS_THE_PERSONS,
+    CAUSE_UNKNOWN_LABEL, MAX_INTERRUPTED_TURNS,
 };
 pub use receipt::{DocKind, DocSummary, StepReceipt};
 
@@ -220,6 +221,15 @@ impl Kind {
         match self {
             Kind::Debug => "dbg-",
             Kind::Coding => "cod-",
+        }
+    }
+
+    /// Whether `stage` is one of this kind's own stages, with a reply format and receipt of
+    /// its own.
+    pub fn knows_stage(self, stage: &str) -> bool {
+        match self {
+            Kind::Debug => debug::stage_prompt(stage).is_some(),
+            Kind::Coding => coding::stage_prompt(stage, false).is_some(),
         }
     }
 

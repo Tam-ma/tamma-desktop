@@ -2401,6 +2401,10 @@ pub struct WaitOption {
     /// false, and left out means only the person may pick it. Always a JSON boolean.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator: bool,
+    /// The action this choice is, when it is one: its level and the dial decide whether an
+    /// automatic answer may pick it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
 }
 
 /// The question or approval a paused run waits on.
