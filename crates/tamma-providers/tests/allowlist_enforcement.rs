@@ -110,6 +110,15 @@ impl Agent {
     }
 
     fn reply(&self, req: &Value, result: Value) {
+        // Codex says which permission profile a thread runs.
+        let mut result = result;
+        let wanted = &req["params"]["config"]["default_permissions"];
+        if wanted.is_string()
+            && result.get("thread").is_some()
+            && result.get("activePermissionProfile").is_none()
+        {
+            result["activePermissionProfile"] = json!({"id": wanted});
+        }
         self.emit(json!({"id": req["id"], "result": result}));
     }
 
@@ -317,6 +326,8 @@ fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
         mcp_servers: Vec::new(),
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
+        read_roots: Vec::new(),
+        dial: None,
     };
     Fixture {
         _tmp: tmp,
@@ -349,13 +360,43 @@ fn fast_rpc_limits() -> RpcLimits {
 // 1. Codex (`app-server`): read-only sandbox + pre-execution allowlist enforcement.
 // ---------------------------------------------------------------------------------------------
 
+/// What `start` sets in the permission profile it selects.
+fn profile_of(start: &Value) -> impl Fn(&str) -> Value + '_ {
+    let config = &start["params"]["config"];
+    let name = config["default_permissions"].as_str().expect("a profile");
+    assert!(
+        name.starts_with("tamma-"),
+        "expected tamma- profile: {start}"
+    );
+    // A `sandbox` field would replace the profile.
+    assert!(start["params"].get("sandbox").is_none(), "{start}");
+    move |key: &str| config[format!("permissions.{name}.{key}")].clone()
+}
+
+fn assert_read_only_profile(start: &Value, closed_path: &std::path::Path) {
+    let set = profile_of(start);
+    assert_eq!(set("extends"), ":read-only", "{start}");
+    assert!(set("network.enabled").is_null(), "{start}");
+    let real = std::fs::canonicalize(closed_path).unwrap();
+    let real_str = real.to_str().unwrap();
+    let real_str = real_str.strip_prefix(r"\\?\").unwrap_or(real_str);
+    let files = set("filesystem");
+    assert_eq!(
+        files[real_str], "deny",
+        "read-only profile must close {real_str}: {start}"
+    );
+}
+
 #[test]
 fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows_read() {
     for home in [AccountHome::Isolated, AccountHome::System] {
         let f = fixture("codex", json!({"transport": "app_server"}), home.clone());
         let target_file = f.work.join("src.rs");
         std::fs::write(&target_file, "original content\n").unwrap();
+        let env_file = f.work.join(".env");
+        std::fs::write(&env_file, "STANDIN=1\n").unwrap();
         let target_for_agent = target_file.clone();
+        let env_for_agent = env_file.clone();
 
         let launcher = MockLauncher::with(vec![script(move |a| {
             let init = a.expect("initialize");
@@ -364,29 +405,28 @@ fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows
             let cfg_read = a.expect("config/read");
             a.reply(&cfg_read, json!({"config": {}, "layers": []}));
 
-            // thread/start MUST use `sandbox: "read-only"` and `approvalPolicy: "untrusted"`,
-            // never `workspace-write` or `tamma-workspace`.
+            // thread/start MUST use a `tamma-` `:read-only` profile without network carrying
+            // the closed-paths list, and `approvalPolicy: "untrusted"`.
             let start = a.expect("thread/start");
-            assert_eq!(start["params"]["sandbox"], "read-only", "{home:?}: {start}");
+            assert_read_only_profile(&start, &env_for_agent);
             assert_eq!(
                 start["params"]["approvalPolicy"], "untrusted",
                 "{home:?}: {start}"
-            );
-            assert!(
-                start["params"]
-                    .pointer("/config/default_permissions")
-                    .is_none(),
-                "read-only step must not use workspace-write profile: {start}"
             );
             a.reply(&start, json!({"thread": {"id": "th-1"}, "model": "gpt-5"}));
             let mcp_list = a.expect("mcpServerStatus/list");
             assert_eq!(mcp_list["params"]["threadId"], "th-1");
             a.reply(&mcp_list, json!({"data": [], "nextCursor": null}));
 
-            // turn/start MUST also reinforce readOnly sandboxPolicy + untrusted approvalPolicy.
+            // turn/start MUST keep untrusted approvalPolicy and MUST NOT send sandboxPolicy
+            // when the thread already runs under a `tamma-` profile (which extends `:read-only`
+            // with the closed-paths list).
             let turn_start = a.expect("turn/start");
             assert_eq!(turn_start["params"]["approvalPolicy"], "untrusted");
-            assert_eq!(turn_start["params"]["sandboxPolicy"]["type"], "readOnly");
+            assert!(
+                turn_start["params"].get("sandboxPolicy").is_none(),
+                "tamma- profile turn must omit sandboxPolicy on turn/start: {turn_start}"
+            );
             a.reply(&turn_start, json!({"turn": {"id": "tu-1"}}));
 
             // 1) Write attempt (`apply_patch`) must be declined BEFORE mutating the file.
@@ -462,7 +502,8 @@ fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows
 
         let driver = CodexDriver::new()
             .with_launcher(launcher)
-            .with_limits(fast_rpc_limits());
+            .with_limits(fast_rpc_limits())
+            .with_windows(false);
         let mut req = TurnRequest::new("wf-plan", "a1", "gpt-5", "write a plan");
         req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
         req.max_turns = Some(24);
@@ -484,7 +525,8 @@ fn codex_auto_does_not_fall_back_to_exec_when_allowed_tools_is_set() {
     launcher.fail_launch.store(true, Ordering::SeqCst);
     let driver = CodexDriver::new()
         .with_launcher(launcher.clone())
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
 
     let mut req = TurnRequest::new("wf-plan", "a1", "gpt-5", "plan");
     req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
@@ -971,7 +1013,8 @@ fn out_of_allowlist_call_is_held_for_orchestrator_handler_and_honors_allow_or_de
         );
         let driver = CodexDriver::new()
             .with_launcher(launcher)
-            .with_limits(fast_rpc_limits());
+            .with_limits(fast_rpc_limits())
+            .with_windows(false);
         let mut req = TurnRequest::new("wf-orch", "a1", "gpt-5", "plan");
         req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
         driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
@@ -1377,6 +1420,10 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
             env: Default::default(),
         });
 
+    let env_file = f.work.join(".env");
+    std::fs::write(&env_file, "STANDIN=1\n").unwrap();
+    let env_for_agent = env_file.clone();
+
     let launcher = MockLauncher::with(vec![script(move |a| {
         let init = a.expect("initialize");
         a.reply(&init, json!({"userAgent": "tamma_desktop/0.180.0"}));
@@ -1387,7 +1434,7 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
         let start = a.expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
         assert_eq!(start["params"]["approvalsReviewer"], "user");
-        assert_eq!(start["params"]["sandbox"], "read-only");
+        assert_read_only_profile(&start, &env_for_agent);
         let cfg = &start["params"]["config"];
         assert_eq!(cfg["web_search"], "disabled", "{cfg}");
         assert_eq!(cfg["features.multi_agent"], false, "{cfg}");
@@ -1410,7 +1457,10 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
         let ts = a.expect("turn/start");
         assert_eq!(ts["params"]["approvalPolicy"], "untrusted");
         assert_eq!(ts["params"]["approvalsReviewer"], "user");
-        assert_eq!(ts["params"]["sandboxPolicy"]["type"], "readOnly");
+        assert!(
+            ts["params"].get("sandboxPolicy").is_none(),
+            "tamma- profile turn must omit sandboxPolicy on turn/start: {ts}"
+        );
         a.reply(&ts, json!({"turn": {"id": "tu-r"}}));
         a.notify(
             "item/completed",
@@ -1424,7 +1474,8 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
 
     let driver = CodexDriver::new()
         .with_launcher(launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let (_sink, exec) = allow_all_exec();
 
     // Zero-read allowlist fails closed before launching app-server.
@@ -1619,7 +1670,7 @@ fn acp_fs_read_text_file_routes_through_exec_decide_and_blocks_env_secrets() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
+fn codex_read_run_is_not_strictly_read_only_runs_test_command_and_denies_edit() {
     let f = fixture(
         "codex",
         json!({"transport": "app_server"}),
@@ -1634,10 +1685,12 @@ fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
         let start = a.expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
         assert_eq!(start["params"]["approvalsReviewer"], "user");
-        assert_ne!(
-            start["params"].get("sandbox").and_then(Value::as_str),
-            Some("read-only"),
-            "readRun step must NOT enter read-only sandbox: {start}"
+        // A separate sign-in's commands write once they were approved; only a step that may never
+        // run one is without network.
+        assert_eq!(
+            profile_of(&start)("network.enabled"),
+            true,
+            "readRun step must NOT enter the strict read-only profile: {start}"
         );
         a.reply(&start, json!({"thread": {"id": "th-rr"}}));
         let mcp_list = a.expect("mcpServerStatus/list");
@@ -1683,7 +1736,8 @@ fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
 
     let driver = CodexDriver::new()
         .with_launcher(launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let (_sink, exec) = allow_all_exec();
     let mut req = TurnRequest::new("wf-codex-rr", "a1", "gpt-5", "run tests");
     req.allowed_tools = Some(vec![
@@ -1913,7 +1967,8 @@ fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_c
     })]);
     let driver = CodexDriver::new()
         .with_launcher(launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let (_sink, exec) = allow_all_exec();
     let mut req = TurnRequest::new("wf-proj-mcp", "a1", "gpt-5", "plan");
     req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
@@ -1930,7 +1985,8 @@ fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_c
     })]);
     let fail_driver = CodexDriver::new()
         .with_launcher(fail_launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let err = fail_driver
         .run_turn_streaming(&f.ctx, &req, &exec)
         .expect_err("config/read failure must fail closed");
@@ -1992,7 +2048,8 @@ fn codex_verifies_paginated_mcp_server_status_list_before_turn_start_and_fails_c
         })]);
         let driver = CodexDriver::new()
             .with_launcher(launcher)
-            .with_limits(fast_rpc_limits());
+            .with_limits(fast_rpc_limits())
+            .with_windows(false);
         let err = driver
             .run_turn_streaming(&f.ctx, &req, &exec)
             .expect_err("connected MCP server on page 2 must fail closed");
@@ -2024,7 +2081,8 @@ fn codex_verifies_paginated_mcp_server_status_list_before_turn_start_and_fails_c
         })]);
         let driver = CodexDriver::new()
             .with_launcher(launcher)
-            .with_limits(fast_rpc_limits());
+            .with_limits(fast_rpc_limits())
+            .with_windows(false);
         let mut resumed = req.clone();
         resumed.native_thread_id = Some("th-resumed".into());
         let err = driver
@@ -2073,7 +2131,8 @@ fn codex_verifies_paginated_mcp_server_status_list_before_turn_start_and_fails_c
         })]);
         let driver = CodexDriver::new()
             .with_launcher(launcher)
-            .with_limits(fast_rpc_limits());
+            .with_limits(fast_rpc_limits())
+            .with_windows(false);
         let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
         assert_eq!(out.output, "verified");
     }
@@ -2089,7 +2148,8 @@ fn codex_excludes_allowlists_narrower_than_full_read_set() {
     let launcher = MockLauncher::with(Vec::new());
     let driver = CodexDriver::new()
         .with_launcher(launcher)
-        .with_limits(fast_rpc_limits());
+        .with_limits(fast_rpc_limits())
+        .with_windows(false);
     let caps = driver.capabilities(&f.ctx);
     let (_sink, exec) = allow_all_exec();
 
@@ -2887,7 +2947,8 @@ fn codex_permissions_request_approval_encodes_schema_compliant_permissions_and_s
         )));
         let driver = CodexDriver::new()
             .with_launcher(launcher)
-            .with_limits(fast_rpc_limits());
+            .with_limits(fast_rpc_limits())
+            .with_windows(false);
         let req = TurnRequest::new("wf-perm", "a1", "gpt-5", "check");
         let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
         assert_eq!(out.output, "done");

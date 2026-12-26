@@ -101,7 +101,8 @@ else:
         elif method == "mcpServerStatus/list":
             result = {"data": [], "nextCursor": None}
         elif method in ("authenticate", "thread/rollback", "thread/resume", "thread/start"):
-            result = {"thread": {"id": "fixture-session"}}
+            wanted = ((message.get("params") or {}).get("config") or {}).get("default_permissions")
+            result = {"thread": {"id": "fixture-session"}, "activePermissionProfile": {"id": wanted}}
         else:
             emit({"jsonrpc": "2.0", "id": message["id"],
                   "error": {"code": -32000, "message": "fixture request refused"}})

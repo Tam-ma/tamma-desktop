@@ -4647,6 +4647,88 @@ fn stopping_at_a_broken_shell_ends_the_run() {
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
 
+/// A step whose `npm`, `pnpm`, or Yarn 1 install fails when Codex closed an existing `~/.npmrc`
+/// stops with a plain message naming `~/.npmrc` ("may be because") and instructing the person to
+/// install packages in the project folder and continue. Non-Codex / missing-`~/.npmrc` turns,
+/// successful steps, and ordinary npm failures do not trigger this stop.
+#[test]
+fn closed_npmrc_install_failure_stops_step_with_plain_message_and_continues_on_retry() {
+    // 1) Other driver or no `~/.npmrc` (`npmrc_closed = false`): even a blocked 401 install must
+    //    NOT stop on `closed_npmrc`.
+    let f0 = fx();
+    let wf0 = f0.open();
+    f0.agent.on_with_shell_failures_npmrc(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "blocked", "document": "npm install returned 401."}),
+        &[(
+            "npm install",
+            "npm error code E401\nnpm error Unable to authenticate, your authentication token seems to be invalid.",
+        )],
+        false,
+    );
+    let id0 = wf0.devrun_start(&coding_spec(&f0)).unwrap();
+    wf0.devrun_drive(&id0).unwrap();
+    assert_ne!(get(&wf0, &id0)["wait"]["reason_code"], "closed_npmrc");
+
+    // 2) With `npmrc_closed = true`:
+    //    - A SUCCEEDED step with an earlier 401 `npm install` must NOT stop.
+    //    - A non-succeeded step with a 401 `npm install` stops on `closed_npmrc` with "may be
+    //      because", and continues cleanly on retry.
+    let f = fx();
+    let wf = f.open();
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after the red turn once packages are installed
+    f.agent.on_with_shell_failures_npmrc(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
+        &[(
+            "npm install",
+            "npm error code E401\nnpm error Unable to authenticate, your authentication token seems to be invalid.",
+        )],
+        true,
+    );
+    f.agent.on_with_shell_failures_npmrc(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "blocked", "document": "npm install returned 401."}),
+        &[(
+            "npm install",
+            "npm error code E401\nnpm error Unable to authenticate, your authentication token seems to be invalid.",
+        )],
+        true,
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["stage"], coding::RED, "{r}");
+    assert_eq!(r["wait"]["reason_code"], "closed_npmrc", "{r}");
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(question.contains("~/.npmrc"), "{question}");
+    assert!(question.contains("may be because"), "{question}");
+    assert!(question.contains("project folder"), "{question}");
+    assert!(question.contains("npm install"), "{question}");
+    assert!(question.contains("Try again"), "{question}");
+    assert_eq!(wait_options(&r), ["retry", "abort"]);
+    assert!(thread_notes(&f.h).iter().any(|n| n.contains("~/.npmrc")));
+    assert_no_leaks(&f.h, &["Unable to authenticate", "code E401"]);
+
+    // After the person installs packages themselves and retries, the step continues cleanly.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        red_reply(),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    respond(&wf, &id, "retry");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
 /// Verify failed three times while every test Tamma ran passed, lint the only check it reported
 /// failed: lint goes back to green to be fixed, never to debugging (a refusal never starts a
 /// debug run), and the person is asked with what failed (lint at verification), never told

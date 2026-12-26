@@ -3228,7 +3228,12 @@ impl ActiveTurnRegistry {
         Self::finish(&turn, &result);
         // The shell tally rides on the returned value only (finish has already recorded the
         // result): a turn that ran no shell command keeps its result as it was.
-        let shell = turn.lock().shell.clone();
+        let mut shell = turn.lock().shell.clone();
+        if exec.npmrc_closed() {
+            shell.npmrc_closed = true;
+        } else {
+            shell.npmrc_failure = None;
+        }
         if shell.calls > 0 {
             if let Some(o) = result.as_mut().ok().and_then(Value::as_object_mut) {
                 if let Ok(v) = serde_json::to_value(&shell) {
