@@ -855,7 +855,8 @@
               "title": "Known issue: example",
               "body": "An example.",
               "labels": [
-                "known-issue"
+                "known-issue",
+                "tamma:p3"
               ],
               "doc_location_hint": "project_conventions",
               "code_comment": {
@@ -1650,7 +1651,8 @@
               "title": "Known issue: example",
               "body": "An example.",
               "labels": [
-                "known-issue"
+                "known-issue",
+                "tamma:p3"
               ],
               "doc_location_hint": "project_conventions",
               "code_comment": {
@@ -2398,7 +2400,8 @@
               "title": "Known issue: example",
               "body": "An example.",
               "labels": [
-                "known-issue"
+                "known-issue",
+                "tamma:p3"
               ],
               "doc_location_hint": "project_conventions",
               "code_comment": {
