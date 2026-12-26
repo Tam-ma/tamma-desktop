@@ -65,6 +65,8 @@ struct InboxFlowTests {
         #expect(decline.payload.contains("\"verdict\":\"reject\""))
         let change = try inbox.respond("d-cmd", verdict: .revise, feedback: "Keep the original test script")
         #expect(change.payload.contains("\"verdict\":\"revise\""))
+        #expect(LiveActivityProjector.lockScreenActions(for: deps) == [.open])
+        #expect(LiveActivityProjector.lockScreenActions(for: cmd) == [.open])
     }
 }
 
