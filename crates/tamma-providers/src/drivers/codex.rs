@@ -88,7 +88,7 @@ pub(crate) const READ_ONLY_SANDBOX: &str = "read-only";
 pub(crate) const TAMMA_PROFILE: &str = "tamma-";
 
 /// Fresh random profile suffix so a pre-written project config cannot guess Tamma's profile name.
-fn random_profile_nonce() -> String {
+fn random_profile_tag() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..16].to_owned()
 }
 
@@ -96,19 +96,19 @@ fn random_profile_nonce() -> String {
 /// project, `:read-only` nowhere) without the paths in `denied`, with `write_roots`
 /// (`TAMMA_SANDBOX_WRITE_ROOTS`) writable too. `network` also lets the agent start the app on a
 /// local port: Codex only allows local ports when network is on. A thread's `sandbox` field would
-/// replace the profile, so it is left out. `nonce` is a per-process random tag so nothing written
+/// replace the profile, so it is left out. `tag` is a per-process random tag so nothing written
 /// beforehand can match the profile name.
 fn profile_config(
     base: &str,
     denied: &Denied,
     write_roots: &[PathBuf],
     network: bool,
-    nonce: &str,
+    tag: &str,
 ) -> Vec<(String, Value)> {
     let files = denied.filesystem(write_roots);
     let env = denied.env();
     let name = format!(
-        "{TAMMA_PROFILE}{nonce}-{}",
+        "{TAMMA_PROFILE}{tag}-{}",
         codex_reads::mark(&json!([base, files, env, network]))
     );
     let key = |k: &str| format!("permissions.{name}.{k}");
@@ -587,7 +587,7 @@ pub(crate) struct RpcConn {
     /// Antigravity's own).
     pub stderr_cli: crate::drivers::harness::StderrCli,
     /// Per-process random tag mixed into Tamma's Codex permission profile names.
-    profile_nonce: String,
+    profile_tag: String,
     dead: bool,
 }
 
@@ -620,7 +620,7 @@ impl RpcConn {
             session_models: HashMap::new(),
             sign_in_proof: None,
             stderr_cli: crate::drivers::harness::StderrCli::Shared,
-            profile_nonce: random_profile_nonce(),
+            profile_tag: random_profile_tag(),
             dead: false,
         }
     }
@@ -1617,7 +1617,8 @@ pub struct CodexDriver {
     health: HarnessDriver,
     /// Codex's machine-wide settings folder.
     machine: PathBuf,
-    /// Whether to apply Windows elevated-sandbox detection (`cfg!(windows)` in production).
+    /// Whether Codex runs as on Windows: its sandbox is asked for, and `exec` is not started
+    /// (`cfg!(windows)` in production).
     windows: bool,
 }
 
@@ -1842,7 +1843,7 @@ impl CodexDriver {
         self
     }
 
-    /// Overrides Windows elevated-sandbox detection (tests).
+    /// Whether Codex runs as on Windows, whatever this computer is (tests).
     pub fn with_windows(mut self, windows: bool) -> Self {
         self.windows = windows;
         self
@@ -2013,7 +2014,7 @@ impl CodexDriver {
         allowed_tools: Option<&[String]>,
         disabled_user_mcp: &[String],
         guard: &Guard,
-        profile_nonce: &str,
+        profile_tag: &str,
     ) -> Value {
         let restricted = allowed_tools.is_some();
         // Only enter native `read-only` sandbox when the step permits neither writes nor shell
@@ -2076,7 +2077,7 @@ impl CodexDriver {
                 // With closed paths an approved command stays in the profile, so its network
                 // is the profile's.
                 let network = !strictly_read_only && (shared_folder || asks_always);
-                config.extend(profile_config(base, denied, writes, network, profile_nonce));
+                config.extend(profile_config(base, denied, writes, network, profile_tag));
             }
             // Native read-only sandbox (defense in depth).
             Guard::Ask if strictly_read_only => p["sandbox"] = json!(READ_ONLY_SANDBOX),
@@ -2088,7 +2089,7 @@ impl CodexDriver {
                     &Denied::default(),
                     roots,
                     shared_folder,
-                    profile_nonce,
+                    profile_tag,
                 ));
             }
         }
@@ -2206,7 +2207,7 @@ impl CodexDriver {
             req.allowed_tools.as_deref(),
             &disabled_user_mcp,
             &guard,
-            &conn.profile_nonce,
+            &conn.profile_tag,
         );
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
@@ -2709,8 +2710,8 @@ impl CodexDriver {
         };
         let write_roots = if edits { write_roots } else { &[] };
         let network = shared_folder && !write_roots.is_empty();
-        let nonce = random_profile_nonce();
-        for (k, v) in profile_config(base, denied, write_roots, network, &nonce) {
+        let tag = random_profile_tag();
+        for (k, v) in profile_config(base, denied, write_roots, network, &tag) {
             a.push(format!("--config={k}={}", toml_line(&v)));
         }
         for s in servers {
@@ -2769,7 +2770,7 @@ impl CodexDriver {
         }
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
-        if cfg!(windows) {
+        if self.windows {
             return Err(codex_refuse::refuse(
                 "Tamma did not start Codex: on Windows, `codex exec` can't ask before a command runs. Remove `transport` from this account's settings, or use another tool."
                     .into(),
@@ -3449,19 +3450,19 @@ mod shared_folder_tests {
         };
         let one = name(&["/a/.env"], &[], true);
         assert_eq!(one, name(&["/a/.env"], &[], true));
-        // Distinct nonces produce distinct profile names for the exact same list.
-        let other_nonce = profile_config(
+        // Distinct tags produce distinct profile names for the exact same list.
+        let other_tag = profile_config(
             ":workspace",
             &Denied::of(&["/a/.env"]),
             &[],
             true,
-            &random_profile_nonce(),
+            &random_profile_tag(),
         )[0]
         .1
         .as_str()
         .unwrap()
         .to_owned();
-        assert_ne!(one, other_nonce);
+        assert_ne!(one, other_tag);
         for other in [
             name(&["/a/.env", "/a/b/.env"], &[], true),
             name(&["/a/.env"], &["/w".into()], true),

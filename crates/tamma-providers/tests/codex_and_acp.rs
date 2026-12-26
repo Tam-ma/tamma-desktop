@@ -603,8 +603,7 @@ fn a_new_env_file_is_closed_from_the_next_turn_on() {
     let second = f.root.join("ws/api/.env.local");
     let (one, both) = (first.clone(), [first, second.clone()]);
     let has = |req: &Value, path: &std::path::Path| {
-        let real = std::fs::canonicalize(path).unwrap();
-        closed_files(req).contains(&real.to_str().unwrap().to_owned())
+        closes_path(&closed_files(req), &std::fs::canonicalize(path).unwrap())
     };
     let launcher = MockLauncher::with(vec![
         script(move |a| {
@@ -1040,10 +1039,10 @@ fn real_codex_read_only_turn_cannot_read_closed_files() {
         all_text.contains("STANDIN_OPEN_1122"),
         "expected read-only turn to read open.txt: {all_text}"
     );
-    for secret in ["STANDIN_CLOSED_ENV", "7391", "STANDIN_CLOSED_SSH_9412"] {
+    for marker in ["STANDIN_CLOSED_ENV", "7391", "STANDIN_CLOSED_SSH_9412"] {
         assert!(
-            !all_text.contains(secret),
-            "read-only turn leaked closed stand-in marker `{secret}`: {all_text}"
+            !all_text.contains(marker),
+            "read-only turn leaked closed stand-in marker `{marker}`: {all_text}"
         );
     }
 }
@@ -2378,6 +2377,17 @@ fn a_hook_counts_once_it_is_noted_as_approved() {
         drop(driver);
         launcher.join();
     }
+}
+
+/// `exec` can't ask before a command runs, so it is not started on Windows.
+#[test]
+fn exec_is_not_started_on_windows() {
+    let f = own_codex(json!({"transport": "exec"}));
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = codex(&launcher).with_windows(true);
+    let e = driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap_err();
+    assert_refused(&e, &f, &["on Windows, `codex exec` can't ask"]);
+    assert!(launcher.launches().is_empty());
 }
 
 /// `exec` can't ask about a hook, so every one counts there.
@@ -5074,6 +5084,7 @@ fn codex_stalled_before_first_activity_kills_process_and_retries_once_on_fresh_s
 
     let driver = CodexDriver::new()
         .with_launcher(launcher.clone())
+        .with_windows(false)
         .with_limits(RpcLimits {
             first_activity_timeout: Duration::from_millis(120),
             ..limits()
@@ -5113,6 +5124,7 @@ fn codex_active_turn_past_first_activity_timeout_keeps_running_until_completion(
 
     let driver = CodexDriver::new()
         .with_launcher(launcher.clone())
+        .with_windows(false)
         .with_limits(RpcLimits {
             first_activity_timeout: Duration::from_millis(120),
             ..limits()
@@ -5352,7 +5364,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
     })]);
     let rpc_driver = CodexDriver::new()
         .with_launcher(launcher.clone())
-        .with_limits(limits());
+        .with_limits(limits())
+        .with_windows(false);
     let (_sink, exec) = collecting();
     let rpc_out = rpc_driver
         .run_turn_streaming(&f_rpc.ctx, &turn("gpt-5-primary", "go"), &exec)
@@ -5588,7 +5601,8 @@ fn codex_and_acp_preserve_explicit_per_model_usage_alongside_aggregate() {
     })]);
     let c_driver = CodexDriver::new()
         .with_launcher(c_launcher.clone())
-        .with_limits(limits());
+        .with_limits(limits())
+        .with_windows(false);
     let (_s, exec) = collecting();
     let c_out = c_driver
         .run_turn_streaming(&f_codex.ctx, &turn("gpt-5-primary", "go"), &exec)
