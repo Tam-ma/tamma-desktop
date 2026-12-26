@@ -600,7 +600,8 @@
         "for_each",
         "calls_and_fill",
         "seats",
-        "stage_prompts"
+        "stage_prompts",
+        "settle_choices"
       ],
       "steps": [
         {
@@ -856,7 +857,7 @@
               "labels": [
                 "known-issue"
               ],
-              "doc_location_hint": "none",
+              "doc_location_hint": "project_conventions",
               "code_comment": {
                 "prefix": "KNOWN ISSUE",
                 "sites": []
@@ -1108,7 +1109,8 @@
         "for_each",
         "calls_and_fill",
         "seats",
-        "stage_prompts"
+        "stage_prompts",
+        "settle_choices"
       ],
       "steps": [
         {
@@ -1223,7 +1225,8 @@
       "capabilities": [
         "file_issue",
         "optional_max_turns",
-        "reads_stages"
+        "reads_stages",
+        "settle_choices"
       ],
       "steps": [
         {
@@ -1649,7 +1652,7 @@
               "labels": [
                 "known-issue"
               ],
-              "doc_location_hint": "none",
+              "doc_location_hint": "project_conventions",
               "code_comment": {
                 "prefix": "KNOWN ISSUE",
                 "sites": []
@@ -1846,7 +1849,8 @@
       "capabilities": [
         "file_issue",
         "optional_max_turns",
-        "reads_stages"
+        "reads_stages",
+        "settle_choices"
       ],
       "steps": [
         {
@@ -2396,7 +2400,7 @@
               "labels": [
                 "known-issue"
               ],
-              "doc_location_hint": "none",
+              "doc_location_hint": "project_conventions",
               "code_comment": {
                 "prefix": "KNOWN ISSUE",
                 "sites": []
@@ -2609,6 +2613,29 @@
           "choices": [
             "approve",
             "skip"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "review_settle_person",
+          "choices": [
+            "accept",
+            "revise",
+            "escalate"
+          ]
+        },
+        {
+          "stages": [
+            "settle_orchestrator"
+          ],
+          "kind": "escalation",
+          "reason_code": "review_settle_person",
+          "choices": [
+            "accept",
+            "escalate"
           ]
         }
       ]

@@ -8843,8 +8843,7 @@ impl Workflows {
             }
             let from_start = row.phase == phase::START;
             let was_waiting = row.phase == phase::HUMAN;
-            let answered_automatically =
-                row.phase == phase::RESPOND && answered_by_orchestrator(&row);
+            let answered_automatically = answered_by_orchestrator(&row);
             let kind = kind_of(&row);
             if row.status != status::ACTIVE {
                 if row.status != status::CANCELLED || advance.decision.is_terminal() || row.engine == "local" {

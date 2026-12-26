@@ -134,7 +134,7 @@ pub(super) fn asks_about_review(wait: &crate::requirements::ReqWait) -> bool {
         || wait
             .options
             .iter()
-            .any(|o| [CHOICE_KNOWN_ISSUE, CHOICE_TECH_DEBT].contains(&o.id.as_str()))
+            .any(|o| [CHOICE_KNOWN_ISSUE, CHOICE_TECH_DEBT, CHOICE_ACCEPT].contains(&o.id.as_str()))
 }
 
 /// Whether a wait is the decision on red tests edited without a reason.

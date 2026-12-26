@@ -4945,6 +4945,15 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             Some(w) => w.requirements_handoff(workflow)?,
             None => None,
         };
+        let workflow_id = handoff
+            .as_ref()
+            .map_or_else(|| playbook.to_owned(), |h| h.next_workflow_id.clone());
+        if let Some(why) = not_startable_here(&workflow_id) {
+            return Err(workflow_error_with_message(
+                tamma_brain_client::error::WORKFLOW_NOT_AVAILABLE,
+                why,
+            ));
+        }
         // A bug whose cause is unknown: the debug hunt runs here as a debug run (its steps and
         // trusted values on this computer, its decisions on Tamma AI), not as a generic cycle.
         if let (Some(w), Some(h)) = (&workflows, &handoff) {
@@ -4967,9 +4976,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             tamma_brain_client::scrub::split_request(request)
         };
         let params = tamma_brain_client::RunStartParams {
-            workflow_id: handoff
-                .as_ref()
-                .map_or_else(|| playbook.to_owned(), |h| h.next_workflow_id.clone()),
+            workflow_id,
             issue: tamma_brain_client::service::IssueParams {
                 title,
                 summary: (!summary.is_empty()).then_some(summary),

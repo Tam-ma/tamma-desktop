@@ -608,9 +608,6 @@ mod tests {
         }
     }
 
-    /// An `n/a` Tamma did not accept goes to the cell as `n/a` with no evidence (an evidence gap
-    /// there, a refusal), never as `failed`; a build Tamma ran that failed still goes as
-    /// `failed`, and Tamma's measured `tests_passed` goes as it is.
     #[test]
     fn a_refused_automatic_answer_is_the_persons_and_a_lost_one_is_not() {
         let kept = tamma_workflows::devruns::ANSWER_IS_THE_PERSONS;
@@ -630,6 +627,9 @@ mod tests {
         }
     }
 
+    /// An `n/a` Tamma did not accept goes to the cell as `n/a` with no evidence (an evidence gap
+    /// there, a refusal), never as `failed`; a build Tamma ran that failed still goes as
+    /// `failed`, and Tamma's measured `tests_passed` goes as it is.
     #[test]
     fn a_refused_na_goes_as_an_evidence_gap_and_a_real_failure_as_failed() {
         // Hex digits only: a digest reference is `sha256:<64 hex>`.

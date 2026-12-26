@@ -15706,6 +15706,113 @@ fn on_tamma_ai_the_person_decides_when_debugging_found_no_root_cause() {
     }
 }
 
+/// On Tamma AI a `review_settle_person` question (`accept`, `revise`, `escalate`) forwards the
+/// person's `revise` note into the next coding prompt without sending the note to the server,
+/// and its chat notice does not describe it as a bug question.
+#[test]
+fn on_tamma_ai_review_settle_person_revise_note_reaches_coding_and_never_the_server() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::requirements::ReqWait;
+
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let settle_wait: ReqWait = serde_json::from_value(json!({
+        "wait_id": "wait-settle-1",
+        "stage_id": "settle_orchestrator",
+        "kind": "escalation",
+        "reason_code": "review_settle_person",
+        "question": "Accept the test change, have it revised once more, or escalate?",
+        "options": [
+            {"id": coding::CHOICE_ACCEPT, "label": "Accept"},
+            {"id": coding::CHOICE_REVISE, "label": "Revise"},
+            {"id": debug::CHOICE_ESCALATE, "label": "Escalate"}
+        ]
+    }))
+    .unwrap();
+    *brains[1].inject.lock().unwrap() = Some(Inject::Then(
+        Box::new(Inject::Decide(Box::new(DevDecision::Await(settle_wait)))),
+        Box::new(Inject::Decide(Box::new(DevDecision::Complete {
+            body: json!({}),
+        }))),
+    ));
+    brains[1]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(DevDecision::Execute {
+            stage_id: coding::GREEN.into(),
+            step_seq: 2,
+            brief: "Revise the change.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        });
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    f.runner.push(0, PASS4);
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "review_settle_person", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    for (_, body) in ask_wakes(&f) {
+        let s = body.to_string();
+        assert!(
+            !s.contains("about this bug"),
+            "coding settle notice mentioned a bug: {s}"
+        );
+    }
+
+    let note = "Keep the original assertion and adjust the fixture instead.";
+    wf.devruns_respond(
+        json!({
+            "run_id": id,
+            "wait_id": "wait-settle-1",
+            "choice": coding::CHOICE_REVISE,
+            "note": note,
+        }),
+        "local:test",
+    )
+    .unwrap();
+    let _ = wf.devrun_drive(&id);
+
+    let green = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == coding::GREEN)
+        .expect("green step must run after revise");
+    assert!(
+        green.prompt.contains(note),
+        "person's revise note did not reach the next coding prompt:\n{}",
+        green.prompt
+    );
+    assert_not_sent(&sent, &["adjust the fixture"]);
+    let answered: Value = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .rfind(|v| v["choice"].is_string())
+        .expect("respond call recorded");
+    assert_eq!(
+        answered,
+        json!({"choice": "revise", "answer": null, "answered_by": "person"})
+    );
+}
+
 /// A coding run whose three attempts failed and whose debug run got stuck too: the work, the
 /// coding run and the debug run.
 fn coding_waits_on_a_stuck_debug_run(f: &Fx, wf: &Workflows) -> (String, String, String) {
