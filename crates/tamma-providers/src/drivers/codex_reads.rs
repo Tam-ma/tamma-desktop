@@ -1538,6 +1538,8 @@ mod tests {
                     glob_body(&alt, out);
                     out.push(')');
                 }
+                // On Windows the two separators are one in a pattern and in a path.
+                '/' | '\\' if cfg!(windows) => out.push_str("[/\\\\]"),
                 c => out.push_str(&regex::escape(&c.to_string())),
             }
         }
