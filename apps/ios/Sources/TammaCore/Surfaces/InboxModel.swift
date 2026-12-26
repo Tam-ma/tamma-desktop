@@ -10,9 +10,11 @@ public final class InboxModel {
         case alreadyDecided
         /// Always-escalate floors require an explicit acknowledgement before any verdict.
         case floorNotAcknowledged
+        /// Package installs and changed commands are approved in Tamma Desktop on the computer.
+        case computerOnlyApproval
     }
 
-    public enum SkipReason: String, Sendable, Equatable { case alwaysEscalate, multiDecider, notPending }
+    public enum SkipReason: String, Sendable, Equatable { case alwaysEscalate, computerOnly, multiDecider, notPending }
 
     public struct BulkResult: Sendable, Equatable {
         public var approved: [String]
@@ -70,6 +72,7 @@ public final class InboxModel {
         }
         guard d.isPending else { throw InboxError.alreadyDecided }
         if d.alwaysEscalate && !acknowledgedFloors.contains(id) { throw InboxError.floorNotAcknowledged }
+        if d.computerOnlyKind != nil && verdict == .approve { throw InboxError.computerOnlyApproval }
         guard outbox.routeStatus.isLive else {
             throw SaqrError(code: "REMOTE.LIVE_REQUIRED", message: "Connect to the desktop to submit a decision.")
         }
@@ -91,6 +94,7 @@ public final class InboxModel {
         for id in ids {
             guard let d = decision(id), d.isPending else { result.skipped[id] = .notPending; continue }
             if d.alwaysEscalate { result.skipped[id] = .alwaysEscalate; continue }
+            if d.computerOnlyKind != nil { result.skipped[id] = .computerOnly; continue }
             if d.isMultiDecider { result.skipped[id] = .multiDecider; continue }
             if (try? respond(id, verdict: .approve)) != nil { result.approved.append(id) } else { result.skipped[id] = .notPending }
         }

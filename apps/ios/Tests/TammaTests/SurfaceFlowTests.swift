@@ -48,6 +48,24 @@ struct InboxFlowTests {
         inbox.apply(remote: decision("d1", revision: 3))
         #expect(inbox.decision("d1")?.revision == 5)
     }
+
+    @Test func computerOnlyApprovalsBlockApproveAndAllowDeclineOrChange() throws {
+        var deps = decision("d-deps")
+        deps.computerOnlyKind = .packageInstall
+        var cmd = decision("d-cmd")
+        cmd.computerOnlyKind = .changedCommand
+        let outbox = makeOutbox()
+        let inbox = InboxModel(outbox: outbox, decisions: [deps, cmd])
+        #expect(throws: InboxModel.InboxError.computerOnlyApproval) { try inbox.respond("d-deps", verdict: .approve) }
+        #expect(throws: InboxModel.InboxError.computerOnlyApproval) { try inbox.respond("d-cmd", verdict: .approve) }
+        let bulk = inbox.bulkApprove(["d-deps", "d-cmd"])
+        #expect(bulk.approved.isEmpty)
+        #expect(bulk.skipped == ["d-deps": .computerOnly, "d-cmd": .computerOnly])
+        let decline = try inbox.respond("d-deps", verdict: .reject)
+        #expect(decline.payload.contains("\"verdict\":\"reject\""))
+        let change = try inbox.respond("d-cmd", verdict: .revise, feedback: "Keep the original test script")
+        #expect(change.payload.contains("\"verdict\":\"revise\""))
+    }
 }
 
 @MainActor

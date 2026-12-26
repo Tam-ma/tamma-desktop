@@ -2,6 +2,7 @@ package app.tamma.companion.domain.transport
 
 import app.tamma.companion.domain.surfaces.CheckStatus
 import app.tamma.companion.domain.surfaces.CiCheck
+import app.tamma.companion.domain.surfaces.ComputerOnlyApproval
 import app.tamma.companion.domain.surfaces.CostProvenance
 import app.tamma.companion.domain.surfaces.DecisionCard
 import app.tamma.companion.domain.surfaces.DecisionResponse
@@ -208,6 +209,13 @@ public object DaemonProjections {
                 DecisionSource.TaskView
             }
             val alwaysEscalate = if (severity == "always_escalate") actionKey.ifBlank { "always_escalate" } else null
+            val subjectKind = subjectObj?.str("kind")
+            val computerOnlyKind = when {
+                subjectKind == "deps_install" -> ComputerOnlyApproval.PackageInstall
+                subjectKind == "not_done" && subjectObj.bool("needs_confirmation") == true ->
+                    ComputerOnlyApproval.ChangedCommand
+                else -> null
+            }
             val dial = subjectObj?.int("dial") ?: t.int("dial_at_escalation") ?: 0
             val resolution = if (state != "pending") {
                 Resolution(by = t.str("resolved_by") ?: "workstation", atMs = updatedAtMs)
@@ -224,6 +232,7 @@ public object DaemonProjections {
                 createdAtMs = createdAtMs,
                 dialAtEscalation = dial,
                 alwaysEscalateClass = alwaysEscalate,
+                computerOnlyKind = computerOnlyKind,
                 options = options,
                 agreement = null,
                 resolution = resolution,

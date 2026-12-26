@@ -135,10 +135,13 @@ pub fn install_card_copy(deps: &DepsRecord) -> (String, String, String) {
     (title, summary, reason)
 }
 
-/// Ensures an agent, Tamma itself, or a schedule never answers a dependency install approval card.
+/// Ensures an agent, Tamma itself, or a schedule never answers a dependency install approval card,
+/// and that approvals (`accept`) come from Tamma Desktop on the computer rather than a paired phone.
+/// A paired phone can still decline (`reject`) or ask for a change (`request_revision`).
 pub(crate) fn check_human_answer(
     conn: &rusqlite::Connection,
     bookmark_id: &str,
+    response: crate::tasks::TaskResponse,
     principal: &str,
 ) -> Result<()> {
     let Some(bm) = get_bookmark(conn, bookmark_id)? else {
@@ -152,6 +155,15 @@ pub(crate) fn check_human_answer(
             tamma_core::ErrorCode::InvalidRequest,
             "DEPS.HUMAN_REQUIRED",
             "Only a person can approve or decline dependency installs.",
+        ));
+    }
+    if response == crate::tasks::TaskResponse::Accept
+        && crate::done_gates::is_paired_device_principal(principal)
+    {
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            crate::done_gates::APPROVAL_COMPUTER_ONLY,
+            "Approve package installs in Tamma Desktop on the computer where this run is running. From your phone you can decline, stop the run, or ask for a change.",
         ));
     }
     Ok(())

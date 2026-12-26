@@ -1678,6 +1678,16 @@ pub(crate) fn by_person(principal: &str) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
+/// Error code returned when a paired phone tries to approve a computer-only card
+/// (package install or changed command).
+pub(crate) const APPROVAL_COMPUTER_ONLY: &str = "APPROVAL.COMPUTER_ONLY";
+
+/// True when `principal` identifies a paired remote device (phone or remote companion)
+/// rather than a local Tamma Desktop session on this computer.
+pub(crate) fn is_paired_device_principal(principal: &str) -> bool {
+    principal.trim().starts_with("device:")
+}
+
 /// Strict fail-closed allowlist of human principal forms permitted to confirm or override a
 /// not-done run ("Accept as is", "Confirm completion", "Confirm and re-check").
 pub(crate) fn is_person_override_principal(principal: &str) -> bool {
@@ -1779,7 +1789,9 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
                 out.manual.push((id.to_owned(), by.clone(), at.clone()));
             }
         }
-        if response["confirm_commands"] == true || confirms_commands(note) {
+        if !is_paired_device_principal(&by)
+            && (response["confirm_commands"] == true || confirms_commands(note))
+        {
             let revision = request["revision"].as_str().unwrap_or_default().to_owned();
             for digest in request["needs_confirmation"]
                 .as_array()
@@ -3296,6 +3308,7 @@ pub(crate) fn resume(
     // Evidence explicitly supplied by the person is valid for the existing revision.
     // Keep it and run verification on that revision before considering a code change.
     let confirms = needs_command_confirmation(request)
+        && !is_paired_device_principal(principal)
         && (response["confirm_commands"] == true || feedback.is_some_and(confirms_commands));
     let manual = gates == [DoneGate::Acceptance]
         && feedback.is_some_and(|note| {

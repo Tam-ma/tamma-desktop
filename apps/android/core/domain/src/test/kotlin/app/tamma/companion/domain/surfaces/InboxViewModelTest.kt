@@ -109,4 +109,30 @@ class InboxViewModelTest {
         assertEquals(listOf("dec-routine-2"), vm.view().map { it.card.id }, "resolved cards without local state leave the inbox")
         assertEquals(1, vm.pendingCount)
     }
+
+    @Test
+    fun `computer-only approvals block approve on phone and allow decline`() {
+        val deps = DecisionCard(
+            "dec-deps", DecisionSource.TaskView, "Install dependencies", "deps", "build scripts",
+            1, 1_000, 85, computerOnlyKind = ComputerOnlyApproval.PackageInstall,
+        )
+        val cmd = DecisionCard(
+            "dec-cmd", DecisionSource.TaskView, "Confirm changed command", "not_done", "changed script",
+            2, 1_500, 85, computerOnlyKind = ComputerOnlyApproval.ChangedCommand,
+        )
+        val g = FakeGateway()
+        val vm = InboxViewModel(g, listOf(deps, cmd))
+        val views = vm.view()
+        assertTrue("Package install" in views.first { it.card.id == "dec-deps" }.chips)
+        assertTrue("Changed command" in views.first { it.card.id == "dec-cmd" }.chips)
+        assertTrue(views.none { it.bulkSelectable })
+        assertEquals(RespondResult.ComputerOnly(ComputerOnlyApproval.PackageInstall), vm.respond("dec-deps", DecisionResponse.Approve))
+        assertEquals(RespondResult.ComputerOnly(ComputerOnlyApproval.ChangedCommand), vm.respond("dec-cmd", DecisionResponse.Approve))
+        assertTrue(g.sent.isEmpty(), "approve must never be sent from phone for computer-only cards")
+        val bulk = vm.bulkApprove(listOf("dec-deps", "dec-cmd"))
+        assertEquals("approve on the computer", bulk.skipped["dec-deps"])
+        assertEquals("approve on the computer", bulk.skipped["dec-cmd"])
+        assertIs<RespondResult.Receipt>(vm.respond("dec-deps", DecisionResponse.Reject(null)))
+        assertIs<RespondResult.Receipt>(vm.respond("dec-cmd", DecisionResponse.Reject(null)))
+    }
 }

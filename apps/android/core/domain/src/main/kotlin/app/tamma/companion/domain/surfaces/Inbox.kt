@@ -39,6 +39,11 @@ public data class Agreement(val required: Int, val agreedBy: List<String>) {
 
 public data class Resolution(val by: String, val atMs: Long)
 
+public enum class ComputerOnlyApproval(public val label: String) {
+    PackageInstall("Package install"),
+    ChangedCommand("Changed command"),
+}
+
 public data class DecisionCard(
     val id: String,
     val source: DecisionSource,
@@ -50,6 +55,8 @@ public data class DecisionCard(
     val dialAtEscalation: Int,
     /** Non-null for Always-Escalate floor actions (e.g. "deploy", "secret.read"). */
     val alwaysEscalateClass: String? = null,
+    /** Non-null when approval must happen in Tamma Desktop on the computer. */
+    val computerOnlyKind: ComputerOnlyApproval? = null,
     val options: List<VoteOption> = emptyList(),
     val agreement: Agreement? = null,
     val resolution: Resolution? = null,
@@ -92,6 +99,7 @@ public data class DecisionCardView(
 
 public sealed interface RespondResult {
     public data class AckRequired(val actionClass: String) : RespondResult
+    public data class ComputerOnly(val kind: ComputerOnlyApproval) : RespondResult
     public data object NotPending : RespondResult
     public data object InvalidOption : RespondResult
     public data class Queued(val commandId: String) : RespondResult
@@ -182,6 +190,7 @@ public class InboxViewModel(
             else -> null
         }
         val chips = buildList {
+            d.computerOnlyKind?.let { add(it.label) }
             d.agreement?.let { add(it.progressLabel) }
             add("rev ${d.revision}")
             add("dial ${d.dialAtEscalation}")
@@ -192,7 +201,7 @@ public class InboxViewModel(
             notice = notice,
             noticeIsAlert = status == CardStatus.ResolvedElsewhere || status == CardStatus.Failed,
             acknowledged = !ackNeeded,
-            bulkSelectable = d.alwaysEscalateClass == null && !d.isVote && actionable,
+            bulkSelectable = d.alwaysEscalateClass == null && d.computerOnlyKind == null && !d.isVote && actionable,
             blockReason = blockReason,
             chips = chips,
         )
@@ -205,6 +214,8 @@ public class InboxViewModel(
         if (status != null && status != CardStatus.Pending) return RespondResult.NotPending
         val escalateClass = d.alwaysEscalateClass
         if (escalateClass != null && d.id !in acknowledgedIds) return RespondResult.AckRequired(escalateClass)
+        val computerOnly = d.computerOnlyKind
+        if (computerOnly != null && response is DecisionResponse.Approve) return RespondResult.ComputerOnly(computerOnly)
         if (response is DecisionResponse.Vote && d.options.none { it.id == response.optionId }) return RespondResult.InvalidOption
         if (response !is DecisionResponse.Vote && d.isVote) return RespondResult.InvalidOption
 
@@ -267,6 +278,7 @@ public class InboxViewModel(
             val d = cards.firstOrNull { it.id == id }
             when {
                 d?.alwaysEscalateClass != null -> skipped[id] = "always-escalate — decide individually"
+                d?.computerOnlyKind != null -> skipped[id] = "approve on the computer"
                 d != null && d.isVote -> skipped[id] = "a Lawh vote needs an explicit choice"
                 else -> results[id] = respond(id, DecisionResponse.Approve)
             }

@@ -27,6 +27,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -467,7 +468,44 @@ fun DecisionActions(vm: CompanionViewModel, view: DecisionCardView) {
         }
         val enabled = view.blockReason == null
         view.blockReason?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        if (view.card.isVote) {
+        val computerOnly = view.card.computerOnlyKind
+        if (computerOnly != null) {
+            var changeNote by rememberSaveable(view.card.id) { mutableStateOf("") }
+            Text(
+                stringResource(R.string.action_approve_on_computer),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedTextField(
+                value = changeNote,
+                onValueChange = { changeNote = it },
+                label = { Text(stringResource(R.string.action_change_note_hint)) },
+                enabled = enabled,
+                singleLine = false,
+                maxLines = 3,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FilledTonalButton(
+                    onClick = {
+                        vm.requestChanges(view.card.id, changeNote)
+                        changeNote = ""
+                    },
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(stringResource(R.string.action_ask_for_change))
+                }
+                OutlinedButton(
+                    onClick = { vm.respond(view.card.id, DecisionResponse.Reject(null)) },
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(TammaIcons.Close, contentDescription = null)
+                    Text(stringResource(R.string.action_decline_or_stop), Modifier.padding(start = 8.dp))
+                }
+            }
+        } else if (view.card.isVote) {
             view.card.options.forEach { option ->
                 OutlinedButton(onClick = { vm.respond(view.card.id, DecisionResponse.Vote(option.id)) }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
                     Text(option.label)

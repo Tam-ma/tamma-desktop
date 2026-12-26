@@ -23,8 +23,15 @@ extension CompanionConnection {
                             projectId: project, revision: revision, alwaysEscalate: row["severity"] as? String == "always_escalate",
                             createdAt: Date().addingTimeInterval(-((row["age_ms"] as? Double ?? 0) / 1000)))
                         decision.workflowId = row["workflow_id"] as? String
-                        if let subject = row["subject"] as? Row, subject["kind"] as? String == "diff" {
-                            decision.diffRevision = subject["revision"] as? String
+                        if let subject = row["subject"] as? Row {
+                            let subjectKind = subject["kind"] as? String
+                            if subjectKind == "diff" {
+                                decision.diffRevision = subject["revision"] as? String
+                            } else if subjectKind == "deps_install" {
+                                decision.computerOnlyKind = .packageInstall
+                            } else if subjectKind == "not_done" && (subject["needs_confirmation"] as? Bool) == true {
+                                decision.computerOnlyKind = .changedCommand
+                            }
                         }
                         if row["state"] as? String != "pending" { settled.append(decision); return nil }
                         return decision
