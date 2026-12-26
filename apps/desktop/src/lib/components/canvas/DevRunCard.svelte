@@ -7,6 +7,8 @@
   tammad only.
 -->
 <script lang="ts">
+  import GitPrograms from "../settings/GitPrograms.svelte";
+  import { GIT_PROGRAMS_CODE } from "../../settings/git-programs.svelte";
   import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import { en, type MessageKey } from "../../i18n/catalog.en";
@@ -57,6 +59,7 @@
   /** The step's prompt fits no available model's context window: no wait makes it fit. */
   const tooBig = $derived(active && run.lastErrorCode === "context_too_small");
   /** No account can run the step and none waits on a reset: the detail says why for each. */
+  const gitPrograms = $derived(active && run.lastErrorCode === GIT_PROGRAMS_CODE);
   const noAccount = $derived(active && run.lastErrorCode === "provider_turn.no_ready_provider");
   /** The last turn's outcome is unknown and it may have changed the workspace, only a weaker
    * model was left, the prompt fits no window, or no account can run it: Tamma holds the step until the person runs it
@@ -222,6 +225,10 @@
       {#if (tooBig || noAccount) && run.lastError}<p class="mt-1 text-2xs text-faint break-words whitespace-pre-line" data-testid="devrun-held-detail">{run.lastError}</p>{/if}
       <button type="button" class="btn btn-sm mt-1.5" disabled={sending !== null} onclick={() => void runAgain()} data-testid="devrun-run-again">{i18n.t("devruns.held.runAgain")}</button>
     </div>
+  {:else if gitPrograms}
+    <p class="mt-1 font-medium" data-testid="devrun-git-programs">{i18n.t("gitPrograms.stopped")}</p>
+    <GitPrograms projectId={run.projectId} notice />
+    <button type="button" class="btn btn-sm mt-1.5" disabled={sending !== null} onclick={() => void runAgain()} data-testid="devrun-run-again">{i18n.t("devruns.held.runAgain")}</button>
   {:else if run.lastError && active}
     <p class="mt-1 text-2xs text-faint" data-testid="devrun-retrying">{i18n.t("devruns.status.error", { message: run.lastError })}</p>
   {/if}

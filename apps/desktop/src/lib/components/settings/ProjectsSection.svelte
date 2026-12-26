@@ -14,6 +14,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import type { MessageKey } from "../../i18n/catalog.en";
+  import GitPrograms from "./GitPrograms.svelte";
   import ProjectRepos from "./ProjectRepos.svelte";
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
   import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
@@ -334,6 +335,7 @@
               {/if}
             </div>
             {#if project.git !== false}
+              <GitPrograms projectId={project.id} />
               {@const hook = hooks?.projects[project.id]}
               {@const hookLine = secretHookLine(hook)}
               {@const hookOn = hook?.enabled ?? hooks?.enabled ?? true}

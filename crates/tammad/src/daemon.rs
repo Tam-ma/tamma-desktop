@@ -610,6 +610,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .await
     };
 
+    // Before the first git command: what the person said about projects' own programs.
+    tamma_git::program_answers::keep_in(root.path().join("git-programs"));
     let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
     #[cfg(target_os = "macos")]

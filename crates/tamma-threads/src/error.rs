@@ -171,6 +171,10 @@ impl From<tamma_git::GitError> for ThreadsError {
         // A blocked secret keeps its own code and counts (never a name).
         let mut data = match &e {
             tamma_git::GitError::SecretBlocked(b) => b.data(),
+            // Only the person can allow them, so it keeps its own code too.
+            tamma_git::GitError::RepositoryPrograms(_) => {
+                json!({"code": tamma_git::error::REPOSITORY_PROGRAMS_CODE})
+            }
             _ => json!({"code": codes::WORKSPACE}),
         };
         if let Some(nested) = e.nested() {

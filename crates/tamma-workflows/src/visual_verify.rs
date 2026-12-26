@@ -21544,19 +21544,13 @@ mod probes_r6 {
         );
 
         // Without the refusal the checkout does fetch: the case above is a real one.
-        let plain = tamma_git::Git::system()
-            .unwrap()
-            .cmd(&clone)
-            .args([
-                "worktree",
-                "add",
-                "--detach",
-                &tmp.path().join("wt").to_string_lossy(),
-                &head,
-            ])
-            .run_allow_fail()
+        let plain = std::process::Command::new("git")
+            .args(["worktree", "add", "--detach"])
+            .args([&tmp.path().join("wt").to_string_lossy(), &*head])
+            .current_dir(&clone)
+            .output()
             .unwrap();
-        assert!(!plain.success());
+        assert!(!plain.status.success());
         assert!(
             marker.exists(),
             "an unguarded checkout did not fetch; the case tests nothing"
@@ -21596,6 +21590,16 @@ mod probes_r6 {
         let ws = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
             .unwrap();
 
+        // The filter would have to run to write the files: none are written, and it says why.
+        let Err(reason) = VisualPreviewWorktree::create(&ws, &repo, None, &head, &[]) else {
+            panic!("the preview must wait for the person's answer");
+        };
+        assert!(
+            reason.contains(tamma_git::error::REPOSITORY_PROGRAMS),
+            "{reason}"
+        );
+        // With the filter gone the hook alone doesn't stop it, and doesn't run.
+        git_repo(&repo)(&["config", "--unset", "filter.probe.smudge"]);
         let guard = VisualPreviewWorktree::create(&ws, &repo, None, &head, &[]).unwrap();
         assert_eq!(
             std::fs::read_to_string(guard.path.join("a.txt")).unwrap(),
@@ -22336,12 +22340,12 @@ mod probes_r6 {
         );
 
         // Without the guard, reading the blob does run it: the case above is a real one.
-        let plain = git
-            .cmd(&clone)
+        let plain = std::process::Command::new("git")
             .args(["cat-file", "blob", &blob])
-            .run_allow_fail()
+            .current_dir(&clone)
+            .output()
             .unwrap();
-        assert!(!plain.success());
+        assert!(!plain.status.success());
         assert!(
             marker.exists(),
             "an unguarded read did not fetch; the case tests nothing"

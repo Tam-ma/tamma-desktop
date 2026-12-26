@@ -582,6 +582,131 @@ fn a_remembered_shape_never_clears_a_value_it_was_not_shown() {
     assert_eq!(judge.calls(), calls + 1);
 }
 
+/// One question asks git for its settings once, however many passes the checks make and however
+/// many parts the command has: also where git is asked rather than its files read (off Unix).
+#[test]
+fn a_question_asks_git_for_its_settings_once() {
+    use crate::detect::git_spawn_args;
+    let g = GitRun::new();
+    let kept = Arc::new(Kept::default());
+    let memory = ApprovalMemory::new(Some(kept.clone()));
+    let judge = FakeJudge::new(&reads(".run-output"));
+    g.run.judged_by(judge.clone(), Duration::from_secs(5));
+    let counted = |i: usize, command: &str| {
+        let (_turn, exec) = g.step(
+            &format!("wf-once-{i}"),
+            "implement-feature",
+            true,
+            memory.clone(),
+        );
+        let before = git_spawn_args().len();
+        let decision = crate::approvals::git_config::as_off_unix(|| {
+            let req = bash(&format!("once-{i}"), command);
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            // On this thread, where the processes are counted.
+            exec.approvals.as_ref().unwrap().decide(&req)
+        });
+        assert_eq!(decision, ApprovalDecision::AllowOnce, "{command}");
+        git_spawn_args()[before..].to_vec()
+    };
+    // Where git keeps the person's and the system's settings is asked once per process, by the
+    // first turn in the background, or by the first question when that has not ended yet.
+    let places = |args: &Vec<String>| {
+        args.iter()
+            .any(|w| w == "--show-origin" || w == "GIT_CONFIG_SYSTEM" || w == "GIT_CONFIG_GLOBAL")
+    };
+    let mut asked_places = Vec::new();
+    let mut wrong = Vec::new();
+    for (i, command) in [
+        // The model is asked, then memory answers.
+        "git annotate -s .run-output",
+        "git annotate -s package.json",
+        // The rules answer, with one part and with three.
+        "git status --short",
+        "git status --short && git diff --stat && git log --oneline",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (asked, started): (Vec<_>, Vec<_>) = counted(i, command).into_iter().partition(places);
+        asked_places.extend(asked);
+        let settings = started.iter().filter(|a| a.iter().any(|w| w == "config"));
+        let settings = settings.count();
+        // Once for the ask and once for the recheck at dispatch.
+        if settings > 2 || started.len() > settings {
+            wrong.push((command, settings, started.len()));
+        }
+    }
+    assert!(wrong.is_empty(), "(command, settings, all): {wrong:?}");
+    let once: std::collections::BTreeSet<_> = asked_places.iter().collect();
+    assert_eq!(once.len(), asked_places.len(), "{asked_places:?}");
+    // A filter the settings name: which files choose it is asked of git, once per decision too.
+    git(&g.run.root_path(), &["config", "filter.own.clean", "./own"]);
+    let started = counted(9, "git status --short && git diff --stat");
+    for one in &started {
+        let times = started.iter().filter(|s| *s == one).count();
+        assert!(times <= 2, "{times} times: git {one:?}");
+    }
+    assert_eq!(judge.calls(), 1);
+}
+
+/// What one question read is never used for the next: a setting or a hook written between two
+/// questions of the same line in the same turn counts at once, for memory's answers too.
+#[test]
+fn a_changed_setting_or_hook_counts_at_the_next_question() {
+    let g = GitRun::new();
+    let root = g.run.root_path();
+    let kept = Arc::new(Kept::default());
+    let memory = ApprovalMemory::new(Some(kept));
+    let judge = FakeJudge::new(&reads(".run-output"));
+    g.run.judged_by(judge.clone(), Duration::from_secs(5));
+    let first = bash("change-first", "git annotate -s .run-output");
+    let (decision, ..) = g.ask("wf-ch", "implement-feature", true, memory.clone(), &first);
+    assert_eq!(decision, ApprovalDecision::AllowOnce);
+
+    let hook = root.join(".git/hooks/post-index-change");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let mut n = 0;
+    for off_unix in [false, true] {
+        let mut runs = |command: &str| {
+            n += 1;
+            let req = bash(&format!("change-{n}"), command);
+            let ask = || {
+                let policy = crate::approvals::ReadPolicy {
+                    dial: 75,
+                    worktree_edits: true,
+                    memory: memory.clone(),
+                    ..Default::default()
+                };
+                let _disk = tamma_core::paths::DiskScope::open();
+                let class = policy.classify("proj", "wf-ch", Some(&root), &req);
+                matches!(policy.baseline_of(&class), crate::approvals::Baseline::Run)
+            };
+            if off_unix {
+                crate::approvals::git_config::as_off_unix(ask)
+            } else {
+                ask()
+            }
+        };
+        assert!(runs("git status --short"));
+        std::fs::write(&hook, "id\n").unwrap();
+        assert!(!runs("git status --short"), "a new hook");
+        std::fs::remove_file(&hook).unwrap();
+        assert!(runs("git status --short"));
+        git(&root, &["config", "core.fsmonitor", "./own"]);
+        assert!(!runs("git status --short"), "a new setting");
+        git(&root, &["config", "--unset", "core.fsmonitor"]);
+        assert!(runs("git status --short"));
+    }
+
+    git(&root, &["config", "core.fsmonitor", "./own"]);
+    let again = bash("change-again", "git annotate -s .run-output");
+    let (_, _, audits) = g.ask("wf-ch-2", "implement-feature", true, memory, &again);
+    let a = audits.last().unwrap();
+    assert_eq!(a.get("remembered"), None, "{a:#}");
+}
+
 /// A model's list for a call: one action on `paths`.
 fn named(action: &str, paths: &[&str]) -> String {
     serde_json::json!({"parts": [{"part": 1, "actions": [{"action": action, "paths": paths}]}]})

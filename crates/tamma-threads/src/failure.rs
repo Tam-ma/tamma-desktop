@@ -110,7 +110,9 @@ impl FailureCode {
                 FailureCode::ProviderNotConfigured
             }
             (Some("ROLES.NEEDS_RANKING"), _) => FailureCode::RolesNeedRanking,
-            (Some(codes::WORKSPACE), _) => FailureCode::WorkspaceUnavailable,
+            (Some(codes::WORKSPACE | tamma_git::error::REPOSITORY_PROGRAMS_CODE), _) => {
+                FailureCode::WorkspaceUnavailable
+            }
             _ if e.message.starts_with("no provider chain matches") => {
                 FailureCode::ProviderNotConfigured
             }

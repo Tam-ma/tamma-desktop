@@ -1,6 +1,6 @@
 /**
  * The main chat's live cards as rows of the conversation. Requirements runs, debug and coding
- * runs, tool approvals and caller-info notices each become a row placed by the time it
+ * runs, tool approvals, caller-info notices and a question about the project's Git settings each become a row placed by the time it
  * happened, among the messages, so the thread reads in order and every card stays answerable
  * where it is. There is no separate box of cards under the thread.
  */
@@ -13,7 +13,8 @@ export type ChatCardRef =
   | { card: "requirements"; runId: string }
   | { card: "devrun"; runId: string }
   | { card: "approval"; turnId: string; requestId: string }
-  | { card: "caller_info"; noticeId: string };
+  | { card: "caller_info"; noticeId: string }
+  | { card: "git_programs"; projectId: string };
 
 /** A live card as a row of the main chat. */
 export type ChatCardRow = ChatCardRef & {
@@ -60,6 +61,8 @@ export interface LiveCards {
   devruns: readonly RunLike[];
   approvals: readonly ApprovalLike[];
   callerInfo: readonly NoticeLike[];
+  /** The question a step stopped at (its fingerprint: another question is another card). */
+  gitPrograms?: { projectId: string; fingerprint: string } | null;
 }
 
 /**
@@ -106,6 +109,12 @@ export function chatCardRows(cards: LiveCards, now = Date.now()): ChatCardRow[] 
     const at = n.at ?? seen(id, now);
     // A notice is news when it arrives; it waits only to be dismissed.
     rows.push({ kind: "chat_card", card: "caller_info", noticeId: n.id, id, at, waitsSince: at });
+  }
+  if (cards.gitPrograms) {
+    const { projectId, fingerprint } = cards.gitPrograms;
+    const id = `card:git_programs:${projectId}:${fingerprint}`;
+    const at = seen(id, now);
+    rows.push({ kind: "chat_card", card: "git_programs", projectId, id, at, waitsSince: at });
   }
   return rows;
 }

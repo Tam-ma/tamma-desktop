@@ -1645,6 +1645,7 @@ fn start_proposal_event_carries_no_path_or_commands() {
             "actionKey",
             "proposalId",
             "flowKind",
+            "keepsCards",
         ]),
         "unexpected fields on ORC.TOOL.APPROVAL_REQUIRED: {payload}"
     );

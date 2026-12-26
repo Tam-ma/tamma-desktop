@@ -1033,9 +1033,10 @@ fn a_redirected_git_folder_fails_the_guard() {
     assert!(repo_guard::guard(&fx.git, &fx.repo, None, None).is_err());
 }
 
-/// The guarded git starts every command with the safe options and every filter switched off.
+/// The guarded git starts every command with the safe options, and nothing is staged that a
+/// filter of the repository's would change.
 #[test]
-fn the_guarded_git_switches_off_filters_and_unsafe_transports() {
+fn the_guarded_git_never_stages_past_a_filter_and_switches_off_unsafe_transports() {
     let fx = Fx::new();
     git(&fx.repo, &["config", "filter.x.clean", "touch /tmp/x"]);
     let mine = repo_guard::snapshot(&fx.git, &fx.repo).unwrap();
@@ -1047,7 +1048,10 @@ fn the_guarded_git_switches_off_filters_and_unsafe_transports() {
             .unwrap()
             .text()
     };
-    assert_eq!(get("filter.x.clean"), "");
+    assert!(matches!(
+        g.cmd(&fx.repo).args(["add", "-A"]).run(),
+        Err(tamma_git::GitError::RepositoryPrograms(names)) if names == ["filter.x.clean"]
+    ));
     assert_eq!(get("protocol.ext.allow"), "never");
     assert_eq!(get("protocol.allow"), "never");
 }

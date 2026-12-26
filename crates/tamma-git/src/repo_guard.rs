@@ -14,8 +14,9 @@
 //!   [`guarded`] settings use only recorded values.
 //!
 //! Anything else fails (fail closed). The git it returns starts every command with
-//! [`SAFE_OPTIONS`] and every filter driver switched off. The person's own global and system
-//! settings stay in effect.
+//! [`SAFE_OPTIONS`]. No program of the repository's own settings runs ([`crate::programs`]); the
+//! person's own global and system settings stay in effect, filters too: what is staged or
+//! written without them would be wrong.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -304,8 +305,7 @@ pub fn guard(
             "the checkout's protected git settings differ from the approved setup".into(),
         ));
     }
-    let filters = filters_off(git, checkout)?;
-    Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
+    Ok(git.with_defaults(SAFE_OPTIONS))
 }
 
 /// A git that only reads objects by id (`ls-tree`, `cat-file`, `rev-parse`, `merge-base`) in a
@@ -511,131 +511,12 @@ fn refuse_partial_clone(git: &Git, checkout: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Settings scopes that are the person's own (or Tamma's `-c`). Every other scope (`local`,
-/// `worktree`, and the files they include) is the repository's, which an agent can write.
-const PERSON_SCOPES: &[&[u8]] = &[b"system", b"global", b"command"];
-
-/// How [`checkout_overrides`] takes a setting back from the repository.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Takeback {
-    /// One value (the last one wins): set it to the person's, or empty it.
-    Single,
-    /// A list (credential helpers): reset it with an empty value, then set the person's
-    /// values again in their order.
-    List,
-}
-
-/// Settings that name a program git or `git-lfs` (run by the person's LFS filter) may start
-/// while checking files out: filter drivers, the SSH and askpass programs, LFS transfer agents
-/// and extensions, credential helpers. `key` is lower-case.
-fn takeback(key: &str) -> Option<Takeback> {
-    let (section, rest) = key.split_once('.')?;
-    let (sub, name) = rest.rsplit_once('.').unwrap_or(("", rest));
-    match (section, name) {
-        ("filter", "clean" | "smudge" | "process" | "required") if !sub.is_empty() => {
-            Some(Takeback::Single)
-        }
-        ("core", "sshcommand" | "askpass") if sub.is_empty() => Some(Takeback::Single),
-        ("lfs", "standalonetransferagent") if sub.is_empty() => Some(Takeback::Single),
-        ("lfs", "path" | "args") if sub.starts_with("customtransfer.") => Some(Takeback::Single),
-        ("lfs", "clean" | "smudge") if sub.starts_with("extension.") => Some(Takeback::Single),
-        ("credential", "helper") => Some(Takeback::List),
-        _ => None,
-    }
-}
-
-/// `--config-env` arguments, and the environment variables (name, value) they read.
-type CheckoutOverrides = (Vec<String>, Vec<(String, String)>);
-
-/// The `--config-env` overrides, and the environment they read, that take back every
-/// [`takeback`] setting the repository's own settings make, from a `git config --list
-/// --show-scope --includes -z` listing: a single value is set to the person's when the person
-/// set that key too (a repository must not redefine their `filter.lfs.smudge`) and emptied
-/// otherwise (an empty `required` is false); a list is reset and given the person's values
-/// again. `git-lfs` sees them too: git hands command-line settings to the programs it starts.
-/// Hooks named in the repository's settings (`hook.*`) are refused.
-fn checkout_overrides(listing: &[u8]) -> Result<CheckoutOverrides> {
-    let mut person: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut repository: Vec<(String, Takeback)> = Vec::new();
-    let mut records = split_nul(listing);
-    while let Some(scope) = records.next() {
-        if scope.is_empty() {
-            continue;
-        }
-        let Some(entry) = records.next() else {
-            return Err(GitError::Conflict("unexpected git output".into()));
-        };
-        let (key, value) = match entry.iter().position(|b| *b == b'\n') {
-            Some(i) => (&entry[..i], Some(&entry[i + 1..])),
-            None => (entry, None),
-        };
-        let persons = PERSON_SCOPES.contains(&scope);
-        let lower = String::from_utf8_lossy(key).to_ascii_lowercase();
-        if !persons && lower.starts_with("hook.") {
-            return Err(GitError::Conflict(
-                "the repository's own settings name hooks".into(),
-            ));
-        }
-        if !persons && lower.starts_with("includeif.") {
-            return Err(GitError::Conflict(
-                "the repository's own settings name conditional includes".into(),
-            ));
-        }
-        let Some(kind) = takeback(&lower) else {
-            continue;
-        };
-        // Named back to git as it is, so it must be exact.
-        let key = std::str::from_utf8(key)
-            .map_err(|_| GitError::Conflict("a setting's name is not UTF-8".into()))?
-            .to_owned();
-        if persons {
-            // A bare key is a boolean set to true.
-            let value = match value {
-                Some(v) => std::str::from_utf8(v)
-                    .map_err(|_| GitError::Conflict("a setting is not UTF-8".into()))?
-                    .to_owned(),
-                None => "true".to_owned(),
-            };
-            let values = person.entry(key).or_default();
-            if kind == Takeback::Single {
-                values.clear();
-            }
-            values.push(value);
-        } else if !repository.iter().any(|(k, _)| *k == key) {
-            repository.push((key, kind));
-        }
-    }
-    let mut args = Vec::new();
-    let mut env = Vec::new();
-    // `--config-env` cuts at the last `=`, so a key holding `=` is named whole.
-    let mut pin = |args: &mut Vec<String>, key: &str, value: &str| {
-        let name = format!("TAMMA_GIT_PIN_{}", env.len());
-        env.push((name.clone(), value.to_owned()));
-        args.push(format!("--config-env={key}={name}"));
-    };
-    for (key, kind) in repository {
-        let theirs = person.get(&key).map(Vec::as_slice).unwrap_or_default();
-        match (kind, theirs.last()) {
-            (Takeback::Single, Some(value)) => pin(&mut args, &key, value),
-            (Takeback::Single, None) => args.push(format!("--config-env={key}={EMPTY_ENV}")),
-            (Takeback::List, _) => {
-                args.push(format!("--config-env={key}={EMPTY_ENV}"));
-                for value in theirs {
-                    pin(&mut args, &key, value);
-                }
-            }
-        }
-    }
-    Ok((args, env))
-}
-
 /// The environment variable [`for_checkout`] names its empty hooks folder in.
 const NO_HOOKS_ENV: &str = "TAMMA_GIT_NO_HOOKS";
 
 /// Git for `git worktree add` of a commit before anyone approved running it. Checking files
 /// out must run the person's own filter drivers (Git LFS), so unlike [`for_checks`] it keeps
-/// them; it takes back every setting naming a program that the repository's own settings make
-/// (see [`checkout_overrides`]), runs hooks only from `no_hooks` (an empty folder Tamma
+/// them (the repository's own never run: [`crate::programs`]), runs hooks only from `no_hooks` (an empty folder Tamma
 /// owns: `worktree add` runs `post-checkout`), checks out no submodule, never fetches
 /// (a partial clone is refused, `GIT_NO_LAZY_FETCH` is set, `GIT_ALLOW_PROTOCOL` is empty)
 /// and keeps [`SAFE_OPTIONS`] (no file-system monitor). Trusted: the person's `system` and
@@ -645,32 +526,17 @@ pub fn for_checkout(git: &Git, checkout: &Path, no_hooks: &Path) -> Result<Git> 
     let (_, common_dir) = dirs(git, checkout)?;
     check_grafts(&common_dir)?;
     refuse_partial_clone(git, checkout)?;
-    let listing = git
-        .cmd(checkout)
-        .args(["config", "--list", "--show-scope", "--includes", "-z"])
-        .run()?;
-    let (overrides, override_env) = checkout_overrides(&listing.stdout)?;
-    let mut checkout_git = git
-        .with_defaults(
-            SAFE_OPTIONS
-                .iter()
-                .map(|s| s.to_string())
-                .chain([
-                    // `worktree add` checks out no submodule today; a later git might.
-                    "-c".to_owned(),
-                    "submodule.recurse=false".to_owned(),
-                    format!("--config-env=core.hooksPath={NO_HOOKS_ENV}"),
-                ])
-                .chain(overrides),
-        )
+    Ok(git
+        .with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain([
+            // `worktree add` checks out no submodule today; a later git might.
+            "-c".to_owned(),
+            "submodule.recurse=false".to_owned(),
+            format!("--config-env=core.hooksPath={NO_HOOKS_ENV}"),
+        ]))
         .with_env(NO_HOOKS_ENV, no_hooks)
         .with_env("GIT_NO_LAZY_FETCH", "1")
         // Beats a repository's own `protocol.<name>.allow=always` (see `for_checks`).
-        .with_env("GIT_ALLOW_PROTOCOL", "");
-    for (name, value) in override_env {
-        checkout_git = checkout_git.with_env(name, value);
-    }
-    Ok(checkout_git)
+        .with_env("GIT_ALLOW_PROTOCOL", ""))
 }
 
 /// Apply the guarded Git defaults to a shell check, which has no trusted baseline. A partial
@@ -715,10 +581,27 @@ mod tests {
     use super::{filters_off, guarded, harmless};
     use crate::runner::{Git, EMPTY_ENV};
 
+    /// Git as anyone runs it in a terminal: the case is a real one when it starts the programs.
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_types)]
+    fn plain(repo: &std::path::Path, global: &std::path::Path, args: &[&str]) {
+        std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+    }
+
     /// `git worktree add` with [`super::for_checkout`] runs no program the repository's own
-    /// settings name: no filter driver set in `.git/config` (directly or through an include),
-    /// no redefinition of a driver the person set globally, no `post-checkout` hook. The
-    /// person's own global filters still run, so a Git LFS checkout gets its real content.
+    /// settings name: it stops for a filter driver set in `.git/config` (directly or through an
+    /// include, a conditional one too) and for a redefinition of a driver the person set
+    /// globally, and runs no `post-checkout` hook. The person's own global filters still run,
+    /// so a Git LFS checkout gets its real content.
     #[cfg(unix)]
     #[test]
     fn checkout_runs_the_persons_filters_and_none_of_the_repositorys() {
@@ -792,11 +675,52 @@ mod tests {
 
         let guarded = super::for_checkout(&git, &repo, &no_hooks).unwrap();
         let wt = tmp.path().join("wt");
-        guarded
-            .cmd(&repo)
-            .args(["worktree", "add", "--detach", &wt.to_string_lossy(), "HEAD"])
-            .run()
-            .unwrap();
+        let add = || {
+            guarded
+                .cmd(&repo)
+                .args(["worktree", "add", "--detach", &wt.to_string_lossy(), "HEAD"])
+                .run()
+        };
+        assert!(matches!(
+            add(),
+            Err(crate::GitError::RepositoryPrograms(names))
+                if names == ["filter.inc.smudge", "filter.lfs.smudge", "filter.x.smudge"]
+        ));
+        assert!(!wt.exists());
+        // Without the guard every one of them runs: the case above is a real one.
+        let wt2 = tmp.path().join("wt2");
+        plain(
+            &repo,
+            &global,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &wt2.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+        let mut ran: Vec<String> = std::fs::read_dir(&markers)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        ran.sort();
+        assert_eq!(ran, ["hook", "inc", "lfs", "x"]);
+        for name in ran {
+            std::fs::remove_file(markers.join(name)).unwrap();
+        }
+        // A condition this folder doesn't meet, but the new checkout would.
+        run(&["config", "--unset", "include.path"]);
+        run(&["config", "--remove-section", "filter.x"]);
+        run(&["config", "--remove-section", "filter.lfs"]);
+        let condition = "includeIf.gitdir:**/worktrees/**.path";
+        run(&["config", condition, "extra.gitconfig"]);
+        assert!(matches!(
+            add(),
+            Err(crate::GitError::RepositoryPrograms(names)) if names == ["filter.inc.smudge"]
+        ));
+        run(&["config", "--unset", condition]);
+        add().unwrap();
         let ran: Vec<String> = std::fs::read_dir(&markers)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -848,228 +772,10 @@ mod tests {
             "{}",
             out.stderr
         );
-
-        // Conditional includes (`includeIf`) in the repository's own settings can stay dormant
-        // during inspection in `repo` and activate inside the linked worktree; refuse them.
-        git.cmd(&repo)
-            .args([
-                "config",
-                "includeIf.gitdir:**/worktrees/**.path",
-                "extra.gitconfig",
-            ])
-            .run()
-            .unwrap();
-        let err = super::for_checkout(&git, &repo, &no_hooks).unwrap_err();
-        assert!(
-            matches!(err, crate::GitError::Conflict(ref msg) if msg.contains("conditional includes")),
-            "expected conditional-include refusal"
-        );
-        git.cmd(&repo)
-            .args(["config", "--unset", "includeIf.gitdir:**/worktrees/**.path"])
-            .run()
-            .unwrap();
-
-        // Without the guard every one of them runs: the case above is a real one.
-        git.cmd(&repo)
-            .args([
-                "worktree",
-                "add",
-                "--detach",
-                &tmp.path().join("wt2").to_string_lossy(),
-                "HEAD",
-            ])
-            .run()
-            .unwrap();
-        let mut ran: Vec<String> = std::fs::read_dir(&markers)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        ran.sort();
-        assert_eq!(ran, ["hook", "inc", "lfs", "x"]);
-    }
-
-    /// The overrides [`super::for_checkout`] passes, from a settings listing: the repository's
-    /// filter settings are emptied, or set back to the person's value when they have one;
-    /// hooks named in the repository's settings are refused.
-    #[test]
-    fn checkout_overrides_follow_the_settings_scopes() {
-        let listing = |records: &[(&str, &str)]| {
-            let mut out = Vec::new();
-            for (scope, entry) in records {
-                out.extend_from_slice(scope.as_bytes());
-                out.push(0);
-                out.extend_from_slice(entry.as_bytes());
-                out.push(0);
-            }
-            out
-        };
-        let (args, env) = super::checkout_overrides(&listing(&[
-            ("system", "filter.lfs.smudge\nsystem-lfs"),
-            ("global", "filter.lfs.smudge\nglobal-lfs"),
-            ("global", "filter.lfs.required"),
-            ("global", "filter.mine.clean\nmine"),
-            ("command", "core.fsmonitor\nfalse"),
-            ("local", "filter.lfs.smudge\nrepo-lfs"),
-            ("local", "filter.lfs.required\nfalse"),
-            ("local", "filter.X=y.process\nrepo"),
-            ("worktree", "filter.w.smudge\nrepo"),
-            ("local", "filter.lfs.unknown\nrepo"),
-            ("local", "user.name\nT"),
-            ("global", "core.sshcommand\nmy-ssh"),
-            ("local", "core.sshcommand\nrepo-ssh"),
-        ]))
-        .unwrap();
-        let pinned = |key: &str| -> Option<String> {
-            let arg = args.iter().find(|a| {
-                a.strip_prefix("--config-env=")
-                    .is_some_and(|r| r.starts_with(&format!("{key}=")))
-            })?;
-            let name = arg.rsplit_once('=').unwrap().1;
-            if name == EMPTY_ENV {
-                return Some(String::new());
-            }
-            env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
-        };
-        assert_eq!(pinned("filter.lfs.smudge").as_deref(), Some("global-lfs"));
-        assert_eq!(pinned("filter.lfs.required").as_deref(), Some("true"));
-        assert_eq!(pinned("filter.X=y.process").as_deref(), Some(""));
-        assert_eq!(pinned("filter.w.smudge").as_deref(), Some(""));
-        // Only what the repository set is overridden.
-        assert_eq!(pinned("filter.mine.clean"), None);
-        assert_eq!(pinned("filter.lfs.unknown"), None);
-        // Git prints keys lower-case; the override names the key as git printed it.
-        assert_eq!(pinned("core.sshcommand").as_deref(), Some("my-ssh"));
-        assert_eq!(args.len(), 5, "{args:?}");
-        let (args, _) =
-            super::checkout_overrides(&listing(&[("local", "core.sshCommand\nrepo")])).unwrap();
-        assert_eq!(args, [format!("--config-env=core.sshCommand={EMPTY_ENV}")]);
-
-        for (scope, entry) in [
-            ("local", "hook.x.command\nrun"),
-            ("worktree", "hook.x.event\npost-checkout"),
-        ] {
-            assert!(super::checkout_overrides(&listing(&[(scope, entry)])).is_err());
-        }
-        assert!(super::checkout_overrides(&listing(&[("global", "hook.x.command\nmine")])).is_ok());
-        assert!(super::checkout_overrides(&listing(&[("local", "filter.lfs")])).is_ok());
-        assert!(super::checkout_overrides(b"local\0").is_err());
-    }
-
-    /// The settings `git-lfs` reads to start a program are taken back like filter settings:
-    /// custom transfer agents and their arguments, the standalone agent, extension filters and
-    /// the askpass program. Credential helpers are a list: the repository's list is reset
-    /// (`-c` with an empty value empties it) and the person's own helpers are set again, in
-    /// their order.
-    #[test]
-    fn checkout_overrides_take_back_program_naming_lfs_and_credential_settings() {
-        let listing = |records: &[(&str, &str)]| {
-            let mut out = Vec::new();
-            for (scope, entry) in records {
-                out.extend_from_slice(scope.as_bytes());
-                out.push(0);
-                out.extend_from_slice(entry.as_bytes());
-                out.push(0);
-            }
-            out
-        };
-        let resolve = |args: &[String], env: &[(String, String)]| -> Vec<(String, String)> {
-            args.iter()
-                .map(|a| {
-                    let (key, name) = a
-                        .strip_prefix("--config-env=")
-                        .unwrap()
-                        .rsplit_once('=')
-                        .unwrap();
-                    let value = if name == EMPTY_ENV {
-                        String::new()
-                    } else {
-                        env.iter().find(|(k, _)| k == name).unwrap().1.clone()
-                    };
-                    (key.to_owned(), value)
-                })
-                .collect()
-        };
-        for key in [
-            "lfs.customtransfer.x.path",
-            "lfs.customtransfer.x.args",
-            "lfs.standalonetransferagent",
-            "lfs.extension.x.clean",
-            "lfs.extension.x.smudge",
-            "core.askpass",
-        ] {
-            for scope in ["local", "worktree"] {
-                let (args, env) =
-                    super::checkout_overrides(&listing(&[(scope, &format!("{key}\nrepo"))]))
-                        .unwrap();
-                assert_eq!(
-                    resolve(&args, &env),
-                    [(key.to_owned(), String::new())],
-                    "{scope} {key}"
-                );
-            }
-            let (args, env) = super::checkout_overrides(&listing(&[
-                ("global", &format!("{key}\nmine")),
-                ("local", &format!("{key}\nrepo")),
-            ]))
-            .unwrap();
-            assert_eq!(
-                resolve(&args, &env),
-                [(key.to_owned(), "mine".to_owned())],
-                "{key}"
-            );
-            // Set by the person only: nothing to take back.
-            let (args, _) =
-                super::checkout_overrides(&listing(&[("global", &format!("{key}\nmine"))]))
-                    .unwrap();
-            assert!(args.is_empty(), "{key}");
-        }
-        // Not programs: an endpoint, access mode, transfer settings.
-        for key in [
-            "lfs.url",
-            "remote.origin.lfsurl",
-            "lfs.https://x.example/.access",
-            "lfs.customtransfer.x.concurrent",
-        ] {
-            let (args, _) =
-                super::checkout_overrides(&listing(&[("local", &format!("{key}\nrepo"))])).unwrap();
-            assert!(args.is_empty(), "{key}");
-        }
-
-        let (args, env) = super::checkout_overrides(&listing(&[
-            ("system", "credential.helper\nsystem-helper"),
-            ("global", "credential.helper\nosxkeychain"),
-            ("local", "credential.helper\nrepo-helper"),
-            ("global", "credential.https://x.example.helper\nmine-x"),
-            ("local", "credential.https://x.example.helper\nrepo-x"),
-            ("local", "credential.https://y.example.helper\nrepo-y"),
-        ]))
-        .unwrap();
-        assert_eq!(
-            resolve(&args, &env),
-            [
-                ("credential.helper".to_owned(), String::new()),
-                ("credential.helper".to_owned(), "system-helper".to_owned()),
-                ("credential.helper".to_owned(), "osxkeychain".to_owned()),
-                (
-                    "credential.https://x.example.helper".to_owned(),
-                    String::new()
-                ),
-                (
-                    "credential.https://x.example.helper".to_owned(),
-                    "mine-x".to_owned()
-                ),
-                (
-                    "credential.https://y.example.helper".to_owned(),
-                    String::new()
-                ),
-            ]
-        );
     }
 
     /// End to end: a smudge that must download a missing LFS object would start the
-    /// repository's standalone transfer agent. The overrides reach `git-lfs` (git hands `-c`
-    /// and `--config-env` to it in `GIT_CONFIG_PARAMETERS`), so under [`super::for_checkout`]
-    /// it never runs. Needs `git-lfs`, which GitHub's hosted runners have; skipped without it.
+    /// repository's standalone transfer agent, so the checkout stops first. Needs `git-lfs`, which GitHub's hosted runners have; skipped without it.
     #[cfg(unix)]
     #[test]
     fn checkout_never_starts_the_repositorys_lfs_transfer_agent() {
@@ -1140,8 +846,7 @@ mod tests {
         std::fs::create_dir_all(&no_hooks).unwrap();
 
         let guarded = super::for_checkout(&git, &repo, &no_hooks).unwrap();
-        // The download fails either way; only whether the agent ran matters.
-        let _ = guarded
+        let stopped = guarded
             .cmd(&repo)
             .args([
                 "worktree",
@@ -1150,21 +855,24 @@ mod tests {
                 &tmp.path().join("wt").to_string_lossy(),
                 "HEAD",
             ])
-            .run_allow_fail()
-            .unwrap();
+            .run();
+        assert!(matches!(
+            stopped,
+            Err(crate::GitError::RepositoryPrograms(_))
+        ));
         assert!(!marker.exists(), "the repository's LFS transfer agent ran");
 
-        let _ = git
-            .cmd(&repo)
-            .args([
+        plain(
+            &repo,
+            &global,
+            &[
                 "worktree",
                 "add",
                 "--detach",
                 &tmp.path().join("wt2").to_string_lossy(),
                 "HEAD",
-            ])
-            .run_allow_fail()
-            .unwrap();
+            ],
+        );
         assert!(
             marker.exists(),
             "without the guard the agent did not run; the case tests nothing"

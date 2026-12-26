@@ -6,6 +6,8 @@
   import VirtualStream from "../primitives/VirtualStream.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import ChatCard from "./ChatCard.svelte";
+  import { untrack } from "svelte";
+  import { gitPrograms } from "../../settings/git-programs.svelte";
   import Composer from "./Composer.svelte";
   import OrcRow from "./OrcRow.svelte";
   import { requirements } from "../../requirements/requirements.svelte";
@@ -22,6 +24,7 @@
       devruns: devruns.inProject(projectId),
       approvals: daemon.approvals.filter((a) => a.projectId === projectId),
       callerInfo: daemon.callerInfo.filter((n) => n.projectId === projectId),
+      gitPrograms: projectId && gitPrograms.waits(projectId) ? { projectId, fingerprint: gitPrograms.standings[projectId]?.fingerprint ?? "" } : null,
     }),
   );
   const items = $derived<ChatRow[]>(placeCards([...daemon.activeThread, ...streamItems], cards));
@@ -38,6 +41,14 @@
   // tammad instance).
   $effect(() => {
     if (projectId && requirements.instance) void requirements.resume(projectId);
+  });
+  // A step can have stopped for the programs the project's own Git settings name: looked at when
+  // the thread opens and whenever something new is said or done in it.
+  const said = $derived(daemon.activeThread.length);
+  $effect(() => {
+    void said;
+    const id = projectId;
+    if (id && daemon.connection.phase === "connected") untrack(() => void gitPrograms.load(id));
   });
   // Its debug and coding runs too (tammad keeps them at the step they were at).
   $effect(() => {

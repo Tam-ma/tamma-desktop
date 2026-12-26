@@ -27,10 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::runner::{Git, GitCmd};
-
-/// The null device: hooks and config files git gets here are empty.
-const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+use crate::runner::{Git, GitCmd, NULL_DEVICE};
 
 /// The branch a new repository starts on when the person has no valid `init.defaultBranch`.
 const DEFAULT_BRANCH: &str = "main";

@@ -14672,6 +14672,57 @@ fn perl_option_takes_next_word(opt: char) -> bool {
     matches!(opt, 'e' | 'E' | 'I')
 }
 
+/// Whether a git line prints or sorts by a commit's signature, which makes git start the
+/// program its settings name for checking one: a `%G…` field (also `%+GS`, `%-G?`), the
+/// `signature` field of a list of refs, or `--show-signature`. Only the values of `--format`,
+/// `--pretty` and `--sort` count, attached or as the next word: a message, a search pattern or
+/// a date format with the same letters checks nothing. A shortened option (`--form=…`) is in
+/// no form of the command map, so such a line is no plain read either way.
+fn git_checks_signatures(argv: &[String]) -> bool {
+    let mut words = argv.iter().peekable();
+    while let Some(word) = words.next() {
+        let (name, attached) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (word.as_str(), None),
+        };
+        let value = attached.or_else(|| words.peek().map(|w| w.as_str()));
+        let checks = match name {
+            "--show-signature" => true,
+            "--format" | "--pretty" => value.is_some_and(git_format_checks_signatures),
+            "--sort" => {
+                value.is_some_and(|v| v.contains("signature") && !v.contains("contents:signature"))
+            }
+            _ => false,
+        };
+        if checks {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a git format has a field that checks a signature ([`git_checks_signatures`]).
+pub fn git_format_checks_signatures(format: &str) -> bool {
+    if format.contains("%(signature") || format.contains("%(*signature") {
+        return true;
+    }
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        // `%%` is a percent sign.
+        if chars.next_if_eq(&'%').is_some() {
+            continue;
+        }
+        chars.next_if(|c| matches!(c, '+' | '-' | ' '));
+        if chars.peek() == Some(&'G') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a `git diff` line turns both the external diff and the text conversion programs off
 /// itself (`--no-ext-diff --no-textconv`). Only words before `--` are options: after it the
 /// same words are paths, and the repository's programs still run (#591). As in git, the last of
@@ -15357,6 +15408,8 @@ impl FormValidationHost for MatcherFormHost<'_> {
             {
                 false
             }
+            // Every git read has this guard: one that starts a program is no plain read.
+            FormGuard::RequiresSameRepo if git_checks_signatures(argv) => false,
             FormGuard::RequiresSameRepo => {
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
                     return true;

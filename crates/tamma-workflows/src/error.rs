@@ -51,14 +51,27 @@ impl WorkflowError {
     }
 
     /// A Git failure at a step that commits, merges or pushes: a blocked secret keeps its code
-    /// (`REPO.BLOCKED_SECRET`) and its step and counts (never a name); anything else is a
-    /// conflict with Git's message.
+    /// (`REPO.BLOCKED_SECRET`) and its step and counts (never a name), a program only the person
+    /// can allow keeps its code; anything else is a conflict with Git's message.
     pub fn from_git(e: tamma_git::GitError) -> Self {
         match &e {
             tamma_git::GitError::SecretBlocked(b) => {
                 Self::new(ErrorCode::Conflict, e.to_string()).with_data(b.data())
             }
+            tamma_git::GitError::RepositoryPrograms(_) => Self::coded(
+                ErrorCode::Conflict,
+                tamma_git::error::REPOSITORY_PROGRAMS_CODE,
+                e.to_string(),
+            ),
             _ => Self::conflict(e.to_string()),
+        }
+    }
+
+    /// [`Self::from_git`] for a step whose other Git failures carry `code`.
+    pub fn from_git_step(code: &str, e: tamma_git::GitError) -> Self {
+        match e {
+            tamma_git::GitError::RepositoryPrograms(_) => Self::from_git(e),
+            e => Self::coded(ErrorCode::Conflict, code, e.to_string()),
         }
     }
 

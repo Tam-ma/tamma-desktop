@@ -61,6 +61,9 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_EXEC_PATH",
 ];
 
+/// The null device: a folder of hooks or a config file named so is empty.
+pub(crate) const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// Stderr kept in errors (bounded so a noisy failure cannot bloat logs or responses).
 const MAX_STDERR: usize = 4096;
 
@@ -124,6 +127,7 @@ pub struct GitCmd<'a> {
     timeout: Option<Duration>,
     hook_env: Option<HookEnv>,
     stderr_limit: usize,
+    action: Option<&'static str>,
 }
 
 /// The environment of a command that runs the project's hooks: only [`HOOK_ENV`] (and
@@ -284,6 +288,7 @@ impl Git {
                 .map(|d| d.saturating_duration_since(Instant::now())),
             hook_env: None,
             stderr_limit: MAX_STDERR,
+            action: None,
         }
     }
 
@@ -430,6 +435,45 @@ impl Git {
         Ok(setting("user.name")?.zip(setting("user.email")?))
     }
 
+    /// The programs the settings of the repository at `folder` name for Tamma's steps, and
+    /// what the person said about them ([`crate::program_answers`]).
+    pub fn programs_standing(&self, folder: &Path) -> Result<crate::program_answers::Standing> {
+        self.standing(folder, None)
+    }
+
+    /// Stops, before any work is made in the repository at `folder`, when its settings name
+    /// programs the person didn't say yes to.
+    pub fn programs_ready(&self, folder: &Path) -> Result<()> {
+        let cmd = self.cmd(folder);
+        let at = cmd.args.len();
+        crate::programs::ready(folder, &|args| cmd.beside(at, args), &|| find_lfs(folder))
+    }
+
+    /// Records the person's answer to the question with this `fingerprint`.
+    pub fn answer_programs(
+        &self,
+        folder: &Path,
+        fingerprint: &str,
+        answer: crate::program_answers::Answer,
+    ) -> Result<crate::program_answers::Standing> {
+        self.standing(folder, Some((fingerprint, answer)))
+    }
+
+    fn standing(
+        &self,
+        folder: &Path,
+        answer: Option<(&str, crate::program_answers::Answer)>,
+    ) -> Result<crate::program_answers::Standing> {
+        let cmd = self.cmd(folder);
+        let at = cmd.args.len();
+        crate::programs::standing(
+            folder,
+            &|args| cmd.beside(at, args),
+            &|| find_lfs(folder),
+            answer,
+        )
+    }
+
     /// Fails unless the repository can create commits (used to supply a fallback identity).
     pub fn has_identity(&self, repo: &Path) -> Result<bool> {
         Ok(self
@@ -440,21 +484,58 @@ impl Git {
     }
 }
 
+/// A command whose settings couldn't be read before its time was up ended like any other that
+/// ran out of time.
+fn stopped_in_time(error: GitError) -> Result<GitOutput> {
+    match error {
+        GitError::Command {
+            code: None, stderr, ..
+        } => Ok(GitOutput {
+            stdout: Vec::new(),
+            stderr,
+            code: None,
+        }),
+        other => Err(other),
+    }
+}
+
 /// The first `git` program in a usable `PATH` entry, as an absolute path.
 fn find_git() -> Option<PathBuf> {
+    find_program(if cfg!(windows) { "git.exe" } else { "git" }, Path::new(""))
+}
+
+/// The first program called `name` in a usable `PATH` entry outside the checkout `cwd` is in
+/// (empty: anywhere).
+fn find_program(name: &str, cwd: &Path) -> Option<PathBuf> {
+    let checkout = cwd
+        .ancestors()
+        .find(|dir| dir.join(".git").symlink_metadata().is_ok())
+        .unwrap_or(cwd);
+    // However either is spelled: through a link, in other letter case.
+    let real = |dir: &Path| tamma_core::paths::canonicalize(dir).ok();
+    let real_checkout = real(checkout);
+    let inside = |dir: &Path| {
+        dir.starts_with(checkout)
+            || matches!((real(dir), &real_checkout), (Some(d), Some(c)) if d.starts_with(c))
+    };
     let path = tamma_core::tool_path::current_path()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     let excluded = tamma_core::tool_path::excluded_roots();
-    let names: &[&str] = if cfg!(windows) {
-        &["git.exe"]
-    } else {
-        &["git"]
-    };
     std::env::split_paths(&path)
         .filter(|dir| tamma_core::tool_path::usable_entry(dir, &excluded))
-        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .filter(|dir| cwd.as_os_str().is_empty() || !inside(dir))
+        .map(|dir| dir.join(name))
         .find(|p| p.is_file() && tamma_core::tool_path::usable_program(p))
+}
+
+fn find_lfs(cwd: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "git-lfs.exe"
+    } else {
+        "git-lfs"
+    };
+    find_program(name, cwd)
 }
 
 /// Ends `child` and every process it started (its process group on Unix).
@@ -497,6 +578,12 @@ impl<'a> GitCmd<'a> {
     /// Keeps up to `limit` bytes of stderr (default 4 KiB).
     pub fn keep_stderr(mut self, limit: usize) -> Self {
         self.stderr_limit = limit;
+        self
+    }
+
+    /// The action id this run is recorded as, when it isn't the subcommand's own.
+    pub fn act_as(mut self, action: &'static str) -> Self {
+        self.action = Some(action);
         self
     }
 
@@ -555,9 +642,50 @@ impl<'a> GitCmd<'a> {
 
     /// The command line. Running it records `ACT.PROCESS.STARTED` with the subcommand's action
     /// id ([`Cmd`]), so every git run Tamma makes is an act event.
-    fn build(&self) -> Cmd {
+    /// What keeps the repository's own programs from starting ([`crate::programs`]), read now.
+    fn programs_off(&self) -> Result<crate::programs::Off> {
+        let Some(at) = self.subcommand_at() else {
+            return Ok(crate::programs::Off::default());
+        };
+        crate::programs::take_back(
+            &self.args[at..],
+            &self.cwd,
+            self.hook_env.is_some(),
+            &|args| self.beside(at, args),
+            &|| find_lfs(&self.cwd),
+        )
+    }
+
+    /// The output of git started with `args`, in this command's folder and with its options
+    /// (`at` of its arguments), where it starts no program and fetches nothing.
+    fn beside(&self, at: usize, args: &[OsString]) -> Result<Vec<u8>> {
+        let beside = GitCmd {
+            git: self.git,
+            cwd: self.cwd.clone(),
+            args: [&self.args[..at], args].concat(),
+            env: self.env.clone(),
+            stdin: None,
+            timeout: self.timeout,
+            hook_env: self.hook_env,
+            stderr_limit: MAX_STDERR,
+            action: None,
+        };
+        let mut cmd = beside.build(&crate::programs::Off::no_fetch());
+        cmd.part_of_another();
+        let out = beside.run_built(cmd)?;
+        if !out.success() {
+            let name = args.first().map(|a| a.to_string_lossy());
+            return Err(command_error(&[name.as_deref().unwrap_or_default()], &out));
+        }
+        Ok(out.stdout)
+    }
+
+    fn build(&self, off: &crate::programs::Off) -> Cmd {
         let mut cmd = Cmd::new(&self.git.binary);
         cmd.current_dir(&self.cwd);
+        if let Some(action) = self.action {
+            cmd.act_as(action);
+        }
         if let Some(kind) = self.hook_env {
             cmd.env_clear();
             let ssh: &[&str] = match kind {
@@ -596,6 +724,9 @@ impl<'a> GitCmd<'a> {
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS", "")
             .env(EMPTY_ENV, "");
+        for (k, v) in &off.env {
+            cmd.env(k, v);
+        }
         for (k, v) in &self.git.default_env {
             cmd.env(k, v);
         }
@@ -620,12 +751,18 @@ impl<'a> GitCmd<'a> {
             "-c",
             "core.pager=cat",
         ]);
+        // Before the caller's own options, which may switch off more.
+        cmd.args(&off.args);
         cmd.args(&self.git.defaults);
+        let command = self.subcommand_at().map_or(self.args.len(), |at| at + 1);
         let nested = self
             .subcommand_at()
             .and_then(|at| crate::nested::option_position(&self.args, at));
         let (before, after) = self.args.split_at(nested.unwrap_or(self.args.len()));
+        let (before, options) = before.split_at(command.min(before.len()));
         cmd.args(before);
+        cmd.args(&off.command_args);
+        cmd.args(options);
         if nested.is_some() {
             cmd.arg(crate::nested::OPTION);
         }
@@ -681,7 +818,15 @@ impl<'a> GitCmd<'a> {
     /// Runs and returns output regardless of exit status.
     pub fn run_allow_fail(self) -> Result<GitOutput> {
         self.guard_secrets()?;
-        let mut cmd = self.build();
+        let off = match self.programs_off() {
+            Ok(off) => off,
+            Err(e) => return stopped_in_time(e),
+        };
+        let cmd = self.build(&off);
+        self.run_built(cmd)
+    }
+
+    fn run_built(self, mut cmd: Cmd) -> Result<GitOutput> {
         #[cfg(unix)]
         if self.timeout.is_some() {
             cmd.process_group(0);
@@ -784,7 +929,11 @@ impl<'a> GitCmd<'a> {
     pub fn run_allow_fail_bounded(self, max_stdout: usize) -> Result<(GitOutput, bool)> {
         use std::io::Read;
 
-        let mut cmd = self.build();
+        let off = match self.programs_off() {
+            Ok(off) => off,
+            Err(e) => return stopped_in_time(e).map(|out| (out, false)),
+        };
+        let mut cmd = self.build(&off);
         #[cfg(unix)]
         if self.timeout.is_some() {
             cmd.process_group(0);
@@ -1233,7 +1382,7 @@ mod tests {
 
 /// Whether `git … commit <args>` also commits tracked changes (`-a`, `--all`, `-am msg`). An
 /// option's value is never read as flags: `-m "a b"`, `-C abc`, `--author "Ana <a@x>"`.
-fn commits_all(args: &[String]) -> bool {
+pub(crate) fn commits_all(args: &[String]) -> bool {
     /// Short options whose value follows (attached or as the next word).
     const SHORT_VALUE: &[char] = &['m', 'F', 'C', 'c', 't'];
     /// Long options whose value may be the next word.

@@ -501,6 +501,8 @@ pub struct WorkflowState {
     /// Orchestrator wake-ups for asks held for it ([`crate::orc::asks`]), recorded inside a
     /// transaction and dispatched once it commits.
     pub(crate) ask_wakes: Mutex<Vec<(String, String)>>,
+    /// The works a failed run's wake-up reads about now ([`crate::orc::person_first`]).
+    pub(crate) wakes_reading: crate::orc::person_first::Works,
     /// Runs the Orchestrator's background threads (installed by the host; `None` = a side task
     /// runs inside the turn that asked for it).
     pub(crate) side_quest_runner: Mutex<Option<crate::orc::subthreads::SideQuestRunner>>,
@@ -644,6 +646,7 @@ impl Workflows {
             cloud: Default::default(),
             waker: Mutex::new(None),
             ask_wakes: Mutex::new(Vec::new()),
+            wakes_reading: Mutex::default(),
             side_quest_runner: Mutex::new(None),
             max_concurrent_subthreads: Mutex::new(initial_subthread_cap),
             chat_queue_runner: Mutex::new(None),
