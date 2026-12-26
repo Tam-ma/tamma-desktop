@@ -37,6 +37,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+# `python -I` leaves this folder out of the search path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from compare import compare_live_states, compare_snapshots
 from rpc_client import DaemonClient
 from snapshot import snapshot_state_dir, verify_snapshot_integrity
@@ -814,6 +817,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-repo", default="Tam-ma/tamma-desktop")
     parser.add_argument("--artifacts-dir", type=Path, required=True)
     args = parser.parse_args(argv)
+
+    # It changes the user's default keychain: never on a person's computer.
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        parser.error("this runs on a throwaway GitHub Actions runner only")
 
     from_tag = validate_tag(args.from_tag)
     to_tag = validate_tag(args.to_tag)
