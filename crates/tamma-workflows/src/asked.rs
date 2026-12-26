@@ -13,8 +13,14 @@
 //! says an item is "out of scope" or "not supported". The step is sent back with the reason,
 //! by its usual repair path.
 //!
-//! Only the person drops or narrows an item. When the requirements still leave one out after
-//! a repair round, the item is proposed for dropping and a card asks the person, before any
+//! A line is linked to an item by its id, never by its words alone (#1220). An entry of the
+//! requirements' out of scope list names the items it leaves out in `drops` ([`ScopeLine`]);
+//! elsewhere the sentence itself names the id. A line that only shares words with an item
+//! ("Restoring a cancelled booking" next to "When a booking is cancelled, the room is free")
+//! is asked about once; the writer's answer then stands, and the item stays asked for.
+//!
+//! Only the person drops or narrows an item. When the requirements still leave one out (no
+//! criterion delivers it, or `drops` names it) after a repair round, the item is proposed for dropping and a card asks the person, before any
 //! planning, whether to keep it or drop it. The card quotes what they asked and what the
 //! requirements say instead. Until they answer the item stays asked; kept, it stays asked
 //! for good; dropped, no later step or check asks for it.
@@ -50,6 +56,9 @@ pub const TASK_KIND: &str = "asked_drop";
 pub const MISSING: &str = "ASKED.ITEM_MISSING";
 /// A document says an asked item is out of scope or not supported.
 pub const CONTRADICTED: &str = "ASKED.ITEM_CONTRADICTED";
+/// A document says something is out of scope or not supported in words an asked item shares,
+/// without naming the item: asked about once (see [`unclear_violations`]).
+pub const UNCLEAR: &str = "ASKED.ITEM_UNCLEAR";
 /// A document writes an exact string the person or a criterion gave in another form.
 pub const EXACT_CHANGED: &str = "ASKED.EXACT_STRING_CHANGED";
 /// The stable code of a drop decision from anyone but the person.
@@ -356,7 +365,7 @@ pub fn build(sources: &[Source]) -> Ledger {
             }
             SourceKind::Answer | SourceKind::Assumption => sentences(&s.text)
                 .iter()
-                .filter_map(|u| undeferred(u))
+                .filter_map(|u| undeferred(u, s.kind == SourceKind::Answer))
                 .map(|u| (u, Role::Ask))
                 .collect(),
             SourceKind::Reply => reply_units(&s.text),
@@ -586,7 +595,7 @@ fn message_units(text: &str) -> Vec<(String, Option<String>)> {
     for (listed, body, lead) in ask_lines_led(text) {
         if listed {
             if !is_question(&body) {
-                out.extend(undeferred(&body).map(|u| (u, lead.clone())));
+                out.extend(undeferred(&body, false).map(|u| (u, lead.clone())));
             }
         } else {
             let mut found = Vec::new();
@@ -594,7 +603,7 @@ fn message_units(text: &str) -> Vec<(String, Option<String>)> {
             out.extend(
                 found
                     .iter()
-                    .filter_map(|u| undeferred(u))
+                    .filter_map(|u| undeferred(u, false))
                     .map(|u| (u, lead.clone())),
             );
         }
@@ -722,11 +731,13 @@ fn join_clauses(parts: &[&(Option<&'static str>, String)]) -> String {
 }
 
 /// The sentence less its clauses that leave the decision open ("no preference on the rest");
-/// `None` when every clause does.
-fn undeferred(sentence: &str) -> Option<String> {
+/// `None` when every clause does. `answer`: it answers a question ([`source_is_silent`]).
+fn undeferred(sentence: &str, answer: bool) -> Option<String> {
     let parts = clauses(sentence);
-    let kept: Vec<&(Option<&'static str>, String)> =
-        parts.iter().filter(|(_, c)| !defers(c)).collect();
+    let kept: Vec<&(Option<&'static str>, String)> = parts
+        .iter()
+        .filter(|(_, c)| !(defers(c) || (answer && source_is_silent(c))))
+        .collect();
     if kept.len() == parts.len() {
         return Some(sentence.to_owned());
     }
@@ -754,6 +765,42 @@ fn defers(sentence: &str) -> bool {
         "your call",
     ];
     DEFERS.iter().any(|d| s.contains(d))
+}
+
+/// An answer's clause that says the request does not settle the question, and nothing else:
+/// "the ticket doesn't specify that". The request itself is the subject ("the support ticket"
+/// is something in the product) and nothing of substance follows the verb ("… so cap it at
+/// 100"). When unsure it is kept as an ask: an extra ask is seen, a lost one is not. Never
+/// read in a ticket or a message, where the same words report what is missing.
+fn source_is_silent(clause: &str) -> bool {
+    const SOURCES: &[&str] = &[
+        "ticket",
+        "issue",
+        "request",
+        "spec",
+        "specification",
+        "story",
+        "description",
+        "requirements",
+    ];
+    const SILENT: &[&str] = &["specify", "mention", "state", "define", "cover"];
+    let lower = clause.to_lowercase().replace('’', "'");
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let words = match words[..] {
+        ["the" | "this" | "that" | "my" | "our", ..] => &words[1..],
+        _ => &words[..],
+    };
+    let (source, verb, rest) = match words {
+        [source, "doesn't" | "don't" | "didn't", verb, rest @ ..] => (source, verb, rest),
+        [source, "does" | "do" | "did", "not", verb, rest @ ..] => (source, verb, rest),
+        _ => return false,
+    };
+    SOURCES.contains(source)
+        && SILENT.contains(verb)
+        && matches!(rest, [] | ["that" | "it" | "this" | "anything"])
 }
 
 /// A clause that only acknowledges: every word of it thanks, agrees or praises ("OK",
@@ -829,7 +876,7 @@ fn contrasts(clause: &str) -> bool {
 fn reply_units(text: &str) -> Vec<(String, Role)> {
     let mut out = Vec::new();
     for sentence in sentences(text) {
-        let Some(sentence) = undeferred(&sentence) else {
+        let Some(sentence) = undeferred(&sentence, false) else {
             continue;
         };
         let parts = clauses(&sentence);
@@ -1281,52 +1328,75 @@ fn prose_sentences(text: &str) -> Vec<String> {
 /// phrase: each entry of a list that follows the phrase after a colon; otherwise the part of
 /// the sentence between colons that holds the phrase, the part after its last comma, and the
 /// parenthesis it sits in. A clause is matched against the items on its own, so a narrower
-/// one finds what a long sentence hides.
+/// one finds what a long sentence hides. The whole sentence comes first when it names an item
+/// that no clause of it does ("Note on ASK-1: freeing the room is not supported").
 fn left_out_clauses(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for sentence in prose_sentences(text) {
-        let lower = sentence.to_lowercase();
-        let Some((at, phrase)) = LEAVES_OUT
-            .iter()
-            .flat_map(|p| lower.match_indices(p).map(|(at, _)| (at, *p)))
-            .filter(|(at, p)| !names_what_is_refused(&lower[at + p.len()..], p))
-            .min_by_key(|(at, _)| *at)
-        else {
-            continue;
-        };
-        // `to_lowercase` can change byte lengths, one character growing where another
-        // shrinks: the offsets hold only where the sentence has the phrase at the same place.
-        // Fall back to the whole sentence otherwise.
-        let same_place = sentence
-            .get(at..at + phrase.len())
-            .is_some_and(|s| s.to_lowercase() == phrase);
-        if lower.len() != sentence.len() || !same_place {
-            out.push(sentence.clone());
-            continue;
+        let clauses = sentence_clauses(&sentence);
+        if !clauses.is_empty()
+            && names_an_item(&sentence)
+            && !clauses.iter().any(|c| names_an_item(c))
+        {
+            out.push(sentence);
         }
-        let before = &sentence[..at];
-        let after = &sentence[at + phrase.len()..];
-        if let Some(list) = list_after(after) {
-            out.extend(
-                list.split([',', ';'])
-                    .flat_map(|p| p.split(" and "))
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_owned),
-            );
-            continue;
-        }
-        let said = &sentence[at..at + phrase.len()];
-        let head = before.rsplit_once(':').map_or(before, |(_, h)| h);
-        let tail = after.split_once(':').map_or(after, |(t, _)| t);
-        out.push(format!("{head}{said}{tail}").trim().to_owned());
-        if let Some((_, inner)) = head.rsplit_once('(').filter(|(_, i)| !i.contains(')')) {
-            let closing = tail.split(')').next().unwrap_or_default();
-            out.push(format!("{inner}{said}{closing}").trim().to_owned());
-        }
-        if let Some((_, last)) = head.rsplit_once(',') {
-            out.push(format!("{last}{said}{tail}").trim().to_owned());
-        }
+        out.extend(clauses);
+    }
+    out
+}
+
+/// Whether `text` holds an asked item's id ("ASK-3").
+fn names_an_item(text: &str) -> bool {
+    let upper = text.to_uppercase();
+    upper.match_indices("ASK-").any(|(at, id)| {
+        upper[at + id.len()..].starts_with(|c: char| c.is_ascii_digit())
+            && !upper[..at].ends_with(|c: char| c.is_alphanumeric() || c == '-')
+    })
+}
+
+/// The clauses of one sentence for [`left_out_clauses`].
+fn sentence_clauses(sentence: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = sentence.to_lowercase();
+    let Some((at, phrase)) = LEAVES_OUT
+        .iter()
+        .flat_map(|p| lower.match_indices(p).map(|(at, _)| (at, *p)))
+        .filter(|(at, p)| !names_what_is_refused(&lower[at + p.len()..], p))
+        .min_by_key(|(at, _)| *at)
+    else {
+        return out;
+    };
+    // `to_lowercase` can change byte lengths, one character growing where another
+    // shrinks: the offsets hold only where the sentence has the phrase at the same place.
+    // Fall back to the whole sentence otherwise.
+    let same_place = sentence
+        .get(at..at + phrase.len())
+        .is_some_and(|s| s.to_lowercase() == phrase);
+    if lower.len() != sentence.len() || !same_place {
+        return vec![sentence.to_owned()];
+    }
+    let before = &sentence[..at];
+    let after = &sentence[at + phrase.len()..];
+    if let Some(list) = list_after(after) {
+        out.extend(
+            list.split([',', ';'])
+                .flat_map(|p| p.split(" and "))
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
+        );
+        return out;
+    }
+    let said = &sentence[at..at + phrase.len()];
+    let head = before.rsplit_once(':').map_or(before, |(_, h)| h);
+    let tail = after.split_once(':').map_or(after, |(t, _)| t);
+    out.push(format!("{head}{said}{tail}").trim().to_owned());
+    if let Some((_, inner)) = head.rsplit_once('(').filter(|(_, i)| !i.contains(')')) {
+        let closing = tail.split(')').next().unwrap_or_default();
+        out.push(format!("{inner}{said}{closing}").trim().to_owned());
+    }
+    if let Some((_, last)) = head.rsplit_once(',') {
+        out.push(format!("{last}{said}{tail}").trim().to_owned());
     }
     out
 }
@@ -1393,19 +1463,34 @@ fn without_kept(clause: &str) -> String {
     format!("{} {}", &clause[..at], &clause[end..])
 }
 
+/// A live item some clause of a document may leave out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut<'a> {
+    pub item: &'a Item,
+    pub clause: String,
+    /// The clause names the item's id. Otherwise they only share words, which says nothing
+    /// certain: the writer (or the completion check) is asked, and no card comes of it.
+    pub by_id: bool,
+}
+
 /// Each live item a clause of `text` (or a line of `scope_lines`, the document's own out of
-/// scope list) leaves out, with that clause. A clause names one thing: it counts against the
-/// item it is most about (see [`about`]), not every item that shares a couple of its words.
+/// scope list) may leave out, with that clause: the first one that names the item, or else
+/// every one that shares its words, so each can be asked about. A clause names one thing: it
+/// counts against the item it is most about (see [`about`]), not every item that shares a
+/// couple of its words.
 pub fn contradictions<'a>(
     ledger: &'a Ledger,
     text: &str,
     scope_lines: &[String],
-) -> Vec<(&'a Item, String)> {
+) -> Vec<LeftOut<'a>> {
     let mut clauses = left_out_clauses(text);
-    clauses.extend(scope_lines.iter().cloned());
+    for line in scope_lines {
+        clauses.push(line.clone());
+        clauses.extend(left_out_clauses(line));
+    }
     let live = ledger.live();
-    let mut hit: BTreeMap<&str, String> = BTreeMap::new();
-    for clause in &clauses {
+    let mut hits: BTreeMap<&str, Vec<LeftOut>> = BTreeMap::new();
+    for clause in clauses.iter().map(|c| c.trim()) {
         let scores: Vec<(&Item, (bool, usize, usize))> = live
             .iter()
             .filter_map(|i| about(clause, i).map(|s| (*i, s)))
@@ -1414,12 +1499,26 @@ pub fn contradictions<'a>(
             continue;
         };
         for (item, _) in scores.into_iter().filter(|(_, s)| *s == best) {
-            hit.entry(item.id.as_str())
-                .or_insert_with(|| clause.trim().to_owned());
+            let found = hits.entry(item.id.as_str()).or_default();
+            // A narrower or wider clause of a sentence already found is the same line.
+            let seen = found
+                .iter()
+                .any(|f| f.clause.contains(clause) || clause.contains(&f.clause));
+            if best.0 && !found.iter().any(|f| f.by_id) {
+                found.clear();
+            } else if seen || found.iter().any(|f| f.by_id) {
+                continue;
+            }
+            found.push(LeftOut {
+                item,
+                clause: clause.to_owned(),
+                by_id: best.0,
+            });
         }
     }
     live.into_iter()
-        .filter_map(|i| hit.remove(i.id.as_str()).map(|c| (i, c)))
+        .filter_map(|i| hits.remove(i.id.as_str()))
+        .flatten()
         .collect()
 }
 
@@ -1527,8 +1626,9 @@ fn clip(s: &str, max: usize) -> String {
 
 /// The violations of a lifecycle document: the plan must deliver every live item (by its id or
 /// a criterion that lists it); the plan, the test specification and the design brief must not
-/// say one is out of scope or not supported; the test specification and the design brief
-/// write each exact string the person or a criterion gave as given (see [`exact_changes`]).
+/// say, naming its id, that one is out of scope or not supported (a line that only shares its
+/// words is [`unclear_violations`]); the test specification and the design brief write each
+/// exact string the person or a criterion gave as given (see [`exact_changes`]).
 pub fn document_violations(
     ledger: &Ledger,
     document_type: DocumentTypeKey,
@@ -1550,7 +1650,8 @@ pub fn document_violations(
     let text = body_text(body);
     let mut out: Vec<Violation> = contradictions(ledger, &text, &[])
         .into_iter()
-        .map(|(item, clause)| {
+        .filter(|l| l.by_id)
+        .map(|LeftOut { item, clause, .. }| {
             Violation::new(
                 CONTRADICTED,
                 String::new(),
@@ -1616,15 +1717,129 @@ pub fn document_violations(
     out
 }
 
+/// The lines of a plan, test specification or design brief that say something is out of scope
+/// or not supported in words an asked item shares, without naming its id. These documents have
+/// no out of scope list to name the item in, so the caller sends one back for them once at
+/// most: the writer delivers the item or keeps the line, and that answer stands.
+pub fn unclear_violations(
+    ledger: &Ledger,
+    document_type: DocumentTypeKey,
+    body: &Value,
+) -> Vec<Violation> {
+    if !matches!(
+        document_type,
+        DocumentTypeKey::Plan | DocumentTypeKey::TestSpec | DocumentTypeKey::UxSpec
+    ) {
+        return Vec::new();
+    }
+    contradictions(ledger, &body_text(body), &[])
+        .into_iter()
+        .filter(|l| !l.by_id)
+        .map(|LeftOut { item, clause, .. }| {
+            Violation::new(
+                UNCLEAR,
+                String::new(),
+                format!(
+                    "the document says \"{}\", and the person asked for {}. If that line leaves the item out, deliver the item and remove the line: only the person drops an asked item. If the line is about something else, keep it.",
+                    clip(&clause, 300),
+                    item.line()
+                ),
+                true,
+            )
+        })
+        .collect()
+}
+
+/// One entry of the requirements' out of scope list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeLine {
+    pub text: String,
+    /// The asked items the writer says this line leaves out; empty when it says none. An id in
+    /// `text` counts as left out as well, whatever this says. None
+    /// when the entry does not say (a plain string, as every version before 0.1.74 reads).
+    pub drops: Option<Vec<String>>,
+}
+
+/// An asked item the requirements leave out, or may leave out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem<'a> {
+    pub item: &'a Item,
+    /// What the document says instead.
+    pub says: String,
+    /// No criterion delivers the item, or the document names it as left out: the person
+    /// decides if a repair round does not fix it. Otherwise a line only shares its words.
+    pub left_out: bool,
+}
+
+/// `document` without the `[asks ASK-1]` its criteria and person checks end with: those ids
+/// name what the line delivers, not what it leaves out.
+fn without_asks(document: &str) -> String {
+    document
+        .lines()
+        .map(|l| l.rsplit_once("[asks ").map_or(l, |(said, _)| said))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What a requirements document does wrong with the asked items: each live item with no
-/// criterion (or eligible person check) that lists it, and each one its out of scope list or
-/// any sentence says is not delivered. `(item, what the document says instead)`.
+/// criterion (or eligible person check) that lists it, each one its out of scope list or a
+/// sentence names as left out, and each one a line only shares words with. `document` is the
+/// text without its out of scope list, which `scope` gives.
 pub fn requirements_problems<'a>(
     ledger: &'a Ledger,
     document: &str,
-    out_of_scope: &[String],
-) -> Vec<(&'a Item, String)> {
-    let mut problems = contradictions(ledger, document, out_of_scope);
+    scope: &[ScopeLine],
+) -> Vec<Problem<'a>> {
+    let live = ledger.live();
+    let mut problems: Vec<Problem> = Vec::new();
+    for item in &live {
+        let named = scope.iter().find(|l| {
+            // An id in the line's own words wins over a `drops` that does not list it.
+            l.drops.as_ref().is_some_and(|d| d.contains(&item.id)) || cites(&l.text, &item.id)
+        });
+        if let Some(line) = named {
+            problems.push(Problem {
+                item,
+                says: line.text.clone(),
+                left_out: true,
+            });
+        }
+    }
+    let unsaid: Vec<String> = scope
+        .iter()
+        .filter(|l| l.drops.is_none())
+        .map(|l| l.text.clone())
+        .collect();
+    for l in contradictions(ledger, &without_asks(document), &unsaid) {
+        match problems.iter_mut().find(|p| p.item.id == l.item.id) {
+            Some(p) if p.left_out => {}
+            // Every line it may be about, so the writer answers for all of them at once.
+            Some(p) => p.says.push_str(&format!("\", \"{}", l.clause)),
+            None => problems.push(Problem {
+                item: l.item,
+                says: l.clause,
+                left_out: l.by_id,
+            }),
+        }
+    }
+    // A criterion that says something is not delivered, and lists the item it is about.
+    for line in document.lines() {
+        let Some((said, asks)) = line.rsplit_once("[asks ") else {
+            continue;
+        };
+        let Some(clause) = left_out_clauses(said).into_iter().next() else {
+            continue;
+        };
+        for item in live.iter().filter(|i| cites(asks, &i.id)) {
+            if !problems.iter().any(|p| p.item.id == item.id) {
+                problems.push(Problem {
+                    item,
+                    says: clause.clone(),
+                    left_out: false,
+                });
+            }
+        }
+    }
     let criteria = criteria_asks(document);
     let manual = eligible_person_check_asks(ledger, document);
     let delivered: BTreeSet<&str> = criteria
@@ -1633,33 +1848,55 @@ pub fn requirements_problems<'a>(
         .map(String::as_str)
         .chain(manual.iter().map(String::as_str))
         .collect();
-    for item in ledger.live() {
-        if !delivered.contains(item.id.as_str()) && !problems.iter().any(|(i, _)| i.id == item.id) {
-            problems.push((item, "no acceptance criterion delivers it".to_owned()));
+    for item in live {
+        if delivered.contains(item.id.as_str()) {
+            continue;
+        }
+        let nothing = "no acceptance criterion delivers it";
+        match problems.iter_mut().find(|p| p.item.id == item.id) {
+            Some(p) if p.left_out => {}
+            // The line may be about something else, so it is quoted next to the reason.
+            Some(p) => {
+                p.says = format!("{nothing} (they also say \"{}\")", clip(&p.says, 300));
+                p.left_out = true;
+            }
+            None => problems.push(Problem {
+                item,
+                says: nothing.to_owned(),
+                left_out: true,
+            }),
         }
     }
-    problems.sort_by_key(|(i, _)| ledger.items.iter().position(|x| x.id == i.id));
+    problems.sort_by_key(|p| ledger.items.iter().position(|x| x.id == p.item.id));
     problems
 }
 
-/// The retry note for a requirements document that leaves items out.
-pub fn retry_note(problems: &[(&Item, String)]) -> String {
+/// The retry note for a requirements document that leaves items out, or may.
+pub fn retry_note(problems: &[Problem]) -> String {
     let lines: Vec<String> = problems
         .iter()
-        .map(|(item, why)| format!("{} — the document: {}", item.line(), clip(why, 300)))
+        .map(|p| {
+            let (item, says) = (p.item.line(), clip(&p.says, 400));
+            if p.left_out {
+                format!("{item} — the document: {says}")
+            } else {
+                format!("{item} — a line may leave it out: \"{says}\"")
+            }
+        })
         .collect();
-    format!(
-        "{RETRY_NOTE} {}. Give each one at least one acceptance criterion that lists its id in \"asks\", and never put an asked item, or part of one, in outOfScope. Only the person drops an asked item; if one truly cannot be built, say why in outOfScope and Tamma asks the person.",
+    let mut note = format!(
+        "{RETRY_NOTE} {}. Give each one at least one acceptance criterion that lists its id in \"asks\", and never put an asked item, or part of one, in outOfScope. Only the person drops an asked item; if one truly cannot be built, say why in an outOfScope entry that names it in \"drops\", and Tamma asks the person.",
         lines.join("; ")
-    )
+    );
+    if problems.iter().any(|p| !p.left_out) {
+        note.push_str(" A line that may leave an item out: if it does, deliver the item and remove the line. If it is about something else, keep it; in outOfScope write it as {\"description\": \"the line\", \"drops\": []}, without an asked item's id in the line.");
+    }
+    note
 }
 
-/// Each delivered line that says a live item is not delivered: the added lines of a diff
+/// Each delivered line that says, or may say, a live item is not delivered: the added lines of a diff
 /// (the delivered SPEC.md, README, code comments), or a delivered document's text.
-pub fn delivered_contradictions<'a>(
-    ledger: &'a Ledger,
-    delivered: &str,
-) -> Vec<(&'a Item, String)> {
+pub fn delivered_contradictions<'a>(ledger: &'a Ledger, delivered: &str) -> Vec<LeftOut<'a>> {
     let added: String = if delivered
         .lines()
         .any(|l| l.starts_with("+++ ") || l.starts_with("diff --git"))
@@ -3786,6 +4023,159 @@ mod tests {
             ]
         );
         assert_eq!(l.items[2].kind, SourceKind::Answer);
+    }
+
+    /// #1229: an answer that says the ticket leaves it open asks for nothing. A request in the
+    /// same answer is kept, and a report that something in the product is missing is a request.
+    #[test]
+    fn an_answer_that_the_ticket_does_not_specify_is_not_an_ask() {
+        let asks = |text: &str| -> Vec<String> {
+            let answer = Source {
+                id: "a1".into(),
+                kind: SourceKind::Answer,
+                text: text.into(),
+            };
+            build(&[answer])
+                .items
+                .into_iter()
+                .map(|i| i.quote)
+                .collect()
+        };
+        for open in [
+            "No preference; the ticket doesn't specify that.",
+            "No preference; the ticket doesn’t specify that…",
+            "The ticket does not specify that.",
+            "The requirements don't mention it.",
+        ] {
+            assert_eq!(asks(open), Vec::<String>::new(), "{open}");
+        }
+        assert_eq!(
+            asks("The ticket doesn't specify that, but show the old time too"),
+            ["show the old time too"]
+        );
+        for request in [
+            "The export doesn't specify the currency.",
+            "The ticket page doesn't mention the owner.",
+        ] {
+            assert_eq!(asks(request), [request]);
+        }
+        // Kept whole when anything of substance follows: an extra ask is seen, a lost one isn't.
+        for (text, kept) in [
+            ("The API request doesn't specify a content type.", None),
+            (
+                "The support ticket doesn't state the customer's name.",
+                None,
+            ),
+            ("The error description doesn't mention the field.", None),
+            ("The error description doesn't mention it.", None),
+            (
+                "The spec doesn't define a rate limit so cap it at 100 per minute.",
+                None,
+            ),
+            (
+                "The spec doesn't define that so cap it at 100 per minute.",
+                None,
+            ),
+            ("The ticket doesn't cover exports: add CSV export", None),
+            ("The ticket doesn't cover that: add CSV export", None),
+            (
+                "The ticket doesn't cover that, so add CSV export",
+                Some("so add CSV export"),
+            ),
+        ] {
+            assert_eq!(asks(text), [kept.unwrap_or(text)], "{text}");
+        }
+        // The list is English only: the same answer in Arabic is still read as an ask.
+        assert_eq!(asks("لا تفضيل؛ التذكرة لا تحدد ذلك.").len(), 1);
+    }
+
+    /// Only an answer can say that the ticket leaves something open. In the ticket or a message
+    /// the same words are part of the request.
+    #[test]
+    fn a_ticket_that_says_something_is_not_specified_asks_for_it() {
+        for text in [
+            "The API request doesn't specify a content type.",
+            "The support ticket doesn't state the customer's name.",
+            "The error description doesn't mention the field.",
+            "The spec doesn't define a rate limit so cap it at 100 per minute.",
+            "The ticket doesn't cover exports: add CSV export",
+            "The ticket doesn't specify that.",
+        ] {
+            for written in [text.to_owned(), format!("- {text}")] {
+                let l = build(&[message("m1", &written)]);
+                assert_eq!(quotes(&l), [text], "{written}");
+            }
+            // A person's reply on a card is a message too.
+            let l = build(&[Source {
+                id: "r1".into(),
+                kind: SourceKind::Reply,
+                text: text.into(),
+            }]);
+            assert_eq!(quotes(&l), [text]);
+        }
+    }
+
+    /// An id anywhere in the sentence is what it is about, not only next to the phrase.
+    #[test]
+    fn an_id_before_the_colon_names_the_item() {
+        let l = build(&[message(
+            "m1",
+            "When a booking is cancelled, the room is free for that time again.",
+        )]);
+        for text in [
+            "Note on ASK-1: freeing the room when a booking is cancelled is not supported.",
+            "ASK-1: freeing the room is not supported.",
+            "About ASK-1: this is not supported.",
+            "See ASK-1, out of scope: Excel, PDF",
+        ] {
+            let found = contradictions(&l, text, &[]);
+            assert_eq!(found.len(), 1, "{text}: {found:?}");
+            assert!(found[0].by_id, "{text}: {found:?}");
+            let plan = document_violations(
+                &l,
+                DocumentTypeKey::TestSpec,
+                &serde_json::json!({"summary": text}),
+                None,
+            );
+            assert_eq!(plan.len(), 1, "{text}: {plan:?}");
+            assert_eq!(plan[0].code, CONTRADICTED);
+        }
+        // Another sentence's id is not this one's.
+        assert!(contradictions(&l, "T1 delivers ASK-1. Excel is not supported.", &[]).is_empty());
+    }
+
+    /// The text of an out of scope entry that names an item leaves it out, whatever its `drops`
+    /// says, and a real drop with no criterion is found with `drops: []` too.
+    #[test]
+    fn an_id_in_an_out_of_scope_entry_wins_over_its_drops() {
+        let l = build(&[message(
+            "m1",
+            "- When a booking is cancelled, the room is free for that time again\n- Export the bookings as CSV",
+        )]);
+        let both = "## Acceptance criteria\n\n- AC-1: The room is free again. [asks ASK-1]\n- AC-2: CSV export. [asks ASK-2]\n";
+        let left_out = |document: &str, text: &str, drops: &[&str]| -> Vec<String> {
+            let line = ScopeLine {
+                text: text.into(),
+                drops: Some(drops.iter().map(|d| (*d).to_owned()).collect()),
+            };
+            requirements_problems(&l, document, &[line])
+                .into_iter()
+                .filter(|p| p.left_out)
+                .map(|p| p.item.id.clone())
+                .collect()
+        };
+        let named = "ASK-1: freeing the room is out of scope";
+        assert_eq!(left_out(both, named, &[]), ["ASK-1"]);
+        assert_eq!(left_out(both, named, &["ASK-2"]), ["ASK-1", "ASK-2"]);
+        assert_eq!(
+            left_out(both, "Restoring a cancelled booking", &[]),
+            [""; 0]
+        );
+        let one = "## Acceptance criteria\n\n- AC-1: CSV export. [asks ASK-2]\n";
+        assert_eq!(
+            left_out(one, "Freeing the room when a booking is cancelled", &[]),
+            ["ASK-1"]
+        );
     }
 
     #[test]

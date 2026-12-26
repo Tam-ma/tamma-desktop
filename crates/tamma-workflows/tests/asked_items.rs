@@ -139,6 +139,11 @@ struct CompletionChat {
     sources: Mutex<Vec<Vec<String>>>,
     /// Tamma's chat replies, in order, for anything but the completion check.
     orc: Mutex<VecDeque<ChatReply>>,
+    /// The answer for each line that only shares words with an asked item: does it leave the
+    /// item out? None gives no answer.
+    left_out: Mutex<Option<bool>>,
+    /// The lines the completion check was asked about, one list per check.
+    lines_asked: Mutex<Vec<Value>>,
 }
 
 impl ChatModel for CompletionChat {
@@ -172,9 +177,16 @@ impl ChatModel for CompletionChat {
         } else {
             "local_merge"
         };
+        let mut reply = json!({"landing_goal": goal, "sources": groups, "tasks": tasks});
+        if let Some(lines) = evidence["maybe_left_out"].as_array() {
+            self.lines_asked.lock().unwrap().push(json!(lines));
+            if let Some(answer) = *self.left_out.lock().unwrap() {
+                reply["left_out"] = json!(vec![answer; lines.len()]);
+            }
+        }
         Ok(ChatReply {
             models: Default::default(),
-            text: json!({"landing_goal": goal, "sources": groups, "tasks": tasks}).to_string(),
+            text: reply.to_string(),
             tool_calls: vec![],
             provider_instance_id: Some("tamma-chat".into()),
             output_tokens: 8,
@@ -594,7 +606,7 @@ fn a_plan_that_drops_the_room_or_says_it_is_out_of_scope_is_repaired() {
     if let Some(o) = silent.as_object_mut() {
         o.remove("acceptanceTests");
     }
-    for (body, code) in [(plan, asked::CONTRADICTED), (silent, asked::MISSING)] {
+    for (body, code) in [(plan, asked::UNCLEAR), (silent, asked::MISSING)] {
         let run = open(Harness::new());
         run.h.agent.push_body(K::Plan, body);
         let (work, req) = run.start("adl.plan", None);
@@ -645,7 +657,7 @@ fn a_test_spec_that_says_the_room_is_not_supported_is_repaired() {
     run.approve(&req);
     assert!(
         run.repair_codes("test-spec")
-            .contains(&asked::CONTRADICTED.to_owned()),
+            .contains(&asked::UNCLEAR.to_owned()),
         "{:?}",
         run.h.event_types()
     );
@@ -716,7 +728,13 @@ fn only_the_person_drops_the_room_on_a_card_and_then_it_is_no_longer_required() 
         let (work, req) = run.start("adl.plan", None);
         let room = room_item(&run.ledger(&work));
         let room_id = room["id"].as_str().unwrap().to_owned();
-        assert_eq!(room["proposed_drop"], OUT_OF_SCOPE, "{room}");
+        assert!(
+            room["proposed_drop"]
+                .as_str()
+                .unwrap()
+                .contains(OUT_OF_SCOPE),
+            "{room}"
+        );
         assert_eq!(
             run.h
                 .events_of("REQUIREMENTS.ASKED.RECORDED")
@@ -820,7 +838,7 @@ fn the_roombook_wording_is_found_as_leaving_the_room_out() {
     let room = room_id();
     let found = asked::contradictions(&l, PLAN_SAYS, &[]);
     assert_eq!(
-        found.iter().map(|(i, _)| i.id.clone()).collect::<Vec<_>>(),
+        found.iter().map(|l| l.item.id.clone()).collect::<Vec<_>>(),
         vec![room.clone()]
     );
     let diff = format!(
@@ -832,12 +850,12 @@ fn the_roombook_wording_is_found_as_leaving_the_room_out() {
     );
     let found = asked::delivered_contradictions(&l, &diff);
     assert_eq!(
-        found.iter().map(|(i, _)| i.id.clone()).collect::<Vec<_>>(),
+        found.iter().map(|l| l.item.id.clone()).collect::<Vec<_>>(),
         vec![room.clone()]
     );
     let found = asked::contradictions(&l, "", &[OUT_OF_SCOPE.to_owned()]);
     assert_eq!(
-        found.iter().map(|(i, _)| i.id.clone()).collect::<Vec<_>>(),
+        found.iter().map(|l| l.item.id.clone()).collect::<Vec<_>>(),
         vec![room]
     );
     // What the roombook requirements also put out of scope is not an asked item.
@@ -2053,5 +2071,343 @@ fn a_loose_comparison_leaves_a_mutation_uncaught_and_says_so() {
             .iter()
             .any(|e| e["caught"] == false && e["failed_tests"] == 0),
         "{mutated:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// #1220: a line that names something next to an asked item is not a drop.
+
+const FREE_ID: &str = "msg-free";
+/// `ASK-1` and `ASK-2`.
+const FREE: &str =
+    "- When a booking is cancelled, the room is free for that time again.\n- Follow CONTRIBUTING.md.";
+/// Shares two of its three words with `ASK-1`, and nobody asked for it.
+const NEXT_TO_IT: &str = "Restoring a cancelled booking";
+/// Puts `ASK-1` itself out of scope.
+const DROPS_IT: &str = "Freeing the room when a booking is cancelled";
+
+fn ids(of: &[&str]) -> Vec<String> {
+    of.iter().map(|i| (*i).to_owned()).collect()
+}
+
+/// Requirements whose criterion delivers `asks`, with `scope` as the out of scope list.
+fn scoped(asks: &[&str], scope: Value) -> Value {
+    let mut reply = write_reply(&ids(asks), &[]);
+    reply["outOfScope"] = scope;
+    reply
+}
+
+/// Starts the request [`FREE`] as `definition`, each write reply in `replies` in turn.
+fn start_free(run: &Run, replies: &[Value]) -> (String, String) {
+    for r in replies {
+        run.model.push("write", r.clone());
+    }
+    run.start_messages("adl.plan", None, &[(FREE_ID, FREE)])
+}
+
+fn proposed(run: &Run, work: &str) -> Vec<String> {
+    run.ledger(work)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i.get("proposed_drop").is_some())
+        .map(|i| i["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn drop_cards(run: &Run, work: &str) -> usize {
+    run.wf.task_inbox(json!({"workflow_id": work})).unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["kind"] == asked::TASK_KIND)
+        .count()
+}
+
+/// The case of #1220: a criterion delivers the item and the out of scope list names something
+/// next to it. The same reply twice is asked about once, and no card asks the person to drop
+/// what they asked for.
+#[test]
+fn a_line_next_to_a_delivered_item_never_makes_a_drop_card() {
+    let run = open(Harness::new());
+    let reply = scoped(&["ASK-1", "ASK-2"], json!([NEXT_TO_IT]));
+    let (work, req) = start_free(&run, &[reply.clone(), reply]);
+    let write = run.model.prompts("write");
+    assert_eq!(write.len(), 2, "asked about once");
+    let r = run.requirements(&req);
+    assert!(
+        r["document"].as_str().unwrap().contains(NEXT_TO_IT),
+        "the person sees the list before approving: {r}"
+    );
+    run.approve(&req);
+    assert_eq!(drop_cards(&run, &work), 0);
+    assert_eq!(proposed(&run, &work), Vec::<String>::new());
+    let s = run.status(&work);
+    assert_eq!(s["status"], "completed", "{s}");
+}
+
+/// The same line in a plan: asked about once, then its answer stands.
+#[test]
+fn a_plan_line_next_to_a_delivered_item_is_sent_back_once() {
+    let run = open(Harness::new());
+    *run.chat.left_out.lock().unwrap() = Some(false);
+    let mut plan = tamma_workflows::documents::examples::valid_example(K::Plan);
+    plan["acceptanceTests"] = json!([{"criterion": "AC-1", "test": "ac1_is_met"}]);
+    plan["summary"] = json!(format!("Out of scope: {NEXT_TO_IT}."));
+    for _ in 0..6 {
+        run.h.agent.push_body(K::Plan, plan.clone());
+    }
+    let (work, req) = start_free(&run, &[scoped(&["ASK-1", "ASK-2"], json!([]))]);
+    run.approve(&req);
+    let s = run.status(&work);
+    assert_eq!(s["status"], "completed", "{:?}", run.repair_codes("plan"));
+    assert_eq!(run.repair_codes("plan").len(), 1);
+}
+
+/// With no repair left there is nobody to ask, so shared words never end on the person's card.
+#[test]
+fn a_plan_line_next_to_an_item_in_the_last_reply_stands() {
+    let run = open(Harness::new());
+    *run.chat.left_out.lock().unwrap() = Some(false);
+    let mut silent = tamma_workflows::documents::examples::valid_example(K::Plan);
+    silent.as_object_mut().unwrap().remove("acceptanceTests");
+    let mut plan = silent.clone();
+    plan["acceptanceTests"] = json!([{"criterion": "AC-1", "test": "ac1_is_met"}]);
+    plan["summary"] = json!(format!("Out of scope: {NEXT_TO_IT}."));
+    for body in [silent.clone(), silent, plan.clone(), plan] {
+        run.h.agent.push_body(K::Plan, body);
+    }
+    let (work, req) = start_free(&run, &[scoped(&["ASK-1", "ASK-2"], json!([]))]);
+    run.approve(&req);
+    let codes = run.repair_codes("plan");
+    assert_eq!(run.status(&work)["status"], "completed", "{codes:?}");
+    assert!(!codes.contains(&asked::UNCLEAR.to_owned()), "{codes:?}");
+}
+
+/// Delivers a SPEC.md with `line` for the request [`FREE`]; the completion check answers
+/// `left_out` for a line that only shares words with an item. (verdict, lines asked about)
+fn delivered_with(line: &str, left_out: Option<bool>) -> (String, Vec<Value>) {
+    let (h, repo) = Harness::new().with_git();
+    let run = open(h);
+    *run.chat.left_out.lock().unwrap() = left_out;
+    let spec = format!("## Bookings\n\n{line}\n");
+    run.h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("SPEC.md", spec.as_str()),
+            (
+                "tests/free.rs",
+                "#[test]\nfn ac1_frees() { assert!(true); }\n",
+            ),
+        ],
+    );
+    run.h.runner.outcomes(&[false, true, true, true, true]);
+    run.model
+        .push("write", scoped(&["ASK-1", "ASK-2"], json!([])));
+    let (work, req) = run.start_messages("adl.issue-to-pr", Some(&repo), &[(FREE_ID, FREE)]);
+    run.approve(&req);
+    let s = run.status(&work);
+    let verdict = s["completion_check"]["verdict"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{s} {:?}", run.h.event_types()))
+        .to_owned();
+    let lines = run.chat.lines_asked.lock().unwrap().clone();
+    (verdict, lines)
+}
+
+/// The same line in the delivered SPEC.md: the completion check says whether it leaves the
+/// item out.
+#[test]
+fn a_delivered_line_next_to_an_item_is_done_when_the_check_says_it_leaves_nothing_out() {
+    let (verdict, lines) = delivered_with(&format!("{NEXT_TO_IT} is not supported."), Some(false));
+    assert_eq!(verdict, "all_done");
+    // The check after the merge reuses the answer given before it, for the same lines.
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
+/// The writer can say so in its first reply: `drops` is empty, and nothing is sent back.
+#[test]
+fn a_line_that_says_it_drops_nothing_is_accepted_at_once() {
+    let run = open(Harness::new());
+    let scope = json!([{"description": NEXT_TO_IT, "drops": []}]);
+    let (work, req) = start_free(&run, &[scoped(&["ASK-1", "ASK-2"], scope)]);
+    let write = run.model.prompts("write");
+    assert_eq!(write.len(), 1);
+    assert!(write[0].contains("\"drops\""), "the writer is told how");
+    assert_eq!(proposed(&run, &work), Vec::<String>::new());
+    let doc = run.requirements(&req)["document"].to_string();
+    assert!(doc.contains(NEXT_TO_IT), "{doc}");
+}
+
+/// An item that is really put out of scope: sent back the first time, also when a criterion
+/// lists it, and on the person's card when the writer names it or no criterion delivers it.
+#[test]
+fn an_item_put_out_of_scope_reaches_the_person_with_and_without_a_criterion() {
+    let named = json!([{"description": DROPS_IT, "drops": ["ask-1"]}]);
+    let by_id = json!([format!("ASK-1: {DROPS_IT}")]);
+    for (case, asks, second) in [
+        ("named", &["ASK-1", "ASK-2"][..], named.clone()),
+        ("id in the line", &["ASK-1", "ASK-2"][..], by_id),
+        ("named, no criterion", &["ASK-2"][..], named),
+        ("no criterion", &["ASK-2"][..], json!([DROPS_IT])),
+    ] {
+        let run = open(Harness::new());
+        let first = scoped(asks, json!([DROPS_IT]));
+        let (work, req) = start_free(&run, &[first, scoped(asks, second)]);
+        let write = run.model.prompts("write");
+        assert_eq!(write.len(), 2, "{case}");
+        assert!(write[1].contains(asked::RETRY_NOTE), "{case}");
+        assert_eq!(proposed(&run, &work), ["ASK-1"], "{case}");
+        run.approve(&req);
+        let task = common::pending_task(&run.wf, &work);
+        assert_eq!(task["kind"], asked::TASK_KIND, "{case}: {task}");
+        let summary = task["summary"].as_str().unwrap();
+        assert!(summary.contains(DROPS_IT), "{case}: {summary}");
+    }
+}
+
+/// An item no criterion delivers goes to the person for that reason. The card quotes a line
+/// next to it as what the document also says, never as the reason.
+#[test]
+fn an_undelivered_item_is_not_blamed_on_a_line_next_to_it() {
+    let run = open(Harness::new());
+    let reply = scoped(&["ASK-2"], json!([NEXT_TO_IT]));
+    let (work, req) = start_free(&run, &[reply.clone(), reply]);
+    run.approve(&req);
+    let task = common::pending_task(&run.wf, &work);
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains(&format!(
+            "no acceptance criterion delivers it (they also say \"{NEXT_TO_IT}\")"
+        )),
+        "{summary}"
+    );
+}
+
+/// A plan that names the item it leaves out is sent back every time, and never accepted.
+#[test]
+fn a_plan_that_names_an_item_as_out_of_scope_is_never_accepted() {
+    let run = open(Harness::new());
+    let mut plan = tamma_workflows::documents::examples::valid_example(K::Plan);
+    plan["acceptanceTests"] = json!([{"criterion": "AC-1", "test": "ac1_is_met"}]);
+    plan["summary"] = json!(format!("Out of scope: {DROPS_IT} (ASK-1)."));
+    for _ in 0..6 {
+        run.h.agent.push_body(K::Plan, plan.clone());
+    }
+    let (work, req) = start_free(&run, &[scoped(&["ASK-1", "ASK-2"], json!([]))]);
+    run.approve(&req);
+    assert_eq!(run.status(&work)["status"], "waiting");
+    let codes = run.repair_codes("plan");
+    assert!(codes.len() > 1, "{codes:?}");
+    assert!(codes.iter().all(|c| c == asked::CONTRADICTED), "{codes:?}");
+}
+
+/// Delivered text that leaves the item out: found when the check says so, when it does not
+/// answer, and, for a line that names the item, whatever it says.
+#[test]
+fn a_delivered_line_that_leaves_an_item_out_is_not_done() {
+    let line = format!("{DROPS_IT} is not supported.");
+    for answer in [Some(true), None] {
+        let (verdict, lines) = delivered_with(&line, answer);
+        assert_eq!(verdict, "not_finished", "{answer:?}");
+        assert!(lines[0].to_string().contains(DROPS_IT), "{lines:?}");
+    }
+    let (verdict, lines) = delivered_with(&format!("ASK-1: {line}"), Some(false));
+    assert_eq!(verdict, "not_finished");
+    assert!(lines.is_empty(), "the id already says so: {lines:?}");
+}
+
+/// The three later documents tell a line that names an item from one that shares its words.
+#[test]
+fn later_documents_tell_a_named_item_from_shared_words() {
+    let l = asked::build(&[Source {
+        id: FREE_ID.into(),
+        kind: SourceKind::Message,
+        text: FREE.into(),
+    }]);
+    let count = |found: Vec<tamma_workflows::documents::Violation>, code: &str| {
+        found.iter().filter(|v| v.code == code).count()
+    };
+    for kind in [K::Plan, K::TestSpec, K::UxSpec] {
+        for (line, by_id, unclear) in [
+            (format!("Out of scope: {NEXT_TO_IT}."), 0, 1),
+            (format!("Out of scope: {DROPS_IT}."), 0, 1),
+            (format!("Out of scope: {DROPS_IT} (ASK-1)."), 1, 0),
+            (format!("ASK-1: {DROPS_IT} is not supported."), 1, 0),
+            (format!("AC-1: {DROPS_IT}."), 0, 0),
+        ] {
+            let body = json!({"summary": line});
+            let named = asked::document_violations(&l, kind, &body, None);
+            assert_eq!(count(named, asked::CONTRADICTED), by_id, "{kind:?} {line}");
+            let shared = asked::unclear_violations(&l, kind, &body);
+            assert_eq!(count(shared, asked::UNCLEAR), unclear, "{kind:?} {line}");
+        }
+    }
+}
+
+/// Arabic: `drops` works in any language. By words, only the out of scope list is read, and
+/// only words spelled the same count; the phrases that say "not supported" are English.
+#[test]
+fn an_arabic_item_is_linked_by_id_like_any_other() {
+    const ASK: &str = "عند إلغاء الحجز تصبح الغرفة متاحة في ذلك الوقت.";
+    const NEXT: &str = "استعادة الحجز عند إلغاء";
+    const DROP: &str = "إتاحة الغرفة عند إلغاء الحجز";
+    let start = |replies: &[Value]| {
+        let run = open(Harness::new());
+        for r in replies {
+            run.model.push("write", r.clone());
+        }
+        let (work, _) = run.start_messages("adl.plan", None, &[(FREE_ID, ASK)]);
+        (run.model.prompts("write").len(), proposed(&run, &work))
+    };
+    let next = scoped(&["ASK-1"], json!([NEXT]));
+    assert_eq!(start(&[next.clone(), next]), (2, vec![]));
+    let named = json!([{"description": DROP, "drops": ["ASK-1"]}]);
+    assert_eq!(
+        start(&[scoped(&["ASK-1"], json!([DROP])), scoped(&["ASK-1"], named)]),
+        (2, ids(&["ASK-1"]))
+    );
+}
+
+/// Each line that shares an item's words is asked about, so an answer about one never hides
+/// another; a narrower clause of the same sentence is not asked about again.
+#[test]
+fn every_line_that_shares_an_items_words_is_found() {
+    let l = asked::build(&[Source {
+        id: FREE_ID.into(),
+        kind: SourceKind::Message,
+        text: FREE.into(),
+    }]);
+    let first = format!("{NEXT_TO_IT} is not supported.");
+    let second = format!("{DROPS_IT} is not supported.");
+    let clauses = |text: &str| -> Vec<(String, bool)> {
+        asked::contradictions(&l, text, &[])
+            .into_iter()
+            .map(|f| (f.clause, f.by_id))
+            .collect()
+    };
+    assert_eq!(
+        clauses(&format!("{first}\n\n{second}\n\n{second}")),
+        [(first.clone(), false), (second.clone(), false)]
+    );
+    // Once a line names the item, that is the answer.
+    assert_eq!(
+        clauses(&format!("{first}\n\n{second}\n\nASK-1 is out of scope.")),
+        [("ASK-1 is out of scope.".to_owned(), true)]
+    );
+    let problems = asked::requirements_problems(
+        &l,
+        "## Acceptance criteria\n\n- AC-1: Works. [asks ASK-1, ASK-2]\n",
+        &[NEXT_TO_IT, DROPS_IT].map(|text| asked::ScopeLine {
+            text: text.into(),
+            drops: None,
+        }),
+    );
+    assert_eq!(problems.len(), 1);
+    assert!(!problems[0].left_out);
+    let note = asked::retry_note(&problems);
+    assert!(
+        note.contains(NEXT_TO_IT) && note.contains(DROPS_IT),
+        "{note}"
     );
 }
