@@ -20,9 +20,10 @@ A full fix is coming: Codex will then run in Tamma without these entries, and yo
 
 ## Files Codex's commands can't read
 
-Commands that Codex runs in Tamma can't read your keys and sign-in files, your browser's and other tools' data, Tamma's own data, or `.env` files of this and your other projects. This also holds for a command you allowed. If a command needs a value from such a file, run it yourself.
+Commands that Codex runs in Tamma can't read your keys and sign-in files, your browser's and other tools' data, Tamma's own data, or the `.env` files Tamma finds in this project, in the folders above it and in your home folder. This also holds for a command you allowed. If a command needs a value from such a file, run it yourself.
 
-- Tamma looks for `.env` files before each message. One that is made while Codex works is closed from the next message on. `.env.example`, `.env.sample` and `.env.template` stay readable.
+- Tamma looks for `.env` files before each message. One that is made while Codex works is closed from the next message on. In this project, `.env.example`, `.env.sample` and `.env.template` stay readable.
+- `.env` files of a project somewhere else, for example on another drive, are not closed.
 - Outside the project, on Linux and Windows, Tamma searches up to three folders deep (and stops after 100,000 entries) when looking for other projects' `.env` files.
 - Your Git settings are closed too, because they can hold passwords. Codex's commands get your name, your email and what a commit needs, but no passwords and no aliases.
 - If you sign your commits, Codex can't make one: the commit stops with a message, and you can make it yourself.
