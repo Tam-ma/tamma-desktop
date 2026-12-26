@@ -1,0 +1,132 @@
+name: Old-version update check
+
+# Proves an older published install keeps its data, Orchestrator id, settings and keychain keys
+# when upgraded straight to a newer published release on a throwaway macOS runner.
+#
+# Two jobs:
+# - upgrade-data (macos-latest): downloads the published CLI and Desktop app archives for `from`
+#   and `to` (verified against SHA256SUMS.txt), fills `from`, snapshots every SQLite DB, updates
+#   in place to `to`, checks start 1, start 2, and a `kill -9` during first start.
+# - live-update-feed (ubuntu-latest): checks that the live updater feed URL inside `from`'s
+#   tauri.conf.json offers `to` for macOS arm64 and that its minisign signature verifies with
+#   `from`'s updater public key (the unmodified `from` desktop app cannot be driven headlessly).
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: "Old published release tag to populate and upgrade from"
+        type: string
+        default: "v0.1.26"
+      to:
+        description: "New published release tag to upgrade to"
+        type: string
+        default: "v0.1.79"
+  pull_request:
+    paths:
+      - ".github/workflows/old-version-update.yml"
+      - "scripts/ci/old-version-update/**"
+      - "scripts/verify-update-signature.py"
+      - "scripts/test-verify-update-signature.py"
+      - "scripts/requirements/verify-update-signature.txt"
+
+permissions: {}
+
+concurrency:
+  group: old-version-update-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  upgrade-data:
+    name: Upgrade data (${{ inputs.from || 'v0.1.26' }} -> ${{ inputs.to || 'v0.1.79' }})
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      FROM_TAG: ${{ inputs.from || 'v0.1.26' }}
+      TO_TAG: ${{ inputs.to || 'v0.1.79' }}
+      RELEASE_REPO: Tam-ma/tamma-desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Self-test snapshot, comparison and loss detection
+        run: |
+          set -euo pipefail
+          python -I scripts/ci/old-version-update/test_upgrade_compare.py
+
+      - name: Run published old -> new macOS upgrade test (start 1, start 2, kill -9)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -I scripts/ci/old-version-update/run_upgrade_test.py \
+            --from-tag "$FROM_TAG" \
+            --to-tag "$TO_TAG" \
+            --release-repo "$RELEASE_REPO" \
+            --artifacts-dir upgrade-artifacts
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: old-version-update-artifacts
+          path: upgrade-artifacts
+          if-no-files-found: warn
+          retention-days: 14
+
+  live-update-feed:
+    name: Live updater feed (${{ inputs.from || 'v0.1.26' }} -> ${{ inputs.to || 'v0.1.79' }})
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      FROM_TAG: ${{ inputs.from || 'v0.1.26' }}
+      TO_TAG: ${{ inputs.to || 'v0.1.79' }}
+      RELEASE_REPO: Tam-ma/tamma-desktop
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install and test the updater signature checker
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
+            -r scripts/requirements/verify-update-signature.txt
+          python -I scripts/test-verify-update-signature.py
+
+      - name: Extract tauri.conf.json from the old release tag
+        run: |
+          set -euo pipefail
+          if [[ ! "$FROM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid from tag: $FROM_TAG"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "refs/tags/${FROM_TAG}:refs/tags/${FROM_TAG}"
+          git show "${FROM_TAG}:apps/desktop/src-tauri/tauri.conf.json" > from-tauri.conf.json
+
+      - name: Verify live feed offers target version and verifies with old release pubkey
+        run: |
+          set -euo pipefail
+          python -I scripts/ci/old-version-update/verify_feed.py \
+            --from-conf from-tauri.conf.json \
+            --to-tag "$TO_TAG" \
+            --repo-root . \
+            --release-repo "$RELEASE_REPO"
