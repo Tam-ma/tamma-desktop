@@ -1,4 +1,4 @@
-//! Updates are checked and staged only in response to user actions.
+//! Updates are checked on schedule or on request, and downloaded and installed only on user action.
 use crate::daemon_link::DaemonLink;
 use serde::Serialize;
 use std::sync::Arc;
