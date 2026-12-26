@@ -214,6 +214,9 @@ pub const CHOICE_RETRY: &str = "retry";
 /// Try again with the person's guidance (at a [`super::debug::REPEATING`] wait).
 pub const CHOICE_MORE_INFO: &str = "more_info";
 pub const CHOICE_ABORT: &str = "abort";
+/// What every wait that offers [`CHOICE_ABORT`] calls it. It says the run ends, so a person does
+/// not mistake it for the card's own Cancel button.
+pub const ABORT_LABEL: &str = "Stop this run";
 pub const NEEDS_DEBUG: &str = "needs_debug";
 /// The debug run a hand-off started ended without a confirmed root cause (escalated, halted,
 /// failed): the coding run escalates with it instead of retrying the same way.
@@ -3049,7 +3052,7 @@ impl State {
             ),
             options: vec![
                 WaitChoice::new(CHOICE_RETRY, "Retry with the root cause"),
-                WaitChoice::new(CHOICE_ABORT, "Stop the run"),
+                WaitChoice::new(CHOICE_ABORT, ABORT_LABEL),
             ],
             questions: Vec::new(),
             action_key: None,
@@ -3082,7 +3085,7 @@ impl State {
             options: vec![
                 WaitChoice::new(CHOICE_RESTORE_RED_TESTS, "Restore the tests and try again"),
                 WaitChoice::new(CHOICE_APPROVE_RED_EDIT, "Approve the change to the tests"),
-                WaitChoice::new(CHOICE_ABORT, "Stop the run"),
+                WaitChoice::new(CHOICE_ABORT, ABORT_LABEL),
             ],
             questions: Vec::new(),
             action_key: None,
@@ -3398,7 +3401,7 @@ impl State {
             question: format!("{}: the same result {used} times in a row ({what}). Tamma stopped instead of trying again the same way. Tell it what to change and it tries again, or stop.", stage_label(from, false)),
             options: vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
-                WaitChoice::new(CHOICE_ABORT, "Stop"),
+                WaitChoice::new(CHOICE_ABORT, ABORT_LABEL),
             ],
             questions: Vec::new(),
             action_key: None,
@@ -3476,7 +3479,7 @@ impl State {
             question: format!("{}: the run took {steps} steps without finishing ({minutes} minutes of work{debug}). Tamma stopped instead of going on the same way. Tell it what to change and it tries again, or stop.", stage_label(&stage, false)),
             options: vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
-                WaitChoice::new(CHOICE_ABORT, "Stop"),
+                WaitChoice::new(CHOICE_ABORT, ABORT_LABEL),
             ],
             questions: Vec::new(),
             action_key: None,
@@ -3686,7 +3689,7 @@ fn person_options(recommended: &str, when: &str) -> Vec<WaitChoice> {
         }
     }
     let mut options: Vec<WaitChoice> = order.into_iter().flat_map(group).collect();
-    options.push(WaitChoice::new(CHOICE_ABORT, "Cancel the run"));
+    options.push(WaitChoice::new(CHOICE_ABORT, ABORT_LABEL));
     options
 }
 
@@ -3713,6 +3716,15 @@ pub fn stage_label(stage: &str, waiting_for_human: bool) -> &'static str {
 mod tests {
     use super::super::receipt::{ActionOutcome, CodingCheck, Status};
     use super::*;
+
+    /// The choice that ends the run says so, on every wait that offers it.
+    fn assert_abort_says_stop_this_run(options: &[WaitChoice]) {
+        let abort = options
+            .iter()
+            .find(|o| o.id == CHOICE_ABORT)
+            .expect("offers abort");
+        assert_eq!(abort.label, "Stop this run");
+    }
 
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SHA2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -4460,6 +4472,7 @@ mod tests {
         assert!(w.question.contains("3 times in a row"), "{}", w.question);
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, [CHOICE_MORE_INFO, CHOICE_ABORT]);
+        assert_abort_says_stop_this_run(&w.options);
         // Retry with guidance: the stage runs again with the person's words and a fresh budget.
         let retry = s.apply_human(
             Some(CHOICE_MORE_INFO),
@@ -4542,6 +4555,7 @@ mod tests {
             ids,
             [missing_tool::CHOICE_PROCEED, CHOICE_MORE_INFO, CHOICE_ABORT]
         );
+        assert_abort_says_stop_this_run(&w.options);
 
         // Skip: the step runs again, told to report the wrangler checks as n/a.
         let skipped = s.apply_human(Some(missing_tool::CHOICE_PROCEED), None, 0);
@@ -4638,6 +4652,7 @@ mod tests {
         );
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, [CHOICE_MORE_INFO, CHOICE_ABORT]);
+        assert_abort_says_stop_this_run(&w.options);
         let retry = s.apply_human(
             Some(CHOICE_MORE_INFO),
             Some("Give the looped tests literal titles."),
@@ -4805,6 +4820,7 @@ mod tests {
         assert_eq!(w.reason_code.as_deref(), Some(NEEDS_DEBUG));
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, [CHOICE_RETRY, CHOICE_ABORT]);
+        assert_abort_says_stop_this_run(&w.options);
         // A retry without the root cause asks again.
         let again = s.apply_human(Some(CHOICE_RETRY), Some("  "), 0);
         assert!(again.pending.is_some());
@@ -6074,6 +6090,7 @@ mod tests {
                 CHOICE_ABORT
             ]
         );
+        assert_abort_says_stop_this_run(&s.pending.as_ref().unwrap().options);
         let q = &s.pending.as_ref().unwrap().question;
         assert!(
             q.contains("cosmetic-x: impact cosmetic (IMPACT_WHY); probability rare (PROB_WHY)"),
@@ -6645,6 +6662,7 @@ mod tests {
                 CHOICE_ABORT
             ]
         );
+        assert_abort_says_stop_this_run(&w.options);
         assert!(w
             .question
             .contains("the failing tests were edited (3 times)"));

@@ -210,6 +210,11 @@ export class DemoTransport implements Transport {
     this.ops.statusAnswer = answer;
   }
 
+  /** The demo coding run waits on the person over a change to its frozen tests. */
+  waitOnRedEdit(): void {
+    this.ops.devruns.waitOnRedEdit();
+  }
+
   /** What `orc.queue.list` answers (the demo reads every message at once, so it is empty). */
   chatQueue: Record<string, unknown>[] = [];
   /** Why the queue is paused (`paused`, `resumes_itself`), when it is. */

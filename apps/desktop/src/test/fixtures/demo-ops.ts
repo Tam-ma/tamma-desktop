@@ -113,7 +113,7 @@ export class DemoOps {
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
   private readonly requirements: DemoRequirements;
-  private readonly devruns: DemoDevruns;
+  readonly devruns: DemoDevruns;
 
   constructor(
     private readonly state: () => DaemonSnapshot,

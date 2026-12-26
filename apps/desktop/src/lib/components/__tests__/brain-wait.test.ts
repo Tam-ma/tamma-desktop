@@ -72,7 +72,7 @@ it("treats expires_at_ms === 0 as no deadline and keeps escalation options enabl
   const onRespond = vi.fn(async () => true);
   render(BrainWaitCard, { props: { wait: wait!, now: 1_800_000_000_000, onRespond } });
   const retryBtn = screen.getByRole("button", { name: "Continue with my answer" });
-  const abortBtn = screen.getByRole("button", { name: "Stop this work" });
+  const abortBtn = screen.getByRole("button", { name: "Stop this run" });
   expect(retryBtn).toBeEnabled();
   expect(abortBtn).toBeEnabled();
   await fireEvent.click(retryBtn);

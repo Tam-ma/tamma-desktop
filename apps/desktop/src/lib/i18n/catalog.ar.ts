@@ -2681,7 +2681,7 @@ export const ar: Record<MessageKey, string> = {
   "devruns.choice.no_repro": "المتابعة دون إعادة إنتاج",
   "devruns.choice.escalate": "إحالته إلى شخص",
   "devruns.choice.retry": "حاول مرة أخرى",
-  "devruns.choice.abort": "إلغاء",
+  "devruns.choice.abort": "إيقاف هذا التشغيل",
   "devruns.choice.known_issue": "تم مع مشكلة معروفة (قائمة الانتظار)",
   "devruns.choice.known_issue_fix_next": "تم مع مشكلة معروفة وإصلاحها تاليًا",
   "devruns.choice.tech_debt": "تم، مع تأجيلها كدين تقني (قائمة الانتظار)",

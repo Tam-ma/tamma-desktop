@@ -979,7 +979,7 @@ impl State {
             question,
             vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
-                WaitChoice::new(CHOICE_ABORT, "Stop"),
+                WaitChoice::new(CHOICE_ABORT, super::coding::ABORT_LABEL),
             ],
             Vec::new(),
             0,
@@ -2028,6 +2028,16 @@ mod tests {
         let mut own = State::initial(0);
         own.pause_repeating(GATHER, "again".into());
         assert_eq!(ids(&own), [CHOICE_MORE_INFO, CHOICE_ABORT]);
+        let abort = own
+            .pending
+            .as_ref()
+            .unwrap()
+            .options
+            .iter()
+            .find(|o| o.id == CHOICE_ABORT)
+            .cloned()
+            .unwrap();
+        assert_eq!(abort.label, "Stop this run");
         let mut handoff = State::initial(0);
         handoff.handoff = true;
         let mut repeating = handoff.clone();

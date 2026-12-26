@@ -2680,7 +2680,7 @@ export const en = {
   "devruns.choice.no_repro": "Go on without a reproduction",
   "devruns.choice.escalate": "Hand it to a person",
   "devruns.choice.retry": "Try again",
-  "devruns.choice.abort": "Cancel",
+  "devruns.choice.abort": "Stop this run",
   "devruns.choice.known_issue": "Done with a known issue (backlog)",
   "devruns.choice.known_issue_fix_next": "Done with a known issue and fix it next",
   "devruns.choice.tech_debt": "Done, defer as tech debt (backlog)",
