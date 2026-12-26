@@ -592,6 +592,11 @@ export interface WorkflowRunState {
   codingStalled?: { kind: string; step: string | null };
   /** Its question (a stopped run's card) is held for the Orchestrator: not yours yet, it works. */
   heldForOrchestrator?: boolean;
+  /**
+   * tammad says the wait is its own, on no one (`waiting_on: "machine"`: a timed retry): it
+   * works. Older daemons never send it.
+   */
+  waitsOnMachine?: boolean;
   updatedAt: number;
 }
 

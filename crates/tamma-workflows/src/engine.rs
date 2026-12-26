@@ -2222,6 +2222,11 @@ fn sub_thread_waiting_on(
         .emit(conn)
 }
 
+/// What a waiting run waits on when it waits on Tamma itself, on no one: a timed retry of a
+/// cloud call or of a failed stage. Its `WORKFLOW.RUN.WAITING` and stage sub-thread say so in
+/// `waiting_on`, so readers never take it for a wait on the person.
+const WAITING_ON_MACHINE: &str = "machine";
+
 /// What the person is told while their work, waiting for a flow the store turned off, still
 /// waits because the store's index cannot be read: what is wrong, and that Tamma keeps trying.
 const FLOW_STORE_UNREADABLE_TEXT: &str = "Tamma can't read its flow store right now, so it can't \
@@ -2298,10 +2303,11 @@ fn flow_off_text(run: &str, reason: &str) -> &'static str {
 
 /// What a waiting stage's sub-thread says: `waiting` (Desktop: "Waiting on you") only when
 /// the wait may be on the person. A stage waiting on its own coding run while that run works
-/// on its own (`waiting_on` = `coding`), or on a timed retry of a cloud call, works.
+/// on its own (`waiting_on` = `coding`), on the Orchestrator, or on a timed retry
+/// ([`WAITING_ON_MACHINE`]), works.
 fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str {
     match (gate, waiting_on) {
-        ("devrun", Some("coding")) | ("cloud_backoff", _) | (_, Some("orchestrator")) => "running",
+        ("devrun", Some("coding")) | (_, Some("orchestrator" | WAITING_ON_MACHINE)) => "running",
         // Waiting for the flow store to switch a flow on again: nothing is the person's to
         // answer (they can only cancel), so it never reads "Waiting on you".
         (crate::devruns::FLOW_OFF_GATE, _) => "running",
@@ -4781,10 +4787,15 @@ impl Workflows {
                 wf,
                 "waiting",
                 json!({"stage_id": stage_id, "gate": "cloud_backoff", "reason": "stage_failures",
-                    "retry_after_ms": retry_after_ms, "message": text}),
+                    "retry_after_ms": retry_after_ms, "message": text,
+                    "waiting_on": WAITING_ON_MACHINE}),
             )?;
+            // A timed retry waits on no one: the stage says what a bookmarked `cloud_backoff`
+            // wait says (`sub_thread_wait_status`).
             if let Some(stage) = wf.graph.get(wf.stage_index) {
-                sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+                let on = Some(WAITING_ON_MACHINE);
+                let status = sub_thread_wait_status("cloud_backoff", on);
+                sub_thread_waiting_on(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", status, None, on)?;
             }
             crate::orc::thread_note_listing(tx, wf, "run.paused", &stage_id, text, None, &now)?;
             Ok(true)
@@ -6484,6 +6495,10 @@ impl Workflows {
                             payload["run"] = json!(bookmark_id);
                             payload["message"] = json!(text);
                             crate::orc::thread_note_listing(tx, wf, "run.paused", stage.id(), text, None, &now)?;
+                        }
+                        // A timed cloud retry waits on no one, timer set or not.
+                        if kind == "cloud_backoff" {
+                            payload["waiting_on"] = json!(WAITING_ON_MACHINE);
                         }
                         // Read in the transaction, as `coding_approvals_changed` reads it: an
                         // approval raised before this read is seen here, and one raised after

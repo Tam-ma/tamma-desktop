@@ -299,6 +299,12 @@ fn recovery_rearms_a_cloud_backoff_then_resumes_the_same_stage_once() {
     assert_eq!(checkpoint["continuations"], 1);
     let delay = checkpoint["retry_after_ms"].as_i64().unwrap() - h.clock_now();
     assert!(delay > 1);
+    // A timed retry waits on no one: its stage works on, the same as a stage-failure park's
+    // (requirements_stage_failures.rs), and Desktop does not say "Waiting on you".
+    assert_eq!(
+        h.cloud_backoff_wait(id),
+        (json!("machine"), json!("running"), json!("machine"))
+    );
     drop(wf);
 
     h.clock.advance(1);

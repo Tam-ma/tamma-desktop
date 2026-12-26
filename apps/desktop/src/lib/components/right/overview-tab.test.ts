@@ -7,10 +7,22 @@ import { STATUS_BACKOFF_MS, STATUS_RECHECK_DELAY_MS, STATUS_STALE_AFTER_MS, stat
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { applyWorkflowRoute } from "../../shell/actions";
 import { daemon } from "../../stores/daemon.svelte";
+import type { StoredEvent, SubThread } from "../../ipc/types";
+import { applyStoredEvents, subThreadWaitsOnApproval } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
 import { isRightTabEnabled, LAYOUT_STORAGE_KEY, resolveRightTab, ui } from "../../stores/ui.svelte";
+import ProjectRow from "../nav/ProjectRow.svelte";
 import PreferencesView from "../prefs/PreferencesView.svelte";
 import RightPane from "./RightPane.svelte";
+import {
+  RUN_STARTED_1175,
+  RUN_WAITING_CODING_8154,
+  RUN_WAITING_PERSON_6636,
+  STAGE_STARTED_IMPLEMENT_8116,
+  SUBTHREAD_CODING_8155,
+  SUBTHREAD_WAITING_6637,
+  STATUS_CHECK_349_376,
+} from "./overview-bench-events.fixture";
 
 function setLawh(on: boolean): void {
   lawhAccess.signedIn = on;
@@ -717,6 +729,17 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
       await vi.advanceTimersByTimeAsync(5_000);
       expect(call).toHaveBeenCalledTimes(1);
 
+      // The status check's own sub-threads land (seqs 350-375 of the benchmark run): still no ask.
+      daemon.state.subThreads = [
+        ...daemon.state.subThreads,
+        ...["classify", "gather", "reconcile", "answer", "fix-stale"].map((step) => ({
+          id: `wf-status:${step}`, projectId: "p1", workflowId: "wf-status", status: "done" as const,
+          agent: "Tamma", title: step, lines: [],
+        })),
+      ];
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(call).toHaveBeenCalledTimes(1);
+
       // The work moves on: one ask once the records settle.
       daemon.state.workflowRuns = { ...daemon.state.workflowRuns, "wf-work": run("wf-work", "adl.feature", "completed") };
       await vi.advanceTimersByTimeAsync(1_000);
@@ -1055,5 +1078,268 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
     const titled = truncated.filter((el) => el.hasAttribute("title"));
     expect(titled.length).toBeGreaterThan(0);
     for (const el of titled) expect(el.getAttribute("dir")).toBe("auto");
+  });
+});
+
+describe("Overview: a run waiting on its own coding run (benchmark s1, run wf-01a2a30f)", () => {
+  const WF = "wf-01a2a30f-78e3-774b-8722-d6cd03efeb7b";
+  const ISSUE = "local-01a2a30f-78e3-774b-8722-d6cead45c8bd";
+  const WAITING_REASON = "Waiting for approval or input";
+  type Node = { id: string; status: string; children: Node[] };
+  type Model = ReturnType<typeof buildOverviewModel>;
+
+  function findNode(node: Node | null, id: string): Node | undefined {
+    if (!node) return undefined;
+    if (node.id === id) return node;
+    for (const c of node.children) {
+      const hit = findNode(c, id);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  /** An event after the recorded ones, in their shape (same run, same project). */
+  let nextSeq = 9000;
+  function ev(type: string, payload: Record<string, unknown>): StoredEvent {
+    const seq = String(++nextSeq);
+    return {
+      seq, type, payload, event_id: `test-${seq}`, schema_version: 1, correlation_id: `test-${seq}`,
+      recorded_at: "2026-12-23T13:30:00.000Z",
+      tags: [{ key: "projectId", value: "default" }, { key: "workflowId", value: WF }],
+    };
+  }
+  const runWaiting = (payload: Record<string, unknown>) =>
+    ev("WORKFLOW.RUN.WAITING", {
+      definition_id: "adl.issue-to-pr", generation: 1, issue_id: ISSUE, origin: "orchestrator", project_id: "default",
+      stage_id: "implement", status: "waiting", workflow_id: WF, ...payload,
+    });
+  const stageSub = (payload: Record<string, unknown>) =>
+    ev("SUBTHREAD.STATUS.CHANGED", {
+      agent: "developer", projectId: "default", subThreadId: `${WF}:implement`, title: "Implement", workflowId: WF, ...payload,
+    });
+  const codingRun = (type: string, payload: Record<string, unknown>) =>
+    ev(type, { runId: "cod-01a2a314-ebeb-7532-b1c7-0e839e647d82", kind: "coding", projectId: "default", workId: WF, status: "active", ...payload });
+
+  const CODING_WAIT = [RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, RUN_WAITING_CODING_8154, SUBTHREAD_CODING_8155];
+
+  /** Replays the events; `linked` files the run's issue as a story of an epic, as a tracker would. */
+  function replay(events: StoredEvent[], linked = true) {
+    daemon.state = initialDaemonState();
+    daemon.state.activeProjectId = "default";
+    if (linked) {
+      daemon.state.milestones = [{ id: "m1", name: "Epic", projectId: "default", targetDate: null, progress: 0 }];
+      daemon.state.tasks = [
+        { id: ISSUE, title: "Story", status: "in_progress", priority: "medium", milestoneId: "m1", projectId: "default", source: "linear", url: "", assignee: null, labels: [] },
+      ];
+    }
+    applyStoredEvents(daemon.state, events, false, []);
+  }
+  const model = (subThreads?: SubThread[]) => buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false, ...(subThreads ? { subThreads } : {}) });
+
+  /** The stage, its subway station, its story and its epic. */
+  function shown(m: Model, stageId = "implement") {
+    const station = m.subway.stations.find((s) => s.id === `st:${WF}:${stageId}`)!;
+    return {
+      stage: findNode(m.tree, `stage:${WF}:${stageId}`)?.status,
+      station: station.status,
+      story: findNode(m.tree, `story:${ISSUE}`)?.status,
+      epic: findNode(m.tree, "epic:m1")?.status,
+      reason: station.reason,
+    };
+  }
+  const working = { stage: "in_progress", station: "in_progress", story: "in_progress", epic: "in_progress", reason: undefined };
+  const waitingOnYou = { stage: "waiting_on_person", station: "waiting_on_person", story: "waiting_on_person", epic: "waiting_on_person", reason: WAITING_REASON };
+
+  it("is in progress, not waiting on you, in the tree and on the subway (seqs 8154, 8155)", () => {
+    replay(CODING_WAIT);
+    expect(daemon.state.workflowRuns[WF]?.codingWait).toEqual({ kind: "coding", step: "start" });
+    const m = model();
+    expect(shown(m)).toEqual(working);
+    expect(m.subway.stations.find((s) => s.id === `st:${WF}:implement`)!.isCurrent).toBe(true);
+    expect(JSON.stringify([m.tree, m.subway])).not.toContain("waiting_on_person");
+
+    // Not filed under a tracker task, the run is its own story.
+    replay(CODING_WAIT, false);
+    const unlinked = model();
+    expect(findNode(unlinked.tree, `stage:${WF}:implement`)?.status).toBe("in_progress");
+    expect(findNode(unlinked.tree, `run:${WF}`)?.status).toBe("in_progress");
+    expect(JSON.stringify([unlinked.tree, unlinked.subway])).not.toContain("waiting_on_person");
+  });
+
+  it("waits on you once tammad says the stage waits on the person, though the run still waits on coding", () => {
+    replay([...CODING_WAIT, stageSub({ status: "waiting", waitingOn: "person" })]);
+    expect(daemon.state.workflowRuns[WF]?.codingWait).toBeDefined();
+    expect(shown(model())).toEqual(waitingOnYou);
+  });
+
+  it("waits on you while a live tool approval of its coding run is open", () => {
+    replay(CODING_WAIT);
+    const approvals = [{ projectId: "default", subThreadId: `${WF}:coding` }];
+    // As `daemon.projectSubThreads` gives them to the Overview.
+    const subs = daemon.state.subThreads.map((s) =>
+      subThreadWaitsOnApproval(s, daemon.state.workflowRuns, approvals) ? { ...s, status: "waiting" as const } : s,
+    );
+    expect(shown(model(subs))).toEqual(waitingOnYou);
+    expect(shown(model())).toEqual(working);
+  });
+
+  it("a question held for the Orchestrator works on, until the person gets it", () => {
+    // The coding run's question is held: the stage still works (tammad says so too).
+    replay([
+      ...CODING_WAIT,
+      codingRun("DEVRUN.RUN.WAITING", { stage: "red", reasonCode: "repeating", heldFor: "orchestrator" }),
+      stageSub({ status: "running", waitingOn: "coding" }),
+    ]);
+    expect(shown(model())).toEqual(working);
+
+    // The Orchestrator gives it to the person.
+    applyStoredEvents(daemon.state, [
+      stageSub({ status: "waiting", waitingOn: "person" }),
+      codingRun("DEVRUN.RUN.WAITING", { stage: "red", reasonCode: "repeating", askedBy: "orchestrator" }),
+    ], false, []);
+    expect(shown(model())).toEqual({ ...waitingOnYou, reason: expect.stringMatching(/^Needs your answer on \W*red\W*$/) });
+
+    // A stopped run's card held for the Orchestrator: the run works on.
+    applyStoredEvents(daemon.state, [
+      codingRun("DEVRUN.RUN.ESCALATED", { stage: "red", status: "escalated" }),
+      runWaiting({ gate: "escalation", waiting_on: "orchestrator", held_for: "orchestrator" }),
+      stageSub({ status: "running", waitingOn: "orchestrator" }),
+    ], false, []);
+    expect(daemon.state.workflowRuns[WF]?.heldForOrchestrator).toBe(true);
+    expect(shown(model())).toEqual(working);
+
+    // It reaches the person: it waits on them.
+    applyStoredEvents(daemon.state, [
+      runWaiting({ gate: "escalation", waiting_on: "person", asked_by: "orchestrator" }),
+      stageSub({ status: "waiting", waitingOn: "person" }),
+    ], false, []);
+    expect(daemon.state.workflowRuns[WF]?.heldForOrchestrator).toBeUndefined();
+    expect(shown(model())).toEqual(waitingOnYou);
+  });
+
+  /** The project's own status line (`syncProjectWorkflowStatus`). */
+  const projectStatus = () => daemon.state.projects.find((p) => p.id === "default")?.status;
+  /** What tammad's stage-failure park (`pause_for_retry`) sends: no bookmark, a reason code. */
+  const STAGE_FAILURES_PARK = {
+    gate: "cloud_backoff", reason: "stage_failures", retry_after_ms: 1_766_500_000_000,
+    message: "The step failed three times, so Tamma paused it. It tries again by itself in 10 minutes.",
+  };
+
+  it("a stage-failure park waits on the machine: in progress, no reason code, the project running", () => {
+    replay([
+      RUN_STARTED_1175,
+      STAGE_STARTED_IMPLEMENT_8116,
+      runWaiting({ ...STAGE_FAILURES_PARK, waiting_on: "machine" }),
+      stageSub({ status: "running", waitingOn: "machine" }),
+    ]);
+    expect(daemon.state.workflowRuns[WF]?.status).toBe("waiting");
+    expect(shown(model())).toEqual(working);
+    expect(projectStatus()).toBe("running");
+    expect(JSON.stringify(model())).not.toContain("stage_failures");
+
+    // Not filed under a tracker task, the run is its own story, with no reason either.
+    replay([RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, runWaiting({ ...STAGE_FAILURES_PARK, waiting_on: "machine" })], false);
+    const run = findNode(model().tree, `run:${WF}`) as (Node & { reason?: string }) | undefined;
+    expect(run?.status).toBe("in_progress");
+    expect(run?.reason).toBeUndefined();
+    expect(projectStatus()).toBe("running");
+  });
+
+  it("a timed cloud retry (bookmarked cloud_backoff) waits on the machine too", () => {
+    replay([
+      RUN_STARTED_1175,
+      STAGE_STARTED_IMPLEMENT_8116,
+      runWaiting({ gate: "cloud_backoff", bookmark_id: "bm-cloud-backoff", retry_after_ms: 1_766_500_000_000, waiting_on: "machine" }),
+      stageSub({ status: "running", waitingOn: "machine" }),
+    ]);
+    expect(shown(model())).toEqual(working);
+    expect(projectStatus()).toBe("running");
+  });
+
+  it("an older daemon's park (no waiting_on, stage waiting) still waits on you", () => {
+    replay([RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, runWaiting(STAGE_FAILURES_PARK), stageSub({ status: "waiting" })]);
+    const m = shown(model());
+    expect({ stage: m.stage, station: m.station, story: m.story, epic: m.epic }).toEqual({
+      stage: "waiting_on_person", station: "waiting_on_person", story: "waiting_on_person", epic: "waiting_on_person",
+    });
+    expect(projectStatus()).toBe("waiting_decision");
+  });
+
+  it("an older daemon's timed cloud retry (bookmarked, no waiting_on) reads the same everywhere", () => {
+    replay([
+      RUN_STARTED_1175,
+      STAGE_STARTED_IMPLEMENT_8116,
+      runWaiting({ gate: "cloud_backoff", bookmark_id: "bm-cloud-backoff", retry_after_ms: 1_766_500_000_000 }),
+      stageSub({ status: "running" }),
+    ]);
+    expect(shown(model())).toEqual(working);
+    expect(projectStatus()).toBe("running");
+  });
+
+  // tammad says `running` on the stage's sub-thread for every flow wait (`sub_thread_wait_status`).
+  it.each([
+    ["flow_turned_off", "running"],
+    ["flow_store_unreadable", "running"],
+    ["flow_switch_unreadable", "running"],
+    // Only a restart of Tamma ends these two, and an unknown one may be like them.
+    ["flow_store_address_unusable", "waiting_decision"],
+    ["flow_store_client_unusable", "waiting_decision"],
+    ["flow_something_new", "waiting_decision"],
+  ])("a flow wait for %s reads the same in the project, the sidebar and the Overview: %s", (reason, project) => {
+    const yours = project === "waiting_decision";
+    const wait = () => runWaiting({ gate: "flow_off", run: "coding", bookmark_id: "adl.coding", reason, message: "Why it waits." });
+    // The sub-thread's status comes after the wait, or (a replay that starts there) before it.
+    const sub = () => stageSub({ status: "running" });
+    for (const events of [[wait(), sub()], [sub(), wait()], [wait()]]) {
+      replay([RUN_STARTED_1175, STAGE_STARTED_IMPLEMENT_8116, ...events]);
+      const m = shown(model());
+      expect({ ...m, reason: undefined }).toEqual({ ...(yours ? waitingOnYou : working), reason: undefined });
+      expect(m.reason).toBeTruthy();
+      expect(m.reason).not.toContain(reason);
+      expect(projectStatus()).toBe(project);
+      expect(daemon.state.subThreads.find((t) => t.id === `${WF}:implement`)?.status).toBe(yours ? "waiting" : "running");
+      render(ProjectRow, { props: { project: daemon.state.projects.find((p) => p.id === "default")! } });
+      const row = screen.getByTestId("project-row-default");
+      expect(row.innerHTML).toContain(yours ? "Waiting on decision" : "Running");
+      cleanup();
+    }
+    // It goes on: nothing of the wait is left.
+    applyStoredEvents(daemon.state, [
+      ev("WORKFLOW.RUN.RESUMED", { workflow_id: WF, project_id: "default", status: "running", stage_id: "implement", resumed_by: "flow_on" }),
+      stageSub({ status: "running" }),
+    ], false, []);
+    expect(shown(model())).toEqual(working);
+    expect(projectStatus()).toBe("running");
+  });
+
+  it("a real wait on the person still shows waiting on you (seqs 6636, 6637)", () => {
+    replay([RUN_STARTED_1175, RUN_WAITING_PERSON_6636, SUBTHREAD_WAITING_6637]);
+    expect(shown(model(), "brief")).toEqual(waitingOnYou);
+    expect(model().tree!.status).toBe("waiting_on_person");
+  });
+});
+
+describe("Overview: a finished status check never starts the next (benchmark s1, 1,322 checks in 36 minutes)", () => {
+  it("replaying one whole recorded status check (seqs 349-376), with nothing else changing, asks no more", async () => {
+    vi.useFakeTimers();
+    try {
+      daemon.state = initialDaemonState();
+      daemon.state.projects = [
+        { id: "default", name: "default", scratch: false, branch: null, pr: null, status: "idle", currentTask: "", activeSubThreads: 0, pendingDecisions: 0, completed: false },
+      ];
+      daemon.state.activeProjectId = "default";
+      const call = answerStatus(statusAnswer("default", []));
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+
+      // The check this ask started lands in the event store: its run, its 5 sub-threads, every event.
+      applyStoredEvents(daemon.state, STATUS_CHECK_349_376, false, []);
+      expect(daemon.state.subThreads.filter((s) => s.workflowId === "wf-01a2a30e-e2e8-7265-b3c6-fe9a39a54df4")).toHaveLength(5);
+      await vi.advanceTimersByTimeAsync(STATUS_RECHECK_DELAY_MS * 20);
+      expect(call).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

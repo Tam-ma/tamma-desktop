@@ -127,8 +127,10 @@ refuses: it fails closed. The built-in path does not run in its place.
   tree is off (coding work waiting because debug is off reads that coding is off). Desktop shows
   the same line on the run, in the person's language, with Cancel. The same text goes to its
   chat thread as a `run.paused` note: the work is switched off at the moment and the request is
-  kept. It is neither done nor failed. Its stage reads as working, never "Waiting on you": the
-  person can only cancel it.
+  kept. It is neither done nor failed. While Tamma ends the wait by itself, the run reads as
+  working, never "Waiting on you": the person can only cancel it. When only a restart of Tamma
+  ends it (`flow_store_address_unusable`, `flow_store_client_unusable`), or the app does not
+  know the reason, the project, the sidebar and the Overview say it waits on them.
 - The request lives in that work run, also across a restart. It goes on by itself
   (`WORKFLOW.RUN.RESUMED`, `resumed_by: "flow_on"`) once its whole tree is on again, or once a
   new run of its kind would start on Tamma AI instead (signed in: there this store has no say),

@@ -325,6 +325,34 @@ impl Harness {
         }
     }
 
+    /// What the run's last `cloud_backoff` wait said it waits on: `(waiting_on` of the wait,
+    /// `status` and `waitingOn` of the first `SUBTHREAD.STATUS.CHANGED` of `workflow_id` after
+    /// it`)`.
+    #[allow(dead_code)]
+    pub fn cloud_backoff_wait(&self, workflow_id: &str) -> (Value, Value, Value) {
+        let events = self.events.lock().unwrap();
+        let of_run = |e: &&WorkflowEvent| {
+            e.payload["workflow_id"] == workflow_id || e.payload["workflowId"] == workflow_id
+        };
+        let wait = events
+            .iter()
+            .rposition(|e| {
+                e.event_type == "WORKFLOW.RUN.WAITING"
+                    && of_run(&e)
+                    && e.payload["gate"] == "cloud_backoff"
+            })
+            .expect("a cloud_backoff wait");
+        let sub = events[wait..]
+            .iter()
+            .find(|e| e.event_type == "SUBTHREAD.STATUS.CHANGED" && of_run(e))
+            .expect("the stage sub-thread after the cloud_backoff wait");
+        (
+            events[wait].payload["waiting_on"].clone(),
+            sub.payload["status"].clone(),
+            sub.payload["waitingOn"].clone(),
+        )
+    }
+
     pub fn events_of(&self, ty: &str) -> Vec<Value> {
         self.events
             .lock()

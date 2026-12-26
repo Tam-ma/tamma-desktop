@@ -226,6 +226,17 @@ function flowWaitStore(reason: string | null): "unreadable" | "address" | "clien
   return FLOW_STORE_WAITS[reason] ?? "other";
 }
 
+/** Flow waits Tamma ends by itself (`waitingForFlow.store`; none is a flow turned off): the store
+ * is asked again until it answers, or says the flow is on. Every other one stays until Tamma is
+ * started again, and a reason this app does not know may, so it waits on the person. */
+const FLOW_WAITS_TAMMA_ENDS: ReadonlySet<string | undefined> = new Set([undefined, "unreadable", "switch"]);
+
+/** Whether a run waits on the person for a flow (see [`FLOW_WAITS_TAMMA_ENDS`]). tammad says
+ * `running` on its stage's sub-thread for every flow wait, so this goes before that word. */
+export function flowWaitsOnPerson(run: WorkflowRunState): boolean {
+  return run.status === "waiting" && run.waitingForFlow !== undefined && !FLOW_WAITS_TAMMA_ENDS.has(run.waitingForFlow.store);
+}
+
 export function seqGreater(a: string, b: string): boolean {
   const x = a.replace(/^0+(?=\d)/, "");
   const y = b.replace(/^0+(?=\d)/, "");
@@ -729,6 +740,17 @@ function clearCodingRun(run: WorkflowRunState): void {
   delete run.codingAsks;
   delete run.codingStalled;
   delete run.heldForOrchestrator;
+  delete run.waitsOnMachine;
+}
+
+/**
+ * A waiting run that works on, waiting on no person: on its own coding run, on the Orchestrator,
+ * on the flow store while Tamma keeps asking it or, as tammad says, on the machine (a timed
+ * retry).
+ */
+export function waitingRunWorksOn(run: WorkflowRunState): boolean {
+  if (run.status !== "waiting" || flowWaitsOnPerson(run)) return false;
+  return run.codingWait !== undefined || run.heldForOrchestrator === true || run.waitingForFlow !== undefined || run.waitsOnMachine === true;
 }
 
 /**
@@ -737,7 +759,7 @@ function clearCodingRun(run: WorkflowRunState): void {
  * stored events: the store adds them from the live turns (`subThreadWaitsOnApproval`).
  */
 function waitingStageStatus(run: WorkflowRunState): SubThreadStatus {
-  return run.status === "waiting" && (run.codingWait !== undefined || run.heldForOrchestrator === true) ? "running" : "waiting";
+  return waitingRunWorksOn(run) ? "running" : "waiting";
 }
 
 /**
@@ -759,10 +781,16 @@ export function subThreadWaitsOnApproval(
   return (run.status === "running" || run.status === "waiting") && runApprovalCount(run, approvals) > 0;
 }
 
-/** Whether sub-thread `id` is the current stage of a run busy on its own coding run. */
-function busyCodingStage(state: DaemonState, id: string, workflowId: string | null): boolean {
+/**
+ * The status tammad gave sub-thread `id` without saying what it waits on. For the current stage of
+ * a waiting run the run's own wait corrects it: older daemons say `waiting` for a run busy on its
+ * own coding run, and every daemon says `running` for a flow wait that is the person's.
+ */
+function saidStageStatus(state: DaemonState, id: string, workflowId: string | null, status: SubThreadStatus): SubThreadStatus {
   const run = workflowId ? state.workflowRuns[workflowId] : undefined;
-  return !!run && run.currentStageId !== null && id === `${run.workflowId}:${run.currentStageId}` && waitingStageStatus(run) === "running";
+  if (!run || run.currentStageId === null || id !== `${run.workflowId}:${run.currentStageId}`) return status;
+  if (status === "waiting" && waitingRunWorksOn(run)) return "running";
+  return status === "running" && flowWaitsOnPerson(run) ? "waiting" : status;
 }
 
 /** Says the coding run's state on its stage's sub-thread: asking you, or busy on its own. */
@@ -872,11 +900,10 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
 
   // A status check (`status-answer`) reads how the work stands; it is not work.
   const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId && !isStatusAnswerRun(r));
-  // A run that waits only on its own coding run is busy, not waiting on you (its stage's
-  // sub-thread says "running" for the same reason).
-  const coding = (r: WorkflowRunState): boolean => r.status === "waiting" && (r.codingWait !== undefined || r.heldForOrchestrator === true);
-  const waitingRun = runs.find((r) => (r.status === "waiting" && !coding(r)) || r.status === "escalated");
-  const runningRun = runs.find((r) => r.status === "running" || coding(r));
+  // A run that waits on no person (its own coding run, the Orchestrator, the machine) is busy,
+  // not waiting on you (its stage's sub-thread says "running" for the same reason).
+  const waitingRun = runs.find((r) => (r.status === "waiting" && !waitingRunWorksOn(r)) || r.status === "escalated");
+  const runningRun = runs.find((r) => r.status === "running" || waitingRunWorksOn(r));
   const waitingSub = activeSubs.some((s) => s.status === "waiting");
 
   if (proj.pendingQuestion || waitingRun || proj.pendingDecisions > 0 || waitingSub) {
@@ -1887,11 +1914,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const isLead = bool(p, "isLead") ?? bool(p, "is_lead");
       const nextAgent = str(p, "executor") ?? str(p, "agent");
       if (existing) {
-        // Older daemons say "waiting" for a stage whose run is busy on its own coding run:
-        // nothing is asked of you, so it stays working. A status that says what it waits on
-        // (`waitingOn`, e.g. a tool approval of that coding run) is taken as given.
+        // A status that says what it waits on (`waitingOn`, e.g. a tool approval of the run's
+        // coding run) is taken as given; see `saidStageStatus` for the others.
         const said = str(p, "waitingOn") !== null;
-        if (status) existing.status = status === "waiting" && !said && busyCodingStage(state, id, str(p, "workflowId") ?? existing.workflowId ?? null) ? "running" : status;
+        if (status) existing.status = said ? status : saidStageStatus(state, id, str(p, "workflowId") ?? existing.workflowId ?? null, status);
         if (nextAgent) existing.agent = canonicalSubAgentRole(nextAgent);
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
@@ -1917,7 +1943,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(isLead !== null ? { isLead } : {}),
         workflowStage: !!str(p, "workflowId") && !parentThreadId,
         title: stageTitle ?? "",
-        status: status === "waiting" && str(p, "waitingOn") === null && busyCodingStage(state, id, str(p, "workflowId")) ? "running" : status ?? "running",
+        status: str(p, "waitingOn") !== null ? status ?? "running" : saidStageStatus(state, id, str(p, "workflowId"), status ?? "running"),
         lines: [],
       });
       return;
@@ -2619,8 +2645,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = isEscalated ? "escalated" : "waiting";
       const stageId = str(p, "stage_id") ?? run.currentStageId;
+      // A wait on the machine has nothing to say to you: its reason is a code, not copy.
+      // Older daemons send the timed retry of a cloud call (bookmarked) without `waiting_on`.
+      const olderRetry = p["gate"] === "cloud_backoff" && str(p, "waiting_on") === null && str(p, "bookmark_id") !== null;
+      const onMachine = !isEscalated && (p["waiting_on"] === "machine" || olderRetry);
       const reason = str(p, "reason");
-      if (reason) run.reason = reason;
+      if (onMachine) delete run.reason;
+      else if (reason) run.reason = reason;
       if (p["gate"] === "limits") {
         const accounts = Array.isArray(p["accounts"]) ? p["accounts"].filter((a): a is string => typeof a === "string") : [];
         const accountIds = Array.isArray(p["accountIds"]) ? p["accountIds"].filter((a): a is string => typeof a === "string") : [];
@@ -2658,6 +2689,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         run.codingAsks = codingRun;
       } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "stalled") {
         run.codingStalled = codingRun;
+      } else if (onMachine) {
+        run.waitsOnMachine = true;
       }
       if (stageId) {
         run.currentStageId = stageId;
