@@ -678,6 +678,33 @@ mod tests {
             assert!(refused("tok", api(code)).is_err());
         }
         assert!(refused("tok", BrainClientError::Transport("down".into())).is_err());
+        // Refused in the middle of a run: "update" only when the app version is the reason.
+        let refusal = |status, code| {
+            refused(
+                "tok",
+                BrainClientError::Api {
+                    status,
+                    code: Some(code),
+                    message: "raw server detail".into(),
+                    retry_after_ms: None,
+                },
+            )
+        };
+        for code in [
+            ErrorCode::ProtocolUpdateRequired,
+            ErrorCode::WorkflowVersionRetired,
+        ] {
+            let e = refusal(426, code).unwrap_err();
+            assert!(tamma_workflows::inputs::is_update_required_code(
+                e.stable_code()
+            ));
+        }
+        let halt = refusal(401, ErrorCode::InvalidRunToken).unwrap().decision;
+        assert!(
+            matches!(&halt, DevDecision::Halt { code, message }
+                if code == "run_token_rejected" && message.ends_with("Start the run again.")),
+            "{halt:?}"
+        );
     }
 
     #[test]
