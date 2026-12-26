@@ -41,6 +41,12 @@ const KEPT: &[&str] = &[
     "core.longpaths",
     "core.precomposeunicode",
     "core.hookspath",
+    "core.fscache",
+    "core.symlinks",
+    "core.protectntfs",
+    "http.sslbackend",
+    "http.sslcainfo",
+    "http.sslcapath",
     "i18n.commitencoding",
     "init.defaultbranch",
     "merge.conflictstyle",
@@ -57,6 +63,9 @@ const KEPT: &[&str] = &[
 /// Git LFS as its own installer sets it up: without it a large file would be committed whole.
 const LFS: &str = "[filter \"lfs\"]\n\tclean = \"git-lfs clean -- %f\"\n\tsmudge = \"git-lfs smudge -- %f\"\n\tprocess = \"git-lfs filter-process\"\n\trequired = true\n";
 
+/// Clears any credential helper from lower-priority config scopes.
+const CLEAR_CREDENTIAL_HELPER: &str = "[credential]\n\thelper =\n";
+
 /// Stands in for the program that signs.
 const NO_SIGN: &str = "#!/bin/sh\n\
 echo 'This computer signs its commits, and Tamma keeps the signing key closed to Codex. The commit was not made. Do not turn signing off: tell the person, who can make this commit.' >&2\n\
@@ -65,16 +74,32 @@ exit 1\n";
 /// Writes the settings for a turn in `ctx` and returns their folder and file.
 pub(super) fn write(
     ctx: &DriverContext,
-    home: Option<&Path>,
+    homes: &[PathBuf],
 ) -> Result<(PathBuf, PathBuf), ProviderError> {
+    let home = homes.first().map(PathBuf::as_path);
     let env: Vec<(String, String)> = ctx
         .env
         .vars()
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let own: Vec<PathBuf> = own_files(ctx, home);
-    let listed = if own.iter().any(|f| f.exists()) {
+    // Read system settings too because `GIT_CONFIG_NOSYSTEM=1` is set on the child environment:
+    // on Windows, Git's system config carries line-ending, SSL CA, symlink, fscache and LFS
+    // settings that local commands still need.
+    let system_args = ["config", "--system", "--includes", "-z", "--list"].map(str::to_owned);
+    let system_listed = match crate::detect::run_probe_command(
+        "git",
+        &system_args,
+        &env,
+        ctx.cwd.as_deref(),
+        TIMEOUT,
+        &ctx.agent_pids.for_quiet_checks(),
+    ) {
+        Ok(out) if out.success => out.stdout,
+        _ => String::new(),
+    };
+    let own: Vec<PathBuf> = own_files(ctx, homes);
+    let global_listed = if own.iter().any(|f| f.exists()) {
         let args = ["config", "--global", "--includes", "-z", "--list"].map(str::to_owned);
         let out = crate::detect::run_probe_command(
             "git",
@@ -93,6 +118,13 @@ pub(super) fn write(
     } else {
         String::new()
     };
+    let mut listed = system_listed;
+    if !global_listed.is_empty() {
+        if !listed.is_empty() && !listed.ends_with('\0') {
+            listed.push('\0');
+        }
+        listed.push_str(&global_listed);
+    }
     let beside = |name: &str| {
         // What Git falls back to when the setting is missing.
         let listed = listed
@@ -121,7 +153,13 @@ pub(super) fn write(
     let (ignore, attributes) = (beside("exclude"), beside("attribute"));
     let text = settings(&listed);
     let mut hash = Sha256::new();
-    for part in [&text, &ignore, &attributes, NO_SIGN] {
+    for part in [
+        &text,
+        &ignore,
+        &attributes,
+        NO_SIGN,
+        CLEAR_CREDENTIAL_HELPER,
+    ] {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part.as_bytes());
     }
@@ -135,7 +173,7 @@ pub(super) fn write(
     let dir = ctx.profile_root.join("codex-git").join(mark);
     let at = |name: &str| dir.join(name);
     let text = format!(
-        "{text}[core]\n\texcludesfile = {}\n\tattributesfile = {}\n[gpg]\n\tprogram = {no}\n[gpg \"ssh\"]\n\tprogram = {no}\n[gpg \"x509\"]\n\tprogram = {no}\n",
+        "{text}[core]\n\texcludesfile = {}\n\tattributesfile = {}\n{CLEAR_CREDENTIAL_HELPER}[gpg]\n\tprogram = {no}\n[gpg \"ssh\"]\n\tprogram = {no}\n[gpg \"x509\"]\n\tprogram = {no}\n",
         quoted(&at("ignore").to_string_lossy()),
         quoted(&at("attributes").to_string_lossy()),
         no = quoted(&at("no-sign").to_string_lossy()),
@@ -150,17 +188,31 @@ pub(super) fn write(
 }
 
 /// The person's Git settings files, which are closed.
-pub(super) fn own_files(ctx: &DriverContext, home: Option<&Path>) -> Vec<PathBuf> {
+pub(super) fn own_files(ctx: &DriverContext, homes: &[PathBuf]) -> Vec<PathBuf> {
     let var = |n: &str| ctx.env.get(n).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(file) = var("GIT_CONFIG_GLOBAL") {
         return vec![file];
     }
-    let mut files: Vec<PathBuf> = home.map(|h| h.join(".gitconfig")).into_iter().collect();
-    files.extend(
-        var("XDG_CONFIG_HOME")
-            .or_else(|| Some(home?.join(".config")))
-            .map(|c| c.join("git/config")),
-    );
+    let mut files = Vec::new();
+    for h in homes {
+        let p = h.join(".gitconfig");
+        if !files.contains(&p) {
+            files.push(p);
+        }
+    }
+    if let Some(xdg) = var("XDG_CONFIG_HOME") {
+        let p = xdg.join("git/config");
+        if !files.contains(&p) {
+            files.push(p);
+        }
+    } else {
+        for h in homes {
+            let p = h.join(".config/git/config");
+            if !files.contains(&p) {
+                files.push(p);
+            }
+        }
+    }
     files
 }
 
@@ -235,8 +287,14 @@ mod tests {
             "user.email\na@example.com",
             "commit.gpgsign",
             "credential.helper\nstore",
+            "credential.https://example.com.helper\nmanager",
             "url.https://u:tok@host/.insteadof\nhttps://host/",
             "http.https://host/.extraheader\nAuthorization: tok",
+            "http.sslbackend\nopenssl",
+            "http.sslcainfo\n/etc/ssl/ca-bundle.crt",
+            "core.fscache\ntrue",
+            "core.symlinks\nfalse",
+            "core.fsmonitor\ntok",
             "include.path\n~/tok.inc",
             "alias.x\n!sh -c tok",
             "core.sshcommand\nssh -i tok",
@@ -250,8 +308,16 @@ mod tests {
         let text = settings(&listed);
         assert!(!text.contains("tok"), "{text}");
         assert!(!text.contains("credential") && !text.contains("include"));
+        assert!(!text.contains("fsmonitor"), "{text}");
         assert!(text.contains(r#"name = "A \"B\" \\ C""#), "{text}");
         assert!(text.contains("gpgsign = \"true\""), "{text}");
+        assert!(text.contains("sslbackend = \"openssl\""), "{text}");
+        assert!(
+            text.contains("sslcainfo = \"/etc/ssl/ca-bundle.crt\""),
+            "{text}"
+        );
+        assert!(text.contains("fscache = \"true\""), "{text}");
+        assert!(text.contains("symlinks = \"false\""), "{text}");
         assert_eq!(text.matches("directory = ").count(), 2);
         assert!(text.contains("git-lfs clean"), "{text}");
     }

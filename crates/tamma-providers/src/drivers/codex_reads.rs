@@ -13,7 +13,8 @@
 //! Names only: nothing here opens a file, but for Git's own links from a worktree to its
 //! repository.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -104,12 +105,16 @@ pub(crate) struct Denied {
     git: Option<PathBuf>,
     /// A path isn't text, so Codex can't be told to close it: the turn is refused.
     unnamed: bool,
+    /// A closed folder containing an open one could not be listed: the turn is refused.
+    unreadable: bool,
 }
 
 /// Where things are for a turn.
 #[derive(Clone, Copy)]
 struct Places<'a> {
-    home: Option<&'a Path>,
+    /// The person's home folder(s), in `codex_home` lookup order (both `USERPROFILE` and
+    /// `HOME` on Windows when they differ).
+    homes: &'a [PathBuf],
     /// Tamma's own data.
     state: Option<&'a Path>,
     codex: Option<&'a Path>,
@@ -127,29 +132,27 @@ impl Denied {
             entries: paths.iter().map(|p| (*p).to_owned()).collect(),
             git: None,
             unnamed: false,
+            unreadable: false,
         }
     }
 
     /// The list for a turn in `ctx`. Reads the disk: made anew for each turn.
     pub(super) fn find(ctx: &DriverContext) -> Result<Self, ProviderError> {
-        let home = ["HOME", "USERPROFILE"]
-            .iter()
-            .find_map(|n| ctx.env.get(n).filter(|v| !v.is_empty()))
-            .map(PathBuf::from)
-            .or_else(crate::env_access::home);
+        let raw_homes = find_homes(ctx, cfg!(windows));
+        let homes = resolve_homes(&raw_homes)?;
         let state = tamma_decide::env_floor::state_root();
         let codex = codex_home(ctx);
         let vars = |n: &str| ctx.env.get(n).map(str::to_owned);
-        let (git_folder, git) = codex_git::write(ctx, home.as_deref())?;
+        let (git_folder, git) = codex_git::write(ctx, &homes)?;
         let mut read_roots = ctx.read_roots.clone();
         read_roots.push(git_folder);
         let mut denied = Self::build(
             &Places {
-                home: home.as_deref(),
+                homes: &homes,
                 state: state.as_deref(),
                 codex: codex.as_deref(),
                 cwd: ctx.cwd.as_deref(),
-                closed: &codex_git::own_files(ctx, home.as_deref()),
+                closed: &codex_git::own_files(ctx, &homes),
                 write_roots: &ctx.sandbox_write_roots,
                 read_roots: &read_roots,
             },
@@ -164,7 +167,7 @@ impl Denied {
         var: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self, ProviderError> {
         let Places {
-            home,
+            homes: raw_homes,
             state,
             codex,
             cwd,
@@ -172,6 +175,7 @@ impl Denied {
             write_roots,
             read_roots,
         } = *places;
+        let homes = resolve_homes(raw_homes)?;
         let project = cwd.map(|c| real(c).unwrap_or_else(|| c.to_path_buf()));
         let mut open: Vec<PathBuf> = project.iter().cloned().collect();
         let read_roots: Vec<PathBuf> = read_roots.iter().filter_map(|r| real(r)).collect();
@@ -191,56 +195,75 @@ impl Denied {
             .collect();
         // Codex's commands read the skills there.
         open.extend(codex.and_then(|c| real(&c.join("skills"))));
+
+        // `defaults::deny_read` names both in every rule; omit the placeholder when `state` is
+        // absent so it is never listed as a closed path on macOS.
+        let nowhere = Path::new("/nonexistent");
+        let mut closed: Vec<PathBuf> = codex.map(Path::to_path_buf).into_iter().collect();
+        closed.extend_from_slice(more);
+        for h in &homes {
+            closed.extend(MORE_AT_HOME.iter().map(|rel| h.join(rel)));
+            for rule in defaults::deny_read(h, state.unwrap_or(nowhere)) {
+                match rule {
+                    Deny::Path(p) => {
+                        if state.is_none() && p == nowhere {
+                            continue;
+                        }
+                        closed.push(p);
+                    }
+                    Deny::Prefix(p) => closed.extend(with_prefix(&p)),
+                    // The project's own are looked up below; the rest of the disk is not walked.
+                    Deny::Name(_) => {}
+                }
+            }
+        }
+        let roots: Vec<PathBuf> = closed.iter().filter_map(|p| resolve_for_deny(p)).collect();
         for dir in var("PATH").iter().flat_map(|p| std::env::split_paths(p)) {
             let Some(dir) = dir.is_absolute().then(|| real(&dir)).flatten() else {
                 continue;
             };
-            // A tool's other files are beside its `bin`.
+            // A PATH entry that is itself a closed root must never open that root.
+            if roots.contains(&dir) {
+                continue;
+            }
+            // A tool's other files are beside its `bin`, unless that parent is itself a closed
+            // root (`~/.docker/bin`): then only the tool's programs stay open.
             match dir.parent() {
-                Some(tool) if dir.file_name() == Some(OsStr::new("bin")) => {
+                Some(tool)
+                    if dir.file_name() == Some(OsStr::new("bin"))
+                        && !roots.iter().any(|r| r == tool) =>
+                {
                     open.push(tool.to_path_buf());
                 }
                 _ => open.push(dir),
             }
         }
-
-        // `defaults::deny_read` names both in every rule; a missing one names nothing here.
-        let nowhere = Path::new("/nonexistent");
-        let rules = defaults::deny_read(home.unwrap_or(nowhere), state.unwrap_or(nowhere));
-        let mut closed: Vec<PathBuf> = codex.map(Path::to_path_buf).into_iter().collect();
-        closed.extend_from_slice(more);
-        closed.extend(
-            home.iter()
-                .flat_map(|h| MORE_AT_HOME.iter().map(|rel| h.join(rel))),
-        );
-        for rule in rules {
-            match rule {
-                Deny::Path(p) => closed.push(p),
-                Deny::Prefix(p) => closed.extend(with_prefix(&p)),
-                // The project's own are looked up below; the rest of the disk is not walked.
-                Deny::Name(_) => {}
-            }
-        }
-        // The folder of a tool on the search path may be one of the closed ones itself
-        // (`~/.docker/bin`): then only the tool's programs stay open.
-        let roots: Vec<PathBuf> = closed.iter().filter_map(|p| real(p)).collect();
-        for o in &mut open {
-            if roots.contains(o) && Some(&*o) != project.as_ref() && o.join("bin").is_dir() {
-                o.push("bin");
-            }
-        }
         let mut denied = Self::default();
         for p in closed {
-            if let Some(there) = real(&p) {
+            if let Some(there) = resolve_for_deny(&p) {
                 denied.close(&there, &open);
                 // The link itself, when nothing open lies behind it.
                 if there != p && !open.iter().any(|o| o.starts_with(&there)) {
                     denied.add(&p);
                 }
+                // On macOS, a broken symlink at a closed path also closes where it points once
+                // that target is resolved from its deepest existing ancestor.
+                if cfg!(target_os = "macos") && real(&p).is_none() {
+                    if let Ok(target) = std::fs::read_link(&p) {
+                        let target = if target.is_absolute() {
+                            target
+                        } else {
+                            p.parent().map_or(target.clone(), |dir| dir.join(&target))
+                        };
+                        if let Some(resolved_target) = resolve_missing(&target) {
+                            denied.close(&resolved_target, &open);
+                        }
+                    }
+                }
             }
         }
         let mut looked: BTreeSet<PathBuf> = read_roots.into_iter().collect();
-        looked.extend(project.as_deref().map(|p| scan_root(p, home)));
+        looked.extend(project.as_deref().map(|p| scan_root(p, &homes)));
         for root in &looked {
             // Not twice for a folder in another one.
             if !looked.iter().any(|o| o != root && root.starts_with(o)) {
@@ -248,7 +271,10 @@ impl Denied {
                 denied.close_env_files(&found, &open);
             }
         }
-        denied.close_env_elsewhere(project.as_deref(), &work, home.and_then(real).as_deref());
+        denied.close_env_elsewhere(project.as_deref(), &work, &homes);
+        if denied.unreadable {
+            return Err(unreadable_folder());
+        }
         if denied.unnamed || denied.entries.len() > LONGEST {
             return Err(too_many());
         }
@@ -257,16 +283,14 @@ impl Denied {
 
     /// Closes `p` with all that is in it.
     fn add(&mut self, p: &Path) {
-        let Some(text) = literal(p) else {
+        let Some(raw) = strip_verbatim_path(p) else {
             self.unnamed = true;
             return;
         };
-        // An escaped name is a pattern, and Codex reads a pattern as that one file or folder.
-        let pattern = p.file_name().is_some_and(|n| {
-            let n = n.to_string_lossy();
-            escape(&n) != *n
-        });
-        if pattern {
+        let text = escape(&raw);
+        // Any escaped character makes the whole path a pattern, and Codex reads a pattern as
+        // that one file or folder rather than everything inside it.
+        if text != raw {
             self.entries.insert(format!("{text}/**"));
         }
         self.entries.insert(text);
@@ -282,11 +306,21 @@ impl Denied {
             return;
         }
         let Ok(dir) = std::fs::read_dir(p) else {
+            self.unreadable = true;
             return;
         };
-        let (way, rest): (Vec<PathBuf>, Vec<PathBuf>) = dir
-            .flatten()
-            .map(|e| e.path())
+        let mut children = Vec::new();
+        for entry in dir {
+            match entry {
+                Ok(e) => children.push(e.path()),
+                Err(_) => {
+                    self.unreadable = true;
+                    return;
+                }
+            }
+        }
+        let (way, rest): (Vec<PathBuf>, Vec<PathBuf>) = children
+            .into_iter()
             .partition(|c| open.iter().any(|o| o.starts_with(c)));
         if rest.len() > MANY {
             self.all_but(p, &way, &rest, &["", "/**"], &[]);
@@ -390,60 +424,119 @@ impl Denied {
         }
     }
 
-    /// The `.env` files of other projects: beside each folder on the way to the project, from
-    /// the home folder on; without a project, in the home folder. On macOS as patterns, which never match in the turn's own folders.
-    fn close_env_elsewhere(
-        &mut self,
-        project: Option<&Path>,
-        work: &[PathBuf],
-        home: Option<&Path>,
-    ) {
-        let mut on_the_way: Vec<&Path> = project
-            .into_iter()
-            .flat_map(|p| p.ancestors().skip(1))
-            .filter(|a| a.parent().is_some())
-            .take_while(|a| !home.is_some_and(|h| h.starts_with(a) && h != *a))
-            .collect();
-        if let Some(home) = home.filter(|h| !on_the_way.contains(h) && Some(*h) != project) {
-            on_the_way.push(home);
+    /// The `.env` files of other projects: beside each folder on the way to the project and
+    /// every other folder in `work`, from the home folder(s) on; without a project, in the home
+    /// folder(s). On macOS as patterns, which never match in the turn's own folders.
+    fn close_env_elsewhere(&mut self, project: Option<&Path>, work: &[PathBuf], homes: &[PathBuf]) {
+        let mut on_the_way: Vec<PathBuf> = Vec::new();
+        let mut queued: HashSet<PathBuf> = HashSet::new();
+        let mut push_dir = |dir: &Path| {
+            if dir.parent().is_some()
+                && !work.iter().any(|w| dir.starts_with(w))
+                && queued.insert(dir.to_path_buf())
+            {
+                on_the_way.push(dir.to_path_buf());
+            }
+        };
+        if let Some(p) = project {
+            for a in p
+                .ancestors()
+                .skip(1)
+                .filter(|a| a.parent().is_some())
+                .take_while(|a| !homes.iter().any(|h| h.starts_with(a) && h != a))
+            {
+                push_dir(a);
+            }
         }
-        for dir in on_the_way {
-            let Ok(entries) = std::fs::read_dir(dir) else {
+        for h in homes {
+            push_dir(h);
+        }
+        // Every folder in `work` (including original repository Git folders and write roots)
+        // makes its parents up to home (or an ancestor of the project) count as "on the way".
+        let anchors: Vec<PathBuf> = on_the_way.clone();
+        for w in work {
+            for anchor in &anchors {
+                if w.starts_with(anchor) && w != anchor {
+                    for a in w.ancestors().skip(1).take_while(|a| a.starts_with(anchor)) {
+                        push_dir(a);
+                    }
+                }
+            }
+        }
+        let mut left = ELSEWHERE_LIMIT;
+        let mut visited_elsewhere: HashSet<PathBuf> = HashSet::new();
+        let mut idx = 0;
+        while idx < on_the_way.len() {
+            let dir = on_the_way[idx].clone();
+            idx += 1;
+            let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
             let (mut way, mut rest) = (Vec::new(), Vec::new());
+            let mut link_targets: Vec<PathBuf> = Vec::new();
             for e in entries.flatten() {
                 let p = e.path();
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if is_env_name(&name) {
+                    if !(ft.is_dir() && p.join("pyvenv.cfg").exists()) {
+                        self.close_env_files(&[p], &[]);
+                    }
+                } else if ft.is_dir() {
                     if work.iter().any(|w| w.starts_with(&p)) {
                         way.push(p);
                     } else {
                         rest.push(p);
                     }
-                } else if is_env_name(&e.file_name().to_string_lossy()) {
-                    self.close_env_files(&[p], &[]);
+                } else if ft.is_symlink() {
+                    if let Some(target) = real(&p) {
+                        if target.is_dir() {
+                            if work
+                                .iter()
+                                .any(|w| w.starts_with(&p) || w.starts_with(&target))
+                            {
+                                way.push(p);
+                                if target.parent().is_some()
+                                    && !work.iter().any(|w| target.starts_with(w))
+                                    && queued.insert(target.clone())
+                                {
+                                    on_the_way.push(target);
+                                }
+                            } else {
+                                rest.push(p);
+                                link_targets.push(target);
+                            }
+                        }
+                    }
                 }
             }
-            // Tools keep their own files in hidden folders there.
-            let hidden: &[char] = if Some(dir) == home { &['.'] } else { &[] };
             if cfg!(target_os = "macos") {
-                self.all_but(dir, &way, &rest, &["/**/.env*"], hidden);
+                self.all_but(&dir, &way, &rest, &["/**/.[eE][nN][vV]*"], &[]);
+                for target in link_targets {
+                    if let Some(base) = literal(&target) {
+                        let base = base.trim_end_matches(['/', '\\']);
+                        self.entries.insert(format!("{base}/**/.[eE][nN][vV]*"));
+                    } else {
+                        self.unnamed = true;
+                    }
+                }
                 continue;
             }
-            let mut left = ELSEWHERE_LIMIT;
             for p in rest {
-                let name = p.file_name().unwrap_or_default().to_string_lossy();
-                if name.starts_with(hidden) {
+                if literal(&p).is_some_and(|t| self.entries.contains(&t)) {
                     continue;
                 }
-                match env_files_to(&p, left, 3) {
+                match env_files_to(&p, left, 3, &mut visited_elsewhere) {
                     Some((found, seen)) => {
                         left -= seen;
                         self.close_env_files(&found, &[]);
                     }
                     None => {
                         tracing::warn!("not every other project's .env file is closed for Codex");
-                        break;
+                        return;
                     }
                 }
             }
@@ -466,11 +559,77 @@ impl Denied {
 impl Denied {
     /// The environment variables the commands get.
     pub(super) fn env(&self) -> Vec<(&'static str, String)> {
-        self.git
-            .iter()
-            .map(|g| ("GIT_CONFIG_GLOBAL", g.to_string_lossy().into_owned()))
-            .collect()
+        match &self.git {
+            Some(g) => vec![
+                ("GIT_CONFIG_GLOBAL", g.to_string_lossy().into_owned()),
+                ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ],
+            None => Vec::new(),
+        }
     }
+}
+
+fn find_homes(ctx: &DriverContext, windows: bool) -> Vec<PathBuf> {
+    let names: [&str; 2] = if windows {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
+    };
+    let mut out = Vec::new();
+    for n in names {
+        if let Some(v) = ctx.env.get(n).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(v);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+            if !windows {
+                return out;
+            }
+        }
+    }
+    if out.is_empty() {
+        if windows {
+            for n in names {
+                if let Some(v) = std::env::var_os(n).filter(|v| !v.is_empty()) {
+                    let p = PathBuf::from(v);
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        } else if let Some(h) = crate::env_access::home() {
+            out.push(h);
+        }
+    }
+    out
+}
+
+fn resolve_homes(raw: &[PathBuf]) -> Result<Vec<PathBuf>, ProviderError> {
+    if raw.is_empty() {
+        return Err(no_home());
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for h in raw {
+        let r = real(h).ok_or_else(no_home)?;
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+fn no_home() -> ProviderError {
+    refuse(
+        "Tamma did not start Codex: it can't find your home folder to keep your private files closed. Use another tool for this project."
+            .into(),
+    )
+}
+
+fn unreadable_folder() -> ProviderError {
+    refuse(
+        "Tamma did not start Codex: it can't read a private folder to close its files. Use another tool for this project."
+            .into(),
+    )
 }
 
 fn too_many() -> ProviderError {
@@ -491,11 +650,52 @@ fn real(p: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(p).ok()
 }
 
+/// Where `p` sits: its canonical path when it exists, or on macOS its deepest existing ancestor's
+/// canonical path joined with the missing tail (so Seatbelt denies paths before they exist).
+fn resolve_for_deny(p: &Path) -> Option<PathBuf> {
+    if let Some(r) = real(p) {
+        return Some(r);
+    }
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    resolve_missing(p)
+}
+
+fn resolve_missing(p: &Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Some(r) = real(cur) {
+            let mut out = r;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        tail.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+/// Removes Windows' verbatim path prefixes: `\\?\UNC\srv\share` → `\\srv\share`, `\\?\C:\x` → `C:\x`.
+fn strip_verbatim(text: &str) -> Cow<'_, str> {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn strip_verbatim_path(p: &Path) -> Option<Cow<'_, str>> {
+    Some(strip_verbatim(p.to_str()?))
+}
+
 /// `p` as Codex reads it as one path. None for a name that isn't text.
 fn literal(p: &Path) -> Option<String> {
-    // Windows gives a full path in a form of its own.
-    let text = p.to_str()?;
-    Some(escape(text.strip_prefix(r"\\?\").unwrap_or(text)))
+    Some(escape(&strip_verbatim_path(p)?))
 }
 
 /// `*`, `?` and `[` make a path a pattern for Codex; braces and `\` then mean something too.
@@ -553,11 +753,10 @@ fn git_folders(project: &Path) -> Vec<PathBuf> {
 
 /// Where the project's `.env` files are looked up: its repository, else its folder. Never the
 /// home folder or above for a project below it.
-fn scan_root(project: &Path, home: Option<&Path>) -> PathBuf {
-    let home = home.and_then(real);
+fn scan_root(project: &Path, homes: &[PathBuf]) -> PathBuf {
     project
         .ancestors()
-        .take_while(|a| !home.as_deref().is_some_and(|h| h.starts_with(a)))
+        .take_while(|a| !homes.iter().any(|h| h.starts_with(a)))
         .find(|a| a.join(".git").exists())
         .unwrap_or(project)
         .to_path_buf()
@@ -575,11 +774,24 @@ fn is_env_name(name: &str) -> bool {
 /// Every `.env` file below `root`; none when it has more than `limit` entries. Leaves out
 /// installed packages, Git's folder and what is below cargo's `target`.
 fn env_files(root: &Path, limit: usize) -> Option<Vec<PathBuf>> {
-    env_files_to(root, limit, usize::MAX).map(|(found, _)| found)
+    let mut visited = HashSet::new();
+    env_files_to(root, limit, usize::MAX, &mut visited).map(|(found, _)| found)
 }
 
-/// [`env_files`] down to `depth` folders, with how many entries it looked at.
-fn env_files_to(root: &Path, limit: usize, depth: usize) -> Option<(Vec<PathBuf>, usize)> {
+/// [`env_files`] down to `depth` folders, with how many entries it looked at. Resolves symbolic
+/// links to folders, guards against loops through `visited`, and counts linked entries toward
+/// `limit`.
+fn env_files_to(
+    root: &Path,
+    limit: usize,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+) -> Option<(Vec<PathBuf>, usize)> {
+    if let Some(canon) = real(root) {
+        if !visited.insert(canon) {
+            return Some((Vec::new(), 0));
+        }
+    }
     let mut found = Vec::new();
     let mut seen = 0;
     let mut dirs = vec![(root.to_path_buf(), 0)];
@@ -596,20 +808,30 @@ fn env_files_to(root: &Path, limit: usize, depth: usize) -> Option<(Vec<PathBuf>
             if seen > limit {
                 return None;
             }
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
             let name = e.file_name();
-            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
             let name = name.to_string_lossy();
+            let path = e.path();
             if is_env_name(&name) {
                 // A Python environment can have that name.
-                if !(is_dir && e.path().join("pyvenv.cfg").exists()) {
-                    found.push(e.path());
+                if !(ft.is_dir() && path.join("pyvenv.cfg").exists()) {
+                    found.push(path);
                 }
-            } else if is_dir
-                && !cache
-                && level < depth
-                && !matches!(&*name, "node_modules" | ".git")
-            {
-                dirs.push((e.path(), level + 1));
+            } else if !cache && level < depth && !matches!(&*name, "node_modules" | ".git") {
+                if ft.is_dir() {
+                    let canon = real(&path).unwrap_or_else(|| path.clone());
+                    if visited.insert(canon) {
+                        dirs.push((path, level + 1));
+                    }
+                } else if ft.is_symlink() {
+                    if let Some(target) = real(&path) {
+                        if target.is_dir() && visited.insert(target) {
+                            dirs.push((path, level + 1));
+                        }
+                    }
+                }
             }
         }
     }
@@ -654,14 +876,24 @@ mod tests {
             read_roots: &[PathBuf],
             var: &dyn Fn(&str) -> Option<String>,
         ) -> Denied {
+            self.denied_with_writes(project, &[], read_roots, var)
+        }
+
+        fn denied_with_writes(
+            &self,
+            project: &str,
+            write_roots: &[PathBuf],
+            read_roots: &[PathBuf],
+            var: &dyn Fn(&str) -> Option<String>,
+        ) -> Denied {
             Denied::build(
                 &Places {
-                    home: Some(&self.root),
+                    homes: std::slice::from_ref(&self.root),
                     state: Some(&self.at(".tamma")),
                     codex: Some(&self.at(".codex")),
                     cwd: Some(&self.at(project)),
                     closed: &[],
-                    write_roots: &[],
+                    write_roots,
                     read_roots,
                 },
                 var,
@@ -679,8 +911,9 @@ mod tests {
     fn closed(d: &Denied, p: &Path) -> bool {
         d.entries.iter().any(|e| {
             let glob = globset_like(e);
-            // As Codex: a last name that is a pattern stands for that file or folder only.
-            let only_it = e.rsplit('/').next().unwrap().contains(['*', '?', '[']);
+            // As Codex: any pattern character anywhere in an entry makes it match only the
+            // matched path itself, not descendants (unless it ends with `/**`).
+            let only_it = e.contains(['*', '?', '[', '{', '}']);
             p.ancestors()
                 .take(if only_it { 1 } else { usize::MAX })
                 .any(|a| glob.is_match(a.to_str().unwrap()))
@@ -707,7 +940,7 @@ mod tests {
                     let set: String = chars.by_ref().take_while(|c| *c != ']').collect();
                     match set.strip_prefix('!') {
                         Some(not) => out.push_str(&format!("[^/{}]", regex::escape(not))),
-                        None => out.push_str(&regex::escape(&set)),
+                        None => out.push_str(&format!("[{}]", regex::escape(&set))),
                     }
                 }
                 c => out.push_str(&regex::escape(&c.to_string())),
@@ -793,7 +1026,9 @@ mod tests {
             assert!(!closed(&d, &h.at(p)), "{p}: {d:?}");
         }
         if cfg!(target_os = "macos") {
-            assert!(d.entries.len() < 40, "{}: {d:?}", d.entries.len());
+            let tamma_entries = d.entries.iter().filter(|e| e.contains("/.tamma/")).count();
+            assert!(tamma_entries < 30, "{tamma_entries}: {d:?}");
+            assert!(d.entries.len() <= LONGEST, "{}: {d:?}", d.entries.len());
             // Also what is added while the turn runs.
             assert!(closed(&d, &h.at(".tamma/new/x")), "{d:?}");
         }
@@ -902,9 +1137,10 @@ mod tests {
             "other/.env.local",
             "notes.txt",
             ".tool/.env",
+            ".tool/settings.json",
         ]);
         let places = Places {
-            home: Some(&h.root),
+            homes: std::slice::from_ref(&h.root),
             state: Some(&h.at(".tamma")),
             codex: None,
             cwd: None,
@@ -913,10 +1149,12 @@ mod tests {
             read_roots: &[],
         };
         let d = Denied::build(&places, &|_| None).unwrap();
-        for p in ["code/app/.env", "other/.env.local"] {
+        for p in ["code/app/.env", "other/.env.local", ".tool/.env"] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
         }
-        assert!(!closed(&d, &h.at("notes.txt")), "{d:?}");
+        for p in ["notes.txt", ".tool/settings.json"] {
+            assert!(!closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
     }
 
     #[test]
@@ -947,7 +1185,9 @@ mod tests {
         assert!(!closed(&d, &h.at("code/app-2/README")), "{d:?}");
         if cfg!(target_os = "macos") {
             assert!(!closed(&d, &h.at("code/app/src/.env")), "{d:?}");
-            assert!(d.entries.len() < 60, "{}: {d:?}", d.entries.len());
+            let code_entries = d.entries.iter().filter(|e| e.contains("/code/")).count();
+            assert!(code_entries < 30, "{code_entries}: {d:?}");
+            assert!(d.entries.len() <= LONGEST, "{}: {d:?}", d.entries.len());
         }
     }
 
@@ -959,7 +1199,7 @@ mod tests {
             h.put(&format!("app/s{i}/.env"), "x");
         }
         let places = Places {
-            home: Some(&h.root),
+            homes: std::slice::from_ref(&h.root),
             state: None,
             codex: None,
             cwd: Some(&h.at("app")),
@@ -980,6 +1220,344 @@ mod tests {
         let d = h.denied("app");
         for p in [".ssh/id", "store/keys/id", "app/.env", "store/env"] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
+        assert!(!closed(&d, &h.at("app/a")));
+    }
+
+    /// Worktree under `.tamma/worktrees` with its original checkout under `code/app`:
+    /// `code/shop/.env` beside the original checkout and siblings of write roots stay closed.
+    #[test]
+    fn worktree_original_checkout_and_write_root_sibling_envs_are_closed() {
+        let h = Home::new(&[
+            "code/app/.git/worktrees/w/HEAD",
+            "code/app/.env",
+            "code/shop/.env",
+            "code/shop/README",
+            ".tamma/worktrees/p/w/a.rs",
+            "out/run1/artifact.txt",
+            "out/other/.env",
+        ]);
+        let own = h.at("code/app/.git/worktrees/w");
+        h.put(
+            ".tamma/worktrees/p/w/.git",
+            &format!("gitdir: {}\n", own.display()),
+        );
+        std::fs::write(own.join("commondir"), "../..\n").unwrap();
+        let app = h.at("code/app");
+        let out_run = h.at("out/run1");
+        let d = h.denied_with_writes(
+            ".tamma/worktrees/p/w",
+            std::slice::from_ref(&out_run),
+            std::slice::from_ref(&app),
+            &|_| None,
+        );
+        for p in ["code/app/.env", "code/shop/.env", "out/other/.env"] {
+            assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
+        for p in [
+            "code/app/.git/worktrees/w/HEAD",
+            "code/app/.git/config",
+            "code/shop/README",
+            ".tamma/worktrees/p/w/a.rs",
+            "out/run1/artifact.txt",
+        ] {
+            assert!(!closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn missing_or_unresolvable_home_refuses_the_turn() {
+        let h = Home::new(&["app/a"]);
+        let empty = Places {
+            homes: &[],
+            state: None,
+            codex: None,
+            cwd: Some(&h.at("app")),
+            closed: &[],
+            write_roots: &[],
+            read_roots: &[],
+        };
+        let e = Denied::build(&empty, &|_| None).unwrap_err();
+        assert!(e.message.contains("home folder"), "{e:?}");
+
+        let missing = [h.at("missing-home")];
+        let bad = Places {
+            homes: &missing,
+            state: None,
+            codex: None,
+            cwd: Some(&h.at("app")),
+            closed: &[],
+            write_roots: &[],
+            read_roots: &[],
+        };
+        let e = Denied::build(&bad, &|_| None).unwrap_err();
+        assert!(e.message.contains("home folder"), "{e:?}");
+    }
+
+    #[test]
+    fn two_home_folders_close_private_files_under_both() {
+        let h1 = Home::new(&[".ssh/id", ".npmrc", ".oci/config", "other1/.env"]);
+        let h2 = Home::new(&[
+            ".ssh/id",
+            ".npmrc",
+            ".fly/config.yml",
+            "other2/.env",
+            "app/a",
+        ]);
+        let homes = [h1.root.clone(), h2.root.clone()];
+        let places = Places {
+            homes: &homes,
+            state: None,
+            codex: None,
+            cwd: Some(&h2.at("app")),
+            closed: &[],
+            write_roots: &[],
+            read_roots: &[],
+        };
+        let d = Denied::build(&places, &|_| None).unwrap();
+        for p in [
+            h1.at(".ssh/id"),
+            h1.at(".npmrc"),
+            h1.at(".oci/config"),
+            h1.at("other1/.env"),
+            h2.at(".ssh/id"),
+            h2.at(".npmrc"),
+            h2.at(".fly/config.yml"),
+            h2.at("other2/.env"),
+        ] {
+            assert!(closed(&d, &p), "{}: {d:?}", p.display());
+        }
+        assert!(!closed(&d, &h2.at("app/a")));
+    }
+
+    #[test]
+    fn home_lookup_order_matches_codex_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    account_home: crate::registry::AccountHome::System,
+                    instance_id: "codex".into(),
+                    driver: "codex".into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let home_a = tmp.path().join("home-a");
+        let home_b = tmp.path().join("home-b");
+        let env = crate::launch_env::LaunchEnv::build(
+            &inst,
+            &profile,
+            &[
+                ("HOME".into(), home_a.to_string_lossy().into_owned()),
+                ("USERPROFILE".into(), home_b.to_string_lossy().into_owned()),
+            ],
+            None,
+        );
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: None,
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        };
+        assert_eq!(find_homes(&ctx, true), vec![home_b, home_a.clone()]);
+        assert_eq!(find_homes(&ctx, false), vec![home_a]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_folders_are_searched_with_loop_protection_and_limit() {
+        let h = Home::new(&[
+            "app/src/a.rs",
+            "ext-in-proj/.env",
+            "ext-other/.env",
+            "ext-other/README",
+            "loop-root/sub/.env",
+            "many/f1",
+            "many/f2",
+            "many/f3",
+            "many/f4",
+            "many/f5",
+            "many/f6",
+        ]);
+        std::os::unix::fs::symlink(h.at("ext-in-proj"), h.at("app/linked")).unwrap();
+        std::os::unix::fs::symlink(h.at("ext-other"), h.at("code-link")).unwrap();
+        // Self-loop and mutual loop must terminate cleanly.
+        std::os::unix::fs::symlink(h.at("loop-root"), h.at("loop-root/sub/back")).unwrap();
+        std::os::unix::fs::symlink(h.at("loop-root"), h.at("app/loop-entry")).unwrap();
+
+        let d = h.denied("app");
+        for p in [
+            "app/linked/.env",
+            "ext-in-proj/.env",
+            "ext-other/.env",
+            "loop-root/sub/.env",
+        ] {
+            assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
+        assert!(!closed(&d, &h.at("app/src/a.rs")));
+        assert!(!closed(&d, &h.at("ext-other/README")));
+
+        // Entries reached through a symlink count toward the scan limit.
+        let h_lim = Home::new(&["proj/ok"]);
+        for i in 0..8 {
+            h_lim.put(&format!("target/f{i}"), "x");
+        }
+        std::os::unix::fs::symlink(h_lim.at("target"), h_lim.at("proj/link")).unwrap();
+        assert_eq!(env_files(&h_lim.at("proj"), 4), None);
+        assert!(env_files(&h_lim.at("proj"), 50).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_closed_folder_with_open_child_refuses_the_turn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Home::new(&[".config/locked/open/ok", ".config/locked/secret", "app/a"]);
+        let locked = h.at(".config/locked");
+        // Searchable (`+x`) so `canonicalize` on `open` succeeds, but unreadable (`-r`) so
+        // `read_dir` on `locked` fails.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let read_failed = std::fs::read_dir(&locked).is_err();
+        let open_child = h.at(".config/locked/open");
+        let res = Denied::build(
+            &Places {
+                homes: std::slice::from_ref(&h.root),
+                state: Some(&h.at(".tamma")),
+                codex: None,
+                cwd: Some(&h.at("app")),
+                closed: &[],
+                write_roots: &[],
+                read_roots: std::slice::from_ref(&open_child),
+            },
+            &|_| None,
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if read_failed {
+            let e = res.unwrap_err();
+            assert!(e.message.contains("private folder"), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn nonexistent_closed_paths_are_resolved_and_listed_on_macos() {
+        let h = Home::new(&["app/a"]);
+        assert_eq!(
+            resolve_missing(&h.at(".aws/nested/credentials")),
+            Some(h.at(".aws/nested/credentials"))
+        );
+        let d = h.denied("app");
+        if cfg!(target_os = "macos") {
+            for p in [".aws/credentials", ".npmrc", ".oci/config"] {
+                assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
+            }
+            assert!(!d.entries.iter().any(|e| e == "/nonexistent"));
+        }
+    }
+
+    #[test]
+    fn parent_folder_with_pattern_chars_closes_everything_inside() {
+        let names: &[&str] = if cfg!(unix) {
+            &["[work]", "{a,b}", "a*b"]
+        } else {
+            &["[work]", "{a,b}"]
+        };
+        for name in names {
+            let tmp = tempfile::tempdir().unwrap();
+            let home_dir = tmp.path().join(name);
+            let ssh_id = home_dir.join(".ssh/id");
+            let app_a = home_dir.join("app/a");
+            std::fs::create_dir_all(ssh_id.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(app_a.parent().unwrap()).unwrap();
+            std::fs::write(&ssh_id, "x").unwrap();
+            std::fs::write(&app_a, "x").unwrap();
+            let home_real = real(&home_dir).unwrap();
+            let d = Denied::build(
+                &Places {
+                    homes: std::slice::from_ref(&home_real),
+                    state: None,
+                    codex: None,
+                    cwd: Some(&home_real.join("app")),
+                    closed: &[],
+                    write_roots: &[],
+                    read_roots: &[],
+                },
+                &|_| None,
+            )
+            .unwrap();
+            assert!(closed(&d, &home_real.join(".ssh/id")), "{name}: {d:?}");
+            assert!(!closed(&d, &home_real.join("app/a")), "{name}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn verbatim_unc_and_drive_prefixes_are_stripped() {
+        assert_eq!(strip_verbatim(r"\\?\UNC\srv\share"), r"\\srv\share");
+        assert_eq!(
+            strip_verbatim(r"\\?\UNC\srv\share\dir\file"),
+            r"\\srv\share\dir\file"
+        );
+        assert_eq!(strip_verbatim(r"\\?\C:\dir\file"), r"C:\dir\file");
+        assert_eq!(strip_verbatim("/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn path_entry_equal_to_closed_root_never_opens_it() {
+        let h = Home::new(&[".ssh/id", ".docker/config.json", "app/a"]);
+        let path = std::env::join_paths([h.at(".ssh"), h.at(".docker")]).unwrap();
+        let path = path.into_string().unwrap();
+        let d = h.denied_with("app", &[], &|n| (n == "PATH").then(|| path.clone()));
+        for p in [".ssh/id", ".docker/config.json"] {
+            assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn uppercase_env_and_hidden_folders_in_home_are_closed() {
+        let h = Home::new(&[
+            "code/app/a.rs",
+            "code/shop/.ENV",
+            "code/shop/.Env.local",
+            "code/shop/README",
+            ".hidden-proj/.env",
+            ".hidden-proj/settings.json",
+        ]);
+        let d = h.denied("code/app");
+        for p in [
+            "code/shop/.ENV",
+            "code/shop/.Env.local",
+            ".hidden-proj/.env",
+        ] {
+            assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
+        for p in ["code/shop/README", ".hidden-proj/settings.json"] {
+            assert!(!closed(&d, &h.at(p)), "{p}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn every_more_at_home_entry_is_closed() {
+        let h = Home::new(&["app/a"]);
+        for &entry in MORE_AT_HOME {
+            h.put(entry, "x");
+        }
+        let d = h.denied("app");
+        for &entry in MORE_AT_HOME {
+            assert!(closed(&d, &h.at(entry)), "{entry}: {d:?}");
+            assert!(
+                closed(&d, &h.at(entry).join("inner")),
+                "{entry}/inner: {d:?}"
+            );
         }
         assert!(!closed(&d, &h.at("app/a")));
     }
