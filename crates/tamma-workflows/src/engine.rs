@@ -3783,6 +3783,7 @@ impl Workflows {
             crate::orc::asks::resume_after_stop(&wf, written)
         })?;
         self.cancel_halted_remote_children(&p.workflow_id)?;
+        let mut restarted = None;
         let stopped_by_tamma = self.tx(|tx| {
             let wf = load_workflow(tx, &p.workflow_id)?;
             if let Some(gate) = gate {
@@ -3840,7 +3841,10 @@ impl Workflows {
                     wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
                 }
                 "running" | "waiting" | "escalated" => Ok(()),
-                "failed" => self.resume_failed(tx, &wf, principal, &now),
+                "failed" => {
+                    restarted = self.resume_failed(tx, &wf, principal, &now)?;
+                    Ok(())
+                }
                 "completed"
                     if wf
                         .outputs
@@ -3872,6 +3876,9 @@ impl Workflows {
         // Active requirements or coding/debug runs waiting for an app update retry once on an
         // explicit Continue without resetting their server run state.
         self.kick_update_waiting_children(&p.workflow_id)?;
+        if let Some(run_id) = restarted {
+            self.kick_devrun(&run_id);
+        }
         if p.wait.unwrap_or(true) {
             self.drive(&p.workflow_id)?;
         } else {
@@ -4000,14 +4007,16 @@ impl Workflows {
 
     /// Sets a failed run running again from its archived checkout (if it had one). Returns a
     /// conflict when a halted remote child still holds a server token whose cancel has not been
-    /// confirmed yet, so the transaction rolls back cleanly.
+    /// confirmed yet, so the transaction rolls back cleanly. Returns the coding or debug run it
+    /// set back to its start: nothing drives that run yet, so the caller kicks it once this
+    /// transaction has committed.
     fn resume_failed(
         &self,
         tx: &Connection,
         wf: &WorkflowRow,
         principal: &str,
         now: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let (held_req, held_dev) = Self::held_halted_children(tx, wf)?;
         let unconfirmed = held_req
             .as_ref()
@@ -4070,6 +4079,7 @@ impl Workflows {
             crate::requirements::store::set_last_error_code(tx, &r.run_id, None)?;
             crate::requirements::store::set_update_wait_noted(tx, &r.run_id, false)?;
         }
+        let mut restarted = None;
         if let Some(r) = held_dev {
             let mut data = crate::devruns::store::data(tx, &r.run_id)?;
             if r.remote_run_id.as_deref().is_some_and(|id| !id.is_empty()) {
@@ -4079,19 +4089,19 @@ impl Workflows {
             data.facts.last_error_data = None;
             data.facts.update_wait_noted = false;
             crate::devruns::store::save_facts(tx, &r.run_id, &data.facts)?;
-            // Its last call was refused: kept as that until a call goes through, so the drive
-            // of this Continue starts it again (`kick_stalled_devruns`).
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE dev_runs
                  SET status = 'active', phase = 'start', waiting_for = 'step',
                      bookmark_token = NULL, remote_run_id = NULL,
-                     outcome_code = NULL, last_error = 'the last start was refused',
-                     updated_at_ms = ?2
+                     outcome_code = NULL, last_error = NULL, updated_at_ms = ?2
                  WHERE run_id = ?1 AND status = 'halted'
                    AND outcome_code IN ('workflow_not_available', 'client_update_required')
                    AND (bookmark_token IS NULL OR bookmark_token = '')",
                 params![r.run_id, self.now_ms()],
             )?;
+            if changed == 1 {
+                restarted = Some(r.run_id);
+            }
         }
         // A resume of the failed stage: its next drive records a new start (the event below
         // says the run resumed).
@@ -4109,7 +4119,8 @@ impl Workflows {
             wf,
             "running",
             json!({"resumed_by": principal}),
-        )
+        )?;
+        Ok(restarted)
     }
 
     /// `workflow.ask_person`: the Orchestrator decided that the person is needed on a run
@@ -5576,14 +5587,20 @@ impl Workflows {
         let resumed = self.tx(|tx| {
             let wf = load_workflow(tx, workflow_id)?;
             if !marked_to_continue(&wf) {
-                return Ok(false);
+                return Ok(None);
             }
             self.cfg.faults.hit("workflow.auto_continue.resume")?;
-            self.resume_failed(tx, &wf, crate::orc::AUTO_CONTINUE_PRINCIPAL, &now)?;
-            Ok(true)
+            self.resume_failed(tx, &wf, crate::orc::AUTO_CONTINUE_PRINCIPAL, &now)
+                .map(Some)
         });
         match resumed {
-            Ok(resumed) => Ok(resumed),
+            Ok(None) => Ok(false),
+            Ok(Some(restarted)) => {
+                if let Some(run_id) = restarted {
+                    self.kick_devrun(&run_id);
+                }
+                Ok(true)
+            }
             Err(error) => {
                 self.auto_continue_stopped(workflow_id, &error, &now)?;
                 Ok(false)

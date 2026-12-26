@@ -19723,3 +19723,71 @@ fn lost_start_reply_then_refusal_reuses_same_devrun_start_key_on_continue() {
         "every start attempt must use the exact same start key"
     );
 }
+
+/// A start refused for an older app version, then Continue while Tamma AI cannot be reached: the
+/// run says that it stalled, and shows the failed call, like any other first failed call.
+#[test]
+fn continue_after_a_refused_start_says_when_the_next_start_fails() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+
+    let f = fx();
+    let wf = open_completable(&f);
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    let brain = RefusingDevBrain::new(
+        Kind::Coding,
+        "srv-refused-then-offline",
+        "tok-refused-then-offline",
+        DevDecision::Execute {
+            stage_id: coding::DESIGN.into(),
+            step_seq: 1,
+            brief: "Design.".into(),
+            round: 0,
+            brain_role: None,
+            file_issue: None,
+            reads_stages: Vec::new(),
+            step_meta: None,
+        },
+    );
+    brain.start_errors.lock().unwrap().extend([
+        tamma_workflows::inputs::PROTOCOL_UPDATE_REQUIRED,
+        "TAMMA_AI.UNREACHABLE",
+        "TAMMA_AI.UNREACHABLE",
+    ]);
+    wf.set_dev_brain(brain.clone());
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-REFUSED-OFFLINE-1",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Say when a start fails",
+                "brief": "Say when a start fails",
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let cod_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(status(&wf, &work_id)["status"], "failed");
+    let before = f.h.events_of("DEVRUN.RUN.STALLED").len();
+
+    wf.workflow_resume(
+        json!({"workflow_id": work_id, "wait": true}),
+        "local:person",
+    )
+    .unwrap();
+
+    let run = get(&wf, &cod_id);
+    assert_eq!(run["status"], "active", "{run}");
+    let stalled = f.h.events_of("DEVRUN.RUN.STALLED");
+    assert_eq!(stalled.len(), before + 1, "{stalled:?}");
+}
