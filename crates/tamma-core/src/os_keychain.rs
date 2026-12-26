@@ -8,10 +8,10 @@
 //!
 //! Debug builds of `tammad`, `tamma`, and `tamma-jev-eval` spawned from a test are also
 //! recognized automatically—via [`TEST_NO_OS_KEYCHAIN_ENV`], the test-runner environment
-//! (`NEXTEST=1`, `CARGO_TARGET_TMPDIR`, `CARGO_BIN_EXE_*`), or (on Linux and macOS) a test
-//! binary in the process's ancestor chain—without changing ordinary `cargo run` / `tauri dev`
-//! or release builds. Release builds ignore all of those signals so a shipped program can never
-//! be talked out of the keychain.
+//! (`NEXTEST=1`, `CARGO_TARGET_TMPDIR`, `CARGO_BIN_EXE_*`), or (on macOS) a test binary in
+//! the process's ancestor chain—without changing ordinary `cargo run` / `tauri dev` or release
+//! builds. Release builds ignore all of those signals so a shipped program can never be talked
+//! out of the keychain.
 
 #[cfg(any(target_os = "macos", test))]
 use std::collections::HashMap;
@@ -79,43 +79,6 @@ fn has_test_binary_ancestor() -> bool {
     *ANCESTOR.get_or_init(detect_test_binary_ancestor)
 }
 
-#[cfg(target_os = "linux")]
-fn detect_test_binary_ancestor() -> bool {
-    let mut pid = std::process::id();
-    for _ in 0..32 {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
-        };
-        let Some(ppid) = parse_linux_ppid(&stat) else {
-            return false;
-        };
-        if ppid <= 1 || ppid == pid {
-            return false;
-        }
-        if let Ok(exe) = std::fs::read_link(format!("/proc/{ppid}/exe")) {
-            if is_test_binary_path(strip_deleted_suffix(&exe)) {
-                return true;
-            }
-        }
-        pid = ppid;
-    }
-    false
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_ppid(stat: &str) -> Option<u32> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(1)?.parse().ok()
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn strip_deleted_suffix(path: &Path) -> &Path {
-    path.to_str()
-        .and_then(|s| s.strip_suffix(" (deleted)"))
-        .map(Path::new)
-        .unwrap_or(path)
-}
-
 #[cfg(target_os = "macos")]
 fn detect_test_binary_ancestor() -> bool {
     let Ok(out) = crate::process::Cmd::new("/bin/ps")
@@ -127,13 +90,13 @@ fn detect_test_binary_ancestor() -> bool {
         .stderr(std::process::Stdio::null())
         .output()
     else {
-        return false;
+        return true;
     };
     if !out.status.success() {
-        return false;
+        return true;
     }
     let table = parse_ps_table(&String::from_utf8_lossy(&out.stdout));
-    ancestry_has_test_binary(std::process::id(), &table)
+    ancestry_has_test_binary(std::process::id(), &table).unwrap_or(true)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -159,28 +122,31 @@ fn parse_ps_table(output: &str) -> HashMap<u32, (u32, PathBuf)> {
     table
 }
 
+/// Walks the process table from `start_pid` up to PID 1. Returns `None` when the chain is
+/// broken or cyclic so the caller can fail closed rather than silently treating an unreadable
+/// process table as "not a test".
 #[cfg(any(target_os = "macos", test))]
-fn ancestry_has_test_binary(start_pid: u32, table: &HashMap<u32, (u32, PathBuf)>) -> bool {
+fn ancestry_has_test_binary(start_pid: u32, table: &HashMap<u32, (u32, PathBuf)>) -> Option<bool> {
     let mut pid = start_pid;
     for _ in 0..32 {
-        let Some((ppid, _)) = table.get(&pid) else {
-            return false;
-        };
+        let (ppid, _) = table.get(&pid)?;
         let ppid = *ppid;
-        if ppid <= 1 || ppid == pid {
-            return false;
+        if ppid == pid {
+            return None;
         }
-        if let Some((_, exe)) = table.get(&ppid) {
-            if is_test_binary_path(exe) {
-                return true;
-            }
+        if ppid <= 1 {
+            return Some(false);
+        }
+        let (_, exe) = table.get(&ppid)?;
+        if is_test_binary_path(exe) {
+            return Some(true);
         }
         pid = ppid;
     }
-    false
+    None
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn detect_test_binary_ancestor() -> bool {
     false
 }
@@ -287,29 +253,6 @@ mod tests {
     }
 
     #[test]
-    fn linux_proc_stat_ppid_and_deleted_exe_are_parsed() {
-        assert_eq!(
-            parse_linux_ppid("1234 (tammad) S 5678 1234 1234"),
-            Some(5678)
-        );
-        assert_eq!(
-            parse_linux_ppid("1234 (my (weird) proc) R 9012 1234"),
-            Some(9012)
-        );
-        assert_eq!(parse_linux_ppid("malformed"), None);
-        assert_eq!(
-            strip_deleted_suffix(Path::new(
-                "/repo/target/debug/deps/process-0123456789abcdef (deleted)"
-            )),
-            Path::new("/repo/target/debug/deps/process-0123456789abcdef")
-        );
-        assert_eq!(
-            strip_deleted_suffix(Path::new("/repo/target/debug/tammad")),
-            Path::new("/repo/target/debug/tammad")
-        );
-    }
-
-    #[test]
     fn ps_ancestry_recognizes_test_parents_and_ignores_cargo_run() {
         let table = parse_ps_table(
             "\
@@ -323,16 +266,16 @@ mod tests {
 ",
         );
         // Direct child of a test binary and grandchild behind /bin/sh both match.
-        assert!(ancestry_has_test_binary(400, &table));
-        assert!(ancestry_has_test_binary(500, &table));
+        assert_eq!(ancestry_has_test_binary(400, &table), Some(true));
+        assert_eq!(ancestry_has_test_binary(500, &table), Some(true));
         // `cargo run` child (`cargo` -> `tammad`) does not match.
-        assert!(!ancestry_has_test_binary(600, &table));
-        // Cycle and missing pid terminate cleanly.
+        assert_eq!(ancestry_has_test_binary(600, &table), Some(false));
+        // Cycle and missing pid return None so the caller fails closed.
         let mut cyclic = HashMap::new();
         cyclic.insert(10, (11, PathBuf::from("/bin/sh")));
         cyclic.insert(11, (10, PathBuf::from("/bin/sh")));
-        assert!(!ancestry_has_test_binary(10, &cyclic));
-        assert!(!ancestry_has_test_binary(999, &table));
+        assert_eq!(ancestry_has_test_binary(10, &cyclic), None);
+        assert_eq!(ancestry_has_test_binary(999, &table), None);
     }
 
     #[test]

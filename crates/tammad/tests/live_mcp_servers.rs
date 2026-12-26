@@ -104,6 +104,7 @@ impl Daemon {
         tamma_workflows::tutorial::testing::seed_finished(&home.join("workflows")).unwrap();
         let log = std::fs::File::create(home.with_extension("daemon.log")).unwrap();
         let mut child = Command::new(tammad)
+            .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
             .args(["run", "--user-session-stdin", "--home"])
             .arg(home)
             .env_remove("TAMMA_HOME")
@@ -146,6 +147,7 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = Command::new(&self.tammad)
+            .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
             .args(["stop", "--home"])
             .arg(&self.home)
             .status();

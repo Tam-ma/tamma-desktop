@@ -147,7 +147,7 @@ fn converted_choice_labels_restrict_the_options_in_point_order() {
 #[test]
 fn live_run_without_key_refuses_real_keychain_in_tests() {
     let dir = tempfile::tempdir().unwrap();
-    let cases: &[bool] = if cfg!(any(target_os = "linux", target_os = "macos")) {
+    let cases: &[bool] = if cfg!(target_os = "macos") {
         &[false, true]
     } else {
         &[false]
@@ -169,6 +169,8 @@ fn live_run_without_key_refuses_real_keychain_in_tests() {
                     cmd.env_remove(&key);
                 }
             }
+        } else if !tamma_core::os_keychain::has_test_runner_env(std::env::vars_os()) {
+            cmd.env("CARGO_TARGET_TMPDIR", dir.path());
         }
         let output = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

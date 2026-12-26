@@ -57,6 +57,10 @@ mod spawned_daemon {
                         cmd.env_remove(&key);
                     }
                 }
+            } else if !tamma_core::os_keychain::has_test_runner_env(std::env::vars_os()) {
+                // Direct test-binary runs (without cargo/nextest) have no inherited runner
+                // variables; supply one so this case tests the runner-env path everywhere.
+                cmd.env("CARGO_TARGET_TMPDIR", home);
             }
             let mut child = cmd.spawn().expect("spawn tammad");
             child
@@ -182,7 +186,7 @@ mod spawned_daemon {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_spawned_daemon_without_the_switch_writes_nothing_to_the_keychain() {
         assert_in_memory_only(false).await;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         assert_in_memory_only(true).await;
     }
 }
