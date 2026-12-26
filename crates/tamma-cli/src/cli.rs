@@ -967,7 +967,7 @@ pub struct PairArgs {
 pub enum DevicesAction {
     /// Paired devices (non-secret metadata only).
     List,
-    /// Approve a pending pairing request (after comparing the code shown on the phone).
+    /// Refused here: a phone is approved in Tamma Desktop, after comparing the code it shows.
     Approve {
         /// Pairing request id or the requesting device id (see `tamma devices list`).
         /// Base64url ids may start with `-`, so hyphen-leading values are accepted here.
