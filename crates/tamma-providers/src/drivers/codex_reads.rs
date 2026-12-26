@@ -46,6 +46,12 @@ const SCAN_LIMIT: usize = 1_000_000;
 const ELSEWHERE_LIMIT: usize = 100_000;
 /// How many first letters of a name [`Denied::all_but`] tells apart.
 const LETTERS: usize = 24;
+/// Maximum number of names combined into a single macOS `{a,b,...}` brace pattern.
+const BRACE_GROUP_MAX: usize = 40;
+/// macOS pattern suffix closing both `.env*` files and `.env*` directories with their contents.
+const MACOS_ENV_END: &str = "/**/.[eE][nN][vV]*{,/**}";
+/// macOS pattern suffix closing a matched path and everything underneath it.
+const MACOS_TREE_END: &str = "{,/**}";
 
 /// Closed in the home folder besides [`defaults::deny_read`]: more sign-in folders of clouds,
 /// browsers and other coding tools.
@@ -279,12 +285,14 @@ impl Denied {
             closed_npmrc: homes.iter().any(|h| h.join(".npmrc").exists()),
             ..Self::default()
         };
+        let mut covered: Vec<PathBuf> = Vec::new();
         for p in closed {
             if let Some(there) = resolve_for_deny(&p) {
-                denied.close(&there, &open);
+                denied.close(&there, &open, &mut covered);
                 // The link itself, when nothing open lies behind it.
                 if there != p && !open.iter().any(|o| o.starts_with(&there)) {
                     denied.add(&p);
+                    covered.push(p.clone());
                 }
                 // On macOS, a broken symlink at a closed path also closes where it points once
                 // that target is resolved from its deepest existing ancestor.
@@ -296,7 +304,7 @@ impl Denied {
                             p.parent().map_or(target.clone(), |dir| dir.join(&target))
                         };
                         if let Some(resolved_target) = resolve_missing(&target) {
-                            denied.close(&resolved_target, &open);
+                            denied.close(&resolved_target, &open, &mut covered);
                         }
                     }
                 }
@@ -310,7 +318,7 @@ impl Denied {
             // Not twice for a folder in another one.
             if !looked.iter().any(|o| o != root && root.starts_with(o)) {
                 let (found, ext) = env_files(root, SCAN_LIMIT).ok_or_else(too_many)?;
-                denied.close_env_files(&found, &open);
+                denied.close_env_files(&found, &open, &mut covered);
                 external_links.extend(ext);
             }
         }
@@ -325,7 +333,11 @@ impl Denied {
             &elsewhere_work,
             &homes,
             &external_links,
+            &covered,
         );
+        if cfg!(target_os = "macos") {
+            denied.compact_macos(&elsewhere_work, &homes);
+        }
         if denied.unreadable {
             return Err(unreadable_folder());
         }
@@ -351,9 +363,11 @@ impl Denied {
     }
 
     /// Closes `p`, but for what lies on the way to an open folder and that folder.
-    fn close(&mut self, p: &Path, open: &[PathBuf]) {
+    /// Records `p` in `covered` when the entire path and all descendants are closed.
+    fn close(&mut self, p: &Path, open: &[PathBuf], covered: &mut Vec<PathBuf>) {
         if !open.iter().any(|o| o.starts_with(p)) {
             self.add(p);
+            covered.push(p.to_path_buf());
             return;
         }
         if open.iter().any(|o| o == p) {
@@ -377,20 +391,29 @@ impl Denied {
             .into_iter()
             .partition(|c| open.iter().any(|o| o.starts_with(c)));
         if rest.len() > MANY {
-            self.all_but(p, &way, &rest, &["", "/**"], &[]);
+            let ends: &[&str] = if cfg!(target_os = "macos") {
+                &[MACOS_TREE_END]
+            } else {
+                &["", "/**"]
+            };
+            self.all_but(p, &way, &rest, ends, &[]);
+        } else if cfg!(target_os = "macos") {
+            let refs: Vec<&PathBuf> = rest.iter().collect();
+            self.emit_left(p, &refs, &[MACOS_TREE_END]);
         } else {
             for c in &rest {
                 self.add(c);
             }
         }
         for c in &way {
-            self.close(c, open);
+            self.close(c, open, covered);
         }
     }
 
     /// Closes everything in `dir` but `way`, or what `ends` names in it: names that start
-    /// differently as patterns, the few that start the same one by one. The patterns cover names
-    /// added later too. A name that starts with one of `skip` stays as it is.
+    /// differently as patterns, the few that start the same grouped in braces on macOS or one by
+    /// one. The patterns cover names added later too. A name that starts with one of `skip` stays
+    /// as it is.
     fn all_but(
         &mut self,
         dir: &Path,
@@ -399,6 +422,12 @@ impl Denied {
         ends: &[&str],
         skip: &[char],
     ) {
+        if way.is_empty() && skip.is_empty() && ends == [MACOS_ENV_END] {
+            if !rest.is_empty() {
+                self.close_env_pattern_at(dir);
+            }
+            return;
+        }
         let name = |p: &PathBuf| {
             p.file_name()
                 .and_then(OsStr::to_str)
@@ -455,6 +484,60 @@ impl Denied {
             }
             starts = next;
         }
+        self.emit_left(dir, &left, ends);
+    }
+
+    /// Emits remaining entries in `dir`, grouping brace-safe sibling names into `{a,b,...}`
+    /// patterns when `ends` uses a single macOS brace suffix (`{,/**}` or `.env*{,/**}`).
+    fn emit_left(&mut self, dir: &Path, left: &[&PathBuf], ends: &[&str]) {
+        if ends.len() == 1 && matches!(ends[0], MACOS_TREE_END | MACOS_ENV_END) {
+            let end = ends[0];
+            let dir_base = strip_verbatim_path(dir)
+                .filter(|raw| is_brace_safe(raw))
+                .and_then(|_| literal(dir))
+                .map(|b| b.trim_end_matches(['/', '\\']).to_owned());
+            let mut safe: Vec<(String, &PathBuf)> = Vec::new();
+            let mut rest: Vec<&PathBuf> = Vec::new();
+            for &p in left {
+                if dir_base.is_some() {
+                    if let Some(name) = p
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .filter(|n| !n.is_empty() && is_brace_safe(n))
+                    {
+                        safe.push((name.to_owned(), p));
+                        continue;
+                    }
+                }
+                rest.push(p);
+            }
+            if safe.len() >= 2 {
+                if let Some(dir_base) = dir_base {
+                    safe.sort();
+                    for chunk in safe.chunks(BRACE_GROUP_MAX) {
+                        if chunk.len() == 1 {
+                            rest.push(chunk[0].1);
+                        } else {
+                            let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
+                            self.entries
+                                .insert(format!("{dir_base}/{{{}}}{end}", names.join(",")));
+                        }
+                    }
+                }
+            } else {
+                rest.extend(safe.into_iter().map(|(_, p)| p));
+            }
+            for p in rest {
+                if end == MACOS_TREE_END {
+                    self.add(p);
+                } else if let Some(lit) = literal(p) {
+                    self.entries.insert(format!("{lit}{end}"));
+                } else {
+                    self.unnamed = true;
+                }
+            }
+            return;
+        }
         for p in left {
             for end in ends.iter().filter(|e| **e != "/**") {
                 if end.is_empty() {
@@ -468,12 +551,12 @@ impl Denied {
         }
     }
 
-    fn close_env_files(&mut self, found: &[PathBuf], open: &[PathBuf]) {
+    fn close_env_files(&mut self, found: &[PathBuf], open: &[PathBuf], covered: &mut Vec<PathBuf>) {
         for f in found {
             self.add(f);
             // Where a link leads.
             if let Some(there) = real(f).filter(|t| t != f) {
-                self.close(&there, open);
+                self.close(&there, open, covered);
             }
         }
     }
@@ -489,12 +572,14 @@ impl Denied {
         work: &[PathBuf],
         homes: &[PathBuf],
         external_links: &[PathBuf],
+        covered: &[PathBuf],
     ) {
         if self.close_env_elsewhere_with_limit(
             project,
             work,
             homes,
             external_links,
+            covered,
             cfg!(target_os = "macos"),
             ELSEWHERE_LIMIT,
         ) {
@@ -504,12 +589,14 @@ impl Denied {
 
     /// Runs [`Self::close_env_elsewhere`] with explicit pattern mode and entry limit. Returns
     /// `true` when the non-pattern breadth-first scan reached `limit`.
+    #[allow(clippy::too_many_arguments)]
     fn close_env_elsewhere_with_limit(
         &mut self,
         project: Option<&Path>,
         work: &[PathBuf],
         homes: &[PathBuf],
         external_links: &[PathBuf],
+        covered: &[PathBuf],
         use_patterns: bool,
         limit: usize,
     ) -> bool {
@@ -586,7 +673,9 @@ impl Denied {
         // external targets like sibling folders (patterns on macOS, bounded ring-0 BFS elsewhere).
         let mut ext_targets: Vec<PathBuf> = Vec::new();
         for target in external_links {
-            if work.iter().any(|w| target.starts_with(w)) {
+            if work.iter().any(|w| target.starts_with(w))
+                || covered.iter().any(|c| target.starts_with(c))
+            {
                 continue;
             }
             if work.iter().any(|w| w.starts_with(target)) {
@@ -620,6 +709,9 @@ impl Denied {
             let mut link_targets: Vec<PathBuf> = Vec::new();
             for e in entries.flatten() {
                 let p = e.path();
+                if covered.iter().any(|c| p.starts_with(c)) {
+                    continue;
+                }
                 let Ok(ft) = e.file_type() else {
                     continue;
                 };
@@ -627,7 +719,7 @@ impl Denied {
                 let name = name.to_string_lossy();
                 if is_env_name(&name) {
                     if !(ft.is_dir() && p.join("pyvenv.cfg").exists()) {
-                        self.close_env_files(&[p], &[]);
+                        self.close_env_files(&[p], &[], &mut Vec::new());
                     }
                 } else if ft.is_dir() {
                     if work.iter().any(|w| w.starts_with(&p)) {
@@ -650,20 +742,16 @@ impl Denied {
                                 }
                             } else {
                                 rest.push(p);
-                                link_targets.push(target);
+                                if !covered.iter().any(|c| target.starts_with(c)) {
+                                    link_targets.push(target);
+                                }
                             }
                         }
                     }
                 }
             }
             if use_patterns {
-                self.all_but(
-                    &dir,
-                    &way,
-                    &rest,
-                    &["/**/.[eE][nN][vV]*", "/**/.[eE][nN][vV]*/**"],
-                    &[],
-                );
+                self.all_but(&dir, &way, &rest, &[MACOS_ENV_END], &[]);
                 for target in link_targets {
                     self.close_env_pattern_at(&target);
                 }
@@ -696,14 +784,181 @@ impl Denied {
         hit_home
     }
 
-    /// Emits macOS `.env*` file and `.env*/**` folder patterns under `target`.
+    /// Emits a single macOS pattern closing both `.env*` files and `.env*` folders (with
+    /// contents) under `target`.
     fn close_env_pattern_at(&mut self, target: &Path) {
         if let Some(base) = literal(target) {
             let base = base.trim_end_matches(['/', '\\']);
-            self.entries.insert(format!("{base}/**/.[eE][nN][vV]*"));
-            self.entries.insert(format!("{base}/**/.[eE][nN][vV]*/**"));
+            self.entries.insert(format!("{base}{MACOS_ENV_END}"));
         } else {
             self.unnamed = true;
+        }
+    }
+
+    /// Compacts the macOS deny list without opening any closed path or placing patterns inside
+    /// `work` (where patterns would block renaming folders):
+    /// 1. Drops entries already covered by an existing plain closed parent entry.
+    /// 2. Groups plain non-`work` entries sharing a parent folder into brace patterns
+    ///    (`dir/{a,b,c}{,/**}`) in chunks of up to [`BRACE_GROUP_MAX`].
+    /// 3. If still above [`LONGEST`], groups remaining plain non-`work` entries under each home
+    ///    folder by home-relative path, then groups external `.env*` patterns sharing a parent.
+    ///    Refusal remains the final fallback.
+    fn compact_macos(&mut self, work: &[PathBuf], homes: &[PathBuf]) {
+        // 1. Prune entries strictly covered by an already-present plain closed path.
+        let plains: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| !is_pattern_entry(e))
+            .cloned()
+            .collect();
+        self.entries.retain(|e| {
+            !plains.iter().any(|p| {
+                e.strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+        });
+
+        let work_prefixes: Vec<String> = work
+            .iter()
+            .filter_map(|w| strip_verbatim_path(w).map(|s| s.trim_end_matches('/').to_owned()))
+            .collect();
+        let in_work = |entry: &str| {
+            work_prefixes.iter().any(|w| {
+                entry == w
+                    || entry
+                        .strip_prefix(w.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+
+        // 2. Group plain non-work entries by parent folder.
+        let mut by_parent: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for e in &self.entries {
+            if is_pattern_entry(e) || in_work(e) {
+                continue;
+            }
+            let Some((parent, name)) = e.rsplit_once('/') else {
+                continue;
+            };
+            if parent.is_empty()
+                || name.is_empty()
+                || !is_brace_safe(parent)
+                || !is_brace_safe(name)
+            {
+                continue;
+            }
+            by_parent
+                .entry(parent.to_owned())
+                .or_default()
+                .push((name.to_owned(), e.clone()));
+        }
+        for (parent, mut items) in by_parent {
+            if items.len() < 2 {
+                continue;
+            }
+            items.sort();
+            for (_, orig) in &items {
+                self.entries.remove(orig);
+            }
+            for chunk in items.chunks(BRACE_GROUP_MAX) {
+                if chunk.len() == 1 {
+                    self.entries.insert(chunk[0].1.clone());
+                } else {
+                    let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
+                    self.entries
+                        .insert(format!("{parent}/{{{}}}{MACOS_TREE_END}", names.join(",")));
+                }
+            }
+        }
+
+        if self.entries.len() <= LONGEST {
+            return;
+        }
+
+        // 3a. Still over `LONGEST`: group remaining plain non-work entries under each home folder
+        // using home-relative paths inside braces (exact same closed set, zero broadening).
+        for h in homes {
+            let Some(h_str) = strip_verbatim_path(h) else {
+                continue;
+            };
+            let h_base = h_str.trim_end_matches('/');
+            if h_base.is_empty() || !is_brace_safe(h_base) {
+                continue;
+            }
+            let mut rels: Vec<(String, String)> = Vec::new();
+            for e in &self.entries {
+                if is_pattern_entry(e) || in_work(e) {
+                    continue;
+                }
+                if let Some(rest) = e.strip_prefix(h_base).and_then(|r| r.strip_prefix('/')) {
+                    if !rest.is_empty() && is_brace_safe(rest) {
+                        rels.push((rest.to_owned(), e.clone()));
+                    }
+                }
+            }
+            if rels.len() < 2 {
+                continue;
+            }
+            rels.sort();
+            for (_, orig) in &rels {
+                self.entries.remove(orig);
+            }
+            for chunk in rels.chunks(BRACE_GROUP_MAX) {
+                if chunk.len() == 1 {
+                    self.entries.insert(chunk[0].1.clone());
+                } else {
+                    let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
+                    self.entries
+                        .insert(format!("{h_base}/{{{}}}{MACOS_TREE_END}", names.join(",")));
+                }
+            }
+        }
+
+        if self.entries.len() <= LONGEST {
+            return;
+        }
+
+        // 3b. Still over `LONGEST`: group separate external `.env*` patterns sharing a parent.
+        let mut env_by_parent: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for e in &self.entries {
+            let Some(prefix) = e.strip_suffix(MACOS_ENV_END) else {
+                continue;
+            };
+            if is_pattern_entry(prefix) || in_work(prefix) {
+                continue;
+            }
+            let Some((parent, name)) = prefix.rsplit_once('/') else {
+                continue;
+            };
+            if parent.is_empty()
+                || name.is_empty()
+                || !is_brace_safe(parent)
+                || !is_brace_safe(name)
+            {
+                continue;
+            }
+            env_by_parent
+                .entry(parent.to_owned())
+                .or_default()
+                .push((name.to_owned(), e.clone()));
+        }
+        for (parent, mut items) in env_by_parent {
+            if items.len() < 2 {
+                continue;
+            }
+            items.sort();
+            for (_, orig) in &items {
+                self.entries.remove(orig);
+            }
+            for chunk in items.chunks(BRACE_GROUP_MAX) {
+                if chunk.len() == 1 {
+                    self.entries.insert(chunk[0].1.clone());
+                } else {
+                    let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
+                    self.entries
+                        .insert(format!("{parent}/{{{}}}{MACOS_ENV_END}", names.join(",")));
+                }
+            }
         }
     }
 
@@ -764,7 +1019,7 @@ impl Denied {
                     if seen > limit {
                         if !found.is_empty() {
                             found.sort();
-                            self.close_env_files(&found, &[]);
+                            self.close_env_files(&found, &[], &mut Vec::new());
                         }
                         return (seen, true);
                     }
@@ -795,7 +1050,7 @@ impl Denied {
             }
             if !found.is_empty() {
                 found.sort();
-                self.close_env_files(&found, &[]);
+                self.close_env_files(&found, &[], &mut Vec::new());
             }
             wave += 1;
         }
@@ -975,6 +1230,16 @@ fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `text` can appear verbatim inside a `{a,b,...}` brace pattern without escaping.
+fn is_brace_safe(text: &str) -> bool {
+    !text.contains(['*', '?', '[', ']', '{', '}', ',', '\\'])
+}
+
+/// Whether `entry` contains any glob or brace pattern character.
+fn is_pattern_entry(entry: &str) -> bool {
+    entry.contains(['*', '?', '[', '{', '}'])
 }
 
 /// What is there beside `p` whose name starts as its own.
@@ -1179,6 +1444,12 @@ mod tests {
 
     fn globset_like(entry: &str) -> regex::Regex {
         let mut out = String::from("^");
+        glob_body(entry, &mut out);
+        out.push('$');
+        regex::Regex::new(&out).unwrap()
+    }
+
+    fn glob_body(entry: &str, out: &mut String) {
         let mut chars = entry.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
@@ -1200,10 +1471,59 @@ mod tests {
                         None => out.push_str(&format!("[{}]", regex::escape(&set))),
                     }
                 }
+                '{' => {
+                    let mut depth = 1usize;
+                    let mut inner = String::new();
+                    for ch in chars.by_ref() {
+                        match ch {
+                            '{' => {
+                                depth += 1;
+                                inner.push(ch);
+                            }
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                inner.push(ch);
+                            }
+                            _ => inner.push(ch),
+                        }
+                    }
+                    out.push_str("(?:");
+                    let mut alt = String::new();
+                    let mut sub_depth = 0usize;
+                    let mut first = true;
+                    for ch in inner.chars() {
+                        match ch {
+                            '{' => {
+                                sub_depth += 1;
+                                alt.push(ch);
+                            }
+                            '}' => {
+                                sub_depth = sub_depth.saturating_sub(1);
+                                alt.push(ch);
+                            }
+                            ',' if sub_depth == 0 => {
+                                if !first {
+                                    out.push('|');
+                                }
+                                first = false;
+                                glob_body(&alt, out);
+                                alt.clear();
+                            }
+                            _ => alt.push(ch),
+                        }
+                    }
+                    if !first {
+                        out.push('|');
+                    }
+                    glob_body(&alt, out);
+                    out.push(')');
+                }
                 c => out.push_str(&regex::escape(&c.to_string())),
             }
         }
-        regex::Regex::new(&format!("{out}$")).unwrap()
     }
 
     #[test]
@@ -1446,8 +1766,7 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(!closed(&d, &h.at("code/app/src/.env")), "{d:?}");
             let code_entries = d.entries.iter().filter(|e| e.contains("/code/")).count();
-            // Two pattern endings (`/**/.[eE][nN][vV]*` and `/**/.[eE][nN][vV]*/**`) per entry.
-            assert!(code_entries < 80, "{code_entries}: {d:?}");
+            assert!(code_entries < 20, "{code_entries}: {d:?}");
             assert!(d.entries.len() <= LONGEST, "{}: {d:?}", d.entries.len());
         }
     }
@@ -1709,6 +2028,7 @@ mod tests {
             &[h_lim.at("proj")],
             std::slice::from_ref(&h_lim.root),
             &ext,
+            &[],
             false,
             5,
         );
@@ -1909,6 +2229,7 @@ mod tests {
             &work,
             std::slice::from_ref(&h.root),
             &[],
+            &[],
             false,
             30,
         );
@@ -1920,6 +2241,239 @@ mod tests {
         ] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
         }
+    }
+
+    /// A home with every closed path existing AND one with none existing, alongside 80 sibling
+    /// projects with `.env` files and a linked worktree under `.t3`, must stay well under
+    /// `LONGEST` on macOS while keeping the exact same sample paths closed as an uncompacted list.
+    #[test]
+    fn macos_compaction_stays_compact_and_preserves_every_closed_path() {
+        let default_rels: &[&str] = &[
+            ".tamma",
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".azure",
+            ".kube",
+            ".docker",
+            ".config",
+            ".netrc",
+            ".npmrc",
+            ".yarnrc",
+            ".pypirc",
+            ".git-credentials",
+            ".gitconfig",
+            ".t3",
+            ".codex",
+            ".gemini",
+            ".local/share/keyrings",
+            ".password-store",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".cargo/config",
+            ".cargo/config.toml",
+            ".gradle/gradle.properties",
+            ".m2/settings.xml",
+            ".m2/settings-security.xml",
+            "Library/Keychains",
+            "Library/Application Support",
+            "Library/Cookies",
+            ".claude",
+            ".claude.json",
+        ];
+        let file_rels: &[&str] = &[
+            ".netrc",
+            ".npmrc",
+            ".yarnrc",
+            ".pypirc",
+            ".git-credentials",
+            ".gitconfig",
+            ".claude.json",
+            ".vault-token",
+            ".terraformrc",
+            ".boto",
+            ".s3cfg",
+            ".databrickscfg",
+            ".pgpass",
+            ".my.cnf",
+            ".gem/credentials",
+            ".bundle/config",
+            ".composer/auth.json",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".cargo/config",
+            ".cargo/config.toml",
+            ".gradle/gradle.properties",
+            ".m2/settings.xml",
+            ".m2/settings-security.xml",
+        ];
+
+        for all_exist in [true, false] {
+            let h = Home::new(&[
+                "code/app/.git/worktrees/w/HEAD",
+                "code/app/.env",
+                "code/app/README.md",
+                ".t3/worktrees/p/w/src/main.rs",
+                ".t3/worktrees/p/w/.env",
+                ".t3/worktrees/p/w/.env.example",
+                ".t3/userdata/db.sqlite",
+                ".codex/skills/a/SKILL.md",
+                ".codex/packages/standalone/bin/codex",
+                ".codex/auth.json",
+            ]);
+            let own = h.at("code/app/.git/worktrees/w");
+            h.put(
+                ".t3/worktrees/p/w/.git",
+                &format!("gitdir: {}", own.display()),
+            );
+            h.put("code/app/.git/worktrees/w/commondir", "../..");
+            let mut active_rels: Vec<&str> = MORE_AT_HOME
+                .iter()
+                .chain(default_rels.iter())
+                .copied()
+                .collect();
+            if all_exist {
+                active_rels.push(".claude-work");
+                for &rel in &active_rels {
+                    if file_rels.contains(&rel) {
+                        h.put(rel, "x");
+                    } else {
+                        h.put(&format!("{rel}/secret"), "x");
+                    }
+                }
+            }
+            for i in 0..60 {
+                h.put(&format!("code/proj-{i:02}/.env"), "x");
+                h.put(&format!("code/proj-{i:02}/.env.dir/s"), "x");
+                h.put(&format!("code/proj-{i:02}/README.md"), "x");
+            }
+            for i in 0..20 {
+                h.put(&format!("code/app-{i:02}/.env"), "x");
+                h.put(&format!("code/app-{i:02}/README.md"), "x");
+            }
+
+            let d = h.denied(".t3/worktrees/p/w");
+            if cfg!(target_os = "macos") {
+                assert!(
+                    d.entries.len() <= 100,
+                    "all_exist={all_exist}: expected compact list <= 100, got {}: {d:?}",
+                    d.entries.len()
+                );
+            }
+
+            // Build an uncompacted reference list of the expected closed paths and verify every
+            // sample path gets the exact same decision from both lists.
+            let mut baseline = Denied::default();
+            for &rel in &active_rels {
+                if rel != ".t3" && rel != ".codex" {
+                    let p = h.at(rel);
+                    if cfg!(target_os = "macos") || p.exists() {
+                        baseline.add(&p);
+                    }
+                }
+            }
+            baseline.add(&h.at(".t3/userdata/db.sqlite"));
+            baseline.add(&h.at(".codex/auth.json"));
+            baseline.add(&h.at(".t3/worktrees/p/w/.env"));
+            baseline.add(&h.at("code/app/.env"));
+            for i in 0..60 {
+                baseline.add(&h.at(&format!("code/proj-{i:02}/.env")));
+                baseline.add(&h.at(&format!("code/proj-{i:02}/.env.dir/s")));
+            }
+            for i in 0..20 {
+                baseline.add(&h.at(&format!("code/app-{i:02}/.env")));
+            }
+
+            let mut closed_samples: Vec<String> = vec![
+                ".t3/userdata/db.sqlite".into(),
+                ".codex/auth.json".into(),
+                ".t3/worktrees/p/w/.env".into(),
+                "code/app/.env".into(),
+                "code/proj-00/.env".into(),
+                "code/proj-37/.env.dir/s".into(),
+                "code/proj-59/.env".into(),
+                "code/app-00/.env".into(),
+                "code/app-19/.env".into(),
+            ];
+            for &rel in &active_rels {
+                if rel == ".t3" || rel == ".codex" {
+                    continue;
+                }
+                let p = h.at(rel);
+                if cfg!(target_os = "macos") || p.exists() {
+                    closed_samples.push(rel.to_owned());
+                    if !file_rels.contains(&rel) {
+                        closed_samples.push(format!("{rel}/inner"));
+                    }
+                }
+            }
+            let open_samples = [
+                ".t3/worktrees/p/w/src/main.rs",
+                ".t3/worktrees/p/w/.env.example",
+                ".codex/skills/a/SKILL.md",
+                ".codex/packages/standalone/bin/codex",
+                "code/app/README.md",
+                "code/proj-00/README.md",
+                "code/app-19/README.md",
+            ];
+            for sample in &closed_samples {
+                let p = h.at(sample);
+                assert_eq!(
+                    closed(&d, &p),
+                    closed(&baseline, &p),
+                    "all_exist={all_exist} sample={sample}: {d:?}"
+                );
+                assert!(closed(&d, &p), "all_exist={all_exist} must close {sample}");
+            }
+            for sample in open_samples {
+                let p = h.at(sample);
+                assert_eq!(
+                    closed(&d, &p),
+                    closed(&baseline, &p),
+                    "all_exist={all_exist} open sample={sample}: {d:?}"
+                );
+                assert!(
+                    !closed(&d, &p),
+                    "all_exist={all_exist} must keep open {sample}"
+                );
+            }
+        }
+    }
+
+    /// When many single-file closed paths under home would otherwise exceed `LONGEST` on macOS,
+    /// home-relative brace compaction keeps the list under `LONGEST` without opening any of them.
+    #[test]
+    fn macos_fallback_compaction_handles_many_home_singletons() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let h = Home::new(&["app/main.rs"]);
+        let mut extra = Vec::new();
+        for i in 0..=LONGEST {
+            let rel = format!("nested-{i:03}/secret.cfg");
+            h.put(&rel, "x");
+            h.put(&format!("nested-{i:03}/open.txt"), "ok");
+            extra.push(h.at(&rel));
+        }
+        let d = Denied::build(
+            &Places {
+                homes: std::slice::from_ref(&h.root),
+                state: Some(&h.at(".tamma")),
+                codex: None,
+                cwd: Some(&h.at("app")),
+                closed: &extra,
+                write_roots: &[],
+                read_roots: &[],
+            },
+            &|_| None,
+        )
+        .unwrap();
+        assert!(d.entries.len() <= LONGEST, "{}: {d:?}", d.entries.len());
+        for i in [0, 50, 150, LONGEST] {
+            assert!(closed(&d, &h.at(&format!("nested-{i:03}/secret.cfg"))));
+            assert!(!closed(&d, &h.at(&format!("nested-{i:03}/open.txt"))));
+        }
+        assert!(!closed(&d, &h.at("app/main.rs")));
     }
 
     /// Times `Denied::find` before a turn on this machine, printing only numbers (no file names).

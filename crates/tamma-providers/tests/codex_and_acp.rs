@@ -569,6 +569,26 @@ fn closed_files(req: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Whether `entries` closes `path` (either directly or inside a macOS brace group).
+fn closes_path(entries: &[String], path: &std::path::Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if entries.iter().any(|e| e == s) {
+        return true;
+    }
+    let Some((parent, name)) = s.rsplit_once('/') else {
+        return false;
+    };
+    let prefix = format!("{parent}/{{");
+    entries.iter().any(|e| {
+        e.strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix("}{,/**}"))
+            .is_some_and(|inner| inner.split(',').any(|item| item == name))
+    })
+}
+
 /// The project's `.env` files are looked up before each turn. A thread that is still loaded keeps
 /// the list it was loaded with: then the turn runs on a new process.
 #[test]
@@ -652,7 +672,7 @@ fn a_commit_has_the_persons_name_and_is_never_left_unsigned() {
         driver.run_turn(&f.ctx, &turn("m", "hi")).unwrap();
         let start = told.recv_timeout(WAIT).unwrap();
         let own = std::fs::canonicalize(own).unwrap();
-        assert!(closed_files(&start).contains(&own.to_str().unwrap().to_owned()));
+        assert!(closes_path(&closed_files(&start), &own), "{start}");
         let config = start["params"]["config"]["shell_environment_policy.set.GIT_CONFIG_GLOBAL"]
             .as_str()
             .unwrap()
