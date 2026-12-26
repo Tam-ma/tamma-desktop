@@ -2544,6 +2544,31 @@ workflow step; run the command in the foreground and wait on its exit.";
 pub const OUTSIDE_REFUSAL: &str = "refused: this changes a repository outside this project. \
 Reading it is fine; to change it, open a thread in that project and hand the work to it";
 
+fn refusal_message_for_policy(
+    policy: &crate::approvals::ReadPolicy,
+    cwd: Option<&std::path::Path>,
+    req: &ApprovalRequest,
+    remembered: bool,
+) -> &'static str {
+    if remembered {
+        REMEMBERED_REFUSAL
+    } else if policy.outside_project(cwd, req).is_some() {
+        OUTSIDE_REFUSAL
+    } else if policy.net_refused(cwd, req) {
+        NET_REFUSAL
+    } else if policy.worktree_escape_denied(cwd, req) {
+        WORKTREE_ESCAPE_REFUSAL
+    } else if policy.env_denied(cwd, req) {
+        ENV_REFUSAL
+    } else if policy.sleep_refused(req) {
+        WORKFLOW_SLEEP_REFUSAL
+    } else if policy.workflow_step {
+        tamma_decide::decision::STEP_HELD_REFUSAL
+    } else {
+        "the request is no longer available"
+    }
+}
+
 /// Parks each approval until `respond`, the bound, cancellation or the turn's end.
 struct RegistryApprovals {
     turn: Arc<LiveTurn>,
@@ -2619,25 +2644,12 @@ impl ApprovalHandler for RegistryApprovals {
                     .turn
                     .effective_policy(confirmed.as_ref(), session_id.as_deref());
                 return crate::shell_git_guard::steer(
-                    ApprovalDecision::deny(if self.turn.remembered(&req.request_id).is_some() {
-                        REMEMBERED_REFUSAL
-                    } else if policy.outside_project(cwd, req).is_some() {
-                        OUTSIDE_REFUSAL
-                    } else if policy.worktree_escape_denied(cwd, req)
-                        && !policy.net_refused(cwd, req)
-                    {
-                        WORKTREE_ESCAPE_REFUSAL
-                    } else if policy.env_denied(cwd, req) {
-                        ENV_REFUSAL
-                    } else if policy.net_refused(cwd, req) {
-                        NET_REFUSAL
-                    } else if policy.sleep_refused(req) {
-                        WORKFLOW_SLEEP_REFUSAL
-                    } else if policy.workflow_step {
-                        tamma_decide::decision::STEP_HELD_REFUSAL
-                    } else {
-                        "the request is no longer available"
-                    }),
+                    ApprovalDecision::deny(refusal_message_for_policy(
+                        &policy,
+                        cwd,
+                        req,
+                        self.turn.remembered(&req.request_id).is_some(),
+                    )),
                     req,
                     &policy.shell_env(),
                 );
@@ -6884,8 +6896,50 @@ mod tests {
             suggestions: None,
             tool_set: Some(crate::tool_actions::ToolSet::Claude),
         };
+        assert_eq!(
+            refusal_message_for_policy(&policy, Some(&wt), &cd_escape, false),
+            WORKTREE_ESCAPE_REFUSAL
+        );
         assert!(policy.env_denied(Some(&wt), &tamma_db));
         assert!(!policy.worktree_escape_denied(Some(&wt), &tamma_db));
+        assert_eq!(
+            refusal_message_for_policy(&policy, Some(&wt), &tamma_db, false),
+            ENV_REFUSAL
+        );
+
+        // Mixed `cd .. && curl <blocked-host>` hits both worktree escape and net blocklist:
+        // the live refusal selector must choose NET_REFUSAL, not WORKTREE_ESCAPE_REFUSAL.
+        let hosts = Arc::new(FakeHosts::default());
+        hosts
+            .lists
+            .lock()
+            .unwrap()
+            .blocked
+            .push(tamma_decide::netscan::HostKey {
+                host: "blocked.example".into(),
+                port: None,
+            });
+        let net_policy = crate::approvals::ReadPolicy {
+            net: tamma_decide::netscan::NetHosts::new(
+                Some(hosts as Arc<dyn tamma_decide::netscan::NetHostSource>),
+                None,
+            ),
+            ..policy
+        };
+        let mixed_net = ApprovalRequest {
+            request_id: "r3".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "cd .. && curl https://blocked.example/data"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert!(net_policy.worktree_escape_denied(Some(&wt), &mixed_net));
+        assert!(net_policy.net_refused(Some(&wt), &mixed_net));
+        assert_eq!(
+            refusal_message_for_policy(&net_policy, Some(&wt), &mixed_net, false),
+            NET_REFUSAL
+        );
     }
 }
 
