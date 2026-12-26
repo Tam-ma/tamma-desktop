@@ -1679,7 +1679,16 @@ impl Workflows {
                 }
                 Err(e) => tracing::warn!(error = %e, "listing runs to continue failed"),
             }
+            // In the background where there is one, each on its own: a drive can last as long as
+            // its run (a Tamma AI run is watched until it ends), and the other runs and
+            // everything that waits for the recovery (schedules, watchers) must not wait for it.
+            let background = self.has_kicker();
             for wf in self.running_workflows()? {
+                if background {
+                    self.kick(&wf);
+                    resumed.push(serde_json::json!({"workflow_id": wf, "status": "started"}));
+                    continue;
+                }
                 match self.drive(&wf) {
                     Ok(status) => {
                         resumed.push(serde_json::json!({"workflow_id": wf, "status": status}))
