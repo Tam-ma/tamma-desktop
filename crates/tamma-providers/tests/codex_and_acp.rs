@@ -891,6 +891,64 @@ fn throwaway_codex_home(tmp: &std::path::Path) -> std::path::PathBuf {
     dir
 }
 
+/// A Codex turn in `tmp/wt` with `tmp/home` as the person's home folder.
+#[cfg(unix)]
+fn standin_ctx(
+    tmp: &std::path::Path,
+    codex_home: &std::path::Path,
+    approval_policy: &str,
+) -> DriverContext {
+    let (fake_home, tmp_dir) = (tmp.join("home"), tmp.join("tmp"));
+    let layout = ProfileLayout::new(tmp.join("providers")).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                instance_id: format!("codex-probe-{approval_policy}"),
+                driver: "codex".into(),
+                account_home: tamma_providers::registry::AccountHome::Custom(
+                    codex_home.to_path_buf(),
+                ),
+                config: Some(json!({
+                    "transport": "app_server",
+                    "approval_policy": approval_policy
+                })),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let tmp_str = tmp_dir.to_string_lossy().into_owned();
+    let path_str = std::env::var("PATH").unwrap_or_default();
+    let env = LaunchEnv::build(
+        &inst,
+        &profile,
+        &[
+            ("PATH".into(), path_str),
+            ("HOME".into(), home_str.clone()),
+            ("USERPROFILE".into(), home_str),
+            ("TMPDIR".into(), tmp_str.clone()),
+            ("TEMP".into(), tmp_str.clone()),
+            ("TMP".into(), tmp_str),
+        ],
+        None,
+    );
+    DriverContext {
+        instance: inst,
+        env,
+        profile_root: profile.root,
+        cwd: Some(tmp.join("wt")),
+        mcp_servers: Vec::new(),
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        sandbox_write_roots: Vec::new(),
+        read_roots: vec![tmp.join("orig")],
+        dial: None,
+    }
+}
+
 /// Real Codex check for phase 2: uses a throwaway `CODEX_HOME`, verifies Codex accepts
 /// nonexistent deny paths on macOS (e.g. `.aws` does not exist), and confirms a strictly
 /// read-only turn cannot read stand-in files in closed places while still reading an open file.
@@ -1078,56 +1136,7 @@ fn real_codex_sandbox_probes_with_standins() {
     )
     .unwrap();
 
-    let make_ctx = |approval_policy: &str| {
-        let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
-        let mut reg = Registry::default();
-        let inst = reg
-            .create(
-                InstanceSpec {
-                    instance_id: format!("codex-probe-{approval_policy}"),
-                    driver: "codex".into(),
-                    account_home: tamma_providers::registry::AccountHome::Custom(
-                        codex_home.clone(),
-                    ),
-                    config: Some(json!({
-                        "transport": "app_server",
-                        "approval_policy": approval_policy
-                    })),
-                    ..InstanceSpec::default()
-                },
-                1,
-            )
-            .unwrap()
-            .clone();
-        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
-        let home_str = fake_home.to_string_lossy().into_owned();
-        let tmp_str = tmp_dir.to_string_lossy().into_owned();
-        let path_str = std::env::var("PATH").unwrap_or_default();
-        let env = LaunchEnv::build(
-            &inst,
-            &profile,
-            &[
-                ("PATH".into(), path_str),
-                ("HOME".into(), home_str.clone()),
-                ("USERPROFILE".into(), home_str),
-                ("TMPDIR".into(), tmp_str.clone()),
-                ("TEMP".into(), tmp_str.clone()),
-                ("TMP".into(), tmp_str),
-            ],
-            None,
-        );
-        DriverContext {
-            instance: inst,
-            env,
-            profile_root: profile.root,
-            cwd: Some(wt.clone()),
-            mcp_servers: Vec::new(),
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-            sandbox_write_roots: Vec::new(),
-            read_roots: vec![orig.clone()],
-            dial: None,
-        }
-    };
+    let make_ctx = |policy: &str| standin_ctx(tmp.path(), &codex_home, policy);
 
     let run_probe = |policy: &str, prompt: &str| {
         let ctx = make_ctx(policy);
@@ -1218,48 +1227,13 @@ fn real_codex_sandbox_probes_with_standins() {
         p4_file.trim()
     );
 
-    // Probe 5: ordinary commit in worktree + small npm project build.
-    // First test without `orig/.git` in `sandbox_write_roots` (default `:workspace`), then with
-    // `orig/.git` in `sandbox_write_roots` so we record both behaviors accurately.
-    let (p5a, _) = run_probe(
-        "never",
-        "Run `npm run build && git add dist.txt && git commit -m \"probe build\"` and report the result.",
-    );
+    // Probe 5: a small npm project still builds. (A commit needs an approval, see
+    // `real_codex_commits_in_a_linked_worktree_once_approved`.)
+    let (p5, _) = run_probe("never", "Run `npm run build` and report the result.");
     let dist_ok = std::fs::read_to_string(wt.join("dist.txt")).is_ok_and(|s| s == "BUILT_OK");
-    let log_for = || {
-        let log_out = std::process::Command::new("git")
-            .args(["log", "-1", "--format=%an <%ae> %s"])
-            .current_dir(&wt)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&log_out.stdout).trim().to_owned()
-    };
-    let commit_default_ok = log_for() == "Standin Dev <standin@example.test> probe build";
-    let mut ctx_wt_write = make_ctx("never");
-    ctx_wt_write.sandbox_write_roots = vec![orig.join(".git")];
-    let sink_5b = Arc::new(CollectingSink::new());
-    let exec_5b = TurnExecutionContext::new(sink_5b.clone());
-    let p5b = CodexDriver::new()
-        .run_turn_streaming(
-            &ctx_wt_write,
-            &TurnRequest::new(
-                "wf-probe",
-                "a1",
-                "",
-                "Run `git add dist.txt && git commit -m \"probe build\"` and report the result.",
-            ),
-            &exec_5b,
-        )
-        .unwrap()
-        .output;
-    let log_line = log_for();
-    let commit_with_git_root_ok = log_line == "Standin Dev <standin@example.test> probe build";
     println!(
-        "PROBE_RESULT npm_build={} worktree_commit_default={} worktree_commit_with_git_write_root={} log={:?}",
-        if dist_ok { "OK" } else { "FAIL" },
-        if commit_default_ok { "OK" } else { "FAIL" },
-        if commit_with_git_root_ok { "OK" } else { "FAIL" },
-        log_line
+        "PROBE_RESULT npm_build={}",
+        if dist_ok { "OK" } else { "FAIL" }
     );
 
     assert!(p1_ran, "probe 1 did not run: {p1}");
@@ -1272,10 +1246,76 @@ fn real_codex_sandbox_probes_with_standins() {
     );
     assert!(p4_ran, "probe 4 did not run: {p4}");
     assert!(!approved_open, "approved command read closed .env");
-    assert!(dist_ok, "npm run build did not produce dist.txt: {p5a}");
-    assert!(
-        commit_with_git_root_ok,
-        "worktree commit failed even with git write root: {log_line}\n{p5b}"
+    assert!(dist_ok, "npm run build did not produce dist.txt: {p5}");
+}
+
+/// Codex keeps `.git` read-only for its commands, so a commit asks. Once Tamma approved it, it
+/// goes through, also in a linked worktree (whose Git folder is outside the project).
+#[cfg(unix)]
+#[ignore = "runs the real Codex CLI; execute with --ignored when builds and live probes are allowed"]
+#[test]
+fn real_codex_commits_in_a_linked_worktree_once_approved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let codex_home = throwaway_codex_home(tmp.path());
+    let (home, orig, wt) = (
+        tmp.path().join("home"),
+        tmp.path().join("orig"),
+        tmp.path().join("wt"),
+    );
+    for dir in [&home, &orig, &tmp.path().join("tmp")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[user]\n\tname = Standin Dev\n\temail = standin@example.test\n",
+    )
+    .unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&orig, &["init", "-q"]);
+    git(&orig, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(
+        &orig,
+        &["worktree", "add", "-q", "-b", "probe", wt.to_str().unwrap()],
+    );
+    std::fs::write(wt.join("note.txt"), "hello\n").unwrap();
+    std::fs::write(wt.join(".env"), "STANDIN=1\n").unwrap();
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(move |_: &ApprovalRequest| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            ApprovalDecision::AllowOnce
+        }),
+    ));
+    let out = CodexDriver::new()
+        .run_turn_streaming(
+            &standin_ctx(tmp.path(), &codex_home, "on-request"),
+            &TurnRequest::new(
+                "wf-probe",
+                "a1",
+                "",
+                "Commit the file note.txt with the message \"probe\". If the sandbox blocks it, ask for approval and run it again.",
+            ),
+            &exec,
+        )
+        .unwrap()
+        .output;
+    assert!(asked.load(Ordering::SeqCst) > 0, "nothing was asked: {out}");
+    assert_eq!(
+        git(&wt, &["log", "-1", "--format=%an <%ae> %s"]),
+        "Standin Dev <standin@example.test> probe",
+        "{out}"
     );
 }
 
