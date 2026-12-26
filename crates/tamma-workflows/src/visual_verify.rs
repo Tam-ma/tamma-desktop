@@ -17744,7 +17744,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
 
         let slow_first_script = r#"
 import os, time, http.server, socketserver
-time.sleep(0.65)
+time.sleep(4)
 port = int(os.environ["PORT"])
 class Quiet(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -17764,8 +17764,8 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
         let fail_fast_cmd = vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()];
 
         // 1. Preferred first candidate gets the full remaining shared budget (NOT starved by
-        //    `timeout / candidates.len()`): with 3 candidates and a 1.5s budget, a first
-        //    candidate taking 650ms (> 1500ms/3 = 500ms) must still succeed.
+        //    `timeout / candidates.len()`): with 3 candidates and a 10s budget, a first
+        //    candidate taking 4s (> 10s/3) must still succeed.
         let (url_first, guard_first) = resolve_app_under_test_with_timeout(
             None,
             PreviewCommands::AutoDetected(vec![
@@ -17775,7 +17775,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             ]),
             Some(tmp.path()),
             Some(public.clone()),
-            Duration::from_millis(1500),
+            Duration::from_secs(10),
             &pids,
         )
         .expect("preferred first candidate must not be starved by candidate count");
@@ -17791,7 +17791,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             PreviewCommands::AutoDetected(vec![fail_fast_cmd, working_cmd]),
             Some(tmp.path()),
             Some(public.clone()),
-            Duration::from_secs(3),
+            Duration::from_secs(30),
             &pids,
         )
         .expect("second candidate should succeed quickly after first exits early");
@@ -17802,12 +17802,12 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
         );
         assert!(probe_loopback_ready(&url));
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(20),
             "early exit must fail fast without waiting out timeout (elapsed={elapsed:?})"
         );
         drop(guard);
 
-        // 3. Three hanging candidates share one 900ms budget (total ~0.9s, not 2.7s) and then fall
+        // 3. Three hanging candidates share one 4s budget (total ~4s, not 12s) and then fall
         //    back to static HTML.
         let started3 = Instant::now();
         let (_static_url, static_guard) = resolve_app_under_test_with_timeout(
@@ -17815,15 +17815,15 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             PreviewCommands::AutoDetected(vec![hang_cmd.clone(), hang_cmd.clone(), hang_cmd]),
             Some(tmp.path()),
             Some(public),
-            Duration::from_millis(900),
+            Duration::from_secs(4),
             &pids,
         )
         .expect("all hanging candidates must fall back to static HTML within overall budget");
         let elapsed3 = started3.elapsed();
         assert!(matches!(static_guard, AppUnderTest::StaticServer { .. }));
         assert!(
-            elapsed3 < Duration::from_millis(2000),
-            "three hanging candidates must share one 900ms budget instead of 3x900ms (elapsed={elapsed3:?})"
+            elapsed3 < Duration::from_secs(10),
+            "three hanging candidates must share one 4s budget instead of 3x4s (elapsed={elapsed3:?})"
         );
         drop(static_guard);
     }

@@ -14,9 +14,22 @@ Codex can keep its own saved rules, approved hooks and similar settings. For now
 
 The work goes to the next model for the role, and the chat says which file it was and which model continues. With no other model, Tamma says which file it is: remove the entry, or use another tool. Codex plugins are off in Tamma's turns.
 
-Tamma starts Codex versions 0.150 to 0.180. With an older one, update Codex to 0.180. With a newer one, the work goes to the next model until a Tamma update supports it.
+Tamma starts Codex versions 0.161 to 0.180. With an older one, update Codex to 0.180. With a newer one, the work goes to the next model until a Tamma update supports it.
 
 A full fix is coming: Codex will then run in Tamma without these entries, and you can keep them.
+
+## Files Codex's commands can't read
+
+Commands that Codex runs in Tamma can't read your keys and sign-in files, your browser's and other tools' data, Tamma's own data, or the `.env` files Tamma finds in this project, in the folders above it and in your home folder. This also holds for a command you allowed. If a command needs a value from such a file, run it yourself.
+
+- Tamma looks for `.env` files before each message. One that is made while Codex works is closed from the next message on. In this project, `.env.example`, `.env.sample` and `.env.template` stay readable.
+- `.env` files of a project somewhere else, for example on another drive, are not closed.
+- Outside the project, on Linux and Windows, Tamma searches up to three folders deep (and stops after 100,000 entries) when looking for other projects' `.env` files.
+- Your Git settings are closed too, because they can hold passwords. Codex's commands get your name, your email and what a commit needs, but no passwords and no aliases.
+- If you sign your commits, Codex can't make one: the commit stops with a message, and you can make it yourself.
+- `~/.npmrc` stays closed so steps can't read your private registry tokens. If an `npm`, `pnpm` or `yarn` command fails to install a private package, install the packages yourself in the project folder, then continue.
+- With too many private files to close, Tamma does not start Codex and says so.
+- This applies on macOS, on Linux, and on Windows with Codex's elevated sandbox (administrator setup).
 
 ## Sign in
 

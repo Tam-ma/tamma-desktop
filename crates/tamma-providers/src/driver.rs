@@ -503,6 +503,11 @@ pub struct DriverContext {
     /// own passes them on as the only extra folders it may write (Codex: its `workspace-write`
     /// sandbox's writable roots).
     pub sandbox_write_roots: Vec<PathBuf>,
+    /// Folders outside [`Self::cwd`] the turn may read
+    /// ([`crate::approvals::ReadPolicy::read_roots`]), for a driver that keeps other folders closed.
+    pub read_roots: Vec<PathBuf>,
+    /// The automation dial, for a driver that can't ask during the turn.
+    pub dial: Option<u8>,
 }
 
 /// A stdio MCP server Tamma injects into a harness session.
@@ -2101,6 +2106,8 @@ pub struct TurnExecutionContext {
     inherited_env: InheritedEnvSlot,
     /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
     cli: CliSlot,
+    /// True when the driver closed an existing `~/.npmrc` file for this turn (Codex closed list).
+    npmrc_closed: Arc<AtomicBool>,
 }
 
 /// The environment the agent's shell inherits, once the turn's launch recorded it
@@ -2373,7 +2380,18 @@ impl TurnExecutionContext {
             claude_config_dir: Arc::default(),
             inherited_env: Arc::default(),
             cli: Arc::default(),
+            npmrc_closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Marks that this turn ran with an existing `~/.npmrc` closed by the driver's sandbox.
+    pub fn mark_npmrc_closed(&self) {
+        self.npmrc_closed.store(true, Ordering::Release);
+    }
+
+    /// Whether this turn ran with an existing `~/.npmrc` closed by the driver's sandbox.
+    pub fn npmrc_closed(&self) -> bool {
+        self.npmrc_closed.load(Ordering::Acquire)
     }
 
     pub fn with_worker_commit_grace(mut self, grace: Duration) -> Self {
@@ -3360,6 +3378,8 @@ mod streaming_tests {
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
             sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
         };
         (tmp, ctx)
     }
