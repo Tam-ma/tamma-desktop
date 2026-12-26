@@ -302,8 +302,9 @@ impl Denied {
                 }
             }
         }
+        let project_root = project.as_deref().map(|p| scan_root(p, &homes));
         let mut looked: BTreeSet<PathBuf> = read_roots.into_iter().collect();
-        looked.extend(project.as_deref().map(|p| scan_root(p, &homes)));
+        looked.extend(project_root.iter().cloned());
         let mut external_links: Vec<PathBuf> = Vec::new();
         for root in &looked {
             // Not twice for a folder in another one.
@@ -313,7 +314,18 @@ impl Denied {
                 external_links.extend(ext);
             }
         }
-        denied.close_env_elsewhere(project.as_deref(), &work, &homes, &external_links);
+        let mut elsewhere_work = work;
+        if let Some(root) = &project_root {
+            if !elsewhere_work.contains(root) {
+                elsewhere_work.push(root.clone());
+            }
+        }
+        denied.close_env_elsewhere(
+            project_root.as_deref(),
+            &elsewhere_work,
+            &homes,
+            &external_links,
+        );
         if denied.unreadable {
             return Err(unreadable_folder());
         }

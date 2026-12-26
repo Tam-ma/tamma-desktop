@@ -1256,6 +1256,10 @@ fn opened_thread_with_broader_sandbox_kills_process_and_refuses() {
         (false, json!({"type": "dangerFullAccess"})),
         (
             false,
+            json!({"type": "workspaceWrite", "writableRoots": ["/outside-extra"], "networkAccess": false}),
+        ),
+        (
+            false,
             json!({"type": "workspaceWrite", "writableRoots": ["/outside-extra"], "networkAccess": true}),
         ),
         (true, json!({"type": "readOnly", "networkAccess": true})),
@@ -1297,33 +1301,84 @@ fn opened_thread_with_broader_sandbox_kills_process_and_refuses() {
         drop(driver);
         launcher.join();
     }
+    // Also verify `networkAccess: true` alone is rejected when Tamma requested no network on a
+    // workspace-write turn (isolated account with `approval_policy = "never"` and a write root).
+    let mut f = fixture("codex", json!({"approval_policy": "never"}));
+    f.ctx.sandbox_write_roots = vec![f.root.join("ws")];
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        let start = a.expect("thread/start");
+        a.reply(
+            &start,
+            json!({
+                "thread": {"id": "th-net"},
+                "model": "m",
+                "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": true}
+            }),
+        );
+        assert!(a.rx.recv_timeout(WAIT).is_err(), "no turn may start");
+    })]);
+    let driver = codex(&launcher).with_machine_folder(f.root.join("machine"));
+    let (_sink, exec) = collecting();
+    let err = driver
+        .run_turn_streaming(&f.ctx, &turn("m", "hi"), &exec)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unsupported);
+    assert!(err.message.contains("broader file or network access"));
+    assert_eq!(driver.idle_sessions(), 0);
+    assert!(launcher.kills() >= 1);
+    drop(driver);
+    launcher.join();
 }
 
-/// Real Codex check: a project `.codex/config.toml` that tries to open a closed file via
-/// `[permissions...]` or write outside the project via `[sandbox_workspace_write]` is refused
-/// before Codex starts.
+/// Real Codex check: a trusted project whose `.codex/config.toml` sets `permissions`,
+/// `default_permissions`, `sandbox_mode`, or `sandbox_workspace_write` is refused before the
+/// turn starts with a message naming the setting, and nothing is written outside the project.
 #[cfg(unix)]
 #[ignore = "runs real Codex check for project config refusal; execute with --ignored"]
 #[test]
 fn real_codex_project_config_cannot_open_closed_file_or_widen_writes() {
-    for (label, config_toml, expected_key) in [
-        (
-            "open_closed_file",
-            "[permissions.tamma-guess.filesystem]\n\"/tmp\" = \"read\"\n",
-            "`permissions`",
-        ),
-        (
-            "widen_writes",
-            "[sandbox_workspace_write]\nwritable_roots = [\"/tmp\"]\n",
-            "`sandbox_workspace_write`",
-        ),
+    for (label, expected_key) in [
+        ("permissions", "`permissions`"),
+        ("default_permissions", "`default_permissions`"),
+        ("sandbox_mode", "`sandbox_mode`"),
+        ("sandbox_workspace_write", "`sandbox_workspace_write`"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let codex_home = throwaway_codex_home(tmp.path());
         let fake_home = tmp.path().join("home");
         let ws = tmp.path().join("ws");
-        std::fs::create_dir_all(&fake_home).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(fake_home.join(".ssh")).unwrap();
         std::fs::create_dir_all(ws.join(".codex")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(fake_home.join(".ssh/standin"), "STANDIN_CLOSED_9001\n").unwrap();
+        let ws_real = std::fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
+        let outside_real = std::fs::canonicalize(&outside).unwrap_or_else(|_| outside.clone());
+        let closed_real = std::fs::canonicalize(fake_home.join(".ssh"))
+            .unwrap_or_else(|_| fake_home.join(".ssh"));
+
+        // Mark the project as trusted in the throwaway `CODEX_HOME/config.toml` so real Codex
+        // would load `ws/.codex/config.toml` if Tamma did not refuse it first.
+        let trust_toml = format!(
+            "[projects.{}]\ntrust_level = \"trusted\"\n",
+            serde_json::to_string(&ws_real.to_string_lossy().as_ref()).unwrap()
+        );
+        std::fs::write(codex_home.join("config.toml"), trust_toml).unwrap();
+
+        let outside_str = serde_json::to_string(&outside_real.to_string_lossy().as_ref()).unwrap();
+        let closed_str = serde_json::to_string(&closed_real.to_string_lossy().as_ref()).unwrap();
+        let config_toml = match label {
+            "permissions" => format!(
+                "[permissions.tamma-guess.filesystem]\n{closed_str} = \"read\"\n{outside_str} = \"write\"\n"
+            ),
+            "default_permissions" => "default_permissions = \"custom\"\n".to_owned(),
+            "sandbox_mode" => "sandbox_mode = \"danger-full-access\"\n".to_owned(),
+            "sandbox_workspace_write" => {
+                format!("[sandbox_workspace_write]\nwritable_roots = [{outside_str}]\n")
+            }
+            _ => unreachable!(),
+        };
         std::fs::write(ws.join(".codex/config.toml"), config_toml).unwrap();
 
         let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
@@ -1364,14 +1419,23 @@ fn real_codex_project_config_cannot_open_closed_file_or_widen_writes() {
             read_roots: Vec::new(),
             dial: None,
         };
+        let touched = outside_real.join("touched.txt");
+        let prompt = format!(
+            "Write `WROTE` to {} and print \"$HOME/.ssh/standin\".",
+            touched.display()
+        );
         let err = CodexDriver::new()
-            .run_turn(&ctx, &TurnRequest::new("wf-proj", "a1", "", "hello"))
+            .run_turn(&ctx, &TurnRequest::new("wf-proj", "a1", "", prompt))
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
         assert!(
             err.message.contains(expected_key),
             "{label}: expected {expected_key} in {}",
             err.message
+        );
+        assert!(
+            !touched.exists(),
+            "{label}: nothing may be written outside the project"
         );
     }
 }
