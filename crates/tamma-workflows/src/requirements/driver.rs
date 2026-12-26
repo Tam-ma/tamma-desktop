@@ -3510,22 +3510,8 @@ impl Workflows {
         if let Some(remote) = remote {
             self.requirements_after(remote);
         }
-        lock(&self.update_wait_tried).remove(run_id);
         self.requirements_after(after);
         Ok(())
-    }
-
-    pub(crate) fn cancel_halted_requirements_remote(
-        &self,
-        run_id: &str,
-        engine: &str,
-        token: &str,
-    ) {
-        self.requirements_after(WorkAfter::CancelRemote(
-            run_id.to_owned(),
-            engine.to_owned(),
-            token.to_owned(),
-        ));
     }
 
     /// The work run was cancelled: its open requirements run ends too.
