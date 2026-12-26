@@ -12739,13 +12739,30 @@ fn monorepo_nested_node_modules_are_copied_into_base_verify_scratch() {
 
 /// Round-5 Finding 7 (High): on a 100-file repo with no existing-test edits, lazy cached
 /// discovery + batched `git cat-file --batch` avoids per-file `git show` loops and completes fast.
+/// Measured against the same run on a one-file repo and the price of `git show` right now, so
+/// a busy computer doesn't count as slow code.
 #[test]
 fn hundred_file_repo_with_no_existing_test_edits_stays_fast() {
+    let mut seen = Vec::new();
+    // Other programs can start in the middle of a measurement; a read per file is there each time.
+    for _ in 0..3 {
+        let (one, _) = run_without_existing_test_edits(1);
+        let (hundred, shows) = run_without_existing_test_edits(100);
+        if hundred < one + shows / 2 {
+            return;
+        }
+        seen.push((one, hundred, shows));
+    }
+    panic!("a hundred files cost as much as reading each on its own (one file, hundred files, hundred `git show`): {seen:?}");
+}
+
+/// How long a run takes on a repo with this many files, and a `git show` of a hundred there.
+fn run_without_existing_test_edits(files: usize) -> (Duration, Duration) {
     let f = fx();
     let wf = f.open();
     std::fs::create_dir_all(f.repo.join("src")).unwrap();
     std::fs::create_dir_all(f.repo.join("tests")).unwrap();
-    for i in 0..100 {
+    for i in 0..files {
         std::fs::write(
             f.repo.join(format!("src/mod_{i:03}.js")),
             format!("exports.v{i} = () => {i};\n"),
@@ -12758,7 +12775,7 @@ fn hundred_file_repo_with_no_existing_test_edits_stays_fast() {
     )
     .unwrap();
     git(&f.repo, &["add", "-A"]);
-    git(&f.repo, &["commit", "-q", "--no-verify", "-m", "100 files"]);
+    git(&f.repo, &["commit", "-q", "--no-verify", "-m", "files"]);
 
     design_ok(&f.agent);
     f.agent.on_with_files(
@@ -12801,10 +12818,14 @@ fn hundred_file_repo_with_no_existing_test_edits_stays_fast() {
     wf.devrun_drive(&id).unwrap();
     let elapsed = started.elapsed();
     assert_eq!(get(&wf, &id)["status"], "completed");
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "100-file run with no existing-test edits took {elapsed:?}; batched lazy discovery should avoid per-file git show overhead"
-    );
+    let started = std::time::Instant::now();
+    for i in 0..100 {
+        git(
+            &f.repo,
+            &["show", &format!("HEAD:src/mod_{:03}.js", i % files)],
+        );
+    }
+    (elapsed, started.elapsed())
 }
 
 /// Round-5 Finding 8 + Round-6 Finding 5: cancelling a run while `verify_changed_tests_fail_on_base`
