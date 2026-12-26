@@ -61,6 +61,18 @@ public struct DecisionOutcome: Sendable, Equatable, Codable {
     }
 }
 
+public enum ComputerOnlyApproval: String, Sendable, Codable {
+    case packageInstall
+    case changedCommand
+
+    public var label: String {
+        switch self {
+        case .packageInstall: "Package install"
+        case .changedCommand: "Changed command"
+        }
+    }
+}
+
 public struct Decision: Identifiable, Sendable, Equatable, Codable {
     public var id: String
     public var title: String
@@ -74,6 +86,8 @@ public struct Decision: Identifiable, Sendable, Equatable, Codable {
     /// Governance floor: never auto-approved, never accepted from the lock screen, never
     /// bulk-approved; requires an explicit acknowledgement first.
     public var alwaysEscalate: Bool
+    /// Non-nil when approval must happen in Tamma Desktop on the computer.
+    public var computerOnlyKind: ComputerOnlyApproval?
     public var requiredApprovals: Int
     public var approvals: [String]
     public var outcome: DecisionOutcome?
@@ -81,8 +95,9 @@ public struct Decision: Identifiable, Sendable, Equatable, Codable {
 
     public init(
         id: String, title: String, summary: String, source: DecisionSource, projectId: String,
-        revision: Int, alwaysEscalate: Bool = false, requiredApprovals: Int = 1,
-        approvals: [String] = [], outcome: DecisionOutcome? = nil, createdAt: Date
+        revision: Int, alwaysEscalate: Bool = false, computerOnlyKind: ComputerOnlyApproval? = nil,
+        requiredApprovals: Int = 1, approvals: [String] = [], outcome: DecisionOutcome? = nil,
+        createdAt: Date
     ) {
         self.id = id
         self.title = title
@@ -91,6 +106,7 @@ public struct Decision: Identifiable, Sendable, Equatable, Codable {
         self.projectId = projectId
         self.revision = revision
         self.alwaysEscalate = alwaysEscalate
+        self.computerOnlyKind = computerOnlyKind
         self.requiredApprovals = requiredApprovals
         self.approvals = approvals
         self.outcome = outcome

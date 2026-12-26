@@ -59,9 +59,9 @@ public struct LiveActivityProjector: Sendable {
         return out
     }
 
-    /// Never a lock-screen Accept on always-escalate floors or multi-decider votes.
+    /// Never a lock-screen Accept on always-escalate floors, computer-only approvals, or multi-decider votes.
     public static func lockScreenActions(for d: Decision) -> [Action] {
-        d.alwaysEscalate || d.isMultiDecider ? [.open] : [.accept, .revise, .open]
+        d.alwaysEscalate || d.computerOnlyKind != nil || d.isMultiDecider ? [.open] : [.accept, .revise, .open]
     }
 
     public mutating func project(_ desired: [Content], now: Date) -> [Operation] {

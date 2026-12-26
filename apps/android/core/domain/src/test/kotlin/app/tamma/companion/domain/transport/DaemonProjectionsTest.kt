@@ -1,5 +1,6 @@
 package app.tamma.companion.domain.transport
 
+import app.tamma.companion.domain.surfaces.ComputerOnlyApproval
 import app.tamma.companion.domain.surfaces.CostProvenance
 import app.tamma.companion.domain.surfaces.DecisionResponse
 import app.tamma.companion.domain.surfaces.DecisionSource
@@ -69,6 +70,47 @@ class DaemonProjectionsTest {
         ).jsonObject
         assertEquals("request_revision", reviseParams["response"]?.jsonPrimitive?.content)
         assertEquals("Please add tests", reviseParams["feedback"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun parsesComputerOnlyPackageInstallAndChangedCommandCards() {
+        val raw = json.parseToJsonElement(
+            """
+            {
+              "tasks": [
+                {
+                  "task_id": "tsk-deps",
+                  "kind": "action",
+                  "title": "Install dependencies with build scripts",
+                  "summary": "Needs fresh npm install",
+                  "action_key": "deps.install.scripts",
+                  "reason": "2 packages run install scripts",
+                  "severity": "always_escalate",
+                  "revision": 1,
+                  "state": "pending",
+                  "subject": {"kind": "deps_install"}
+                },
+                {
+                  "task_id": "tsk-cmd",
+                  "kind": "escalation",
+                  "title": "Confirm changed command",
+                  "summary": "Test command changed",
+                  "action_key": "platform-task:workflow.control",
+                  "reason": "Command changed",
+                  "severity": "always_escalate",
+                  "revision": 2,
+                  "state": "pending",
+                  "subject": {"kind": "not_done", "needs_confirmation": true}
+                }
+              ],
+              "pending_count": 2
+            }
+            """.trimIndent(),
+        )
+        val cards = DaemonProjections.parseInbox(raw, 1_800_000_000_000L)
+        assertEquals(2, cards.size)
+        assertEquals(ComputerOnlyApproval.PackageInstall, cards[0].computerOnlyKind)
+        assertEquals(ComputerOnlyApproval.ChangedCommand, cards[1].computerOnlyKind)
     }
 
     @Test

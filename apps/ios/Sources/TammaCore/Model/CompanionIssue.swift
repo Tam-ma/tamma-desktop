@@ -15,7 +15,11 @@ public struct CompanionIssue: Sendable, Codable, Equatable {
         } else if let queue = error as? QueueError {
             self.init(code: queue.code)
         } else if let decision = error as? InboxModel.InboxError {
-            self.init(code: decision == .floorNotAcknowledged ? "TASK.REVIEW_REQUIRED" : "TASK.REVISION_CONFLICT")
+            switch decision {
+            case .floorNotAcknowledged: self.init(code: "TASK.REVIEW_REQUIRED")
+            case .computerOnlyApproval: self.init(code: "APPROVAL.COMPUTER_ONLY")
+            default: self.init(code: "TASK.REVISION_CONFLICT")
+            }
         } else if error is WorkflowsModel.WorkflowsError {
             self.init(code: "WORKFLOW.NOT_RUNNING")
         } else if let url = error as? URLError {
@@ -58,6 +62,8 @@ public struct CompanionIssue: Sendable, Codable, Equatable {
         switch code {
         case "PROVIDER.NOT_CONFIGURED", "PROVIDER_FAILOVER.CHAIN.EXHAUSTED":
             "No AI provider is ready on your computer yet. Open Tamma on your computer and sign in under Settings → Providers."
+        case "APPROVAL.COMPUTER_ONLY":
+            "Approve this in Tamma Desktop on the computer where the work runs. From your phone you can decline, stop the run, or ask for a change."
         case "PROVIDER.QUOTA.EXHAUSTED":
             "Your AI provider has reached its usage limit. Check Quotas or choose another provider on your computer."
         case "PROVIDER.ACCOUNT.SIGNED_OUT":

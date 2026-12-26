@@ -15,6 +15,10 @@
     <string name="action_approve">Approve</string>
     <string name="action_reject">Reject</string>
     <string name="action_acknowledge">I understand this action always requires confirmation</string>
+    <string name="action_approve_on_computer">Approve this in Tamma Desktop on the computer where the work runs. From your phone you can decline, stop the run, or ask for a change.</string>
+    <string name="action_ask_for_change">Ask for a change</string>
+    <string name="action_decline_or_stop">Decline / Stop</string>
+    <string name="action_change_note_hint">Describe the change you want</string>
     <string name="action_bulk_approve">Approve %1$d routine decisions</string>
     <string name="always_escalate">Confirmation required</string>
     <string name="decision_required">Decision required</string>

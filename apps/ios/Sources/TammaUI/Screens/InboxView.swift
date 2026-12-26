@@ -114,6 +114,11 @@ struct DecisionCard: View {
                 }
             }
             Text(decision.summary).font(.subheadline).foregroundStyle(.token(.textSecondary))
+            if let kind = decision.computerOnlyKind {
+                Text(kind.label).font(.caption).foregroundStyle(.token(.warning))
+                L("Approve this in Tamma Desktop on the computer where the work runs.")
+                    .font(.caption).foregroundStyle(.token(.textSecondary))
+            }
             if decision.isMultiDecider {
                 ProgressView(value: Double(agreement.have), total: Double(max(agreement.need, 1))) {
                     Text("\(agreement.have) of \(agreement.need) deciders agree").font(.caption)
@@ -124,6 +129,12 @@ struct DecisionCard: View {
             if decision.alwaysEscalate && !acknowledged {
                 Button(action: onAcknowledge) { L("Acknowledge always-escalate floor") }
                     .buttonStyle(.bordered).tapTarget()
+            } else if decision.computerOnlyKind != nil {
+                HStack {
+                    Button { onVerdict(.revise) } label: { L("Ask for a change") }.buttonStyle(.bordered)
+                    Button(role: .destructive) { onVerdict(.reject) } label: { L("Decline") }.buttonStyle(.bordered)
+                }
+                .tapTarget()
             } else {
                 HStack {
                     Button { onVerdict(.approve) } label: { L("Approve") }.buttonStyle(.borderedProminent)

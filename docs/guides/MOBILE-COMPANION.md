@@ -75,6 +75,14 @@ The iOS and Android names differ slightly, but they show live information from t
 
 On larger iPad, tablet, and foldable screens, lists and details can appear side by side. Folding or resizing the Android app does not discard your draft, selected thread, diff position, or queued items.
 
+## What is approved on the computer
+
+Package installs and changed commands are approved in **Tamma Desktop on the computer** where the work runs, never from a paired phone.
+
+- On your phone, the card shows which kind is waiting (**Package install** or **Changed command**) and notes that approval is done on the computer.
+- From your phone, you can still **decline** it, **stop the run**, or **ask for a change**.
+- While you are away, the run with that question waits and other work goes on.
+
 ## Offline messages and the Unsent queue
 
 When a supported message cannot be sent immediately, the phone keeps it in its offline queue. **Inbox → Unsent — sends on reconnect** makes these items visible. Their status changes as the phone tries to send them and the computer confirms them.

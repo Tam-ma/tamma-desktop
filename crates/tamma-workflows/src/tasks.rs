@@ -960,7 +960,7 @@ impl Workflows {
             // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
             crate::asked::check_answer(tx, &task.bookmark_id, principal)?;
-            crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
+            crate::deps::check_human_answer(tx, &task.bookmark_id, p.response, principal)?;
             crate::deferred_issue::check_person_answer(tx, &task.bookmark_id, principal)?;
             let bookmark = get_bookmark(tx, &task.bookmark_id)?;
             let not_done = bookmark.as_ref().filter(|bm| {
@@ -987,6 +987,13 @@ impl Workflows {
                     tamma_core::ErrorCode::InvalidRequest,
                     crate::done_gates::OVERRIDE_PERSON_ONLY,
                     "Only a person can confirm commands.",
+                ));
+            }
+            if confirm_commands && crate::done_gates::is_paired_device_principal(principal) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    crate::done_gates::APPROVAL_COMPUTER_ONLY,
+                    "Approve changed commands in Tamma Desktop on the computer where this run is running. From your phone you can decline, stop the run, or ask for a change.",
                 ));
             }
             if accept_as_is && !crate::done_gates::is_person_override_principal(principal) {
