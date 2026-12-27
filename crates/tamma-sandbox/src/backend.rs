@@ -205,7 +205,7 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// Whether [`Self::wrap`] honours [`Policy::is_read_only_run_root`] (the run folder read
     /// only, writes only in the scratch folder). Backends that do not refuse the policy.
     fn read_only_run_root(&self) -> bool {
-        self.write_roots()
+        false
     }
 
     /// Removes what the backend set up for `policy`'s run, once its commands have ended. The

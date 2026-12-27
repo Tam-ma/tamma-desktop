@@ -77,6 +77,10 @@ impl Backend for Seatbelt {
         true
     }
 
+    fn read_only_run_root(&self) -> bool {
+        true
+    }
+
     fn check_available(&self) -> Result<(), Unavailable> {
         match std::fs::metadata(&self.tool) {
             Ok(m) if m.is_file() => Ok(()),

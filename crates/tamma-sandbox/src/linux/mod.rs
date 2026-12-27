@@ -160,7 +160,7 @@ impl Backend for LinuxBwrap {
     }
 
     fn read_only_run_root(&self) -> bool {
-        true
+        self.level == Level::Full
     }
 
     fn check_available(&self) -> Result<(), Unavailable> {
@@ -389,10 +389,13 @@ impl Plan {
             read.extend(["/proc", "/dev"].map(PathBuf::from));
         }
         read.push(probe.to_path_buf());
-        let mut write = vec![
-            policy.run_root().to_path_buf(),
-            policy.scratch().to_path_buf(),
-        ];
+        let mut write = Vec::new();
+        if policy.is_read_only_run_root() {
+            read.push(policy.run_root().to_path_buf());
+        } else {
+            write.push(policy.run_root().to_path_buf());
+        }
+        write.push(policy.scratch().to_path_buf());
         write.extend(policy.write_files().iter().cloned());
         let dev: &[&str] = match level {
             // A private /dev with its own devpts, and no controlling terminal
@@ -497,7 +500,10 @@ impl Plan {
                 }
                 Ok(_) => add(&[s("--ro-bind"), d, d]),
                 // Nothing there yet: an empty read-only folder keeps it from being made.
-                // bwrap creates the (empty) mount point in the run folder.
+                // bwrap creates the (empty) mount point in the run folder — unless the run
+                // folder itself is already mounted read-only (which would fail with EROFS and
+                // already prevents creating the path).
+                Err(_) if policy.is_read_only_run_root() && d.starts_with(policy.run_root()) => {}
                 Err(_) => add(&[s("--tmpfs"), d, s("--remount-ro"), d]),
             }
         }
@@ -755,5 +761,65 @@ mod tests {
         at_limit.sort();
         assert_eq!(at_limit, expected);
         assert_eq!(walk_names_with_limit(&root, b".env", 29), None);
+    }
+
+    #[test]
+    fn read_only_run_root_keeps_run_root_out_of_landlock_writes_and_skips_missing_git_tmpfs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let home = root.join("home");
+        let state = home.join(".tamma");
+        let run = root.join("project");
+        let scratch = state.join("scratch");
+        let probe = root.join("probe");
+        std::fs::create_dir_all(&run).expect("run");
+        std::fs::create_dir_all(&scratch).expect("scratch");
+        std::fs::write(&probe, b"").expect("probe");
+
+        let policy = crate::Policy::builder(
+            crate::Purpose::AgentCommand,
+            crate::RunPaths {
+                run_root: run.clone(),
+                scratch: scratch.clone(),
+                home,
+                state_root: state,
+            },
+        )
+        .read_only_run_root()
+        .build()
+        .expect("policy");
+
+        let plan = Plan {
+            roots: vec![PathBuf::from("/usr")],
+            masks: Vec::new(),
+        };
+        let cfg = plan.confine_config(Level::Full, &policy, &probe);
+        assert!(cfg.read.contains(&run), "run_root must be in Landlock read");
+        assert!(
+            !cfg.write.contains(&run),
+            "run_root must NOT be in Landlock write"
+        );
+        assert!(
+            cfg.write.contains(&scratch),
+            "scratch must remain in Landlock write"
+        );
+
+        // No `.git` exists in `run`: bwrap_args must mount `run` with `--ro-bind` and must NOT
+        // try to mount `--tmpfs` over `<run>/.git` inside the read-only bind.
+        let args = plan.bwrap_args(&policy, &probe, false).expect("bwrap_args");
+        let run_git = run.join(".git");
+        assert!(
+            args.windows(3)
+                .any(|w| w == [Path::new("--ro-bind"), run.as_path(), run.as_path()]),
+            "run_root must be mounted --ro-bind"
+        );
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w == [Path::new("--tmpfs"), run_git.as_path()]),
+            "missing .git under read-only run_root must not emit --tmpfs"
+        );
+        assert!(LinuxBwrap::full().read_only_run_root());
+        assert!(!LinuxBwrap::reduced().read_only_run_root());
     }
 }
