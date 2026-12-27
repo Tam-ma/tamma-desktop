@@ -703,6 +703,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
         "conventions",
         "Follow the repository's own conventions (AGENTS.md, CLAUDE.md and existing code).",
     ));
+    contract.push_str("You only have read-only access to the repository's files (no shell, Git history, or web lookup). If answering a question requires Git history or looking something up on the web, say plainly that you could not look there instead of guessing.\n");
     contract.push_str("Reply with only the JSON object.\n");
     if stage == policy::WRITE {
         contract.push_str("If any point can only be settled by the person and has not been answered yet, still reply with the JSON requirements object and list that question in \"openPoints\" (do not reply with {\"needsPerson\": ...}).\n");

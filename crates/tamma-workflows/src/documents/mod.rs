@@ -932,12 +932,24 @@ const TEST_SPEC_EDGE_ADVICE: &str = "Cover each task's edge cases, including ite
 fn type_advice(key: DocumentTypeKey) -> &'static [&'static str] {
     match key {
         // Nothing checks the mark, so it is advice; red and green read it.
+        DocumentTypeKey::Findings => &[RESEARCH_NO_NETWORK_ADVICE],
         DocumentTypeKey::Plan => &[PLAN_CONSTRAINT_RULE],
         DocumentTypeKey::TestSpec => &[TEST_SPEC_EDGE_ADVICE],
-        DocumentTypeKey::WorkBrief => &[PLAN_CONSTRAINT_RULE, TEST_SPEC_EDGE_ADVICE],
+        DocumentTypeKey::WorkBrief => &[
+            RESEARCH_NO_NETWORK_ADVICE,
+            PLAN_CONSTRAINT_RULE,
+            TEST_SPEC_EDGE_ADVICE,
+        ],
         _ => &[],
     }
 }
+
+/// Research runs with shell network access disabled; external sources that cannot be reached
+/// must be reported plainly rather than silently omitted or guessed.
+pub(crate) const RESEARCH_NO_NETWORK_ADVICE: &str = "\
+Your shell has no network access during research. If an external source (such as a pull request, \
+issue tracker, or web page) cannot be reached, state that plainly in your findings instead of \
+omitting it or guessing.";
 
 /// How a plan marks a guard: only an entry the plan marks is one, nothing infers it.
 pub(crate) const PLAN_CONSTRAINT_RULE: &str = "\

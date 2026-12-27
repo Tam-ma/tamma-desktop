@@ -32,7 +32,13 @@ Tamma still asks to merge a pull request. The actions under [What always asks](#
 
 ### 95–100
 
-Tamma can merge a pull request without asking. The actions under [What always asks](#what-always-asks) still ask.
+Tamma can merge a pull request without asking. Merging into your local starting branch (`git.merge.base`, level 100, minimum 100) only applies in a local-only repository with no remote, never after a refusal or an opened pull request, and always asks below 100. The actions under [What always asks](#what-always-asks) still ask.
+
+## Platform and tool limits
+
+- **Coding tools that can ask:** Claude Code and Codex ask Tamma before commands and edits. Other tools (such as OpenCode, Pi, Cursor, and Gemini CLI) cannot ask Tamma before acting and are not sandboxed by Tamma yet; Tamma refuses to run them for read-only requirements or pre-merge checks.
+- **Windows project checks:** On Windows, project checks are not yet sandboxed to the working copy, so Tamma asks you on your computer before running each check command.
+- **Dependency installs:** Tamma scrubs registry tokens from the environment, and locks installs to the working copy where supported. If a token file (such as `.npmrc`) sits inside the project folder itself, install scripts can read it because it is part of the working copy.
 
 ## Commands that can run without asking
 

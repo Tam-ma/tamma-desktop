@@ -18,7 +18,7 @@ use crate::{Result, WorkflowError, Workflows};
 pub(crate) const ID: &str = "investigation";
 pub(crate) const KEY_PREFIX: &str = "investigation-";
 const MAX_BYTES: usize = 16 * 1024;
-const PROMPT: &str = "Investigate the request in the code while requirements are being clarified. Read only relevant source and tests. Identify the current behavior, likely root cause or extension points, and existing tests to adapt. Cite file paths, symbols and line ranges as evidence. Keep it to 3–5 short findings. Leave decisions and planning to the approved brief. Do not edit files, run project commands or ask the person questions.";
+const PROMPT: &str = "Investigate the request in the code while requirements are being clarified. Read only relevant source and tests. Identify the current behavior, likely root cause or extension points, and existing tests to adapt. Cite file paths, symbols and line ranges as evidence. Keep it to 3–5 short findings. Your shell has no network access; if an external source (such as a pull request, issue tracker, or web page) cannot be reached, state that plainly instead of omitting it or guessing. Leave decisions and planning to the approved brief. Do not edit files, run project commands or ask the person questions.";
 
 /// Requirements already use the work id. The provider permits one live turn per key.
 pub(crate) fn turn_key(work: &str) -> String {

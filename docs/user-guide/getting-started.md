@@ -35,7 +35,7 @@ Tamma uses your own coding-tool subscriptions. You do not need a Tamma account f
 
 The autonomy dial runs from **0 to 100** and starts at **75**. At **0**, Tamma asks before every action it controls. A coding tool can also run commands by its own rules, inside its own sandbox. At **75**, Tamma can edit its own working copy and run declared tests, while still asking for higher-risk steps such as pushes and pull requests.
 
-At **94**, merging a pull request still asks. At **95–100**, merges can run without asking. Force-pushes, destructive deletion, production deploys, and secrets always ask.
+At **94**, merging a pull request still asks. At **95–100**, pull request merges can run without asking; merging into your local starting branch only happens in a local-only repository with no remote (never after a refusal or an opened pull request) and requires level **100** (minimum 100). On Windows, project checks are not yet sandboxed, so Tamma asks you on your computer before running each check command. Force-pushes, destructive deletion, production deploys, and secrets always ask.
 
 See [Autonomy and approvals](autonomy-and-approvals.md).
 
