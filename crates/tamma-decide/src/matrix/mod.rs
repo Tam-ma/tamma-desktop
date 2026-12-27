@@ -1044,8 +1044,15 @@ mod tests {
         // primitives `project.repos.find` and `project.repos.record`; 348 with the worktree
         // flow's read `worktree.status`; 369 with the 21 flow decision/action keys (including
         // `git.history.rewrite`); 371 with the process stop primitives
-        // `project.processes.list` and `process.stop.recorded`; 372 with `machine.load.read`.
-        assert_eq!(m.actions.len(), 372);
+        // `project.processes.list` and `process.stop.recorded`; 372 with `machine.load.read`;
+        // 373 with `git.merge.base` (level 100, min_level 100).
+        assert_eq!(m.actions.len(), 373);
+        let merge_base = m
+            .resolve_action("effect:git.merge.base")
+            .expect("git.merge.base action present");
+        assert_eq!(merge_base.id, "git.merge.base");
+        assert_eq!(merge_base.level, 100);
+        assert_eq!(merge_base.min_level, Some(100));
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 

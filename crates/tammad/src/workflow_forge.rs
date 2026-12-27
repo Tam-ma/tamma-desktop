@@ -134,6 +134,10 @@ impl Forge for WorkflowForge {
         Ok(self.github_binding(repo, project_id)?.is_some())
     }
 
+    fn try_has_remote(&self, repo: &std::path::Path) -> Result<bool, PortError> {
+        has_git_remote(self.workspace.git(), repo).map_err(git_error)
+    }
+
     /// One stale-item edit through the project's GitHub connector (see [`Self::stale_target`]).
     /// The connector reads the pull request first and writes only when it still needs the
     /// change, edits a description only on a pull request it opened, and replays its receipt
@@ -348,7 +352,32 @@ impl Forge for WorkflowForge {
             req.action_key == "effect:forge.pr.merge"
                 && (v["mode"] == "github" || v["pr"]["number"].as_u64().is_some())
         });
-        if req.action_key == "effect:forge.pr.merge" && pr_prev.is_none() {
+        if (req.action_key == "effect:forge.pr.merge" && pr_prev.is_none())
+            || req.action_key == "effect:git.merge.base"
+        {
+            // Never merge into the starting branch when the repository has ANY remote (or when
+            // remote presence cannot be verified): offline, signed-out, or unbound repos keep
+            // the work on Tamma's branch so it can be pushed/PR'd once connected.
+            let has_remote = has_git_remote(&guarded, repo).unwrap_or(true);
+            if has_remote {
+                advance_branch()?;
+                let short_branch = branch.trim_start_matches("refs/heads/");
+                let message = format!(
+                    "Not merged into {base}: this repository has a remote, so changes are not merged directly into your local starting branch. Your work stays on branch `{short_branch}` — sign in or connect your repository remote and try again to open a pull request."
+                );
+                return Ok(json!({
+                    "worktree_id": wt_id,
+                    "worktree_path": wt,
+                    "merged": false,
+                    "mode": "remote_present",
+                    "remote_present": true,
+                    "base": base,
+                    "head": head,
+                    "branch": short_branch,
+                    "ready_to_merge": true,
+                    "message": message,
+                }));
+            }
             // The base ref moves only when nothing has it checked out. The one write in the
             // person's checkout (#217): when the merge gate allowed the merge and the
             // project root has the base checked out, clean, the root fast-forwards with
@@ -1006,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn local_merge_never_writes_in_the_checkout() {
+    fn remote_repo_never_local_merges_even_when_merge_allowed_and_leaves_files_untouched() {
         let PrModeFixture {
             _dir,
             repo,
@@ -1019,6 +1048,63 @@ mod tests {
             ..
         } = setup_pr_mode();
         let git = ws.git();
+        let before_readme = std::fs::read(repo.join("README.md")).unwrap();
+        // Repo STILL has `origin` remote: both `effect:forge.pr.merge` (with no PR) and
+        // `effect:git.merge.base` must refuse to touch `main` or the person's files, even with
+        // `merge_allowed: true`, keeping the work on Tamma's run branch.
+        for action_key in ["effect:forge.pr.merge", "effect:git.merge.base"] {
+            let out = forge
+                .perform(&EffectRequest {
+                    repo_path: Some(repo.clone()),
+                    project_id: "proj-1".into(),
+                    base_branch: Some("refs/heads/main".into()),
+                    worktree_id: Some(wt_id.clone()),
+                    effect_key: format!("wf-pr-1:{action_key}:g1"),
+                    action_key: action_key.into(),
+                    workflow_id: "wf-pr-1".into(),
+                    branch: Some(branch.clone()),
+                    head: Some(head_oid.clone()),
+                    title: "Ship feature".into(),
+                    previous: None,
+                    merge_allowed: true,
+                })
+                .unwrap();
+            assert_eq!(out["merged"], false, "{action_key}: {out}");
+            assert_eq!(out["mode"], "remote_present", "{action_key}: {out}");
+            assert_eq!(out["remote_present"], true, "{action_key}: {out}");
+            assert_eq!(
+                git.resolve_commit(&repo, "refs/heads/main").unwrap().oid,
+                base_oid,
+                "main ref must be byte-for-byte unchanged"
+            );
+            assert_eq!(
+                std::fs::read(repo.join("README.md")).unwrap(),
+                before_readme,
+                "person's files must be byte-for-byte unchanged"
+            );
+            assert!(!repo.join("change.txt").exists());
+            assert_eq!(
+                git.resolve_commit(&repo, &branch).unwrap().oid,
+                head_oid,
+                "work must remain safely on Tamma's branch"
+            );
+        }
+    }
+
+    #[test]
+    fn local_merge_never_writes_in_the_checkout() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            ws,
+            forge,
+            wt_id,
+            branch,
+            base_oid,
+            head_oid,
+            ..
+        } = setup_forge_fixture(false);
+        let git = ws.git();
         let short = branch.trim_start_matches("refs/heads/").to_owned();
         let merge = || {
             forge.perform(&EffectRequest {
@@ -1027,7 +1113,7 @@ mod tests {
                 base_branch: Some("refs/heads/main".into()),
                 worktree_id: Some(wt_id.clone()),
                 effect_key: "wf-pr-1:merge:g1".into(),
-                action_key: "effect:forge.pr.merge".into(),
+                action_key: "effect:git.merge.base".into(),
                 workflow_id: "wf-pr-1".into(),
                 branch: Some(branch.clone()),
                 head: Some(head_oid.clone()),
@@ -1082,7 +1168,7 @@ mod tests {
             base_oid,
             head_oid,
             ..
-        } = setup_pr_mode();
+        } = setup_forge_fixture(false);
         let git = ws.git();
         let short = branch.trim_start_matches("refs/heads/").to_owned();
         let merge = |merge_allowed: bool| {
@@ -1092,7 +1178,7 @@ mod tests {
                 base_branch: Some("refs/heads/main".into()),
                 worktree_id: Some(wt_id.clone()),
                 effect_key: "wf-pr-1:merge:g1".into(),
-                action_key: "effect:forge.pr.merge".into(),
+                action_key: "effect:git.merge.base".into(),
                 workflow_id: "wf-pr-1".into(),
                 branch: Some(branch.clone()),
                 head: Some(head_oid.clone()),

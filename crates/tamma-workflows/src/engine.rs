@@ -11455,16 +11455,47 @@ impl Workflows {
                 }
             }
         }
+        // Check repo remote presence (fail closed: if we cannot tell, treat as having a remote
+        // so we never fall back to a local merge into the starting branch).
+        let repo_has_remote = self.repo_has_remote_or_unknown(&wf);
+        let run_branch = change["branch"]
+            .as_str()
+            .unwrap_or("the run branch")
+            .trim_start_matches("refs/heads/");
+        if delivery == CloudDelivery::LocalMerge {
+            // If an earlier step (e.g. `open_pull_request` in a no-remote repo) already merged
+            // this exact head into the local starting branch, report done without asking or
+            // merging again.
+            if self.has_local_merge_for_head(&wf, head).unwrap_or(false) {
+                return Ok(CloudDelivered::DeliveredLocalMerge);
+            }
+            // Never merge locally after a push/PR/merge refusal or after a PR was opened in
+            // this run (or any sub-run/parent run), even at autonomy 100.
+            if self.has_delivery_refusal(&wf) || self.has_opened_pr(&wf) {
+                return Ok(CloudDelivered::Denied);
+            }
+            if repo_has_remote {
+                let text = format!(
+                    "Not merged locally: this repository has a remote, so changes stay on branch `{run_branch}` instead of merging directly into your starting branch. Sign in or connect your remote and try again to open a pull request."
+                );
+                let _ = self.note_cloud_merge_blocked(&wf, head, &text);
+                return Ok(CloudDelivered::Denied);
+            }
+        }
         let mut previous = None;
         let effects: &[(&str, &str)] = match delivery {
+            CloudDelivery::PullRequest if repo_has_remote => &[
+                ("push", "effect:git.push"),
+                ("pr", "effect:forge.pr.create"),
+            ],
             CloudDelivery::PullRequest => &[
                 ("push", "effect:git.push"),
                 ("pr", "effect:forge.pr.create"),
-                ("merge", "effect:forge.pr.merge"),
+                ("merge", "effect:git.merge.base"),
             ],
             CloudDelivery::Push => &[("push", "effect:git.push")],
-            // With no pull request before it, the merge effect lands the change locally.
-            CloudDelivery::LocalMerge => &[("merge", "effect:forge.pr.merge")],
+            // No-remote repo with no refusal and no opened PR: gated under level-100 `git.merge.base`.
+            CloudDelivery::LocalMerge => &[("merge", "effect:git.merge.base")],
         };
         for &(stage_name, action) in effects {
             let stage = format!(
@@ -11493,7 +11524,20 @@ impl Workflows {
                         if action == "effect:forge.pr.create" && result["mode"] != "local" {
                             return Ok(CloudDelivered::Delivered);
                         }
-                        if action == "effect:forge.pr.merge"
+                        if action == "effect:forge.pr.create"
+                            && delivery == CloudDelivery::PullRequest
+                            && repo_has_remote
+                            && result["mode"] == "local"
+                        {
+                            // Remote repo where GitHub is signed out, unbound, or offline:
+                            // keep work on Tamma's branch and never fall back to local merge.
+                            let text = format!(
+                                "Pull request not opened: your repository has a remote, but no remote account is signed in or connected for this project. Your work stays safely on branch `{run_branch}` — sign in or connect GitHub and try again."
+                            );
+                            let _ = self.note_cloud_merge_blocked(&wf, head, &text);
+                            return Ok(CloudDelivered::Denied);
+                        }
+                        if matches!(action, "effect:forge.pr.merge" | "effect:git.merge.base")
                             && delivery == CloudDelivery::PullRequest
                             && result["mode"] == "local"
                         {
@@ -11509,7 +11553,17 @@ impl Workflows {
                         // its branch; any other unmerged result delivered nothing.
                         // A merge step has no "branch ready" ending: a blocked landing failed,
                         // and the person is told which branch holds the work and why.
-                        if action == "effect:forge.pr.merge" && result["merged"] != true {
+                        if matches!(action, "effect:forge.pr.merge" | "effect:git.merge.base")
+                            && result["merged"] != true
+                        {
+                            if result["mode"] == "remote_present" {
+                                let why = result["message"]
+                                    .as_str()
+                                    .filter(|m| !m.is_empty())
+                                    .unwrap_or("The work stays on its run branch.");
+                                let _ = self.note_cloud_merge_blocked(&wf, head, why);
+                                return Ok(CloudDelivered::Denied);
+                            }
                             if result["mode"] == "local" {
                                 let why = result["message"]
                                     .as_str()
@@ -11534,6 +11588,148 @@ impl Workflows {
             }
         }
         Ok(CloudDelivered::Delivered)
+    }
+
+    fn delivery_family_ids(&self, wf: &WorkflowRow) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut ids = vec![wf.workflow_id.clone()];
+            let mut cur = wf.parent_workflow_id().map(str::to_owned);
+            for _ in 0..8 {
+                let Some(pid) = cur.take() else {
+                    break;
+                };
+                if !ids.contains(&pid) {
+                    ids.push(pid.clone());
+                }
+                if let Ok(parent) = load_workflow(c, &pid) {
+                    cur = parent.parent_workflow_id().map(str::to_owned);
+                }
+            }
+            let mut frontier = ids.clone();
+            while let Some(pid) = frontier.pop() {
+                let mut stmt = c.prepare(
+                    "SELECT workflow_id FROM workflows WHERE json_extract(params, '$.parent_workflow_id') = ?1",
+                )?;
+                let children: Vec<String> = stmt
+                    .query_map([&pid], |r| r.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                for child in children {
+                    if !ids.contains(&child) {
+                        ids.push(child.clone());
+                        frontier.push(child);
+                    }
+                }
+            }
+            Ok(ids)
+        })
+    }
+
+    fn record_delivery_refusal(&self, wf: &WorkflowRow, action_key: &str) {
+        let _ = self.tx(|tx| {
+            crate::inputs::keep(
+                tx,
+                "delivery.refused",
+                &wf.workflow_id,
+                &json!({"action": action_key, "at": self.now()}),
+            )
+        });
+    }
+
+    /// True if any push, PR, or merge effect was refused in this run or its parent/sub-runs,
+    /// or if the store cannot be read (fail closed).
+    pub(crate) fn has_delivery_refusal(&self, wf: &WorkflowRow) -> bool {
+        let Ok(ids) = self.delivery_family_ids(wf) else {
+            return true;
+        };
+        self.read(|c| {
+            for id in &ids {
+                if crate::inputs::kept(c, "delivery.refused", id)?.is_some() {
+                    return Ok(true);
+                }
+                let refused_task: Option<i64> = c
+                    .query_row(
+                        "SELECT 1 FROM tasks WHERE workflow_id = ?1 AND state = 'rejected' \
+                         AND action_key IN ('effect:git.push', 'effect:forge.pr.create', 'effect:forge.pr.merge', 'effect:git.merge.base') LIMIT 1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if refused_task.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .unwrap_or(true)
+    }
+
+    /// True if a pull request was opened in this run or its parent/sub-runs, or if the store
+    /// cannot be read (fail closed).
+    pub(crate) fn has_opened_pr(&self, wf: &WorkflowRow) -> bool {
+        let Ok(ids) = self.delivery_family_ids(wf) else {
+            return true;
+        };
+        self.read(|c| {
+            for id in &ids {
+                let pr_effect: Option<i64> = c
+                    .query_row(
+                        "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state = 'done' \
+                         AND (json_extract(result, '$.pr.number') IS NOT NULL \
+                              OR (json_extract(result, '$.mode') = 'github' AND effect_key LIKE '%-pr-%')) LIMIT 1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if pr_effect.is_some() {
+                    return Ok(true);
+                }
+                if let Ok(row) = load_workflow(c, id) {
+                    if row.outputs.values().any(|v| {
+                        v.get("pr").and_then(|p| p.get("number")).is_some()
+                            || (v.get("mode").and_then(Value::as_str) == Some("github")
+                                && v.get("pr").is_some())
+                    }) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+        .unwrap_or(true)
+    }
+
+    /// True if a local merge into the starting branch already succeeded for `head` in this run.
+    fn has_local_merge_for_head(&self, wf: &WorkflowRow, head: &str) -> Result<bool> {
+        if head.is_empty() {
+            return Ok(false);
+        }
+        self.read(|c| {
+            let found: Option<i64> = c
+                .query_row(
+                    "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state = 'done' \
+                     AND json_extract(result, '$.mode') = 'local' \
+                     AND json_extract(result, '$.merged') = 1 \
+                     AND json_extract(result, '$.head') = ?2 LIMIT 1",
+                    params![wf.workflow_id, head],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
+    /// True if the project's repository has ANY Git remote configured, or if remote presence
+    /// cannot be determined (fail closed: never local-merge when unknown).
+    fn repo_has_remote_or_unknown(&self, wf: &WorkflowRow) -> bool {
+        let Some(repo) = wf.params["repo_path"].as_str() else {
+            return true;
+        };
+        self.cfg
+            .ports
+            .forge
+            .try_has_remote(std::path::Path::new(repo))
+            .unwrap_or(true)
     }
 
     /// Posts, once per `(workflow_id, head)`, the chat notice that a merge stage merged nothing.
@@ -11927,7 +12123,7 @@ impl Workflows {
         let default_summary = match action_key {
             "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
             "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
-            "effect:forge.pr.merge" => MERGE_SUMMARY,
+            "effect:forge.pr.merge" | "effect:git.merge.base" => MERGE_SUMMARY,
             "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
             "agent-action:design-ux" => "This allows a design brief to be prepared from the project’s existing styles.",
             "agent-action:visual-verify" => "This opens the app in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.",
@@ -13916,10 +14112,11 @@ impl Workflows {
     /// effect: effects are cached per generation, and a re-run push or merge returns its
     /// cached result instead of the fixed commit.
     fn premerge_gate(&self, wf: &WorkflowRow, action_key: &str) -> Result<Option<Option<String>>> {
-        const GATED: [&str; 3] = [
+        const GATED: [&str; 4] = [
             "effect:git.push",
             "effect:forge.pr.create",
             "effect:forge.pr.merge",
+            "effect:git.merge.base",
         ];
         if !GATED.contains(&action_key) {
             return Ok(None);
@@ -14317,6 +14514,35 @@ impl Workflows {
             previous,
             merge_allowed: false,
         };
+        let is_pr_merge = action_key == "effect:forge.pr.merge"
+            && req
+                .previous
+                .as_ref()
+                .is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
+        let is_local_base_merge = action_key == "effect:git.merge.base"
+            || (action_key == "effect:forge.pr.merge" && !is_pr_merge);
+        if is_local_base_merge {
+            if self.has_delivery_refusal(wf) {
+                return Ok(Step::Rejected {
+                    reason: "local merge into the starting branch is disabled after a push, pull request, or merge refusal".into(),
+                });
+            }
+            if self.has_opened_pr(wf) {
+                return Ok(Step::Rejected {
+                    reason: "local merge into the starting branch is disabled because a pull request was opened in this run".into(),
+                });
+            }
+            if self.repo_has_remote_or_unknown(wf) {
+                return Ok(Step::Rejected {
+                    reason: "local merge into the starting branch is disabled for repositories with a remote".into(),
+                });
+            }
+        }
+        let gate_action_key = if is_local_base_merge {
+            "effect:git.merge.base"
+        } else {
+            action_key
+        };
         let now = self.now();
         let skipped = self
             .cfg
@@ -14330,21 +14556,26 @@ impl Workflows {
                 .as_deref()
                 .unwrap_or("the base branch")
                 .trim_start_matches("refs/heads/");
-            let title = match action_key {
+            let title = match gate_action_key {
                 "effect:git.push" => "Push the reviewed branch?".to_owned(),
                 "effect:forge.pr.create" => "Open a pull request?".to_owned(),
-                "effect:forge.pr.merge" => format!("Merge the reviewed change into {base}?"),
+                "effect:forge.pr.merge" | "effect:git.merge.base" => {
+                    format!("Merge the reviewed change into {base}?")
+                }
                 _ => "Apply the reviewed change?".to_owned(),
             };
             // The merge question names what the visual check left unchecked (#1233).
-            let summary = (action_key == "effect:forge.pr.merge")
-                .then(|| crate::visual_verify::unfinished_note(wf))
-                .flatten()
-                .map(|note| format!("{MERGE_SUMMARY} {note}"));
+            let summary = matches!(
+                gate_action_key,
+                "effect:forge.pr.merge" | "effect:git.merge.base"
+            )
+            .then(|| crate::visual_verify::unfinished_note(wf))
+            .flatten()
+            .map(|note| format!("{MERGE_SUMMARY} {note}"));
             if let Some(step) = self.action_gate_inner(
                 wf,
                 stage_id,
-                action_key,
+                gate_action_key,
                 &title,
                 summary.as_deref(),
                 None,
@@ -14352,12 +14583,26 @@ impl Workflows {
                 None,
                 None,
             )? {
+                if matches!(step, Step::Rejected { .. })
+                    && matches!(
+                        gate_action_key,
+                        "effect:git.push"
+                            | "effect:forge.pr.create"
+                            | "effect:forge.pr.merge"
+                            | "effect:git.merge.base"
+                    )
+                {
+                    self.record_delivery_refusal(wf, gate_action_key);
+                }
                 return Ok(step);
             }
         }
         // A local merge may fast-forward the project root once the merge gate above allowed
-        // it: the automation level, or a person who approved the merge (#217).
-        req.merge_allowed = action_key == "effect:forge.pr.merge";
+        // it: the automation level (100), or a person who approved the merge (#217).
+        req.merge_allowed = matches!(
+            action_key,
+            "effect:forge.pr.merge" | "effect:git.merge.base"
+        );
         let enrich = |mut v: Value| {
             if let Some(obj) = v.as_object_mut() {
                 if let Some(wt_id) = &req.worktree_id {

@@ -146,6 +146,7 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "git.commit.amend" => "Change the last unpushed commit",
         "repo.commit" => "Commit an agent's changes after a secrets check",
         "git.merge.local" => "Merge another branch into the run's branch locally",
+        "git.merge.base" => "Merge the run's branch into the local starting branch",
         "design.generation.cancel" => "Stop a design that is being made",
         "git.pull" => "Pull remote changes into the run's branch",
         "mcp.read.unverified" => "Read from an unknown connected app",
