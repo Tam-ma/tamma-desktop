@@ -3196,6 +3196,21 @@ impl Workflows {
             Ok((workflow_id, None))
         })?;
         if replay.is_none() {
+            if !p.dry_run.unwrap_or(false)
+                && self.cfg.ports.chat.has_approval_gated_program() == Some(false)
+            {
+                if let Ok(wf_row) = self.workflow_row(&workflow_id) {
+                    let _ = self.post_cloud_notice(
+                        &wf_row,
+                        "start-completion-gate",
+                        "completion.check_unavailable",
+                        json!({
+                            "text": "Heads up: none of your set-up AI programs ask before running commands or editing files, so Tamma's final completion check won't be able to run when this work finishes. Set up a program that asks before actions (such as Claude Code, Codex, or OpenCode serve) to enable the final check.",
+                            "workflow_id": workflow_id,
+                        }),
+                    );
+                }
+            }
             if let Some(run_id) = &requirements_run {
                 if let Some(repo) = repo_path.filter(|_| fast_path_active) {
                     if let Err(e) = self.start_investigation(&workflow_id, repo) {
@@ -7687,6 +7702,7 @@ impl Workflows {
         policy.commands.clear();
         policy.declared_checks = false;
         policy.worktree_edits = false;
+        policy.sandbox_read_only = true;
         Ok(policy)
     }
 
@@ -12742,6 +12758,7 @@ impl Workflows {
             options: None,
             strict_pin: false,
             private_folder: true,
+            require_approval_gate: false,
         };
         let reply = self.cfg.ports.chat.reply(&req);
         self.cfg.ports.chat.forget_turn(&req);

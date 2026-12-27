@@ -1582,20 +1582,23 @@ fn judge_outside_only_item(
             return false;
         }
     }
+    let mut approval_policy = base_req.approval_policy.clone();
+    approval_policy.sandbox_read_only = true;
     let req = ChatRequest {
         message_id: judge_session_key.clone(),
         project_id: base_req.project_id.clone(),
         cwd: base_req.cwd.clone(),
-        approval_policy: base_req.approval_policy.clone(),
+        approval_policy,
         text: "Outside verification check".into(),
         prompt: format!("{OUTSIDE_ONLY_JUDGE_PROMPT}{data}"),
-        allowed_tools: None,
+        allowed_tools: Some(vec!["read".into(), "grep".into(), "glob".into()]),
         workflow_id: Some(judge_session_key),
         run_id: base_req.run_id.clone(),
         model: base_req.model.clone(),
         options: base_req.options.clone(),
         strict_pin: base_req.strict_pin,
         private_folder: base_req.private_folder,
+        require_approval_gate: true,
     };
     chat.reply(&req).ok().is_some_and(|reply| {
         reply.tool_calls.is_empty() && parse_strict_judge_approval(&reply.text)
@@ -8963,13 +8966,14 @@ impl Workflows {
             approval_policy: self.person_checkout_policy(wf)?,
             text: "Check before merge".into(),
             prompt: String::new(),
-            allowed_tools: None,
+            allowed_tools: Some(vec!["read".into(), "grep".into(), "glob".into()]),
             workflow_id: Some(key),
             run_id: Some(wf.workflow_id.clone()),
             model: None,
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: true,
         })
     }
 
@@ -9160,6 +9164,68 @@ impl Workflows {
         );
         (!check.ok && !check.open.is_empty()).then_some(check)
     }
+}
+
+/// Captures a content-sensitive digest of a checkout's HEAD, tracked modifications, and
+/// untracked files so `asked_before_merge` can prove nothing in the working copy changed
+/// during the pre-merge check.
+fn snapshot_checkout_state(
+    git: &tamma_git::Git,
+    checkout: &Path,
+) -> std::result::Result<String, String> {
+    let head = git
+        .cmd(checkout)
+        .args(["rev-parse", "HEAD"])
+        .run()
+        .map_err(|e| e.to_string())?;
+    let status = git
+        .cmd(checkout)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .run()
+        .map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"head\0");
+    hasher.update(&head.stdout);
+    hasher.update(b"\0status\0");
+    hasher.update(&status.stdout);
+    // Also hash the bytes of every dirty/untracked path so modifying an already-dirty file
+    // or replacing an untracked file is detected.
+    let mut entries = status.stdout.split(|&b| b == 0).peekable();
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let xy = &entry[..2];
+        let rel = std::str::from_utf8(&entry[3..]).map_err(|e| e.to_string())?;
+        hasher.update(b"\0file\0");
+        hasher.update(xy);
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let full = checkout.join(rel);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hasher.update(b"symlink:");
+                if let Ok(target) = std::fs::read_link(&full) {
+                    hasher.update(target.to_string_lossy().as_bytes());
+                }
+            }
+            Ok(meta) if meta.is_file() => {
+                hasher.update(b"file:");
+                let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+                hasher.update(&bytes);
+            }
+            Ok(meta) if meta.is_dir() => {
+                hasher.update(b"dir");
+            }
+            Ok(_) => hasher.update(b"other"),
+            Err(_) => hasher.update(b"missing"),
+        }
+        // Renames/copies emit a second NUL-terminated original path entry; consume it.
+        if xy.contains(&b'R') || xy.contains(&b'C') {
+            let _ = entries.next();
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 impl AskInputs {
@@ -9362,9 +9428,49 @@ impl AskInputs {
                 verdict,
             }
         };
-        let Ok(reply) = chat.reply(&request) else {
-            return None;
+        let checkout_before = request
+            .cwd
+            .as_deref()
+            .map(|cwd| snapshot_checkout_state(git, cwd));
+        let reply = match chat.reply(&request) {
+            Ok(reply) => reply,
+            Err(e) => {
+                // "Couldn't be checked" is never "passed": at the synchronous pre-merge gate
+                // (or when no configured program can ask before actions), fail closed so
+                // nothing merges unchecked and the reason stays visible.
+                if fail_closed_on_malformed_json
+                    || e.reason.as_deref() == Some(tamma_providers::hub::APPROVAL_GATE_REQUIRED)
+                {
+                    return Some(AskRead {
+                        check: Check::new(DoneGate::AskCompleted, Err(format!("Not checked: {e}"))),
+                        reuse: None,
+                    });
+                }
+                return None;
+            }
         };
+        let checkout_changed = |before: &Option<std::result::Result<String, String>>| -> bool {
+            let Some(before) = before else {
+                return false;
+            };
+            let Some(cwd) = request.cwd.as_deref() else {
+                return false;
+            };
+            let after = snapshot_checkout_state(git, cwd);
+            match (before, &after) {
+                (Ok(b), Ok(a)) => b != a,
+                _ => true,
+            }
+        };
+        if checkout_changed(&checkout_before) {
+            return Some(AskRead {
+                check: Check::new(
+                    DoneGate::AskCompleted,
+                    Err("Not checked: files in the working copy changed during the pre-merge check, so the check does not count and the merge was stopped.".into()),
+                ),
+                reuse: None,
+            });
+        }
         let first = parse_reply(reply, &request);
         let (assessment, groups, mut items, verdict) = match first {
             ParseOutcome::NonJsonProse => return None,
@@ -9414,7 +9520,17 @@ impl AskInputs {
                     Some(&correction),
                     &data,
                 );
-                match chat.reply(&retry_req).map(|r| parse_reply(r, &retry_req)) {
+                let retry_res = chat.reply(&retry_req);
+                if checkout_changed(&checkout_before) {
+                    return Some(AskRead {
+                        check: Check::new(
+                            DoneGate::AskCompleted,
+                            Err("Not checked: files in the working copy changed during the pre-merge check, so the check does not count and the merge was stopped.".into()),
+                        ),
+                        reuse: None,
+                    });
+                }
+                match retry_res.map(|r| parse_reply(r, &retry_req)) {
                     Ok(ParseOutcome::Parsed {
                         assessment,
                         groups,
@@ -10852,7 +10968,7 @@ impl Workflows {
                         approval_policy: self.person_checkout_policy(wf)?,
                         text: "Completion check".into(),
                         prompt,
-                        allowed_tools: None,
+                        allowed_tools: Some(vec!["read".into(), "grep".into(), "glob".into()]),
                         // Its own turn key: the project's chat key may be busy with an Orchestrator turn
                         // (a wake-up about this very run), and one key holds one live turn.
                         workflow_id: Some(format!("{}:completion", wf.workflow_id)),
@@ -10861,6 +10977,7 @@ impl Workflows {
                         options: None,
                         strict_pin: false,
                         private_folder: false,
+                        require_approval_gate: true,
                     };
                     let reply = self.cfg.ports.chat.reply(&completion_req);
                     #[derive(Deserialize)]
@@ -11051,7 +11168,7 @@ impl Workflows {
                     approval_policy: policy,
                     text: "Completion check".into(),
                     prompt,
-                    allowed_tools: None,
+                    allowed_tools: Some(vec!["read".into(), "grep".into(), "glob".into()]),
                     // Its own turn key: the project's chat key may be busy with an Orchestrator turn
                     // (a wake-up about this very run), and one key holds one live turn.
                     workflow_id: Some(format!("{}:completion", wf.workflow_id)),
@@ -11060,6 +11177,7 @@ impl Workflows {
                     options: None,
                     strict_pin: false,
                     private_folder: false,
+                    require_approval_gate: true,
                 };
                 let was_reused = reused.is_some();
                 let mut preserved_negatives = NegativeReplyFindings::default();
@@ -11577,6 +11695,7 @@ mod tests {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
         let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
         let chat = PromptKeeper::default();
@@ -13755,6 +13874,7 @@ mod tests {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
 
         // Astra round 10 finding 2 exact repro: 2,048-byte text with `token=\t[empty]`.
@@ -13975,6 +14095,7 @@ mod tests {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
 
         // First reply collapses 3 sources into 1 inner array; retry returns 3 inner arrays -> passes!
@@ -14101,6 +14222,7 @@ mod tests {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
         let all_true_retry = mk_reply(
             r#"{"landing_goal":"local_merge","sources":[[{"text":"Add move endpoint","done":true}],[{"text":"Add move panel","done":true}]],"tasks":[true,true]}"#,

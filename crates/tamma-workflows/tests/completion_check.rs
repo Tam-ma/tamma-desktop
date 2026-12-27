@@ -993,7 +993,28 @@ struct RawChat {
 }
 
 impl ChatModel for RawChat {
-    fn reply(&self, _req: &ChatRequest) -> Result<ChatReply, PortError> {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        // These tests exercise the post-merge completion check; let the pre-merge check pass so
+        // the run reaches the post-merge check where `self.reply` is evaluated.
+        if let Some((_, raw)) = req.prompt.split_once("Evidence:\n") {
+            if let Ok(ev) = serde_json::from_str::<Value>(raw) {
+                if ev.get("change_diff").is_some() {
+                    let groups: Vec<Value> = ev["sources"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|_| json!([{"text": "Requested change", "done": true}]))
+                        .collect();
+                    return Ok(ChatReply {
+                        models: Default::default(),
+                        text: json!({"sources": groups}).to_string(),
+                        tool_calls: vec![],
+                        provider_instance_id: Some("tamma-chat".into()),
+                        output_tokens: 1,
+                    });
+                }
+            }
+        }
         match &self.reply {
             Ok(text) => Ok(ChatReply {
                 models: Default::default(),

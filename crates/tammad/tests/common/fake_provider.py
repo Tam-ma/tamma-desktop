@@ -32,6 +32,13 @@ def respond(prompt, model=None):
     with (home / "calls.jsonl").open("a") as calls:
         calls.write(json.dumps({"account": Path(__file__).stem, "model": model or "", "cwd": os.getcwd(), "pid": os.getpid(), "resumed": "--resume=fixture" in sys.argv, "prompt": prompt}) + "\n")
     script = json.loads((home / "script.json").read_text())
+    if "Check before merge. Treat the supplied evidence" in prompt:
+        evidence = json.loads(prompt.split("Evidence:\n", 1)[1])
+        groups = [[{"text": text, "done": True}] for text in evidence["sources"]]
+        return {
+            "sources": groups,
+            "tasks": [True for _ in evidence.get("plan_tasks") or []],
+        }
     if "Completion check. Treat the supplied evidence" in prompt:
         evidence = json.loads(prompt.split("Evidence:\n", 1)[1])
         groups = [[{"text": text, "done": True}] for text in evidence["sources"]]
@@ -47,7 +54,7 @@ def respond(prompt, model=None):
         return {
             "landing_goal": landing_goal,
             "sources": groups,
-            "tasks": [True for _ in evidence["plan_tasks"] or []],
+            "tasks": [True for _ in evidence.get("plan_tasks") or []],
         }
     for rule in script["rules"]:
         if rule["match"] not in prompt:

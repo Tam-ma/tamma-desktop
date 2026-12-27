@@ -4423,6 +4423,7 @@ impl Workflows {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
         let reading_model = self
             .cfg
@@ -4557,6 +4558,7 @@ impl Workflows {
             options: t.options.clone(),
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
         struct ForgetTurn<'a> {
             chat: &'a dyn crate::ports::ChatModel,

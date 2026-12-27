@@ -783,6 +783,7 @@ impl Workflows {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         })
     }
 

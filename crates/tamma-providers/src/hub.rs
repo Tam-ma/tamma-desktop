@@ -10378,6 +10378,33 @@ impl ProviderHub {
     /// [`RESTRICTIONS_UNENFORCED`] when no usable account in the effective candidate chain can
     /// enforce the restrictions. Capabilities are read without the hub lock (they may build
     /// contexts).
+    /// True if at least one currently admissible (enabled, non-removed) account has a
+    /// transport that asks Tamma before running commands or editing files (`asks_before_actions`)
+    /// and can enforce a read-only tool allowlist for Tamma's completion checks.
+    pub fn has_approval_gated_account(&self) -> bool {
+        let instances: Vec<ProviderInstance> = {
+            let inner = self.lock();
+            inner
+                .state
+                .registry
+                .list(false)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        let read_only = vec!["read".to_owned(), "grep".to_owned(), "glob".to_owned()];
+        instances.iter().any(|inst| {
+            inst.admissible()
+                && self
+                    .context(inst)
+                    .map(|ctx| {
+                        let caps = self.factory.driver(inst).capabilities(&ctx);
+                        caps.asks_before_actions && caps.satisfies(Some(&read_only))
+                    })
+                    .unwrap_or(false)
+        })
+    }
+
     fn restriction_gate(
         &self,
         spec: &TurnSpec,
