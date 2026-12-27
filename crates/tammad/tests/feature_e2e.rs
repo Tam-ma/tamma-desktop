@@ -587,7 +587,7 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
             if let Some(task) = acceptable(&inbox) {
                 assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
-                approved_merge |= task["action_key"] == "effect:forge.pr.merge";
+                approved_merge |= task["action_key"] == "effect:git.merge.base";
                 accept(
                     &mut c,
                     task,
@@ -974,7 +974,7 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
             if let Some(task) = acceptable(&inbox) {
-                merge_card |= task["action_key"] == "effect:forge.pr.merge";
+                merge_card |= task["action_key"] == "effect:git.merge.base";
                 accept(
                     &mut c,
                     task,
@@ -2150,8 +2150,8 @@ async fn a_lite_push_with_no_remote_reports_no_remote_and_lands_via_approved_loc
     );
     let seen_actions = run["test_seen_action_keys"].as_array().unwrap();
     assert!(
-        seen_actions.iter().any(|k| k == "effect:forge.pr.merge"),
-        "local merge must still ask for the normal merge approval: {seen_actions:?}"
+        seen_actions.iter().any(|k| k == "effect:git.merge.base"),
+        "local merge must still ask for the local-merge approval: {seen_actions:?}"
     );
     let chat = run["test_chat_messages"].as_array().unwrap();
     assert!(
@@ -2215,7 +2215,7 @@ async fn a_declined_delivery_gate_returns_denied_and_never_merges_locally() {
         (
             "merge_no_remote",
             false,
-            "effect:forge.pr.merge",
+            "effect:git.merge.base",
             "open_pull_request",
         ),
         ("push_unbound_origin", true, "effect:git.push", "push"),
