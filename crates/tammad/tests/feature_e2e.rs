@@ -2171,38 +2171,33 @@ async fn a_lite_push_with_no_remote_reports_no_remote_and_lands_via_approved_loc
 
 /// With an unbound `origin` remote (plain bare repo, not bound to GitHub), `push` runs the
 /// local push effect and reports `done` with `git_action.no_remote`, and `open_pull_request`
-/// lands via the approved local merge with `git_action.merged_locally_no_pr` and a chat notice.
+/// (and any follow-up `merge`) returns `denied` because a repository with a remote must never
+/// fall back to merging into the person's local base branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_request() {
     let (run, receipts, repo, _home) =
         lite_delivery_run(true, json!({"verdict":"approve"}), LiteTwist::default()).await;
     let delivery = delivery_receipts(&receipts);
     let keys: Vec<_> = delivery.iter().map(|r| &r["action_key"]).collect();
-    assert_eq!(keys, ["push", "open_pull_request"], "{delivery:?}");
-    assert_eq!(delivery[0]["action_outcome"], "done", "{delivery:?}");
-    assert_eq!(delivery[0]["notes"], "git_action.no_remote", "{delivery:?}");
-    assert_eq!(delivery[1]["action_outcome"], "done", "{delivery:?}");
-    assert_eq!(
-        delivery[1]["notes"], "git_action.merged_locally_no_pr",
+    assert!(
+        keys.starts_with(&["push", "open_pull_request"]),
         "{delivery:?}"
     );
-    let chat = run["test_chat_messages"].as_array().unwrap();
-    assert!(
-        chat.iter().any(|m| {
-            m.as_str().is_some_and(|s| {
-                s.contains("Merged locally") && s.contains("no pull request was opened")
-            })
-        }),
-        "expected honest local-merge chat notice: {chat:?}"
-    );
+    assert_eq!(delivery[0]["action_outcome"], "done", "{delivery:?}");
+    assert_eq!(delivery[0]["notes"], "git_action.no_remote", "{delivery:?}");
+    assert_eq!(delivery[1]["action_outcome"], "denied", "{delivery:?}");
+    assert_eq!(delivery[1]["notes"], "governance.denied", "{delivery:?}");
+    if let Some(merge) = delivery.iter().find(|r| r["action_key"] == "merge") {
+        assert_eq!(merge["action_outcome"], "denied", "{delivery:?}");
+    }
     // The push stage ran the push effect itself (not a skip for a missing remote).
     let push = &run["outputs"]["push"];
     assert_eq!(push["skipped"], "effect:git.push", "{run}");
     assert_ne!(push["reason"], "skipped — no remote", "{run}");
     assert_eq!(
         git(&repo, &["show", "main:change.txt"]),
-        "LITE-DELIVERY-MARKER",
-        "{run}"
+        "before",
+        "repo with a remote must never auto-merge into local main: {run}"
     );
 }
 
@@ -2262,8 +2257,9 @@ async fn a_declined_delivery_gate_returns_denied_and_never_merges_locally() {
 }
 
 /// When the person's root checkout is dirty on `main`, automatic local landing is blocked
-/// (`merged: false, ready_to_merge: true`). Desktop must report `git_action.local_branch_ready`
-/// (NEVER `git_action.merged_locally_no_pr`) and must NOT claim "Merged locally" in chat.
+/// (`merged: false, ready_to_merge: true`). Desktop must report `denied` (`governance.denied`)
+/// so the server ends cleanly as not delivered with the work on its branch, and must NOT claim
+/// "Merged locally" in chat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_blocked_local_landing_never_claims_merged_locally() {
     let (run, receipts, repo, _home) = lite_delivery_run(
@@ -2280,10 +2276,10 @@ async fn a_lite_blocked_local_landing_never_claims_merged_locally() {
         .iter()
         .find(|r| r["action_key"] == "open_pull_request")
         .unwrap_or_else(|| panic!("expected open_pull_request receipt: {receipts:?}"));
-    assert_eq!(open_pr["action_outcome"], "done", "{open_pr}");
+    assert_eq!(open_pr["action_outcome"], "denied", "{open_pr}");
     assert_eq!(
-        open_pr["notes"], "git_action.local_branch_ready",
-        "blocked local landing must not claim merged_locally_no_pr: {open_pr}"
+        open_pr["notes"], "governance.denied",
+        "blocked local landing must return denied so server does not mark delivered: {open_pr}"
     );
     let chat = run["test_chat_messages"].as_array().unwrap();
     assert!(

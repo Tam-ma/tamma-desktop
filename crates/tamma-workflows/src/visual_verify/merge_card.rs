@@ -210,6 +210,10 @@ mod tests {
     fn card(s: &Workflows, row: &WorkflowRow, check: Value) -> String {
         let mut row = row.clone();
         row.outputs.insert("visual_verify".into(), check);
+        row.outputs.insert(
+            "pr".into(),
+            json!({"pr": {"number": 1, "url": "https://example.com/pr/1"}}),
+        );
         let step = s
             .run_effect_for(&row, "merge", "effect:forge.pr.merge", None, None)
             .unwrap();
@@ -494,6 +498,10 @@ mod tests {
         row.outputs.insert(
             "visual_verify".into(),
             json!({"skipped": false, "flow_skipped_code": "timed_out"}),
+        );
+        row.outputs.insert(
+            "pr".into(),
+            json!({"pr": {"number": 1, "url": "https://example.com/pr/1"}}),
         );
         assert!(unfinished_note(&row).is_some());
         let step = s
