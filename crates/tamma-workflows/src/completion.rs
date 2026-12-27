@@ -9709,7 +9709,7 @@ impl Workflows {
         let mut checks = if server_completed {
             vec![
                 Check::new(DoneGate::EndState, Ok(())),
-                Check::new(DoneGate::TestsOnHead, self.standalone_tests(folder)),
+                Check::new(DoneGate::TestsOnHead, self.standalone_tests(&id, folder)),
             ]
         } else {
             vec![
@@ -9814,7 +9814,11 @@ impl Workflows {
 
     /// The project's confirmed test (and lint) commands on a standalone run's work in
     /// `folder`. Reasons name no paths and carry no output.
-    fn standalone_tests(&self, folder: Option<&Path>) -> std::result::Result<(), String> {
+    fn standalone_tests(
+        &self,
+        workflow_id: &str,
+        folder: Option<&Path>,
+    ) -> std::result::Result<(), String> {
         let folder = folder.ok_or("No project folder holds this run's work.")?;
         let resolve = self
             .project_config
@@ -9879,9 +9883,15 @@ impl Workflows {
                 ));
             }
         }
+        let wf_opt = self.workflow_row(workflow_id).ok();
         for (key, argv) in commands {
             self.ensure_deps_ready_for_path(folder)
                 .map_err(|e| e.to_string())?;
+            if !self.authorize_windows_check(wf_opt.as_ref(), &argv, || false) {
+                return Err(format!(
+                    "The project's {key} was not approved on this computer."
+                ));
+            }
             let outcome = self
                 .cfg
                 .ports
@@ -9952,7 +9962,18 @@ impl Workflows {
             )
             // At shutdown the run is left for the restart ([`Self::unless_shutting_down`]).
             .map_err(|e| e.to_string())?;
-        let mut run = || self.cfg.ports.runner.run(dir, test, mutation_timeout);
+        let mut run = || {
+            if !self.authorize_windows_check(Some(wf), test, || false) {
+                return crate::ports::CommandOutcome {
+                    exit_code: None,
+                    timed_out: false,
+                    output_tail: "Check was not approved on this computer.".into(),
+                    full_output: None,
+                    report: None,
+                };
+            }
+            self.cfg.ports.runner.run(dir, test, mutation_timeout)
+        };
         // The runs are made once: an earlier check's verdict holds while the literal's file
         // has the same diff (the landed commit after the check before merge). The check before
         // merge keeps its proofs in the done evidence; a completion check, in its test cache.
@@ -10120,6 +10141,9 @@ impl Workflows {
         for (i, argv) in cmds.iter().enumerate() {
             self.ensure_deps_ready_for_path(dir)
                 .map_err(|e| e.to_string())?;
+            if !self.authorize_windows_check(Some(wf), argv, || false) {
+                return Err("Project check was not approved on this computer.".into());
+            }
             let kind = if i == 0 { "test" } else { "lint" };
             let r = self
                 .cfg
@@ -10158,6 +10182,9 @@ impl Workflows {
             clean()?;
             self.ensure_deps_ready_for_path(dir)
                 .map_err(|e| e.to_string())?;
+            if !self.authorize_windows_check(Some(wf), &run.argv, || false) {
+                return Err("Project check was not approved on this computer.".into());
+            }
             let r = self
                 .cfg
                 .ports
@@ -11628,6 +11655,33 @@ mod tests {
             temp.path().join("workflows"),
             tamma_core::agent_pids::AgentPidRegistry::new(),
         );
+        #[derive(Debug)]
+        struct ConfinedTestRunner(crate::ports::ProcessRunner);
+        impl crate::ports::CommandRunner for ConfinedTestRunner {
+            fn run(
+                &self,
+                cwd: &Path,
+                argv: &[String],
+                timeout: std::time::Duration,
+            ) -> crate::ports::CommandOutcome {
+                self.0.run(cwd, argv, timeout)
+            }
+            fn run_cancellable_with(
+                &self,
+                cwd: &Path,
+                argv: &[String],
+                timeout: std::time::Duration,
+                cancelled: &(dyn Fn() -> bool + Send + Sync),
+            ) -> crate::ports::CommandOutcome {
+                self.0.run_cancellable_with(cwd, argv, timeout, cancelled)
+            }
+            fn is_confined(&self) -> bool {
+                true
+            }
+        }
+        config.ports.runner = Arc::new(ConfinedTestRunner(crate::ports::ProcessRunner::new(
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )));
         config.ports.workspace = Some(workspace);
         let wf = Workflows::open(config, crate::events::null_sink()).unwrap();
         ReuseRepo {

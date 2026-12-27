@@ -483,8 +483,15 @@ async fn without_a_sandbox_a_check_on_an_unchanged_worktree_runs_unasked() {
 
     let (outcome, gated) = verify(&run);
 
-    assert!(!gated, "a check of the unchanged base asked the person");
-    assert!(outcome.status != CallStatus::Blocked, "{:?}", outcome.note);
+    if cfg!(windows) {
+        assert!(
+            gated,
+            "an unconfined check on Windows must ask the person on the computer"
+        );
+    } else {
+        assert!(!gated, "a check of the unchanged base asked the person");
+        assert!(outcome.status != CallStatus::Blocked, "{:?}", outcome.note);
+    }
 }
 
 /// The agent's own shell call in a step, decided as what it runs: a confirmed check is

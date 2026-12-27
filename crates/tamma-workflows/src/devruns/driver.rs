@@ -3048,6 +3048,19 @@ impl Workflows {
         }
     }
 
+    /// Looks up the work workflow row associated with a devrun `run_id`, falling back to
+    /// `workflow_row(run_id)` if `run_id` is already a workflow id.
+    fn devrun_workflow_row(&self, run_id: &str) -> Option<crate::engine::WorkflowRow> {
+        let work_id = self
+            .read(|c| store::load(c, run_id))
+            .ok()
+            .and_then(|row| row.work_workflow_id);
+        match work_id {
+            Some(id) => self.workflow_row(&id).ok(),
+            None => self.workflow_row(run_id).ok(),
+        }
+    }
+
     /// Runs `cmd` (a lint or build command) in `root` as a heavy step: a check of `family`
     /// (`lint`, `build`).
     fn run_tests(
@@ -3061,6 +3074,13 @@ impl Workflows {
             return Ok(None);
         };
         self.gate_devrun_deps(work, root)?;
+        if !self.authorize_windows_check(work, c, || false) {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "VERIFY.WINDOWS_CHECK_DECLINED",
+                "Project check was not approved on this computer.",
+            ));
+        }
         Ok(Some(self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
             crate::machine::HeavyStep::Check(family),
@@ -3100,6 +3120,11 @@ impl Workflows {
             }
         }
         self.gate_devrun_deps(work, root)?;
+        if !self.authorize_windows_check(work, &c, || false) {
+            return Err(WorkflowError::invalid(
+                "Project check was not approved on this computer.",
+            ));
+        }
         let out = self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
             crate::machine::HeavyStep::Check("tests"),
@@ -3403,6 +3428,16 @@ impl Workflows {
                 .map_err(|e| ("dependencies_not_linked", e))?;
             let inspected = inspect(scratch.path(), &overlaid);
             let cancel_flag = self.devrun_test_cancel_flag(run_id);
+            let wf_opt = self.devrun_workflow_row(run_id);
+            let flag_gate = cancel_flag.clone();
+            if !self.authorize_windows_check(wf_opt.as_ref(), cmd, move || {
+                flag_gate.load(std::sync::atomic::Ordering::Acquire)
+            }) {
+                return Err((
+                    "governance_denied",
+                    "Project check was not approved on this computer.".to_owned(),
+                ));
+            }
             let out = self
                 .heavy_step(
                     Some(run_id),
@@ -3663,6 +3698,13 @@ impl Workflows {
                     return Err("run cancelled".into());
                 }
                 let flag = cancel_flag.clone();
+                let wf_opt = self.devrun_workflow_row(run_id);
+                let flag_gate = cancel_flag.clone();
+                if !self.authorize_windows_check(wf_opt.as_ref(), cmd, move || {
+                    flag_gate.load(std::sync::atomic::Ordering::Acquire)
+                }) {
+                    return Err("Project check was not approved on this computer.".into());
+                }
                 let out = self
                     .heavy_step(
                         Some(run_id),
@@ -4321,23 +4363,31 @@ impl Workflows {
                     if let Some(cmd) = facts.lint_command.clone().filter(|c| !c.is_empty()) {
                         ran_any = true;
                         check_families.push("lint".into());
-                        let out = self.heavy_step(
-                            work.as_ref().map(|w| w.workflow_id.as_str()),
-                            crate::machine::HeavyStep::Check("lint"),
-                            || {
-                                self.cfg
-                                    .ports
-                                    .runner
-                                    .run(&root, &cmd, self.cfg.limits.test_timeout)
-                            },
-                        )?;
-                        let passed = out.passed();
-                        lint_ok = Some(lint_ok.unwrap_or(true) && passed);
-                        report.push_str(&format!(
-                            "lint: {}\n{}\n",
-                            if passed { "pass" } else { "fail" },
-                            out.full_text()
-                        ));
+                        if !self.authorize_windows_check(work.as_ref(), &cmd, || false) {
+                            lint_ok = Some(false);
+                            report.push_str(
+                                "lint: declined (project check was not approved on this computer)\n",
+                            );
+                        } else {
+                            let out = self.heavy_step(
+                                work.as_ref().map(|w| w.workflow_id.as_str()),
+                                crate::machine::HeavyStep::Check("lint"),
+                                || {
+                                    self.cfg.ports.runner.run(
+                                        &root,
+                                        &cmd,
+                                        self.cfg.limits.test_timeout,
+                                    )
+                                },
+                            )?;
+                            let passed = out.passed();
+                            lint_ok = Some(lint_ok.unwrap_or(true) && passed);
+                            report.push_str(&format!(
+                                "lint: {}\n{}\n",
+                                if passed { "pass" } else { "fail" },
+                                out.full_text()
+                            ));
+                        }
                     } else {
                         report.push_str("lint: not configured\n");
                     }
@@ -4346,23 +4396,31 @@ impl Workflows {
                     if let Some(cmd) = confirmed_build_command(work.as_ref(), &facts) {
                         ran_any = true;
                         check_families.push("build".into());
-                        let out = self.heavy_step(
-                            work.as_ref().map(|w| w.workflow_id.as_str()),
-                            crate::machine::HeavyStep::Check("build"),
-                            || {
-                                self.cfg
-                                    .ports
-                                    .runner
-                                    .run(&root, &cmd, self.cfg.limits.test_timeout)
-                            },
-                        )?;
-                        let passed = out.passed();
-                        build_ok &= passed;
-                        report.push_str(&format!(
-                            "build: {}\n{}\n",
-                            if passed { "pass" } else { "fail" },
-                            out.full_text()
-                        ));
+                        if !self.authorize_windows_check(work.as_ref(), &cmd, || false) {
+                            build_ok = false;
+                            report.push_str(
+                                "build: declined (project check was not approved on this computer)\n",
+                            );
+                        } else {
+                            let out = self.heavy_step(
+                                work.as_ref().map(|w| w.workflow_id.as_str()),
+                                crate::machine::HeavyStep::Check("build"),
+                                || {
+                                    self.cfg.ports.runner.run(
+                                        &root,
+                                        &cmd,
+                                        self.cfg.limits.test_timeout,
+                                    )
+                                },
+                            )?;
+                            let passed = out.passed();
+                            build_ok &= passed;
+                            report.push_str(&format!(
+                                "build: {}\n{}\n",
+                                if passed { "pass" } else { "fail" },
+                                out.full_text()
+                            ));
+                        }
                     } else {
                         report.push_str("build: not configured\n");
                     }

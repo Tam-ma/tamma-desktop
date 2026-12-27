@@ -99,6 +99,10 @@ impl CommandRunner for TextRunner {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 /// Writes over `repo`'s git index, so `git status` there fails; returns where it is and what it
@@ -11372,6 +11376,47 @@ fn uncommitted_local_edit_to_existing_test_is_preserved_across_red_and_green() {
     );
 }
 
+/// Test-only wrapper around [`tamma_workflows::ports::ProcessRunner`] that reports `is_confined() == true`
+/// so devrun behavioural tests exercising `node --test` on Windows do not pause on the
+/// unconfined-Windows computer-only check prompt.
+fn test_process_runner() -> Arc<dyn tamma_workflows::ports::CommandRunner> {
+    #[derive(Debug)]
+    struct ConfinedProcessRunner(tamma_workflows::ports::ProcessRunner);
+
+    impl tamma_workflows::ports::CommandRunner for ConfinedProcessRunner {
+        fn run(
+            &self,
+            cwd: &Path,
+            argv: &[String],
+            timeout: std::time::Duration,
+        ) -> tamma_workflows::ports::CommandOutcome {
+            self.0.run(cwd, argv, timeout)
+        }
+
+        fn run_cancellable_with(
+            &self,
+            cwd: &Path,
+            argv: &[String],
+            timeout: std::time::Duration,
+            cancelled: &(dyn Fn() -> bool + Send + Sync),
+        ) -> tamma_workflows::ports::CommandOutcome {
+            self.0.run_cancellable_with(cwd, argv, timeout, cancelled)
+        }
+
+        fn is_confined(&self) -> bool {
+            true
+        }
+    }
+
+    Arc::new(ConfinedProcessRunner(
+        tamma_workflows::ports::ProcessRunner {
+            terminate_tree: None,
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            confine_with: None,
+        },
+    ))
+}
+
 /// Round-4 Finding 2 (High): end-to-end behavioural verification against the BASE implementation
 /// using the real `ProcessRunner` + `node --test --test-reporter=tap`.
 ///
@@ -11437,11 +11482,7 @@ test('ac5_escapes_semicolon', () => {
     let real_fx = || -> (Harness, PathBuf, Arc<ScriptedDevAgent>) {
         let (mut h, repo) = Harness::new().with_git();
         let agent = ScriptedDevAgent::new();
-        let runner = Arc::new(tamma_workflows::ports::ProcessRunner {
-            terminate_tree: None,
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-            confine_with: None,
-        });
+        let runner = test_process_runner();
         h.dev_agent = Some(agent.clone());
         h.test_runner = Some(runner);
         std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -11686,11 +11727,7 @@ test('ac5_escapes_semicolon', () => {
         let (mut h, repo) = Harness::new().with_git();
         let agent = ScriptedDevAgent::new();
         h.dev_agent = Some(agent.clone());
-        h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-            terminate_tree: None,
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-            confine_with: None,
-        }));
+        h.test_runner = Some(test_process_runner());
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::create_dir_all(repo.join("tests")).unwrap();
         std::fs::write(repo.join("src/ics.mjs"), ESM_BASE_SRC).unwrap();
@@ -12611,11 +12648,7 @@ fn same_name_tests_across_files_or_added_sibling_cannot_mask_loosened_test() {
         let (mut h, repo) = Harness::new().with_git();
         let agent = ScriptedDevAgent::new();
         h.dev_agent = Some(agent.clone());
-        h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-            terminate_tree: None,
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-            confine_with: None,
-        }));
+        h.test_runner = Some(test_process_runner());
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::create_dir_all(repo.join("tests")).unwrap();
         std::fs::write(repo.join("src/ics.js"), BASE_SRC).unwrap();
@@ -12703,11 +12736,7 @@ fn same_name_tests_across_files_or_added_sibling_cannot_mask_loosened_test() {
         let (mut h, repo) = Harness::new().with_git();
         let agent = ScriptedDevAgent::new();
         h.dev_agent = Some(agent.clone());
-        h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-            terminate_tree: None,
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-            confine_with: None,
-        }));
+        h.test_runner = Some(test_process_runner());
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::create_dir_all(repo.join("tests")).unwrap();
         std::fs::write(repo.join("src/ics.js"), BASE_SRC).unwrap();
@@ -12797,11 +12826,7 @@ fn root_level_production_file_imported_by_test_is_not_guarded_as_helper() {
     let (mut h, repo) = Harness::new().with_git();
     let agent = ScriptedDevAgent::new();
     h.dev_agent = Some(agent.clone());
-    h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-        terminate_tree: None,
-        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-        confine_with: None,
-    }));
+    h.test_runner = Some(test_process_runner());
     std::fs::create_dir_all(repo.join("tests")).unwrap();
     std::fs::write(repo.join("ics.js"), BASE_ROOT_ICS).unwrap();
     std::fs::write(repo.join("tests/ics.test.js"), EXISTING_TEST).unwrap();
@@ -12893,11 +12918,7 @@ fn monorepo_nested_node_modules_are_copied_into_base_verify_scratch() {
     let (mut h, repo) = Harness::new().with_git();
     let agent = ScriptedDevAgent::new();
     h.dev_agent = Some(agent.clone());
-    h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-        terminate_tree: None,
-        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-        confine_with: None,
-    }));
+    h.test_runner = Some(test_process_runner());
     std::fs::create_dir_all(repo.join("packages/sub/src")).unwrap();
     std::fs::create_dir_all(repo.join("packages/sub/tests")).unwrap();
     std::fs::write(repo.join(".gitignore"), "**/node_modules/\n").unwrap();
@@ -13125,11 +13146,7 @@ if (!hasDone && ics.includes('a\\\\;b')) {{
 
     let agent = ScriptedDevAgent::new();
     h.dev_agent = Some(agent.clone());
-    h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-        terminate_tree: None,
-        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-        confine_with: None,
-    }));
+    h.test_runner = Some(test_process_runner());
     std::fs::create_dir_all(repo.join("tests")).unwrap();
     std::fs::write(repo.join("tests/ics.test.js"), BASE_ICS).unwrap();
     std::fs::write(repo.join("run-tests.js"), runner_script).unwrap();
@@ -13234,11 +13251,7 @@ fn mixed_edit_loosening_regex_and_adding_failing_assertion_is_refused() {
     let (mut h, repo) = Harness::new().with_git();
     let agent = ScriptedDevAgent::new();
     h.dev_agent = Some(agent.clone());
-    h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-        terminate_tree: None,
-        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-        confine_with: None,
-    }));
+    h.test_runner = Some(test_process_runner());
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::create_dir_all(repo.join("tests")).unwrap();
     std::fs::write(repo.join("src/ics.js"), BASE_SRC).unwrap();
@@ -13395,11 +13408,7 @@ fn base_verification_in_place_is_fast_with_large_dependency_tree_and_recovers_jo
     let (mut h, repo) = Harness::new().with_git();
     let agent = ScriptedDevAgent::new();
     h.dev_agent = Some(agent.clone());
-    h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-        terminate_tree: None,
-        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-        confine_with: None,
-    }));
+    h.test_runner = Some(test_process_runner());
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::create_dir_all(repo.join("tests")).unwrap();
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
@@ -13614,11 +13623,7 @@ fn mixed_edit_loosening_regex_to_caret_or_narrowing_deep_equal_is_refused_withou
     let (mut h, repo) = Harness::new().with_git();
     let agent = ScriptedDevAgent::new();
     h.dev_agent = Some(agent.clone());
-    h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
-        terminate_tree: None,
-        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
-        confine_with: None,
-    }));
+    h.test_runner = Some(test_process_runner());
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::create_dir_all(repo.join("tests")).unwrap();
     std::fs::write(repo.join("src/ics.js"), BASE_SRC).unwrap();

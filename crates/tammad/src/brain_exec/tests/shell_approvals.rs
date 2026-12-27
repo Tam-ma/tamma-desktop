@@ -501,6 +501,13 @@ async fn verify_at_75(change: impl Fn(&Path)) -> (CallOutcome, bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_verify_gate_runs_an_unchanged_confirmed_check_at_dial_75_without_asking() {
     let (outcome, gated) = verify_at_75(|_| {}).await;
+    if cfg!(windows) {
+        assert!(
+            gated,
+            "an unconfined check on Windows must ask the person on the computer"
+        );
+        return;
+    }
     assert!(!gated, "the verify gate asked the person");
     assert!(
         outcome.note.as_deref() != Some("governance.denied"),
@@ -601,6 +608,13 @@ async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_
         .first()
         .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
         .unwrap_or_default();
+    if cfg!(windows) {
+        assert!(
+            gated,
+            "an unconfined check on Windows must ask the person on the computer"
+        );
+        return;
+    }
     assert!(!gated, "the verify gate asked the person");
     assert!(
         outcome.note.as_deref() != Some("verify_gate.nothing_ran"),

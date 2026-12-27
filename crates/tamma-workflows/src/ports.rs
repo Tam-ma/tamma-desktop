@@ -2234,6 +2234,12 @@ pub trait CommandRunner: Send + Sync + Debug {
         let _ = cancelled;
         self.run(cwd, argv, timeout)
     }
+
+    /// Whether this runner confines commands inside an OS sandbox (`false` on Windows
+    /// `ProcessRunner` until Windows check sandboxing lands).
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
@@ -2468,6 +2474,20 @@ impl CommandRunner for ProcessRunner {
             );
         }
         self.run_cancellable(cwd, argv, timeout, cancelled)
+    }
+
+    fn is_confined(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.confine_with
+                .as_ref()
+                .and_then(|hub| hub.confining_sandbox())
+                .is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 }
 
@@ -2882,6 +2902,10 @@ impl CommandRunner for ScriptedRunner {
             full_output: None,
             report: None,
         }
+    }
+
+    fn is_confined(&self) -> bool {
+        true
     }
 }
 
