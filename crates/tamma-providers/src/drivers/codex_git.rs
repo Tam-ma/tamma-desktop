@@ -77,12 +77,28 @@ pub(super) fn write(
     homes: &[PathBuf],
 ) -> Result<(PathBuf, PathBuf), ProviderError> {
     let home = homes.first().map(PathBuf::as_path);
-    let env: Vec<(String, String)> = ctx
+    let mut env: Vec<(String, String)> = ctx
         .env
         .vars()
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    // `run_probe_command` clears the child environment before spawning `git config --global`.
+    // When `own_files` found a `.gitconfig` under `homes` but `ctx.env` omitted `HOME`, supply
+    // the resolved home to the read-only probe so Git does not fail with `fatal: $HOME not set`.
+    if let Some(h) = home {
+        let has_home = env.iter().any(|(k, v)| {
+            (k == "HOME" || (cfg!(windows) && k.eq_ignore_ascii_case("USERPROFILE")))
+                && !v.is_empty()
+        });
+        if !has_home {
+            let home_val = h.to_string_lossy().into_owned();
+            env.push(("HOME".into(), home_val.clone()));
+            if cfg!(windows) {
+                env.push(("USERPROFILE".into(), home_val));
+            }
+        }
+    }
     // Read system settings too because `GIT_CONFIG_NOSYSTEM=1` is set on the child environment:
     // on Windows, Git's system config carries line-ending, SSL CA, symlink, fscache and LFS
     // settings that local commands still need.
@@ -388,5 +404,109 @@ mod tests {
         assert!(written.contains("[credential]\n\thelper =\n"), "{written}");
         assert!(!written.contains("sysglobal"), "{written}");
         assert!(!written.contains("sysurl"), "{written}");
+    }
+
+    #[test]
+    fn write_reads_global_gitconfig_even_when_ctx_env_omits_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[user]\n\tname = Ada Lovelace\n\temail = ada@example.invalid\n",
+        )
+        .unwrap();
+
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    account_home: crate::registry::AccountHome::System,
+                    instance_id: "codex".into(),
+                    driver: "codex".into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        // Deliberately omit HOME / USERPROFILE from `ctx.env` while `homes` contains `home`.
+        let env = crate::launch_env::LaunchEnv::build(
+            &inst,
+            &profile,
+            &[("PATH".into(), path_env)],
+            None,
+        );
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: Some(ws),
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        };
+        let (_dir, written_file) = write(&ctx, std::slice::from_ref(&home)).unwrap();
+        let written = std::fs::read_to_string(&written_file).unwrap();
+        assert!(written.contains("Ada Lovelace"), "{written}");
+        assert!(written.contains("ada@example.invalid"), "{written}");
+    }
+
+    #[test]
+    fn write_refuses_when_global_gitconfig_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        // Malformed .gitconfig causes `git config --global --includes -z --list` to exit non-zero.
+        std::fs::write(home.join(".gitconfig"), "[user\n\tname = broken\n").unwrap();
+
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    account_home: crate::registry::AccountHome::System,
+                    instance_id: "codex".into(),
+                    driver: "codex".into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let env = crate::launch_env::LaunchEnv::build(
+            &inst,
+            &profile,
+            &[("PATH".into(), path_env)],
+            None,
+        );
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: Some(ws),
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        };
+        let err = write(&ctx, std::slice::from_ref(&home)).unwrap_err();
+        assert!(
+            err.message
+                .contains("Tamma did not start Codex: it can't read your Git settings"),
+            "unexpected error: {err:?}"
+        );
     }
 }

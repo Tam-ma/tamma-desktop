@@ -115,7 +115,10 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
         let env = LaunchEnv::build(
             &instance,
             &profile,
-            &[("OPENAI_API_KEY".into(), "ambient-fixture".into())],
+            &[
+                ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+                ("OPENAI_API_KEY".into(), "ambient-fixture".into()),
+            ],
             Some("bound-fixture"),
         );
         for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
