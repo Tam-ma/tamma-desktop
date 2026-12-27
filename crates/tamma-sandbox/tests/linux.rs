@@ -1253,3 +1253,73 @@ fn write_roots_are_refused_rather_than_dropped() {
     };
     assert_eq!(err, Unavailable::PolicyNotExpressible);
 }
+
+#[test]
+fn read_only_run_root_blocks_project_writes_with_and_without_git() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else {
+        return;
+    };
+    std::fs::write(fx.run.join("keep.txt"), "original\n").unwrap();
+    let ro_policy = || {
+        Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: fx.run.clone(),
+                scratch: fx.scratch.clone(),
+                home: fx.home.clone(),
+                state_root: fx.state.clone(),
+            },
+        )
+        .read_only_run_root()
+        .build()
+        .unwrap()
+    };
+
+    for has_git in [true, false] {
+        if !has_git && fx.run.join(".git").exists() {
+            std::fs::remove_dir_all(fx.run.join(".git")).unwrap();
+        }
+        let policy = ro_policy();
+        let mut cmd = sb
+            .command(
+                &policy,
+                Path::new("/bin/sh"),
+                [
+                    "-c",
+                    &format!(
+                        "cat keep.txt; \
+                         echo bad > created.txt 2>/dev/null && echo WROTE_RUN; \
+                         echo bad >> keep.txt 2>/dev/null && echo APPENDED_RUN; \
+                         echo ok > {}/ok.txt && echo SCRATCH_OK",
+                        fx.scratch.display()
+                    ),
+                ],
+            )
+            .expect("read-only command");
+        cmd.current_dir(&fx.run).stderr(Stdio::piped());
+        let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "has_git={has_git} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = stdout(&out);
+        assert!(text.contains("original"), "has_git={has_git} text={text}");
+        assert!(text.contains("SCRATCH_OK"), "has_git={has_git} text={text}");
+        assert!(!text.contains("WROTE_RUN"), "has_git={has_git} text={text}");
+        assert!(
+            !text.contains("APPENDED_RUN"),
+            "has_git={has_git} text={text}"
+        );
+        assert!(!fx.run.join("created.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(fx.run.join("keep.txt")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.scratch.join("ok.txt")).unwrap(),
+            "ok\n"
+        );
+    }
+}
