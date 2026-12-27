@@ -172,11 +172,8 @@ fn for_checks_blocks_fsmonitor_textconv_and_embedded_bare_repo() {
         .args(["status", "--porcelain"])
         .run()
         .unwrap();
-    guarded
-        .cmd(&repo)
-        .args(["diff", "--no-ext-diff", "--no-textconv", "--stat"])
-        .run()
-        .unwrap();
+    // Run diff WITHOUT --no-textconv to prove `filters_off` alone disables `diff.evil.textconv`.
+    guarded.cmd(&repo).args(["diff", "--stat"]).run().unwrap();
 
     assert!(
         !markers.join("fsm").exists(),
@@ -185,5 +182,20 @@ fn for_checks_blocks_fsmonitor_textconv_and_embedded_bare_repo() {
     assert!(
         !markers.join("tc").exists(),
         "for_checks must not run diff.*.textconv"
+    );
+
+    // Embedded bare repository inside the project must be refused by `safe.bareRepository=explicit`.
+    let bare = repo.join("embedded.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    plain(&bare, &["init", "--bare", "-q"]);
+    let bare_out = guarded
+        .cmd(&bare)
+        .args(["status"])
+        .run_allow_fail()
+        .unwrap();
+    assert_ne!(
+        bare_out.code,
+        Some(0),
+        "safe.bareRepository=explicit must reject running git inside an embedded bare repo"
     );
 }

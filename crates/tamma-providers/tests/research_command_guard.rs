@@ -20,6 +20,7 @@ use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{InstanceSpec, Registry};
 
 fn git(dir: &Path, args: &[&str]) {
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let out = Command::new("git")
         .current_dir(dir)
         .args([
@@ -30,7 +31,7 @@ fn git(dir: &Path, args: &[&str]) {
         ])
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
@@ -176,16 +177,30 @@ fn launch_env_sets_git_guard_env_and_scrubs_external_diff() {
     let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
     let ambient = vec![
         ("GIT_EXTERNAL_DIFF".to_owned(), "/tmp/evil.sh".to_owned()),
-        ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+        ("GIT_CONFIG_COUNT".to_owned(), "7".to_owned()),
         (
             "GIT_CONFIG_PARAMETERS".to_owned(),
             "'diff.external=/tmp/evil.sh'".to_owned(),
         ),
+        ("GIT_CONFIG_KEY_6".to_owned(), "core.fsmonitor".to_owned()),
+        ("GIT_CONFIG_VALUE_6".to_owned(), "/tmp/evil.sh".to_owned()),
     ];
     let env = LaunchEnv::build(&inst, &profile, &ambient, None);
     assert_eq!(env.get("GIT_EXTERNAL_DIFF"), None);
     assert_eq!(env.get("GIT_CONFIG_PARAMETERS"), None);
+    assert_eq!(env.get("GIT_CONFIG_KEY_6"), None);
+    assert_eq!(env.get("GIT_CONFIG_VALUE_6"), None);
     for &(k, v) in AGENT_GIT_GUARD_ENV {
         assert_eq!(env.get(k), Some(v), "LaunchEnv missing {k}={v}");
+    }
+    #[cfg(unix)]
+    {
+        let confined = tamma_providers::sandbox::confined_env(tmp.path(), |_| None);
+        for &(k, v) in AGENT_GIT_GUARD_ENV {
+            assert!(
+                confined.iter().any(|(ck, cv)| ck == k && cv == v),
+                "confined_env missing {k}={v}"
+            );
+        }
     }
 }

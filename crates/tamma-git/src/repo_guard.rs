@@ -1235,8 +1235,17 @@ mod tests {
         // The person's global and system settings may name drivers too (`filter.lfs`): each
         // driver returned has all four settings emptied, in order, and ours are among them.
         let args = filters_off(&git, dir.path()).unwrap();
+        let filter_args: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("--config-env=filter."))
+            .collect();
+        let diff_args: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("--config-env=diff."))
+            .collect();
+        assert_eq!(filter_args.len() + diff_args.len(), args.len(), "{args:?}");
         let mut drivers = Vec::new();
-        for group in args.chunks(4) {
+        for group in filter_args.chunks(4) {
             let first = group[0]
                 .strip_prefix("--config-env=filter.")
                 .and_then(|r| r.strip_suffix(&format!(".clean={EMPTY_ENV}")))
@@ -1244,11 +1253,35 @@ mod tests {
             let want: Vec<String> = ["clean", "smudge", "process", "required"]
                 .map(|s| format!("--config-env=filter.{first}.{s}={EMPTY_ENV}"))
                 .into();
-            assert_eq!(group, want);
+            let got: Vec<&str> = group.iter().map(|s| s.as_str()).collect();
+            let want_refs: Vec<&str> = want.iter().map(|s| s.as_str()).collect();
+            assert_eq!(got, want_refs);
             drivers.push(first);
         }
         assert!(drivers.contains(&"a=b"), "{args:?}");
         assert!(drivers.contains(&"hide"), "{args:?}");
+        // Verify diff.<driver>.{command,textconv} are emptied while diff.external is NOT emitted.
+        git.cmd(dir.path())
+            .args(["config", "diff.external", "/bin/echo"])
+            .run()
+            .unwrap();
+        git.cmd(dir.path())
+            .args(["config", "diff.custom.textconv", "/bin/echo"])
+            .run()
+            .unwrap();
+        let args2 = filters_off(&git, dir.path()).unwrap();
+        assert!(
+            args2.contains(&format!("--config-env=diff.custom.command={EMPTY_ENV}")),
+            "{args2:?}"
+        );
+        assert!(
+            args2.contains(&format!("--config-env=diff.custom.textconv={EMPTY_ENV}")),
+            "{args2:?}"
+        );
+        assert!(
+            !args2.iter().any(|a| a.contains("diff.external")),
+            "diff.external must not be emptied via --config-env: {args2:?}"
+        );
     }
 
     /// A filter driver whose name is not UTF-8 can't be switched off by name: refused.

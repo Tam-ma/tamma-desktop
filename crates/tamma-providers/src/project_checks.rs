@@ -572,7 +572,12 @@ fn safe_git_command(
 ) -> Option<tamma_core::process::Cmd> {
     let mut env: Vec<(String, String)> = raw_env
         .iter()
-        .filter(|(k, _)| !SCRUBBED_GIT_ENV.iter().any(|s| k.eq_ignore_ascii_case(s)))
+        .filter(|(k, _)| {
+            let up = k.to_ascii_uppercase();
+            !SCRUBBED_GIT_ENV.iter().any(|s| s.eq_ignore_ascii_case(k))
+                && !up.starts_with("GIT_CONFIG_KEY_")
+                && !up.starts_with("GIT_CONFIG_VALUE_")
+        })
         .cloned()
         .collect();
     env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));

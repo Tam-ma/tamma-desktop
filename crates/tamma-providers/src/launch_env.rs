@@ -125,6 +125,7 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "GIT_EXTERNAL_DIFF",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_NO_LAZY_FETCH",
     // Set by the launcher: no pager for an agent's commands.
     "GIT_PAGER",
     "PAGER",
@@ -181,6 +182,8 @@ const FORBIDDEN_PREFIXES: &[&str] = &[
     "VERTEX_",
     "BEDROCK_",
     "TAMMA_",
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
 ];
 
 /// Substrings marking credential-shaped variables.
@@ -233,7 +236,15 @@ pub fn is_reserved_name(key: &str) -> bool {
     let k = upper(key);
     ISOLATION_VARS.contains(&k.as_str())
         || FORBIDDEN_EXACT.contains(&k.as_str())
-        || ["LD_", "DYLD_", "TAMMA_"].iter().any(|p| k.starts_with(p))
+        || [
+            "LD_",
+            "DYLD_",
+            "TAMMA_",
+            "GIT_CONFIG_KEY_",
+            "GIT_CONFIG_VALUE_",
+        ]
+        .iter()
+        .any(|p| k.starts_with(p))
 }
 
 /// Whether a name looks like it holds a credential (`API_KEY`, `TOKEN`, `SECRET`, ...).
