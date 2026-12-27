@@ -48,6 +48,10 @@ const ELSEWHERE_LIMIT: usize = 100_000;
 const LETTERS: usize = 24;
 /// Maximum number of names combined into a single macOS `{a,b,...}` brace pattern.
 const BRACE_GROUP_MAX: usize = 40;
+/// Maximum byte length of a single emitted macOS `{a,b,...}` brace pattern.
+/// macOS `sandbox-exec` rejects string literals over 1024 bytes (`exit 65: Error reading string`);
+/// keeping the raw glob pattern <= 280 bytes leaves ample headroom after regex escaping (`.` -> `\.`).
+const BRACE_PATTERN_MAX_BYTES: usize = 280;
 /// macOS pattern suffix closing both `.env*` files and `.env*` directories with their contents.
 const MACOS_ENV_END: &str = "/**/.[eE][nN][vV]*{,/**}";
 /// macOS pattern suffix closing a matched path and everything underneath it.
@@ -496,14 +500,40 @@ impl Denied {
                 // Joining an empty name leaves the separator out on some systems.
                 let base = base.trim_end_matches(['/', '\\']).to_owned();
                 let gap = if start.is_empty() { "/" } else { "" };
-                for end in ends {
-                    self.entries.insert(format!("{base}{gap}[!{not}]*{end}"));
+                let macos_glob = ends
+                    .iter()
+                    .any(|e| matches!(*e, MACOS_TREE_END | MACOS_ENV_END));
+                if macos_glob {
+                    // Codex's macOS Seatbelt glob compiler does not support negated classes
+                    // (`[!...]` / `[^...]`), matches paths case-insensitively, and rejects
+                    // character classes with more than ~15 atoms. Emit compact positive ASCII
+                    // complement classes (<= 12 atoms each, excluding both cases of every kept
+                    // letter) and leave any remaining entries for `emit_left`.
+                    let (classes, included) = positive_complement_classes(&letters);
+                    if !classes.is_empty() {
+                        for class_str in &classes {
+                            for end in ends {
+                                self.entries
+                                    .insert(format!("{base}{gap}[{class_str}]*{end}"));
+                            }
+                        }
+                        left.retain(|p| {
+                            !name(p).is_some_and(|n| {
+                                n.starts_with(start)
+                                    && n.get(at).is_some_and(|c| included.contains(c))
+                            })
+                        });
+                    }
+                } else {
+                    for end in ends {
+                        self.entries.insert(format!("{base}{gap}[!{not}]*{end}"));
+                    }
+                    left.retain(|p| {
+                        !name(p).is_some_and(|n| {
+                            n.starts_with(start) && n.get(at).is_some_and(|c| !not.contains(*c))
+                        })
+                    });
                 }
-                left.retain(|p| {
-                    !name(p).is_some_and(|n| {
-                        n.starts_with(start) && n.get(at).is_some_and(|c| !not.contains(*c))
-                    })
-                });
             }
             starts = next;
         }
@@ -537,15 +567,44 @@ impl Denied {
             if safe.len() >= 2 {
                 if let Some(dir_base) = dir_base {
                     safe.sort();
-                    for chunk in safe.chunks(BRACE_GROUP_MAX) {
+                    // Overhead of "{dir_base}/{{{names}}}{end}".
+                    let fixed = dir_base.len() + 3 + end.len();
+                    let mut chunk: Vec<(String, &PathBuf)> = Vec::new();
+                    let mut chunk_bytes = fixed;
+                    fn flush<'a>(
+                        dir_base: &str,
+                        end: &str,
+                        chunk: &mut Vec<(String, &'a PathBuf)>,
+                        entries: &mut BTreeSet<String>,
+                        rest: &mut Vec<&'a PathBuf>,
+                    ) {
                         if chunk.len() == 1 {
                             rest.push(chunk[0].1);
-                        } else {
+                        } else if chunk.len() >= 2 {
                             let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
-                            self.entries
-                                .insert(format!("{dir_base}/{{{}}}{end}", names.join(",")));
+                            entries.insert(format!("{dir_base}/{{{}}}{end}", names.join(",")));
+                        }
+                        chunk.clear();
+                    }
+                    for (name, p) in safe {
+                        let sep = usize::from(!chunk.is_empty());
+                        let next_bytes = chunk_bytes + sep + name.len();
+                        if !chunk.is_empty()
+                            && (chunk.len() >= BRACE_GROUP_MAX
+                                || next_bytes > BRACE_PATTERN_MAX_BYTES)
+                        {
+                            flush(&dir_base, end, &mut chunk, &mut self.entries, &mut rest);
+                            chunk_bytes = fixed;
+                        }
+                        if fixed + name.len() > BRACE_PATTERN_MAX_BYTES {
+                            rest.push(p);
+                        } else {
+                            let sep = usize::from(!chunk.is_empty());
+                            chunk_bytes += sep + name.len();
+                            chunk.push((name, p));
                         }
                     }
+                    flush(&dir_base, end, &mut chunk, &mut self.entries, &mut rest);
                 }
             } else {
                 rest.extend(safe.into_iter().map(|(_, p)| p));
@@ -899,15 +958,7 @@ impl Denied {
             for (_, orig) in &items {
                 self.entries.remove(orig);
             }
-            for chunk in items.chunks(BRACE_GROUP_MAX) {
-                if chunk.len() == 1 {
-                    self.entries.insert(chunk[0].1.clone());
-                } else {
-                    let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
-                    self.entries
-                        .insert(format!("{parent}/{{{}}}{MACOS_TREE_END}", names.join(",")));
-                }
-            }
+            push_brace_chunks(&parent, MACOS_TREE_END, items, &mut self.entries);
         }
 
         if self.entries.len() <= LONGEST {
@@ -942,15 +993,7 @@ impl Denied {
             for (_, orig) in &rels {
                 self.entries.remove(orig);
             }
-            for chunk in rels.chunks(BRACE_GROUP_MAX) {
-                if chunk.len() == 1 {
-                    self.entries.insert(chunk[0].1.clone());
-                } else {
-                    let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
-                    self.entries
-                        .insert(format!("{h_base}/{{{}}}{MACOS_TREE_END}", names.join(",")));
-                }
-            }
+            push_brace_chunks(h_base, MACOS_TREE_END, rels, &mut self.entries);
         }
 
         if self.entries.len() <= LONGEST {
@@ -989,15 +1032,7 @@ impl Denied {
             for (_, orig) in &items {
                 self.entries.remove(orig);
             }
-            for chunk in items.chunks(BRACE_GROUP_MAX) {
-                if chunk.len() == 1 {
-                    self.entries.insert(chunk[0].1.clone());
-                } else {
-                    let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
-                    self.entries
-                        .insert(format!("{parent}/{{{}}}{MACOS_ENV_END}", names.join(",")));
-                }
-            }
+            push_brace_chunks(&parent, MACOS_ENV_END, items, &mut self.entries);
         }
     }
 
@@ -1409,6 +1444,121 @@ fn is_brace_safe(text: &str) -> bool {
     !text.contains(['*', '?', '[', ']', '{', '}', ',', '\\'])
 }
 
+/// Builds a positive glob character class (no `!` or `^` negation) covering printable ASCII
+/// filename characters not in `excluded` (case-insensitively on ASCII letters), plus the exact set
+/// of characters covered by that class. Any sibling whose character at this position is outside the
+/// returned set stays in `left` for explicit emission.
+/// Emits brace-grouped entries `{prefix}/{{{names}}}{suffix}` bounded by both
+/// [`BRACE_GROUP_MAX`] and [`BRACE_PATTERN_MAX_BYTES`] so every compiled macOS Seatbelt regex
+/// stays safely within `sandbox-exec`'s string literal limit. Singleton or oversized items are
+/// emitted verbatim via their original entry string.
+fn push_brace_chunks(
+    prefix: &str,
+    suffix: &str,
+    items: Vec<(String, String)>,
+    entries: &mut BTreeSet<String>,
+) {
+    let fixed = prefix.len() + 3 + suffix.len();
+    let mut chunk: Vec<(String, String)> = Vec::new();
+    let mut chunk_bytes = fixed;
+    let flush = |chunk: &mut Vec<(String, String)>, entries: &mut BTreeSet<String>| {
+        if chunk.len() == 1 {
+            entries.insert(chunk[0].1.clone());
+        } else if chunk.len() >= 2 {
+            let names: Vec<&str> = chunk.iter().map(|(n, _)| n.as_str()).collect();
+            entries.insert(format!("{prefix}/{{{}}}{suffix}", names.join(",")));
+        }
+        chunk.clear();
+    };
+    for (name, orig) in items {
+        let sep = usize::from(!chunk.is_empty());
+        let next_bytes = chunk_bytes + sep + name.len();
+        if !chunk.is_empty()
+            && (chunk.len() >= BRACE_GROUP_MAX || next_bytes > BRACE_PATTERN_MAX_BYTES)
+        {
+            flush(&mut chunk, entries);
+            chunk_bytes = fixed;
+        }
+        if fixed + name.len() > BRACE_PATTERN_MAX_BYTES {
+            entries.insert(orig);
+        } else {
+            let sep = usize::from(!chunk.is_empty());
+            chunk_bytes += sep + name.len();
+            chunk.push((name, orig));
+        }
+    }
+    flush(&mut chunk, entries);
+}
+
+/// Maximum number of atoms (single characters or `a-z` ranges) placed inside one macOS
+/// Seatbelt `[...]` character class; the kernel regex compiler rejects classes at 16+ atoms
+/// (`sandbox_apply: Invalid argument`).
+const SEATBELT_CLASS_MAX_ATOMS: usize = 12;
+
+/// Builds compact positive character classes (each `<= SEATBELT_CLASS_MAX_ATOMS` atoms) covering
+/// common ASCII filename characters (`0-9`, `A-Z`, `a-z`, `.`, `_`) except `excluded` and both
+/// ASCII cases of every excluded letter (since macOS Seatbelt matches case-insensitively).
+/// Hyphen `-` is intentionally omitted so it can never be misparsed as a range inside `[...]`;
+/// any entry starting with `-` or another punctuation character is left for `emit_left` so
+/// nothing is ever loosened.
+fn positive_complement_classes(excluded: &BTreeSet<char>) -> (Vec<String>, BTreeSet<char>) {
+    let mut blocked = BTreeSet::new();
+    for &c in excluded {
+        blocked.insert(c);
+        if c.is_ascii_alphabetic() {
+            blocked.insert(c.to_ascii_lowercase());
+            blocked.insert(c.to_ascii_uppercase());
+        }
+    }
+    let mut included = BTreeSet::new();
+    let mut chars = Vec::new();
+    for c in (b'0'..=b'9')
+        .chain(b'A'..=b'Z')
+        .chain(b'a'..=b'z')
+        .chain(*b"._")
+        .map(char::from)
+    {
+        if blocked.contains(&c) {
+            continue;
+        }
+        included.insert(c);
+        chars.push(c);
+    }
+
+    // Compact contiguous runs within 0-9, A-Z, a-z into range atoms (e.g. `0-9`, `A-K`, `M-Z`).
+    let mut atoms: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = chars[i];
+        let mut end_idx = i;
+        let same_band = |a: char, b: char| {
+            (a.is_ascii_digit() && b.is_ascii_digit())
+                || (a.is_ascii_uppercase() && b.is_ascii_uppercase())
+                || (a.is_ascii_lowercase() && b.is_ascii_lowercase())
+        };
+        while end_idx + 1 < chars.len()
+            && same_band(start, chars[end_idx + 1])
+            && (chars[end_idx + 1] as u8) == (chars[end_idx] as u8) + 1
+        {
+            end_idx += 1;
+        }
+        if end_idx >= i + 2 {
+            atoms.push(format!("{start}-{}", chars[end_idx]));
+        } else {
+            for &c in &chars[i..=end_idx] {
+                atoms.push(c.to_string());
+            }
+        }
+        i = end_idx + 1;
+    }
+
+    let classes: Vec<String> = atoms
+        .chunks(SEATBELT_CLASS_MAX_ATOMS)
+        .map(|chunk| chunk.concat())
+        .collect();
+    (classes, included)
+}
+
 /// Whether `entry` contains any glob or brace pattern character.
 fn is_pattern_entry(entry: &str) -> bool {
     entry.contains(['*', '?', '[', '{', '}'])
@@ -1654,7 +1804,23 @@ mod tests {
                     let set: String = chars.by_ref().take_while(|c| *c != ']').collect();
                     match set.strip_prefix('!') {
                         Some(not) => out.push_str(&format!("[^/\\\\{}]", regex::escape(not))),
-                        None => out.push_str(&format!("[{}]", regex::escape(&set))),
+                        None => {
+                            out.push('[');
+                            let chars_v: Vec<char> = set.chars().collect();
+                            let mut idx = 0;
+                            while idx < chars_v.len() {
+                                if idx + 2 < chars_v.len() && chars_v[idx + 1] == '-' {
+                                    out.push_str(&regex::escape(&chars_v[idx].to_string()));
+                                    out.push('-');
+                                    out.push_str(&regex::escape(&chars_v[idx + 2].to_string()));
+                                    idx += 3;
+                                } else {
+                                    out.push_str(&regex::escape(&chars_v[idx].to_string()));
+                                    idx += 1;
+                                }
+                            }
+                            out.push(']');
+                        }
                     }
                 }
                 '{' => {
@@ -2972,6 +3138,224 @@ mod tests {
                     e.message
                 );
             }
+        }
+    }
+
+    #[test]
+    fn positive_complement_class_excludes_both_cases_and_never_negates() {
+        let excluded: BTreeSet<char> = ['b', 'c', 'l', '-'].into_iter().collect();
+        let (classes, included) = positive_complement_classes(&excluded);
+        assert!(!classes.is_empty());
+        for class_str in &classes {
+            assert!(!class_str.is_empty());
+            assert!(!class_str.starts_with('!'));
+            assert!(!class_str.starts_with('^'));
+        }
+        for ch in ['b', 'B', 'c', 'C', 'l', 'L', '-'] {
+            assert!(!included.contains(&ch), "{ch} must be excluded");
+        }
+        for ch in ['a', 'A', 's', 'S', '0', '9', '_'] {
+            assert!(included.contains(&ch), "{ch} must be included");
+        }
+    }
+
+    #[test]
+    fn macos_brace_groups_stay_within_seatbelt_string_budget_and_cover_all_files() {
+        let mut names = vec!["code/app/src/main.rs".to_owned()];
+        for i in 0..60 {
+            names.push(format!(".claude.json.tmp.{i:05}.a1b2c3d4e5f6"));
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let h = Home::new(&refs);
+        let d = Denied::build(
+            &Places {
+                homes: std::slice::from_ref(&h.root),
+                state: Some(&h.at(".tamma")),
+                codex: Some(&h.at(".codex")),
+                cwd: Some(&h.at("code/app")),
+                closed: &[],
+                write_roots: &[],
+                read_roots: &[],
+            },
+            &|_| None,
+        )
+        .unwrap();
+        for entry in &d.entries {
+            if entry.contains('{') && entry.contains(',') {
+                assert!(
+                    entry.len() <= BRACE_PATTERN_MAX_BYTES,
+                    "brace pattern exceeds budget ({} > {}): {entry}",
+                    entry.len(),
+                    BRACE_PATTERN_MAX_BYTES
+                );
+            }
+            #[cfg(target_os = "macos")]
+            assert!(
+                !entry.contains("[!") && !entry.contains("[^"),
+                "macOS pattern must not use negated class: {entry}"
+            );
+        }
+        for i in 0..60 {
+            let fname = format!(".claude.json.tmp.{i:05}.a1b2c3d4e5f6");
+            assert!(
+                d.entries.iter().any(|e| e.contains(&fname))
+                    || d.entries
+                        .iter()
+                        .any(|e| e.contains(".[") && e.contains('c')),
+                "missing coverage for {fname}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_generated_profile_loads_in_real_sandbox_exec() {
+        let mut names = vec![
+            "code/app/src/main.rs".to_owned(),
+            ".local/bin/codex".to_owned(),
+        ];
+        for i in 0..60 {
+            names.push(format!(".claude.json.tmp.{i:05}.a1b2c3d4e5f6"));
+        }
+        for p in [".aws/credentials", ".ssh/id_ed25519", ".secret/token"] {
+            names.push(p.to_owned());
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let h = Home::new(&refs);
+        let d = Denied::build(
+            &Places {
+                homes: std::slice::from_ref(&h.root),
+                state: Some(&h.at(".tamma")),
+                codex: Some(&h.at(".codex")),
+                cwd: Some(&h.at("code/app")),
+                closed: &[],
+                write_roots: &[],
+                read_roots: &[],
+            },
+            &|_| None,
+        )
+        .unwrap();
+
+        fn glob_to_seatbelt_regex(pat: &str) -> String {
+            let mut out = String::from("^");
+            let chars: Vec<char> = pat.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                match chars[i] {
+                    '*' if i + 1 < chars.len() && chars[i + 1] == '*' => {
+                        out.push_str(".*");
+                        i += 2;
+                    }
+                    '*' => {
+                        out.push_str("[^/]*");
+                        i += 1;
+                    }
+                    '{' => {
+                        if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
+                            let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                            let alts: Vec<String> = inner
+                                .split(',')
+                                .map(|part| {
+                                    if part == "/**" {
+                                        "/.*".to_owned()
+                                    } else {
+                                        part.replace('.', "\\.").replace('*', "[^/]*")
+                                    }
+                                })
+                                .collect();
+                            out.push('(');
+                            out.push_str(&alts.join("|"));
+                            out.push(')');
+                            i += rel_end + 2;
+                        } else {
+                            out.push_str("\\{");
+                            i += 1;
+                        }
+                    }
+                    '[' => {
+                        if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ']') {
+                            let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                            out.push('[');
+                            out.push_str(&inner);
+                            out.push(']');
+                            i += rel_end + 2;
+                        } else {
+                            out.push_str("\\[");
+                            i += 1;
+                        }
+                    }
+                    '.' | '+' | '?' | '(' | ')' | '^' | '$' | '|' | '\\' => {
+                        out.push('\\');
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                    c => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            out.push('$');
+            out
+        }
+
+        let mut profile = String::from("(version 1)\n(allow default)\n");
+        for entry in &d.entries {
+            if entry.contains(['*', '?', '[', '{']) {
+                let re = glob_to_seatbelt_regex(entry);
+                assert!(
+                    re.len() < 1000,
+                    "compiled Seatbelt regex too long ({} bytes): {entry}",
+                    re.len()
+                );
+                profile.push_str(&format!("(deny file-read* (regex #\"{re}\"))\n"));
+            } else {
+                profile.push_str(&format!("(deny file-read* (subpath \"{entry}\"))\n"));
+            }
+        }
+        let status = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/usr/bin/true"])
+            .output()
+            .expect("sandbox-exec must run on macOS");
+        assert!(
+            status.status.success(),
+            "sandbox-exec rejected generated profile (code={:?}): {}",
+            status.status.code(),
+            String::from_utf8_lossy(&status.stderr)
+        );
+        // Verify open paths remain readable and closed paths are actually denied by Seatbelt.
+        for open_rel in ["code/app/src/main.rs", ".local/bin/codex"] {
+            let p = h.at(open_rel);
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/bin/cat"])
+                .arg(&p)
+                .output()
+                .expect("sandbox-exec cat open path");
+            assert!(
+                out.status.success(),
+                "expected open path {open_rel} to be readable under Seatbelt, stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        for closed_rel in [
+            ".aws/credentials",
+            ".ssh/id_ed25519",
+            ".secret/token",
+            ".claude.json.tmp.00000.a1b2c3d4e5f6",
+            ".claude.json.tmp.00059.a1b2c3d4e5f6",
+        ] {
+            let p = h.at(closed_rel);
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/bin/cat"])
+                .arg(&p)
+                .output()
+                .expect("sandbox-exec cat closed path");
+            assert!(
+                !out.status.success(),
+                "expected closed path {closed_rel} ({}) to be denied under Seatbelt; entries={:?}",
+                p.display(),
+                d.entries
+            );
         }
     }
 }
