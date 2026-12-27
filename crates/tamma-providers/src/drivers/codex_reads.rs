@@ -1166,7 +1166,13 @@ fn per_run_tmp_dir(ctx: &DriverContext, state: Option<&Path>) -> Result<PathBuf,
         .map(|b| format!("{b:02x}"))
         .collect();
     let dir = ctx.profile_root.join("codex-tmp").join(tag);
-    std::fs::create_dir_all(&dir).map_err(|_| {
+    let created = std::fs::create_dir_all(&dir);
+    tamma_core::act_own::record(tamma_core::act_own::OwnAct::state_written(
+        &dir,
+        0,
+        created.is_ok(),
+    ));
+    created.map_err(|_| {
         refuse(
             "Tamma did not start Codex: could not create a private temporary folder for this turn."
                 .into(),
@@ -1184,31 +1190,35 @@ fn per_run_tmp_dir(ctx: &DriverContext, state: Option<&Path>) -> Result<PathBuf,
 /// shared temp folders). Re-read on every turn so newly mounted drives are closed too.
 fn host_closed_roots(homes: &[PathBuf], tmp_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut push = |p: PathBuf| {
+    let push = |out: &mut Vec<PathBuf>, p: PathBuf| {
         if !out.contains(&p) {
             out.push(p);
         }
     };
+    let push_temp_root = |out: &mut Vec<PathBuf>, p: PathBuf| {
+        let canon = real(&p).unwrap_or_else(|| p.clone());
+        let tmp_inside = tmp_dir
+            .is_some_and(|t| t == p || t.starts_with(&p) || t == canon || t.starts_with(&canon));
+        if !tmp_inside {
+            push(out, p);
+        }
+    };
     #[cfg(target_os = "macos")]
     {
-        for p in [
-            "/Users",
-            "/Volumes",
-            "/Network",
-            "/tmp",
-            "/private/tmp",
-            "/var/tmp",
-            "/private/var/tmp",
-        ] {
-            push(PathBuf::from(p));
+        for p in ["/Users", "/Volumes", "/Network"] {
+            push(&mut out, PathBuf::from(p));
+        }
+        for p in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+            push_temp_root(&mut out, PathBuf::from(p));
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        for p in [
-            "/home", "/root", "/mnt", "/media", "/srv", "/tmp", "/var/tmp",
-        ] {
-            push(PathBuf::from(p));
+        for p in ["/home", "/root", "/mnt", "/media", "/srv"] {
+            push(&mut out, PathBuf::from(p));
+        }
+        for p in ["/tmp", "/var/tmp"] {
+            push_temp_root(&mut out, PathBuf::from(p));
         }
     }
     #[cfg(windows)]
@@ -1217,7 +1227,7 @@ fn host_closed_roots(homes: &[PathBuf], tmp_dir: Option<&Path>) -> Vec<PathBuf> 
             .ok()
             .filter(|s| s.len() >= 2)
             .unwrap_or_else(|| "C:".to_owned());
-        push(PathBuf::from(format!(r"{sys_drive}\Users")));
+        push(&mut out, PathBuf::from(format!(r"{sys_drive}\Users")));
         let sys_letter = sys_drive.bytes().next().map(|b| b.to_ascii_uppercase());
         for letter in b'A'..=b'Z' {
             if Some(letter) == sys_letter {
@@ -1225,16 +1235,15 @@ fn host_closed_roots(homes: &[PathBuf], tmp_dir: Option<&Path>) -> Vec<PathBuf> 
             }
             let drive = PathBuf::from(format!(r"{}:\", letter as char));
             if drive.exists() {
-                push(drive);
+                push(&mut out, drive);
             }
         }
     }
     // Close the host's shared temporary folder unless our per-run temp folder lives inside it
     // (as in unit tests whose profile_root is under tempfile::tempdir()).
     let sys_tmp = real(&std::env::temp_dir()).unwrap_or_else(std::env::temp_dir);
-    let tmp_inside_sys = tmp_dir.is_some_and(|t| t == sys_tmp || t.starts_with(&sys_tmp));
-    if sys_tmp.is_absolute() && !tmp_inside_sys {
-        push(sys_tmp);
+    if sys_tmp.is_absolute() {
+        push_temp_root(&mut out, sys_tmp);
     }
     let _ = homes;
     out
