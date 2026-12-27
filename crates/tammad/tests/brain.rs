@@ -1417,6 +1417,30 @@ async fn cloud_cancel_stops_active_child_provider_turn() {
         if !child.requests().is_empty() {
             break None;
         }
+        #[cfg(windows)]
+        {
+            let inbox = poll(&mut c, "task.inbox", json!({})).await;
+            if let Some(tasks) = inbox["tasks"].as_array() {
+                for t in tasks {
+                    if t["state"] == "pending" && t["subject"]["computer_only"] == true {
+                        let tid = t["task_id"].as_str().unwrap();
+                        let rev = t["revision"].as_i64().unwrap_or(0);
+                        let _ = c
+                            .call(
+                                "task.respond",
+                                json!({
+                                    "task_id": tid,
+                                    "expected_revision": rev,
+                                    "command_id": format!("win-check-{tid}"),
+                                    "response": "accept",
+                                    "wait": false,
+                                }),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
         let s = poll(&mut c, "workflow.status", q.clone()).await;
         // `waiting` and `escalated` are live: a run can wait for a limit, a backoff or a
         // sub-task and go on. Only an end means the child will never start.
