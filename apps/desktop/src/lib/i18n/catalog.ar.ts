@@ -2116,7 +2116,7 @@ export const ar: Record<MessageKey, string> = {
   "tutorial.s8.close": "Close without saving",
   "tutorial.s8.closed": "You closed it without saving. Nothing changed.",
   "tutorial.s9.title": "What Tamma can't see",
-  "tutorial.s9.sandbox": "Some agents (such as OpenCode, Pi, Cursor, and Gemini CLI) can't ask Tamma before they act, and Tamma does not sandbox them yet. Tamma won't use them for read-only requirements or pre-merge checks. Use Claude Code or Codex when you want Tamma to gate every command.",
+  "tutorial.s9.sandbox": "بعض أدوات البرمجة (مثل OpenCode وPi وCursor وGemini CLI) لا تستطيع استئذان Tamma قبل التنفيذ، ولا يعزلها Tamma في صندوق حماية بعد. في المحادثات تعمل وفق قواعدها الخاصة وبصلاحياتك على الملفات والشبكة وتسجيلات الدخول، ولا يستطيع Tamma إيقاف أوامرها. لن يستخدمها Tamma لفحوصات المتطلبات للقراءة فقط أو فحوصات ما قبل الدمج. استخدم Claude Code أو Codex عندما تريد من Tamma أن يستأذنك قبل الأوامر.",
   "tutorial.s9.more": "A command can do more than its name shows.",
   "tutorial.s9.review": "Review what gets pushed and merged.",
   "tutorial.s10.title": "Spending",
