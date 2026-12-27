@@ -79,6 +79,7 @@ pub fn start_request(
             crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
             crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
             crate::protocol::CAPABILITY_SETTLE_CHOICES.to_owned(),
+            crate::protocol::CAPABILITY_PRIVATE_RUN_SCRATCH.to_owned(),
         ]),
         follow_up_of: None,
         client_facts: None,

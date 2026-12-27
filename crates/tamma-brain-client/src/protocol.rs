@@ -555,6 +555,10 @@ pub const CAPABILITY_STAGE_PROMPTS: &str = "stage_prompts";
 /// `round_cap_reached` in `desktop-coding` and `desktop-debug` on the card, on the first try,
 /// sent with `answered_by: user`, regardless of choice order or count.
 pub const CAPABILITY_SETTLE_CHOICES: &str = "settle_choices";
+/// The client never falls back to the project folder or a shared temp directory when a run's
+/// private scratch folder cannot be created: step-result file materialization fails clearly
+/// instead and preserves the AI's reply in the run when possible.
+pub const CAPABILITY_PRIVATE_RUN_SCRATCH: &str = "private_run_scratch";
 /// Failure reason code reported when a stage prompt template is invalid or cannot be rendered.
 pub const PROMPT_TEMPLATE_INVALID: &str = "prompt.template_invalid";
 /// Maximum parts allowed in `StagePrompt.parts` (Engine 13 contract).
@@ -566,11 +570,11 @@ pub const MAX_STAGE_PROMPT_TOTAL_BYTES: usize = 131_072;
 /// Comma-separated client capabilities advertised in [`CLIENT_CAPABILITIES_HEADER`] on every
 /// start and catalog request.
 pub const HEADER_CLIENT_CAPABILITIES: &str =
-    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts,settle_choices";
+    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts,settle_choices,private_run_scratch";
 
 /// The capabilities a v2 start body declares: `file_issue`, `optional_max_turns`,
-/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, `stage_prompts`, and
-/// `settle_choices` on v2 runs only
+/// `reads_stages`, `for_each`, `calls_and_fill`, `seats`, `stage_prompts`, `settle_choices`,
+/// and `private_run_scratch` on v2 runs only
 /// (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
 /// accept it; every start also advertises [`HEADER_CLIENT_CAPABILITIES`] via
 /// [`CLIENT_CAPABILITIES_HEADER`]).
@@ -585,6 +589,7 @@ pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
             CAPABILITY_SEATS.to_owned(),
             CAPABILITY_STAGE_PROMPTS.to_owned(),
             CAPABILITY_SETTLE_CHOICES.to_owned(),
+            CAPABILITY_PRIVATE_RUN_SCRATCH.to_owned(),
         ]
     })
 }
@@ -3549,9 +3554,10 @@ mod tests {
 
     #[test]
     fn a_v2_start_declares_file_issue_and_a_v1_start_does_not() {
+        let caps = capabilities_for(Some(PROTOCOL_VERSION_V2)).expect("v2 capabilities");
         assert_eq!(
-            capabilities_for(Some(PROTOCOL_VERSION_V2)),
-            Some(vec![
+            caps,
+            vec![
                 "file_issue".to_owned(),
                 CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
                 CAPABILITY_READS_STAGES.to_owned(),
@@ -3560,8 +3566,16 @@ mod tests {
                 CAPABILITY_SEATS.to_owned(),
                 CAPABILITY_STAGE_PROMPTS.to_owned(),
                 CAPABILITY_SETTLE_CHOICES.to_owned(),
-            ])
+                CAPABILITY_PRIVATE_RUN_SCRATCH.to_owned(),
+            ]
         );
+        // Stay within the Brain gateway limits (`MAX_CAPABILITIES = 64`, name <= 32 chars).
+        assert!(caps.len() <= 64, "too many capabilities: {}", caps.len());
+        assert!(caps.iter().all(|c| !c.is_empty() && c.len() <= 32));
+        let header_caps: Vec<&str> = HEADER_CLIENT_CAPABILITIES.split(',').collect();
+        assert!(header_caps.len() <= 64);
+        assert!(header_caps.iter().all(|c| !c.is_empty() && c.len() <= 32));
+        assert!(header_caps.contains(&CAPABILITY_PRIVATE_RUN_SCRATCH));
         assert_eq!(capabilities_for(Some("v1")), None);
         assert_eq!(capabilities_for(None), None);
         let req = crate::devruns::start_request(
@@ -3583,7 +3597,8 @@ mod tests {
                 "file_issue",
                 "optional_max_turns",
                 "reads_stages",
-                "settle_choices"
+                "settle_choices",
+                "private_run_scratch"
             ])
         );
         assert!(v.get("follow_up_of").is_none());

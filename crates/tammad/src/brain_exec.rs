@@ -1181,31 +1181,68 @@ Return a JSON object with:
                     // reporting `Succeeded`. Skip saving incomplete reviews with no verdict.
                     let mut output_unsaved = false;
                     let mut plan_unsaved = false;
+                    let mut scratch_failure_note: Option<String> = None;
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
                         let raw_text = String::from_utf8_lossy(&output);
-                        let scratch_for_step = w
-                            .run_scratch_dir(&wf.workflow_id)
-                            .unwrap_or_else(|| cwd.clone());
-                        let text_to_keep = match self.maybe_materialize_step_result(
-                            &raw_text,
-                            !permissions.write && !matrix_mutates_tree,
-                            &scratch_for_step,
-                            Some(&cwd),
-                            &d.stage_id,
-                            d.step_seq,
-                        ) {
-                            Ok(Some(normalized)) => normalized,
-                            Ok(None) => raw_text.into_owned(),
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    stage = %d.stage_id,
-                                    "step result files or serialization failed validation"
-                                );
-                                output_unsaved = true;
-                                String::new()
+                        let text_to_keep = if is_step_result_envelope(&raw_text) {
+                            match w.try_run_scratch_dir(&wf.workflow_id) {
+                                Ok(scratch_for_step) => match self.maybe_materialize_step_result(
+                                    &raw_text,
+                                    !permissions.write && !matrix_mutates_tree,
+                                    &scratch_for_step,
+                                    Some(&cwd),
+                                    &d.stage_id,
+                                    d.step_seq,
+                                ) {
+                                    Ok(Some(normalized)) => normalized,
+                                    Ok(None) => raw_text.into_owned(),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            stage = %d.stage_id,
+                                            "step result files or serialization failed validation"
+                                        );
+                                        output_unsaved = true;
+                                        String::new()
+                                    }
+                                },
+                                Err(io_err) => {
+                                    let reason = describe_scratch_error(&io_err);
+                                    tracing::warn!(
+                                        error = %io_err,
+                                        reason,
+                                        stage = %d.stage_id,
+                                        "could not create private scratch folder for step result; refusing to fall back to project folder"
+                                    );
+                                    // Preserve the AI's raw reply in the run if possible so it is
+                                    // never lost silently, without touching the project folder or
+                                    // any shared temp directory.
+                                    let kept = verdict != Some(None)
+                                        && w.keep_cloud_output(
+                                            wf,
+                                            ctx.run_id,
+                                            role.as_str(),
+                                            &d.stage_id,
+                                            d.step_seq,
+                                            &raw_text,
+                                        )
+                                        .is_ok();
+                                    scratch_failure_note = Some(if kept {
+                                        format!(
+                                            "Tamma could not create its private folder for this run ({reason}). The project folder was not modified, and the AI's reply was kept in the run."
+                                        )
+                                    } else {
+                                        format!(
+                                            "Tamma could not create its private folder for this run ({reason}). The AI's reply could not be saved and this step will need to be run again."
+                                        )
+                                    });
+                                    output_unsaved = true;
+                                    String::new()
+                                }
                             }
+                        } else {
+                            raw_text.into_owned()
                         };
                         if !output_unsaved && verdict != Some(None) {
                             // Kept on this computer for later steps (the server gets a hash).
@@ -1362,6 +1399,7 @@ Return a JSON object with:
                         review_approved,
                         status,
                         note,
+                        local_detail: scratch_failure_note,
                         artifacts: vec![Artifact {
                             kind: if role == Role::Planner && d.stage_id == "clarify" {
                                 DocumentKind::Summary
@@ -3297,15 +3335,7 @@ impl DaemonExecutor {
         stage_id: &str,
         attempt: u32,
     ) -> Result<Option<String>, tamma_workflows::step_result::StepResultError> {
-        let Ok(obj_val) = tamma_workflows::step_result::extract_json_object(raw_text) else {
-            return Ok(None);
-        };
-        let is_envelope = obj_val
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s, "done" | "needs_revision" | "blocked" | "failed"))
-            && obj_val.get("summary").and_then(Value::as_str).is_some();
-        if !is_envelope {
+        if !is_step_result_envelope(raw_text) {
             return Ok(None);
         }
         let ctx = tamma_workflows::step_result::MaterializeContext {
@@ -3319,6 +3349,41 @@ impl DaemonExecutor {
         let serialized = res.serialize_preserving_full(scratch_dir, stage_id, attempt)?;
         Ok(Some(serialized))
     }
+}
+
+fn is_step_result_envelope(raw_text: &str) -> bool {
+    let Ok(obj_val) = tamma_workflows::step_result::extract_json_object(raw_text) else {
+        return false;
+    };
+    obj_val
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s, "done" | "needs_revision" | "blocked" | "failed"))
+        && obj_val.get("summary").and_then(Value::as_str).is_some()
+}
+
+fn describe_scratch_error(err: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::StorageFull => "disk full",
+        ErrorKind::PermissionDenied => "no permission",
+        ErrorKind::ReadOnlyFilesystem => "read-only filesystem",
+        ErrorKind::NotFound => "folder missing",
+        _ => {
+            #[cfg(unix)]
+            if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+                return "disk full";
+            }
+            #[cfg(windows)]
+            if matches!(err.raw_os_error(), Some(39 | 112)) {
+                return "disk full";
+            }
+            "could not be created"
+        }
+    }
+}
+
+impl DaemonExecutor {
     /// Runs one seat of an Engine 10 multi-seat review panel with strict cross-provider author
     /// exclusion. Never sets `delivery.approved = true` or overwrites the stage output until
     /// [`Self::finish_seat_review_inner`] evaluates the whole panel's pass rule.
@@ -9514,6 +9579,152 @@ mod tests {
             Some("git_action.unsupported"),
             "unknown git_action key must report git_action.unsupported, never requires_approval"
         );
+    }
+
+    #[test]
+    fn private_run_scratch_error_messages_name_reason() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            describe_scratch_error(&Error::new(ErrorKind::StorageFull, "full")),
+            "disk full"
+        );
+        assert_eq!(
+            describe_scratch_error(&Error::new(ErrorKind::PermissionDenied, "denied")),
+            "no permission"
+        );
+        assert_eq!(
+            describe_scratch_error(&Error::new(ErrorKind::NotFound, "missing")),
+            "folder missing"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            describe_scratch_error(&Error::from_raw_os_error(libc::ENOSPC)),
+            "disk full"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn private_run_scratch_missing_or_unwritable_fails_step_keeps_reply_and_leaves_project_untouched(
+    ) {
+        use tamma_brain_client::mock::CatalogStage;
+        use tamma_brain_client::protocol::{ModelTier, StepDirective};
+
+        let w = triage_run::world().await;
+        let flow = "private-scratch-flow";
+        let stage = StepDirective {
+            step_id: "step-research".into(),
+            step_seq: 0,
+            stage_id: "research".into(),
+            pack_version: "test@1.0.0".into(),
+            workflow_version: "1".into(),
+            role: Role::Planner,
+            recommended_tier: ModelTier::Balanced,
+            compiled_brief: "Read the repo".into(),
+            acceptance_checks: Vec::new(),
+            exact_calls: vec![ExactCall::ProviderTurn {
+                role: Role::Planner,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns: Some(2),
+                skill: None,
+                timeout_ms: None,
+            }],
+            max_retries: 0,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: "wm-scratch".into(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
+            reads_stages: Vec::new(),
+            output: None,
+            hash: None,
+            for_each: None,
+            brief_fill: None,
+            after_calls: None,
+            seats: Vec::new(),
+            pass: None,
+            count_targets: None,
+            prompt: None,
+        };
+        w.mock
+            .set_catalog_flow(flow, vec![CatalogStage::Step(Box::new(stage))]);
+
+        let inline_reply = json!({
+            "status": "done",
+            "summary": "Read-only research brief",
+            "files": [
+                { "path": "brief.md", "content": "MUST NEVER LAND IN PROJECT FOLDER" }
+            ]
+        })
+        .to_string();
+        let expected_reply = inline_reply.clone();
+        w.account
+            .next_turn_from(move |_| triage_run::reply(inline_reply));
+
+        // Block `<workflows_dir>/runs` with a regular file so creating the per-run private
+        // folder genuinely fails with an OS error on every platform (macOS, Linux, Windows).
+        let workflows_dir = w.workflows_db.parent().expect("workflows dir");
+        let runs_path = workflows_dir.join("runs");
+        if runs_path.exists() {
+            let _ = std::fs::remove_dir_all(&runs_path);
+        }
+        std::fs::write(&runs_path, b"blocker").expect("block runs dir");
+
+        let params: tamma_brain_client::RunStartParams = serde_json::from_value(json!({
+            "workflow_id": flow,
+            "issue": { "title": "Private scratch test" },
+            "wait": true,
+        }))
+        .unwrap();
+        let exec = w.executor("acme/ledger#21");
+        let out = w
+            .svc
+            .run_from_chat(params, exec)
+            .await
+            .expect("run completes");
+        assert_ne!(
+            out["status"], "completed",
+            "step must fail when private scratch folder cannot be created: {out}"
+        );
+        assert_eq!(
+            w.account.counters().turns,
+            1,
+            "AI turn must have actually executed"
+        );
+        assert!(
+            !w.checkout.join("steps").exists(),
+            "project folder must never receive materialized step files"
+        );
+        assert!(
+            !w.worktree.join("steps").exists(),
+            "worktree must never receive materialized step files via cwd fallback"
+        );
+        let receipts = w.mock.receipts();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert_eq!(receipts[0]["status"], "failed", "{receipts:?}");
+        assert_eq!(receipts[0]["notes"], "step.failed", "{receipts:?}");
+        // The AI's raw reply was preserved in the run's local outputs (`cloud.steps` receipt).
+        let conn = rusqlite::Connection::open(&w.workflows_db).expect("open workflows db");
+        let kept_json: String = conn
+            .query_row(
+                "SELECT response FROM receipts WHERE scope LIKE '%cloud.steps' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("AI reply must be preserved in receipts(cloud.steps)");
+        assert!(
+            kept_json.contains("Read-only research brief")
+                && kept_json.contains("MUST NEVER LAND IN PROJECT FOLDER"),
+            "preserved reply missing expected content: {kept_json}"
+        );
+        let _ = expected_reply;
     }
 
     mod check_results;
