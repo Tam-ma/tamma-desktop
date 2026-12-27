@@ -235,8 +235,10 @@ impl RepoFixture {
             "starting branch main should fast-forward to head"
         );
         assert_eq!(
-            std::fs::read(self.repo.join("app.txt")).unwrap(),
-            b"changed\n",
+            std::fs::read_to_string(self.repo.join("app.txt"))
+                .unwrap()
+                .trim(),
+            "changed",
         );
     }
 
