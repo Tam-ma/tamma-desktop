@@ -81,6 +81,14 @@ impl Backend for Seatbelt {
         true
     }
 
+    fn outbound_internet(&self) -> bool {
+        true
+    }
+
+    fn outbound_internet_blocks_loopback(&self) -> bool {
+        true
+    }
+
     fn check_available(&self) -> Result<(), Unavailable> {
         match std::fs::metadata(&self.tool) {
             Ok(m) if m.is_file() => Ok(()),
@@ -269,7 +277,22 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         p.push_str(")\n");
     }
 
-    // 7. Network: nothing but TCP to loopback on the allowed ports.
+    // 7. Network: nothing but TCP to loopback on the allowed ports, or outbound internet for
+    // `Purpose::DependencyInstall` (with localhost and all non-DNS Unix sockets still blocked).
+    if policy.network().outbound_internet {
+        if policy.purpose() != crate::policy::Purpose::DependencyInstall
+            || policy.network().local_server
+            || !policy.network().allowed_ports().is_empty()
+        {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        p.push_str("(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n");
+        p.push_str(
+            "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))\n",
+        );
+        p.push_str("(allow network-outbound (remote ip))\n");
+        p.push_str("(deny network-outbound (remote ip \"localhost:*\"))\n");
+    }
     let ports = policy.network().allowed_ports();
     if ports.contains(&0) {
         return Err(Unavailable::PolicyNotExpressible);

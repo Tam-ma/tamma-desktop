@@ -21,6 +21,8 @@ use crate::tasks::{create_task, get_bookmark, open_bookmark, Gate, NewTask};
 
 /// Durable bookmark gate name for worktree dependency install approvals.
 pub const GATE: &str = "deps_install";
+/// Durable bookmark gate name when a locked dependency install fails and offers a computer-only unconfined retry.
+pub const GATE_UNCONFINED: &str = "deps_install_unconfined";
 
 /// Whether a workflow step executes the project's tests/tools or only reads/plans/edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +149,7 @@ pub(crate) fn check_human_answer(
     let Some(bm) = get_bookmark(conn, bookmark_id)? else {
         return Ok(());
     };
-    if bm.gate != GATE {
+    if bm.gate != GATE && bm.gate != GATE_UNCONFINED {
         return Ok(());
     }
     if crate::requirements::driver::is_agent_principal(principal) {
@@ -217,9 +219,13 @@ impl Workflows {
             }
             DepsOutcome::Skipped => return Ok(DepsGate::Declined),
             DepsOutcome::Failed => {
-                return Ok(DepsGate::Failed(
-                    "Worktree dependency install failed.".into(),
-                ));
+                // If a locked install failed and we are awaiting/resuming a computer-only
+                // unconfined fallback decision, handle it below; otherwise fail closed.
+                if deps.pending_reason.as_deref() != Some("awaiting_unconfined_approval") {
+                    return Ok(DepsGate::Failed(
+                        "Worktree dependency install failed.".into(),
+                    ));
+                }
             }
             DepsOutcome::Pending => {}
         }
@@ -262,6 +268,36 @@ impl Workflows {
                 ));
             };
 
+            let sandbox_available = ws.deps_install_sandbox_available();
+            let resuming_unconfined_fallback = deps.outcome == DepsOutcome::Failed
+                && deps.pending_reason.as_deref() == Some("awaiting_unconfined_approval");
+
+            if resuming_unconfined_fallback {
+                return self.gate_unconfined_deps_install(
+                    wf,
+                    ws,
+                    worktree_id,
+                    &deps,
+                    &action_id,
+                    level,
+                    &plan_digest,
+                    true,
+                );
+            }
+
+            if !sandbox_available {
+                return self.gate_unconfined_deps_install(
+                    wf,
+                    ws,
+                    worktree_id,
+                    &deps,
+                    &action_id,
+                    level,
+                    &plan_digest,
+                    false,
+                );
+            }
+
             let resolved = self.decide_action(&action_id)?;
             match resolved.decision {
                 Decision::Automated => {
@@ -270,6 +306,19 @@ impl Workflows {
                         .map_err(git_err)?
                     {
                         DepsInstallRun::Completed(done) => {
+                            if done.outcome == DepsOutcome::Failed {
+                                let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
+                                return self.gate_unconfined_deps_install(
+                                    wf,
+                                    ws,
+                                    worktree_id,
+                                    &done,
+                                    &action_id,
+                                    level,
+                                    &plan_digest,
+                                    true,
+                                );
+                            }
                             return Ok(gate_after_install(done.outcome));
                         }
                         DepsInstallRun::PlanChanged(updated) => {
@@ -313,7 +362,15 @@ impl Workflows {
                     let decision = resp["decision"].as_str().unwrap_or("reject").to_owned();
                     return Ok((Some(decision), bm.bookmark_id, String::new()));
                 }
-                let (title, summary, reason) = install_card_copy(&deps);
+                let (title, mut summary, reason) = install_card_copy(&deps);
+                if ws.deps_install_sandbox_available() {
+                    let net_note = if ws.deps_install_blocks_loopback() {
+                        " Runs in a sandbox: writes stay in this copy and its scratch folder; personal files, tokens, Docker, and localhost are blocked (LAN is not blocked)."
+                    } else {
+                        " Runs in a sandbox: writes stay in this copy and its scratch folder; personal files, tokens, and Docker are blocked (localhost and LAN are not blocked)."
+                    };
+                    summary.push_str(net_note);
+                }
                 let task = create_task(
                     tx,
                     &bm.bookmark_id,
@@ -349,6 +406,19 @@ impl Workflows {
                         .map_err(git_err)?
                     {
                         DepsInstallRun::Completed(done) => {
+                            if done.outcome == DepsOutcome::Failed {
+                                let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
+                                return self.gate_unconfined_deps_install(
+                                    wf,
+                                    ws,
+                                    worktree_id,
+                                    &done,
+                                    &action_id,
+                                    level,
+                                    &plan_digest,
+                                    true,
+                                );
+                            }
                             return Ok(gate_after_install(done.outcome));
                         }
                         DepsInstallRun::PlanChanged(updated) => {
@@ -375,6 +445,142 @@ impl Workflows {
         Ok(DepsGate::Failed(
             "Worktree dependency inputs kept changing during approval; aborting install.".into(),
         ))
+    }
+
+    /// Non-blocking computer-only approval gate for running one dependency install without the
+    /// sandbox lock (either because no install sandbox is available on this host, or because a
+    /// locked install failed and may need a private registry token or personal setting).
+    ///
+    /// Sets `subject["computer_only"] = true` and `always_escalate = true`, so `tasks.rs` rejects
+    /// paired phones (`APPROVAL.COMPUTER_ONLY`), Lawh (`APPROVAL.COMPUTER_ONLY`), and Orchestrator
+    /// / agent principals (`COMPLETION.OVERRIDE.PERSON_ONLY`).
+    #[allow(clippy::too_many_arguments)]
+    fn gate_unconfined_deps_install(
+        &self,
+        wf: &WorkflowRow,
+        ws: &tamma_git::Workspace,
+        worktree_id: &str,
+        deps: &DepsRecord,
+        action_id: &str,
+        level: u8,
+        plan_digest: &str,
+        failed_locked: bool,
+    ) -> Result<DepsGate> {
+        let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.DEPS.FAILED", e);
+        let gate_name = if failed_locked { GATE_UNCONFINED } else { GATE };
+        let subject_rev: String = plan_digest.chars().take(32).collect();
+        let now = self.now();
+        let cmd_text = if deps.planned_argv.is_empty() {
+            deps.ecosystem.as_str().to_owned()
+        } else {
+            deps.planned_argv.join(" ")
+        };
+        let folder = ws
+            .get(worktree_id)
+            .map(|r| r.worktree_path.display().to_string())
+            .unwrap_or_else(|_| worktree_id.to_owned());
+        let (base_title, base_summary, base_reason) = install_card_copy(deps);
+        let (title, summary, local_summary, reason) = if failed_locked {
+            (
+                "Allow this dependency install without the sandbox lock?".to_owned(),
+                "The locked dependency install failed (for example, it may need a private registry token or personal setting). Approve on the computer to run this one install without the sandbox lock; install scripts will be able to read your files and tokens.".to_owned(),
+                format!(
+                    "The locked dependency install failed (for example, it may need a private registry token or personal setting). Allow this one install to run without the sandbox lock on this computer? Install scripts will be able to read your files and tokens.\nCommand: {cmd_text}\nFolder: {folder}"
+                ),
+                "Locked dependency install failed; computer-only approval required to retry without the sandbox lock.".to_owned(),
+            )
+        } else {
+            (
+                base_title,
+                format!(
+                    "{base_summary} Dependency installs are not locked to the project copy on this computer; approve on the computer to run this one install without the sandbox lock (install scripts will be able to read your files and tokens)."
+                ),
+                format!(
+                    "{base_summary} Dependency installs are not locked to the project copy on this computer; install scripts will be able to read your files and tokens.\nCommand: {cmd_text}\nFolder: {folder}"
+                ),
+                format!(
+                    "{base_reason} Computer-only approval required because the install sandbox is unavailable."
+                ),
+            )
+        };
+        let gate_state = self.tx(|tx| {
+            let gate = Gate {
+                workflow_id: &wf.workflow_id,
+                generation: wf.generation,
+                gate: gate_name,
+                subject_id: worktree_id,
+                subject_revision: &subject_rev,
+                attempt: 1,
+            };
+            let request = json!({
+                "kind": gate_name,
+                "ecosystem": deps.ecosystem,
+                "action_id": action_id,
+                "action_level": level,
+                "plan_digest": plan_digest,
+                "script_packages": deps.script_packages,
+                "project_config_escalation": deps.project_config_escalation,
+                "computer_only": true,
+                "unconfined_fallback": failed_locked,
+            });
+            let (bm, _) = open_bookmark(tx, &gate, &request, "deps-install/v2", &now)?;
+            if let Some(resp) = &bm.response {
+                let decision = resp["decision"].as_str().unwrap_or("reject").to_owned();
+                return Ok((Some(decision), bm.bookmark_id, String::new()));
+            }
+            let task = create_task(
+                tx,
+                &bm.bookmark_id,
+                &NewTask {
+                    kind: "action",
+                    workflow_id: wf.workflow_id.clone(),
+                    issue_id: wf.issue_id.clone(),
+                    project_id: wf.project_id.clone(),
+                    title,
+                    summary,
+                    subject: json!({
+                        "kind": gate_name,
+                        "ecosystem": deps.ecosystem,
+                        "action_id": action_id,
+                        "action_level": level,
+                        "plan_digest": plan_digest,
+                        "script_packages": deps.script_packages,
+                        "project_config_escalation": deps.project_config_escalation,
+                        "computer_only": true,
+                        "unconfined_fallback": failed_locked,
+                        crate::tasks::LOCAL_SUMMARY: local_summary,
+                    }),
+                    action_key: action_id.to_owned(),
+                    reason,
+                    always_escalate: true,
+                },
+                &now,
+            )?;
+            Ok((None, bm.bookmark_id, task.task_id))
+        })?;
+
+        match gate_state {
+            (Some(decision), _, _) if decision == "accept" => {
+                match ws
+                    .run_deps_install_for_plan_unconfined(worktree_id, Some(plan_digest))
+                    .map_err(git_err)?
+                {
+                    DepsInstallRun::Completed(done) => Ok(gate_after_install(done.outcome)),
+                    DepsInstallRun::PlanChanged(_) => Ok(DepsGate::Failed(
+                        "Worktree dependency inputs changed before unconfined install; aborting."
+                            .into(),
+                    )),
+                }
+            }
+            (Some(_), _, _) => {
+                let _ = ws.mark_deps_skipped(worktree_id);
+                Ok(DepsGate::Declined)
+            }
+            (None, bookmark_id, task_id) => Ok(DepsGate::Wait {
+                task_id,
+                bookmark_id,
+            }),
+        }
     }
 
     /// Fail-closed pre-execution check immediately before running tests, linters, or project
@@ -492,6 +698,27 @@ impl Workflows {
                         "Worktree dependency plan digest is missing; refusing to run install.",
                     ));
                 };
+                if !ws.deps_install_sandbox_available() {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.PENDING",
+                        format!(
+                            "Worktree {} dependency install ({action_id}, level {level}) requires human approval before running tests (install sandbox unavailable; computer-only approval required).",
+                            deps.ecosystem.as_str()
+                        ),
+                    )
+                    .with_data(json!({
+                        "code": "IMPLEMENT.DEPS.PENDING",
+                        "reason": "IMPLEMENT.DEPS.PENDING",
+                        "worktree_id": worktree_id,
+                        "ecosystem": deps.ecosystem,
+                        "action_id": action_id,
+                        "action_level": level,
+                        "script_packages": deps.script_packages,
+                        "project_config_escalation": deps.project_config_escalation,
+                        "computer_only": true,
+                    })));
+                }
                 match self.decide_action(&action_id)?.decision {
                     Decision::Automated => {
                         match ws

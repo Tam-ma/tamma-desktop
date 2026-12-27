@@ -128,6 +128,24 @@ impl Workspace {
         self.deps_hooks_snapshot().sandbox_write_confined
     }
 
+    /// True when a verified OS sandbox is available to confine dependency installs to the
+    /// worktree copy and its per-run scratch/cache folder.
+    pub fn deps_install_sandbox_available(&self) -> bool {
+        self.deps_hooks_snapshot()
+            .install_sandbox
+            .as_ref()
+            .is_some_and(|sb| sb.supports_deps_install())
+    }
+
+    /// True when confined dependency installs also block localhost/loopback on this host
+    /// (macOS Seatbelt: true; Linux bwrap: false).
+    pub fn deps_install_blocks_loopback(&self) -> bool {
+        self.deps_hooks_snapshot()
+            .install_sandbox
+            .as_ref()
+            .is_some_and(|sb| sb.deps_install_blocks_loopback())
+    }
+
     /// Shares a verified, isolated copy (CoW clone or private copy — never symlinks) of
     /// `project_root`'s installed dependencies into an ephemeral checkout (such as a
     /// verification worktree) when the checkout's manifest, lockfile, and runtime inputs
@@ -505,10 +523,24 @@ impl Workspace {
         plan: &DepsInstallPlan,
         policy_allows: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
     ) -> Result<DepsRecord> {
+        self.apply_install_plan_inner(rec, project_root, plan, policy_allows, false)
+    }
+
+    fn apply_install_plan_inner(
+        &self,
+        rec: &WorktreeRecord,
+        project_root: &Path,
+        plan: &DepsInstallPlan,
+        policy_allows: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+        allow_unconfined: bool,
+    ) -> Result<DepsRecord> {
         let mut record = Self::pending_record_from_plan(project_root, plan);
 
         let auto_allowed = policy_allows.is_some_and(|allows| allows(plan.action.action_id()));
-        if !auto_allowed {
+        // Never auto-spawn an unconfined dependency install in the background: when no install
+        // sandbox is available (Windows, old Linux, or failed sandbox startup), leave the plan
+        // pending so the workflow asks the person on the computer first.
+        if !auto_allowed || (!allow_unconfined && !self.deps_install_sandbox_available()) {
             self.set_deps_record(&rec.worktree_id, record.clone())?;
             return Ok(record);
         }
@@ -518,7 +550,7 @@ impl Workspace {
             self.set_deps_record(&rec.worktree_id, record.clone())?;
             return Ok(record);
         };
-        match self.spawn_deps_install(rec, project_root, plan) {
+        match self.spawn_deps_install(rec, project_root, plan, allow_unconfined) {
             Ok(child) => {
                 // Serialize `gen_id` allocation, manifest `install_gen` persistence, and
                 // `running_deps_installs` registration under the `running_deps_installs` lock
@@ -777,10 +809,32 @@ impl Workspace {
     /// `expected_plan_digest` is `None`). If any manifest, lockfile, or package-manager config
     /// changed after approval, refuses to run and returns [`DepsInstallRun::PlanChanged`] with the
     /// newly planned pending record so the caller re-evaluates policy / re-asks the user.
+    /// Executes the planned dependency install confined inside `tamma-sandbox`, verifying against
+    /// `expected_plan_digest`. Fails closed if no install sandbox is available.
     pub fn run_deps_install_for_plan(
         &self,
         worktree_id: &str,
         expected_plan_digest: Option<&str>,
+    ) -> Result<DepsInstallRun> {
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, false)
+    }
+
+    /// Executes the planned dependency install WITHOUT `tamma-sandbox` confinement. Must ONLY be
+    /// called after explicit computer-only human approval (when the install sandbox is unavailable
+    /// or a locked install failed because of a private registry token / personal setting).
+    pub fn run_deps_install_for_plan_unconfined(
+        &self,
+        worktree_id: &str,
+        expected_plan_digest: Option<&str>,
+    ) -> Result<DepsInstallRun> {
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, true)
+    }
+
+    fn run_deps_install_inner(
+        &self,
+        worktree_id: &str,
+        expected_plan_digest: Option<&str>,
+        allow_unconfined: bool,
     ) -> Result<DepsInstallRun> {
         let rec = self.get(worktree_id)?;
         let stored_deps = rec.deps.clone();
@@ -858,7 +912,7 @@ impl Workspace {
             install_gen: None,
         };
 
-        match self.spawn_deps_install(&rec, &project_root, &plan) {
+        match self.spawn_deps_install(&rec, &project_root, &plan, allow_unconfined) {
             Ok(mut child) => {
                 let deadline = Instant::now() + SETUP_TIMEOUT;
                 let ok = loop {
@@ -875,6 +929,9 @@ impl Workspace {
                         }
                     }
                 };
+                // Always kill the process group after exit so any background process spawned by an
+                // install script cannot survive after the install finishes.
+                kill_tree(&mut child);
                 if ok {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
@@ -912,6 +969,19 @@ impl Workspace {
         self.set_deps_record(worktree_id, deps.clone())?;
         self.emit_deps_event(worktree_id);
         self.notify_deps_done();
+        Ok(deps)
+    }
+
+    /// Marks a failed locked dependency install as awaiting computer-only approval to retry
+    /// without the sandbox lock (for private registries or personal settings).
+    pub fn mark_deps_awaiting_unconfined_approval(&self, worktree_id: &str) -> Result<DepsRecord> {
+        let rec = self.get(worktree_id)?;
+        let mut deps = rec.deps.unwrap_or_default();
+        deps.outcome = DepsOutcome::Failed;
+        deps.pending_reason = Some("awaiting_unconfined_approval".into());
+        deps.install_gen = None;
+        self.set_deps_record(worktree_id, deps.clone())?;
+        self.emit_deps_event(worktree_id);
         Ok(deps)
     }
 
@@ -965,6 +1035,7 @@ impl Workspace {
         rec: &WorktreeRecord,
         project_root: &Path,
         plan: &DepsInstallPlan,
+        allow_unconfined: bool,
     ) -> std::io::Result<Child> {
         let (program, args) = plan.argv.split_first().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty install argv")
@@ -990,6 +1061,75 @@ impl Workspace {
             .create(true)
             .append(true)
             .open(&log_path)?;
+
+        if !allow_unconfined {
+            let sb = self
+                .deps_hooks_snapshot()
+                .install_sandbox
+                .filter(|s| s.supports_deps_install())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "dependency install sandbox is unavailable",
+                    )
+                })?;
+            let scratch_path = scratch.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "worktree scratch folder unavailable for sandboxed dependency install",
+                )
+            })?;
+            let mut builder = tamma_sandbox::Policy::builder(
+                tamma_sandbox::Purpose::DependencyInstall,
+                tamma_sandbox::RunPaths {
+                    run_root: rec.worktree_path.clone(),
+                    scratch: scratch_path,
+                    home: sb.home().to_path_buf(),
+                    state_root: sb.state_root().to_path_buf(),
+                },
+            )
+            .outbound_internet(true);
+            if let Some(bin_dir) = resolved.parent() {
+                if bin_dir.is_dir() && bin_dir != sb.home() && bin_dir != Path::new("/") {
+                    builder = builder.read_only(bin_dir.to_path_buf());
+                }
+            }
+            let policy = builder.build().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("dependency install sandbox policy rejected: {e}"),
+                )
+            })?;
+            let mut sc = sb.command(&policy, &resolved, args).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("dependency install sandbox unavailable: {e}"),
+                )
+            })?;
+            sc.current_dir(tamma_core::paths::simplified(&rec.worktree_path))
+                .stdin(Stdio::null())
+                .stderr(Stdio::from(log.try_clone()?));
+            for (k, v) in env {
+                sc.env(k, v);
+            }
+            let verified = sc.spawn().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("dependency install sandbox failed to start: {e}"),
+                )
+            })?;
+            let (child, mut stdout, _receipt) = verified.into_parts();
+            // Drain the probe's stdout pipe into the setup log so the installer never blocks on
+            // a full pipe buffer.
+            let _ = std::thread::Builder::new()
+                .name("tamma-deps-stdout".into())
+                .spawn(move || {
+                    let mut log = log;
+                    let _ = std::io::copy(&mut stdout, &mut log);
+                });
+            return Ok(child);
+        }
+
         let mut cmd = Cmd::new(&resolved);
         cmd.act_as("deps.install");
         cmd.args(args)
@@ -1157,8 +1297,10 @@ fn watch(ws: Weak<Workspace>, id: String, timeout: Duration) {
             step.map(|(outcome, kill)| (outcome, kill, running.remove(&id)))
         };
         match step {
-            Some((outcome, kill, child)) => {
-                if let (true, Some(mut child)) = (kill, child) {
+            Some((outcome, _kill, child)) => {
+                // Always kill the process group after exit so background processes spawned by
+                // install scripts cannot outlive the install.
+                if let Some(mut child) = child {
                     kill_tree(&mut child);
                 }
                 break (ws, outcome);
@@ -1213,8 +1355,10 @@ fn watch_deps_install(
             step.map(|(outcome, kill)| (outcome, kill, running.remove(&id).map(|(_, child)| child)))
         };
         match step {
-            Some((outcome, kill, child)) => {
-                if let (true, Some(mut child)) = (kill, child) {
+            Some((outcome, _kill, child)) => {
+                // Always kill the process group after exit so background processes spawned by
+                // install scripts cannot outlive the install.
+                if let Some(mut child) = child {
                     kill_tree(&mut child);
                 }
                 break (ws, outcome);

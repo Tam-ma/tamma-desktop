@@ -65,7 +65,7 @@ fn expired_watchers_clear_live_children_and_persist_the_failure_for_waiters() {
     .unwrap();
     plan.argv.clear();
     let failure = ws
-        .spawn_deps_install(&rec, &rec.worktree_path, &plan)
+        .spawn_deps_install(&rec, &rec.worktree_path, &plan, false)
         .unwrap_err();
     assert_eq!(failure.kind(), std::io::ErrorKind::InvalidInput);
     assert!(ws.running_deps_installs().is_empty());
@@ -188,7 +188,7 @@ fn failing_to_start_a_watcher_stops_the_job_and_persists_the_failed_status() {
     .unwrap();
     plan.argv = vec!["git".into(), "--version".into()];
     let failed = ws
-        .apply_install_plan(&rec, &req.repo_path, &plan, Some(&|_| true))
+        .apply_install_plan_inner(&rec, &req.repo_path, &plan, Some(&|_| true), true)
         .unwrap();
     assert_eq!(
         (

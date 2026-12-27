@@ -141,6 +141,7 @@ fn pending_install_blocks_only_test_and_run_steps_and_shows_script_count_on_card
         share_backend: Arc::new(LinkOnlyBackend),
         policy_allows: None,
         sandbox_write_confined: false,
+        install_sandbox: None,
     });
 
     let rec = ws
@@ -315,6 +316,7 @@ fn mid_run_lockfile_change_drops_link_without_blocking_non_exec_then_blocks_test
         share_backend: Arc::new(LinkOnlyBackend),
         policy_allows: None,
         sandbox_write_confined: true,
+        install_sandbox: None,
     });
 
     let rec = ws
@@ -428,6 +430,7 @@ fn approval_bound_to_full_plan_and_built_in_levels_and_failed_deps_block_exec() 
         share_backend: Arc::new(LinkOnlyBackend),
         policy_allows: None,
         sandbox_write_confined: false,
+        install_sandbox: None,
     });
 
     let rec = ws
@@ -557,6 +560,7 @@ fn approval_bound_to_full_plan_and_built_in_levels_and_failed_deps_block_exec() 
         share_backend: Arc::new(LinkOnlyBackend),
         policy_allows: None,
         sandbox_write_confined: true,
+        install_sandbox: None,
     });
     std::fs::create_dir_all(repo.join("node_modules")).unwrap();
     std::fs::write(
@@ -580,6 +584,7 @@ fn approval_bound_to_full_plan_and_built_in_levels_and_failed_deps_block_exec() 
         share_backend: Arc::new(LinkOnlyBackend),
         policy_allows: None,
         sandbox_write_confined: false,
+        install_sandbox: None,
     });
     assert!(matches!(
         wf_svc
@@ -639,6 +644,7 @@ fn devrun_propagates_deps_pending_instead_of_swallowing_into_failed_test() {
         share_backend: Arc::new(LinkOnlyBackend),
         policy_allows: None,
         sandbox_write_confined: false,
+        install_sandbox: None,
     });
     let rec = ws
         .create(&CreateRequest {
@@ -779,4 +785,158 @@ fn devrun_propagates_deps_pending_instead_of_swallowing_into_failed_test() {
     assert_eq!(stalled[0]["action_level"].as_u64(), Some(85));
     assert_eq!(stalled[0]["script_packages"].as_u64(), Some(1));
     assert!(!stalled[0].to_string().contains("native-addon"));
+}
+
+#[test]
+fn unconfined_deps_install_requires_computer_only_approval_even_at_dial_100() {
+    let (h, repo) = common::Harness::new().with_git();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/left-pad":{"version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "deps"]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws"))).unwrap(),
+    );
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: Arc::new(MatchingProbe),
+        share_backend: Arc::new(LinkOnlyBackend),
+        policy_allows: None,
+        sandbox_write_confined: false,
+        install_sandbox: None,
+    });
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-unconfined".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    let mut cfg = h.config();
+    cfg.ports.workspace = Some(ws.clone());
+    let wf_svc = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    h.seed_finished_tutorial();
+    wf_svc
+        .governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        .unwrap();
+    let started = wf_svc
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj-1",
+                "title": "Deps check",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Test computer-only fallback for unconfined deps install.",
+                "wait": false
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let wf_row = wf_svc.workflow_row(&wid).unwrap();
+
+    // Even at dial 100, with no install sandbox available, before_step_deps_check must NOT
+    // auto-run: it must return Wait with a computer_only card warning about files and tokens.
+    let gate = wf_svc
+        .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap();
+    let DepsGate::Wait { task_id, .. } = gate else {
+        panic!("expected Wait for unconfined deps install at dial 100, got {gate:?}");
+    };
+
+    let inbox = wf_svc
+        .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+        .unwrap();
+    let task = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"].as_str() == Some(task_id.as_str()))
+        .expect("pending task");
+    let rev = task["revision"].as_i64().unwrap();
+    assert_eq!(task["subject"]["computer_only"], true, "{task}");
+    assert!(
+        task["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("files and tokens"),
+        "card must warn that install scripts can read files and tokens: {task}"
+    );
+
+    // Paired phone, remote Lawh, and Orchestrator are all rejected.
+    let phone_err = wf_svc
+        .task_respond(
+            json!({
+                "task_id": task_id,
+                "expected_revision": rev,
+                "command_id": "cmd-phone",
+                "response": "accept",
+                "wait": false
+            }),
+            "device:phone-1",
+        )
+        .expect_err("phone must not approve unconfined deps install");
+    assert_eq!(phone_err.stable_code(), Some("APPROVAL.COMPUTER_ONLY"));
+
+    let lawh_err = wf_svc
+        .task_respond(
+            json!({
+                "task_id": task_id,
+                "expected_revision": rev,
+                "command_id": "cmd-lawh",
+                "response": "accept",
+                "wait": false
+            }),
+            "tammad.lawh",
+        )
+        .expect_err("Lawh must not approve unconfined deps install");
+    assert_eq!(lawh_err.stable_code(), Some("APPROVAL.COMPUTER_ONLY"));
+
+    let orc_err = wf_svc
+        .task_respond(
+            json!({
+                "task_id": task_id,
+                "expected_revision": rev,
+                "command_id": "cmd-orc",
+                "response": "accept",
+                "wait": false
+            }),
+            "orc:proj-1:1",
+        )
+        .expect_err("Orchestrator must not approve unconfined deps install");
+    assert_eq!(orc_err.stable_code(), Some("DEPS.HUMAN_REQUIRED"));
+
+    // Declining on the computer cleanly declines the install step without deleting the worktree.
+    wf_svc
+        .task_respond(
+            json!({
+                "task_id": task_id,
+                "expected_revision": rev,
+                "command_id": "cmd-reject",
+                "response": "reject",
+                "wait": false
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let after = wf_svc
+        .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap();
+    assert!(matches!(after, DepsGate::Declined), "got {after:?}");
+    assert!(
+        rec.worktree_path.is_dir(),
+        "worktree must stay after decline"
+    );
 }

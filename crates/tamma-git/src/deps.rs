@@ -5480,12 +5480,87 @@ pub fn build_install_env(
     }
 
     if let Some(scratch) = scratch_dir {
-        env.retain(|(k, _)| !matches!(k.as_str(), "TMPDIR" | "TEMP" | "TMP"));
+        let cache_root = scratch.join("deps-cache");
+        let npm_cache = cache_root.join("npm");
+        let pnpm_store = cache_root.join("pnpm");
+        let pnpm_cache = cache_root.join("pnpm-cache");
+        let pnpm_state = cache_root.join("pnpm-state");
+        let yarn_cache = cache_root.join("yarn");
+        let pip_cache = cache_root.join("pip");
+        let uv_cache = cache_root.join("uv");
+        let cargo_home = cache_root.join("cargo");
+        let nuget_pkgs = cache_root.join("nuget");
+        let dotnet_cli_home = cache_root.join("dotnet-cli");
+        let xdg_cache = cache_root.join("xdg");
+        let xdg_data = cache_root.join("xdg-data");
+        let xdg_state = cache_root.join("xdg-state");
+        env.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "TMPDIR"
+                    | "TEMP"
+                    | "TMP"
+                    | "TMPPREFIX"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_STATE_HOME"
+                    | "NPM_CONFIG_CACHE"
+                    | "PNPM_STORE_DIR"
+                    | "npm_config_store_dir"
+                    | "pnpm_config_store_dir"
+                    | "pnpm_config_cache_dir"
+                    | "pnpm_config_state_dir"
+                    | "YARN_CACHE_FOLDER"
+                    | "PIP_CACHE_DIR"
+                    | "UV_CACHE_DIR"
+                    | "CARGO_HOME"
+                    | "NUGET_PACKAGES"
+                    | "DOTNET_CLI_HOME"
+                    | "DOTNET_SKIP_FIRST_TIME_EXPERIENCE"
+                    | "DOTNET_CLI_TELEMETRY_OPTOUT"
+                    | "DOTNET_NOLOGO"
+            )
+        });
         env.push(("TMPDIR".into(), scratch.as_os_str().to_owned()));
+        #[cfg(unix)]
+        env.push(("TMPPREFIX".into(), scratch.join("zsh").into_os_string()));
         #[cfg(windows)]
         {
             env.push(("TEMP".into(), scratch.as_os_str().to_owned()));
             env.push(("TMP".into(), scratch.as_os_str().to_owned()));
+        }
+        env.push(("XDG_CACHE_HOME".into(), xdg_cache.into_os_string()));
+        env.push(("XDG_DATA_HOME".into(), xdg_data.into_os_string()));
+        env.push(("XDG_STATE_HOME".into(), xdg_state.into_os_string()));
+        env.push(("NPM_CONFIG_CACHE".into(), npm_cache.into_os_string()));
+        env.push(("PNPM_STORE_DIR".into(), pnpm_store.as_os_str().to_owned()));
+        env.push((
+            "npm_config_store_dir".into(),
+            pnpm_store.as_os_str().to_owned(),
+        ));
+        env.push(("pnpm_config_store_dir".into(), pnpm_store.into_os_string()));
+        env.push(("pnpm_config_cache_dir".into(), pnpm_cache.into_os_string()));
+        env.push(("pnpm_config_state_dir".into(), pnpm_state.into_os_string()));
+        env.push(("YARN_CACHE_FOLDER".into(), yarn_cache.into_os_string()));
+        env.push(("PIP_CACHE_DIR".into(), pip_cache.into_os_string()));
+        env.push(("UV_CACHE_DIR".into(), uv_cache.into_os_string()));
+        env.push(("CARGO_HOME".into(), cargo_home.into_os_string()));
+        env.push(("NUGET_PACKAGES".into(), nuget_pkgs.into_os_string()));
+        env.push(("DOTNET_CLI_HOME".into(), dotnet_cli_home.into_os_string()));
+        env.push((
+            "DOTNET_SKIP_FIRST_TIME_EXPERIENCE".into(),
+            OsString::from("1"),
+        ));
+        env.push(("DOTNET_CLI_TELEMETRY_OPTOUT".into(), OsString::from("1")));
+        env.push(("DOTNET_NOLOGO".into(), OsString::from("1")));
+        if let Some(rustup) = get("RUSTUP_HOME").or_else(|| {
+            get("HOME")
+                .or_else(|| get("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".rustup").into_os_string())
+        }) {
+            if !env.iter().any(|(k, _)| k == "RUSTUP_HOME") {
+                env.push(("RUSTUP_HOME".into(), rustup));
+            }
         }
     }
 
@@ -5512,6 +5587,11 @@ pub struct DepsHooks {
     /// writing through symlinks into the original checkout. Default is `false`, so unsandboxed
     /// runs never fall back to writable symlinks (they use CoW clone or an isolated private copy).
     pub sandbox_write_confined: bool,
+    /// Verified OS sandbox used to confine dependency installs (`Purpose::DependencyInstall`) to
+    /// the worktree copy and its per-run scratch/cache directory. When `None` (or on OSes whose
+    /// backend does not support confined dependency installs), installs never run unconfined
+    /// automatically and require explicit computer-only user approval.
+    pub install_sandbox: Option<Arc<tamma_sandbox::Sandbox>>,
 }
 
 impl std::fmt::Debug for DepsHooks {
@@ -5521,6 +5601,7 @@ impl std::fmt::Debug for DepsHooks {
             .field("share_backend", &self.share_backend)
             .field("has_policy_allows", &self.policy_allows.is_some())
             .field("sandbox_write_confined", &self.sandbox_write_confined)
+            .field("has_install_sandbox", &self.install_sandbox.is_some())
             .finish()
     }
 }
@@ -5532,6 +5613,7 @@ impl Default for DepsHooks {
             share_backend: Arc::new(SystemShareBackend),
             policy_allows: None,
             sandbox_write_confined: false,
+            install_sandbox: None,
         }
     }
 }

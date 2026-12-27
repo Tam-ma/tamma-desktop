@@ -12827,6 +12827,7 @@ mod tests {
                 // Even if the workspace hooks claim sandbox confinement, verification checkouts
                 // must never symlink back into the original checkout.
                 sandbox_write_confined: true,
+                install_sandbox: None,
             });
 
             let wt_path = {
@@ -12876,6 +12877,7 @@ mod tests {
             share_backend: std::sync::Arc::new(tamma_git::deps::SystemShareBackend),
             policy_allows: None,
             sandbox_write_confined: false,
+            install_sandbox: None,
         });
 
         // Commit a manifest change on a detached branch, then return `repo` to `base_head` so

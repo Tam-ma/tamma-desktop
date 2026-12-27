@@ -35,6 +35,11 @@ pub struct ConfineConfig {
     pub host_ns: Namespaces,
     /// How many seccomp filters the probe must see.
     pub min_filters: u32,
+    /// True only for `Purpose::DependencyInstall` with `outbound_internet: true` at `Level::Full`:
+    /// bwrap keeps the host network namespace so installs can reach registries while `user`,
+    /// `mnt`, `pid`, and `ipc` namespaces must still all differ from `host_ns`.
+    #[serde(default)]
+    pub share_host_net: bool,
 }
 
 /// The namespace ids of a process (targets of `/proc/self/ns/*`).
@@ -71,6 +76,20 @@ impl Namespaces {
             (&self.mnt, &host.mnt),
             (&self.pid, &host.pid),
             (&self.net, &host.net),
+            (&self.ipc, &host.ipc),
+        ]
+        .iter()
+        .all(|(mine, host)| !mine.is_empty() && !host.is_empty() && mine != host)
+    }
+
+    /// `true` when `user`, `mnt`, `pid`, and `ipc` namespaces are known on both sides and differ
+    /// from `host` (used when `share_host_net` intentionally keeps the host network namespace for
+    /// `Purpose::DependencyInstall` outbound internet).
+    pub fn all_differ_except_net(&self, host: &Namespaces) -> bool {
+        [
+            (&self.user, &host.user),
+            (&self.mnt, &host.mnt),
+            (&self.pid, &host.pid),
             (&self.ipc, &host.ipc),
         ]
         .iter()
@@ -143,7 +162,12 @@ pub fn judge(config: &ConfineConfig, seen: &Observed) -> Result<(), ConfineError
             }
         }
         Level::Full => {
-            if !seen.namespaces.all_differ_from(&config.host_ns) {
+            let ok = if config.share_host_net {
+                seen.namespaces.all_differ_except_net(&config.host_ns)
+            } else {
+                seen.namespaces.all_differ_from(&config.host_ns)
+            };
+            if !ok {
                 return Err(ConfineError::Namespaces);
             }
         }
@@ -227,6 +251,7 @@ mod tests {
             dev: vec![],
             host_ns: ns("1"),
             min_filters: 3,
+            share_host_net: false,
         }
     }
 
