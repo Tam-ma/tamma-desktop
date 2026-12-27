@@ -1756,6 +1756,7 @@ Return a JSON object with:
             return Err(());
         }
         let git = tamma_git::Git::system().map_err(|_| ())?;
+        let git = tamma_git::repo_guard::for_checks(&git, root, false).map_err(|_| ())?;
         let result = git
             .cmd(root)
             .args([
@@ -2191,9 +2192,9 @@ merge from it. Push the base branch to have it synced."
             }
             return CallOutcome::failed("git_action.failed");
         }
-        let argv: &[&str] = match key {
-            "status" => &["git", "status", "--porcelain"],
-            "diff_stat" => &["git", "diff", "--stat"],
+        let git_args: &[&str] = match key {
+            "status" => &["status", "--porcelain"],
+            "diff_stat" => &["diff", "--no-ext-diff", "--no-textconv", "--stat"],
             _ => return CallOutcome::failed("git_action.unsupported"),
         };
         let action = if key == "status" {
@@ -2211,8 +2212,12 @@ merge from it. Push the base branch to have it synced."
         let Some(root) = self.root() else {
             return CallOutcome::blocked("git_action.no_workspace");
         };
-        let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
-        if run_bounded(&root, &argv, ctx, &self.agent_pids).passed() {
+        let Ok(git) = tamma_git::Git::system()
+            .and_then(|g| tamma_git::repo_guard::for_checks(&g, &root, false))
+        else {
+            return CallOutcome::failed("git_action.failed");
+        };
+        if git.cmd(&root).args(git_args).run().is_ok() {
             CallOutcome::default()
         } else {
             CallOutcome::failed("git_action.failed")

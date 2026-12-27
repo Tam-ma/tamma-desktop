@@ -1599,6 +1599,9 @@ pub fn confined_env(
     env.push((tamma_core::AGENT_SESSION_ENV.into(), "1".into()));
     env.push((crate::launch_env::AGENT_GIT_PAGER.into(), "cat".into()));
     env.push(("PAGER".into(), "cat".into()));
+    for &(key, val) in crate::launch_env::AGENT_GIT_GUARD_ENV {
+        env.push((key.into(), val.into()));
+    }
     for key in CONFINED_ENV_ALLOWLIST {
         if let Some(val) = var(key) {
             env.push(((*key).into(), val));

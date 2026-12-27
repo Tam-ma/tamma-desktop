@@ -59,6 +59,10 @@ pub const SAFE_OPTIONS: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
     "-c",
+    "core.pager=cat",
+    "-c",
+    "safe.bareRepository=explicit",
+    "-c",
     "gc.auto=0",
     "-c",
     "maintenance.auto=false",
@@ -239,19 +243,27 @@ fn real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-/// `-c` options that switch off every filter driver set in any scope.
+/// `-c` options that switch off every filter driver and external diff/textconv driver set in
+/// any scope.
 fn filters_off(git: &Git, checkout: &Path) -> Result<Vec<String>> {
     let out = git
         .cmd(checkout)
-        .args(["config", "-z", "--name-only", "--get-regexp", r"^filter\."])
+        .args([
+            "config",
+            "-z",
+            "--name-only",
+            "--get-regexp",
+            r"^(filter|diff)\.",
+        ])
         .run_allow_fail()?;
-    // Exit code 1: no filter settings at all.
+    // Exit code 1: no filter or diff driver settings at all.
     if !matches!(out.code, Some(0 | 1)) {
         return Err(GitError::Conflict("the settings could not be read".into()));
     }
     // A driver name that is not UTF-8 could not be named back to git as it is (a lossy name
     // would switch off some other driver), so such a checkout is refused.
-    let mut drivers = Vec::new();
+    let mut filter_drivers = Vec::new();
+    let mut diff_drivers = Vec::new();
     for key in split_nul(&out.stdout) {
         let key = std::str::from_utf8(key)
             .map_err(|_| GitError::Conflict("a filter driver's name is not UTF-8".into()))?
@@ -261,20 +273,34 @@ fn filters_off(git: &Git, checkout: &Path) -> Result<Vec<String>> {
             .and_then(|rest| rest.rsplit_once('.'))
         {
             if !driver.is_empty() {
-                drivers.push(driver.to_owned());
+                filter_drivers.push(driver.to_owned());
+            }
+        } else if let Some((driver, setting)) = key
+            .strip_prefix("diff.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        {
+            if !driver.is_empty() && matches!(setting, "command" | "textconv") {
+                diff_drivers.push(driver.to_owned());
             }
         }
     }
-    drivers.sort();
-    drivers.dedup();
+    filter_drivers.sort();
+    filter_drivers.dedup();
+    diff_drivers.sort();
+    diff_drivers.dedup();
     // `--config-env` cuts at the last `=` (`-c` at the first), so a driver named `a=b` is
     // switched off as well. Each setting is emptied; an empty `required` is false.
     let mut args = Vec::new();
-    for driver in drivers {
+    for driver in filter_drivers {
         for setting in ["clean", "smudge", "process", "required"] {
             args.push(format!(
                 "--config-env=filter.{driver}.{setting}={EMPTY_ENV}"
             ));
+        }
+    }
+    for driver in diff_drivers {
+        for setting in ["command", "textconv"] {
+            args.push(format!("--config-env=diff.{driver}.{setting}={EMPTY_ENV}"));
         }
     }
     Ok(args)
@@ -563,8 +589,15 @@ pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
         ));
     }
     let filters = filters_off(git, checkout)?;
+    let null_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let checks = git
-        .with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters))
+        .with_defaults(
+            SAFE_OPTIONS
+                .iter()
+                .map(|s| s.to_string())
+                .chain(["-c".to_owned(), format!("core.hooksPath={null_hooks}")])
+                .chain(filters),
+        )
         .with_env("GIT_NO_LAZY_FETCH", "1");
     // A checkout's own `protocol.<name>.allow=always` (for `ftp`, or a `<helper>::` remote
     // helper) beats `-c protocol.allow=never`; an empty `GIT_ALLOW_PROTOCOL` beats every
