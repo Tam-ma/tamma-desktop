@@ -2133,7 +2133,10 @@ async fn a_lite_push_with_no_remote_reports_no_remote_and_lands_via_approved_loc
     let (run, receipts, repo, _home) =
         lite_delivery_run(false, json!({"verdict":"approve"}), LiteTwist::default()).await;
     let delivery = delivery_receipts(&receipts);
-    let keys: Vec<_> = delivery.iter().map(|r| &r["action_key"]).collect();
+    let keys: Vec<_> = delivery
+        .iter()
+        .filter_map(|r| r["action_key"].as_str())
+        .collect();
     assert_eq!(keys, ["push", "open_pull_request"], "{delivery:?}");
     let push = delivery[0];
     assert_eq!(push["action_outcome"], "done", "{push}");
@@ -2178,7 +2181,10 @@ async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_reques
     let (run, receipts, repo, _home) =
         lite_delivery_run(true, json!({"verdict":"approve"}), LiteTwist::default()).await;
     let delivery = delivery_receipts(&receipts);
-    let keys: Vec<_> = delivery.iter().map(|r| &r["action_key"]).collect();
+    let keys: Vec<_> = delivery
+        .iter()
+        .filter_map(|r| r["action_key"].as_str())
+        .collect();
     assert!(
         keys.starts_with(&["push", "open_pull_request"]),
         "{delivery:?}"
