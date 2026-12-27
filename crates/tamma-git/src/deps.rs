@@ -5494,23 +5494,6 @@ pub fn build_install_env(
         let xdg_cache = cache_root.join("xdg");
         let xdg_data = cache_root.join("xdg-data");
         let xdg_state = cache_root.join("xdg-state");
-        for dir in [
-            &npm_cache,
-            &pnpm_store,
-            &pnpm_cache,
-            &pnpm_state,
-            &yarn_cache,
-            &pip_cache,
-            &uv_cache,
-            &cargo_home,
-            &nuget_pkgs,
-            &dotnet_cli_home,
-            &xdg_cache,
-            &xdg_data,
-            &xdg_state,
-        ] {
-            let _ = std::fs::create_dir_all(dir);
-        }
         env.retain(|(k, _)| {
             !matches!(
                 k.as_str(),

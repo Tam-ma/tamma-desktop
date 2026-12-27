@@ -523,13 +523,24 @@ impl Workspace {
         plan: &DepsInstallPlan,
         policy_allows: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
     ) -> Result<DepsRecord> {
+        self.apply_install_plan_inner(rec, project_root, plan, policy_allows, false)
+    }
+
+    fn apply_install_plan_inner(
+        &self,
+        rec: &WorktreeRecord,
+        project_root: &Path,
+        plan: &DepsInstallPlan,
+        policy_allows: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+        allow_unconfined: bool,
+    ) -> Result<DepsRecord> {
         let mut record = Self::pending_record_from_plan(project_root, plan);
 
         let auto_allowed = policy_allows.is_some_and(|allows| allows(plan.action.action_id()));
         // Never auto-spawn an unconfined dependency install in the background: when no install
         // sandbox is available (Windows, old Linux, or failed sandbox startup), leave the plan
         // pending so the workflow asks the person on the computer first.
-        if !auto_allowed || !self.deps_install_sandbox_available() {
+        if !auto_allowed || (!allow_unconfined && !self.deps_install_sandbox_available()) {
             self.set_deps_record(&rec.worktree_id, record.clone())?;
             return Ok(record);
         }
@@ -539,7 +550,7 @@ impl Workspace {
             self.set_deps_record(&rec.worktree_id, record.clone())?;
             return Ok(record);
         };
-        match self.spawn_deps_install(rec, project_root, plan, false) {
+        match self.spawn_deps_install(rec, project_root, plan, allow_unconfined) {
             Ok(child) => {
                 // Serialize `gen_id` allocation, manifest `install_gen` persistence, and
                 // `running_deps_installs` registration under the `running_deps_installs` lock

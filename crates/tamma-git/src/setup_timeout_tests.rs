@@ -188,7 +188,7 @@ fn failing_to_start_a_watcher_stops_the_job_and_persists_the_failed_status() {
     .unwrap();
     plan.argv = vec!["git".into(), "--version".into()];
     let failed = ws
-        .apply_install_plan(&rec, &req.repo_path, &plan, Some(&|_| true))
+        .apply_install_plan_inner(&rec, &req.repo_path, &plan, Some(&|_| true), true)
         .unwrap();
     assert_eq!(
         (
