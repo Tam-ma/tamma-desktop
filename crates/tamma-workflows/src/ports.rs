@@ -3226,6 +3226,10 @@ pub struct ChatRequest {
     /// ([`tamma_providers::hub::TurnSpec::private_folder`]). Used only with no `cwd`.
     #[serde(default)]
     pub private_folder: bool,
+    /// Require an approval-gated provider transport (`asks_before_actions`), refusing to
+    /// dispatch or silently switch away from a non-asking primary program.
+    #[serde(default)]
+    pub require_approval_gate: bool,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -3265,6 +3269,12 @@ pub trait ChatModel: Send + Sync + Debug {
     /// the accounts waits for.
     fn can_answer(&self, _req: &ChatRequest) -> bool {
         true
+    }
+
+    /// Whether at least one configured program can ask before actions and enforce read-only
+    /// completion checks (`None` for scripted/test doubles that do not back a real hub).
+    fn has_approval_gated_program(&self) -> Option<bool> {
+        None
     }
 
     /// Runs a reply turn that can also be aborted early via a per-call cancel flag (used by
@@ -3344,6 +3354,10 @@ impl ChatModel for HubChat {
 
     fn can_answer(&self, req: &ChatRequest) -> bool {
         self.hub.has_eligible_account(&self.turn_spec(req))
+    }
+
+    fn has_approval_gated_program(&self) -> Option<bool> {
+        Some(self.hub.has_approval_gated_account())
     }
 
     fn forget_turn(&self, req: &ChatRequest) {
@@ -3456,6 +3470,7 @@ impl HubChat {
         spec.options = req.options.clone();
         spec.strict_pin = req.strict_pin;
         spec.private_folder = req.private_folder;
+        spec.require_approval_gate = req.require_approval_gate;
         // The chat moves on its own to the next ranked account that has usage left, and the
         // reply opens with why ("… is out until …; continuing on …"); with none left it stops
         // with the reason. It never stops to offer a switch.
@@ -3628,6 +3643,7 @@ impl ChatJudge {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
         let reply = self.chat.reply(&req);
         // One turn on a key of its own: the hub keeps nothing for the key once it ends.
@@ -3915,6 +3931,7 @@ mod tests {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
         let reply = chat.reply(&req).unwrap();
         assert_eq!(reply.models.resolved.as_deref(), Some("pinned"));

@@ -7753,6 +7753,7 @@ impl Workflows {
                     options: None,
                     strict_pin: false,
                     private_folder: true,
+                    require_approval_gate: false,
                 };
                 let turn_budget = deadline
                     .saturating_duration_since(std::time::Instant::now())

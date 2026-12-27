@@ -795,6 +795,7 @@ impl Workflows {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
         let reply = self.cfg.ports.chat.reply(&req);
         self.cfg.ports.chat.forget_turn(&req);
@@ -918,6 +919,7 @@ impl Workflows {
                 options: None,
                 strict_pin: false,
                 private_folder: false,
+                require_approval_gate: false,
             };
             let start = super::StartFrom {
                 cloud_enabled: false,

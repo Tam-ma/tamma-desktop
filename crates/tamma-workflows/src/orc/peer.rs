@@ -1530,6 +1530,7 @@ impl Workflows {
             options: None,
             strict_pin: false,
             private_folder: false,
+            require_approval_gate: false,
         };
         let chat_reply = self.cfg.ports.chat.reply(&req);
         self.cfg.ports.chat.forget_turn(&req);
