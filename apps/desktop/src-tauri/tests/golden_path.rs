@@ -390,6 +390,43 @@ async fn verify_completion(
     }
     let daemon = tammad::start(config).await.unwrap();
     let mut c = client(&daemon).await;
+    #[cfg(windows)]
+    let _win_check_approver = {
+        let mut bg = client(&daemon).await;
+        let h = tokio::spawn(async move {
+            loop {
+                if let Ok(tasks) = bg.call("task.inbox", json!({"state": "pending"})).await {
+                    if let Some(arr) = tasks["tasks"].as_array() {
+                        for task in arr {
+                            if task["subject"]["computer_only"] == true {
+                                let tid = task["task_id"].as_str().unwrap_or_default();
+                                let _ = bg
+                                    .call(
+                                        "task.respond",
+                                        json!({
+                                            "task_id": tid,
+                                            "expected_revision": task["revision"],
+                                            "command_id": format!("accept-win-check-{tid}"),
+                                            "response": "accept",
+                                            "wait": false,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        AbortOnDrop(h)
+    };
     let (desktop, _events) = DaemonClient::connect_with_user_session(
         &discover_endpoint(home.dir.path()).unwrap(),
         "0.1.5",
