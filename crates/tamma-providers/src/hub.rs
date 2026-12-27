@@ -2830,7 +2830,7 @@ fn restrictions_unenforced(attempts: &[Value]) -> HubError {
     }))
 }
 
-fn account_display_label(inst: &ProviderInstance) -> String {
+fn program_display_label(inst: &ProviderInstance) -> String {
     let name = inst.display_name.trim();
     if name.is_empty() {
         inst.instance_id.as_str().to_owned()
@@ -9756,7 +9756,7 @@ impl ProviderHub {
                     self.emit(events);
                     if spec.require_approval_gate && !caps.asks_before_actions {
                         return Err(approval_gate_required(
-                            &account_display_label(&inst),
+                            &program_display_label(&inst),
                             &[],
                             &attempts,
                         ));
@@ -10497,7 +10497,7 @@ impl ProviderHub {
                 unenforcing.insert(inst.instance_id.fold_key());
             } else {
                 if inst.admissible() {
-                    let label = account_display_label(inst);
+                    let label = program_display_label(inst);
                     if !eligible_labels.contains(&label) {
                         eligible_labels.push(label);
                     }
@@ -10535,7 +10535,7 @@ impl ProviderHub {
                 {
                     if !asks_keys.contains(&primary_inst.instance_id.fold_key()) {
                         return Err(approval_gate_required(
-                            &account_display_label(primary_inst),
+                            &program_display_label(primary_inst),
                             &eligible_labels,
                             &[],
                         ));
@@ -10554,7 +10554,7 @@ impl ProviderHub {
                 });
                 if let Some(inst) = first_non_asking {
                     return Err(approval_gate_required(
-                        &account_display_label(inst),
+                        &program_display_label(inst),
                         &eligible_labels,
                         &[],
                     ));
