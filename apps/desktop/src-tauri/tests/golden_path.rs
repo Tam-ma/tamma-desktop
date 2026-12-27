@@ -708,17 +708,18 @@ async fn verify_completion(
                 for task in arr {
                     if task["subject"]["computer_only"] == true {
                         let tid = task["task_id"].as_str().unwrap_or_default();
-                        call(
-                            &mut c,
-                            "task.respond",
-                            json!({
-                                "task_id": tid,
-                                "expected_revision": task["revision"],
-                                "command_id": format!("accept-win-check-{tid}"),
-                                "response": "accept",
-                            }),
-                        )
-                        .await;
+                        let _ = c
+                            .call(
+                                "task.respond",
+                                json!({
+                                    "task_id": tid,
+                                    "expected_revision": task["revision"],
+                                    "command_id": format!("accept-win-check-{tid}"),
+                                    "response": "accept",
+                                    "wait": false,
+                                }),
+                            )
+                            .await;
                     }
                 }
             }
@@ -1096,17 +1097,18 @@ async fn pending_task(c: &mut Client, id: &Value) -> Value {
             #[cfg(windows)]
             if task["subject"]["computer_only"] == true {
                 let tid = task["task_id"].as_str().unwrap_or_default();
-                call(
-                    c,
-                    "task.respond",
-                    json!({
-                        "task_id": tid,
-                        "expected_revision": task["revision"],
-                        "command_id": format!("accept-win-check-{tid}"),
-                        "response": "accept",
-                    }),
-                )
-                .await;
+                let _ = c
+                    .call(
+                        "task.respond",
+                        json!({
+                            "task_id": tid,
+                            "expected_revision": task["revision"],
+                            "command_id": format!("accept-win-check-{tid}"),
+                            "response": "accept",
+                            "wait": false,
+                        }),
+                    )
+                    .await;
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
