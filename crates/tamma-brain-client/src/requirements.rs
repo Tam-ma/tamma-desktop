@@ -38,6 +38,7 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
         capabilities: Some(vec![
             crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
             crate::protocol::CAPABILITY_READS_STAGES.to_owned(),
+            crate::protocol::CAPABILITY_PRIVATE_RUN_SCRATCH.to_owned(),
         ]),
         follow_up_of: None,
         client_facts: None,
@@ -186,7 +187,7 @@ mod tests {
                 "issue": {"title": "Desktop request", "summary": "", "labels": []},
                 "client_request_id": "req-1",
                 "protocol_version": "v2",
-                "capabilities": ["optional_max_turns", "reads_stages"],
+                "capabilities": ["optional_max_turns", "reads_stages", "private_run_scratch"],
                 "run_context": {"device_id": "dev-1", "thread_id": "t-0123",
                     "project_id": "p-4567", "request_id": "r-89ab", "origin": "chat"},
             })

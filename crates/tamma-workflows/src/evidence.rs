@@ -510,6 +510,12 @@ impl Workflows {
     /// The run's private temporary folder (`0700` on Unix): its worktree's scratch folder when
     /// it has a managed checkout, else `<workflows_dir>/runs/<workflow_id>/tmp`.
     pub fn run_scratch_dir(&self, workflow_id: &str) -> Option<PathBuf> {
+        self.try_run_scratch_dir(workflow_id).ok()
+    }
+
+    /// Like [`Self::run_scratch_dir`], but returns the underlying OS error when neither the
+    /// worktree scratch folder nor the per-run temp folder could be created.
+    pub fn try_run_scratch_dir(&self, workflow_id: &str) -> std::io::Result<PathBuf> {
         let wf = self
             .read(|c| crate::engine::load_workflow(c, workflow_id))
             .ok();
@@ -518,7 +524,10 @@ impl Workflows {
             let rec = crate::engine::existing_checkout(ws, wf).ok().flatten()?;
             ws.scratch_dir(&rec.worktree_id).ok()
         });
-        from_ws.or_else(|| self.run_temp_dir(workflow_id).ok())
+        match from_ws {
+            Some(dir) => Ok(dir),
+            None => self.run_temp_dir(workflow_id),
+        }
     }
 
     pub(crate) fn run_temp_dir(&self, run_id: &str) -> std::io::Result<PathBuf> {
