@@ -392,10 +392,18 @@ impl ChatModel for StartsATriage {
             return Ok(ChatReply {
                 models: Default::default(),
                 text: "Starting a triage.".into(),
-                tool_calls: vec![ToolCall {
-                    tool: "workflow.start".into(),
-                    args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7"}),
-                }],
+                // Include a read-only lookup alongside workflow.start so the orchestrator
+                // takes a second model round (a single workflow.start finishes in plain code).
+                tool_calls: vec![
+                    ToolCall {
+                        tool: "workflow.start".into(),
+                        args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7"}),
+                    },
+                    ToolCall {
+                        tool: "workflow.list".into(),
+                        args: json!({}),
+                    },
+                ],
                 provider_instance_id: None,
                 output_tokens: 1,
             });
@@ -1349,10 +1357,18 @@ impl ChatModel for StartsThenFails {
         Ok(ChatReply {
             models: Default::default(),
             text: String::new(),
-            tool_calls: vec![ToolCall {
-                tool: "workflow.start".into(),
-                args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7"}),
-            }],
+            // Include a read-only lookup alongside workflow.start so the orchestrator
+            // takes a second model round (a single workflow.start finishes in plain code).
+            tool_calls: vec![
+                ToolCall {
+                    tool: "workflow.start".into(),
+                    args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7"}),
+                },
+                ToolCall {
+                    tool: "workflow.list".into(),
+                    args: json!({}),
+                },
+            ],
             provider_instance_id: None,
             output_tokens: 1,
         })

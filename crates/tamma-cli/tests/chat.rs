@@ -394,9 +394,9 @@ async fn chat_yes_confirms_checks_and_starts_workflow_returning_workflow_id() {
     assert!(first_json["proposal_id"].is_string(), "{first_json}");
     assert!(first_json["workflow_id"].is_null(), "{first_json}");
 
-    // Turn 2: Person replies "yes" in chat -> Orchestrator starts the workflow directly!
+    // Turn 2: Person replies "yes" in chat -> Orchestrator starts the workflow directly
+    // (a single completed `workflow.start` announces itself in plain code without a 2nd AI round).
     push_reply(&fx.chat, "", vec![start_call(true)]);
-    push_reply(&fx.chat, "Starting the workflow now.", vec![]);
     let second = fx
         .run_cli(
             &["chat", "--project", &project_id, "yes", "--json"],
@@ -411,12 +411,16 @@ async fn chat_yes_confirms_checks_and_starts_workflow_returning_workflow_id() {
         String::from_utf8_lossy(&second.stderr)
     );
     let second_json = stdout_json(&second);
-    assert_eq!(second_json["reply"], "Starting the workflow now.");
     let workflow_id = second_json["workflow_id"]
         .as_str()
         .expect("chat `yes` starting a run must return top-level workflow_id")
         .to_owned();
     assert!(!workflow_id.is_empty());
+    let reply_text = second_json["reply"].as_str().unwrap_or_default();
+    assert!(
+        reply_text.starts_with("Started ") && reply_text.contains(&workflow_id),
+        "expected plain-code start announcement naming {workflow_id}, got: {reply_text:?}"
+    );
     assert!(second_json["proposal_id"].is_null(), "{second_json}");
 
     let mut c = client(&daemon).await;

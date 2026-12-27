@@ -1,5 +1,6 @@
 //! Narrow approval rules for a daemon-owned project turn.
 use crate::driver::ApprovalRequest;
+pub use crate::env_access::is_worktree_escape_refusal;
 use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
 use crate::tool_actions::{Own, ToolAction};
 use serde::{Deserialize, Serialize};
@@ -1661,6 +1662,58 @@ impl ReadPolicy {
                 self.harness_session_id.as_deref(),
                 self.claude_config_dir.as_deref(),
             ),
+            MountedTmpRequest::MissingScratch { remaining: None } => false,
+        }
+    }
+
+    /// True when [`Self::env_denied`] refuses `req` specifically because a shell command stepped
+    /// out of its working copy (e.g. `cd ..` from a managed worktree). Never loosens the rule;
+    /// used only to give a clearer refusal message.
+    pub fn worktree_escape_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
+        let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
+        let readable_roots = canonical_root
+            .as_ref()
+            .map(|r| self.readable_roots(r))
+            .unwrap_or_default();
+        let scratch = match &canonical_root {
+            Some(r) => self.validated_scratch(r),
+            None => self.scratch(),
+        };
+        let eff_sandbox = self.effective_sandbox_verified(req);
+        match self.rewrite_mounted_tmp_request(
+            canonical_root.as_deref(),
+            scratch.as_deref(),
+            &readable_roots,
+            req,
+            eff_sandbox,
+        ) {
+            MountedTmpRequest::PassThrough(r) => crate::env_access::worktree_escape_denied(
+                root,
+                r,
+                &self.floor_roots(root, r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
+            MountedTmpRequest::Translated(r) => crate::env_access::worktree_escape_denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
+            ),
+            MountedTmpRequest::MissingScratch { remaining: Some(r) } => {
+                crate::env_access::worktree_escape_denied(
+                    root,
+                    &r,
+                    &self.floor_roots(root, &r),
+                    scratch.as_deref(),
+                    self.harness_session_id.as_deref(),
+                    self.claude_config_dir.as_deref(),
+                )
+            }
             MountedTmpRequest::MissingScratch { remaining: None } => false,
         }
     }
