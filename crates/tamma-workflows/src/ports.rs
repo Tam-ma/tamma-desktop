@@ -2903,6 +2903,10 @@ impl CommandRunner for ScriptedRunner {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 /// A governed external effect request (push / PR / merge).

@@ -99,6 +99,10 @@ impl CommandRunner for TextRunner {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 /// Writes over `repo`'s git index, so `git status` there fails; returns where it is and what it

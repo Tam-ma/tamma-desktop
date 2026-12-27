@@ -112,6 +112,60 @@ impl Run {
             directive: &directive,
             cancel: &cancel,
         };
+        #[cfg(windows)]
+        let _approver = {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let wf_bg = self.w.wf.clone();
+            let wid = self
+                .exec
+                .workflow
+                .as_ref()
+                .map(|r| r.workflow_id.clone())
+                .unwrap_or_default();
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Ok(inbox) =
+                        wf_bg.task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                    {
+                        if let Some(tasks) = inbox["tasks"].as_array() {
+                            for t in tasks {
+                                if t["subject"]["computer_only"] == true {
+                                    if let (Some(tid), Some(rev)) =
+                                        (t["task_id"].as_str(), t["revision"].as_i64())
+                                    {
+                                        let _ = wf_bg.task_respond(
+                                            json!({
+                                                "task_id": tid,
+                                                "expected_revision": rev,
+                                                "command_id": format!("win-check-{tid}"),
+                                                "response": "accept",
+                                                "wait": false
+                                            }),
+                                            "local:test",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+            struct StopOnDrop(
+                Arc<std::sync::atomic::AtomicBool>,
+                Option<std::thread::JoinHandle<()>>,
+            );
+            impl Drop for StopOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                    if let Some(h) = self.1.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+            StopOnDrop(stop, Some(handle))
+        };
         tokio::task::block_in_place(|| self.exec.execute(&ctx, &call))
     }
 
