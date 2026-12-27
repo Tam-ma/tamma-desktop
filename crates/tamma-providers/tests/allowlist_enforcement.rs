@@ -376,7 +376,7 @@ fn profile_of(start: &Value) -> impl Fn(&str) -> Value + '_ {
 fn assert_read_only_profile(start: &Value, closed_path: &std::path::Path) {
     let set = profile_of(start);
     assert_eq!(set("extends"), ":read-only", "{start}");
-    assert!(set("network.enabled").is_null(), "{start}");
+    assert_eq!(set("network.enabled"), false, "{start}");
     let real = std::fs::canonicalize(closed_path).unwrap();
     let real_str = real.to_str().unwrap();
     let real_str = real_str.strip_prefix(r"\\?\").unwrap_or(real_str);
@@ -1685,12 +1685,11 @@ fn codex_read_run_is_not_strictly_read_only_runs_test_command_and_denies_edit() 
         let start = a.expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
         assert_eq!(start["params"]["approvalsReviewer"], "user");
-        // A separate sign-in's commands write once they were approved; only a step that may never
-        // run one is without network.
+        // Network is always off on Codex profiles, including readRun steps.
         assert_eq!(
             profile_of(&start)("network.enabled"),
-            true,
-            "readRun step must NOT enter the strict read-only profile: {start}"
+            false,
+            "readRun step must keep network disabled: {start}"
         );
         a.reply(&start, json!({"thread": {"id": "th-rr"}}));
         let mcp_list = a.expect("mcpServerStatus/list");

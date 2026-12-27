@@ -821,6 +821,17 @@ Return a JSON object with:
         // The turn routes, ranks and records as the step's canonical role; `brain_role` keeps
         // the name the Brain sent.
         let routed = role.canonical().as_str();
+        let step_read_only = !permissions.needs_worktree();
+        let offline_sources = if step_read_only && !is_review && !is_triage && !plans {
+            TurnPermissions::offline_shell_sources(allowed_tools)
+        } else {
+            Vec::new()
+        };
+        if !offline_sources.is_empty() {
+            input.push_str("\n\nShell commands in this run have no outbound network access, so external sources (");
+            input.push_str(&offline_sources.join(", "));
+            input.push_str(") cannot be fetched from the shell. If any source could not be reached, list it at the very top of your response before the first finding.");
+        }
         let step_scope = StepToolScope::from_permissions(&permissions);
         let spec = TurnSpec {
             stage_id: Some(d.stage_id.clone()),
@@ -836,6 +847,7 @@ Return a JSON object with:
             // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
+                sandbox_read_only: step_read_only,
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd.clone()),
@@ -1093,13 +1105,24 @@ Return a JSON object with:
         match result {
             Ok(v) => match v.get("status").and_then(Value::as_str) {
                 Some("completed") => {
-                    let output = Zeroizing::new(
-                        v.get("output")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .as_bytes()
-                            .to_vec(),
-                    );
+                    let raw_output = v.get("output").and_then(Value::as_str).unwrap_or_default();
+                    let trimmed_start = raw_output.trim_start();
+                    let looks_structured_json = trimmed_start.starts_with('{')
+                        || trimmed_start.starts_with('[')
+                        || trimmed_start.starts_with("```json");
+                    let final_output = if !offline_sources.is_empty()
+                        && !trimmed_start.is_empty()
+                        && !looks_structured_json
+                        && !raw_output.starts_with("Note: Shell network access is disabled")
+                    {
+                        format!(
+                            "Note: Shell network access is disabled in this run, so external sources ({}) could not be reached from shell commands.\n\n{raw_output}",
+                            offline_sources.join(", ")
+                        )
+                    } else {
+                        raw_output.to_owned()
+                    };
+                    let output = Zeroizing::new(final_output.into_bytes());
                     // The role the hub admitted the turn's dispatch as (through any failover).
                     let executed_role = v
                         .get("executed_role")
@@ -3573,6 +3596,7 @@ Return a JSON object with:
             required_session: None,
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
+                sandbox_read_only: !permissions.needs_worktree(),
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd),
@@ -4103,6 +4127,26 @@ impl TurnPermissions {
 
     fn needs_worktree(&self) -> bool {
         self.write || self.harness_shell || self.mutating_matrix_shell
+    }
+
+    /// External network-backed source kinds that a reading step lists in `allowed_tools` which
+    /// shell commands cannot reach when outbound shell network is disabled.
+    fn offline_shell_sources(allowed_tools: &[String]) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for tool in allowed_tools {
+            let label = match tool.as_str() {
+                "forge_read" => Some("pull requests and repository host"),
+                "tracker_read" => Some("issues and tickets"),
+                "web_fetch" => Some("web pages"),
+                _ => None,
+            };
+            if let Some(l) = label {
+                if !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+        }
+        out
     }
 
     /// True when this step only reads (project files and/or read-only matrix actions such as

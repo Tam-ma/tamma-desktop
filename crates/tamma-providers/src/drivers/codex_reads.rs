@@ -127,6 +127,9 @@ pub(crate) struct Denied {
     entries: BTreeSet<String>,
     /// Git's settings for the commands ([`codex_git`]).
     git: Option<PathBuf>,
+    /// Per-run temporary folder for the commands (`TMPDIR`, `TEMP`, `TMP`), writable inside the
+    /// sandbox while shared `/tmp` and the host's temp folder stay closed.
+    tmp_dir: Option<PathBuf>,
     /// True when `~/.npmrc` existed and was closed for this turn.
     pub(super) closed_npmrc: bool,
     /// A path isn't text, so Codex can't be told to close it: the turn is refused.
@@ -157,10 +160,16 @@ impl Denied {
         Self {
             entries: paths.iter().map(|p| (*p).to_owned()).collect(),
             git: None,
+            tmp_dir: None,
             closed_npmrc: false,
             unnamed: false,
             unreadable: false,
         }
+    }
+
+    /// The per-run temporary folder opened for this turn's commands, if any.
+    pub(super) fn tmp_dir(&self) -> Option<&Path> {
+        self.tmp_dir.as_deref()
     }
 
     /// The list for a turn in `ctx`. Reads the disk: made anew for each turn.
@@ -171,21 +180,27 @@ impl Denied {
         let codex = codex_home(ctx);
         let vars = |n: &str| ctx.env.get(n).map(str::to_owned);
         let (git_folder, git) = codex_git::write(ctx, &homes)?;
+        let tmp_dir = per_run_tmp_dir(ctx, state.as_deref())?;
         let mut read_roots = ctx.read_roots.clone();
         read_roots.push(git_folder);
+        let mut write_roots = ctx.sandbox_write_roots.clone();
+        write_roots.push(tmp_dir.clone());
+        let mut extra_closed = codex_git::own_files(ctx, &homes);
+        extra_closed.extend(host_closed_roots(&homes, Some(&tmp_dir)));
         let mut denied = Self::build(
             &Places {
                 homes: &homes,
                 state: state.as_deref(),
                 codex: codex.as_deref(),
                 cwd: ctx.cwd.as_deref(),
-                closed: &codex_git::own_files(ctx, &homes),
-                write_roots: &ctx.sandbox_write_roots,
+                closed: &extra_closed,
+                write_roots: &write_roots,
                 read_roots: &read_roots,
             },
             &vars,
         )?;
         denied.git = Some(git);
+        denied.tmp_dir = Some(tmp_dir);
         Ok(denied)
     }
 
@@ -204,16 +219,17 @@ impl Denied {
         } = *places;
         let homes = resolve_homes(raw_homes)?;
         let project = cwd.map(|c| real(c).unwrap_or_else(|| c.to_path_buf()));
+        let project_root = project.as_deref().map(|p| scan_root(p, &homes));
         let mut open: Vec<PathBuf> = project.iter().cloned().collect();
+        if let Some(root) = &project_root {
+            if !open.contains(root) {
+                open.push(root.clone());
+            }
+        }
         let read_roots: Vec<PathBuf> = read_roots.iter().filter_map(|r| real(r)).collect();
         open.extend(write_roots.iter().filter_map(|r| real(r)));
         open.extend(read_roots.iter().cloned());
         open.extend(project.as_deref().map(git_folders).unwrap_or_default());
-        open.extend(
-            ["TMPDIR", "TEMP", "TMP"]
-                .iter()
-                .filter_map(|n| real(Path::new(&var(n)?))),
-        );
         // Folders of the turn's own work: nothing in them may be closed by a pattern.
         let work: Vec<PathBuf> = open
             .iter()
@@ -235,6 +251,19 @@ impl Denied {
             if let Some(dir) = real(&h.join(".codex/packages")) {
                 if !open.contains(&dir) {
                     open.push(dir);
+                }
+            }
+            for tc in defaults::home_toolchains(h)
+                .into_iter()
+                .chain(defaults::home_toolchain_links(h))
+                .chain(
+                    [".dotnet", ".nuget/packages", ".local/bin"]
+                        .iter()
+                        .filter_map(|rel| real(&h.join(rel))),
+                )
+            {
+                if !open.contains(&tc) {
+                    open.push(tc);
                 }
             }
         }
@@ -259,6 +288,9 @@ impl Denied {
                     Deny::Name(_) => {}
                 }
             }
+            // Close the home folder itself by default so sibling projects and unlisted folders
+            // are closed while `open` (project, toolchains, per-run temp dir) stays reachable.
+            closed.push(h.clone());
         }
         let roots: Vec<PathBuf> = closed.iter().filter_map(|p| resolve_for_deny(p)).collect();
         for dir in var("PATH").iter().flat_map(|p| std::env::split_paths(p)) {
@@ -270,11 +302,17 @@ impl Denied {
                 continue;
             }
             // A tool's other files are beside its `bin`, unless that parent is itself a closed
-            // root (`~/.docker/bin`): then only the tool's programs stay open.
+            // root (`~/.docker/bin`, `$HOME`) or a home folder with sibling data/credentials
+            // (`~/.local`, `~/.cargo`, `~/go`): then only the tool's `bin` folder stays open.
             match dir.parent() {
                 Some(tool)
                     if dir.file_name() == Some(OsStr::new("bin"))
-                        && !roots.iter().any(|r| r == tool) =>
+                        && !roots.iter().any(|r| r == tool)
+                        && !homes.iter().any(|h| {
+                            tool == h.join(".local")
+                                || tool == h.join(".cargo")
+                                || tool == h.join("go")
+                        }) =>
                 {
                     open.push(tool.to_path_buf());
                 }
@@ -310,7 +348,6 @@ impl Denied {
                 }
             }
         }
-        let project_root = project.as_deref().map(|p| scan_root(p, &homes));
         let mut looked: BTreeSet<PathBuf> = read_roots.into_iter().collect();
         looked.extend(project_root.iter().cloned());
         let mut external_links: Vec<PathBuf> = Vec::new();
@@ -1059,11 +1096,15 @@ impl Denied {
         }
     }
 
-    /// The profile's `filesystem` table, with `write_roots` writable besides the project.
+    /// The profile's `filesystem` table, with `write_roots` (and the per-run temporary folder)
+    /// writable besides the project.
     pub(super) fn filesystem(&self, write_roots: &[PathBuf]) -> Value {
         let mut table = Map::new();
         for r in write_roots {
             table.insert(r.to_string_lossy().into_owned(), json!("write"));
+        }
+        if let Some(tmp) = &self.tmp_dir {
+            table.insert(tmp.to_string_lossy().into_owned(), json!("write"));
         }
         for e in &self.entries {
             table.insert(e.clone(), json!("deny"));
@@ -1075,15 +1116,143 @@ impl Denied {
 impl Denied {
     /// The environment variables the commands get.
     pub(super) fn env(&self) -> Vec<(&'static str, String)> {
-        match &self.git {
+        let mut out = match &self.git {
             Some(g) => vec![
                 ("GIT_CONFIG_GLOBAL", g.to_string_lossy().into_owned()),
                 ("GIT_CONFIG_NOSYSTEM", "1".into()),
                 ("GIT_TERMINAL_PROMPT", "0".into()),
             ],
             None => Vec::new(),
+        };
+        if let Some(tmp) = &self.tmp_dir {
+            let s = tmp.to_string_lossy().into_owned();
+            out.push(("TMPDIR", s.clone()));
+            out.push(("TEMP", s.clone()));
+            out.push(("TMP", s));
+        }
+        out
+    }
+}
+
+/// Returns the per-run temporary folder for Codex commands: reuses the run's scratch folder when
+/// `TMPDIR`/`TEMP`/`TMP` is already inside Tamma's `state_root`, otherwise creates a private
+/// folder under `ctx.profile_root/codex-tmp`.
+fn per_run_tmp_dir(ctx: &DriverContext, state: Option<&Path>) -> Result<PathBuf, ProviderError> {
+    if let Some(state_root) = state.and_then(real) {
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            if let Some(p) = ctx
+                .env
+                .get(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .and_then(|p| real(&p))
+            {
+                if p.starts_with(&state_root) && p.is_dir() {
+                    return Ok(p);
+                }
+            }
         }
     }
+    // Deterministic per-profile + per-cwd folder so `thread/resume` in the same project keeps
+    // the same permission profile name unless the closed-paths list actually changes.
+    let mut hasher = Sha256::new();
+    if let Some(cwd) = &ctx.cwd {
+        hasher.update(cwd.to_string_lossy().as_bytes());
+    } else {
+        hasher.update(b"no-cwd");
+    }
+    let tag: String = hasher.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = ctx.profile_root.join("codex-tmp").join(tag);
+    let created = std::fs::create_dir_all(&dir);
+    tamma_core::act_own::record(tamma_core::act_own::OwnAct::state_written(
+        &dir,
+        0,
+        created.is_ok(),
+    ));
+    created.map_err(|_| {
+        refuse(
+            "Tamma did not start Codex: could not create a private temporary folder for this turn."
+                .into(),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(real(&dir).unwrap_or(dir))
+}
+
+/// Host-wide roots closed by default on every Codex start and turn (other users, mounted drives,
+/// shared temp folders). Re-read on every turn so newly mounted drives are closed too.
+fn host_closed_roots(homes: &[PathBuf], tmp_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let sys_tmp = real(&std::env::temp_dir()).unwrap_or_else(std::env::temp_dir);
+    let tmp_inside_sys = tmp_dir.is_some_and(|t| t == sys_tmp || t.starts_with(&sys_tmp));
+    let push = |out: &mut Vec<PathBuf>, p: PathBuf| {
+        let canon = real(&p).unwrap_or_else(|| p.clone());
+        // If `tmp_dir` lives inside the host temp dir (only in tests using `tempfile::tempdir()`),
+        // skip any root that contains `sys_tmp` (such as `C:\Users` on Windows) so `self.close`
+        // does not walk concurrent test tempdirs.
+        if tmp_inside_sys && (sys_tmp.starts_with(&p) || sys_tmp.starts_with(&canon)) {
+            return;
+        }
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    let push_temp_root = |out: &mut Vec<PathBuf>, p: PathBuf| {
+        let canon = real(&p).unwrap_or_else(|| p.clone());
+        let tmp_inside = tmp_dir
+            .is_some_and(|t| t == p || t.starts_with(&p) || t == canon || t.starts_with(&canon));
+        if !tmp_inside {
+            push(out, p);
+        }
+    };
+    #[cfg(target_os = "macos")]
+    {
+        for p in ["/Users", "/Volumes", "/Network"] {
+            push(&mut out, PathBuf::from(p));
+        }
+        for p in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+            push_temp_root(&mut out, PathBuf::from(p));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in ["/home", "/root", "/mnt", "/media", "/srv"] {
+            push(&mut out, PathBuf::from(p));
+        }
+        for p in ["/tmp", "/var/tmp"] {
+            push_temp_root(&mut out, PathBuf::from(p));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let sys_drive = std::env::var("SystemDrive")
+            .ok()
+            .filter(|s| s.len() >= 2)
+            .unwrap_or_else(|| "C:".to_owned());
+        push(&mut out, PathBuf::from(format!(r"{sys_drive}\Users")));
+        let sys_letter = sys_drive.bytes().next().map(|b| b.to_ascii_uppercase());
+        for letter in b'A'..=b'Z' {
+            if Some(letter) == sys_letter {
+                continue;
+            }
+            let drive = PathBuf::from(format!(r"{}:\", letter as char));
+            if drive.exists() {
+                push(&mut out, drive);
+            }
+        }
+    }
+    if sys_tmp.is_absolute() {
+        push_temp_root(&mut out, sys_tmp.clone());
+    }
+    let _ = homes;
+    out
 }
 
 fn find_homes(ctx: &DriverContext, windows: bool) -> Vec<PathBuf> {
@@ -1748,11 +1917,14 @@ mod tests {
             read_roots: &[],
         };
         let d = Denied::build(&places, &|_| None).unwrap();
-        for p in ["code/app/.env", "other/.env.local", ".tool/.env"] {
+        for p in [
+            "code/app/.env",
+            "other/.env.local",
+            ".tool/.env",
+            "notes.txt",
+            ".tool/settings.json",
+        ] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
-        }
-        for p in ["notes.txt", ".tool/settings.json"] {
-            assert!(!closed(&d, &h.at(p)), "{p}: {d:?}");
         }
     }
 
@@ -1781,7 +1953,7 @@ mod tests {
         ] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
         }
-        assert!(!closed(&d, &h.at("code/app-2/README")), "{d:?}");
+        assert!(closed(&d, &h.at("code/app-2/README")), "{d:?}");
         if cfg!(target_os = "macos") {
             assert!(!closed(&d, &h.at("code/app/src/.env")), "{d:?}");
             let code_entries = d.entries.iter().filter(|e| e.contains("/code/")).count();
@@ -1850,13 +2022,17 @@ mod tests {
             std::slice::from_ref(&app),
             &|_| None,
         );
-        for p in ["code/app/.env", "code/shop/.env", "out/other/.env"] {
+        for p in [
+            "code/app/.env",
+            "code/shop/.env",
+            "code/shop/README",
+            "out/other/.env",
+        ] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
         }
         for p in [
             "code/app/.git/worktrees/w/HEAD",
             "code/app/.git/config",
-            "code/shop/README",
             ".tamma/worktrees/p/w/a.rs",
             "out/run1/artifact.txt",
         ] {
@@ -2026,7 +2202,7 @@ mod tests {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
         }
         assert!(!closed(&d, &h.at("app/src/a.rs")));
-        assert!(!closed(&d, &h.at("ext-other/README")));
+        assert!(closed(&d, &h.at("ext-other/README")));
 
         // A large external folder linked from inside the project (such as Bazel outputs or a
         // dataset) must NOT be walked by the project scan or trigger its refusal limit, while its
@@ -2188,12 +2364,11 @@ mod tests {
             "code/shop/.ENV",
             "code/shop/.Env.local",
             "code/shop/.env.d/prod",
+            "code/shop/README",
             ".hidden-proj/.env",
+            ".hidden-proj/settings.json",
         ] {
             assert!(closed(&d, &h.at(p)), "{p}: {d:?}");
-        }
-        for p in ["code/shop/README", ".hidden-proj/settings.json"] {
-            assert!(!closed(&d, &h.at(p)), "{p}: {d:?}");
         }
     }
 
@@ -2396,12 +2571,15 @@ mod tests {
             baseline.add(&h.at(".codex/auth.json"));
             baseline.add(&h.at(".t3/worktrees/p/w/.env"));
             baseline.add(&h.at("code/app/.env"));
+            baseline.add(&h.at("code/app/README.md"));
             for i in 0..60 {
                 baseline.add(&h.at(&format!("code/proj-{i:02}/.env")));
                 baseline.add(&h.at(&format!("code/proj-{i:02}/.env.dir/s")));
+                baseline.add(&h.at(&format!("code/proj-{i:02}/README.md")));
             }
             for i in 0..20 {
                 baseline.add(&h.at(&format!("code/app-{i:02}/.env")));
+                baseline.add(&h.at(&format!("code/app-{i:02}/README.md")));
             }
 
             let mut closed_samples: Vec<String> = vec![
@@ -2432,10 +2610,15 @@ mod tests {
                 ".t3/worktrees/p/w/.env.example",
                 ".codex/skills/a/SKILL.md",
                 ".codex/packages/standalone/bin/codex",
+                "code/app/.git/HEAD",
+            ];
+            for sample in [
                 "code/app/README.md",
                 "code/proj-00/README.md",
                 "code/app-19/README.md",
-            ];
+            ] {
+                closed_samples.push(sample.to_owned());
+            }
             for sample in &closed_samples {
                 let p = h.at(sample);
                 assert_eq!(
@@ -2491,7 +2674,7 @@ mod tests {
         assert!(d.entries.len() <= LONGEST, "{}: {d:?}", d.entries.len());
         for i in [0, 50, 150, LONGEST] {
             assert!(closed(&d, &h.at(&format!("nested-{i:03}/secret.cfg"))));
-            assert!(!closed(&d, &h.at(&format!("nested-{i:03}/open.txt"))));
+            assert!(closed(&d, &h.at(&format!("nested-{i:03}/open.txt"))));
         }
         assert!(!closed(&d, &h.at("app/main.rs")));
     }
@@ -2623,6 +2806,121 @@ mod tests {
             closed(&d4, &h1.at("code/.envs/other/.env")),
             "close_env_files sibling other: {d4:?}"
         );
+    }
+
+    #[test]
+    fn default_deny_closes_sibling_projects_and_keeps_toolchains_open_without_tokens() {
+        let h = Home::new(&[
+            "code/app/src/main.rs",
+            "code/app/.env",
+            "code/other/secret.txt",
+            "Documents/notes.txt",
+            ".npmrc",
+            ".cargo/bin/cargo",
+            ".cargo/registry/cache/a.crate",
+            ".cargo/config.toml",
+            ".cargo/credentials.toml",
+            ".nvm/versions/node/v22/bin/node",
+            ".local/bin/codex",
+            ".local/share/opencode/auth.json",
+        ]);
+        let d = h.denied("code/app");
+        for p in [
+            "code/other/secret.txt",
+            "Documents/notes.txt",
+            "code/app/.env",
+            ".npmrc",
+            ".cargo/config.toml",
+            ".cargo/credentials.toml",
+            ".local/share/opencode/auth.json",
+        ] {
+            assert!(closed(&d, &h.at(p)), "must close {p}: {d:?}");
+        }
+        for p in [
+            "code/app/src/main.rs",
+            ".cargo/bin/cargo",
+            ".cargo/registry/cache/a.crate",
+            ".nvm/versions/node/v22/bin/node",
+            ".local/bin/codex",
+        ] {
+            assert!(!closed(&d, &h.at(p)), "must keep open {p}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn host_closed_roots_includes_drives_and_shared_temp() {
+        let roots = host_closed_roots(&[], None);
+        #[cfg(target_os = "macos")]
+        for expected in [
+            "/Users",
+            "/Volumes",
+            "/Network",
+            "/tmp",
+            "/private/tmp",
+            "/var/tmp",
+            "/private/var/tmp",
+        ] {
+            assert!(
+                roots.contains(&PathBuf::from(expected)),
+                "missing {expected} in {roots:?}"
+            );
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        for expected in [
+            "/home", "/root", "/mnt", "/media", "/srv", "/tmp", "/var/tmp",
+        ] {
+            assert!(
+                roots.contains(&PathBuf::from(expected)),
+                "missing {expected} in {roots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incoming_tmpdir_env_never_reopens_closed_temp_dir() {
+        let h = Home::new(&["code/app/src/main.rs", "shared_tmp/other.txt"]);
+        let shared = h.at("shared_tmp");
+        let shared_s = shared.to_string_lossy().into_owned();
+        let d = Denied::build(
+            &Places {
+                homes: std::slice::from_ref(&h.root),
+                state: Some(&h.at(".tamma")),
+                codex: Some(&h.at(".codex")),
+                cwd: Some(&h.at("code/app")),
+                closed: std::slice::from_ref(&shared),
+                write_roots: &[],
+                read_roots: &[],
+            },
+            &|k| matches!(k, "TMPDIR" | "TEMP" | "TMP").then(|| shared_s.clone()),
+        )
+        .unwrap();
+        assert!(
+            closed(&d, &shared.join("other.txt")),
+            "incoming TMPDIR must not reopen closed shared temp dir: {d:?}"
+        );
+        #[cfg(unix)]
+        {
+            let link = h.root.join("tmp_link");
+            std::os::unix::fs::symlink(&shared, &link).unwrap();
+            let link_s = link.to_string_lossy().into_owned();
+            let d2 = Denied::build(
+                &Places {
+                    homes: std::slice::from_ref(&h.root),
+                    state: Some(&h.at(".tamma")),
+                    codex: Some(&h.at(".codex")),
+                    cwd: Some(&h.at("code/app")),
+                    closed: std::slice::from_ref(&shared),
+                    write_roots: &[],
+                    read_roots: &[],
+                },
+                &|k| (k == "TMPDIR").then(|| link_s.clone()),
+            )
+            .unwrap();
+            assert!(
+                closed(&d2, &shared.join("other.txt")),
+                "symlink TMPDIR must not reopen closed shared temp dir: {d2:?}"
+            );
+        }
     }
 
     /// Times `Denied::find` before a turn on this machine, printing only numbers (no file names).
