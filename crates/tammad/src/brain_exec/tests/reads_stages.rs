@@ -836,7 +836,62 @@ async fn a_review_or_a_failed_check_that_sends_the_issue_cycle_back_reaches_the_
         required_checks: vec!["test".into()],
         checks: vec![],
     }];
-    let out = run(&gate);
+    let out = {
+        #[cfg(windows)]
+        let _approver = {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let wf_bg = w.wf.clone();
+            let wid = exec
+                .workflow
+                .as_ref()
+                .map(|r| r.workflow_id.clone())
+                .unwrap_or_default();
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(inbox) =
+                        wf_bg.task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                    {
+                        if let Some(tasks) = inbox["tasks"].as_array() {
+                            for t in tasks {
+                                if t["subject"]["computer_only"] == true {
+                                    if let (Some(tid), Some(rev)) =
+                                        (t["task_id"].as_str(), t["revision"].as_i64())
+                                    {
+                                        let _ = wf_bg.task_respond(
+                                            json!({
+                                                "task_id": tid,
+                                                "expected_revision": rev,
+                                                "command_id": format!("win-check-{tid}"),
+                                                "response": "accept",
+                                                "wait": false
+                                            }),
+                                            "local:test",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+            struct StopOnDrop(
+                Arc<std::sync::atomic::AtomicBool>,
+                Option<std::thread::JoinHandle<()>>,
+            );
+            impl Drop for StopOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(h) = self.1.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+            StopOnDrop(stop, Some(handle))
+        };
+        run(&gate)
+    };
     assert_eq!(out.status, CallStatus::NeedsRevision, "{:?}", out.note);
     assert!(out.note.as_deref().is_none_or(|n| !n.contains("test:")));
     let prompt = fix_prompt(4, "verify");
