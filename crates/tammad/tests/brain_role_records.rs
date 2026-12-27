@@ -473,10 +473,7 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
 
     let wf_done = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            let inbox = c
-                .call("task.inbox", json!({"workflow_id": workflow_id}))
-                .await
-                .unwrap();
+            let inbox = c.call("task.inbox", json!({})).await.unwrap();
             if let Some(tasks) = inbox["tasks"].as_array() {
                 for task in tasks {
                     if task["state"] == "pending" {
@@ -487,6 +484,7 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
                                 json!({
                                     "task_id": task_id,
                                     "command_id": format!("accept-{task_id}"),
+                                    "wait": false,
                                 }),
                             )
                             .await;
