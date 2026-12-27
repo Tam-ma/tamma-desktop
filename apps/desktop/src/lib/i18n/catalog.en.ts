@@ -2115,7 +2115,7 @@ export const en = {
   "tutorial.s8.close": "Close without saving",
   "tutorial.s8.closed": "You closed it without saving. Nothing changed.",
   "tutorial.s9.title": "What Tamma can't see",
-  "tutorial.s9.sandbox": "Some agents (such as OpenCode, Pi, Cursor, and Gemini CLI) can't ask Tamma before they act, and Tamma does not sandbox them yet. Tamma won't use them for read-only requirements or pre-merge checks. Use Claude Code or Codex when you want Tamma to gate every command.",
+  "tutorial.s9.sandbox": "Some coding tools (such as OpenCode, Pi, Cursor, and Gemini CLI) can't ask Tamma before they act, and Tamma does not sandbox them yet. In chats they run by their own rules, with your access to files, network, and sign-ins; Tamma can't stop their commands. Tamma won't use them for read-only requirements or pre-merge checks. Use Claude Code or Codex when you want Tamma to ask before commands.",
   "tutorial.s9.more": "A command can do more than its name shows.",
   "tutorial.s9.review": "Review what gets pushed and merged.",
   "tutorial.s10.title": "Spending",

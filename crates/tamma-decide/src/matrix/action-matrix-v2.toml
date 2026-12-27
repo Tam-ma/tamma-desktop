@@ -127,14 +127,14 @@ unknown_id         = "keep and ignore; a newer client may know it"
 #   [[mcp_label]]
 #   server = "acme-crm-mcp"   tool = "sync_contacts"   pin = "sha256:…"   label = "changes"   set_at = "2026-12-01T10:09:00.000Z"
 
-[sandbox]                         # decision 17 and owner answer v2-5
+[sandbox]                         # decision 17 and owner answer v2-5 (planned whole-turn sandbox; not yet active for non-asking tools)
 files       = "write and delete only in the run folder and its scratch folder; read the project and fs.read.toolchain locations; no read of fs.read.secrets paths"
 network     = "the agent's own model API host only"
 credentials = "none: no git, registry, cloud or tracker credentials inside"
 delivery    = "Tamma pushes and opens the pull request afterwards, at the normal levels"
 turn_action = "agent.turn.sandboxed"
 
-[agent_routes]                    # decision 17 and owner answer v2-7: the first route that works; the sandbox otherwise
+[agent_routes]                    # decision 17 and owner answer v2-7: target routes (the "sandbox" fallback is planned, not yet implemented)
 codex        = ["app-server", "sandbox"]
 opencode     = ["serve", "acp", "sandbox"]
 cursor       = ["acp", "sandbox"]
@@ -2364,7 +2364,7 @@ traits   = { group = "command-execution", scope = "run", undo = "hard", affects 
 app      = "agent"
 verb     = ["execute"]
 where    = ["in"]
-note     = "Decision 17 and owner answer v2-5. The sandbox reaches only the agent's own model API and holds no git or registry credentials. Inside it the agent can run any command and delete untracked files in the run folder, so the turn takes the highest of those levels. Tamma does the push and pull request afterwards, at their normal levels."
+note     = "Decision 17 and owner answer v2-5 (planned; whole-turn sandboxing is not yet implemented for tools that cannot ask). When implemented, the sandbox reaches only the agent's own model API and holds no git or registry credentials, and Tamma does the push and pull request afterwards at their normal levels."
 
 # M3: Requires runtime-supplied fact (`db.env`) via `MatchContext::with_fact`;
 # until the runtime wires it, `prisma migrate dev`, `rails db:migrate`, `alembic upgrade`,
