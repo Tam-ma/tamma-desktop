@@ -899,3 +899,62 @@ fn asks_before_actions_matches_actual_transport_capabilities() {
             .asks_before_actions
     );
 }
+
+#[test]
+fn approval_gate_distinguishes_removed_route_allowlist_mismatch_and_start_at() {
+    use tamma_providers::hub::{
+        StartAt, TurnSpec, APPROVAL_GATE_REQUIRED, RESTRICTIONS_UNENFORCED,
+    };
+
+    // 1. Removed `route.current` falls through to the next active asking account instead of
+    // misreporting `APPROVAL_GATE_REQUIRED`.
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, h) = hub(dir.path(), &["old-ask", "active-ask"]);
+    factory.account("old-ask").set_asks_before_actions(true);
+    factory.account("active-ask").set_asks_before_actions(true);
+    let mut ts: TurnSpec = spec(turn(
+        "wf-removed-route",
+        Some(&["read", "grep", "glob"]),
+        None,
+    ));
+    ts.require_approval_gate = true;
+    let first = h.run_turn(ts.clone()).unwrap();
+    assert_eq!(first["selected"]["instance_id"], "old-ask");
+    h.remove("old-ask", None).unwrap();
+    let second = h.run_turn(ts).unwrap();
+    assert_eq!(second["selected"]["instance_id"], "active-ask");
+
+    // 2. An asking account whose allowlist cannot be satisfied reports `RESTRICTIONS_UNENFORCED`,
+    // not `APPROVAL_GATE_REQUIRED`.
+    let (factory2, h2) = hub(dir.path().join("r2").as_path(), &["asks-no-tools"]);
+    factory2
+        .account("asks-no-tools")
+        .set_asks_before_actions(true);
+    factory2
+        .account("asks-no-tools")
+        .set_enforces_restrictions(false);
+    let mut ts2: TurnSpec = spec(turn(
+        "wf-allowlist-miss",
+        Some(&["read", "grep", "glob"]),
+        None,
+    ));
+    ts2.require_approval_gate = true;
+    let err2 = h2.run_turn(ts2).unwrap_err();
+    assert_eq!(reason(&err2), Some(RESTRICTIONS_UNENFORCED), "{err2:?}");
+
+    // 3. `spec.start_at` targeting a non-asking account fails with `APPROVAL_GATE_REQUIRED`
+    // rather than silently switching to `active-ask`.
+    let (factory3, h3) = hub(dir.path().join("r3").as_path(), &["active-ask", "no-ask"]);
+    factory3.account("active-ask").set_asks_before_actions(true);
+    factory3.account("no-ask").set_asks_before_actions(false);
+    let mut ts3: TurnSpec = spec(turn("wf-start-at", Some(&["read", "grep", "glob"]), None));
+    ts3.require_approval_gate = true;
+    ts3.start_at = Some(StartAt {
+        instance_id: "no-ask".into(),
+        model: "m".into(),
+    });
+    let err3 = h3.run_turn(ts3).unwrap_err();
+    assert_eq!(reason(&err3), Some(APPROVAL_GATE_REQUIRED), "{err3:?}");
+    assert_eq!(factory3.account("no-ask").counters().turns, 0);
+    assert_eq!(factory3.account("active-ask").counters().turns, 0);
+}

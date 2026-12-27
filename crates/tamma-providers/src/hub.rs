@@ -9754,7 +9754,7 @@ impl ProviderHub {
                     inner.state.cost.release(&fence.attempt_id);
                     self.save(inner)?;
                     self.emit(events);
-                    if spec.require_approval_gate {
+                    if spec.require_approval_gate && !caps.asks_before_actions {
                         return Err(approval_gate_required(
                             &account_display_label(&inst),
                             &[],
@@ -10476,15 +10476,23 @@ impl ProviderHub {
         };
         let mut unenforcing = BTreeSet::new();
         let mut usable = false;
+        let mut asks_keys: BTreeSet<String> = BTreeSet::new();
         let mut eligible_labels: Vec<String> = Vec::new();
-        let mut eligible_keys: BTreeSet<String> = BTreeSet::new();
         for inst in &instances {
-            let enforces = self.context(inst).is_ok_and(|ctx| {
-                let caps = self.factory.driver(inst).capabilities(&ctx);
-                (!spec.ephemeral || caps.cancellation)
-                    && (!spec.require_approval_gate || caps.asks_before_actions)
-                    && caps.satisfies(spec.allowed_tools.as_deref())
-            });
+            let (asks, enforces) = self
+                .context(inst)
+                .map(|ctx| {
+                    let caps = self.factory.driver(inst).capabilities(&ctx);
+                    let asks = caps.asks_before_actions;
+                    let enforces = (!spec.ephemeral || caps.cancellation)
+                        && (!spec.require_approval_gate || asks)
+                        && caps.satisfies(spec.allowed_tools.as_deref());
+                    (asks, enforces)
+                })
+                .unwrap_or((false, false));
+            if asks {
+                asks_keys.insert(inst.instance_id.fold_key());
+            }
             if !enforces {
                 unenforcing.insert(inst.instance_id.fold_key());
             } else {
@@ -10493,7 +10501,6 @@ impl ProviderHub {
                     if !eligible_labels.contains(&label) {
                         eligible_labels.push(label);
                     }
-                    eligible_keys.insert(inst.instance_id.fold_key());
                 }
                 if candidate_ids
                     .iter()
@@ -10505,50 +10512,53 @@ impl ProviderHub {
         }
         // When `require_approval_gate` is set, never silently switch away from a primary
         // program that cannot ask before actions: stop before starting and tell the person
-        // which program cannot be used and which of their set-up programs can.
+        // which program cannot be used and which of their set-up programs can. Skip removed
+        // or inadmissible `route.current` so normal failover can run on an active asking account.
         if spec.require_approval_gate {
+            let active_route_id = route_current_id.as_deref().filter(|rid| {
+                instances
+                    .iter()
+                    .any(|i| i.instance_id.as_str().eq_ignore_ascii_case(rid) && i.admissible())
+            });
             let primary_id = spec
                 .model
                 .as_ref()
                 .map(|m| m.instance_id.as_str())
                 .or_else(|| pending.map(|p| p.selection.instance_id.as_str()))
-                .or(route_current_id.as_deref())
+                .or_else(|| spec.start_at.as_ref().map(|s| s.instance_id.as_str()))
+                .or(active_route_id)
                 .or_else(|| candidate_ids.first().map(String::as_str));
             if let Some(pid) = primary_id {
-                let primary_inst = instances
+                if let Some(primary_inst) = instances
                     .iter()
-                    .find(|i| i.instance_id.as_str().eq_ignore_ascii_case(pid));
-                let primary_key = primary_inst
-                    .map(|i| i.instance_id.fold_key())
-                    .unwrap_or_else(|| pid.to_ascii_lowercase());
-                if !eligible_keys.contains(&primary_key) {
-                    let rejected_label = primary_inst
-                        .map(account_display_label)
-                        .unwrap_or_else(|| pid.to_owned());
-                    return Err(approval_gate_required(
-                        &rejected_label,
-                        &eligible_labels,
-                        &[],
-                    ));
+                    .find(|i| i.instance_id.as_str().eq_ignore_ascii_case(pid) && i.admissible())
+                {
+                    if !asks_keys.contains(&primary_inst.instance_id.fold_key()) {
+                        return Err(approval_gate_required(
+                            &account_display_label(primary_inst),
+                            &eligible_labels,
+                            &[],
+                        ));
+                    }
                 }
             }
         }
         if !usable && !candidate_ids.is_empty() {
             if spec.require_approval_gate {
-                let rejected_label = candidate_ids
-                    .first()
-                    .and_then(|pid| {
-                        instances
-                            .iter()
-                            .find(|i| i.instance_id.as_str().eq_ignore_ascii_case(pid))
-                            .map(account_display_label)
+                let first_non_asking = candidate_ids.iter().find_map(|pid| {
+                    instances.iter().find(|i| {
+                        i.instance_id.as_str().eq_ignore_ascii_case(pid)
+                            && i.admissible()
+                            && !asks_keys.contains(&i.instance_id.fold_key())
                     })
-                    .unwrap_or_else(|| "Selected program".to_owned());
-                return Err(approval_gate_required(
-                    &rejected_label,
-                    &eligible_labels,
-                    &[],
-                ));
+                });
+                if let Some(inst) = first_non_asking {
+                    return Err(approval_gate_required(
+                        &account_display_label(inst),
+                        &eligible_labels,
+                        &[],
+                    ));
+                }
             }
             return Err(restrictions_unenforced(&[]));
         }

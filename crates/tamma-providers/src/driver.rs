@@ -787,12 +787,13 @@ impl TurnRequest {
         self.allowed_tools.is_some()
     }
 
-    /// Fails a tool-restricted turn closed for a driver/transport that cannot enforce a tool
-    /// allowlist. Call it before spawning, connecting or sending anything.
+    /// Fails a tool-restricted or approval-gated turn closed for a driver/transport that cannot
+    /// enforce a tool allowlist or ask before actions. Call it before spawning, connecting or
+    /// sending anything.
     pub fn reject_restricted(&self, transport: &str) -> Result<(), ProviderError> {
-        if self.is_restricted() {
+        if self.is_restricted() || self.require_approval_gate {
             return Err(ProviderError::unsupported(format!(
-                "{transport} cannot enforce a tool allowlist; the restricted turn was not started"
+                "{transport} cannot enforce a tool allowlist or approval gate; the turn was not started"
             )));
         }
         Ok(())
