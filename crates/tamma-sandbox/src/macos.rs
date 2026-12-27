@@ -227,8 +227,9 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         }
     }
     p.push_str(")\n");
-    if policy.write_roots().is_some() {
-        // Write roots: the run folder is read only, unless a root below holds it.
+    if policy.write_roots().is_some() || policy.is_read_only_run_root() {
+        // Write roots or read-only run root: the run folder is read only, unless a root below
+        // holds it.
         let _ = writeln!(
             p,
             "(allow file-read* (subpath {}))",

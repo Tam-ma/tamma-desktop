@@ -1104,3 +1104,26 @@ fn relative_missing_or_too_broad_write_roots_are_refused() {
         assert_eq!(got, want, "{roots:?}");
     }
 }
+
+/// Reading-only steps (`read_only_run_root`): reading the project and writing `TMPDIR` work;
+/// writing to the project folder is denied by Seatbelt.
+#[test]
+fn read_only_run_root_blocks_project_writes_and_allows_reads_and_scratch() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).read_only_run_root().build().unwrap();
+    let (code, out, err) = sh(&sb, &p, "cat hello.txt");
+    assert_eq!((code, out.as_str()), (0, "in the run"), "{err}");
+    let (code, out, err) = sh(&sb, &p, "echo ok > \"$TMPDIR/scratch.txt\" && cat \"$TMPDIR/scratch.txt\"");
+    assert_eq!((code, out.as_str()), (0, "ok\n"), "{err}");
+    let (code, _, _) = sh(&sb, &p, "echo changed > hello.txt");
+    assert_ne!(code, 0, "read_only_run_root must deny overwriting project files");
+    assert_eq!(
+        std::fs::read_to_string(f.run.join("hello.txt")).unwrap(),
+        "in the run"
+    );
+    let new_file = f.run.join("created.txt");
+    let (code, _, _) = sh(&sb, &p, "echo new > created.txt");
+    assert_ne!(code, 0, "read_only_run_root must deny creating files in the project");
+    assert!(!new_file.exists());
+}

@@ -9813,7 +9813,13 @@ impl ProviderHub {
                         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
                     );
                 }
-                let local_server = self.local_test_server_enabled() && !private;
+                let sandbox_read_only = spec.approval_policy.sandbox_read_only
+                    || spec
+                        .allowed_tools
+                        .as_deref()
+                        .is_some_and(crate::tool_allowlist::is_strictly_read_only);
+                let local_server =
+                    self.local_test_server_enabled() && !private && !sandbox_read_only;
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
                 let launched_model = inst
                     .effective_model(&selection.model)
@@ -9863,7 +9869,7 @@ impl ProviderHub {
                     own_mcp_only: crate::roles::recorded_role(spec.role.as_deref())
                         != "orchestrator",
                     private_folder: private,
-                    sandbox_read_only: spec.approval_policy.sandbox_read_only,
+                    sandbox_read_only,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -9959,9 +9965,15 @@ impl ProviderHub {
                 // reading runs in the background, never on the turn's path).
                 e.record_cli(Self::turn_cli(&dispatch.ctx));
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
-                    let write_roots = &dispatch.ctx.sandbox_write_roots;
-                    let write_roots = (!write_roots.is_empty()).then_some(write_roots.as_slice());
-                    match sb.build_turn_policy(&run_root, &scratch, write_roots) {
+                    let built = if dispatch.request.sandbox_read_only {
+                        sb.build_read_only_turn_policy(&run_root, &scratch)
+                    } else {
+                        let write_roots = &dispatch.ctx.sandbox_write_roots;
+                        let write_roots =
+                            (!write_roots.is_empty()).then_some(write_roots.as_slice());
+                        sb.build_turn_policy(&run_root, &scratch, write_roots)
+                    };
+                    match built {
                         Ok((policy, read_only)) => match sb.verify_turn(&policy) {
                             Ok(receipt) => {
                                 tracing::debug!(
@@ -9969,9 +9981,11 @@ impl ProviderHub {
                                     spawn_id = receipt.spawn_id(),
                                     "turn sandbox verified for dispatch"
                                 );
-                                // A private-folder turn only answers: it runs no servers.
+                                // A private-folder or read-only turn only reads/answers: it runs
+                                // no servers.
                                 let local_server = self.local_test_server_enabled()
-                                    && !dispatch.request.private_folder;
+                                    && !dispatch.request.private_folder
+                                    && !dispatch.request.sandbox_read_only;
                                 e.sandbox_controller().set_prepared(
                                     crate::sandbox::PreparedTurnSandbox {
                                         sandbox: sb,

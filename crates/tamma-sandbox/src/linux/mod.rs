@@ -159,6 +159,10 @@ impl Backend for LinuxBwrap {
         }
     }
 
+    fn read_only_run_root(&self) -> bool {
+        true
+    }
+
     fn check_available(&self) -> Result<(), Unavailable> {
         if !matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
             return Err(Unavailable::UnsupportedOs);
@@ -465,7 +469,12 @@ impl Plan {
             }
         }
         add(&[s("--ro-bind"), probe, probe]);
-        add(&[s("--bind"), policy.run_root(), policy.run_root()]);
+        let run_bind = if policy.is_read_only_run_root() {
+            s("--ro-bind")
+        } else {
+            s("--bind")
+        };
+        add(&[run_bind, policy.run_root(), policy.run_root()]);
         add(&[s("--bind"), policy.scratch(), policy.scratch()]);
         for f in policy.write_files() {
             add(&[s("--bind"), f, f]);

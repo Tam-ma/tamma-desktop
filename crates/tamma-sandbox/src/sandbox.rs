@@ -209,8 +209,12 @@ impl Sandbox {
         if policy.network().local_server && reach == LocalServerReach::Unsupported {
             return Err(Unavailable::PolicyNotExpressible);
         }
-        // Write roots narrow what the command may write; a backend that would drop them refuses.
+        // Write roots and read-only run roots narrow what the command may write; a backend that
+        // would drop them refuses.
         if policy.write_roots().is_some() && !self.backend.write_roots() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        if policy.is_read_only_run_root() && !self.backend.read_only_run_root() {
             return Err(Unavailable::PolicyNotExpressible);
         }
         let nonce = nonce()?;

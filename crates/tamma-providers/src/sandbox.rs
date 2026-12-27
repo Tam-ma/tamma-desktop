@@ -187,6 +187,17 @@ impl CommandSandbox {
         Ok((builder.build()?, accepted_ro))
     }
 
+    /// [`Self::build_policy`] for a reading-only turn: the run folder stays read-only and only
+    /// `scratch` is writable.
+    pub fn build_read_only_turn_policy(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+    ) -> Result<(Policy, Vec<PathBuf>), PolicyError> {
+        let (builder, accepted_ro) = self.policy_builder(run_root, scratch)?;
+        Ok((builder.read_only_run_root().build()?, accepted_ro))
+    }
+
     /// [`Self::build_policy`] before it is built, so a caller may add the network a turn's
     /// commands get (local servers) and nothing else.
     fn policy_builder(
@@ -401,6 +412,7 @@ impl CommandSandbox {
                 run_root: policy.run_root().to_path_buf(),
                 scratch: policy.scratch().to_path_buf(),
                 write_roots: policy.write_roots().map(<[PathBuf]>::to_vec),
+                read_only_run_root: policy.is_read_only_run_root(),
                 read_only: read_only.to_vec(),
                 failure_marker: guard.failure_marker.clone(),
                 failure_marker_id: guard.failure_marker_id,
@@ -712,11 +724,16 @@ fn variant_name(debug: &str) -> String {
 
 fn sandbox_profile(prepared: &PreparedTurnSandbox) -> serde_json::Value {
     let policy = &prepared.policy;
+    let writes: &[&str] = if policy.is_read_only_run_root() {
+        &["scratch folder"]
+    } else {
+        &["run folder", "scratch folder"]
+    };
     serde_json::json!({
         "backend": variant_name(&format!("{:?}", prepared.receipt.backend())),
         "purpose": variant_name(&format!("{:?}", policy.purpose())),
         "network": variant_name(&format!("{:?}", policy.network())),
-        "writes": ["run folder", "scratch folder"],
+        "writes": writes,
         "extraReadRoots": policy.read_roots().len() + prepared.read_only.len(),
         "writableFiles": policy.write_files().len(),
         // `net.listen.local` for every command of the turn: `host_loopback` (macOS), `private`
@@ -1221,6 +1238,8 @@ struct LauncherConfig {
     /// when unset, so a turn without it writes the same config as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_roots: Option<Vec<PathBuf>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only_run_root: bool,
     #[serde(default)]
     read_only: Vec<PathBuf>,
     failure_marker: PathBuf,
@@ -1654,6 +1673,9 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         }
         if let Some(roots) = &cfg.write_roots {
             builder = builder.write_roots(roots.clone());
+        }
+        if cfg.read_only_run_root {
+            builder = builder.read_only_run_root();
         }
         builder = match &cfg.network {
             CommandNetwork::Off => builder,
@@ -2528,6 +2550,7 @@ mod tests {
             run_root: "/s/run".into(),
             scratch: "/s/tmp".into(),
             write_roots,
+            read_only_run_root: false,
             read_only: Vec::new(),
             failure_marker: "/s/l/1.failed".into(),
             failure_marker_id: MarkerIdentity { dev: 1, ino: 2 },
@@ -3436,6 +3459,48 @@ mod tests {
         assert_eq!(ctl.confinement(), TurnConfinement::Failed);
         assert!(!ctl.is_verified());
         assert!(ctl.is_latched_failed());
+    }
+
+    #[test]
+    fn read_only_turn_policy_only_allows_scratch_writes_and_round_trips_launcher_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = home.join(".tamma");
+        let run_root = dir.path().join("project");
+        let scratch = state.join("scratch");
+        std::fs::create_dir_all(&run_root).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let policy = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: run_root.clone(),
+                scratch: scratch.clone(),
+                home,
+                state_root: state,
+            },
+        )
+        .read_only_run_root()
+        .build()
+        .expect("read-only turn policy");
+        assert!(policy.is_read_only_run_root());
+        assert!(policy.write_roots().is_none());
+        let _ = run_root;
+        let _ = scratch;
+
+        #[cfg(unix)]
+        {
+            let mut cfg = launcher_config(None);
+            let plain = serde_json::to_value(&cfg).unwrap();
+            assert!(
+                plain.get("read_only_run_root").is_none(),
+                "false flag is omitted so existing configs stay unchanged"
+            );
+            cfg.read_only_run_root = true;
+            let encoded = serde_json::to_string(&cfg).unwrap();
+            let decoded: LauncherConfig = serde_json::from_str(&encoded).unwrap();
+            assert!(decoded.read_only_run_root);
+        }
     }
 }
 

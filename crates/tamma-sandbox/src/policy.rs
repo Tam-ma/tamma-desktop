@@ -198,6 +198,7 @@ pub struct Policy {
     deny_read: Vec<Deny>,
     write_files: Vec<PathBuf>,
     write_roots: Option<Vec<PathBuf>>,
+    read_only_run_root: bool,
     deny_write: Vec<PathBuf>,
     network: Network,
     env: Vec<(String, String)>,
@@ -211,6 +212,7 @@ impl Policy {
             read_roots: Vec::new(),
             write_files: Vec::new(),
             write_roots: None,
+            read_only_run_root: false,
             network: Network::default(),
             toolchains: true,
             self_test_probe: None,
@@ -258,9 +260,17 @@ impl Policy {
     pub fn write_roots(&self) -> Option<&[PathBuf]> {
         self.write_roots.as_deref()
     }
+    /// True when the run folder is mounted/permitted read-only (only `scratch` is writable).
+    pub fn is_read_only_run_root(&self) -> bool {
+        self.read_only_run_root
+    }
     /// The folders a command may write in (before [`Self::deny_write`]): the run folder and the
-    /// scratch folder, or with [`Self::write_roots`] those roots and the scratch folder.
+    /// scratch folder, or with [`Self::write_roots`] those roots and the scratch folder, or with
+    /// [`Self::is_read_only_run_root`] only the scratch folder.
     pub fn writable_dirs(&self) -> Vec<&Path> {
+        if self.read_only_run_root {
+            return vec![self.scratch.as_path()];
+        }
         match &self.write_roots {
             None => vec![self.run_root.as_path(), self.scratch.as_path()],
             Some(roots) => roots
@@ -302,6 +312,7 @@ pub struct PolicyBuilder {
     read_roots: Vec<PathBuf>,
     write_files: Vec<PathBuf>,
     write_roots: Option<Vec<PathBuf>>,
+    read_only_run_root: bool,
     network: Network,
     toolchains: bool,
     self_test_probe: Option<PathBuf>,
@@ -363,6 +374,12 @@ impl PolicyBuilder {
     /// express this refuses the policy.
     pub fn write_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.write_roots = Some(roots);
+        self
+    }
+
+    /// Keep the run folder read-only; only the scratch folder is writable.
+    pub fn read_only_run_root(mut self) -> Self {
+        self.read_only_run_root = true;
         self
     }
 
@@ -492,6 +509,7 @@ impl PolicyBuilder {
             deny_read,
             write_files,
             write_roots,
+            read_only_run_root: self.read_only_run_root,
             deny_write,
             network: self.network,
             env,
