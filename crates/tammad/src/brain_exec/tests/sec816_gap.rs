@@ -402,17 +402,20 @@ fn a_checks_policy_and_environment_are_the_agent_shells() {
         .iter()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
-    assert_eq!(
-        keys,
-        [
-            "PATH",
-            "HOME",
-            tamma_core::AGENT_SESSION_ENV,
-            "GIT_PAGER",
-            "PAGER",
-            "USER"
-        ]
+    let mut expected: Vec<&str> = vec![
+        "PATH",
+        "HOME",
+        tamma_core::AGENT_SESSION_ENV,
+        "GIT_PAGER",
+        "PAGER",
+    ];
+    expected.extend(
+        tamma_providers::launch_env::AGENT_GIT_GUARD_ENV
+            .iter()
+            .map(|(k, _)| *k),
     );
+    expected.push("USER");
+    assert_eq!(keys, expected);
     assert!(env
         .iter()
         .any(|(k, v)| k == "HOME" && std::path::Path::new(v) == home.as_path()));
