@@ -2154,3 +2154,84 @@ fn a_thread_says_whether_it_goes_on_for_the_programs_it_owns() {
     assert_eq!(state(&t, &id), "cancelled");
     assert_eq!(ThreadStates::is_open(&t, &id), Ok(Some(false)));
 }
+
+/// Merging a sub-thread back must never advance a person's branch (such as `main` when the
+/// repository is checked out on another branch and `main` is not checked out).
+#[test]
+fn merge_back_never_moves_unchecked_out_main_when_repo_is_on_another_branch() {
+    let fx = Fx::new();
+    let main_before = common::git(&fx.repo, &["rev-parse", "main"]);
+    // Switch the person's repo to another branch so `main` is NOT checked out.
+    common::git(&fx.repo, &["checkout", "-q", "-b", "other-branch"]);
+    let other_before = common::git(&fx.repo, &["rev-parse", "other-branch"]);
+
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Ship payments",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared"
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent,
+            "role": "developer",
+            "task": "Implement the ledger",
+            "isolation": "worktree"
+        }),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    let wt = std::path::PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
+    fx.factory
+        .account("claude-work")
+        .next_turn(outcome("Done."));
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "completed");
+    std::fs::write(wt.join("ledger.rs"), "pub fn post() {}\n").unwrap();
+
+    // 1. Even if `thread.merge_back` runs while the person's folder is on `other-branch`,
+    //    neither `other-branch` nor unchecked-out `main` is advanced.
+    let m = ok(&t, "thread.merge_back", json!({"thread_id": child}));
+    assert_eq!(m["diff"]["landing"], "ready_to_merge", "{m}");
+    assert_eq!(
+        common::git(&fx.repo, &["rev-parse", "main"]),
+        main_before,
+        "unchecked-out main must stay where it was"
+    );
+    assert_eq!(
+        common::git(&fx.repo, &["rev-parse", "other-branch"]),
+        other_before,
+        "person's checked-out branch must stay where it was"
+    );
+
+    // 2. Even calling `Workspace::merge_back` directly targeting unchecked-out `main`
+    //    (with `expected_branch = None` after switching the parent checkout to `main` or
+    //    keeping `other-branch`) must never fast-forward `main`.
+    let child_wt_id = d["thread"]["worktree_id"].as_str().unwrap();
+    let direct = fx
+        .workspace
+        .merge_back(child_wt_id, &fx.repo, None)
+        .unwrap();
+    assert_eq!(direct.landing, tamma_git::Landing::ReadyToMerge);
+    assert_eq!(
+        common::git(&fx.repo, &["rev-parse", "main"]),
+        main_before,
+        "direct merge_back must never advance unchecked-out main"
+    );
+    assert_eq!(
+        common::git(&fx.repo, &["rev-parse", "other-branch"]),
+        other_before,
+        "direct merge_back must never advance person's other-branch"
+    );
+}

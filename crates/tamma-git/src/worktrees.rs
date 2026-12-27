@@ -1858,13 +1858,22 @@ impl Workspace {
             self.commit_child(&git, child, &child_branch)?;
         }
         let oid = git.resolve_commit(child, "HEAD")?.oid;
-        let Some(pg) = parent_git else {
-            let landing = self.land_local(parent, target, &oid)?;
-            let message = (landing == Landing::ReadyToMerge)
-                .then(|| ready_to_merge_message(rec.branch.as_deref().unwrap_or_default(), target));
+        // Only merge automatically into a Tamma-managed parent worktree that is still on
+        // the branch Tamma created for it. When the parent is the person's own checkout
+        // (or its branch cannot be proven to be Tamma's branch for this thread tree),
+        // never advance the person's branch — even if that branch is not checked out.
+        let is_tamma_parent_branch = parent_rec
+            .as_ref()
+            .and_then(|p| p.branch.as_deref())
+            .is_some_and(|b| b == parent_branch);
+        let Some(pg) = parent_git.filter(|_| is_tamma_parent_branch) else {
+            let message = Some(ready_to_merge_message(
+                rec.branch.as_deref().unwrap_or_default(),
+                target,
+            ));
             return Ok(MergeBack {
                 commit: oid,
-                landing,
+                landing: Landing::ReadyToMerge,
                 message,
             });
         };
