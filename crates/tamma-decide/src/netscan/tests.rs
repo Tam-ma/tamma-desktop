@@ -60,6 +60,46 @@ fn credential_names_and_fields() {
     assert!(!credential_field("name=dev&page=2", &[]));
 }
 
+/// A host on both the approved and block lists is refused, with or without a secret.
+#[test]
+fn block_beats_approve_when_both_match() {
+    let key = |port| HostKey {
+        host: "tracker.example.com".into(),
+        port,
+    };
+    for (a, b) in [
+        (None, None),
+        (None, Some(443)),
+        (Some(443), None),
+        (Some(443), Some(443)),
+    ] {
+        for argv in [
+            vec!["curl", "https://tracker.example.com:443/"],
+            vec![
+                "curl",
+                "-H",
+                "X-Api-Key: abc",
+                "https://tracker.example.com:443/",
+            ],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            let policy = NetPolicy {
+                lists: NetLists {
+                    approved: vec![key(a)],
+                    blocked: vec![key(b)],
+                    ..NetLists::default()
+                },
+                ..NetPolicy::default()
+            };
+            let s = scan(&argv, &policy, &RcPaths::default()).unwrap();
+            assert!(
+                decide(&s, &policy, &Default::default()).refused,
+                "{a:?} {b:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn hosts_that_embed_an_address_are_not_public() {
     for host in [
