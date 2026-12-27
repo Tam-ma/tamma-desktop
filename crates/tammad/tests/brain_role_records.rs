@@ -478,12 +478,15 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
                 for task in tasks {
                     if task["state"] == "pending" {
                         let task_id = task["task_id"].as_str().unwrap();
+                        let rev = task["revision"].as_i64().unwrap_or(0);
                         let _ = c
                             .call(
-                                "task.accept",
+                                "task.respond",
                                 json!({
                                     "task_id": task_id,
+                                    "expected_revision": rev,
                                     "command_id": format!("accept-{task_id}"),
+                                    "response": "accept",
                                     "wait": false,
                                 }),
                             )
