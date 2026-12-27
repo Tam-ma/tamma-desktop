@@ -1190,7 +1190,16 @@ fn per_run_tmp_dir(ctx: &DriverContext, state: Option<&Path>) -> Result<PathBuf,
 /// shared temp folders). Re-read on every turn so newly mounted drives are closed too.
 fn host_closed_roots(homes: &[PathBuf], tmp_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let sys_tmp = real(&std::env::temp_dir()).unwrap_or_else(std::env::temp_dir);
+    let tmp_inside_sys = tmp_dir.is_some_and(|t| t == sys_tmp || t.starts_with(&sys_tmp));
     let push = |out: &mut Vec<PathBuf>, p: PathBuf| {
+        let canon = real(&p).unwrap_or_else(|| p.clone());
+        // If `tmp_dir` lives inside the host temp dir (only in tests using `tempfile::tempdir()`),
+        // skip any root that contains `sys_tmp` (such as `C:\Users` on Windows) so `self.close`
+        // does not walk concurrent test tempdirs.
+        if tmp_inside_sys && (sys_tmp.starts_with(&p) || sys_tmp.starts_with(&canon)) {
+            return;
+        }
         if !out.contains(&p) {
             out.push(p);
         }
@@ -1239,11 +1248,8 @@ fn host_closed_roots(homes: &[PathBuf], tmp_dir: Option<&Path>) -> Vec<PathBuf> 
             }
         }
     }
-    // Close the host's shared temporary folder unless our per-run temp folder lives inside it
-    // (as in unit tests whose profile_root is under tempfile::tempdir()).
-    let sys_tmp = real(&std::env::temp_dir()).unwrap_or_else(std::env::temp_dir);
     if sys_tmp.is_absolute() {
-        push_temp_root(&mut out, sys_tmp);
+        push_temp_root(&mut out, sys_tmp.clone());
     }
     let _ = homes;
     out
