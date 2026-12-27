@@ -230,11 +230,6 @@ impl Denied {
         open.extend(write_roots.iter().filter_map(|r| real(r)));
         open.extend(read_roots.iter().cloned());
         open.extend(project.as_deref().map(git_folders).unwrap_or_default());
-        open.extend(
-            ["TMPDIR", "TEMP", "TMP"]
-                .iter()
-                .filter_map(|n| real(Path::new(&var(n)?))),
-        );
         // Folders of the turn's own work: nothing in them may be closed by a pattern.
         let work: Vec<PathBuf> = open
             .iter()
@@ -307,13 +302,17 @@ impl Denied {
                 continue;
             }
             // A tool's other files are beside its `bin`, unless that parent is itself a closed
-            // root (`~/.docker/bin`, `$HOME`) or `~/.local` (which holds `~/.local/share/*`):
-            // then only the tool's `bin` folder stays open.
+            // root (`~/.docker/bin`, `$HOME`) or a home folder with sibling data/credentials
+            // (`~/.local`, `~/.cargo`, `~/go`): then only the tool's `bin` folder stays open.
             match dir.parent() {
                 Some(tool)
                     if dir.file_name() == Some(OsStr::new("bin"))
                         && !roots.iter().any(|r| r == tool)
-                        && !homes.iter().any(|h| tool == h.join(".local")) =>
+                        && !homes.iter().any(|h| {
+                            tool == h.join(".local")
+                                || tool == h.join(".cargo")
+                                || tool == h.join("go")
+                        }) =>
                 {
                     open.push(tool.to_path_buf());
                 }
@@ -1192,7 +1191,15 @@ fn host_closed_roots(homes: &[PathBuf], tmp_dir: Option<&Path>) -> Vec<PathBuf> 
     };
     #[cfg(target_os = "macos")]
     {
-        for p in ["/Users", "/Volumes", "/Network", "/tmp", "/private/tmp"] {
+        for p in [
+            "/Users",
+            "/Volumes",
+            "/Network",
+            "/tmp",
+            "/private/tmp",
+            "/var/tmp",
+            "/private/var/tmp",
+        ] {
             push(PathBuf::from(p));
         }
     }
@@ -2829,7 +2836,15 @@ mod tests {
     fn host_closed_roots_includes_drives_and_shared_temp() {
         let roots = host_closed_roots(&[], None);
         #[cfg(target_os = "macos")]
-        for expected in ["/Users", "/Volumes", "/Network", "/tmp", "/private/tmp"] {
+        for expected in [
+            "/Users",
+            "/Volumes",
+            "/Network",
+            "/tmp",
+            "/private/tmp",
+            "/var/tmp",
+            "/private/var/tmp",
+        ] {
             assert!(
                 roots.contains(&PathBuf::from(expected)),
                 "missing {expected} in {roots:?}"
@@ -2842,6 +2857,53 @@ mod tests {
             assert!(
                 roots.contains(&PathBuf::from(expected)),
                 "missing {expected} in {roots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incoming_tmpdir_env_never_reopens_closed_temp_dir() {
+        let h = Home::new(&["code/app/src/main.rs", "shared_tmp/other.txt"]);
+        let shared = h.at("shared_tmp");
+        let shared_s = shared.to_string_lossy().into_owned();
+        let d = Denied::build(
+            &Places {
+                homes: std::slice::from_ref(&h.root),
+                state: Some(&h.at(".tamma")),
+                codex: Some(&h.at(".codex")),
+                cwd: Some(&h.at("code/app")),
+                closed: std::slice::from_ref(&shared),
+                write_roots: &[],
+                read_roots: &[],
+            },
+            &|k| matches!(k, "TMPDIR" | "TEMP" | "TMP").then(|| shared_s.clone()),
+        )
+        .unwrap();
+        assert!(
+            closed(&d, &shared.join("other.txt")),
+            "incoming TMPDIR must not reopen closed shared temp dir: {d:?}"
+        );
+        #[cfg(unix)]
+        {
+            let link = h.root.join("tmp_link");
+            std::os::unix::fs::symlink(&shared, &link).unwrap();
+            let link_s = link.to_string_lossy().into_owned();
+            let d2 = Denied::build(
+                &Places {
+                    homes: std::slice::from_ref(&h.root),
+                    state: Some(&h.at(".tamma")),
+                    codex: Some(&h.at(".codex")),
+                    cwd: Some(&h.at("code/app")),
+                    closed: std::slice::from_ref(&shared),
+                    write_roots: &[],
+                    read_roots: &[],
+                },
+                &|k| (k == "TMPDIR").then(|| link_s.clone()),
+            )
+            .unwrap();
+            assert!(
+                closed(&d2, &shared.join("other.txt")),
+                "symlink TMPDIR must not reopen closed shared temp dir: {d2:?}"
             );
         }
     }

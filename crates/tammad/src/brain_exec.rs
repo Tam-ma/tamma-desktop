@@ -822,7 +822,7 @@ Return a JSON object with:
         // the name the Brain sent.
         let routed = role.canonical().as_str();
         let step_read_only = !permissions.needs_worktree();
-        let offline_sources = if step_read_only {
+        let offline_sources = if step_read_only && !is_review && !is_triage && !plans {
             TurnPermissions::offline_shell_sources(allowed_tools)
         } else {
             Vec::new()
@@ -1106,8 +1106,13 @@ Return a JSON object with:
             Ok(v) => match v.get("status").and_then(Value::as_str) {
                 Some("completed") => {
                     let raw_output = v.get("output").and_then(Value::as_str).unwrap_or_default();
+                    let trimmed_start = raw_output.trim_start();
+                    let looks_structured_json = trimmed_start.starts_with('{')
+                        || trimmed_start.starts_with('[')
+                        || trimmed_start.starts_with("```json");
                     let final_output = if !offline_sources.is_empty()
-                        && !raw_output.trim().is_empty()
+                        && !trimmed_start.is_empty()
+                        && !looks_structured_json
                         && !raw_output.starts_with("Note: Shell network access is disabled")
                     {
                         format!(
@@ -3586,6 +3591,7 @@ Return a JSON object with:
             required_session: None,
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 workflow_step: true,
+                sandbox_read_only: !permissions.needs_worktree(),
                 ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd),

@@ -95,7 +95,7 @@ fn random_profile_tag() -> String {
 /// Codex settings for a permission profile of Tamma's: `base` (`:workspace` writes only inside the
 /// project, `:read-only` nowhere except the per-run temp folder) without the paths in `denied`,
 /// with `write_roots` (`TAMMA_SANDBOX_WRITE_ROOTS`) writable too. Network is always off so
-/// commands cannot reach host Unix sockets or external hosts. A thread's `sandbox` field would
+/// commands cannot reach external hosts or local services. A thread's `sandbox` field would
 /// replace the profile, so it is left out. `tag` is a per-process random tag so nothing written
 /// beforehand can match the profile name.
 fn profile_config(
@@ -169,27 +169,43 @@ fn sandbox_matches_request(
             _ => return false,
         }
     }
+    if expected_read_only && ty == "workspaceWrite" {
+        // On a read-only step with a per-run temp dir, Codex reports `workspaceWrite` with
+        // `excludeTmpdirEnvVar: true`, `excludeSlashTmp: true`, and non-empty `writableRoots`
+        // containing ONLY the per-run temp dir (never omitted, never empty, never `cwd`).
+        let Some(tmp) = tmp_dir.map(normalize_sandbox_path) else {
+            return false;
+        };
+        let Some(roots) = sb.get("writableRoots").and_then(Value::as_array) else {
+            return false;
+        };
+        let excl_tmpdir = sb
+            .get("excludeTmpdirEnvVar")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let excl_slash = sb
+            .get("excludeSlashTmp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !excl_tmpdir || !excl_slash || roots.is_empty() {
+            return false;
+        }
+        for root in roots {
+            let Some(s) = root.as_str() else {
+                return false;
+            };
+            let norm = normalize_sandbox_path(Path::new(s));
+            if norm != tmp && !norm.starts_with(&tmp) {
+                return false;
+            }
+        }
+        return true;
+    }
     if let Some(roots) = sb.get("writableRoots").and_then(Value::as_array) {
         if expected_read_only {
             let Some(tmp) = tmp_dir.map(normalize_sandbox_path) else {
                 return roots.is_empty();
             };
-            // On a read-only step with a per-run temp dir, Codex reports `workspaceWrite` with
-            // `excludeTmpdirEnvVar: true`, `excludeSlashTmp: true`, and `writableRoots`
-            // containing ONLY the per-run temp dir (never empty, never `cwd`).
-            if ty == "workspaceWrite" {
-                let excl_tmpdir = sb
-                    .get("excludeTmpdirEnvVar")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let excl_slash = sb
-                    .get("excludeSlashTmp")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !excl_tmpdir || !excl_slash || roots.is_empty() {
-                    return false;
-                }
-            }
             for root in roots {
                 let Some(s) = root.as_str() else {
                     return false;
@@ -2807,11 +2823,17 @@ impl CodexDriver {
                 &ctx.sandbox_write_roots,
                 ctx.instance.account_home != crate::registry::AccountHome::Isolated,
                 &denied,
-                // Nobody is asked: only what the dial lets the agent do on its own.
-                ctx.dial.is_none_or(|dial| {
-                    tamma_decide::matrix::effective_level("fs.write")
-                        .is_some_and(|(level, _)| level <= dial)
-                }),
+                // Nobody is asked: only what the dial lets the agent do on its own, and never
+                // writable on a read-only step.
+                !req.sandbox_read_only
+                    && !req
+                        .allowed_tools
+                        .as_deref()
+                        .is_some_and(crate::tool_allowlist::is_strictly_read_only)
+                    && ctx.dial.is_none_or(|dial| {
+                        tamma_decide::matrix::effective_level("fs.write")
+                            .is_some_and(|(level, _)| level <= dial)
+                    }),
             )?,
             env: ctx.env.vars().clone(),
             cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
@@ -3436,7 +3458,7 @@ mod shared_folder_tests {
             let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
             let set = profile(&p);
             assert_eq!(set("extends"), base, "{home:?}: {p}");
-            // Network is always off for Codex commands so host sockets stay closed.
+            // Network is always off for Codex commands.
             assert_eq!(set("network.enabled"), false, "{home:?}: {p}");
             assert!(
                 set("network.allow_local_binding").is_null(),
@@ -3508,6 +3530,20 @@ mod shared_folder_tests {
         });
         assert!(sandbox_matches_request(
             &ok_ro,
+            true,
+            false,
+            Some(&cwd),
+            &[],
+            Some(&tmp),
+        ));
+        let bad_omitted_roots = json!({
+            "sandbox": {
+                "type": "workspaceWrite",
+                "networkAccess": false,
+            }
+        });
+        assert!(!sandbox_matches_request(
+            &bad_omitted_roots,
             true,
             false,
             Some(&cwd),
