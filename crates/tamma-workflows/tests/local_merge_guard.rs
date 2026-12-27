@@ -1139,3 +1139,93 @@ fn no_remote_blocked_local_merge_in_pr_step_returns_denied_on_both_steps_and_not
         "blocked-merge reason must be shown exactly once"
     );
 }
+
+#[test]
+fn no_remote_push_followed_by_local_merge_succeeds_at_dial_100() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::None));
+    let wf = fx.open_workflows(forge.clone(), 100);
+    let row = fx.start_run(&wf);
+
+    // Step 1: Push on a no-remote repo records a local `effect:git.push` row (`mode = "local"`,
+    // `merged = NULL`). That row must NOT be mistaken for a blocked local merge!
+    let r1 = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::Push, || false)
+        .unwrap();
+    assert_eq!(r1, CloudDelivered::DeliveredNoRemote);
+
+    // Step 2: Subsequent LocalMerge at dial 100 must succeed and merge into main.
+    let r2 = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || false)
+        .unwrap();
+    assert_eq!(r2, CloudDelivered::Delivered);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 1);
+    fx.assert_main_merged();
+}
+
+#[test]
+fn unreadable_related_run_blocks_local_merge_at_dial_100() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::None));
+    let wf = fx.open_workflows(forge.clone(), 100);
+    let parent = fx.start_run(&wf);
+
+    let child_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": parent.project_id,
+                "title": "child-corrupt-parent",
+                "repo_path": fx.repo.to_string_lossy(),
+                "parent_workflow_id": parent.workflow_id,
+                "wait": false
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Remove the parent workflow row so `load_workflow` fails when inspecting the family.
+    let db = rusqlite::Connection::open(fx.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+    db.execute(
+        "DELETE FROM workflows WHERE workflow_id = ?1",
+        [&parent.workflow_id],
+    )
+    .unwrap();
+
+    let child = wf.workflow_row(&child_id).unwrap();
+    let r = wf
+        .cloud_deliver_effects(&child, &fx.change, CloudDelivery::LocalMerge, || false)
+        .unwrap();
+    assert_eq!(r, CloudDelivered::Denied);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+    fx.assert_main_untouched();
+}
+
+#[test]
+fn dispatched_pr_create_without_result_blocks_local_merge_after_remote_removed() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::None));
+    let wf = fx.open_workflows(forge.clone(), 100);
+    let row = fx.start_run(&wf);
+
+    // Simulate a crash mid-PR-creation: `effect:forge.pr.create` is `dispatched` with `result IS NULL`,
+    // and the remote was removed before restart. Must fail closed (treat as PR possibly opened).
+    let db = rusqlite::Connection::open(fx.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO effects (effect_key, workflow_id, action_key, state, request, result, created_at, updated_at) \
+         VALUES (?1, ?2, 'effect:forge.pr.create', 'dispatched', '{}', NULL, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+        rusqlite::params![format!("{}:cloud-pr:g1", row.workflow_id), row.workflow_id],
+    )
+    .unwrap();
+
+    let r = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || false)
+        .unwrap();
+    assert_eq!(r, CloudDelivered::Denied);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+    fx.assert_main_untouched();
+}

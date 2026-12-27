@@ -11473,7 +11473,7 @@ impl Workflows {
             }
             if self
                 .has_local_merge_blocked_for_head(&wf, head)
-                .unwrap_or(false)
+                .unwrap_or(true)
             {
                 return Ok(CloudDelivered::Denied);
             }
@@ -11704,9 +11704,11 @@ impl Workflows {
             for id in &ids {
                 let pr_effect: Option<i64> = c
                     .query_row(
-                        "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state IN ('done', 'dispatched') \
-                         AND (json_extract(result, '$.pr.number') IS NOT NULL \
-                              OR (action_key = 'effect:forge.pr.create' AND json_extract(result, '$.mode') = 'github')) LIMIT 1",
+                        "SELECT 1 FROM effects WHERE workflow_id = ?1 \
+                         AND ((state = 'dispatched' AND action_key = 'effect:forge.pr.create' AND result IS NULL) \
+                              OR (state IN ('done', 'dispatched') \
+                                  AND (json_extract(result, '$.pr.number') IS NOT NULL \
+                                       OR (action_key = 'effect:forge.pr.create' AND json_extract(result, '$.mode') = 'github')))) LIMIT 1",
                         [id],
                         |r| r.get(0),
                     )
@@ -11714,14 +11716,13 @@ impl Workflows {
                 if pr_effect.is_some() {
                     return Ok(true);
                 }
-                if let Ok(row) = load_workflow(c, id) {
-                    if row.outputs.values().any(|v| {
-                        v.get("pr").and_then(|p| p.get("number")).is_some()
-                            || (v.get("mode").and_then(Value::as_str) == Some("github")
-                                && v.get("pr").is_some())
-                    }) {
-                        return Ok(true);
-                    }
+                let row = load_workflow(c, id)?;
+                if row.outputs.values().any(|v| {
+                    v.get("pr").and_then(|p| p.get("number")).is_some()
+                        || (v.get("mode").and_then(Value::as_str) == Some("github")
+                            && v.get("pr").is_some())
+                }) {
+                    return Ok(true);
                 }
             }
             Ok(false)
@@ -11793,6 +11794,7 @@ impl Workflows {
             let found: Option<i64> = c
                 .query_row(
                     "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state = 'done' \
+                     AND action_key IN ('effect:git.merge.base', 'effect:forge.pr.merge') \
                      AND json_extract(result, '$.mode') = 'local' \
                      AND json_extract(result, '$.merged') = 1 \
                      AND json_extract(result, '$.head') = ?2 LIMIT 1",
@@ -11814,6 +11816,7 @@ impl Workflows {
             let found: Option<i64> = c
                 .query_row(
                     "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state = 'done' \
+                     AND action_key IN ('effect:git.merge.base', 'effect:forge.pr.merge') \
                      AND json_extract(result, '$.mode') = 'local' \
                      AND (json_extract(result, '$.merged') IS NULL OR json_extract(result, '$.merged') != 1) \
                      AND json_extract(result, '$.head') = ?2 LIMIT 1",
