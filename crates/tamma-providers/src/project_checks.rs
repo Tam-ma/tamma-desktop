@@ -572,14 +572,35 @@ fn safe_git_command(
 ) -> Option<tamma_core::process::Cmd> {
     let mut env: Vec<(String, String)> = raw_env
         .iter()
-        .filter(|(k, _)| !SCRUBBED_GIT_ENV.iter().any(|s| k.eq_ignore_ascii_case(s)))
+        .filter(|(k, _)| {
+            let up = k.to_ascii_uppercase();
+            !SCRUBBED_GIT_ENV.iter().any(|s| s.eq_ignore_ascii_case(k))
+                && !up.starts_with("GIT_CONFIG_KEY_")
+                && !up.starts_with("GIT_CONFIG_VALUE_")
+        })
         .cloned()
         .collect();
     env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+    env.push(("GIT_ALLOW_PROTOCOL".into(), String::new()));
     #[cfg(windows)]
     env.push((tamma_core::tool_path::NO_CWD_EXE_SEARCH.into(), "1".into()));
-    let mut full_args = vec!["--no-optional-locks".to_owned()];
+    let mut full_args = vec![
+        "--no-optional-locks".to_owned(),
+        "-c".to_owned(),
+        "core.fsmonitor=false".to_owned(),
+        "-c".to_owned(),
+        "core.pager=cat".to_owned(),
+        "-c".to_owned(),
+        "safe.bareRepository=explicit".to_owned(),
+        "-c".to_owned(),
+        "core.alternateRefsCommand=".to_owned(),
+        "-c".to_owned(),
+        "gc.auto=0".to_owned(),
+        "-c".to_owned(),
+        "maintenance.auto=false".to_owned(),
+    ];
     full_args.extend(args.iter().map(|a| (*a).to_owned()));
     let mut cmd = crate::detect::build_command_no_window("git", &full_args, &env).ok()?;
     cmd.env_clear()

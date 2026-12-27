@@ -122,6 +122,10 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "GIT_SSH_COMMAND",
     "GIT_SSH",
     "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_NO_LAZY_FETCH",
     // Set by the launcher: no pager for an agent's commands.
     "GIT_PAGER",
     "PAGER",
@@ -139,6 +143,26 @@ const FORBIDDEN_EXACT: &[&str] = &[
 
 /// The pager variable the launcher sets to `cat` for every provider process.
 pub const AGENT_GIT_PAGER: &str = "GIT_PAGER";
+
+/// Git environment overrides applied to every launched agent process and confined shell command
+/// so repository-supplied Git settings (`core.fsmonitor`, `core.pager`, `core.alternateRefsCommand`,
+/// embedded bare repos, auto-gc, lazy fetch) cannot start external programs during Git reads.
+pub const AGENT_GIT_GUARD_ENV: &[(&str, &str)] = &[
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_CONFIG_COUNT", "6"),
+    ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+    ("GIT_CONFIG_VALUE_0", "false"),
+    ("GIT_CONFIG_KEY_1", "core.pager"),
+    ("GIT_CONFIG_VALUE_1", "cat"),
+    ("GIT_CONFIG_KEY_2", "safe.bareRepository"),
+    ("GIT_CONFIG_VALUE_2", "explicit"),
+    ("GIT_CONFIG_KEY_3", "core.alternateRefsCommand"),
+    ("GIT_CONFIG_VALUE_3", ""),
+    ("GIT_CONFIG_KEY_4", "gc.auto"),
+    ("GIT_CONFIG_VALUE_4", "0"),
+    ("GIT_CONFIG_KEY_5", "maintenance.auto"),
+    ("GIT_CONFIG_VALUE_5", "false"),
+];
 
 /// Prefixes for loader injection and cloud/provider credential families.
 const FORBIDDEN_PREFIXES: &[&str] = &[
@@ -158,6 +182,8 @@ const FORBIDDEN_PREFIXES: &[&str] = &[
     "VERTEX_",
     "BEDROCK_",
     "TAMMA_",
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
 ];
 
 /// Substrings marking credential-shaped variables.
@@ -210,7 +236,15 @@ pub fn is_reserved_name(key: &str) -> bool {
     let k = upper(key);
     ISOLATION_VARS.contains(&k.as_str())
         || FORBIDDEN_EXACT.contains(&k.as_str())
-        || ["LD_", "DYLD_", "TAMMA_"].iter().any(|p| k.starts_with(p))
+        || [
+            "LD_",
+            "DYLD_",
+            "TAMMA_",
+            "GIT_CONFIG_KEY_",
+            "GIT_CONFIG_VALUE_",
+        ]
+        .iter()
+        .any(|p| k.starts_with(p))
 }
 
 /// Whether a name looks like it holds a credential (`API_KEY`, `TOKEN`, `SECRET`, ...).
@@ -508,6 +542,12 @@ impl LaunchEnv {
         for key in [AGENT_GIT_PAGER, "PAGER"] {
             vars.insert(key.into(), "cat".into());
             owned.insert(key.into());
+        }
+        // Guard Git reads in agent sessions against repository-configured external monitors,
+        // alternate-refs commands, embedded bare repositories, auto-gc, and lazy fetches.
+        for &(key, val) in AGENT_GIT_GUARD_ENV {
+            vars.insert(key.into(), val.into());
+            owned.insert(upper(key));
         }
         // Loopback never goes through a proxy, and ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/
         // `CURL_HOME`/`WGETRC` are excluded by `BASE_ALLOWLIST` and `FORBIDDEN_EXACT`.

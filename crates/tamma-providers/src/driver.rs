@@ -2432,7 +2432,13 @@ impl TurnExecutionContext {
     /// weaker than when it read this process alone. A rule that reads a value weighs both: the
     /// launch value (or its absence) and this process's.
     pub fn record_inherited_env<'a>(&self, launch: impl IntoIterator<Item = (&'a str, &'a str)>) {
-        let env = InheritedEnv::launched(launch, tamma_decide::matrix::host_disk::vars_os());
+        // Exclude ONLY the exact `(key, value)` pairs injected by Tamma's own `AGENT_GIT_GUARD_ENV`
+        // from the launched child view so `git_env_set` and hook checks still fail closed for any
+        // ambient/host or modified `GIT_CONFIG_*` / `GIT_NO_LAZY_FETCH` variable.
+        let filtered = launch
+            .into_iter()
+            .filter(|&(k, v)| !crate::launch_env::AGENT_GIT_GUARD_ENV.contains(&(k, v)));
+        let env = InheritedEnv::launched(filtered, tamma_decide::matrix::host_disk::vars_os());
         *self
             .inherited_env
             .lock()
