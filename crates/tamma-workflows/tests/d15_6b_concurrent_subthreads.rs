@@ -119,7 +119,6 @@ fn concurrent_requirements_and_debug_flows_run_in_distinct_subthreads_while_orc_
             args: json!({"definition_id": "adl.plan"}),
         }],
     ));
-    h.chat.push(chat_reply("Flow A started.", vec![]));
     let turn_a = wf
         .orc_project_chat_from(
             json!({"project_id": "proj", "text": "Let people export invoices"}),
@@ -162,7 +161,6 @@ fn concurrent_requirements_and_debug_flows_run_in_distinct_subthreads_while_orc_
             args: json!({"definition_id": "adl.plan"}),
         }],
     ));
-    h.chat.push(chat_reply("Flow B started.", vec![]));
     let turn_b = wf
         .orc_project_chat_from(
             json!({"project_id": "proj", "text": "Debug the checkout timeout crash"}),
@@ -525,7 +523,6 @@ fn five_plus_concurrent_top_level_subthreads_permitted_by_hardware_or_user_setti
                 args: json!({"definition_id": "adl.plan"}),
             }],
         ));
-        h.chat.push(chat_reply("Started.", vec![]));
         let out = wf
             .orc_project_chat_from(
                 json!({"project_id": "proj", "text": format!("Build concurrent feature #{i}")}),
