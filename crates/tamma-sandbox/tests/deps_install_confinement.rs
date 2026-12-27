@@ -13,6 +13,7 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(unix)]
 use std::path::PathBuf;
 use tamma_sandbox::{Policy, PolicyError, Purpose, RunPaths};
 
