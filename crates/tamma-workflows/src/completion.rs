@@ -11537,6 +11537,33 @@ mod tests {
             temp.path().join("workflows"),
             tamma_core::agent_pids::AgentPidRegistry::new(),
         );
+        #[derive(Debug)]
+        struct ConfinedTestRunner(crate::ports::ProcessRunner);
+        impl crate::ports::CommandRunner for ConfinedTestRunner {
+            fn run(
+                &self,
+                cwd: &Path,
+                argv: &[String],
+                timeout: std::time::Duration,
+            ) -> crate::ports::CommandOutcome {
+                self.0.run(cwd, argv, timeout)
+            }
+            fn run_cancellable_with(
+                &self,
+                cwd: &Path,
+                argv: &[String],
+                timeout: std::time::Duration,
+                cancelled: &(dyn Fn() -> bool + Send + Sync),
+            ) -> crate::ports::CommandOutcome {
+                self.0.run_cancellable_with(cwd, argv, timeout, cancelled)
+            }
+            fn is_confined(&self) -> bool {
+                true
+            }
+        }
+        config.ports.runner = Arc::new(ConfinedTestRunner(crate::ports::ProcessRunner::new(
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )));
         config.ports.workspace = Some(workspace);
         let wf = Workflows::open(config, crate::events::null_sink()).unwrap();
         ReuseRepo {
