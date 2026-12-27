@@ -886,6 +886,7 @@ Return a JSON object with:
             quota_switch: Default::default(),
             exclude_accounts: Vec::new(),
             private_folder: false,
+            require_approval_gate: false,
         };
         drop(input);
         let scope = spec.cwd.clone();
@@ -3703,6 +3704,7 @@ Return a JSON object with:
             quota_switch: Default::default(),
             exclude_accounts: excluded_accounts,
             private_folder: false,
+            require_approval_gate: false,
         };
         drop(input);
 

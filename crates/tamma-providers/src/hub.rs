@@ -676,6 +676,14 @@ pub struct TurnSpec {
     /// call asks. Ignored when `cwd` is set. Not settable over `provider.turn.run`.
     #[serde(skip)]
     pub private_folder: bool,
+    /// Requires a driver that asks Tamma before executing commands or file edits
+    /// ([`crate::driver::Capabilities::asks_before_actions`]). When set, if the primary selected
+    /// account cannot ask, the turn stops with [`APPROVAL_GATE_REQUIRED`] naming the program and
+    /// which configured programs can run it (never silently switching), and no fallback or
+    /// resumed turn may ever start an account that cannot ask. Not settable over
+    /// `provider.turn.run`.
+    #[serde(skip)]
+    pub require_approval_gate: bool,
 }
 
 /// The account change admitted by governance.
@@ -1308,6 +1316,9 @@ pub struct StartAt {
 /// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
 /// turn.
 pub const RESTRICTIONS_UNENFORCED: &str = "provider_turn.restrictions_unenforced";
+/// Structured reason carried by [`HubError::data`] when a turn requires a provider that asks
+/// before running commands or editing files and the selected program (or all candidates) cannot.
+pub const APPROVAL_GATE_REQUIRED: &str = "provider_turn.approval_gate_required";
 /// A turn was refused because its route (`workflow_id`) already has a live turn: one route key
 /// holds one live turn. A caller that must not wait (a person's message to the Orchestrator)
 /// runs on a key of its own instead.
@@ -2815,6 +2826,43 @@ fn restrictions_unenforced(attempts: &[Value]) -> HubError {
     .with_data(json!({
         "reason": RESTRICTIONS_UNENFORCED,
         "error_kind": ErrorKind::Unsupported,
+        "attempts": attempts,
+    }))
+}
+
+fn program_display_label(inst: &ProviderInstance) -> String {
+    let name = inst.display_name.trim();
+    if name.is_empty() {
+        inst.instance_id.as_str().to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn approval_gate_required(
+    rejected_program: &str,
+    eligible_programs: &[String],
+    attempts: &[Value],
+) -> HubError {
+    let message = if eligible_programs.is_empty() {
+        format!(
+            "{rejected_program} cannot run this step because it does not ask before running \
+             commands or editing files, and none of your other set-up programs can. Set up a \
+             program that asks before actions (such as Claude Code, Codex, or OpenCode serve) to \
+             continue."
+        )
+    } else {
+        format!(
+            "{rejected_program} cannot run this step because it does not ask before running \
+             commands or editing files. Switch to one of your set-up programs that can: {}.",
+            eligible_programs.join(", ")
+        )
+    };
+    HubError::invalid(message).with_data(json!({
+        "reason": APPROVAL_GATE_REQUIRED,
+        "error_kind": ErrorKind::Unsupported,
+        "rejected_program": rejected_program,
+        "eligible_programs": eligible_programs,
         "attempts": attempts,
     }))
 }
@@ -9697,13 +9745,22 @@ impl ProviderHub {
                 } else {
                     None
                 };
-                if !caps.satisfies(spec.allowed_tools.as_deref()) {
+                if (spec.require_approval_gate && !caps.asks_before_actions)
+                    || !caps.satisfies(spec.allowed_tools.as_deref())
+                {
                     // Defence in depth: routing already excluded non-enforcing accounts, but
                     // capabilities can change between the gate and dispatch. Never dispatch.
                     let _ = inner.attempts.finish(&fence);
                     inner.state.cost.release(&fence.attempt_id);
                     self.save(inner)?;
                     self.emit(events);
+                    if spec.require_approval_gate && !caps.asks_before_actions {
+                        return Err(approval_gate_required(
+                            &program_display_label(&inst),
+                            &[],
+                            &attempts,
+                        ));
+                    }
                     return Err(restrictions_unenforced(&attempts));
                 }
                 // A recovery trial is recorded once it will really be sent (after the budget
@@ -9870,6 +9927,7 @@ impl ProviderHub {
                         != "orchestrator",
                     private_folder: private,
                     sandbox_read_only,
+                    require_approval_gate: spec.require_approval_gate,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -10327,7 +10385,7 @@ impl ProviderHub {
         fallback: Option<&ProviderChain>,
         pending: Option<&PendingSwitch>,
     ) -> Result<Option<BTreeSet<String>>, HubError> {
-        if spec.allowed_tools.is_none() && spec.max_turns.is_none() {
+        if spec.allowed_tools.is_none() && spec.max_turns.is_none() && !spec.require_approval_gate {
             return Ok(None);
         }
         crate::driver::validate_restrictions(spec.allowed_tools.as_deref(), spec.max_turns)
@@ -10341,11 +10399,11 @@ impl ProviderHub {
             })?;
         // `max_turns` alone never excludes any account or driver: drivers that enforce it
         // natively apply it, and others run without a turn cap.
-        if spec.allowed_tools.is_none() {
+        if spec.allowed_tools.is_none() && !spec.require_approval_gate {
             return Ok(None);
         }
         let strict = spec.strict_pin && spec.model.is_some();
-        let (instances, candidate_ids) = {
+        let (instances, candidate_ids, route_current_id) = {
             let inner = self.lock();
             let mut candidate_ids: Vec<String> = inner
                 .state
@@ -10399,8 +10457,14 @@ impl ProviderHub {
                 })
                 .unwrap_or_default();
             if let Some(pending) = pending {
-                candidate_ids.push(pending.selection.instance_id.clone());
+                candidate_ids.insert(0, pending.selection.instance_id.clone());
             }
+            let route_current_id = inner
+                .state
+                .routes
+                .get(&spec.workflow_id)
+                .and_then(|r| r.current.as_ref())
+                .map(|sel| sel.instance_id.clone());
             let instances: Vec<ProviderInstance> = inner
                 .state
                 .registry
@@ -10408,26 +10472,94 @@ impl ProviderHub {
                 .into_iter()
                 .cloned()
                 .collect();
-            (instances, candidate_ids)
+            (instances, candidate_ids, route_current_id)
         };
         let mut unenforcing = BTreeSet::new();
         let mut usable = false;
+        let mut asks_keys: BTreeSet<String> = BTreeSet::new();
+        let mut eligible_labels: Vec<String> = Vec::new();
         for inst in &instances {
-            let enforces = self.context(inst).is_ok_and(|ctx| {
-                let caps = self.factory.driver(inst).capabilities(&ctx);
-                (!spec.ephemeral || caps.cancellation)
-                    && caps.satisfies(spec.allowed_tools.as_deref())
-            });
+            let (asks, enforces) = self
+                .context(inst)
+                .map(|ctx| {
+                    let caps = self.factory.driver(inst).capabilities(&ctx);
+                    let asks = caps.asks_before_actions;
+                    let enforces = (!spec.ephemeral || caps.cancellation)
+                        && (!spec.require_approval_gate || asks)
+                        && caps.satisfies(spec.allowed_tools.as_deref());
+                    (asks, enforces)
+                })
+                .unwrap_or((false, false));
+            if asks {
+                asks_keys.insert(inst.instance_id.fold_key());
+            }
             if !enforces {
                 unenforcing.insert(inst.instance_id.fold_key());
-            } else if candidate_ids
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(inst.instance_id.as_str()))
-            {
-                usable = true;
+            } else {
+                if inst.admissible() {
+                    let label = program_display_label(inst);
+                    if !eligible_labels.contains(&label) {
+                        eligible_labels.push(label);
+                    }
+                }
+                if candidate_ids
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(inst.instance_id.as_str()))
+                {
+                    usable = true;
+                }
+            }
+        }
+        // When `require_approval_gate` is set, never silently switch away from a primary
+        // program that cannot ask before actions: stop before starting and tell the person
+        // which program cannot be used and which of their set-up programs can. Skip removed
+        // or inadmissible `route.current` so normal failover can run on an active asking account.
+        if spec.require_approval_gate {
+            let active_route_id = route_current_id.as_deref().filter(|rid| {
+                instances
+                    .iter()
+                    .any(|i| i.instance_id.as_str().eq_ignore_ascii_case(rid) && i.admissible())
+            });
+            let primary_id = spec
+                .model
+                .as_ref()
+                .map(|m| m.instance_id.as_str())
+                .or_else(|| pending.map(|p| p.selection.instance_id.as_str()))
+                .or_else(|| spec.start_at.as_ref().map(|s| s.instance_id.as_str()))
+                .or(active_route_id)
+                .or_else(|| candidate_ids.first().map(String::as_str));
+            if let Some(pid) = primary_id {
+                if let Some(primary_inst) = instances
+                    .iter()
+                    .find(|i| i.instance_id.as_str().eq_ignore_ascii_case(pid) && i.admissible())
+                {
+                    if !asks_keys.contains(&primary_inst.instance_id.fold_key()) {
+                        return Err(approval_gate_required(
+                            &program_display_label(primary_inst),
+                            &eligible_labels,
+                            &[],
+                        ));
+                    }
+                }
             }
         }
         if !usable && !candidate_ids.is_empty() {
+            if spec.require_approval_gate {
+                let first_non_asking = candidate_ids.iter().find_map(|pid| {
+                    instances.iter().find(|i| {
+                        i.instance_id.as_str().eq_ignore_ascii_case(pid)
+                            && i.admissible()
+                            && !asks_keys.contains(&i.instance_id.fold_key())
+                    })
+                });
+                if let Some(inst) = first_non_asking {
+                    return Err(approval_gate_required(
+                        &program_display_label(inst),
+                        &eligible_labels,
+                        &[],
+                    ));
+                }
+            }
             return Err(restrictions_unenforced(&[]));
         }
         Ok(Some(unenforcing))

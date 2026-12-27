@@ -4953,17 +4953,16 @@ fn gridcalc_requirements_reads_under_the_dial_never_ask_the_person() {
     let model = Model::new();
     let (hub, factory) = scripted_hub_and_factory(&h.base);
     let account = factory.account("a");
-    // assess (score-ambiguity): the recorded grep pipe, values filled in.
+    // assess (score-ambiguity): an in-allowlist Grep read.
     account.next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
-        approval_tool: Some("Bash".into()),
-        approval_input: Some(json!({"command":
-            "grep -nE 'sort|order' src/grid.js README.md | sort -u -t: -k1,1 | head ; grep -nE 'cell' src/grid.js README.md | head"})),
+        approval_tool: Some("Grep".into()),
+        approval_input: Some(json!({"pattern": "sort|order", "path": "src/grid.js"})),
         ..Default::default()
     });
-    // write (define-acceptance-criteria): the recorded Tamma MCP read.
+    // write (define-acceptance-criteria): an in-allowlist Read.
     account.next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
-        approval_tool: Some("mcp__tamma__tamma_workflow_status".into()),
-        approval_input: Some(json!({})),
+        approval_tool: Some("Read".into()),
+        approval_input: Some(json!({"file_path": repo.join("src/grid.js").to_string_lossy()})),
         ..Default::default()
     });
     let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
@@ -5026,6 +5025,62 @@ fn gridcalc_requirements_reads_under_the_dial_never_ask_the_person() {
             tamma_providers::driver::ApprovalDecision::AllowOnce
         ],
         "both reads run without the person"
+    );
+}
+
+#[test]
+fn requirements_denies_shell_and_mcp_reads_without_asking() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/grid.js"), "export function sortRows() {}\n").unwrap();
+    let model = Model::new();
+    let (hub, factory) = scripted_hub_and_factory(&h.base);
+    let account = factory.account("a");
+    // Shell and MCP tools are outside the fixed ["read", "grep", "glob"] allowlist.
+    account.next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+        approval_tool: Some("Bash".into()),
+        approval_input: Some(json!({"command": "grep -nE 'sort|order' src/grid.js"})),
+        ..Default::default()
+    });
+    account.next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+        approval_tool: Some("mcp__tamma__tamma_workflow_status".into()),
+        approval_input: Some(json!({})),
+        ..Default::default()
+    });
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let mut cfg = h.config();
+    cfg.ports.requirements = Arc::new(ThroughHub {
+        scripted: model.clone(),
+        hub: tamma_workflows::ports::HubRequirements::new(hub, turns.clone()),
+    });
+    cfg.requirements.gate_work = true;
+    let wf = Arc::new(Workflows::open(cfg, tamma_workflows::null_sink()).unwrap());
+    wf.confirm_caller_test_commands_for_tests();
+    h.seed_finished_tutorial();
+    set_dial(&wf, 75);
+
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Grid sort",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Sort the grid rows by any column",
+                "input": {"original_request": "Sort the grid rows by any column"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    let decisions = account.decisions();
+    assert_eq!(decisions.len(), 2);
+    assert!(
+        decisions
+            .iter()
+            .all(|d| matches!(d, tamma_providers::driver::ApprovalDecision::Deny { .. })),
+        "shell and MCP calls outside [read, grep, glob] must be denied without asking: {decisions:?}"
     );
 }
 

@@ -2242,6 +2242,10 @@ impl CodexDriver {
             &guard,
             &conn.profile_tag,
         );
+        if req.require_approval_gate {
+            params["approvalPolicy"] = json!("untrusted");
+            params["approvalsReviewer"] = json!("user");
+        }
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
                 params["threadId"] = json!(safe_token("native thread id", id)?);
@@ -2412,9 +2416,11 @@ impl CodexDriver {
         if let Some(cwd) = &ctx.cwd {
             turn_params["cwd"] = json!(cwd);
         }
-        if let Some(tools) = req.allowed_tools.as_deref() {
+        if req.allowed_tools.is_some() || req.require_approval_gate {
             turn_params["approvalPolicy"] = json!("untrusted");
             turn_params["approvalsReviewer"] = json!("user");
+        }
+        if let Some(tools) = req.allowed_tools.as_deref() {
             // When the thread already runs under a `tamma-` profile, that profile extends
             // `:read-only` without network and carries the closed-paths list; sending
             // `sandboxPolicy` on `turn/start` could replace the profile. Keep it only where
@@ -2680,7 +2686,9 @@ impl CodexDriver {
                 Acquire::NoAppServer(_)
                     if transport == CodexTransport::Auto
                         && !req.fork_session
-                        && req.allowed_tools.is_none() =>
+                        && req.allowed_tools.is_none()
+                        && !req.sandbox_read_only
+                        && !req.require_approval_gate =>
                 {
                     return self.run_exec(ctx, req, exec);
                 }
@@ -3204,6 +3212,7 @@ impl ProviderDriver for CodexDriver {
                 c.model_discovery = true;
                 c.enforces_tool_allowlist = true;
                 c.tool_allowlist_requires_read = true;
+                c.asks_before_actions = true;
                 c.notes.push(if t == CodexTransport::Auto {
                     "transport: persistent codex app-server (exec fallback when unavailable and unrestricted)"
                         .into()

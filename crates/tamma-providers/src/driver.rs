@@ -378,6 +378,10 @@ pub struct Capabilities {
     /// `sandbox_verified = false` (strict fail-closed).
     #[serde(default)]
     pub supports_command_sandbox: bool,
+    /// Whether this driver, in the transport/mode it will actually start in, asks Tamma for
+    /// approval before executing commands or file edits. Defaults to `false` (unknown = no).
+    #[serde(default)]
+    pub asks_before_actions: bool,
     /// Human-readable notes (version gates, unsupported reasons).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -403,6 +407,7 @@ impl Capabilities {
             tool_allowlist_requires_read: false,
             enforces_max_turns: false,
             supports_command_sandbox: false,
+            asks_before_actions: false,
             notes: Vec::new(),
         }
     }
@@ -740,6 +745,10 @@ pub struct TurnRequest {
     /// Reading-only step whose shell commands must not write to the project folder.
     #[serde(default)]
     pub sandbox_read_only: bool,
+    /// Turn requires a driver that asks Tamma before executing commands or file edits
+    /// ([`Capabilities::asks_before_actions`]); drivers without an approval gate are never started.
+    #[serde(default)]
+    pub require_approval_gate: bool,
 }
 
 impl TurnRequest {
@@ -767,6 +776,7 @@ impl TurnRequest {
             own_mcp_only: false,
             private_folder: false,
             sandbox_read_only: false,
+            require_approval_gate: false,
         }
     }
 
@@ -777,12 +787,13 @@ impl TurnRequest {
         self.allowed_tools.is_some()
     }
 
-    /// Fails a tool-restricted turn closed for a driver/transport that cannot enforce a tool
-    /// allowlist. Call it before spawning, connecting or sending anything.
+    /// Fails a tool-restricted or approval-gated turn closed for a driver/transport that cannot
+    /// enforce a tool allowlist or ask before actions. Call it before spawning, connecting or
+    /// sending anything.
     pub fn reject_restricted(&self, transport: &str) -> Result<(), ProviderError> {
-        if self.is_restricted() {
+        if self.is_restricted() || self.require_approval_gate {
             return Err(ProviderError::unsupported(format!(
-                "{transport} cannot enforce a tool allowlist; the restricted turn was not started"
+                "{transport} cannot enforce a tool allowlist or approval gate; the turn was not started"
             )));
         }
         Ok(())

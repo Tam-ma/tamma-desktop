@@ -2249,7 +2249,9 @@ impl ExtraHarnessDriver {
                         overlay.extend(mcp_obj);
                     }
                 }
-                if req.allowed_tools.is_some() && transport == OpenCodeTransport::ServeBridge {
+                if (req.allowed_tools.is_some() || req.require_approval_gate)
+                    && transport == OpenCodeTransport::ServeBridge
+                {
                     // Ask Tamma before executing any tool so the shared allowlist / orchestrator
                     // gate decides every call pre-execution.
                     overlay.insert("permission".into(), json!({ "*": "ask" }));
@@ -2290,7 +2292,8 @@ impl ExtraHarnessDriver {
                                 )
                             },
                         )?;
-                        let require_permission_policy = req.allowed_tools.is_some();
+                        let require_permission_policy =
+                            req.allowed_tools.is_some() || req.require_approval_gate;
                         let (start, deferred_prompt) = if require_permission_policy {
                             // Two-phase handshake: do NOT send the prompt in `start`. The bridge
                             // must first confirm the effective `{"*": "ask"}` policy on the actual
@@ -2498,6 +2501,7 @@ impl ProviderDriver for ExtraHarnessDriver {
                 }
                 Ok(OpenCodeTransport::ServeBridge) => {
                     c.enforces_tool_allowlist = true;
+                    c.asks_before_actions = true;
                     c.notes.push(
                         "transport: opencode serve bridge (approvals reply `once`; tool allowlist enforced via permission.asked)".into(),
                     );
