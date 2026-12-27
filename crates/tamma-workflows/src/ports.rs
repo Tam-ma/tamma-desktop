@@ -2977,7 +2977,9 @@ pub trait Forge: Send + Sync + Debug {
     /// project binding, network reachability, or access. Callers must treat `Err` as `true`
     /// (fail closed: never merge locally when remote presence cannot be verified).
     fn try_has_remote(&self, _repo: &std::path::Path) -> Result<bool, PortError> {
-        Ok(false)
+        Err(PortError::fatal(
+            "no forge connector here can check repository remotes",
+        ))
     }
     /// Makes one stale-item edit, reading the pull request first: `{"changed": false}` when
     /// it already says what the edit would make it say (an edit is never made twice).
@@ -3089,7 +3091,9 @@ impl Forge for RecordingForge {
         let result = match req.action_key.as_str() {
             "effect:git.push" => json!({"pushed": req.branch, "head": req.head}),
             "effect:forge.pr.create" => json!({"number": n, "url": format!("local://pr/{n}")}),
-            "effect:forge.pr.merge" => json!({"merged": true, "pr": req.previous}),
+            "effect:forge.pr.merge" | "effect:git.merge.base" => {
+                json!({"merged": true, "pr": req.previous})
+            }
             other => json!({"performed": other}),
         };
         done.push((req.clone(), result.clone()));

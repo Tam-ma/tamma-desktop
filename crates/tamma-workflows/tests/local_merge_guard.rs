@@ -294,7 +294,9 @@ fn opened_pr_blocks_subsequent_local_merge_including_after_restart() {
         .unwrap();
     assert_eq!(r1, CloudDelivered::Delivered);
 
-    // Step 2: server sends LocalMerge immediately -> must be Denied, main untouched.
+    // Step 2: server sends LocalMerge immediately -> returns Denied (so server ends as
+    // delivered_via_pr without claiming the PR was merged), main untouched, and notice names
+    // the PR with its link and says plainly it is not merged.
     let r2 = wf
         .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || false)
         .unwrap();
@@ -302,7 +304,20 @@ fn opened_pr_blocks_subsequent_local_merge_including_after_restart() {
     assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
     fx.assert_main_untouched();
 
-    // Step 3: reopen Workflows (simulating daemon restart) -> LocalMerge still Denied!
+    let db = rusqlite::Connection::open(fx.h.config().dir.join("workflows.sqlite")).unwrap();
+    let notice: String = db
+        .query_row(
+            "SELECT body FROM orc_messages WHERE body LIKE '%https://github.com/acme/app/pull/42%' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("notice naming the opened PR and its link must be recorded");
+    assert!(
+        notice.contains("#42") && notice.contains("not been merged"),
+        "notice must name PR #42 and state plainly it is not merged: {notice}"
+    );
+
+    // Step 3: reopen Workflows (simulating daemon restart) -> LocalMerge still returns Denied!
     let wf_restarted = fx.open_workflows(forge.clone(), 100);
     let row_restarted = wf_restarted.workflow_row(&row.workflow_id).unwrap();
     let r3 = wf_restarted
@@ -477,4 +492,650 @@ fn no_remote_merges_when_person_approves_at_dial_75() {
     assert_eq!(r1, CloudDelivered::Delivered);
     assert_eq!(*forge.local_merge_calls.lock().unwrap(), 1);
     fx.assert_main_merged();
+}
+
+#[test]
+fn restart_after_task_reject_without_marker_still_blocks_local_merge_at_dial_100() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::None));
+    let wf = fx.open_workflows(forge.clone(), 75);
+    let row = fx.start_run(&wf);
+
+    // Reject the git.merge.base task via task_respond.
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let wf_bg = wf.clone();
+    let wid = row.workflow_id.clone();
+    let responder = std::thread::spawn(move || {
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = CancelOnDrop(cancel_bg);
+        for _ in 0..200 {
+            let tasks = wf_bg
+                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = tasks["tasks"].as_array().and_then(|a| a.first()) {
+                let tid = t["task_id"].as_str().unwrap();
+                let rev = t["revision"].as_i64().unwrap();
+                wf_bg
+                    .task_respond(
+                        json!({
+                            "task_id": tid,
+                            "expected_revision": rev,
+                            "command_id": "cmd-reject-crash",
+                            "response": "reject",
+                            "reason": "no",
+                            "wait": false
+                        }),
+                        "local:test",
+                    )
+                    .unwrap();
+                std::mem::forget(_guard);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let r1 = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || {
+            cancel.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .unwrap();
+    assert!(responder.join().unwrap());
+    assert_eq!(r1, CloudDelivered::Denied);
+
+    // Simulate a crash right after `task_respond(reject)` before `delivery.refused` was written
+    // by deleting the `delivery.refused` receipt row from SQLite.
+    let db = rusqlite::Connection::open(fx.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "DELETE FROM receipts WHERE scope LIKE '%delivery.refused%'",
+        [],
+    )
+    .unwrap();
+
+    // After restart at dial 100, the rejected task row in `tasks` alone must still block LocalMerge.
+    let wf_restarted = fx.open_workflows(forge.clone(), 100);
+    let row_restarted = wf_restarted.workflow_row(&row.workflow_id).unwrap();
+    let r2 = wf_restarted
+        .cloud_deliver_effects(
+            &row_restarted,
+            &fx.change,
+            CloudDelivery::LocalMerge,
+            || false,
+        )
+        .unwrap();
+    assert_eq!(r2, CloudDelivered::Denied);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+    fx.assert_main_untouched();
+}
+
+#[test]
+fn no_remote_refusal_in_pull_request_blocks_subsequent_local_merge_without_reasking() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::None));
+    let wf = fx.open_workflows(forge.clone(), 75);
+    let row = fx.start_run(&wf);
+
+    // Reject the merge task during `PullRequest` on a no-remote repo.
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let wf_bg = wf.clone();
+    let wid = row.workflow_id.clone();
+    let responder = std::thread::spawn(move || {
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = CancelOnDrop(cancel_bg);
+        for _ in 0..200 {
+            let tasks = wf_bg
+                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = tasks["tasks"].as_array().and_then(|a| a.first()) {
+                let tid = t["task_id"].as_str().unwrap();
+                let rev = t["revision"].as_i64().unwrap();
+                assert_eq!(t["action_key"], "effect:git.merge.base");
+                wf_bg
+                    .task_respond(
+                        json!({
+                            "task_id": tid,
+                            "expected_revision": rev,
+                            "command_id": "cmd-reject-pr-step",
+                            "response": "reject",
+                            "reason": "no",
+                            "wait": false
+                        }),
+                        "local:test",
+                    )
+                    .unwrap();
+                std::mem::forget(_guard);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let r1 = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::PullRequest, || {
+            cancel.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .unwrap();
+    assert!(responder.join().unwrap());
+    assert_eq!(r1, CloudDelivered::Denied);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+
+    // Follow-up LocalMerge must return Denied immediately without creating a second task.
+    let r2 = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || false)
+        .unwrap();
+    assert_eq!(r2, CloudDelivered::Denied);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+    fx.assert_main_untouched();
+}
+
+#[test]
+fn sub_run_inherits_parent_refusal_and_opened_pr_guard() {
+    // 1. Parent opened a PR -> child sub-run LocalMerge ends cleanly as Delivered without merging.
+    {
+        let fx = RepoFixture::new();
+        let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::PresentWithPr));
+        let wf = fx.open_workflows(forge.clone(), 100);
+        let parent = fx.start_run(&wf);
+        let r1 = wf
+            .cloud_deliver_effects(&parent, &fx.change, CloudDelivery::PullRequest, || false)
+            .unwrap();
+        assert_eq!(r1, CloudDelivered::Delivered);
+
+        let child_start = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.plan",
+                    "project_id": parent.project_id,
+                    "title": "child",
+                    "repo_path": fx.repo.to_string_lossy(),
+                    "parent_workflow_id": parent.workflow_id,
+                    "wait": false
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let child = wf
+            .workflow_row(child_start["workflow_id"].as_str().unwrap())
+            .unwrap();
+        let r2 = wf
+            .cloud_deliver_effects(&child, &fx.change, CloudDelivery::LocalMerge, || false)
+            .unwrap();
+        assert_eq!(r2, CloudDelivered::Denied);
+        assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+        fx.assert_main_untouched();
+    }
+
+    // 2. Parent had a refusal -> child sub-run LocalMerge at dial 100 is Denied without merging.
+    {
+        let fx = RepoFixture::new();
+        let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::None));
+        let wf = fx.open_workflows(forge.clone(), 75);
+        let parent = fx.start_run(&wf);
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let wf_bg = wf.clone();
+        let wid = parent.workflow_id.clone();
+        let responder = std::thread::spawn(move || {
+            struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _guard = CancelOnDrop(cancel_bg);
+            for _ in 0..200 {
+                let tasks = wf_bg
+                    .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                    .unwrap();
+                if let Some(t) = tasks["tasks"].as_array().and_then(|a| a.first()) {
+                    let tid = t["task_id"].as_str().unwrap();
+                    let rev = t["revision"].as_i64().unwrap();
+                    wf_bg
+                        .task_respond(
+                            json!({
+                                "task_id": tid,
+                                "expected_revision": rev,
+                                "command_id": "cmd-reject-parent",
+                                "response": "reject",
+                                "reason": "no",
+                                "wait": false
+                            }),
+                            "local:test",
+                        )
+                        .unwrap();
+                    std::mem::forget(_guard);
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        });
+        assert_eq!(
+            wf.cloud_deliver_effects(&parent, &fx.change, CloudDelivery::LocalMerge, || {
+                cancel.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap(),
+            CloudDelivered::Denied
+        );
+        assert!(responder.join().unwrap());
+
+        let wf_100 = fx.open_workflows(forge.clone(), 100);
+        let child_start = wf_100
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.plan",
+                    "project_id": parent.project_id,
+                    "title": "child",
+                    "repo_path": fx.repo.to_string_lossy(),
+                    "parent_workflow_id": parent.workflow_id,
+                    "wait": false
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let child = wf_100
+            .workflow_row(child_start["workflow_id"].as_str().unwrap())
+            .unwrap();
+        let r2 = wf_100
+            .cloud_deliver_effects(&child, &fx.change, CloudDelivery::LocalMerge, || false)
+            .unwrap();
+        assert_eq!(r2, CloudDelivered::Denied);
+        assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+        fx.assert_main_untouched();
+    }
+}
+
+#[test]
+fn git_merge_base_rejects_override_below_100_and_ignores_forge_pr_merge_override() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::None));
+    let wf = fx.open_workflows(forge.clone(), 75);
+
+    // Lowering `git.merge.base` below its min_level (100) must be rejected.
+    let err = wf
+        .governance_action_override_set(
+            json!({
+                "action_id": "git.merge.base",
+                "level": 50
+            }),
+            "local:test",
+        )
+        .expect_err("git.merge.base must reject overrides below min_level=100");
+    assert!(
+        err.to_string().contains("100")
+            || err.to_string().to_lowercase().contains("floor")
+            || err.to_string().to_lowercase().contains("minimum")
+            || err.to_string().to_lowercase().contains("cannot"),
+        "unexpected error: {err}"
+    );
+
+    // Even if a stored `policy.action_overrides` entry lowers `forge.pr.merge.default`,
+    // `forge.pr.merge.non_default`, or tampers `git.merge.base` to 50, `git.merge.base` is
+    // clamped to its `min_level = 100` floor and still asks at dial 75.
+    {
+        let db = rusqlite::Connection::open(fx.h.config().dir.join("workflows.sqlite")).unwrap();
+        let overrides = json!({
+            "forge.pr.merge.default": {"level": 50},
+            "forge.pr.merge.non_default": {"level": 50},
+            "git.merge.base": {"level": 50}
+        });
+        db.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('policy.action_overrides', ?1)",
+            [overrides.to_string()],
+        )
+        .unwrap();
+    }
+    let wf = fx.open_workflows(forge.clone(), 75);
+    let row = fx.start_run(&wf);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let wf_bg = wf.clone();
+    let wid = row.workflow_id.clone();
+    let responder = std::thread::spawn(move || {
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = CancelOnDrop(cancel_bg);
+        for _ in 0..200 {
+            let tasks = wf_bg
+                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = tasks["tasks"].as_array().and_then(|a| a.first()) {
+                let tid = t["task_id"].as_str().unwrap();
+                let rev = t["revision"].as_i64().unwrap();
+                assert_eq!(t["action_key"], "effect:git.merge.base");
+                wf_bg
+                    .task_respond(
+                        json!({
+                            "task_id": tid,
+                            "expected_revision": rev,
+                            "command_id": "cmd-reject-override",
+                            "response": "reject",
+                            "reason": "no",
+                            "wait": false
+                        }),
+                        "local:test",
+                    )
+                    .unwrap();
+                std::mem::forget(_guard);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let r = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || {
+            cancel.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .unwrap();
+    assert!(
+        responder.join().unwrap(),
+        "lowering forge.pr.merge.default must not bypass git.merge.base"
+    );
+    assert_eq!(r, CloudDelivered::Denied);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+    fx.assert_main_untouched();
+}
+
+#[test]
+fn push_and_pr_refusals_block_local_merge_after_remote_removed_and_restart() {
+    // 1. Refused push -> remove remote -> restart at dial 100 -> LocalMerge is Denied.
+    {
+        let fx = RepoFixture::new();
+        let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::PresentWithPr));
+        // Dial 50: git.push asks (level 60).
+        let wf = fx.open_workflows(forge.clone(), 50);
+        let row = fx.start_run(&wf);
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let wf_bg = wf.clone();
+        let wid = row.workflow_id.clone();
+        let responder = std::thread::spawn(move || {
+            struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _guard = CancelOnDrop(cancel_bg);
+            for _ in 0..200 {
+                let tasks = wf_bg
+                    .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                    .unwrap();
+                if let Some(t) = tasks["tasks"].as_array().and_then(|a| a.first()) {
+                    let tid = t["task_id"].as_str().unwrap();
+                    let rev = t["revision"].as_i64().unwrap();
+                    assert_eq!(t["action_key"], "effect:git.push");
+                    wf_bg
+                        .task_respond(
+                            json!({
+                                "task_id": tid,
+                                "expected_revision": rev,
+                                "command_id": "cmd-reject-push",
+                                "response": "reject",
+                                "reason": "no",
+                                "wait": false
+                            }),
+                            "local:test",
+                        )
+                        .unwrap();
+                    std::mem::forget(_guard);
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        });
+        assert_eq!(
+            wf.cloud_deliver_effects(&row, &fx.change, CloudDelivery::PullRequest, || {
+                cancel.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap(),
+            CloudDelivered::Denied
+        );
+        assert!(responder.join().unwrap());
+
+        // Remove the remote so only the refusal guard can block LocalMerge.
+        *forge.state.lock().unwrap() = RemoteState::None;
+        let wf_restarted = fx.open_workflows(forge.clone(), 100);
+        let row_restarted = wf_restarted.workflow_row(&row.workflow_id).unwrap();
+        assert_eq!(
+            wf_restarted
+                .cloud_deliver_effects(
+                    &row_restarted,
+                    &fx.change,
+                    CloudDelivery::LocalMerge,
+                    || false
+                )
+                .unwrap(),
+            CloudDelivered::Denied
+        );
+        assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+        fx.assert_main_untouched();
+    }
+
+    // 2. Push allowed, PR create refused -> remove remote -> restart at dial 100 -> LocalMerge is Denied.
+    {
+        let fx = RepoFixture::new();
+        let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::PresentWithPr));
+        // Dial 50: both git.push (60) and forge.pr.create (65) ask; accept push, reject PR create.
+        let wf = fx.open_workflows(forge.clone(), 50);
+        let row = fx.start_run(&wf);
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let wf_bg = wf.clone();
+        let wid = row.workflow_id.clone();
+        let responder = std::thread::spawn(move || {
+            struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _guard = CancelOnDrop(cancel_bg);
+            let mut pushed = false;
+            for _ in 0..400 {
+                let tasks = wf_bg
+                    .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                    .unwrap();
+                if let Some(t) = tasks["tasks"].as_array().and_then(|a| a.first()) {
+                    let tid = t["task_id"].as_str().unwrap();
+                    let rev = t["revision"].as_i64().unwrap();
+                    let ak = t["action_key"].as_str().unwrap();
+                    if ak == "effect:git.push" {
+                        wf_bg
+                            .task_respond(
+                                json!({
+                                    "task_id": tid,
+                                    "expected_revision": rev,
+                                    "command_id": "cmd-accept-push-for-pr-test",
+                                    "response": "accept",
+                                    "wait": false
+                                }),
+                                "local:test",
+                            )
+                            .unwrap();
+                        pushed = true;
+                        continue;
+                    }
+                    assert_eq!(ak, "effect:forge.pr.create");
+                    assert!(pushed);
+                    wf_bg
+                        .task_respond(
+                            json!({
+                                "task_id": tid,
+                                "expected_revision": rev,
+                                "command_id": "cmd-reject-pr",
+                                "response": "reject",
+                                "reason": "no",
+                                "wait": false
+                            }),
+                            "local:test",
+                        )
+                        .unwrap();
+                    std::mem::forget(_guard);
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        });
+        assert_eq!(
+            wf.cloud_deliver_effects(&row, &fx.change, CloudDelivery::PullRequest, || {
+                cancel.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap(),
+            CloudDelivered::Denied
+        );
+        assert!(responder.join().unwrap());
+
+        *forge.state.lock().unwrap() = RemoteState::None;
+        let wf_restarted = fx.open_workflows(forge.clone(), 100);
+        let row_restarted = wf_restarted.workflow_row(&row.workflow_id).unwrap();
+        assert_eq!(
+            wf_restarted
+                .cloud_deliver_effects(
+                    &row_restarted,
+                    &fx.change,
+                    CloudDelivery::LocalMerge,
+                    || false
+                )
+                .unwrap(),
+            CloudDelivered::Denied
+        );
+        assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+        fx.assert_main_untouched();
+    }
+}
+
+#[test]
+fn sibling_inherits_refusal_and_opened_pr_guard() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::PresentWithPr));
+    let wf = fx.open_workflows(forge.clone(), 100);
+    let parent = fx.start_run(&wf);
+
+    let sibling_a_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": parent.project_id,
+                "title": "sibling-a",
+                "repo_path": fx.repo.to_string_lossy(),
+                "parent_workflow_id": parent.workflow_id,
+                "wait": false
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sibling_b_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": parent.project_id,
+                "title": "sibling-b",
+                "repo_path": fx.repo.to_string_lossy(),
+                "parent_workflow_id": parent.workflow_id,
+                "wait": false
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let sibling_a = wf.workflow_row(&sibling_a_id).unwrap();
+    let sibling_b = wf.workflow_row(&sibling_b_id).unwrap();
+
+    // Sibling A opens a PR -> Sibling B must not local-merge even if remote is later removed.
+    assert_eq!(
+        wf.cloud_deliver_effects(&sibling_a, &fx.change, CloudDelivery::PullRequest, || false)
+            .unwrap(),
+        CloudDelivered::Delivered
+    );
+    *forge.state.lock().unwrap() = RemoteState::None;
+    assert_eq!(
+        wf.cloud_deliver_effects(&sibling_b, &fx.change, CloudDelivery::LocalMerge, || false)
+            .unwrap(),
+        CloudDelivered::Denied
+    );
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+    fx.assert_main_untouched();
+}
+
+#[test]
+fn no_remote_blocked_local_merge_in_pr_step_returns_denied_on_both_steps_and_notes_once() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::None));
+    let wf = fx.open_workflows(forge.clone(), 100);
+    let row = fx.start_run(&wf);
+
+    // Dirty the starting branch so `land_local_into_root` leaves work on its branch instead of merging.
+    std::fs::write(fx.repo.join("app.txt"), "uncommitted person edit\n").unwrap();
+
+    // Open-PR step: local merge is blocked -> must return Denied (NOT DeliveredLocalReady/done)
+    // so the server does not mark the run as delivered_via_pr.
+    let r1 = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::PullRequest, || false)
+        .unwrap();
+    assert_eq!(r1, CloudDelivered::Denied);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 1);
+    assert_eq!(
+        fx.ws.git().head(&fx.repo).unwrap().unwrap(),
+        fx.base_oid,
+        "local main must stay at base commit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("app.txt")).unwrap(),
+        "uncommitted person edit\n"
+    );
+
+    // Server sends follow-up LocalMerge: must return Denied (not MergeBlocked/failed loop)
+    // and must not re-run the merge effect or duplicate the notice.
+    let r2 = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || false)
+        .unwrap();
+    assert_eq!(r2, CloudDelivered::Denied);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 1);
+    assert_eq!(
+        fx.ws.git().head(&fx.repo).unwrap().unwrap(),
+        fx.base_oid,
+        "local main must still stay at base commit"
+    );
+
+    let db = rusqlite::Connection::open(fx.h.config().dir.join("workflows.sqlite")).unwrap();
+    let notice_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM orc_messages WHERE body LIKE '%Not merged into your starting branch%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        notice_count, 1,
+        "blocked-merge reason must be shown exactly once"
+    );
 }

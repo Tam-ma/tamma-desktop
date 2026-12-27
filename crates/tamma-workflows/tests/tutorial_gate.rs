@@ -448,7 +448,7 @@ fn a_running_workflow_waits_in_needs_you_instead_of_failing() {
             break;
         }
         let task = pending_task(&wf, &id);
-        if task["action_key"] == "effect:forge.pr.merge" {
+        if task["action_key"] == "effect:git.merge.base" {
             break;
         }
         respond(&wf, &task, "accept", json!({}));
@@ -456,7 +456,7 @@ fn a_running_workflow_waits_in_needs_you_instead_of_failing() {
     }
     assert_eq!(
         pending_task(&wf, &id)["action_key"],
-        "effect:forge.pr.merge",
+        "effect:git.merge.base",
         "{st}"
     );
 }

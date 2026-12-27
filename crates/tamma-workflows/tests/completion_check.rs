@@ -47,8 +47,19 @@ impl Forge for LocalMergeForge {
         None
     }
 
+    fn try_has_remote(&self, _repo: &std::path::Path) -> Result<bool, PortError> {
+        Ok(false)
+    }
+
     fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
-        assert_eq!(req.action_key, "effect:forge.pr.merge");
+        assert!(
+            matches!(
+                req.action_key.as_str(),
+                "effect:forge.pr.merge" | "effect:git.merge.base"
+            ),
+            "unexpected action_key {}",
+            req.action_key
+        );
         let repo = req.repo_path.as_deref().unwrap();
         let head = req.head.as_deref().unwrap();
         let tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")]);
@@ -2049,7 +2060,7 @@ fn approved_reviews_with_minor_and_nit_findings_reach_all_done() {
             break;
         }
         let task = common::pending_task(&wf, &id);
-        merge_approved |= task["action_key"] == "effect:forge.pr.merge";
+        merge_approved |= task["action_key"] == "effect:git.merge.base";
         common::respond(&wf, &task, "accept", json!({}));
         st = common::status(&wf, &id);
     }

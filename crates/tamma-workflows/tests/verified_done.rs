@@ -655,7 +655,7 @@ fn landed_test_count_feedback_adds_tests_and_verifies_the_new_commit() {
     let started = start(&h, &wf, &repo, Start::default());
     let id = id_of(&started);
     let merge = common::pending_task(&wf, &id);
-    assert_eq!(merge["action_key"], "effect:forge.pr.merge");
+    assert_eq!(merge["action_key"], "effect:git.merge.base");
     // The initial suite passed before merge. A new request arrives while merge is waiting,
     // so completion is the first time the test count must satisfy it.
     wf.record_turn_input(&id, "test-count", "Also add 2 new tests for paging.")
@@ -2623,6 +2623,9 @@ fn check_checkout_lifetime(case: CheckoutCase) {
         }
         fn reconcile(&self, _: &str) -> Option<Value> {
             None
+        }
+        fn try_has_remote(&self, _repo: &std::path::Path) -> Result<bool, PortError> {
+            Ok(false)
         }
     }
 

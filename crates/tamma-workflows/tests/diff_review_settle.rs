@@ -871,9 +871,9 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
         team_votes(&h, ["accept", "accept", "accept"]);
         let run = adl(&wf, &repo);
         let id = run["workflow_id"].as_str().unwrap();
-        // Push (60) and PR (65) self-approve at 70; merge (95) asks next.
+        // Push (60) and PR (65) self-approve at 70; local merge (100) asks next.
         let task = pending_task(&wf, id);
-        assert_eq!(task["action_key"], "effect:forge.pr.merge", "{task}");
+        assert_eq!(task["action_key"], "effect:git.merge.base", "{task}");
         let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
         let last = routed.last().unwrap();
         assert_eq!(
@@ -916,7 +916,10 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
         team_votes(&h, ["accept", "accept", "accept"]);
         settle_reply(&h, "accept", "Compensating control exists.");
         let run = adl(&wf, &repo);
-        common::assert_ended(&run);
+        let id = run["workflow_id"].as_str().unwrap();
+        // accept_protected (95) self-accepts at dial 95; local merge (100) asks next.
+        let task = pending_task(&wf, id);
+        assert_eq!(task["action_key"], "effect:git.merge.base", "{task}");
         let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
         let last = routed.last().unwrap();
         assert_eq!(

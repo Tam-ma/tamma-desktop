@@ -2172,6 +2172,17 @@
       "tools": []
     },
     {
+      "action_id": "git.merge.base",
+      "aliases": [
+        "effect:git.merge.base",
+        "effect:git_merge_base"
+      ],
+      "name": "git_merge_base",
+      "reason": "no_executable_tool",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
       "action_id": "git.merge.local",
       "aliases": [],
       "name": "git_merge_local",
@@ -4469,6 +4480,7 @@
     "effect:git.issue.labels.remove",
     "effect:git.issue.labels.set",
     "effect:git.issue.patch",
+    "effect:git.merge.base",
     "effect:git.merge.dev",
     "effect:git.merge.main",
     "effect:git.merge.qa",
@@ -4491,6 +4503,7 @@
     "effect:git_issue_labels_remove",
     "effect:git_issue_labels_set",
     "effect:git_issue_patch",
+    "effect:git_merge_base",
     "effect:git_merge_dev",
     "effect:git_merge_main",
     "effect:git_merge_qa",
@@ -4695,6 +4708,7 @@
     "git.config.global",
     "git.history.rewrite",
     "git.init",
+    "git.merge.base",
     "git.push",
     "git.push.default",
     "git.push.force.own",
@@ -4714,6 +4728,7 @@
     "git_config_global",
     "git_history_rewrite",
     "git_init",
+    "git_merge_base",
     "git_push",
     "git_push_default",
     "git_push_force_own",

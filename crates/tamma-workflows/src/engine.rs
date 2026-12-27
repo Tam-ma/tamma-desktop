@@ -11465,13 +11465,30 @@ impl Workflows {
         if delivery == CloudDelivery::LocalMerge {
             // If an earlier step (e.g. `open_pull_request` in a no-remote repo) already merged
             // this exact head into the local starting branch, report done without asking or
-            // merging again.
+            // merging again. If that earlier local merge was blocked (e.g. dirty starting
+            // branch), return Denied so the run ends cleanly with the work on its branch
+            // instead of retrying a failed merge loop.
             if self.has_local_merge_for_head(&wf, head).unwrap_or(false) {
                 return Ok(CloudDelivered::DeliveredLocalMerge);
             }
-            // Never merge locally after a push/PR/merge refusal or after a PR was opened in
-            // this run (or any sub-run/parent run), even at autonomy 100.
-            if self.has_delivery_refusal(&wf) || self.has_opened_pr(&wf) {
+            if self
+                .has_local_merge_blocked_for_head(&wf, head)
+                .unwrap_or(false)
+            {
+                return Ok(CloudDelivered::Denied);
+            }
+            // Never merge locally after a push/PR/merge refusal in this run (or any
+            // sub-run/parent run), even at autonomy 100.
+            if self.has_delivery_refusal(&wf) {
+                return Ok(CloudDelivered::Denied);
+            }
+            // If a pull request was already opened in this run (or its parent/sub-runs),
+            // never merge locally. Post a clear notice naming the PR and its link and stating
+            // plainly that it is not merged, then return `Denied` (not `Delivered`, which would
+            // falsely report the PR as merged); the server ends cleanly as `delivered_via_pr`.
+            if self.has_opened_pr(&wf) {
+                let text = self.opened_pr_not_merged_notice(&wf);
+                let _ = self.note_cloud_merge_blocked(&wf, head, &text);
                 return Ok(CloudDelivered::Denied);
             }
             if repo_has_remote {
@@ -11541,12 +11558,19 @@ impl Workflows {
                             && delivery == CloudDelivery::PullRequest
                             && result["mode"] == "local"
                         {
-                            let _ = self.note_cloud_local_merge(&wf, head, &result);
-                            return Ok(if result["merged"] == true {
-                                CloudDelivered::DeliveredLocalMerge
-                            } else {
-                                CloudDelivered::DeliveredLocalReady
-                            });
+                            if result["merged"] == true {
+                                let _ = self.note_cloud_local_merge(&wf, head, &result);
+                                return Ok(CloudDelivered::DeliveredLocalMerge);
+                            }
+                            let why = result["message"]
+                                .as_str()
+                                .filter(|m| !m.is_empty())
+                                .unwrap_or("Your starting branch has uncommitted changes, so the work stays safely on its branch.");
+                            let text = format!(
+                                "Not merged into your starting branch: {why} Work stays on branch `{run_branch}`."
+                            );
+                            let _ = self.note_cloud_merge_blocked(&wf, head, &text);
+                            return Ok(CloudDelivered::Denied);
                         }
                         // A merge is done only when the forge or the local merge says it
                         // merged. A local landing that was blocked leaves the work waiting on
@@ -11601,19 +11625,24 @@ impl Workflows {
                 if !ids.contains(&pid) {
                     ids.push(pid.clone());
                 }
-                if let Ok(parent) = load_workflow(c, &pid) {
-                    cur = parent.parent_workflow_id().map(str::to_owned);
-                }
+                let parent = load_workflow(c, &pid)?;
+                cur = parent.parent_workflow_id().map(str::to_owned);
+            }
+            if cur.is_some() {
+                return Err(WorkflowError::conflict(
+                    "delivery family hierarchy exceeded depth limit",
+                ));
             }
             let mut frontier = ids.clone();
             while let Some(pid) = frontier.pop() {
                 let mut stmt = c.prepare(
                     "SELECT workflow_id FROM workflows WHERE json_extract(params, '$.parent_workflow_id') = ?1",
                 )?;
-                let children: Vec<String> = stmt
-                    .query_map([&pid], |r| r.get(0))?
-                    .filter_map(|r| r.ok())
-                    .collect();
+                let rows = stmt.query_map([&pid], |r| r.get::<_, String>(0))?;
+                let mut children = Vec::new();
+                for row in rows {
+                    children.push(row?);
+                }
                 for child in children {
                     if !ids.contains(&child) {
                         ids.push(child.clone());
@@ -11625,15 +11654,15 @@ impl Workflows {
         })
     }
 
-    fn record_delivery_refusal(&self, wf: &WorkflowRow, action_key: &str) {
-        let _ = self.tx(|tx| {
+    fn record_delivery_refusal(&self, wf: &WorkflowRow, action_key: &str) -> Result<()> {
+        self.tx(|tx| {
             crate::inputs::keep(
                 tx,
                 "delivery.refused",
                 &wf.workflow_id,
                 &json!({"action": action_key, "at": self.now()}),
             )
-        });
+        })
     }
 
     /// True if any push, PR, or merge effect was refused in this run or its parent/sub-runs,
@@ -11649,7 +11678,8 @@ impl Workflows {
                 }
                 let refused_task: Option<i64> = c
                     .query_row(
-                        "SELECT 1 FROM tasks WHERE workflow_id = ?1 AND state = 'rejected' \
+                        "SELECT 1 FROM tasks WHERE workflow_id = ?1 AND state = 'resolved' \
+                         AND (json_extract(response, '$.decision') IS NULL OR json_extract(response, '$.decision') != 'accept') \
                          AND action_key IN ('effect:git.push', 'effect:forge.pr.create', 'effect:forge.pr.merge', 'effect:git.merge.base') LIMIT 1",
                         [id],
                         |r| r.get(0),
@@ -11674,9 +11704,9 @@ impl Workflows {
             for id in &ids {
                 let pr_effect: Option<i64> = c
                     .query_row(
-                        "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state = 'done' \
+                        "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state IN ('done', 'dispatched') \
                          AND (json_extract(result, '$.pr.number') IS NOT NULL \
-                              OR (json_extract(result, '$.mode') = 'github' AND effect_key LIKE '%-pr-%')) LIMIT 1",
+                              OR (action_key = 'effect:forge.pr.create' AND json_extract(result, '$.mode') = 'github')) LIMIT 1",
                         [id],
                         |r| r.get(0),
                     )
@@ -11699,6 +11729,61 @@ impl Workflows {
         .unwrap_or(true)
     }
 
+    /// Plain-English notice for when a pull request is already open in this run family and
+    /// `LocalMerge` is skipped: names the PR and its link and states plainly it is not merged.
+    fn opened_pr_not_merged_notice(&self, wf: &WorkflowRow) -> String {
+        let pr_info: Option<(Option<u64>, Option<String>)> = self
+            .delivery_family_ids(wf)
+            .ok()
+            .and_then(|ids| {
+                self.read(|c| {
+                    for id in &ids {
+                        let row: Option<(Option<u64>, Option<String>)> = c
+                            .query_row(
+                                "SELECT json_extract(result, '$.pr.number'), json_extract(result, '$.pr.url') \
+                                 FROM effects WHERE workflow_id = ?1 AND state IN ('done', 'dispatched') \
+                                 AND (json_extract(result, '$.pr.number') IS NOT NULL \
+                                      OR json_extract(result, '$.pr.url') IS NOT NULL) LIMIT 1",
+                                [id],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        if let Some((num, url)) = row {
+                            if num.is_some() || url.is_some() {
+                                return Ok(Some((num, url)));
+                            }
+                        }
+                        if let Ok(wf_row) = load_workflow(c, id) {
+                            for v in wf_row.outputs.values() {
+                                if let Some(pr) = v.get("pr") {
+                                    let num = pr.get("number").and_then(Value::as_u64);
+                                    let url = pr.get("url").and_then(Value::as_str).map(str::to_owned);
+                                    if num.is_some() || url.is_some() {
+                                        return Ok(Some((num, url)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(None)
+                })
+                .ok()
+                .flatten()
+            });
+        match pr_info {
+            Some((Some(num), Some(url))) => format!(
+                "Pull request #{num} ({url}) is open and has not been merged. Tamma leaves the pull request open without merging it or moving your local starting branch."
+            ),
+            Some((None, Some(url))) => format!(
+                "Pull request ({url}) is open and has not been merged. Tamma leaves the pull request open without merging it or moving your local starting branch."
+            ),
+            Some((Some(num), None)) => format!(
+                "Pull request #{num} is open and has not been merged. Tamma leaves the pull request open without merging it or moving your local starting branch."
+            ),
+            _ => "A pull request is open for this run and has not been merged. Tamma leaves the pull request open without merging it or moving your local starting branch.".to_owned(),
+        }
+    }
+
     /// True if a local merge into the starting branch already succeeded for `head` in this run.
     fn has_local_merge_for_head(&self, wf: &WorkflowRow, head: &str) -> Result<bool> {
         if head.is_empty() {
@@ -11710,6 +11795,27 @@ impl Workflows {
                     "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state = 'done' \
                      AND json_extract(result, '$.mode') = 'local' \
                      AND json_extract(result, '$.merged') = 1 \
+                     AND json_extract(result, '$.head') = ?2 LIMIT 1",
+                    params![wf.workflow_id, head],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
+    /// True if a local merge into the starting branch was already attempted and blocked
+    /// (e.g. dirty starting branch) for `head` in this run.
+    fn has_local_merge_blocked_for_head(&self, wf: &WorkflowRow, head: &str) -> Result<bool> {
+        if head.is_empty() {
+            return Ok(false);
+        }
+        self.read(|c| {
+            let found: Option<i64> = c
+                .query_row(
+                    "SELECT 1 FROM effects WHERE workflow_id = ?1 AND state = 'done' \
+                     AND json_extract(result, '$.mode') = 'local' \
+                     AND (json_extract(result, '$.merged') IS NULL OR json_extract(result, '$.merged') != 1) \
                      AND json_extract(result, '$.head') = ?2 LIMIT 1",
                     params![wf.workflow_id, head],
                     |r| r.get(0),
@@ -14592,7 +14698,7 @@ impl Workflows {
                             | "effect:git.merge.base"
                     )
                 {
-                    self.record_delivery_refusal(wf, gate_action_key);
+                    self.record_delivery_refusal(wf, gate_action_key)?;
                 }
                 return Ok(step);
             }

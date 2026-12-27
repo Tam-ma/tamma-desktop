@@ -293,7 +293,7 @@ impl Forge for WorkflowForge {
         }
         let parent = if matches!(
             req.action_key.as_str(),
-            "effect:git.push" | "effect:forge.pr.merge"
+            "effect:git.push" | "effect:forge.pr.merge" | "effect:git.merge.base"
         ) && guarded.head(&wt).map_err(git_error)?.as_deref() != Some(head)
         {
             // Validate the sealed checkout before publishing its pinned commit.
