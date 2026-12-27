@@ -1344,7 +1344,6 @@ fn revisit_implementation_tx(
     next_settle_rounds: Option<u32>,
     next_budget_from: Option<u64>,
     sendback_reason: &str,
-    wake: &mut Option<String>,
 ) -> Result<bool> {
     let cur = load_workflow(tx, &wf.workflow_id)?;
     if cur.generation != wf.generation
@@ -1404,7 +1403,7 @@ fn revisit_implementation_tx(
                 "running",
                 json!({"stage_id": wf.graph[wf.stage_index].id(), "failed_checks": failed, "round": 1}),
             )?;
-            *wake = crate::orc::run_fixing(tx, wf, &failed, &service.now())?;
+            crate::orc::run_fixing(tx, wf, &failed, &service.now())?;
         }
         sub_thread(
             tx,
@@ -7211,7 +7210,6 @@ impl Workflows {
             .position(|s| matches!(s, StageDef::Implement {stage_id,..} if stage_id == src))
             .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
         self.prepare_review_fix(wf, &wf.outputs[src]);
-        let mut wake = None;
         let revisited = self.tx(|tx| {
             revisit_implementation_tx(
                 self,
@@ -7225,13 +7223,11 @@ impl Workflows {
                 next_settle_rounds,
                 next_budget_from,
                 sendback_reason,
-                &mut wake,
             )
         })?;
         if !revisited {
             return Ok(Step::Stale);
         }
-        self.dispatch_fixing(wf, wake)?;
         Ok(Step::RevisitImplementation)
     }
 
@@ -7381,7 +7377,6 @@ impl Workflows {
                 if outcome.answer.choice == settle::Choice::Revise {
                     self.prepare_review_fix(wf, &wf.outputs[src]);
                 }
-                let mut wake = None;
                 let commit = self.tx(|tx| {
                     let gate = action.map(|a| crate::policy::decide(tx, a)).transpose()?;
                     let needs_person = gate
@@ -7412,7 +7407,6 @@ impl Workflows {
                                 Some(settle_rounds + 1),
                                 None,
                                 crate::devruns::coding::SENDBACK_DIFF_REVIEW,
-                                &mut wake,
                             )?
                         } else {
                             let cur = load_workflow(tx, &wf.workflow_id)?;
@@ -7474,7 +7468,6 @@ impl Workflows {
                 match commit {
                     CommitResult::Stale => return Ok(DiffSettleStep::Stop(Step::Stale)),
                     CommitResult::Revisited => {
-                        self.dispatch_fixing(wf, wake)?;
                         self.cfg.faults.hit("engine.diff_settle.after_commit")?;
                         return Ok(DiffSettleStep::Stop(Step::RevisitImplementation));
                     }
@@ -13876,15 +13869,6 @@ impl Workflows {
         })
     }
 
-    fn dispatch_fixing(&self, wf: &WorkflowRow, wake: Option<String>) -> Result<()> {
-        if let Some(message_id) = wake {
-            if self.unprompted_work_allowed()? {
-                self.dispatch_wake(&wf.project_id, &message_id);
-            }
-        }
-        Ok(())
-    }
-
     /// The one automatic repair is available only before any effect and only
     /// for a check the person hasn't already sent back.
     fn can_fix_before_merge<'a>(
@@ -14180,7 +14164,7 @@ impl Workflows {
             outputs.insert("fix_rounds".into(), json!(1));
             outputs.insert("done_evidence".into(), result.local.clone());
             outputs.insert("premerge_check".into(), premerge_output);
-            let wake = self.tx(|tx| {
+            self.tx(|tx| {
                 let changed = tx.execute(
                     "UPDATE workflows SET outputs = ?2, stage_index = ?3, updated_at = ?6 WHERE workflow_id = ?1
                      AND stage_index = ?4 AND generation = ?5 AND status = 'running'",
@@ -14194,13 +14178,12 @@ impl Workflows {
                     ],
                 )?;
                 if changed != 1 {
-                    return Ok(None);
+                    return Ok(());
                 }
                 wf_event(tx, "WORKFLOW.RUN.FIXING", wf, "running", json!({"stage_id": stage_id, "failed_checks": fixing, "round": 1, "verification": result.wire}))?;
                 sub_thread(tx, wf, &wf.graph[implement_index], "SUBTHREAD.STATUS.CHANGED", "running", None)?;
                 crate::orc::run_fixing(tx, wf, &fixing, &now)
             })?;
-            self.dispatch_fixing(wf, wake)?;
             return Ok(Some(None));
         }
         // Still failing after the fix round (or something was already pushed): the run is not

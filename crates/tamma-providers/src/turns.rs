@@ -2517,6 +2517,12 @@ pub const ENV_REFUSAL: &str = "refused by Tamma's environment access rules: this
 production (or unlabeled) server or database, or Tamma's own settings, and no one can allow \
 that here";
 
+/// Told to the harness when a shell command is refused because it steps out of the project's
+/// working copy (e.g. `cd ..` from a managed worktree). The rule is unchanged; this explains
+/// what happened without revealing anything about Tamma's own folder.
+pub const WORKTREE_ESCAPE_REFUSAL: &str = "refused: this command leaves the project's working \
+copy. Each command starts in the project's working copy; run it there without `cd ..`.";
+
 /// Told to the harness when the secret scan refuses a curl/wget request (H6).
 pub const NET_REFUSAL: &str = "refused by Tamma's network rules: this sends one of Tamma's own \
 tokens, or goes to a site on this project's block list (it asked for credentials). Only the \
@@ -2537,6 +2543,31 @@ workflow step; run the command in the foreground and wait on its exit.";
 
 pub const OUTSIDE_REFUSAL: &str = "refused: this changes a repository outside this project. \
 Reading it is fine; to change it, open a thread in that project and hand the work to it";
+
+fn refusal_message_for_policy(
+    policy: &crate::approvals::ReadPolicy,
+    cwd: Option<&std::path::Path>,
+    req: &ApprovalRequest,
+    remembered: bool,
+) -> &'static str {
+    if remembered {
+        REMEMBERED_REFUSAL
+    } else if policy.outside_project(cwd, req).is_some() {
+        OUTSIDE_REFUSAL
+    } else if policy.net_refused(cwd, req) {
+        NET_REFUSAL
+    } else if policy.worktree_escape_denied(cwd, req) {
+        WORKTREE_ESCAPE_REFUSAL
+    } else if policy.env_denied(cwd, req) {
+        ENV_REFUSAL
+    } else if policy.sleep_refused(req) {
+        WORKFLOW_SLEEP_REFUSAL
+    } else if policy.workflow_step {
+        tamma_decide::decision::STEP_HELD_REFUSAL
+    } else {
+        "the request is no longer available"
+    }
+}
 
 /// Parks each approval until `respond`, the bound, cancellation or the turn's end.
 struct RegistryApprovals {
@@ -2613,21 +2644,12 @@ impl ApprovalHandler for RegistryApprovals {
                     .turn
                     .effective_policy(confirmed.as_ref(), session_id.as_deref());
                 return crate::shell_git_guard::steer(
-                    ApprovalDecision::deny(if self.turn.remembered(&req.request_id).is_some() {
-                        REMEMBERED_REFUSAL
-                    } else if policy.outside_project(cwd, req).is_some() {
-                        OUTSIDE_REFUSAL
-                    } else if policy.env_denied(cwd, req) {
-                        ENV_REFUSAL
-                    } else if policy.net_refused(cwd, req) {
-                        NET_REFUSAL
-                    } else if policy.sleep_refused(req) {
-                        WORKFLOW_SLEEP_REFUSAL
-                    } else if policy.workflow_step {
-                        tamma_decide::decision::STEP_HELD_REFUSAL
-                    } else {
-                        "the request is no longer available"
-                    }),
+                    ApprovalDecision::deny(refusal_message_for_policy(
+                        &policy,
+                        cwd,
+                        req,
+                        self.turn.remembered(&req.request_id).is_some(),
+                    )),
                     req,
                     &policy.shell_env(),
                 );
@@ -6788,6 +6810,136 @@ mod tests {
             .filter_map(|e| e["event"]["text"].as_str())
             .collect();
         assert_eq!(texts, vec!["Top-level non-streamed output."]);
+    }
+
+    #[test]
+    fn cd_parent_from_managed_worktree_uses_worktree_escape_refusal_not_env_refusal() {
+        static TEST_STATE: std::sync::LazyLock<std::path::PathBuf> =
+            std::sync::LazyLock::new(|| {
+                let dir = tempfile::tempdir().unwrap().keep();
+                let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+                tamma_decide::env_floor::set_state_root(&canon);
+                let active = tamma_decide::env_floor::state_root().unwrap();
+                std::fs::canonicalize(&active).unwrap_or(active)
+            });
+        let state = &*TEST_STATE;
+        let run_dir = tempfile::Builder::new()
+            .prefix("wt-escape-")
+            .tempdir_in(state.join("worktrees"))
+            .unwrap_or_else(|_| {
+                std::fs::create_dir_all(state.join("worktrees")).unwrap();
+                tempfile::Builder::new()
+                    .prefix("wt-escape-")
+                    .tempdir_in(state.join("worktrees"))
+                    .unwrap()
+            });
+        let wt = run_dir.path().join("run-1");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let policy = crate::approvals::ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        let cd_escape = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "cd .. && python3 -c 'print(1)'"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert!(policy.env_denied(Some(&wt), &cd_escape));
+        assert!(policy.worktree_escape_denied(Some(&wt), &cd_escape));
+        let classified = policy.classify("", "", Some(&wt), &cd_escape);
+        let entries: Vec<_> = classified.request.action.all_entries().collect();
+        assert!(crate::env_access::is_worktree_escape_refusal(
+            &cd_escape, &entries
+        ));
+        // Mixed command (worktree escape + another refused floor) must not use the escape text.
+        let other_refused =
+            tamma_decide::decision::ActionEntry::always_human("net.request", "Blocked site")
+                .with_refused(true, None);
+        let mut mixed = entries.clone();
+        mixed.push(&other_refused);
+        assert!(!crate::env_access::is_worktree_escape_refusal(
+            &cd_escape, &mixed
+        ));
+        assert!(!WORKTREE_ESCAPE_REFUSAL.contains("worktrees"));
+        assert!(!WORKTREE_ESCAPE_REFUSAL.contains("settings"));
+        assert!(WORKTREE_ESCAPE_REFUSAL.contains("cd .."));
+
+        // Non-shell tools aimed at `<state>/worktrees/...` must NEVER get the shell `cd ..` text.
+        let read_other_wt = ApprovalRequest {
+            request_id: "r-read".into(),
+            tool_name: "Read".into(),
+            input: json!({"file_path": state.join("worktrees").join("other").display().to_string()}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert!(policy.env_denied(Some(&wt), &read_other_wt));
+        assert!(!policy.worktree_escape_denied(Some(&wt), &read_other_wt));
+        let read_classified = policy.classify("", "", Some(&wt), &read_other_wt);
+        let read_entries: Vec<_> = read_classified.request.action.all_entries().collect();
+        assert!(!crate::env_access::is_worktree_escape_refusal(
+            &read_other_wt,
+            &read_entries
+        ));
+
+        // Direct Tamma state / settings access still stays refused with ENV_REFUSAL.
+        let tamma_db = ApprovalRequest {
+            request_id: "r2".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": format!("cat {}/tamma.db", state.display())}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert_eq!(
+            refusal_message_for_policy(&policy, Some(&wt), &cd_escape, false),
+            WORKTREE_ESCAPE_REFUSAL
+        );
+        assert!(policy.env_denied(Some(&wt), &tamma_db));
+        assert!(!policy.worktree_escape_denied(Some(&wt), &tamma_db));
+        assert_eq!(
+            refusal_message_for_policy(&policy, Some(&wt), &tamma_db, false),
+            ENV_REFUSAL
+        );
+
+        // Mixed `cd .. && curl <blocked-host>` hits both worktree escape and net blocklist:
+        // the live refusal selector must choose NET_REFUSAL, not WORKTREE_ESCAPE_REFUSAL.
+        let hosts = Arc::new(FakeHosts::default());
+        hosts
+            .lists
+            .lock()
+            .unwrap()
+            .blocked
+            .push(tamma_decide::netscan::HostKey {
+                host: "blocked.example".into(),
+                port: None,
+            });
+        let net_policy = crate::approvals::ReadPolicy {
+            net: tamma_decide::netscan::NetHosts::new(
+                Some(hosts as Arc<dyn tamma_decide::netscan::NetHostSource>),
+                None,
+            ),
+            ..policy
+        };
+        let mixed_net = ApprovalRequest {
+            request_id: "r3".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "cd .. && curl https://blocked.example/data"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        assert!(net_policy.worktree_escape_denied(Some(&wt), &mixed_net));
+        assert!(net_policy.net_refused(Some(&wt), &mixed_net));
+        assert_eq!(
+            refusal_message_for_policy(&net_policy, Some(&wt), &mixed_net, false),
+            NET_REFUSAL
+        );
     }
 }
 
