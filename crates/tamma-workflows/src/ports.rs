@@ -54,6 +54,9 @@ pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
 /// tools refused for billing or sign-in, or they are off): `data` is `{accounts}`, the hub's
 /// per-account list ([`tamma_providers::health::accounts_lines`]).
 pub const PROVIDERS_UNAVAILABLE: &str = "providers_unavailable";
+/// Stable code: a step requires a program that asks before executing commands or file edits,
+/// and the selected program cannot ask.
+pub const APPROVAL_GATE_REQUIRED: &str = tamma_providers::hub::APPROVAL_GATE_REQUIRED;
 /// The first line of a step's failure when no account can run it, before the per-account
 /// list ([`tamma_providers::health::accounts_lines`]).
 pub const NO_ACCOUNT_LEAD: &str = "No account can run this step:";
@@ -1213,6 +1216,9 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
         spec.place.live_turn_id = turn.live_turn_id.clone();
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
+        spec.approval_policy.sandbox_read_only = true;
+        spec.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
+        spec.require_approval_gate = true;
         let v = run_provider_turn(&self.hub, &self.turns, spec, None, &|| false)?;
         Ok(v["output"].as_str().unwrap_or_default().to_owned())
     }

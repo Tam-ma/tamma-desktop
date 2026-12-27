@@ -2393,6 +2393,7 @@ impl ProviderDriver for AcpDriver {
         c.native_rollback = false;
         c.cancellation = true;
         c.enforces_tool_allowlist = self.is_verified_allowlist_agent(ctx);
+        c.asks_before_actions = c.enforces_tool_allowlist;
         if c.enforces_tool_allowlist {
             c.notes.push(
                 "tool allowlist enforced via verified ACP session/request_permission + fs/read_text_file gate (and mandatory read-only/plan mode on strictly read-only turns)"
@@ -2412,6 +2413,7 @@ impl ProviderDriver for AcpDriver {
             c.structured_turns = false;
             c.streaming = false;
             c.enforces_tool_allowlist = false;
+            c.asks_before_actions = false;
             c.notes.push(e.message);
         }
         c

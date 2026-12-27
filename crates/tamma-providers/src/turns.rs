@@ -212,6 +212,7 @@ impl TurnStartSpec {
             quota_switch: Default::default(),
             exclude_accounts: Vec::new(),
             private_folder: false,
+            require_approval_gate: false,
         }
     }
 

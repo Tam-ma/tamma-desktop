@@ -2707,6 +2707,7 @@ impl ProviderDriver for ClaudeDriver {
         // `tools` / `maxTurns` (bridge), plus the session approval gate.
         c.enforces_tool_allowlist = true;
         c.enforces_max_turns = true;
+        c.asks_before_actions = true;
         match ClaudeTransport::from_config(&ctx.instance.config) {
             Ok(ClaudeTransport::StreamJson) => {
                 c.supports_command_sandbox = true;
@@ -2722,6 +2723,7 @@ impl ProviderDriver for ClaudeDriver {
                 c.enforces_tool_allowlist = false;
                 c.enforces_max_turns = false;
                 c.supports_command_sandbox = false;
+                c.asks_before_actions = false;
                 c.notes.push(e.message);
             }
         }

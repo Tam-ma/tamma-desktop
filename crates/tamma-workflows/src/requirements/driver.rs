@@ -1533,9 +1533,18 @@ impl Workflows {
                                 }
                                 return Ok(row.status);
                             }
-                            // No account left and none waits on a reset: the work run stops at
-                            // once and the chat lists every account and why.
-                            Err(e) if e.stable_code() == Some(crate::ports::NO_ACCOUNT) => {
+                            // No account left and none waits on a reset (or the selected program
+                            // cannot ask before actions): the work run stops at once, answers are
+                            // preserved, and the chat explains why.
+                            Err(e)
+                                if matches!(
+                                    e.stable_code(),
+                                    Some(
+                                        crate::ports::NO_ACCOUNT
+                                            | crate::ports::APPROVAL_GATE_REQUIRED
+                                    )
+                                ) =>
+                            {
                                 self.requirements_error(&row, &e)?;
                                 self.stop_work_run(&row, &e)?;
                                 return Ok(row.status);
@@ -2029,6 +2038,7 @@ impl Workflows {
                             crate::ports::WAITING_FOR_LIMITS
                                 | crate::ports::DAEMON_STOPPING
                                 | crate::ports::NO_ACCOUNT
+                                | crate::ports::APPROVAL_GATE_REQUIRED
                         )
                     ) {
                         let code = err

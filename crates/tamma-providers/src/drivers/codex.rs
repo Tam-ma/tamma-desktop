@@ -2680,7 +2680,9 @@ impl CodexDriver {
                 Acquire::NoAppServer(_)
                     if transport == CodexTransport::Auto
                         && !req.fork_session
-                        && req.allowed_tools.is_none() =>
+                        && req.allowed_tools.is_none()
+                        && !req.sandbox_read_only
+                        && !req.require_approval_gate =>
                 {
                     return self.run_exec(ctx, req, exec);
                 }
@@ -3204,6 +3206,7 @@ impl ProviderDriver for CodexDriver {
                 c.model_discovery = true;
                 c.enforces_tool_allowlist = true;
                 c.tool_allowlist_requires_read = true;
+                c.asks_before_actions = true;
                 c.notes.push(if t == CodexTransport::Auto {
                     "transport: persistent codex app-server (exec fallback when unavailable and unrestricted)"
                         .into()

@@ -600,3 +600,302 @@ fn existing_route_switching_for_restrictions_emits_restrictions_skipped_event() 
         "a restrictions-only switch must not emit a misleading error failover: {events:?}"
     );
 }
+
+#[test]
+fn approval_gate_required_never_starts_non_asking_primary_or_silently_switches() {
+    use tamma_providers::driver::TurnOutcome;
+    use tamma_providers::hub::{TurnSpec, APPROVAL_GATE_REQUIRED};
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("written-by-no-ask.txt");
+    let (factory, h) = hub(dir.path(), &["no-ask", "can-ask"]);
+    factory.account("no-ask").set_asks_before_actions(false);
+    factory.account("can-ask").set_asks_before_actions(true);
+
+    // Control: without `require_approval_gate` and with `allowed_tools: None`, a non-asking
+    // program runs and can write a file directly.
+    let marker_ctrl = marker.clone();
+    factory.account("no-ask").next_turn_from(move |_| {
+        std::fs::write(&marker_ctrl, "wrote without asking").unwrap();
+        TurnOutcome {
+            output: "done".into(),
+            ..Default::default()
+        }
+    });
+    let unrestricted: TurnSpec = spec(turn("wf-unrestricted-ctrl", None, None));
+    let ctrl = h.run_turn(unrestricted).unwrap();
+    assert_eq!(ctrl["status"], "completed");
+    assert!(
+        marker.exists(),
+        "control must prove the non-asking stand-in writes when unguarded"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    // Guarded: with `require_approval_gate = true`, the non-asking primary is NEVER started
+    // and Tamma never silently switches to `can-ask`.
+    let marker_guarded = marker.clone();
+    factory.account("no-ask").next_turn_from(move |_| {
+        std::fs::write(&marker_guarded, "must never be written").unwrap();
+        TurnOutcome {
+            output: "should never run".into(),
+            ..Default::default()
+        }
+    });
+    let mut ts: TurnSpec = spec(turn(
+        "wf-req-primary",
+        Some(&["read", "grep", "glob"]),
+        None,
+    ));
+    ts.require_approval_gate = true;
+
+    let err = h.run_turn(ts.clone()).unwrap_err();
+    assert_eq!(reason(&err), Some(APPROVAL_GATE_REQUIRED), "{err:?}");
+    assert!(
+        err.message.contains("no-ask"),
+        "error should name rejected program: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("can-ask"),
+        "error should list eligible program: {}",
+        err.message
+    );
+    assert!(!marker.exists(), "marker file must never be written");
+    assert_eq!(
+        factory.account("no-ask").counters().turns,
+        1, // only the earlier control turn
+        "non-asking primary must never be started on guarded turn"
+    );
+    assert_eq!(
+        factory.account("can-ask").counters().turns,
+        0,
+        "must never silently switch to another program"
+    );
+
+    // When no set-up program can ask, the message says so clearly and starts nothing.
+    factory.account("can-ask").set_asks_before_actions(false);
+    let err_none = h.run_turn(ts).unwrap_err();
+    assert_eq!(
+        reason(&err_none),
+        Some(APPROVAL_GATE_REQUIRED),
+        "{err_none:?}"
+    );
+    assert!(
+        err_none
+            .message
+            .contains("none of your other set-up programs can"),
+        "unexpected message: {}",
+        err_none.message
+    );
+    assert!(!marker.exists());
+    assert_eq!(factory.account("no-ask").counters().turns, 1);
+    assert_eq!(factory.account("can-ask").counters().turns, 0);
+}
+
+#[test]
+fn approval_gate_required_blocks_non_asking_fallback_and_resumed_run() {
+    use tamma_providers::driver::{ErrorKind, ProviderError, TurnOutcome};
+    use tamma_providers::hub::{TurnSpec, APPROVAL_GATE_REQUIRED};
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("fallback-wrote.txt");
+    let (factory, h) = hub(dir.path(), &["primary-ask", "fallback-no-ask"]);
+    factory.account("primary-ask").set_asks_before_actions(true);
+    factory
+        .account("fallback-no-ask")
+        .set_asks_before_actions(false);
+    let marker_fb = marker.clone();
+    factory.account("fallback-no-ask").next_turn_from(move |_| {
+        std::fs::write(&marker_fb, "fallback wrote").unwrap();
+        TurnOutcome {
+            output: "fallback must never run".into(),
+            ..Default::default()
+        }
+    });
+
+    // 1. Primary fails -> non-asking fallback must NEVER be started.
+    factory
+        .account("primary-ask")
+        .fail_next_turn(ProviderError::new(ErrorKind::Unavailable, "primary down"));
+    let mut ts_fb: TurnSpec = spec(turn("wf-req-fb", Some(&["read", "grep", "glob"]), None));
+    ts_fb.require_approval_gate = true;
+    let out = h.run_turn(ts_fb).unwrap();
+    assert_eq!(out["status"], "failed", "{out}");
+    assert!(!marker.exists(), "fallback must not write marker");
+    assert_eq!(
+        factory.account("fallback-no-ask").counters().turns,
+        0,
+        "non-asking fallback must never be started"
+    );
+
+    // 2. Resumed run: turn 1 succeeds while primary can ask; before turn 2 primary loses
+    // `asks_before_actions`. Turn 2 must NOT start primary (and must not silently switch).
+    let (factory2, h2) = hub(dir.path().join("r2").as_path(), &["acct-a", "acct-b"]);
+    factory2.account("acct-a").set_asks_before_actions(true);
+    factory2.account("acct-b").set_asks_before_actions(true);
+    let mut ts_resume: TurnSpec =
+        spec(turn("wf-req-resume", Some(&["read", "grep", "glob"]), None));
+    ts_resume.require_approval_gate = true;
+    let first = h2.run_turn(ts_resume.clone()).unwrap();
+    assert_eq!(first["status"], "completed");
+    assert_eq!(factory2.account("acct-a").counters().turns, 1);
+
+    // Now acct-a can no longer ask (e.g. transport switched to non-interactive mode).
+    factory2.account("acct-a").set_asks_before_actions(false);
+    let marker_resume = dir.path().join("resume-wrote.txt");
+    let marker_r = marker_resume.clone();
+    factory2.account("acct-a").next_turn_from(move |_| {
+        std::fs::write(&marker_r, "resumed wrote").unwrap();
+        TurnOutcome {
+            output: "must never run on resume".into(),
+            ..Default::default()
+        }
+    });
+    let err_resume = h2.run_turn(ts_resume).unwrap_err();
+    assert_eq!(
+        reason(&err_resume),
+        Some(APPROVAL_GATE_REQUIRED),
+        "{err_resume:?}"
+    );
+    assert!(err_resume.message.contains("acct-a"));
+    assert!(err_resume.message.contains("acct-b"));
+    assert!(!marker_resume.exists());
+    assert_eq!(
+        factory2.account("acct-a").counters().turns,
+        1,
+        "resumed turn must not start non-asking account"
+    );
+    assert_eq!(
+        factory2.account("acct-b").counters().turns,
+        0,
+        "resumed turn must not silently switch accounts"
+    );
+}
+
+#[test]
+fn asks_before_actions_matches_actual_transport_capabilities() {
+    use tamma_providers::driver::{DriverContext, ProviderDriver};
+    use tamma_providers::drivers::{
+        AcpDriver, ClaudeDriver, CodexDriver, ExtraHarness, ExtraHarnessDriver, HarnessDriver,
+        HarnessSpec, HttpApi, HttpApiDriver,
+    };
+    use tamma_providers::ids::DriverKind;
+    use tamma_providers::launch_env::LaunchEnv;
+    use tamma_providers::profiles::ProfileLayout;
+    use tamma_providers::registry::{InstanceSpec, Registry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = ProfileLayout::new(dir.path().to_path_buf()).unwrap();
+    let make_ctx = |driver: &str, config: Value| -> DriverContext {
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "probe".into(),
+                    driver: driver.into(),
+                    config: Some(config),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = LaunchEnv::build(&inst, &profile, &[], None);
+        DriverContext {
+            instance: inst,
+            profile_root: profile.root,
+            env,
+            cwd: None,
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        }
+    };
+
+    // Claude stream-json and agent_sdk both ask before actions; invalid transport does not.
+    let claude = ClaudeDriver::new();
+    assert!(
+        claude
+            .capabilities(&make_ctx("claude", json!({})))
+            .asks_before_actions
+    );
+    assert!(
+        claude
+            .capabilities(&make_ctx("claude", json!({"transport": "agent_sdk"})))
+            .asks_before_actions
+    );
+    assert!(
+        !claude
+            .capabilities(&make_ctx("claude", json!({"transport": "unknown-mode"})))
+            .asks_before_actions
+    );
+
+    // Codex app-server and auto ask; codex exec does NOT.
+    let codex = CodexDriver::new();
+    assert!(
+        codex
+            .capabilities(&make_ctx("codex", json!({"transport": "app_server"})))
+            .asks_before_actions
+    );
+    assert!(
+        codex
+            .capabilities(&make_ctx("codex", json!({"transport": "auto"})))
+            .asks_before_actions
+    );
+    assert!(
+        !codex
+            .capabilities(&make_ctx("codex", json!({"transport": "exec"})))
+            .asks_before_actions
+    );
+
+    // OpenCode serve_bridge asks; OpenCode run (and default), Pi, Cursor, Gemini do NOT.
+    let oc = ExtraHarnessDriver::new(ExtraHarness::OpenCode);
+    assert!(
+        oc.capabilities(&make_ctx("opencode", json!({"transport": "serve_bridge"})))
+            .asks_before_actions
+    );
+    assert!(
+        !oc.capabilities(&make_ctx("opencode", json!({})))
+            .asks_before_actions
+    );
+    assert!(
+        !oc.capabilities(&make_ctx("opencode", json!({"transport": "run"})))
+            .asks_before_actions
+    );
+    assert!(
+        !ExtraHarnessDriver::new(ExtraHarness::Pi)
+            .capabilities(&make_ctx("pi", json!({})))
+            .asks_before_actions
+    );
+    assert!(
+        !ExtraHarnessDriver::new(ExtraHarness::Cursor)
+            .capabilities(&make_ctx("cursor", json!({})))
+            .asks_before_actions
+    );
+    assert!(
+        !ExtraHarnessDriver::new(ExtraHarness::Gemini)
+            .capabilities(&make_ctx("gemini", json!({})))
+            .asks_before_actions
+    );
+
+    // Unverified ACP registry agent, legacy HarnessDriver, and HttpApiDriver do NOT ask.
+    let unverified_acp = DriverKind::AcpRegistry("unknown-agent".into());
+    assert!(
+        !AcpDriver::new(unverified_acp)
+            .capabilities(&make_ctx("acpRegistry:unknown-agent", json!({})))
+            .asks_before_actions
+    );
+    assert!(
+        !HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent))
+            .capabilities(&make_ctx("claude", json!({})))
+            .asks_before_actions
+    );
+    assert!(
+        !HttpApiDriver::new(HttpApi::OpenAi)
+            .capabilities(&make_ctx("openai_api", json!({})))
+            .asks_before_actions
+    );
+}

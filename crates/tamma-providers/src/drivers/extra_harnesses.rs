@@ -2498,6 +2498,7 @@ impl ProviderDriver for ExtraHarnessDriver {
                 }
                 Ok(OpenCodeTransport::ServeBridge) => {
                     c.enforces_tool_allowlist = true;
+                    c.asks_before_actions = true;
                     c.notes.push(
                         "transport: opencode serve bridge (approvals reply `once`; tool allowlist enforced via permission.asked)".into(),
                     );

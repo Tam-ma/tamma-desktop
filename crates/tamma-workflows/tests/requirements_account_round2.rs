@@ -81,3 +81,98 @@ fn retrying_the_same_requirements_step_keeps_its_operation_and_blocks_the_parent
         id
     );
 }
+
+#[test]
+fn requirements_step_never_starts_non_asking_program_and_names_eligible_ones() {
+    use tamma_providers::turns::ActiveTurnRegistry;
+    use tamma_workflows::ports::HubRequirements;
+
+    let h = Harness::new();
+    let factory = ScriptedFactory::new();
+    let mut hc = HubConfig::new(h.base.join("providers"));
+    hc.factory = factory.clone();
+    hc.ambient = AmbientEnv::Fixed(vec![]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            hc,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    for id in ["no-ask", "can-ask"] {
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": id,
+                "driver": "claude",
+                "account": id,
+                "account_home": "isolated",
+                "models": ["m"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    hub.set_chain(
+        serde_json::from_value(json!({
+            "chain": {
+                "id": "desktop-planner",
+                "scope": { "role": "planner" },
+                "entries": [
+                    { "instance_id": "no-ask", "model": "m" },
+                    { "instance_id": "can-ask", "model": "m" }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    factory.account("no-ask").set_asks_before_actions(false);
+    factory.account("can-ask").set_asks_before_actions(true);
+
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let mut cfg = h.config();
+    cfg.ports.requirements = Arc::new(HubRequirements::new(hub.clone(), turns));
+    cfg.ports.hub = Some(hub);
+    let wf = Arc::new(common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap());
+    wf.set_kicker(Arc::new(|_| {}));
+
+    let run = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "shop",
+                "brief": "Export all invoices",
+                "wait": false,
+                "requirements": { "origin": "chat" }
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let _id = run["workflow_id"].as_str().unwrap();
+    let reqs = wf.requirements_list(json!({"project_id": "shop"})).unwrap();
+    let req = reqs["runs"][0]["run_id"].as_str().unwrap();
+
+    assert_eq!(wf.requirements_drive(req).unwrap(), "active");
+    assert_eq!(
+        factory.account("no-ask").counters().turns,
+        0,
+        "non-asking primary must never be started for requirements"
+    );
+    assert_eq!(
+        factory.account("can-ask").counters().turns,
+        0,
+        "requirements must never silently switch programs"
+    );
+    let state = wf.requirements_get(json!({"run_id": req})).unwrap();
+    assert_eq!(state["status"], "active", "run state & answers must stay");
+    let err = state["last_error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("no-ask"),
+        "error must name rejected program: {err}"
+    );
+    assert!(
+        err.contains("can-ask"),
+        "error must name eligible program: {err}"
+    );
+}
