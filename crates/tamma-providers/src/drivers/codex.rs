@@ -93,35 +93,31 @@ fn random_profile_tag() -> String {
 }
 
 /// Codex settings for a permission profile of Tamma's: `base` (`:workspace` writes only inside the
-/// project, `:read-only` nowhere) without the paths in `denied`, with `write_roots`
-/// (`TAMMA_SANDBOX_WRITE_ROOTS`) writable too. `network` also lets the agent start the app on a
-/// local port: Codex only allows local ports when network is on. A thread's `sandbox` field would
+/// project, `:read-only` nowhere except the per-run temp folder) without the paths in `denied`,
+/// with `write_roots` (`TAMMA_SANDBOX_WRITE_ROOTS`) writable too. Network is always off so
+/// commands cannot reach host Unix sockets or external hosts. A thread's `sandbox` field would
 /// replace the profile, so it is left out. `tag` is a per-process random tag so nothing written
 /// beforehand can match the profile name.
 fn profile_config(
     base: &str,
     denied: &Denied,
     write_roots: &[PathBuf],
-    network: bool,
     tag: &str,
 ) -> Vec<(String, Value)> {
     let files = denied.filesystem(write_roots);
     let env = denied.env();
     let name = format!(
         "{TAMMA_PROFILE}{tag}-{}",
-        codex_reads::mark(&json!([base, files, env, network]))
+        codex_reads::mark(&json!([base, files, env, false]))
     );
     let key = |k: &str| format!("permissions.{name}.{k}");
     let mut config = vec![
         ("default_permissions".into(), json!(name)),
         (key("extends"), json!(base)),
+        (key("network.enabled"), json!(false)),
     ];
     if files.as_object().is_some_and(|f| !f.is_empty()) {
         config.push((key("filesystem"), files));
-    }
-    if network {
-        config.push((key("network.enabled"), json!(true)));
-        config.push((key("network.allow_local_binding"), json!(true)));
     }
     for (name, value) in env {
         config.push((format!("shell_environment_policy.set.{name}"), json!(value)));
@@ -152,6 +148,7 @@ fn sandbox_matches_request(
     expected_network: bool,
     cwd: Option<&Path>,
     expected_writes: &[PathBuf],
+    tmp_dir: Option<&Path>,
 ) -> bool {
     let Some(sb) = response.get("sandbox").and_then(Value::as_object) else {
         return true;
@@ -159,9 +156,10 @@ fn sandbox_matches_request(
     let Some(ty) = sb.get("type").and_then(Value::as_str) else {
         return false;
     };
+    let allow_tmp_only_workspace = expected_read_only && tmp_dir.is_some();
     match ty {
         "readOnly" => {}
-        "workspaceWrite" if !expected_read_only => {}
+        "workspaceWrite" if !expected_read_only || allow_tmp_only_workspace => {}
         _ => return false,
     }
     if !expected_network {
@@ -173,7 +171,35 @@ fn sandbox_matches_request(
     }
     if let Some(roots) = sb.get("writableRoots").and_then(Value::as_array) {
         if expected_read_only {
-            return roots.is_empty();
+            let Some(tmp) = tmp_dir.map(normalize_sandbox_path) else {
+                return roots.is_empty();
+            };
+            // On a read-only step with a per-run temp dir, Codex reports `workspaceWrite` with
+            // `excludeTmpdirEnvVar: true`, `excludeSlashTmp: true`, and `writableRoots`
+            // containing ONLY the per-run temp dir (never empty, never `cwd`).
+            if ty == "workspaceWrite" {
+                let excl_tmpdir = sb
+                    .get("excludeTmpdirEnvVar")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let excl_slash = sb
+                    .get("excludeSlashTmp")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !excl_tmpdir || !excl_slash || roots.is_empty() {
+                    return false;
+                }
+            }
+            for root in roots {
+                let Some(s) = root.as_str() else {
+                    return false;
+                };
+                let norm = normalize_sandbox_path(Path::new(s));
+                if norm != tmp && !norm.starts_with(&tmp) {
+                    return false;
+                }
+            }
+            return true;
         }
         let mut allowed: Vec<PathBuf> = expected_writes
             .iter()
@@ -181,6 +207,9 @@ fn sandbox_matches_request(
             .collect();
         if let Some(c) = cwd {
             allowed.push(normalize_sandbox_path(c));
+        }
+        if let Some(tmp) = tmp_dir {
+            allowed.push(normalize_sandbox_path(tmp));
         }
         for root in roots {
             let Some(s) = root.as_str() else {
@@ -1998,6 +2027,7 @@ impl CodexDriver {
             options,
             no_native_agents,
             allowed_tools,
+            false,
             &[],
             &Guard::Closed(Denied::find(ctx).unwrap()),
             "0000000000000000",
@@ -2012,29 +2042,24 @@ impl CodexDriver {
         options: Option<&TurnOptions>,
         no_native_agents: bool,
         allowed_tools: Option<&[String]>,
+        sandbox_read_only: bool,
         disabled_user_mcp: &[String],
         guard: &Guard,
         profile_tag: &str,
     ) -> Value {
         let restricted = allowed_tools.is_some();
-        // Only enter native `read-only` sandbox when the step permits neither writes nor shell
-        // execution (`plan`, `review`). `readRun` steps (e.g. running tests) need the workspace
-        // sandbox so build caches/test outputs succeed while Desktop's gate blocks disallowed edits.
         let strictly_read_only =
             allowed_tools.is_some_and(crate::tool_allowlist::is_strictly_read_only);
+        let read_only = strictly_read_only || sandbox_read_only;
         let shared_folder = ctx.instance.account_home != crate::registry::AccountHome::Isolated;
         let chosen = Self::chosen_approval_policy(&ctx.instance);
-        // Restricted turns always use `"untrusted"` approvalPolicy and route approvals directly
-        // to the client (`approvalsReviewer: "user"`, never `auto_review`).
+        // Every turn asks Tamma (`untrusted` + `approvalsReviewer: "user"`) so Tamma's rules and
+        // the person's settings hold on shared-folder chat turns as well as restricted steps.
         let approval_policy = match chosen {
             _ if restricted || matches!(guard, Guard::Ask) => "untrusted".to_owned(),
             Some(policy) => policy,
-            // A separate sign-in's profile has network below, for the commands that were
-            // approved: no command runs there without a question.
-            None if !shared_folder => "untrusted".to_owned(),
-            None => "on-request".to_owned(),
+            None => "untrusted".to_owned(),
         };
-        let asks_always = approval_policy == "untrusted";
         let mut p = json!({
             "model": (!model.is_empty()).then_some(model),
             "approvalPolicy": approval_policy,
@@ -2064,7 +2089,7 @@ impl CodexDriver {
             }
         }
         let roots = &ctx.sandbox_write_roots;
-        let base = if strictly_read_only || (!shared_folder && roots.is_empty()) {
+        let base = if read_only || (!shared_folder && roots.is_empty()) {
             ":read-only"
         } else {
             ":workspace"
@@ -2073,24 +2098,15 @@ impl CodexDriver {
             // The person's `config.toml` must not loosen the sandbox (for example to
             // `danger-full-access`): Tamma says which permission profile applies.
             Guard::Closed(denied) => {
-                let writes: &[PathBuf] = if strictly_read_only { &[] } else { roots };
-                // With closed paths an approved command stays in the profile, so its network
-                // is the profile's.
-                let network = !strictly_read_only && (shared_folder || asks_always);
-                config.extend(profile_config(base, denied, writes, network, profile_tag));
+                let writes: &[PathBuf] = if read_only { &[] } else { roots };
+                config.extend(profile_config(base, denied, writes, profile_tag));
             }
             // Native read-only sandbox (defense in depth).
-            Guard::Ask if strictly_read_only => p["sandbox"] = json!(READ_ONLY_SANDBOX),
+            Guard::Ask if read_only => p["sandbox"] = json!(READ_ONLY_SANDBOX),
             // Codex's own defaults, which are read-only.
             Guard::Ask if base == ":read-only" => {}
             Guard::Ask => {
-                config.extend(profile_config(
-                    base,
-                    &Denied::default(),
-                    roots,
-                    shared_folder,
-                    profile_tag,
-                ));
+                config.extend(profile_config(base, &Denied::default(), roots, profile_tag));
             }
         }
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
@@ -2205,6 +2221,7 @@ impl CodexDriver {
             req.options.as_ref(),
             req.no_native_agents,
             req.allowed_tools.as_deref(),
+            req.sandbox_read_only,
             &disabled_user_mcp,
             &guard,
             &conn.profile_tag,
@@ -2226,21 +2243,18 @@ impl CodexDriver {
             None => "thread/start",
         };
         let wanted = wanted_profile(&params).map(str::to_owned);
-        let expected_read_only = req
-            .allowed_tools
-            .as_deref()
-            .is_some_and(crate::tool_allowlist::is_strictly_read_only)
+        let expected_read_only = req.sandbox_read_only
+            || req
+                .allowed_tools
+                .as_deref()
+                .is_some_and(crate::tool_allowlist::is_strictly_read_only)
             || (ctx.instance.account_home == crate::registry::AccountHome::Isolated
                 && ctx.sandbox_write_roots.is_empty());
-        let expected_network = wanted
-            .as_deref()
-            .and_then(|name| {
-                params
-                    .get("config")
-                    .and_then(|c| c.get(format!("permissions.{name}.network.enabled")))
-                    .and_then(Value::as_bool)
-            })
-            .unwrap_or(false);
+        let expected_network = false;
+        let guard_tmp_dir = match &guard {
+            Guard::Closed(denied) => denied.tmp_dir(),
+            Guard::Ask => None,
+        };
         let v = conn
             .call(method, params, self.limits.request_timeout, &exec.cancel)
             .map_err(|e| call_error(method, e, conn))?;
@@ -2259,6 +2273,7 @@ impl CodexDriver {
             expected_network,
             ctx.cwd.as_deref(),
             &ctx.sandbox_write_roots,
+            guard_tmp_dir,
         ) {
             conn.kill();
             return Err(codex_refuse::refuse(
@@ -2388,7 +2403,9 @@ impl CodexDriver {
             // `:read-only` without network and carries the closed-paths list; sending
             // `sandboxPolicy` on `turn/start` could replace the profile. Keep it only where
             // there is no `tamma-` profile.
-            if crate::tool_allowlist::is_strictly_read_only(tools) && !has_tamma_profile {
+            if (crate::tool_allowlist::is_strictly_read_only(tools) || req.sandbox_read_only)
+                && !has_tamma_profile
+            {
                 turn_params["sandboxPolicy"] = json!({
                     "type": "readOnly",
                     "networkAccess": false,
@@ -2709,9 +2726,8 @@ impl CodexDriver {
             ":read-only"
         };
         let write_roots = if edits { write_roots } else { &[] };
-        let network = shared_folder && !write_roots.is_empty();
         let tag = random_profile_tag();
-        for (k, v) in profile_config(base, denied, write_roots, network, &tag) {
+        for (k, v) in profile_config(base, denied, write_roots, &tag) {
             a.push(format!("--config={k}={}", toml_line(&v)));
         }
         for s in servers {
@@ -3408,54 +3424,156 @@ mod shared_folder_tests {
 
     #[test]
     fn each_account_gets_a_profile_of_tammas() {
-        for (home, base, policy) in [
-            (AccountHome::System, ":workspace", "on-request"),
+        for (home, base) in [
+            (AccountHome::System, ":workspace"),
             (
                 AccountHome::Custom("/home/dev/.codex-work".into()),
                 ":workspace",
-                "on-request",
             ),
-            // Every command asks: an approved one has network.
-            (AccountHome::Isolated, ":read-only", "untrusted"),
+            (AccountHome::Isolated, ":read-only"),
         ] {
             let (_tmp, ctx) = ctx(home.clone());
             let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
             let set = profile(&p);
             assert_eq!(set("extends"), base, "{home:?}: {p}");
-            assert_eq!(set("network.enabled"), true, "{home:?}: {p}");
-            assert_eq!(set("network.allow_local_binding"), true, "{home:?}: {p}");
-            assert_eq!(p["approvalPolicy"], policy, "{home:?}");
+            // Network is always off for Codex commands so host sockets stay closed.
+            assert_eq!(set("network.enabled"), false, "{home:?}: {p}");
+            assert!(
+                set("network.allow_local_binding").is_null(),
+                "{home:?}: {p}"
+            );
+            // Every turn asks Tamma so Tamma's rules hold on shared-folder turns too.
+            assert_eq!(p["approvalPolicy"], "untrusted", "{home:?}");
             assert_eq!(p["approvalsReviewer"], "user", "{p}");
         }
-        // Commands that may run without a question have no network on a separate sign-in.
+        // Network stays off even when an explicit approval policy is configured.
         let (_tmp, mut ctx) = ctx(AccountHome::Isolated);
         ctx.instance.config = json!({"approval_policy": "never"});
         let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
         assert_eq!(p["approvalPolicy"], "never");
-        assert!(profile(&p)("network.enabled").is_null(), "{p}");
+        assert_eq!(profile(&p)("network.enabled"), false, "{p}");
+    }
+
+    /// Reading steps (`sandbox_read_only: true`, e.g. `research`) force `:read-only` even when
+    /// `allowed_tools` includes shell reads, and keep network off.
+    #[test]
+    fn reading_step_forces_read_only_profile_and_no_network() {
+        let (_tmp, ctx) = ctx(AccountHome::System);
+        let tools = ["Read", "Grep", "Glob", "Bash"].map(str::to_owned);
+        let guard = Guard::Closed(Denied::find(&ctx).unwrap());
+        let p = CodexDriver::thread_params_with_disabled_mcp(
+            &ctx,
+            "gpt-5",
+            &[],
+            None,
+            false,
+            Some(&tools),
+            true,
+            &[],
+            &guard,
+            "0000000000000000",
+        );
+        let set = profile(&p);
+        assert_eq!(set("extends"), ":read-only", "{p}");
+        assert_eq!(set("network.enabled"), false, "{p}");
+        assert_eq!(p["approvalPolicy"], "untrusted", "{p}");
+        // Per-run temp dir is writable and wired into TMPDIR/TEMP/TMP.
+        let tmp = match &guard {
+            Guard::Closed(d) => d.tmp_dir().expect("per-run tmp dir").to_path_buf(),
+            Guard::Ask => unreachable!(),
+        };
+        assert_eq!(
+            set("filesystem")[tmp.to_string_lossy().as_ref()],
+            "write",
+            "{p}"
+        );
+        assert_eq!(
+            p["config"]["shell_environment_policy.set.TMPDIR"],
+            json!(tmp.to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn sandbox_matches_request_allows_only_tmp_dir_on_read_only_steps() {
+        let tmp = PathBuf::from("/state/codex-tmp/run1");
+        let cwd = PathBuf::from("/home/dev/proj");
+        let ok_ro = json!({
+            "sandbox": {
+                "type": "workspaceWrite",
+                "writableRoots": ["/state/codex-tmp/run1"],
+                "networkAccess": false,
+                "excludeTmpdirEnvVar": true,
+                "excludeSlashTmp": true,
+            }
+        });
+        assert!(sandbox_matches_request(
+            &ok_ro,
+            true,
+            false,
+            Some(&cwd),
+            &[],
+            Some(&tmp),
+        ));
+        let bad_empty_ws = json!({
+            "sandbox": {
+                "type": "workspaceWrite",
+                "writableRoots": [],
+                "networkAccess": false,
+            }
+        });
+        assert!(!sandbox_matches_request(
+            &bad_empty_ws,
+            true,
+            false,
+            Some(&cwd),
+            &[],
+            Some(&tmp),
+        ));
+        let bad_cwd = json!({
+            "sandbox": {
+                "type": "workspaceWrite",
+                "writableRoots": ["/home/dev/proj"],
+                "networkAccess": false,
+            }
+        });
+        assert!(!sandbox_matches_request(
+            &bad_cwd,
+            true,
+            false,
+            Some(&cwd),
+            &[],
+            Some(&tmp),
+        ));
+        let bad_net = json!({
+            "sandbox": {
+                "type": "readOnly",
+                "networkAccess": true,
+            }
+        });
+        assert!(!sandbox_matches_request(
+            &bad_net,
+            true,
+            false,
+            Some(&cwd),
+            &[],
+            Some(&tmp),
+        ));
     }
 
     /// The name says what is in the profile, so a thread that runs an older list is noticed.
     #[test]
     fn another_list_is_another_profile() {
-        let name = |denied: &[&str], roots: &[PathBuf], network| {
-            let config = profile_config(
-                ":workspace",
-                &Denied::of(denied),
-                roots,
-                network,
-                "0000000000000000",
-            );
+        let name = |base: &str, denied: &[&str], roots: &[PathBuf]| {
+            let config = profile_config(base, &Denied::of(denied), roots, "0000000000000000");
             config[0].1.as_str().unwrap().to_owned()
         };
-        let one = name(&["/a/.env"], &[], true);
-        assert_eq!(one, name(&["/a/.env"], &[], true));
+        let one = name(":workspace", &["/a/.env"], &[]);
+        assert_eq!(one, name(":workspace", &["/a/.env"], &[]));
         // Distinct tags produce distinct profile names for the exact same list.
         let other_tag = profile_config(
             ":workspace",
             &Denied::of(&["/a/.env"]),
             &[],
-            true,
             &random_profile_tag(),
         )[0]
         .1
@@ -3464,9 +3582,9 @@ mod shared_folder_tests {
         .to_owned();
         assert_ne!(one, other_tag);
         for other in [
-            name(&["/a/.env", "/a/b/.env"], &[], true),
-            name(&["/a/.env"], &["/w".into()], true),
-            name(&["/a/.env"], &[], false),
+            name(":workspace", &["/a/.env", "/a/b/.env"], &[]),
+            name(":workspace", &["/a/.env"], &["/w".into()]),
+            name(":read-only", &["/a/.env"], &[]),
         ] {
             assert_ne!(one, other);
         }
@@ -3497,14 +3615,14 @@ mod shared_folder_tests {
         let req = TurnRequest::new("wf", "a", "gpt-5", "go");
         let denied = Denied::of(&["/p/a \"b\"/.env"]);
         let roots = [PathBuf::from("/bench/a b")];
-        for (roots, shared, edits, base, network) in [
-            (&[][..], true, true, ":workspace", false),
-            (&[][..], false, true, ":read-only", false),
-            (&roots[..], true, true, ":workspace", true),
-            (&roots[..], false, true, ":workspace", false),
+        for (roots, shared, edits, base) in [
+            (&[][..], true, true, ":workspace"),
+            (&[][..], false, true, ":read-only"),
+            (&roots[..], true, true, ":workspace"),
+            (&roots[..], false, true, ":workspace"),
             // The dial is below edits in the project.
-            (&[][..], true, false, ":read-only", false),
-            (&roots[..], true, false, ":read-only", false),
+            (&[][..], true, false, ":read-only"),
+            (&roots[..], true, false, ":read-only"),
         ] {
             let args = CodexDriver::exec_args(&req, &[], roots, shared, &denied, edits).unwrap();
             let prompt = args.iter().position(|a| a == "--").unwrap();
@@ -3527,7 +3645,11 @@ mod shared_folder_tests {
                 files.get("/bench/a b").is_some(),
                 edits && !roots.is_empty()
             );
-            assert_eq!(get("network.enabled").is_some(), network, "{args:?}");
+            assert_eq!(
+                get("network.enabled").and_then(toml::Value::as_bool),
+                Some(false),
+                "{args:?}"
+            );
             assert!(!args.iter().any(|a| a.starts_with("--sandbox")));
         }
     }
@@ -3570,6 +3692,7 @@ mod shared_folder_tests {
                 None,
                 false,
                 tools,
+                false,
                 &[],
                 &guard,
                 "0000000000000000",

@@ -737,6 +737,9 @@ pub struct TurnRequest {
     /// settings of its own loads none of the person's ([`crate::hub::TurnSpec::private_folder`]).
     #[serde(default)]
     pub private_folder: bool,
+    /// Reading-only step whose shell commands must not write to the project folder.
+    #[serde(default)]
+    pub sandbox_read_only: bool,
 }
 
 impl TurnRequest {
@@ -763,6 +766,7 @@ impl TurnRequest {
             no_native_agents: false,
             own_mcp_only: false,
             private_folder: false,
+            sandbox_read_only: false,
         }
     }
 

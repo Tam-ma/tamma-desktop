@@ -235,6 +235,10 @@ pub struct ReadPolicy {
     /// backends that do not remap `/tmp` (such as macOS Seatbelt) keep literal `/tmp` outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_tmp_mounted: bool,
+    /// True when the step is a reading-only step (for example `research`) whose commands may
+    /// read the project folder but must never write to it, even when the step allows shell reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_read_only: bool,
     /// Optional tighter walk cap for latency-bounded classification paths (such as held
     /// out-of-allowlist rules checks that must complete within 100 ms). `None` uses the
     /// matcher's default 150 ms budget.

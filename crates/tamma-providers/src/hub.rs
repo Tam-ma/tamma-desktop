@@ -9863,6 +9863,7 @@ impl ProviderHub {
                     own_mcp_only: crate::roles::recorded_role(spec.role.as_deref())
                         != "orchestrator",
                     private_folder: private,
+                    sandbox_read_only: spec.approval_policy.sandbox_read_only,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
