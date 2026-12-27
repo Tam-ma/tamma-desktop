@@ -49,7 +49,7 @@ These are the default rules. Custom approval settings and environment labels can
 - **0:** Tamma asks before every action it controls. A coding tool can also run commands by its own rules, inside its own sandbox.
 - **75:** Tamma can edit its own working copy, run declared/confirmed tests and linters, and perform safe reads. It still asks to accept plans and reviews, push branches, update issues, open pull requests, run arbitrary commands, send external messages, and merge pull requests.
 - **94:** Tamma still asks to merge pull requests and for actions that always need approval.
-- **95–100:** Tamma can merge pull requests without asking. Actions that always need approval still ask.
+- **95–100:** Tamma can merge pull requests without asking. Merging into your local starting branch only applies in a local-only repository with no remote (never after a refusal or an opened pull request) and requires level 100. Actions that always need approval still ask.
 
 Force-pushes, deleting a repository or branch, production deploys, revealing or rotating secrets, and calls to dynamic external tools always ask. See [Autonomy and approvals](docs/user-guide/autonomy-and-approvals.md) for the command rules and thresholds.
 
