@@ -423,7 +423,11 @@ impl PolicyBuilder {
         if self.network.allowed_ports().contains(&0) {
             return Err(PolicyError::BadPort);
         }
-        if self.network.outbound_internet && self.purpose != Purpose::DependencyInstall {
+        if self.network.outbound_internet
+            && (self.purpose != Purpose::DependencyInstall
+                || self.network.local_server
+                || !self.network.allowed_ports().is_empty())
+        {
             return Err(PolicyError::OutboundInternetNotAllowed);
         }
 

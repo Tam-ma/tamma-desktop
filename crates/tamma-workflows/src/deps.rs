@@ -21,6 +21,8 @@ use crate::tasks::{create_task, get_bookmark, open_bookmark, Gate, NewTask};
 
 /// Durable bookmark gate name for worktree dependency install approvals.
 pub const GATE: &str = "deps_install";
+/// Durable bookmark gate name when a locked dependency install fails and offers a computer-only unconfined retry.
+pub const GATE_UNCONFINED: &str = "deps_install_unconfined";
 
 /// Whether a workflow step executes the project's tests/tools or only reads/plans/edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +149,7 @@ pub(crate) fn check_human_answer(
     let Some(bm) = get_bookmark(conn, bookmark_id)? else {
         return Ok(());
     };
-    if bm.gate != GATE {
+    if bm.gate != GATE && bm.gate != GATE_UNCONFINED {
         return Ok(());
     }
     if crate::requirements::driver::is_agent_principal(principal) {
@@ -465,11 +467,7 @@ impl Workflows {
         failed_locked: bool,
     ) -> Result<DepsGate> {
         let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.DEPS.FAILED", e);
-        let gate_name = if failed_locked {
-            "deps_install_unconfined"
-        } else {
-            GATE
-        };
+        let gate_name = if failed_locked { GATE_UNCONFINED } else { GATE };
         let subject_rev: String = plan_digest.chars().take(32).collect();
         let now = self.now();
         let cmd_text = if deps.planned_argv.is_empty() {
@@ -482,9 +480,10 @@ impl Workflows {
             .map(|r| r.worktree_path.display().to_string())
             .unwrap_or_else(|_| worktree_id.to_owned());
         let (base_title, base_summary, base_reason) = install_card_copy(deps);
-        let (title, summary, reason) = if failed_locked {
+        let (title, summary, local_summary, reason) = if failed_locked {
             (
                 "Allow this dependency install without the sandbox lock?".to_owned(),
+                "The locked dependency install failed (for example, it may need a private registry token or personal setting). Approve on the computer to run this one install without the sandbox lock; install scripts will be able to read your files and tokens.".to_owned(),
                 format!(
                     "The locked dependency install failed (for example, it may need a private registry token or personal setting). Allow this one install to run without the sandbox lock on this computer? Install scripts will be able to read your files and tokens.\nCommand: {cmd_text}\nFolder: {folder}"
                 ),
@@ -493,6 +492,9 @@ impl Workflows {
         } else {
             (
                 base_title,
+                format!(
+                    "{base_summary} Dependency installs are not locked to the project copy on this computer; approve on the computer to run this one install without the sandbox lock (install scripts will be able to read your files and tokens)."
+                ),
                 format!(
                     "{base_summary} Dependency installs are not locked to the project copy on this computer; install scripts will be able to read your files and tokens.\nCommand: {cmd_text}\nFolder: {folder}"
                 ),
@@ -546,6 +548,7 @@ impl Workflows {
                         "project_config_escalation": deps.project_config_escalation,
                         "computer_only": true,
                         "unconfined_fallback": failed_locked,
+                        crate::tasks::LOCAL_SUMMARY: local_summary,
                     }),
                     action_key: action_id.to_owned(),
                     reason,

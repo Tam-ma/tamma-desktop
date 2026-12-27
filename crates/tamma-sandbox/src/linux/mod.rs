@@ -433,6 +433,7 @@ impl Plan {
             host_ns: Namespaces::current(),
             // Filters this process already has are inherited and count too.
             min_filters: host_seccomp_filters() + enforce::filter_count(),
+            share_host_net: level == Level::Full && policy.network().outbound_internet,
         }
     }
 

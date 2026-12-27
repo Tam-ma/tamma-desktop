@@ -280,7 +280,10 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
     // 7. Network: nothing but TCP to loopback on the allowed ports, or outbound internet for
     // `Purpose::DependencyInstall` (with localhost and all non-DNS Unix sockets still blocked).
     if policy.network().outbound_internet {
-        if policy.purpose() != crate::policy::Purpose::DependencyInstall {
+        if policy.purpose() != crate::policy::Purpose::DependencyInstall
+            || policy.network().local_server
+            || !policy.network().allowed_ports().is_empty()
+        {
             return Err(Unavailable::PolicyNotExpressible);
         }
         p.push_str("(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n");
