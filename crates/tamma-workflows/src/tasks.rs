@@ -996,6 +996,26 @@ impl Workflows {
                     "Approve changed commands in Tamma Desktop on the computer where this run is running. From your phone you can decline, stop the run, or ask for a change.",
                 ));
             }
+            let computer_only = p.response == TaskResponse::Accept
+                && (task.subject["computer_only"] == true
+                    || bookmark.as_ref().is_some_and(|bm| {
+                        bm.request["computer_only"] == true
+                            || bm.request["subject"]["computer_only"] == true
+                    }));
+            if computer_only && !crate::done_gates::is_person_override_principal(principal) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    crate::done_gates::OVERRIDE_PERSON_ONLY,
+                    "Only a person on this computer can approve this action.",
+                ));
+            }
+            if computer_only && crate::done_gates::is_paired_device_principal(principal) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    crate::done_gates::APPROVAL_COMPUTER_ONLY,
+                    "Approve this in Tamma Desktop on the computer where this run is running. From your phone you can decline, stop the run, or ask for a change.",
+                ));
+            }
             if accept_as_is && !crate::done_gates::is_person_override_principal(principal) {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::InvalidRequest,

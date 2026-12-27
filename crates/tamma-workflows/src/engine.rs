@@ -9839,8 +9839,10 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.authorize_cloud_action_inner(workflow, action, None, title, None, false, cancelled)
-            .map(CloudAnswer::allows)
+        self.authorize_cloud_action_inner(
+            workflow, action, None, title, None, false, false, cancelled,
+        )
+        .map(CloudAnswer::allows)
     }
 
     /// [`Self::authorize_cloud_action`] for a step that reports a refusal as one: it tells a
@@ -9854,9 +9856,9 @@ impl Workflows {
         card: Option<CardSummary<'_>>,
         cancelled: impl Fn() -> bool,
     ) -> Result<CloudAnswer> {
-        match self
-            .authorize_cloud_action_inner(workflow, action, None, title, card, false, cancelled)
-        {
+        match self.authorize_cloud_action_inner(
+            workflow, action, None, title, card, false, false, cancelled,
+        ) {
             Err(e) if e.stable_code() == Some(GOVERNANCE_DENIED) => Ok(CloudAnswer::Refused),
             answer => answer,
         }
@@ -9873,8 +9875,10 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.authorize_cloud_action_inner(workflow, action, None, title, None, true, cancelled)
-            .map(CloudAnswer::allows)
+        self.authorize_cloud_action_inner(
+            workflow, action, None, title, None, true, false, cancelled,
+        )
+        .map(CloudAnswer::allows)
     }
 
     /// The project's checks pinned at the run's base commit, as a local stage turn pins them
@@ -9909,6 +9913,7 @@ impl Workflows {
             title,
             None,
             false,
+            false,
             cancelled,
         )
         .map(CloudAnswer::allows)
@@ -9937,9 +9942,65 @@ impl Workflows {
             title,
             Some(card),
             false,
+            false,
             cancelled,
         )
         .map(CloudAnswer::allows)
+    }
+
+    /// Asks the person **on this computer only** (`ALWAYS_HUMAN`, `computer_only = true`):
+    /// never auto-approved by any automation level, rule, Orchestrator, or paired phone.
+    pub fn authorize_cloud_action_computer_only(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        title: &str,
+        card: CardSummary<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.authorize_cloud_action_inner(
+            workflow,
+            action,
+            Some(crate::governance::ALWAYS_HUMAN),
+            title,
+            Some(card),
+            true,
+            true,
+            cancelled,
+        )
+        .map(CloudAnswer::allows)
+    }
+
+    /// On Windows hosts where `ports.runner` is not confined inside an OS sandbox, asks the
+    /// person on this computer only before running each project check command.
+    pub(crate) fn authorize_windows_check(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        argv: &[String],
+        cancelled: impl Fn() -> bool,
+    ) -> bool {
+        if !cfg!(windows) || self.cfg.ports.runner.is_confined() {
+            return true;
+        }
+        let cmd = argv.join(" ");
+        let msg =
+            format!("This check is not locked to the project copy on Windows. Command: {cmd}");
+        let card = CardSummary {
+            shared: &msg,
+            local: &msg,
+            command_shared: Some(&cmd),
+            command_shared_truncated: 0,
+            command_local: Some(&cmd),
+            command_local_truncated: 0,
+        };
+        self.authorize_cloud_action_computer_only(
+            workflow,
+            "shell.run.local",
+            "Run this project check on Windows?",
+            card,
+            cancelled,
+        )
+        .unwrap_or(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9951,6 +10012,7 @@ impl Workflows {
         title: &str,
         summary: Option<CardSummary<'_>>,
         force_human: bool,
+        computer_only: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<CloudAnswer> {
         let decide = |c: &Connection| match level {
@@ -9965,12 +10027,15 @@ impl Workflows {
             })
         };
         let Some(wf) = workflow else {
-            if force_human {
+            if force_human || computer_only {
                 return Ok(CloudAnswer::Refused);
             }
             return self.read(by_the_rules);
         };
         if wf.params.get("person").and_then(Value::as_bool) == Some(false) {
+            if force_human || computer_only {
+                return Ok(CloudAnswer::Refused);
+            }
             return self.read(by_the_rules);
         }
         if cancelled()
@@ -9990,6 +10055,9 @@ impl Workflows {
                 "action_key": action,
                 crate::tasks::LOCAL_SUMMARY: card.local,
             });
+            if computer_only {
+                obj["computer_only"] = json!(true);
+            }
             if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
                 obj["command"] = json!(cmd);
             }

@@ -437,6 +437,27 @@ impl DaemonExecutor {
         })
     }
 
+    /// Asks the person on this computer only (`ALWAYS_HUMAN`, `computer_only = true`): no dial,
+    /// rule, Orchestrator, or paired phone can allow it.
+    fn allowed_computer_only(
+        &self,
+        ctx: &StepContext<'_>,
+        action: &str,
+        title: &str,
+        card: &CardText,
+    ) -> bool {
+        self.workflows.upgrade().is_some_and(|w| {
+            w.authorize_cloud_action_computer_only(
+                self.workflow.as_ref(),
+                action,
+                title,
+                card.as_summary(),
+                || ctx.cancel.is_cancelled(),
+            )
+            .unwrap_or(false)
+        })
+    }
+
     /// The project's checks pinned at this run's base commit (`None` without a checkout).
     fn check_pin(&self) -> Option<tamma_providers::project_checks::ProjectChecks> {
         match (self.workflows.upgrade(), self.workflow.as_ref()) {
@@ -1667,6 +1688,18 @@ Return a JSON object with:
                     return false;
                 };
                 let summary = shell_card_summary(&command, &action, &gate_policy.commands);
+                if cfg!(windows) && !matches!(confinement, CheckConfinement::Sandboxed) {
+                    let mut win_card = summary;
+                    let note = "This check is not locked to the project copy on Windows.";
+                    win_card.shared = format!("{note} {}", win_card.shared);
+                    win_card.local = format!("{note} {}", win_card.local);
+                    return self.allowed_computer_only(
+                        ctx,
+                        &action,
+                        "Run this project check on Windows?",
+                        &win_card,
+                    );
+                }
                 self.allowed_described(ctx, &action, level, "Run this project check?", &summary)
             };
             let mut confinement = match (&sandbox, &scratch) {

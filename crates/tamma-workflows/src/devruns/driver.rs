@@ -3100,6 +3100,11 @@ impl Workflows {
             }
         }
         self.gate_devrun_deps(work, root)?;
+        if !self.authorize_windows_check(work, &c, || false) {
+            return Err(WorkflowError::invalid(
+                "Project check was not approved on this computer.",
+            ));
+        }
         let out = self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
             crate::machine::HeavyStep::Check("tests"),
@@ -3403,6 +3408,16 @@ impl Workflows {
                 .map_err(|e| ("dependencies_not_linked", e))?;
             let inspected = inspect(scratch.path(), &overlaid);
             let cancel_flag = self.devrun_test_cancel_flag(run_id);
+            let wf_opt = self.workflow_row(run_id).ok();
+            let flag_gate = cancel_flag.clone();
+            if !self.authorize_windows_check(wf_opt.as_ref(), cmd, move || {
+                flag_gate.load(std::sync::atomic::Ordering::Acquire)
+            }) {
+                return Err((
+                    "governance_denied",
+                    "Project check was not approved on this computer.".to_owned(),
+                ));
+            }
             let out = self
                 .heavy_step(
                     Some(run_id),
@@ -3663,6 +3678,13 @@ impl Workflows {
                     return Err("run cancelled".into());
                 }
                 let flag = cancel_flag.clone();
+                let wf_opt = self.workflow_row(run_id).ok();
+                let flag_gate = cancel_flag.clone();
+                if !self.authorize_windows_check(wf_opt.as_ref(), cmd, move || {
+                    flag_gate.load(std::sync::atomic::Ordering::Acquire)
+                }) {
+                    return Err("Project check was not approved on this computer.".into());
+                }
                 let out = self
                     .heavy_step(
                         Some(run_id),

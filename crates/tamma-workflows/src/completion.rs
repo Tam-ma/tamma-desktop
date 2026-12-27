@@ -9836,7 +9836,18 @@ impl Workflows {
             )
             // At shutdown the run is left for the restart ([`Self::unless_shutting_down`]).
             .map_err(|e| e.to_string())?;
-        let mut run = || self.cfg.ports.runner.run(dir, test, mutation_timeout);
+        let mut run = || {
+            if !self.authorize_windows_check(Some(wf), test, || false) {
+                return crate::ports::CommandOutcome {
+                    exit_code: None,
+                    timed_out: false,
+                    output_tail: "Check was not approved on this computer.".into(),
+                    full_output: None,
+                    report: None,
+                };
+            }
+            self.cfg.ports.runner.run(dir, test, mutation_timeout)
+        };
         // The runs are made once: an earlier check's verdict holds while the literal's file
         // has the same diff (the landed commit after the check before merge). The check before
         // merge keeps its proofs in the done evidence; a completion check, in its test cache.
