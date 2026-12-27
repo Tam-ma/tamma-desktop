@@ -188,6 +188,7 @@ pub fn deny_read(home: &Path, state_root: &Path) -> Vec<Deny> {
         ".npmrc",
         ".yarnrc",
         ".pypirc",
+        ".nuget",
         ".git-credentials",
         ".gitconfig",
         ".tamma",

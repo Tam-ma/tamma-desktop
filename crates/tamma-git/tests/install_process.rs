@@ -6,8 +6,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::Arc;
 use tamma_core::spawn_retry::write_executable;
 use tamma_git::{
     CheckoutMode, CreateRequest, DepsHooks, DepsMode, DepsOutcome, Git, SetupPlan, Workspace,
@@ -115,17 +114,7 @@ fn check_results(root: &Path) {
             .unwrap();
         let config = WorkspaceConfig::new(root.join(format!("state-{name}")));
         let ws = Arc::new(Workspace::open(config.clone()).unwrap());
-        let (tx, rx) = mpsc::channel();
-        ws.set_setup_hooks(
-            Arc::new(|_| SetupPlan::NoScript),
-            Arc::new(move |rec, _| {
-                if let Some(deps) = &rec.deps {
-                    if deps.install_gen.is_none() {
-                        let _ = tx.send(deps.outcome);
-                    }
-                }
-            }),
-        );
+        ws.set_setup_hooks(Arc::new(|_| SetupPlan::NoScript), Arc::new(|_, _| {}));
         ws.set_deps_hooks(DepsHooks {
             policy_allows: Some(Arc::new(move |_| auto)),
             ..Default::default()
@@ -139,14 +128,15 @@ fn check_results(root: &Path) {
                 start_from_origin: false,
             })
             .unwrap();
-        if auto {
-            assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), expected);
-        } else {
-            assert_eq!(rec.deps.as_ref().unwrap().outcome, DepsOutcome::Pending);
-            assert_eq!(
-                ws.run_deps_install(&rec.worktree_id).unwrap().outcome,
-                expected
-            );
+        assert_eq!(rec.deps.as_ref().unwrap().outcome, DepsOutcome::Pending);
+        if expected != DepsOutcome::Pending {
+            let run = ws
+                .run_deps_install_for_plan_unconfined(&rec.worktree_id, None)
+                .unwrap();
+            let tamma_git::DepsInstallRun::Completed(done) = run else {
+                panic!("expected Completed");
+            };
+            assert_eq!(done.outcome, expected);
         }
         let reopened = Workspace::open(config).unwrap();
         let stored = reopened.get(&rec.worktree_id).unwrap().deps.unwrap();
@@ -160,7 +150,7 @@ fn check_results(root: &Path) {
             (expected == DepsOutcome::Pending).then_some("awaiting_approval")
         );
         let args = rec.worktree_path.join("install.args");
-        if name == "missing" {
+        if name == "missing" || expected == DepsOutcome::Pending {
             assert!(!args.exists());
         } else {
             assert_eq!(fs::read_to_string(args).unwrap(), "ci\n--ignore-scripts\n");
@@ -286,17 +276,7 @@ fn check_dependency_installs(root: &Path) {
             .unwrap();
         let config = WorkspaceConfig::new(root.join(format!("state-{name}")));
         let ws = Arc::new(Workspace::open(config).unwrap());
-        let (tx, rx) = mpsc::channel();
-        ws.set_setup_hooks(
-            Arc::new(|_| SetupPlan::NoScript),
-            Arc::new(move |rec, _| {
-                if let Some(deps) = &rec.deps {
-                    if deps.install_gen.is_none() {
-                        let _ = tx.send(deps.outcome);
-                    }
-                }
-            }),
-        );
+        ws.set_setup_hooks(Arc::new(|_| SetupPlan::NoScript), Arc::new(|_, _| {}));
         ws.set_deps_hooks(DepsHooks {
             policy_allows: Some(Arc::new(|_| true)),
             ..Default::default()
@@ -311,7 +291,16 @@ fn check_dependency_installs(root: &Path) {
             })
             .unwrap();
         let got = if installed {
-            rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            // Without an install sandbox configured, auto-spawn is refused (fail closed):
+            // run explicitly via the unconfined-after-approval entry point.
+            assert_eq!(rec.deps.as_ref().unwrap().outcome, DepsOutcome::Pending);
+            let tamma_git::DepsInstallRun::Completed(done) = ws
+                .run_deps_install_for_plan_unconfined(&rec.worktree_id, None)
+                .unwrap()
+            else {
+                panic!("expected Completed");
+            };
+            done.outcome
         } else {
             rec.deps.as_ref().unwrap().outcome
         };

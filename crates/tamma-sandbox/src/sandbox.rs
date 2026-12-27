@@ -53,6 +53,7 @@ pub struct Sandbox {
     backend: Arc<dyn Backend>,
     probe: PathBuf,
     state_root: PathBuf,
+    home: PathBuf,
     dir: PathBuf,
     canary: PathBuf,
     report_timeout: Duration,
@@ -94,6 +95,7 @@ impl Sandbox {
             backend,
             probe,
             state_root: state_root.clone(),
+            home: config.home.clone(),
             dir: dir.clone(),
             canary,
             report_timeout: REPORT_TIMEOUT,
@@ -181,6 +183,28 @@ impl Sandbox {
         crate::linux::RunNetwork::start(&self.probe)
     }
 
+    /// Whether this sandbox supports confined dependency installs (`Purpose::DependencyInstall`
+    /// with `outbound_internet: true`).
+    pub fn supports_deps_install(&self) -> bool {
+        self.backend.outbound_internet()
+    }
+
+    /// Whether confined dependency installs keep localhost/loopback blocked on this backend
+    /// (true on macOS Seatbelt; false on Linux bwrap where host netns is shared).
+    pub fn deps_install_blocks_loopback(&self) -> bool {
+        self.backend.outbound_internet_blocks_loopback()
+    }
+
+    /// Tamma's canonical state root configured for this sandbox.
+    pub fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    /// The user's home folder configured for this sandbox.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// A command that runs `program args` confined by `policy`. `program` must be absolute.
     pub fn command<I, S>(
         &self,
@@ -215,6 +239,11 @@ impl Sandbox {
             return Err(Unavailable::PolicyNotExpressible);
         }
         if policy.is_read_only_run_root() && !self.backend.read_only_run_root() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        if policy.network().outbound_internet
+            && (policy.purpose() != Purpose::DependencyInstall || !self.backend.outbound_internet())
+        {
             return Err(Unavailable::PolicyNotExpressible);
         }
         let nonce = nonce()?;
@@ -252,9 +281,13 @@ impl Sandbox {
             canary: self.canary.clone(),
             write_canary,
             sentinel_port,
-            // Only where local servers really open this computer's loopback; in the turn's own
-            // network (bwrap) the sentinel must stay out of reach as for any other command.
-            loopback_open: policy.network().local_server && reach == LocalServerReach::HostLoopback,
+            // Only where local servers really open this computer's loopback, or where
+            // `outbound_internet` shares host netns (Linux bwrap); on macOS Seatbelt the
+            // sentinel check still proves localhost is blocked even during dependency installs.
+            loopback_open: (policy.network().local_server
+                && reach == LocalServerReach::HostLoopback)
+                || (policy.network().outbound_internet
+                    && !self.backend.outbound_internet_blocks_loopback()),
             backend_args: Vec::new(),
             mode,
         };
@@ -847,6 +880,7 @@ mod tests {
             backend: Arc::new(Script(script)),
             probe: PathBuf::from("/bin/sh"),
             state_root: state,
+            home: f.policy.home().to_path_buf(),
             dir,
             canary,
             report_timeout: timeout,
@@ -1082,6 +1116,7 @@ mod tests {
                     backend: Arc::new(ReportAndSleep),
                     probe: PathBuf::from("/bin/sh"),
                     state_root: state,
+                    home: f.policy.home().to_path_buf(),
                     dir,
                     canary,
                     report_timeout: Duration::from_secs(5),

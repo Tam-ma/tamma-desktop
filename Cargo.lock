@@ -3766,6 +3766,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2",
  "tamma-core",
+ "tamma-sandbox",
  "tamma-secrets",
  "tamma-sensitive-paths",
  "tempfile",

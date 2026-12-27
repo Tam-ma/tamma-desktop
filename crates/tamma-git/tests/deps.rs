@@ -379,6 +379,7 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
         share_backend: FakeShareBackend::no_cow(),
         policy_allows: None,
         sandbox_write_confined: false,
+        install_sandbox: None,
     });
     let rec = ws
         .create(&CreateRequest {
@@ -653,6 +654,7 @@ fn a_lockless_project_with_a_complete_install_shares_it_into_the_worktree() {
             share_backend: FakeShareBackend::no_cow(),
             policy_allows: None,
             sandbox_write_confined: false,
+            install_sandbox: None,
         });
         ws
     };
@@ -728,6 +730,7 @@ fn lockless_share_rejects_symlinked_lockfile_corrupt_markers_malformed_manifest_
             share_backend: FakeShareBackend::no_cow(),
             policy_allows: None,
             sandbox_write_confined: false,
+            install_sandbox: None,
         });
         ws
     };
@@ -929,6 +932,7 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
         share_backend: FakeShareBackend::cow(CowSupport::ApfsClonefile),
         policy_allows: None,
         sandbox_write_confined: false,
+        install_sandbox: None,
     });
     let cloned = ws_cow
         .create(&CreateRequest {
@@ -964,6 +968,7 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
         share_backend: FakeShareBackend::no_cow(),
         policy_allows: None,
         sandbox_write_confined: false,
+        install_sandbox: None,
     });
     let isolated = ws_unsandboxed
         .create(&CreateRequest {
@@ -997,6 +1002,7 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
         share_backend: FakeShareBackend::no_cow(),
         policy_allows: None,
         sandbox_write_confined: true,
+        install_sandbox: None,
     });
     let linked = ws_link
         .create(&CreateRequest {
@@ -1047,6 +1053,7 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
         share_backend: FakeShareBackend::failing_cow(),
         policy_allows: None,
         sandbox_write_confined: true,
+        install_sandbox: None,
     });
     let fallback = ws_fail
         .create(&CreateRequest {
@@ -1304,6 +1311,7 @@ fn mid_run_lockfile_change_drops_link_and_takes_install_path() {
         share_backend: FakeShareBackend::no_cow(),
         policy_allows: None,
         sandbox_write_confined: true,
+        install_sandbox: None,
     });
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -1653,6 +1661,7 @@ fn config_change_without_lockfile_change_invalidates_plan_digest_and_refuses_sta
         share_backend: FakeShareBackend::no_cow(),
         policy_allows: None,
         sandbox_write_confined: false,
+        install_sandbox: None,
     });
     let rec = ws
         .create(&CreateRequest {

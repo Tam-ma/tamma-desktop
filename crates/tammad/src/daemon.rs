@@ -812,7 +812,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     )
     .await;
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
-        install_worktree_setup(ws, threads, server_state.workflows.as_ref(), &store);
+        install_worktree_setup(
+            ws,
+            threads,
+            server_state.workflows.as_ref(),
+            server_state.sandbox.as_ref(),
+            &store,
+        );
     }
     let consent = match (&server_state.decisions, &server_state.threads) {
         (Some(service), Some(catalog)) => {
@@ -1319,6 +1325,7 @@ fn install_worktree_setup(
     ws: &Arc<tamma_git::Workspace>,
     threads: &Arc<tamma_threads::Threads>,
     workflows: Option<&Arc<tamma_workflows::Workflows>>,
+    sandbox: Option<&Arc<tamma_providers::sandbox::CommandSandbox>>,
     store: &Store,
 ) {
     let policy_allows = workflows.map(|wf| {
@@ -1333,6 +1340,7 @@ fn install_worktree_setup(
         // Keep `sandbox_write_confined = false` until every workflow/test runner executes inside
         // a verified OS write sandbox preventing writes through symlinks into the original checkout.
         sandbox_write_confined: false,
+        install_sandbox: sandbox.map(|s| Arc::new(s.raw_sandbox())),
         ..tamma_git::DepsHooks::default()
     });
     let threads = Arc::downgrade(threads);

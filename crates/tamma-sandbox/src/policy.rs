@@ -104,6 +104,12 @@ pub struct Network {
     /// with [`Network::local_server`]: opening local servers for the app being built must not
     /// open Tamma itself to the agent.
     pub tamma_ports: Vec<u16>,
+    /// Outbound internet for `Purpose::DependencyInstall` only. On macOS Seatbelt, localhost
+    /// and Unix sockets (except `/private/var/run/mDNSResponder`) remain blocked while LAN is
+    /// not blocked. On Linux bwrap, the host network namespace is shared so outbound internet
+    /// works while filesystem paths (other projects, tokens, Docker/SSH sockets) remain closed
+    /// via mount namespace and Landlock (localhost and LAN are not blocked).
+    pub outbound_internet: bool,
     /// The turn's own network that the command joins (Linux bwrap,
     /// [`crate::LocalServerReach::Private`]), so a server one command starts is reachable from
     /// the next. Set with [`PolicyBuilder::run_network`].
@@ -168,6 +174,9 @@ pub enum PolicyError {
     /// Port 0 in the loopback ports or the proxy.
     #[error("policy.bad_port")]
     BadPort,
+    /// Outbound internet was requested for a purpose other than `Purpose::DependencyInstall`.
+    #[error("policy.outbound_internet_not_allowed")]
+    OutboundInternetNotAllowed,
 }
 
 impl PolicyError {
@@ -181,6 +190,7 @@ impl PolicyError {
             PolicyError::WriteFileRejected => "policy.write_file_rejected",
             PolicyError::NotADirectory => "policy.not_a_directory",
             PolicyError::BadPort => "policy.bad_port",
+            PolicyError::OutboundInternetNotAllowed => "policy.outbound_internet_not_allowed",
         }
     }
 }
@@ -354,6 +364,13 @@ impl PolicyBuilder {
         self
     }
 
+    /// Allows outbound internet for `Purpose::DependencyInstall` only. Any other purpose fails
+    /// closed with [`PolicyError::OutboundInternetNotAllowed`].
+    pub fn outbound_internet(mut self, allow: bool) -> Self {
+        self.network.outbound_internet = allow;
+        self
+    }
+
     /// An extra read-only folder (a toolchain in an unusual place, the repository's shared git
     /// folder). Must exist.
     pub fn read_only(mut self, path: impl Into<PathBuf>) -> Self {
@@ -405,6 +422,9 @@ impl PolicyBuilder {
         let state_root = canonical_dir(&self.paths.state_root)?;
         if self.network.allowed_ports().contains(&0) {
             return Err(PolicyError::BadPort);
+        }
+        if self.network.outbound_internet && self.purpose != Purpose::DependencyInstall {
+            return Err(PolicyError::OutboundInternetNotAllowed);
         }
 
         let write_roots = match &self.write_roots {

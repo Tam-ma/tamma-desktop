@@ -160,6 +160,12 @@ impl CommandSandbox {
         &self.home
     }
 
+    /// Underlying verified [`tamma_sandbox::Sandbox`] handle for other crates (e.g. `tamma-git`
+    /// confined dependency installs).
+    pub fn raw_sandbox(&self) -> Sandbox {
+        self.sandbox.clone()
+    }
+
     /// Builds an `AgentCommand` policy scoped to `run_root` (read+write), `scratch` (read+write),
     /// read-only `.git` (including the shared git folder for managed worktrees), read-only system
     /// and toolchain roots, denied `~/.tamma` + sensitive paths, and no outbound network.

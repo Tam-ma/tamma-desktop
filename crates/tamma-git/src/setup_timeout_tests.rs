@@ -65,7 +65,7 @@ fn expired_watchers_clear_live_children_and_persist_the_failure_for_waiters() {
     .unwrap();
     plan.argv.clear();
     let failure = ws
-        .spawn_deps_install(&rec, &rec.worktree_path, &plan)
+        .spawn_deps_install(&rec, &rec.worktree_path, &plan, false)
         .unwrap_err();
     assert_eq!(failure.kind(), std::io::ErrorKind::InvalidInput);
     assert!(ws.running_deps_installs().is_empty());

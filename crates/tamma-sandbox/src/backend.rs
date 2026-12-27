@@ -208,6 +208,18 @@ pub trait Backend: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether [`Self::wrap`] supports [`crate::Network::outbound_internet`] for
+    /// [`crate::Purpose::DependencyInstall`] while keeping filesystem confinement intact.
+    fn outbound_internet(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::wrap`] keeps localhost/loopback blocked when
+    /// [`crate::Network::outbound_internet`] is active (macOS Seatbelt: true; Linux bwrap: false).
+    fn outbound_internet_blocks_loopback(&self) -> bool {
+        false
+    }
+
     /// Removes what the backend set up for `policy`'s run, once its commands have ended. The
     /// self-test calls it for its own throwaway run. Default: nothing to remove.
     fn release(&self, _policy: &Policy) {}

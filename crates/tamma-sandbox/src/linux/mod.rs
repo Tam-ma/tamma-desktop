@@ -163,6 +163,14 @@ impl Backend for LinuxBwrap {
         self.level == Level::Full
     }
 
+    fn outbound_internet(&self) -> bool {
+        self.level == Level::Full
+    }
+
+    fn outbound_internet_blocks_loopback(&self) -> bool {
+        false
+    }
+
     fn check_available(&self) -> Result<(), Unavailable> {
         if !matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
             return Err(Unavailable::UnsupportedOs);
@@ -192,6 +200,14 @@ impl Backend for LinuxBwrap {
         if policy.network().local_server && run_network.is_none() {
             return Err(Unavailable::PolicyNotExpressible);
         }
+        let outbound_internet = policy.network().outbound_internet;
+        if outbound_internet
+            && (self.level != Level::Full
+                || policy.purpose() != crate::policy::Purpose::DependencyInstall
+                || run_network.is_some())
+        {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
         // A link where a write-denied path should be would make bwrap mount whatever it
         // points to (a credential over its mask, or `~/.ssh`): refuse it.
         for d in policy.deny_write() {
@@ -215,7 +231,11 @@ impl Backend for LinuxBwrap {
         match self.level {
             Level::Full => {
                 let bwrap = trusted_bwrap(&self.bwrap)?;
-                let bwrap_args = plan.bwrap_args(policy, &probe_path, run_network.is_some())?;
+                let bwrap_args = plan.bwrap_args(
+                    policy,
+                    &probe_path,
+                    run_network.is_some() || outbound_internet,
+                )?;
                 let mut cmd = match run_network {
                     // The probe joins the turn's network unconfined, then execs bwrap.
                     Some(id) => {
