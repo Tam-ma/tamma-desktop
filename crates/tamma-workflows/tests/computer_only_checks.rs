@@ -75,6 +75,21 @@ fn computer_only_gate_asks_at_dial_100_rejects_phone_and_orc_and_accepts_compute
                     .expect_err("phone must not approve computer-only check");
                 assert_eq!(phone_err.stable_code(), Some("APPROVAL.COMPUTER_ONLY"));
 
+                // 1b. Remote Lawh principal cannot approve -> APPROVAL_COMPUTER_ONLY, task stays open.
+                let lawh_err = wf_bg
+                    .task_respond(
+                        json!({
+                            "task_id": tid,
+                            "expected_revision": rev,
+                            "command_id": "cmd-lawh-accept",
+                            "response": "accept",
+                            "wait": false
+                        }),
+                        "tammad.lawh",
+                    )
+                    .expect_err("remote Lawh must not approve computer-only check");
+                assert_eq!(lawh_err.stable_code(), Some("APPROVAL.COMPUTER_ONLY"));
+
                 // 2. Orchestrator / agent cannot approve -> OVERRIDE_PERSON_ONLY, task stays open.
                 let orc_err = wf_bg
                     .task_respond(
@@ -134,7 +149,65 @@ fn computer_only_gate_asks_at_dial_100_rejects_phone_and_orc_and_accepts_compute
     assert!(responder.join().unwrap(), "dial 100 must still ask");
     assert!(allowed, "computer approval must allow the check");
 
-    // 4. Without a workflow or person, computer-only gate fails closed (false).
+    // 4. Person rejecting the card on the computer blocks the check (returns Ok(false)).
+    let cancel_rej = Arc::new(AtomicBool::new(false));
+    let cancel_rej_bg = cancel_rej.clone();
+    let wf_rej_bg = wf.clone();
+    let wid_rej_bg = wid.clone();
+    let rejecter = std::thread::spawn(move || {
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _guard = CancelOnDrop(cancel_rej_bg);
+        for _ in 0..200 {
+            let inbox = wf_rej_bg
+                .task_inbox(json!({"workflow_id": wid_rej_bg, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"].as_array().and_then(|a| a.first()) {
+                let tid = t["task_id"].as_str().unwrap();
+                let rev = t["revision"].as_i64().unwrap();
+                wf_rej_bg
+                    .task_respond(
+                        json!({
+                            "task_id": tid,
+                            "expected_revision": rev,
+                            "command_id": "cmd-local-reject",
+                            "response": "reject",
+                            "wait": false
+                        }),
+                        "local:test",
+                    )
+                    .unwrap();
+                std::mem::forget(_guard);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let rejected = wf
+        .authorize_cloud_action_computer_only(
+            Some(&row),
+            "shell.run.local",
+            "Run this project check on Windows?",
+            CardSummary {
+                shared: msg,
+                local: msg,
+                command_shared: Some("cargo test"),
+                command_shared_truncated: 0,
+                command_local: Some("cargo test"),
+                command_local_truncated: 0,
+            },
+            || cancel_rej.load(Ordering::SeqCst),
+        )
+        .unwrap();
+    assert!(rejecter.join().unwrap(), "rejection test must see a task");
+    assert!(!rejected, "person rejection must block the check");
+
+    // 5. Without a workflow or person, computer-only gate fails closed (false).
     let no_wf = wf
         .authorize_cloud_action_computer_only(
             None,

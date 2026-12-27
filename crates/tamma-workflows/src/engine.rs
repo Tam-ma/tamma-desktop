@@ -12356,11 +12356,19 @@ impl Workflows {
             }
             self.ensure_deps_ready_for_exec(&worktree_id)?;
             let outcome = match argv.as_deref() {
-                Some(cmd) => self
-                    .cfg
-                    .ports
-                    .runner
-                    .run(&root, cmd, self.cfg.limits.test_timeout),
+                Some(cmd) => {
+                    if !self.authorize_windows_check(Some(wf), cmd, || false) {
+                        return Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            "IMPLEMENT.CHECK.DECLINED",
+                            "Project check was not approved on this computer.",
+                        ));
+                    }
+                    self.cfg
+                        .ports
+                        .runner
+                        .run(&root, cmd, self.cfg.limits.test_timeout)
+                }
                 None => crate::ports::CommandOutcome {
                     exit_code: Some(0),
                     timed_out: false,
@@ -12374,6 +12382,13 @@ impl Workflows {
                     Some(cmd) => {
                         // Re-check deps immediately before lint in case tests mutated inputs.
                         self.ensure_deps_ready_for_exec(&worktree_id)?;
+                        if !self.authorize_windows_check(Some(wf), cmd, || false) {
+                            return Err(WorkflowError::coded(
+                                tamma_core::ErrorCode::Conflict,
+                                "IMPLEMENT.CHECK.DECLINED",
+                                "Project check was not approved on this computer.",
+                            ));
+                        }
                         Some(
                             self.cfg
                                 .ports

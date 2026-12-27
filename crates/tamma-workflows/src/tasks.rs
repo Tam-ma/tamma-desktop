@@ -1009,11 +1009,14 @@ impl Workflows {
                     "Only a person on this computer can approve this action.",
                 ));
             }
-            if computer_only && crate::done_gates::is_paired_device_principal(principal) {
+            if computer_only
+                && (crate::done_gates::is_paired_device_principal(principal)
+                    || principal == LAWH_PRINCIPAL)
+            {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::InvalidRequest,
                     crate::done_gates::APPROVAL_COMPUTER_ONLY,
-                    "Approve this in Tamma Desktop on the computer where this run is running. From your phone you can decline, stop the run, or ask for a change.",
+                    "Approve this in Tamma Desktop on the computer where this run is running. From your phone or browser you can decline, stop the run, or ask for a change.",
                 ));
             }
             if accept_as_is && !crate::done_gates::is_person_override_principal(principal) {
