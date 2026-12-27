@@ -210,10 +210,6 @@ mod tests {
     fn card(s: &Workflows, row: &WorkflowRow, check: Value) -> String {
         let mut row = row.clone();
         row.outputs.insert("visual_verify".into(), check);
-        row.outputs.insert(
-            "pr".into(),
-            json!({"pr": {"number": 1, "url": "https://example.com/pr/1"}}),
-        );
         let step = s
             .run_effect_for(&row, "merge", "effect:forge.pr.merge", None, None)
             .unwrap();
@@ -494,14 +490,14 @@ mod tests {
         let s = service(tmp.path(), scripted(&[]));
         s.governance_dial_set(json!({"value": 100}), "local")
             .unwrap();
-        let mut row = run_row(&s, "wf-auto", json!({"brief": "x"}));
+        let mut row = run_row(
+            &s,
+            "wf-auto",
+            json!({"brief": "x", "repo_path": tmp.path()}),
+        );
         row.outputs.insert(
             "visual_verify".into(),
             json!({"skipped": false, "flow_skipped_code": "timed_out"}),
-        );
-        row.outputs.insert(
-            "pr".into(),
-            json!({"pr": {"number": 1, "url": "https://example.com/pr/1"}}),
         );
         assert!(unfinished_note(&row).is_some());
         let step = s
@@ -551,7 +547,7 @@ mod tests {
         finished.skipped = false;
         finished.skip_reason = None;
         let ended = |id: &str, change: &dyn Fn(&mut Value)| {
-            let row = run_row(&s, id, json!({"brief": "x"}));
+            let row = run_row(&s, id, json!({"brief": "x", "repo_path": tmp.path()}));
             let mut out = serde_json::to_value(&finished).unwrap();
             change(&mut out);
             card(&s, &row, out)

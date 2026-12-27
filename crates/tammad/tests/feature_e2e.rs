@@ -2291,7 +2291,7 @@ async fn a_lite_blocked_local_landing_never_claims_merged_locally() {
     assert!(
         chat.iter().any(|m| {
             m.as_str().is_some_and(|s| {
-                s.contains("No pull request was opened") && !s.contains("Merged locally")
+                s.contains("Not merged into your starting branch") && !s.contains("Merged locally")
             })
         }),
         "blocked local landing must not claim Merged locally in chat: {chat:?}"
