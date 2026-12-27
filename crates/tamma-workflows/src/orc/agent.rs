@@ -1680,7 +1680,10 @@ fn route_gate(
     } else {
         wf.project_id.as_str()
     };
-    let merge = action_key == "effect:forge.pr.merge";
+    let merge = matches!(
+        action_key,
+        "effect:forge.pr.merge" | "effect:git.merge.base"
+    );
     let kind = if merge {
         DecisionKind::ReviewAcceptance
     } else {

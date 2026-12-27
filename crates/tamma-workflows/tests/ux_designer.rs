@@ -81,7 +81,7 @@ fn assert_design_order(run: &Value) {
 /// Only built-in levels exist: the design step asks below `agent.design`'s level (10), but so does
 /// accepting the research, ambiguity and plan documents before it. So the run starts at dial 9, a
 /// person accepts each earlier card, and once the design approval is the card waiting, the dial is
-/// raised to 99 so everything after the design approval runs automatically.
+/// raised to 100 so everything after the design approval runs automatically.
 fn start_paused_at_design(wf: &Workflows, repo: &std::path::Path, brief: &str) -> Value {
     wf.governance_dial_set(json!({"value": 9}), "local:test")
         .unwrap();
@@ -91,7 +91,7 @@ fn start_paused_at_design(wf: &Workflows, repo: &std::path::Path, brief: &str) -
         let task = pending_task(wf, &id);
         assert!(task.is_object(), "no card before the design step: {run}");
         if task["action_key"] == "agent-action:design-ux" {
-            wf.governance_dial_set(json!({"value": 99}), "local:test")
+            wf.governance_dial_set(json!({"value": 100}), "local:test")
                 .unwrap();
             return status(wf, &id);
         }
@@ -415,7 +415,7 @@ fn project_checks_follow_each_stages_approval_policy() {
 fn non_ui_work_does_not_get_a_design_step() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Fix database pagination");
     common::assert_ended(&run);
@@ -449,7 +449,7 @@ fn ui_wording_on_a_backend_only_project_skips_the_design_step() {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "backend only"]);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Print a dashboard summary of unpaid invoices");
     common::assert_ended(&run);

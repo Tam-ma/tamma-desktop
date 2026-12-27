@@ -655,7 +655,14 @@ async fn verify_completion(
         progress("waiting for local merge");
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["title"], "Merge the reviewed change into main?");
-        assert_eq!(task["action_key"], "effect:forge.pr.merge");
+        assert_eq!(
+            task["action_key"],
+            if remote {
+                "effect:forge.pr.merge"
+            } else {
+                "effect:git.merge.base"
+            }
+        );
         assert_eq!(
             git(&repo, &["log", "-1", "--format=%s", "main"]),
             "baseline"

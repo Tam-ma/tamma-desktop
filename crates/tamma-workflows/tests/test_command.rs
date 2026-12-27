@@ -37,6 +37,10 @@ impl Forge for LocalMergeForge {
         None
     }
 
+    fn try_has_remote(&self, _repo: &std::path::Path) -> Result<bool, PortError> {
+        Ok(false)
+    }
+
     fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
         let repo = req.repo_path.as_deref().unwrap();
         let head = req.head.as_deref().unwrap();

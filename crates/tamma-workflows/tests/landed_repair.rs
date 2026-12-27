@@ -124,7 +124,7 @@ fn landed_test_count_revision_reaches_the_implementer_and_verifies_its_change() 
         .unwrap();
     let id = started["workflow_id"].as_str().unwrap();
     let merge = pending_task(&wf, id);
-    assert_eq!(merge["action_key"], "effect:forge.pr.merge");
+    assert_eq!(merge["action_key"], "effect:git.merge.base");
     wf.record_turn_input(id, "extra-test", "Also add one test for readiness.")
         .unwrap();
     respond(&wf, &merge, "accept", json!({}));

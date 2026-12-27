@@ -1837,7 +1837,7 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
 
     // Accept the merge gate to finish the workflow.
     let task = pending_task(&wf, &id);
-    assert_eq!(task["action_key"], "effect:forge.pr.merge");
+    assert_eq!(task["action_key"], "effect:git.merge.base");
     let finished = respond(&wf, &task, "accept", json!({}));
     common::assert_ended(&common::status(
         &wf,

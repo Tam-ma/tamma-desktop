@@ -1705,6 +1705,12 @@
       "locked": false
     },
     {
+      "about": "Merge the run's branch into the local starting branch when the repository has no remote.",
+      "id": "git.merge.base",
+      "level": 100,
+      "locked": false
+    },
+    {
       "about": "Delete files inside the project but outside the run's own folder.",
       "id": "fs.delete.project_other",
       "level": 95,

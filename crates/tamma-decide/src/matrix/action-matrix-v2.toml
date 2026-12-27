@@ -4421,6 +4421,20 @@ renamed_from = "forge.pr.merge"       # id in the v1 proposal
 note     = "Decision 10. An unknown base branch counts as default."
 
 [[action]]
+id       = "git.merge.base"
+level    = 100
+min_level = 100
+about    = "Merge the run's branch into the local starting branch when the repository has no remote."
+examples = ["merge into local main"]
+match    = ["stage(merge.base)"]
+traits   = { group = "source-control-write", scope = "project", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
+aliases  = ["effect:git.merge.base"]
+note     = "Local merge into the starting branch (default or non-default) requires explicit consent unless automation is 100 (min_level = 100). Never allowed when a remote exists, after a push/PR/merge refusal, or after a PR was opened."
+
+[[action]]
 id       = "fs.delete.project_other"
 level    = 95
 about    = "Delete files inside the project but outside the run's own folder."

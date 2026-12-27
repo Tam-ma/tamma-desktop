@@ -981,7 +981,7 @@ async fn editing_playbook_outside_original_three_runs_end_to_end() {
                 .and_then(|arr| arr.iter().find(|t| t["state"] == "pending"))
             {
                 assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
-                approved_merge |= task["action_key"] == "effect:forge.pr.merge";
+                approved_merge |= task["action_key"] == "effect:git.merge.base";
                 c.call(
                     "task.respond",
                     json!({

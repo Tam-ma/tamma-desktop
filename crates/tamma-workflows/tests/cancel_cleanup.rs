@@ -301,7 +301,7 @@ fn a_branch_with_a_pull_request_is_kept() {
     let id = start(&wf, &repo);
     assert_eq!(
         pending_task(&wf, &id)["action_key"],
-        "effect:forge.pr.merge"
+        "effect:git.merge.base"
     );
     let run = run_worktree(&h, &id);
     let head_before = oid(&repo, "HEAD");

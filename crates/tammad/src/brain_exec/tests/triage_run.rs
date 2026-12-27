@@ -106,6 +106,13 @@ impl tamma_workflows::ports::Forge for LandingForge {
     ) -> Result<bool, tamma_workflows::ports::PortError> {
         Ok(self.remote.load(std::sync::atomic::Ordering::SeqCst))
     }
+
+    fn try_has_remote(
+        &self,
+        _repo: &std::path::Path,
+    ) -> Result<bool, tamma_workflows::ports::PortError> {
+        Ok(self.remote.load(std::sync::atomic::Ordering::SeqCst))
+    }
 }
 
 pub(super) struct World {

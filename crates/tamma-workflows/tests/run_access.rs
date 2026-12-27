@@ -62,7 +62,7 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
     // Merge waits for a person: every agent turn has run.
     assert_eq!(
         pending_task(&wf, &id)["action_key"],
-        "effect:forge.pr.merge"
+        "effect:git.merge.base"
     );
     let st = wf.workflow_status(json!({ "workflow_id": id })).unwrap();
     let implement = &st["outputs"]["implement"];

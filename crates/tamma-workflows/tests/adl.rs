@@ -128,7 +128,7 @@ fn full_adl_cycle_in_an_isolated_worktree() {
 
     let task = pending_task(&wf, &id);
     assert_eq!(task["kind"], "action");
-    assert_eq!(task["action_key"], "effect:forge.pr.merge");
+    assert_eq!(task["action_key"], "effect:git.merge.base");
     let r = respond(&wf, &task, "accept", json!({}));
     common::assert_ended(&common::status(
         &wf,

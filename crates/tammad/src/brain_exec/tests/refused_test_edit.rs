@@ -929,12 +929,12 @@ async fn a_failed_fetch_brings_nothing_into_a_run_that_lands_on_the_remote() {
     assert_eq!(status_and_note(&r.edits_app()), DONE);
 }
 
-/// A project with a git remote and no GitHub account lands on the local base branch. The
-/// person's own test change there comes in with the sync, and the work still fast-forwards.
+/// A local-only project (no git remote) lands on the local base branch. The person's own
+/// test change there comes in with the sync, and the work still fast-forwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_test_change_comes_in_and_the_run_lands_locally() {
     use tamma_workflows::ports::Forge as _;
-    let (r, _remote) = run_with_remote(&[]).await;
+    let r = run().await;
     std::fs::write(r.repo.join(TEST_FILE), UPSTREAM_TEST).unwrap();
     git(&r.repo, &["commit", "-q", "-a", "-m", "not pushed"]);
     r.sync(true);
@@ -957,7 +957,7 @@ async fn a_local_test_change_comes_in_and_the_run_lands_locally() {
                 base_branch: text("base_branch"),
                 worktree_id: text("worktree_id"),
                 effect_key: format!("{}:merge:g1", row.workflow_id),
-                action_key: "effect:forge.pr.merge".into(),
+                action_key: "effect:git.merge.base".into(),
                 workflow_id: row.workflow_id.clone(),
                 branch: text("branch"),
                 head: text("head"),

@@ -4369,6 +4369,18 @@
     },
     {
       "callable": false,
+      "description": "Merge the run's branch into the local starting branch when the repository has no remote.",
+      "group": {
+        "id": "source-control-write",
+        "title": "Git, pull requests and releases"
+      },
+      "id": "git.merge.base",
+      "level": 100,
+      "mutating": true,
+      "title": "Merge the run's branch into the local starting branch"
+    },
+    {
+      "callable": false,
       "description": "Delete files inside the project but outside the run's own folder.",
       "group": {
         "id": "code-write",
