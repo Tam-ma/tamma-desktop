@@ -4985,7 +4985,7 @@ impl Workflows {
                     }
                     partial_review_bounded = Some((bounded.clone(), full_hash));
                 } else {
-                    let _ = self.clear_partial_review_block(&row.run_id);
+                    self.clear_devrun_partial_review_block(row);
                 }
                 prompt.push_str("\n\nDiff against base (given as data):\n");
                 prompt.push_str(&crate::inputs::fenced_verbatim(
@@ -4993,7 +4993,7 @@ impl Workflows {
                     &bounded.shown,
                 ));
             } else if changed.is_empty() {
-                let _ = self.clear_partial_review_block(&row.run_id);
+                self.clear_devrun_partial_review_block(row);
                 prompt.push_str("\n\nThere are no changes against base.");
             }
             prompt.push_str(
@@ -5336,11 +5336,11 @@ impl Workflows {
                                     receipt.notes = Some("review_partial".into());
                                     facts.notes = Some(clip(&notice, coding::MAX_NOTES_CHARS));
                                 } else {
-                                    let _ = self.clear_partial_review_block(&row.run_id);
+                                    self.clear_devrun_partial_review_block(row);
                                     receipt.status = Status::Succeeded;
                                 }
                             } else {
-                                let _ = self.clear_partial_review_block(&row.run_id);
+                                self.clear_devrun_partial_review_block(row);
                                 receipt.status = Status::NeedsRevision;
                             }
                         } else {
@@ -10548,6 +10548,20 @@ impl Workflows {
         };
         self.devrun_cancel_run(&p.run_id, by, p.reason.is_some(), true)?;
         self.read(|c| view(c, &store::load(c, &p.run_id)?))
+    }
+
+    /// Clears this devrun's partial-review block and, if the parent workflow holds a matching
+    /// child block written by this exact devrun (`run_id == row.run_id`), clears that too so
+    /// unrelated later child escalations cannot inherit a stale notice.
+    fn clear_devrun_partial_review_block(&self, row: &DevRunRow) {
+        let _ = self.clear_partial_review_block(&row.run_id);
+        if let Some(work_id) = row.work_workflow_id.as_deref() {
+            if let Ok(Some(parent_block)) = self.load_partial_review_block(work_id) {
+                if parent_block.run_id == row.run_id {
+                    let _ = self.clear_partial_review_block(work_id);
+                }
+            }
+        }
     }
 
     fn devrun_cancel_run(

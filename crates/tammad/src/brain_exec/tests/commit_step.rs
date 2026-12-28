@@ -1320,9 +1320,10 @@ async fn partial_review_blocks_yes_allows_no_skips_unchanged_retry_and_refuses_a
     assert_eq!(yes_out.note.as_deref(), Some("review_partial"));
     assert_eq!(turns_started.load(std::sync::atomic::Ordering::SeqCst), 2);
 
+    // The server emits the `blocked` escalation card on `step_seq + 1` (review step 11 -> card 12).
     let blocked_wait = AwaitHumanDirective {
         wait_id: "w-partial".into(),
-        step_seq: 11,
+        step_seq: 12,
         stage_id: "review".into(),
         kind: HumanWaitKind::Escalation,
         reason_code: Some("blocked".into()),
@@ -1361,6 +1362,16 @@ async fn partial_review_blocks_yes_allows_no_skips_unchanged_retry_and_refuses_a
     assert!(!pending.takes_auto("retry"));
     assert!(!pending.takes_auto("abort"));
 
+    // A later `blocked` wait in the same `review` stage (step 14 != 11 + 1) must NOT inherit it.
+    let mut later_same_stage = blocked_wait.clone();
+    later_same_stage.step_seq = 14;
+    assert_eq!(
+        exec.wait_note(&later_same_stage),
+        None,
+        "later blocked wait in same stage must not inherit old partial-review note"
+    );
+    assert!(!exec.wait_requires_person(&later_same_stage));
+
     // An unrelated `blocked` wait on another stage (e.g. `sync`) must NOT inherit the
     // partial-review note or become person-only!
     let mut unrelated_sync = blocked_wait;
@@ -1376,20 +1387,32 @@ async fn partial_review_blocks_yes_allows_no_skips_unchanged_retry_and_refuses_a
         "unrelated blocked wait on sync must not be locked person-only by partial review"
     );
 
-    // A child-workflow partial review records its block under `stage_id = "implement"`;
-    // the parent issue cycle's `child_escalated` wait at `implement` must show the local note
-    // and lock person-only, while `child_escalated` on another stage must not.
+    // A child-workflow partial review records its block under both the child run id and the
+    // parent workflow (`stage_id = "implement"`); `child_escalated` at `implement` surfaces it
+    // ONLY while the child's own block is still active, and never after the child clears it.
     {
-        let child_block = tamma_workflows::cloud_inputs::PartialReviewBlock {
+        let child_run_id = "devrun-child-1";
+        let child_own_block = tamma_workflows::cloud_inputs::PartialReviewBlock {
             hash: "child-hash".into(),
             note: "The reviewer saw only part of this change. Unseen: sub.rs".into(),
-            run_id: run.row.workflow_id.clone(),
+            run_id: child_run_id.into(),
+            stage_id: "review".into(),
+            step_seq: 4,
+        };
+        let parent_child_block = tamma_workflows::cloud_inputs::PartialReviewBlock {
+            hash: "child-hash".into(),
+            note: "The reviewer saw only part of this change. Unseen: sub.rs".into(),
+            run_id: child_run_id.into(),
             stage_id: "implement".into(),
             step_seq: 0,
         };
         run.w
             .wf
-            .record_partial_review_block(&run.row.workflow_id, &child_block)
+            .record_partial_review_block(child_run_id, &child_own_block)
+            .unwrap();
+        run.w
+            .wf
+            .record_partial_review_block(&run.row.workflow_id, &parent_child_block)
             .unwrap();
         let child_exec = DaemonExecutor::new(
             Some(run.w.hub.clone()),
@@ -1423,10 +1446,15 @@ async fn partial_review_blocks_yes_allows_no_skips_unchanged_retry_and_refuses_a
         assert!(child_note.contains("sub.rs"), "{child_note}");
         assert!(child_exec.wait_requires_person(&child_esc));
 
-        let mut other_child_esc = child_esc;
+        let mut other_child_esc = child_esc.clone();
         other_child_esc.stage_id = "plan".into();
         assert_eq!(child_exec.wait_note(&other_child_esc), None);
         assert!(!child_exec.wait_requires_person(&other_child_esc));
+
+        // Once the child clears its own block, even an implement `child_escalated` stops matching.
+        run.w.wf.clear_partial_review_block(child_run_id).unwrap();
+        assert_eq!(child_exec.wait_note(&child_esc), None);
+        assert!(!child_exec.wait_requires_person(&child_esc));
 
         // Restore the original partial-review block for step 3 below.
         let _ = run.w.wf.clear_partial_review_block(&run.row.workflow_id);
@@ -1497,4 +1525,212 @@ async fn partial_review_blocks_yes_allows_no_skips_unchanged_retry_and_refuses_a
         2,
         "retrying an unchanged partial diff must not start another AI turn"
     );
+
+    // 4. Multi-seat panel: seat 0 partial yes must NOT abort seat 1; seat 1 `no` still runs
+    // and wins, clearing the partial-review block at `finish_seat_review`.
+    let _ = run.w.wf.clear_partial_review_block(&run.row.workflow_id);
+    exec.delivery.lock().unwrap().partial_review_block = None;
+    let panel_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pc1 = panel_turns.clone();
+    run.w.account.next_turn_from(move |_| {
+        pc1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::triage_run::reply(json!({"verdict": "approve", "issues": []}).to_string())
+    });
+    let pc2 = panel_turns.clone();
+    run.w.account.next_turn_from(move |_| {
+        pc2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::triage_run::reply(
+            json!({"verdict": "request_changes", "issues": [{"id": "P1", "severity": "blocking", "description": "real bug"}]}).to_string(),
+        )
+    });
+    let panel_dir = review_dir(20);
+    let cancel = CancellationToken::new();
+    let panel_ctx = StepContext {
+        run_id: "run-partial-panel",
+        depth: 0,
+        directive: &panel_dir,
+        cancel: &cancel,
+    };
+    let seat0 = tokio::task::block_in_place(|| {
+        exec.execute_seat_review(
+            &panel_ctx,
+            CanonicalRole::Reviewer,
+            0,
+            &panel_dir.exact_calls[0],
+        )
+    });
+    assert!(
+        matches!(
+            seat0,
+            tamma_brain_client::SeatReviewOutcome::Undecided { ref outcome }
+                if outcome.note.as_deref() == Some("review_partial")
+        ),
+        "seat 0 partial yes must be Undecided(review_partial), not Aborted"
+    );
+    let seat1 = tokio::task::block_in_place(|| {
+        exec.execute_seat_review(
+            &panel_ctx,
+            CanonicalRole::Reviewer,
+            1,
+            &panel_dir.exact_calls[0],
+        )
+    });
+    assert!(
+        matches!(
+            seat1,
+            tamma_brain_client::SeatReviewOutcome::Voted {
+                approved: false,
+                ..
+            }
+        ),
+        "seat 1 must still run and its rejection must be heard"
+    );
+    assert_eq!(panel_turns.load(std::sync::atomic::Ordering::SeqCst), 2);
+    exec.finish_seat_review(
+        &panel_ctx,
+        false,
+        tamma_brain_client::protocol::ReviewVotes {
+            approved: 0,
+            rejected: 1,
+            undecided: 1,
+        },
+    )
+    .unwrap();
+    assert!(
+        exec.delivery.lock().unwrap().partial_review_block.is_none(),
+        "a rejecting seat must clear any pending partial-review block"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_review_played_through_mock_brain_matches_real_step_seq_and_blocks_auto() {
+    use super::triage_run::reply;
+    use tamma_brain_client::mock::CatalogStage;
+    use tamma_brain_client::protocol::{ExactCall, ModelTier, Role, StepDirective};
+
+    let run = Run::new().await;
+    let big = "y".repeat(300 * 1024);
+    std::fs::write(run.wt.join("first_big.txt"), format!("{big}\n")).unwrap();
+    std::fs::write(run.wt.join("second_unseen.txt"), "second unseen file\n").unwrap();
+
+    let dir = StepDirective {
+        step_id: "step-review".into(),
+        step_seq: 0,
+        stage_id: "review".into(),
+        pack_version: "test@1.0.0".into(),
+        workflow_version: "1".into(),
+        role: Role::Reviewer,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: "## Review\nReview this change.".into(),
+        acceptance_checks: Vec::new(),
+        exact_calls: vec![ExactCall::ProviderTurn {
+            role: Role::Reviewer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: Some(2),
+            skill: None,
+            timeout_ms: None,
+        }],
+        max_retries: 0,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: "wm-partial".into(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
+        reads_stages: Vec::new(),
+        output: None,
+        hash: None,
+        for_each: None,
+        brief_fill: None,
+        prompt: None,
+        seats: Vec::new(),
+        after_calls: None,
+        pass: None,
+        count_targets: None,
+    };
+    run.w.mock.set_catalog_flow(
+        "partial-review-flow",
+        vec![CatalogStage::Step(Box::new(dir))],
+    );
+    run.w
+        .account
+        .next_turn_from(|_| reply(json!({"verdict": "approve", "issues": []}).to_string()));
+
+    let exec = Arc::new(DaemonExecutor::new(
+        Some(run.w.hub.clone()),
+        Some(run.repo.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    ));
+    let _ = exec.worktree.set(run.wt.clone());
+
+    let start_params: tamma_brain_client::RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "partial-review-flow",
+        "issue": {"title": "Partial review"},
+        "wait": true,
+    }))
+    .unwrap();
+
+    let drive_fut = run.w.svc.run_from_chat(start_params, exec);
+    let check_fut = async {
+        let mut found = None;
+        for _ in 0..400 {
+            let pending = run
+                .w
+                .svc
+                .run_pending(serde_json::from_value(json!({})).unwrap())
+                .unwrap();
+            if pending["count"] == 1 {
+                found = Some(pending["pending"][0].clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let wait = found.expect("real MockBrain never emitted blocked card");
+        assert_eq!(wait["stage_id"], "review", "{wait}");
+        assert_eq!(wait["reason_code"], "blocked", "{wait}");
+        let note = wait["question"]
+            .as_str()
+            .expect("real MockBrain blocked card must carry the local partial-review note");
+        assert!(
+            note.contains("The reviewer saw only part of this change."),
+            "{note}"
+        );
+        assert!(note.contains("second_unseen.txt"), "{note}");
+
+        // An automatic answer MUST be refused on this real card (person-only at every level).
+        let auto_err = run
+            .w
+            .svc
+            .run_respond(
+                serde_json::from_value(json!({
+                    "run_id": wait["run_id"],
+                    "wait_id": wait["wait_id"],
+                    "choice": "retry",
+                    "answered_by": "auto",
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            auto_err.to_string().contains("person") || auto_err.to_string().contains("auto"),
+            "expected auto-answer refusal, got: {auto_err}"
+        );
+
+        // Cancel cleanly so the run ends.
+        let _ = run
+            .w
+            .svc
+            .run_cancel(serde_json::from_value(json!({"run_id": wait["run_id"]})).unwrap());
+    };
+    let (_res, ()) = tokio::join!(drive_fut, check_fut);
 }

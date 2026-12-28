@@ -9273,8 +9273,11 @@ impl AskInputs {
             .map(|d| String::from_utf8_lossy(&d.stdout).into_owned())
             .filter(|d| !d.trim().is_empty())?;
         let asked = source_labels(&self.sources);
-        let bounded_diff =
-            crate::inputs::format_bounded_diff(&diff, crate::inputs::MAX_REVIEW_DIFF);
+        #[cfg(windows)]
+        let premerge_diff_limit = 24 * 1024;
+        #[cfg(not(windows))]
+        let premerge_diff_limit = 96 * 1024;
+        let bounded_diff = crate::inputs::format_bounded_diff(&diff, premerge_diff_limit);
         let mut data = json!({
             "sources": self.sources,
             // Judged here too, so the check after merge can reuse this read of the same code.

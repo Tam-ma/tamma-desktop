@@ -2512,33 +2512,69 @@ impl RemoteRunDriver {
                 }
             }
             drop(directive);
-            let receipt = StepReceipt {
-                status: ReceiptStatus::Succeeded,
-                documents,
-                tests_passed: None,
-                lint_passed: None,
-                review_approved: Some(passed),
-                changed: None,
-                notes: None,
-                child_summaries: Vec::new(),
-                triage: None,
-                action_outcome: None,
-                action_key: None,
-                requirements: None,
-                debug: None,
-                coding: None,
-                review_issues: None,
-                filed_issue: None,
-                executed_role: None,
-                acceptance: None,
-                result: Some(if passed { "approved" } else { "rejected" }.to_owned()),
-                report: BTreeMap::new(),
-                hashes: BTreeMap::new(),
-                items: None,
-                calls: None,
-                reason_code: None,
-                votes: Some(votes),
-                targets: None,
+            let partial_blocked = !passed
+                && votes.rejected == 0
+                && outcomes
+                    .iter()
+                    .any(|o| o.note.as_deref() == Some("review_partial"));
+            let receipt = if partial_blocked {
+                StepReceipt {
+                    status: ReceiptStatus::Blocked,
+                    documents,
+                    tests_passed: None,
+                    lint_passed: None,
+                    review_approved: None,
+                    changed: None,
+                    notes: Some("review_partial".into()),
+                    child_summaries: Vec::new(),
+                    triage: None,
+                    action_outcome: None,
+                    action_key: None,
+                    requirements: None,
+                    debug: None,
+                    coding: None,
+                    review_issues: None,
+                    filed_issue: None,
+                    executed_role: None,
+                    acceptance: None,
+                    result: None,
+                    report: BTreeMap::new(),
+                    hashes: BTreeMap::new(),
+                    items: None,
+                    calls: None,
+                    reason_code: None,
+                    votes: Some(votes),
+                    targets: None,
+                }
+            } else {
+                StepReceipt {
+                    status: ReceiptStatus::Succeeded,
+                    documents,
+                    tests_passed: None,
+                    lint_passed: None,
+                    review_approved: Some(passed),
+                    changed: None,
+                    notes: None,
+                    child_summaries: Vec::new(),
+                    triage: None,
+                    action_outcome: None,
+                    action_key: None,
+                    requirements: None,
+                    debug: None,
+                    coding: None,
+                    review_issues: None,
+                    filed_issue: None,
+                    executed_role: None,
+                    acceptance: None,
+                    result: Some(if passed { "approved" } else { "rejected" }.to_owned()),
+                    report: BTreeMap::new(),
+                    hashes: BTreeMap::new(),
+                    items: None,
+                    calls: None,
+                    reason_code: None,
+                    votes: Some(votes),
+                    targets: None,
+                }
             };
             (receipt, false, false, false, false)
         });

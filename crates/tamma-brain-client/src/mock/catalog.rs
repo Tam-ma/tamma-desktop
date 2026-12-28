@@ -301,6 +301,51 @@ pub(super) fn next(
             }
         }
     }
+    if req.receipt.status == ReceiptStatus::Blocked {
+        c.step_seq += 1;
+        let seq = c.step_seq;
+        let wait_id = format!("wait-blocked-{seq}");
+        let wait = AwaitHumanDirective {
+            wait_id: wait_id.clone(),
+            step_seq: seq,
+            stage_id: d.stage_id.clone(),
+            kind: HumanWaitKind::Escalation,
+            reason_code: Some("blocked".into()),
+            question: format!("Stage '{}' is blocked.", d.stage_id),
+            options: vec![
+                WaitOption {
+                    id: "retry".into(),
+                    label: "Continue with my answer".into(),
+                    orchestrator: true,
+                    action_key: None,
+                },
+                WaitOption {
+                    id: "abort".into(),
+                    label: "Stop this work".into(),
+                    orchestrator: false,
+                    action_key: None,
+                },
+            ],
+            action_key: None,
+            assumed: None,
+            assumption_reason: None,
+            expires_at_ms: 0,
+            questions: Vec::new(),
+            binds: None,
+            question_fill: None,
+            questions_from: None,
+            reads_stages: Vec::new(),
+            answer_stays_local: None,
+        };
+        r.waiting = Some((wait_id.clone(), u64::MAX));
+        r.event(json!({
+            "kind": "run.awaiting_human",
+            "stage_id": d.stage_id,
+            "wait_id": wait_id,
+        }));
+        let token = mint(st, run_id);
+        return answer(token, &Decision::AwaitHuman(wait));
+    }
     if req.receipt.status != ReceiptStatus::Succeeded {
         return escalate(st, run_id, &d.stage_id, "stage_failed");
     }

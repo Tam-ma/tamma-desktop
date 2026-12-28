@@ -938,6 +938,15 @@ const LATE_SCOPE: &str = "requirements.late";
 /// `data.answers`, `data.assumed`, and `CHANGES_SCOPE` only when the server accepts the
 /// response; discarded if the server hands the wait to the person or refuses `answered_by: auto`.
 const PENDING_AUTO_ANSWER_SCOPE: &str = "requirements.pending_auto_answer";
+/// Wait id that the server explicitly refused an automatic answer for; kept so recovery never
+/// retries an automatic answer on that wait even when all option `orchestrator` flags are false.
+const PERSON_ONLY_WAIT_SCOPE: &str = "requirements.person_only_wait";
+
+fn is_person_only_wait(conn: &Connection, run_id: &str, wait_id: &str) -> Result<bool> {
+    Ok(crate::inputs::kept(conn, PERSON_ONLY_WAIT_SCOPE, run_id)?
+        .and_then(|v| v.as_str().map(|s| s == wait_id))
+        .unwrap_or(false))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingAutoAnswer {
@@ -952,6 +961,10 @@ struct PendingAutoAnswer {
     change_author: Option<String>,
     #[serde(default)]
     person_words: Option<String>,
+    /// Staged automatic late-message rewrite (`late_answer`): only clears `unwritten`, bumps
+    /// `LATE_SCOPE`, and writes `data.change_request` once the server accepts `RESPOND`.
+    #[serde(default)]
+    late_rewrite_count: Option<u64>,
 }
 
 fn apply_pending_auto_answer(
@@ -971,7 +984,26 @@ fn apply_pending_auto_answer(
         data.answers.push(round);
     }
     data.assumed.extend(pending.assumed);
-    if let Some(text) = pending.change_text {
+    if let Some(next_count) = pending.late_rewrite_count {
+        let notes: Vec<String> = data
+            .answers
+            .iter_mut()
+            .filter_map(|r| {
+                std::mem::take(&mut r.unwritten)
+                    .then(|| r.note.clone())
+                    .flatten()
+            })
+            .collect();
+        crate::inputs::keep(conn, LATE_SCOPE, run_id, &json!({"count": next_count}))?;
+        if data.change_request.is_none() {
+            data.change_by = Some(crate::orc::asks::PERSON.to_owned());
+        }
+        let change = match data.change_request.take() {
+            Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
+            _ => notes.join("\n"),
+        };
+        data.change_request = Some(clip(&change, MAX_ANSWER_CHARS));
+    } else if let Some(text) = pending.change_text {
         let mut all = changes(conn, run_id)?;
         if let Some(words) = pending.person_words {
             all.push(KeptChange::Authored {
@@ -1875,6 +1907,7 @@ impl Workflows {
             cur.last_error = None;
             store::set_last_error_code(tx, &cur.run_id, None)?;
             if let Some(w) = cur.wait.as_mut() {
+                crate::inputs::keep(tx, PERSON_ONLY_WAIT_SCOPE, &cur.run_id, &json!(w.wait_id))?;
                 for opt in &mut w.options {
                     opt.orchestrator = false;
                 }
@@ -2465,8 +2498,11 @@ impl Workflows {
                     let kind = w.kind.clone();
                     // A Tamma AI wait the cell marked for the Orchestrator, with no deadline,
                     // takes an answer on the person's behalf only for a marked choice.
-                    let may_approve = super::auto_answer_allowed(&w, policy::CHOICE_APPROVE);
-                    let may_change = super::auto_answer_allowed(&w, policy::CHOICE_CHANGE);
+                    let wait_person_only = is_person_only_wait(tx, run_id, &w.wait_id)?;
+                    let may_approve =
+                        !wait_person_only && super::auto_answer_allowed(&w, policy::CHOICE_APPROVE);
+                    let may_change =
+                        !wait_person_only && super::auto_answer_allowed(&w, policy::CHOICE_CHANGE);
                     // Both Local and Brain approval waits follow the automation level of the
                     // action the wait names (e.g. `doc.accept.acceptance_criteria`); a wait
                     // that names no action keeps asking the person. At or above the level, the
@@ -2593,25 +2629,24 @@ impl Workflows {
                         }
                     }
                     if late {
-                        // The late messages, as the change the writer applies. When the late
-                        // rewrite budget is spent (`unwritten && !late`), keep `unwritten` set
-                        // so neither automation nor the orchestrator can approve without them.
-                        let notes: Vec<String> = data
-                            .answers
-                            .iter_mut()
-                            .filter_map(|r| std::mem::take(&mut r.unwritten).then(|| r.note.clone()).flatten())
-                            .collect();
-                        crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
-                        // The late messages are the person's own; beside an earlier change they
-                        // are no more theirs than it was.
-                        if data.change_request.is_none() {
-                            data.change_by = Some(crate::orc::asks::PERSON.to_owned());
-                        }
-                        let change = match data.change_request.take() {
-                            Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
-                            _ => notes.join("\n"),
+                        // Stage the late-message rewrite until the server accepts `RESPOND`:
+                        // if the server refuses it, `unwritten` and the rewrite budget remain
+                        // intact so the unchanged document cannot be auto-approved.
+                        let pending = PendingAutoAnswer {
+                            wait_id: wait_id.clone(),
+                            answer_round: None,
+                            assumed: Vec::new(),
+                            change_text: None,
+                            change_author: None,
+                            person_words: None,
+                            late_rewrite_count: Some(late_used + 1),
                         };
-                        data.change_request = Some(clip(&change, MAX_ANSWER_CHARS));
+                        crate::inputs::keep(
+                            tx,
+                            PENDING_AUTO_ANSWER_SCOPE,
+                            run_id,
+                            &json!(pending),
+                        )?;
                         row.phase = phase::RESPOND.into();
                         row.pending_choice = Some(policy::CHOICE_CHANGE.into());
                         row.choice_at_ms = Some(now_ms);
@@ -3180,7 +3215,10 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if by != crate::orc::asks::PERSON && !super::auto_answer_allowed(&wait, &choice) {
+            if by != crate::orc::asks::PERSON
+                && (is_person_only_wait(tx, run_id, wait_id)?
+                    || !super::auto_answer_allowed(&wait, &choice))
+            {
                 return Err(WorkflowError::invalid(
                     "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
                 ));
@@ -3577,6 +3615,7 @@ impl Workflows {
                     change_text: staged_change_text,
                     change_author: staged_change_author,
                     person_words: person_words.clone(),
+                    late_rewrite_count: None,
                 };
                 crate::inputs::keep(tx, PENDING_AUTO_ANSWER_SCOPE, run_id, &json!(pending))?;
             } else {
@@ -3940,9 +3979,11 @@ impl Workflows {
                     let should_approve = if r.stage == APPROVE {
                         match r.wait.as_ref() {
                             Some(wait)
-                                if !super::auto_answer_allowed(wait,
-                                    policy::CHOICE_APPROVE,
-                                ) =>
+                                if is_person_only_wait(tx, &r.run_id, &wait.wait_id)?
+                                    || !super::auto_answer_allowed(
+                                        wait,
+                                        policy::CHOICE_APPROVE,
+                                    ) =>
                             {
                                 false
                             }
