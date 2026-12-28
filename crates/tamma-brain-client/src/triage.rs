@@ -17,8 +17,8 @@ pub const DESKTOP_TRIAGE_WORKFLOW_ID: &str = "desktop-triage";
 /// Tracker marker set while triage runs and removed when it ends (`TriageLabels.Triaging`).
 pub const TRIAGING_LABEL: &str = "tamma:triaging";
 
-/// Fixed placeholder title sent on `desktop-triage` run starts (`DesktopTriagePolicy.SafeIssueJson`).
-pub const SAFE_TRIAGE_ISSUE_TITLE: &str = "Desktop triage issue";
+/// Fixed placeholder title sent on `desktop-triage` run starts (the real issue stays here).
+pub const SAFE_TRIAGE_ISSUE_TITLE: &str = crate::protocol::WIRE_REQUEST_TITLE;
 
 /// All non-terminal stage IDs of `desktop-triage` (PR #608 + D15-2 canonical pentester and
 /// 5-role split review panel; `decision.review.security` kept as legacy v1/v2 alias).

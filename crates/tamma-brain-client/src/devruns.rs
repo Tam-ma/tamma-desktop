@@ -19,10 +19,10 @@ use crate::triage::ALLOWED_KINDS;
 pub const DESKTOP_DEBUG_WORKFLOW_ID: &str = "desktop-debug";
 /// The server workflow that writes one task test-first.
 pub const DESKTOP_CODING_WORKFLOW_ID: &str = "desktop-coding";
-/// The issue title a debug start sends (`DesktopDebugPolicy.SafeIssueJson`).
-pub const DEBUG_REQUEST_TITLE: &str = "Desktop bug report";
+/// The issue title a debug start sends (the request itself stays here).
+pub const DEBUG_REQUEST_TITLE: &str = crate::protocol::WIRE_REQUEST_TITLE;
 /// The issue title a coding start sends (the task itself stays here).
-pub const CODING_REQUEST_TITLE: &str = "Desktop task";
+pub const CODING_REQUEST_TITLE: &str = crate::protocol::WIRE_REQUEST_TITLE;
 /// The label of a review fix round.
 pub const REVISION_LABEL: &str = "tamma:revision";
 
@@ -520,7 +520,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             body["issue"],
-            json!({"title": "Desktop task", "summary": "",
+            json!({"title": "-", "summary": "",
                 "labels": ["tamma:backend-bug", "tamma:revision", "bug"]})
         );
         assert_eq!(body["protocol_version"], "v2");
@@ -532,7 +532,7 @@ mod tests {
         ))
         .unwrap();
         let dbg = start_request(DESKTOP_DEBUG_WORKFLOW_ID, context(), &[], "dbg-1");
-        assert_eq!(dbg.issue.title, "Desktop bug report");
+        assert_eq!(dbg.issue.title, "-");
     }
 
     #[test]

@@ -3240,7 +3240,7 @@ fn dev_start(ctx: &Ctx, st: &mut State, body: &Value, workflow: &str, v2: bool) 
     let issue = &body["issue"];
     let title_ok = matches!(
         issue["title"].as_str(),
-        Some(crate::devruns::DEBUG_REQUEST_TITLE | crate::devruns::CODING_REQUEST_TITLE)
+        Some(crate::protocol::WIRE_REQUEST_TITLE)
     );
     if !title_ok || issue["summary"].as_str().is_some_and(|s| !s.is_empty()) {
         return err(400, ErrorCode::BadRequest, "the issue carries text");

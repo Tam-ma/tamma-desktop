@@ -592,6 +592,11 @@ pub struct Facts {
     /// `filed_issues`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filed_issues: Vec<super::receipt::FiledIssue>,
+    /// Per-run opaque random 64-hex wire tokens keyed by root-cause document SHA-256, so the
+    /// same root cause sends the same opaque token while neither the text nor its plain hash
+    /// ever leaves this computer.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub root_cause_wire_tokens: std::collections::BTreeMap<String, String>,
     /// The tail of Desktop's last test run (local; the next prompt and a debug hand-off read it).
     #[serde(default)]
     pub last_test_output: Option<String>,

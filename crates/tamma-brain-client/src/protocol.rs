@@ -1440,6 +1440,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "file_issue.no_permission"
         | "file_issue.no_token"
         | "file_issue.invalid_call"
+        | "seats.invalid_directive"
         | "tracker_action.unknown_action"
         | "tracker_action.unsupported"
         | "tracker_action.denied"
@@ -2135,12 +2136,116 @@ pub struct AcceptanceCounts {
     pub untested: u32,
 }
 
+/// The single-character title sent on every Desktop start while the server requires a non-empty
+/// title. The real request text stays on this computer.
+pub const WIRE_REQUEST_TITLE: &str = "-";
+
+/// Closed review-finding severities allowed on the wire. Unknown severities map to `"major"`.
+pub const CLOSED_REVIEW_SEVERITIES: &[&str] = &[
+    "critical",
+    "major",
+    "minor",
+    "nit",
+    "suggestion",
+    "style",
+    "info",
+];
+
+/// Closed review-finding categories allowed on the wire. Anything containing `"secur"` or
+/// `"vuln"` maps to `"security"`; any other unknown category maps to `"other"` (never a
+/// waivable category).
+pub const CLOSED_REVIEW_CATEGORIES: &[&str] = &[
+    "security",
+    "acceptance",
+    "plan",
+    "regression",
+    "performance",
+    "maintainability",
+    "style",
+    "test",
+    "documentation",
+    "other",
+];
+
+/// Normalizes a reviewer severity token into [`CLOSED_REVIEW_SEVERITIES`]; unknown values become
+/// `"major"` (blocking by default).
+pub fn normalize_review_severity(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    for &allowed in CLOSED_REVIEW_SEVERITIES {
+        if lower == allowed {
+            return allowed;
+        }
+    }
+    "major"
+}
+
+/// Normalizes a reviewer category token into [`CLOSED_REVIEW_CATEGORIES`]. Anything containing
+/// `"secur"` or `"vuln"` becomes `"security"`; any other unknown value becomes `"other"`.
+pub fn normalize_review_category(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("secur") || lower.contains("vuln") {
+        return "security";
+    }
+    for &allowed in CLOSED_REVIEW_CATEGORIES {
+        if lower == allowed {
+            return allowed;
+        }
+    }
+    "other"
+}
+
+/// Whether `id` is an opaque generated finding id (`f-<8 lowercase hex>-<positive ascii digits>`).
+pub fn is_opaque_finding_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("f-") else {
+        return false;
+    };
+    if id.len() > 32 {
+        return false;
+    }
+    let Some((hex, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    hex.len() == 8
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && !seq.is_empty()
+        && !seq.starts_with('0')
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `a` is a closed digest reference allowed as an automatic answer on debug/coding waits.
+pub fn is_digest_answer_ref(a: &str) -> bool {
+    let Some(rest) = a
+        .strip_prefix("direction document ")
+        .or_else(|| a.strip_prefix("root cause document "))
+    else {
+        return false;
+    };
+    let Some(hex) = rest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// One review finding on the wire: the cell's `ReviewIssueRef` (`id`, `severity`, `category`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewIssueRef {
     pub id: String,
     pub severity: String,
     pub category: String,
+}
+
+impl ReviewIssueRef {
+    /// Whether this wire finding carries only an opaque finding id and closed severity/category.
+    pub fn is_closed_wire(&self) -> bool {
+        is_opaque_finding_id(&self.id)
+            && CLOSED_REVIEW_SEVERITIES.contains(&self.severity.as_str())
+            && CLOSED_REVIEW_CATEGORIES.contains(&self.category.as_str())
+    }
 }
 
 /// `desktop-requirements` step results: `assess` reports `verdict`, `ask` reports

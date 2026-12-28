@@ -2137,7 +2137,14 @@ impl Workflows {
                         .pending_work_ms;
                     self.keep_review_critical(&row, &receipt)?;
                     let token = backend.charge_work(&token, 0, work_ms)?;
-                    backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
+                    backend.next_step_for_run(
+                        &row.run_id,
+                        &token,
+                        row.step_seq,
+                        &row.stage,
+                        &receipt,
+                        now_ms,
+                    )
                 }
                 phase::RESPOND => {
                     if !self.devrun_answer_still_allowed(&row)? {
@@ -2577,8 +2584,14 @@ impl Workflows {
                 if child_tests.is_some() {
                     d.facts.last_test_output.clone_from(&child_tests);
                 }
+                let wire_token = d
+                    .facts
+                    .root_cause_wire_tokens
+                    .entry(doc.sha256.clone())
+                    .or_insert_with(Self::random_wire_token_64_hex)
+                    .clone();
                 store::save_facts(tx, &r.run_id, &d.facts)?;
-                r.pending_answer = Some(format!("{ROOT_CAUSE_REF}{}", doc.sha256));
+                r.pending_answer = Some(format!("{ROOT_CAUSE_REF}{wire_token}"));
             } else if let Some(d) = direction {
                 r.pending_answer = Some(if sent_back { sent_back_note(&d) } else { d });
             } else {
@@ -4365,6 +4378,16 @@ impl Workflows {
         })
     }
 
+    /// 32 fresh CSPRNG bytes formatted as 64 lowercase hex characters for opaque wire references
+    /// (`root cause document sha256:<hex>` and `direction document sha256:<hex>`).
+    fn random_wire_token_64_hex() -> String {
+        format!(
+            "{:x}{:x}",
+            uuid::Uuid::new_v4().as_simple(),
+            uuid::Uuid::new_v4().as_simple()
+        )
+    }
+
     /// What goes to Tamma AI with a choice: a document's hash, never words. Words stay on this
     /// computer, for the next prompt to read (a debug prompt reads every answer anyway).
     fn answer_for_server(&self, row: &DevRunRow) -> Result<Option<String>> {
@@ -4375,15 +4398,12 @@ impl Workflows {
             return Ok(Some(answer));
         }
         // Tamma AI goes on with an automatic "try again" only when it carries a direction.
+        // Use 32 fresh random bytes per direction (never the plain SHA-256 of the words), and
+        // persist it in `pending_answer` before sending so retries send the exact same value.
         let reference = (answered_by_orchestrator(row)
             && row.pending_choice.as_deref() == Some(coding::CHOICE_RETRY)
             && row.wait.as_ref().is_some_and(coding::asks_about_review))
-        .then(|| {
-            format!(
-                "{DIRECTION_REF}{}",
-                DocSummary::of(DocKind::Summary, &answer).sha256
-            )
-        });
+        .then(|| format!("{DIRECTION_REF}{}", Self::random_wire_token_64_hex()));
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             // Taken once: a call that failed is sent again without them.

@@ -421,27 +421,10 @@ impl RemoteWorkflowBrain {
                     &req.receipt,
                 ),
             };
+            validate_next_step(&safe)?;
             return self.post(paths::NEXT_STEP, &safe, None).await;
         }
-        if let Some(items) = req.receipt.items.as_deref() {
-            let require_contiguous = req.receipt.child_summaries.is_empty();
-            crate::protocol::validate_outbound_items(items, require_contiguous)
-                .map_err(BrainClientError::Invalid)?;
-        }
-        if let Some(calls) = req.receipt.calls.as_deref() {
-            crate::protocol::validate_outbound_calls(calls).map_err(BrainClientError::Invalid)?;
-        }
-        if let Some(votes) = req.receipt.votes {
-            crate::protocol::validate_outbound_votes(votes, req.receipt.result.as_deref())
-                .map_err(BrainClientError::Invalid)?;
-        }
-        if let Some(reason) = req.receipt.reason_code.as_deref() {
-            if !crate::protocol::is_valid_receipt_result(reason) {
-                return Err(BrainClientError::Invalid(format!(
-                    "invalid receipt reason_code `{reason}`"
-                )));
-            }
-        }
+        validate_next_step(req)?;
         self.post(paths::NEXT_STEP, req, None).await
     }
 
@@ -928,8 +911,70 @@ fn clip(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
-/// Client-side pre-validation mirroring the server's bounds.
-/// Client-side bounds for `respond` (the server enforces the same).
+/// Central outgoing allowlist gate for `POST /v1/workflows/next-step`. Refuses any
+/// disallowed field or free text before the request leaves this machine.
+pub fn validate_next_step(req: &NextStepRequest) -> BrainResult<()> {
+    let r = &req.receipt;
+    if let Some(items) = r.items.as_deref() {
+        let require_contiguous = r.child_summaries.is_empty();
+        crate::protocol::validate_outbound_items(items, require_contiguous)
+            .map_err(BrainClientError::Invalid)?;
+    }
+    if let Some(calls) = r.calls.as_deref() {
+        crate::protocol::validate_outbound_calls(calls).map_err(BrainClientError::Invalid)?;
+    }
+    if let Some(votes) = r.votes {
+        crate::protocol::validate_outbound_votes(votes, r.result.as_deref())
+            .map_err(BrainClientError::Invalid)?;
+    }
+    if let Some(reason) = r.reason_code.as_deref() {
+        if !crate::protocol::is_valid_receipt_result(reason) {
+            return Err(BrainClientError::Invalid(format!(
+                "invalid receipt reason_code `{reason}`"
+            )));
+        }
+    }
+    if let Some(filed) = r.filed_issue.as_ref() {
+        if filed.url.is_some() {
+            return Err(BrainClientError::Invalid(
+                "filed_issue.url must stay on this computer".into(),
+            ));
+        }
+        if !filed.is_valid() {
+            return Err(BrainClientError::Invalid(
+                "filed_issue has an invalid number or doc_location".into(),
+            ));
+        }
+    }
+    if let Some(issues) = r.review_issues.as_deref() {
+        if issues.len() > 32 || issues.iter().any(|i| !i.is_closed_wire()) {
+            return Err(BrainClientError::Invalid(
+                "review_issues must carry only opaque finding ids and closed severity/category"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(notes) = r.notes.as_deref() {
+        let ok = notes
+            .split("; ")
+            .all(|seg| crate::protocol::receipt_reason(seg).is_some());
+        if !ok {
+            return Err(BrainClientError::Invalid(
+                "receipt notes must carry only closed reason codes".into(),
+            ));
+        }
+    }
+    if r.debug.as_ref().is_some_and(|d| !d.is_closed())
+        || r.coding.as_ref().is_some_and(|c| !c.is_closed())
+    {
+        return Err(BrainClientError::Invalid(
+            "the receipt carries a value outside the cell's closed set".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Client-side pre-validation and outgoing allowlist gate for `respond`.
 pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
     let id_ok = |v: &Option<String>| {
         v.as_deref()
@@ -941,15 +986,14 @@ pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
             limits::MAX_ID_CHARS
         )));
     }
-    if req
-        .answer
-        .as_deref()
-        .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
-    {
-        return Err(BrainClientError::Invalid(format!(
-            "the answer must be at most {} characters",
-            limits::MAX_ANSWER_CHARS
-        )));
+    if let Some(a) = req.answer.as_deref() {
+        if !crate::protocol::is_digest_answer_ref(a)
+            || req.answered_by == Some(crate::protocol::AnsweredBy::User)
+        {
+            return Err(BrainClientError::Invalid(
+                "wait answer text must stay on this computer (only closed digest references are allowed for automated devrun answers)".into(),
+            ));
+        }
     }
     if let Some(reason) = req.reason_code.as_deref() {
         if !crate::protocol::is_valid_receipt_result(reason) {
@@ -1013,38 +1057,44 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
             crate::protocol::MAX_REPORT_FIELDS
         )));
     }
-    let t = req.issue.title.trim();
-    if t.is_empty() || t.chars().count() > limits::MAX_TITLE_CHARS {
+    if req.issue.title != crate::protocol::WIRE_REQUEST_TITLE {
         return Err(BrainClientError::Invalid(format!(
-            "issue title must be 1-{} characters",
-            limits::MAX_TITLE_CHARS
+            "desktop start issue title must be `{}` (request text stays on this computer)",
+            crate::protocol::WIRE_REQUEST_TITLE
         )));
     }
-    if req.issue.summary.chars().count() > limits::MAX_SUMMARY_CHARS {
-        return Err(BrainClientError::Invalid(format!(
-            "issue summary must be at most {} characters",
-            limits::MAX_SUMMARY_CHARS
-        )));
+    if !req.issue.summary.is_empty() {
+        return Err(BrainClientError::Invalid(
+            "desktop start issue summary must be empty (request text stays on this computer)"
+                .into(),
+        ));
     }
-    if req.issue.labels.len() > limits::MAX_LABELS
-        || req
-            .issue
-            .labels
-            .iter()
-            .any(|l| l.is_empty() || l.chars().count() > limits::MAX_LABEL_CHARS)
-    {
-        return Err(BrainClientError::Invalid(format!(
-            "at most {} labels of 1-{} characters",
-            limits::MAX_LABELS,
-            limits::MAX_LABEL_CHARS
-        )));
+    let labels_ok = if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
+        req.issue.labels.len() <= limits::MAX_LABELS
+            && req
+                .issue
+                .labels
+                .iter()
+                .all(|l| crate::triage::allow_tamma_label(l).is_some())
+    } else {
+        let allowed_labels = crate::devruns::allowed_labels(&req.issue.labels);
+        req.issue.labels.len() <= limits::MAX_LABELS
+            && req.issue.labels.len() == allowed_labels.len()
+            && req
+                .issue
+                .labels
+                .iter()
+                .all(|l| allowed_labels.iter().any(|a| a == l))
+    };
+    if !labels_ok {
+        return Err(BrainClientError::Invalid(
+            "desktop start labels must be closed kind/bug/revision labels only".into(),
+        ));
     }
-    if let Some(lang) = &req.issue.language {
-        if lang.is_empty() || lang.len() > 32 {
-            return Err(BrainClientError::Invalid(
-                "language must be 1-32 characters".into(),
-            ));
-        }
+    if req.issue.language.is_some() {
+        return Err(BrainClientError::Invalid(
+            "desktop start issue language must be omitted".into(),
+        ));
     }
     if let Some(cid) = &req.client_request_id {
         if cid.is_empty() || cid.len() > 128 {

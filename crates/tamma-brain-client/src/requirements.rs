@@ -18,7 +18,7 @@ pub const DESKTOP_REQUIREMENTS_WORKFLOW_ID: &str = "desktop-requirements";
 /// The workflow a finished requirements run names next.
 pub const DESKTOP_ISSUE_CYCLE_WORKFLOW_ID: &str = "desktop-issue-cycle";
 /// The issue title every requirements start sends (the request itself stays here).
-pub const REQUEST_TITLE: &str = "Desktop request";
+pub const REQUEST_TITLE: &str = crate::protocol::WIRE_REQUEST_TITLE;
 
 /// The start body of a requirements run.
 pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRequest {
@@ -203,7 +203,7 @@ mod tests {
             body,
             json!({
                 "workflow_id": "desktop-requirements",
-                "issue": {"title": "Desktop request", "summary": "", "labels": []},
+                "issue": {"title": "-", "summary": "", "labels": []},
                 "client_request_id": "req-1",
                 "protocol_version": "v2",
                 "capabilities": ["optional_max_turns", "reads_stages", "private_run_scratch"],

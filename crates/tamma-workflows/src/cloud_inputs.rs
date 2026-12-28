@@ -903,6 +903,29 @@ impl Workflows {
             out.push_str("\n\n");
             out.push_str(a);
         }
+        // Person's typed wait answers and directions saved locally for this run (never sent to
+        // the server; injected whole, newest first, so they reach every subsequent step).
+        let local_user_answers: Vec<&KeptStep> = kept
+            .iter()
+            .rev()
+            .filter(|s| s.role == "user" && s.run_id == step.run_id && !s.text.trim().is_empty())
+            .collect();
+        if !local_user_answers.is_empty() {
+            available.insert(InputKind::Answers);
+            set.add(InputKind::Answers, &format!("wait-answers:{}", step.run_id));
+            let mut body = String::new();
+            for ans in &local_user_answers {
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(&format!("[stage: {}]\n{}", ans.stage_id, ans.text));
+            }
+            section(
+                &mut out,
+                "The person's own answers and directions (newest first):",
+                &body,
+            );
+        }
         if let Some(a) = &asked.approved {
             available.insert(InputKind::Requirements);
             set.add(InputKind::Requirements, &a.input_id());

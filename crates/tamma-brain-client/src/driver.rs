@@ -469,6 +469,13 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         ))
     }
 
+    /// Whether this executor injects local request/answer context into step prompts itself
+    /// (for example `DaemonExecutor` via `Workflows::cloud_turn_inputs`). When `false`, the
+    /// driver appends the run's persisted local request and wait answers to `compiled_brief`.
+    fn owns_local_brief_context(&self) -> bool {
+        false
+    }
+
     /// Whether this executor drives a whole child run of `workflow_id` itself
     /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
     fn takes_child(&self, _workflow_id: &str) -> bool {
@@ -687,7 +694,16 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
             }
         }
         if o.status == CallStatus::Succeeded {
-            filed_issue = o.filed_issue.clone().or(filed_issue);
+            filed_issue = o
+                .filed_issue
+                .clone()
+                .map(|mut f| {
+                    // The tracker URL stays on this computer; only number, reused, and
+                    // doc_location cross the wire.
+                    f.url = None;
+                    f
+                })
+                .or(filed_issue);
         }
         let s = match o.status {
             CallStatus::Succeeded => ReceiptStatus::Succeeded,
@@ -806,6 +822,49 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
             | "ask-later"
             | "ask_later"
     )
+}
+
+fn is_person_rejection_choice(choice: &str) -> bool {
+    matches!(
+        choice.to_ascii_lowercase().as_str(),
+        "reject" | "revise" | "change" | "request_changes" | "deny" | "no" | "refuse" | "decline"
+    )
+}
+
+fn wait_kind_key(kind: HumanWaitKind) -> &'static str {
+    match kind {
+        HumanWaitKind::Question => "question",
+        HumanWaitKind::PlanDecision => "plan_decision",
+        HumanWaitKind::ActionApproval => "action_approval",
+        HumanWaitKind::Escalation => "escalation",
+    }
+}
+
+fn format_local_brief_context(
+    req: Option<&crate::store::LocalRequest>,
+    answers: &[crate::store::LocalWaitAnswer],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(r) = req {
+        let mut block = String::from("The request (kept on this computer):\n");
+        block.push_str(&r.title);
+        if !r.summary.trim().is_empty() {
+            block.push_str("\n\n");
+            block.push_str(&r.summary);
+        }
+        parts.push(block);
+    }
+    if !answers.is_empty() {
+        let mut block = String::from("The person's own answers and directions (newest first):\n");
+        for a in answers {
+            block.push_str(&format!(
+                "- [stage: {}, choice: {}] {}\n",
+                a.stage_id, a.choice, a.answer
+            ));
+        }
+        parts.push(block);
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// Fills `directive.brief_fill` and every `ExactCall::TrackerAction { params: Some(_) }` in
@@ -2060,8 +2119,19 @@ impl RemoteRunDriver {
         let run_id = run_id.to_owned();
         let workflow_id = workflow_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
+        let local_brief_context = if !exec.owns_local_brief_context() {
+            format_local_brief_context(
+                self.store.local_request(&run_id).ok().flatten().as_ref(),
+                &self.store.local_answers(&run_id).unwrap_or_default(),
+            )
+        } else {
+            None
+        };
         let task = tokio::task::spawn_blocking(move || {
             let mut directive = directive;
+            if let Some(ctx_text) = local_brief_context.as_deref() {
+                append_to_brief(&mut directive, ctx_text);
+            }
             let stage_id = directive.stage_id.clone();
             let raw_after_calls = directive.after_calls.unwrap_or(0) as usize;
             // Reject `after_calls` on triage stages (whose sanitizer strips `calls`), oversized
@@ -3158,7 +3228,12 @@ impl RemoteRunDriver {
             (None, None) => None,
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
-        let requires_person = self.exec.wait_requires_person(&wait);
+        let wait_kind_key = wait_kind_key(wait.kind);
+        let person_rejected_before = self
+            .store
+            .has_person_rejection(run_id, &wait.stage_id, wait_kind_key)
+            .unwrap_or(false);
+        let requires_person = self.exec.wait_requires_person(&wait) || person_rejected_before;
         let mut pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
@@ -3200,9 +3275,19 @@ impl RemoteRunDriver {
                         let _ = delivered.send(Err(err.clone()));
                         return Err(err);
                     }
-                    if answer_stays_local {
-                        if let Some(local_text) = answer.answer.take() {
-                            if !local_text.trim().is_empty() {
+                    if let Some(local_text) = answer.answer.take() {
+                        if !local_text.trim().is_empty() {
+                            if let Err(err) = self.store.save_local_answer(
+                                run_id,
+                                &wait_stage_id,
+                                &wait_id,
+                                &answer.choice,
+                                local_text.as_str(),
+                            ) {
+                                let _ = delivered.send(Err(err.clone()));
+                                return Err(err);
+                            }
+                            if answer_stays_local || self.exec.owns_local_brief_context() {
                                 if let Err(err) = self.exec.on_local_wait_answer(
                                     run_id,
                                     &wait_stage_id,
@@ -3214,6 +3299,18 @@ impl RemoteRunDriver {
                                     return Err(err);
                                 }
                             }
+                        }
+                    }
+                    if answer.answered_by == AnsweredBy::User
+                        && is_person_rejection_choice(&answer.choice)
+                    {
+                        if let Err(err) = self.store.record_person_rejection(
+                            run_id,
+                            &wait_stage_id,
+                            wait_kind_key,
+                        ) {
+                            let _ = delivered.send(Err(err.clone()));
+                            return Err(err);
                         }
                     }
                     let record_approval = matches!(
@@ -3260,7 +3357,8 @@ impl RemoteRunDriver {
         self.with_retries(|| self.brain.respond(&req)).await
     }
 
-    /// `POST /v1/workflows/respond` with the answer; its text is wiped from memory afterwards.
+    /// `POST /v1/workflows/respond` with the closed choice only (the person's typed words stay
+    /// on this computer and are injected locally into subsequent step briefs).
     async fn send_answer(
         &self,
         run_id: &str,
@@ -3269,22 +3367,18 @@ impl RemoteRunDriver {
     ) -> BrainResult<NextStepResponse> {
         // Retries of the same answer replay instead of answering twice.
         let cid = sha256_hex(format!("respond\0{run_id}\0{}", answer.wait_id).as_bytes());
-        let mut req = RespondRequest {
+        let req = RespondRequest {
             run_token: run_token.to_owned(),
             wait_id: Some(answer.wait_id.clone()),
             choice: Some(answer.choice.clone()),
-            answer: answer.answer.as_ref().map(|a| a.as_str().to_owned()),
+            answer: None,
             answered_by: Some(answer.answered_by),
             reason_code: None,
             resume_state: None,
             client_request_id: Some(format!("respond-{}", &cid[..32])),
         };
         drop(answer);
-        let res = self.with_retries(|| self.brain.respond(&req)).await;
-        if let Some(a) = req.answer.as_mut() {
-            zeroize::Zeroize::zeroize(a);
-        }
-        res
+        self.with_retries(|| self.brain.respond(&req)).await
     }
 
     /// Reads the run's new events; `Ok(true)` once the cell closed this wait itself (its timer

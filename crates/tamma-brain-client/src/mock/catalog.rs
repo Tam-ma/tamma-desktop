@@ -301,7 +301,9 @@ pub(super) fn next(
             }
         }
     }
-    if req.receipt.status == ReceiptStatus::Blocked {
+    if req.receipt.status == ReceiptStatus::Blocked
+        && req.receipt.notes.as_deref() == Some("review_partial")
+    {
         c.step_seq += 1;
         let seq = c.step_seq;
         let wait_id = format!("wait-blocked-{seq}");

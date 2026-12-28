@@ -1046,12 +1046,26 @@ async fn start_brain_workflow_run_opts(
         .iter()
         .map(|l| tamma_brain_client::scrub::scrub_request_text(l))
         .collect();
+    if scrubbed_title.is_empty()
+        || scrubbed_title.chars().count() > tamma_brain_client::protocol::limits::MAX_TITLE_CHARS
+    {
+        return Err(BrainClientError::Invalid(format!(
+            "issue title must be 1-{} characters",
+            tamma_brain_client::protocol::limits::MAX_TITLE_CHARS
+        )));
+    }
+    if scrubbed_summary.chars().count() > tamma_brain_client::protocol::limits::MAX_SUMMARY_CHARS {
+        return Err(BrainClientError::Invalid(format!(
+            "issue summary must be at most {} characters",
+            tamma_brain_client::protocol::limits::MAX_SUMMARY_CHARS
+        )));
+    }
     let preview_req = tamma_brain_client::protocol::StartRunRequest {
         workflow_id: playbook.clone(),
         issue: tamma_brain_client::protocol::IssueContext {
-            title: scrubbed_title.clone(),
-            summary: scrubbed_summary.clone(),
-            labels: scrubbed_labels.clone(),
+            title: tamma_brain_client::protocol::WIRE_REQUEST_TITLE.to_owned(),
+            summary: String::new(),
+            labels: tamma_brain_client::devruns::allowed_labels(&scrubbed_labels),
             language: None,
         },
         client_request_id: p.client_request_id.clone(),

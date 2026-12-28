@@ -91,14 +91,15 @@ pub(crate) fn outcome_of(filing: Filing) -> CallOutcome {
     match filing {
         Filing::Done {
             number,
-            url,
+            url: _,
             reused,
             doc_location,
         } => CallOutcome {
             action_outcome: Some(ActionOutcome::Done),
             filed_issue: Some(FiledIssue {
                 number,
-                url,
+                // The tracker URL stays on this computer; `persist_local_filing` keeps it locally.
+                url: None,
                 reused,
                 doc_location: doc_location.to_owned(),
             }),
@@ -189,7 +190,45 @@ impl DaemonExecutor {
             return CallOutcome::blocked(file_issue::UNSUPPORTED);
         };
         // The card shows the scrubbed call: what the person approves is what is posted.
-        let issue = deferred_issue(call);
+        // Enrich title/body locally when the server only had `"-"` or opaque finding ids, and
+        // include any local suggested fix the person wrote for this run.
+        let mut issue = deferred_issue(call);
+        let local_title = tamma_workflows::engine::work_request_text(&wf.params)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !local_title.is_empty() && (issue.title.trim() == "-" || issue.title.contains(": -")) {
+            let short_req: String = local_title.chars().take(120).collect();
+            issue.title = if issue.title.trim() == "-" {
+                format!("Deferred findings: {short_req}")
+            } else {
+                issue.title.replace(": -", &format!(": {short_req}"))
+            };
+        }
+        if let Ok(kept) = w.cloud_outputs(&wf.workflow_id) {
+            let user_notes: Vec<&str> = kept
+                .iter()
+                .rev()
+                .filter(|s| s.role == "user" && s.run_id == ctx.run_id && !s.text.trim().is_empty())
+                .map(|s| s.text.as_str())
+                .collect();
+            if !user_notes.is_empty() {
+                issue.body.push_str("\n\n### Local notes / suggested fix\n");
+                for note in user_notes {
+                    issue.body.push_str(note);
+                    issue.body.push('\n');
+                }
+            }
+        }
+        if issue.title.chars().count() > 200 {
+            issue.title = issue.title.chars().take(200).collect();
+        }
+        if issue.body.chars().count() > 4000 {
+            issue.body = issue.body.chars().take(4000).collect();
+        }
+        let issue = issue.scrubbed();
         if !self.allowed(ctx, file_issue::ACTION_KEY, &issue.approval_question()) {
             let denied = serde_json::json!({
                 "status": "blocked",

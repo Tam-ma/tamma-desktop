@@ -190,7 +190,7 @@ fn start_req(inputs: BTreeMap<String, ReportValue>) -> StartRunRequest {
     StartRunRequest {
         workflow_id: "sample-e9".into(),
         issue: IssueContext {
-            title: "Sample issue".into(),
+            title: "-".into(),
             summary: String::new(),
             labels: Vec::new(),
             language: None,

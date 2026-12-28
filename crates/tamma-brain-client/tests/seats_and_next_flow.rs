@@ -258,7 +258,7 @@ fn start_request(req_id: &str) -> StartRunRequest {
     StartRunRequest {
         workflow_id: "sample-review".into(),
         issue: IssueContext {
-            title: "Sample widget review".into(),
+            title: "-".into(),
             summary: String::new(),
             labels: Vec::new(),
             language: None,

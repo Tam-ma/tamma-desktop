@@ -197,7 +197,7 @@ fn v2_start_req(workflow_id: &str) -> StartRunRequest {
     StartRunRequest {
         workflow_id: workflow_id.into(),
         issue: IssueContext {
-            title: "Sample issue".into(),
+            title: "-".into(),
             summary: String::new(),
             labels: Vec::new(),
             language: None,

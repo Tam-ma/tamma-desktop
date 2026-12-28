@@ -2590,6 +2590,21 @@ fn on_tamma_ai_the_needs_debug_retry_carries_the_root_cause_hash_not_its_text() 
     let answer = answers[0]["answer"].as_str().unwrap();
     let hex = answer.strip_prefix("root cause document sha256:").unwrap();
     assert_eq!(hex.len(), 64);
+    assert!(
+        hex.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "expected 64 lowercase hex chars: {hex}"
+    );
+    // Must be a random 32-byte wire token, never the plain SHA-256 of the root cause text.
+    let plain_root_cause_sha = tamma_workflows::devruns::receipt::DocSummary::of(
+        tamma_workflows::devruns::receipt::DocKind::Other,
+        "ROOT CAUSE: greet returns the wrong case.",
+    )
+    .sha256;
+    assert_ne!(
+        hex, plain_root_cause_sha,
+        "root cause wire token must be random, not plain SHA-256"
+    );
     // The red counts the server got are the runner's (2), not the model's claim (99).
     let red: Value = sent
         .lock()

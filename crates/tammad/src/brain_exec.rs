@@ -3577,6 +3577,10 @@ impl ExactCallExecutor for DaemonExecutor {
         }
     }
 
+    fn owns_local_brief_context(&self) -> bool {
+        self.workflows.upgrade().is_some() && self.workflow.is_some()
+    }
+
     fn takes_child(&self, workflow_id: &str) -> bool {
         workflow_id == tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID
             && self.workflows.upgrade().is_some_and(|w| w.devruns_ready())
@@ -5896,15 +5900,16 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 });
             }
         }
-        let (title, summary) = if settled {
+        // Scrub the whole request before cutting it, so a key or a home folder that straddles
+        // the 256-character title cut is still removed. `BrainService::run_with_executor` keeps
+        // this title and summary on this computer and sends only `title: "-"` / `summary: ""`
+        // to the server.
+        let (title, summary) = if settled && request.trim().is_empty() {
             (
-                tamma_brain_client::requirements::REQUEST_TITLE.to_owned(),
+                tamma_brain_client::protocol::WIRE_REQUEST_TITLE.to_owned(),
                 String::new(),
             )
         } else {
-            // Scrub the whole request before cutting it, so a key or a home folder that
-            // straddles the 256-character title cut is still removed (each field is scrubbed
-            // again on the wire).
             tamma_brain_client::scrub::split_request(request)
         };
         let params = tamma_brain_client::RunStartParams {
@@ -9455,7 +9460,15 @@ mod tests {
         assert_eq!(outcome.status, CallStatus::Failed);
         assert_eq!(outcome.note.as_deref(), Some("git_action.premerge_failed"));
         assert!(delivery.check_output.is_empty());
-        assert!(delivery.done_checks.is_none());
+        assert!(
+            delivery
+                .done_checks
+                .as_deref()
+                .is_some_and(|s| s.contains("specific reason was not recorded")
+                    && s.contains("Answering here only repeats the check.")),
+            "{:?}",
+            delivery.done_checks
+        );
         let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(
             logs.contains("the done checks failed before delivery but left no repair note"),

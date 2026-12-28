@@ -1683,22 +1683,41 @@ impl BrainService {
             None => self.check_can_run()?,
         }
         let workflow_id = p.workflow_id.trim().to_owned();
-        let raw_issue = IssueContext {
-            title: scrub_request_text(p.issue.title.trim()),
-            summary: scrub_request_text(&p.issue.summary.unwrap_or_default()),
-            labels: p
-                .issue
-                .labels
-                .unwrap_or_default()
-                .iter()
-                .map(|l| scrub_request_text(l))
-                .collect(),
-            language: None,
-        };
+        let local_title = scrub_request_text(p.issue.title.trim());
+        let local_summary = scrub_request_text(&p.issue.summary.unwrap_or_default());
+        if local_title.is_empty() || local_title.chars().count() > limits::MAX_TITLE_CHARS {
+            return Err(BrainClientError::Invalid(format!(
+                "issue title must be 1-{} characters",
+                limits::MAX_TITLE_CHARS
+            )));
+        }
+        if local_summary.chars().count() > limits::MAX_SUMMARY_CHARS {
+            return Err(BrainClientError::Invalid(format!(
+                "issue summary must be at most {} characters",
+                limits::MAX_SUMMARY_CHARS
+            )));
+        }
+        let raw_labels: Vec<String> = p
+            .issue
+            .labels
+            .unwrap_or_default()
+            .iter()
+            .map(|l| scrub_request_text(l))
+            .collect();
         let issue = if workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID {
-            sanitize_desktop_triage_issue(&raw_issue)
+            sanitize_desktop_triage_issue(&IssueContext {
+                title: crate::protocol::WIRE_REQUEST_TITLE.to_owned(),
+                summary: String::new(),
+                labels: raw_labels,
+                language: None,
+            })
         } else {
-            raw_issue
+            IssueContext {
+                title: crate::protocol::WIRE_REQUEST_TITLE.to_owned(),
+                summary: String::new(),
+                labels: crate::devruns::allowed_labels(&raw_labels),
+                language: None,
+            }
         };
         let req = StartRunRequest {
             workflow_id,
@@ -1727,6 +1746,13 @@ impl BrainService {
                 .map(|(s, i)| (s, i, route))?,
             None => driver.start_routed(&req).await?,
         };
+        // Save the real request title and summary locally on this computer BEFORE running any
+        // step, so every step (including child/part runs and restarts) receives the request
+        // locally while the server only ever saw `title: "-"` and `summary: ""`.
+        if local_title != crate::protocol::WIRE_REQUEST_TITLE || !local_summary.is_empty() {
+            self.store
+                .save_local_request(&started.run_id, &local_title, &local_summary)?;
+        }
         // Also on a replay: the event is recorded once per run (a crash between the start and
         // the record is mended by the retry).
         self.report_engine(&req.workflow_id, route, &started.run_id, &started.run_token);

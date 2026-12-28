@@ -1046,13 +1046,13 @@ fn parse_diff_git_path(rest: &str) -> String {
                     && after_a.as_bytes().get(half..half + 3) == Some(b" b/")
                     && after_a[..half] == after_a[half + 3..]
                 {
-                    return after_a[..half].trim_matches('"').to_owned();
+                    return after_a[..half].to_owned();
                 }
             }
         }
     }
     trimmed
-        .rsplit_once(" b/")
+        .split_once(" b/")
         .map(|(_, b)| b.trim_matches('"').to_owned())
         .unwrap_or_else(|| trimmed.to_owned())
 }

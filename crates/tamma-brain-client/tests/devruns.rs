@@ -224,7 +224,7 @@ async fn a_debug_run_starts_with_a_fixed_title_and_sends_only_closed_values() {
         .find(|(p, _)| p == "/v1/workflows/start")
         .unwrap();
     assert_eq!(body["workflow_id"], DESKTOP_DEBUG_WORKFLOW_ID);
-    assert_eq!(body["issue"]["title"], "Desktop bug report");
+    assert_eq!(body["issue"]["title"], "-");
     assert!(body["issue"]["summary"].as_str().is_none_or(str::is_empty));
     assert_eq!(body["issue"]["labels"], json!(["tamma:backend-bug"]));
     assert_eq!(body["run_context"]["thread_id"], "t-abc");

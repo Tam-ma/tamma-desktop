@@ -93,10 +93,19 @@ impl BrainDev {
 /// An `n/a` Tamma did not accept (`na_refused`) is kept locally as a failed item; it goes as
 /// `n/a` with no evidence, which the cell reads as an evidence gap: a refusal, never a measured
 /// failure. An item that really failed (a build Tamma ran included) goes as `failed`.
+#[cfg(test)]
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
+    wire_receipt_for_run(r, "local", None)
+}
+
+pub(crate) fn wire_receipt_for_run(
+    r: &StepReceipt,
+    run_id: &str,
+    store: Option<&tamma_brain_client::BrainStore>,
+) -> WireReceipt {
     // Whether the turn was stopped is the local policy's business, not the cell's; the names of
     // the new tests that already pass are the project's, and stay on this computer.
-    let r = StepReceipt {
+    let mut r = StepReceipt {
         turn_stopped: false,
         tests_measured: false,
         tests_passed: r.tests_passed.filter(|passed| *passed || r.tests_measured),
@@ -124,6 +133,43 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
         }),
         ..r.clone()
     };
+    // Tracker URL never leaves this computer; only number, reused, and doc_location cross.
+    if let Some(filed) = r.filed_issue.as_mut() {
+        filed.url = None;
+    }
+    // Map model-written finding ids to opaque per-run wire ids (`f-<8 hex>-<n>`) and normalize
+    // severity/category to closed allowlists before sending to the server.
+    if let Some(issues) = r.review_issues.as_mut() {
+        let mut fallback_hex = String::new();
+        for (idx, issue) in issues.iter_mut().enumerate() {
+            let norm_sev = tamma_brain_client::protocol::normalize_review_severity(&issue.severity);
+            let norm_cat = tamma_brain_client::protocol::normalize_review_category(&issue.category);
+            let wire_id = match store {
+                Some(s) => s
+                    .map_finding_id(run_id, &issue.id, norm_sev, norm_cat)
+                    .unwrap_or_else(|_| {
+                        if fallback_hex.is_empty() {
+                            fallback_hex =
+                                tamma_brain_client::device::sha256_hex(run_id.as_bytes())[..8]
+                                    .to_owned();
+                        }
+                        format!("f-{fallback_hex}-{}", idx + 1)
+                    }),
+                None => {
+                    if fallback_hex.is_empty() {
+                        fallback_hex = tamma_brain_client::device::sha256_hex(run_id.as_bytes())
+                            [..8]
+                            .to_owned();
+                    }
+                    format!("f-{fallback_hex}-{}", idx + 1)
+                }
+            };
+            issue.id = wire_id;
+            issue.severity = norm_sev.to_owned();
+            issue.category = norm_cat.to_owned();
+            issue.assessment = None;
+        }
+    }
     serde_json::to_value(&r)
         .and_then(serde_json::from_value)
         .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
@@ -502,13 +548,25 @@ impl DevBackend for BrainDev {
         step_seq: u32,
         stage_id: &str,
         receipt: &StepReceipt,
+        now: i64,
+    ) -> Result<DevAdvance> {
+        self.next_step_for_run("devrun", token, step_seq, stage_id, receipt, now)
+    }
+
+    fn next_step_for_run(
+        &self,
+        run_id: &str,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &StepReceipt,
         _: i64,
     ) -> Result<DevAdvance> {
         let req = NextStepRequest {
             run_token: token.to_owned(),
             step_seq,
             stage_id: stage_id.to_owned(),
-            receipt: wire_receipt(receipt),
+            receipt: wire_receipt_for_run(receipt, run_id, Some(self.service.store())),
         };
         match self.block(self.service.devrun_next_step(&req)) {
             Ok(r) => Ok(advance(self.kind, r)),
@@ -965,14 +1023,23 @@ mod tests {
                 serde_json::to_value(&r).unwrap()["status"],
                 serde_json::to_value(&wire).unwrap()["status"]
             );
-            // A `file_issue` step's issue and its `unsupported` note reach the cell.
+            // A `file_issue` step's issue reaches the cell without its tracker URL.
             assert_eq!(wire.filed_issue.as_ref().map(|f| f.number), Some(812));
-            assert_eq!(wire.notes.as_deref(), Some("unsupported"));
-            // The self-review's findings reach the cell as sent.
             assert_eq!(
-                serde_json::to_value(&wire).unwrap()["review_issues"],
-                json!([{"id": "nan-sort", "severity": "major", "category": "edge_case"}])
+                wire.filed_issue.as_ref().and_then(|f| f.url.as_deref()),
+                None
             );
+            assert_eq!(wire.notes.as_deref(), Some("unsupported"));
+            // Self-review findings reach the cell with opaque ids and closed severity/category.
+            let wire_issues = wire.review_issues.as_ref().unwrap();
+            assert_eq!(wire_issues.len(), 1);
+            assert!(
+                tamma_brain_client::protocol::is_opaque_finding_id(&wire_issues[0].id),
+                "{:?}",
+                wire_issues[0]
+            );
+            assert_eq!(wire_issues[0].severity, "major");
+            assert_eq!(wire_issues[0].category, "other");
         }
     }
 
