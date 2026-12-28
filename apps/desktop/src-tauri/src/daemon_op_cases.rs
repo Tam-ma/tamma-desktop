@@ -317,6 +317,8 @@ cases! {
     ConnectorProjectRepoGet "connector_project_repo_get" => "connector.project_repo.get", r#"{"project_id":"proj"}"#;
     ConnectorProjectRepoList "connector_project_repo_list" => "connector.project_repo.list", r#"{}"#;
     ConnectorProjectRepoRemove "connector_project_repo_remove" => "connector.project_repo.remove", r#"{"project_id":"proj"}"#;
+    ConnectorProjectLocalOnlySet "connector_project_local_only_set" => "connector.project_local_only.set", r#"{"project_id":"proj","local_only":true}"#;
+    ConnectorProjectLocalOnlyList "connector_project_local_only_list" => "connector.project_local_only.list", r#"{}"#;
     ConnectorRepoConsentRecord "connector_repo_consent_record" => "connector.repo_consent.record", r#"{"run_id":"run-1","host":"github.com","repo":"other/repo","action":"forge.pr.read","access":"read","decision":"allow"}"#;
     ConnectorAccountStatus "connector_account_status" => "connector.account.status", r#"{"account_id":"gh-work","probe":true}"#;
     ConnectorSyncRun "connector_sync_run" => "connector.sync.run", r#"{"resource":"github_project:PVT_demo"}"#;

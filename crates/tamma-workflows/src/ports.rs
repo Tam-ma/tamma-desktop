@@ -3025,6 +3025,39 @@ pub trait Forge: Send + Sync + Debug {
             "no forge connector here can tell who opened a pull request",
         ))
     }
+    /// Returns `Some((host, owner_repo))` when the project has a GitHub `origin` push URL
+    /// with a project-bound GitHub account, is not in remembered local-only mode, and has no
+    /// confirmed project repository matching `(host, owner_repo)`.
+    fn unconfirmed_push_target(
+        &self,
+        _project_id: &str,
+        _repo: &std::path::Path,
+    ) -> Result<Option<(String, String)>, PortError> {
+        Ok(None)
+    }
+    /// Whether the project has remembered "Work only on this computer" mode.
+    fn is_project_local_only(&self, _project_id: &str) -> Result<bool, PortError> {
+        Ok(false)
+    }
+    /// Confirms `(host, repo)` as the project's repository (called only from Desktop).
+    fn confirm_project_repo(
+        &self,
+        _project_id: &str,
+        _host: &str,
+        _repo: &str,
+        _principal: &str,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+    /// Sets or clears remembered "Work only on this computer" mode for a project.
+    fn set_project_local_only(
+        &self,
+        _project_id: &str,
+        _local_only: bool,
+        _principal: &str,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
 }
 
 /// No forge connector is configured.

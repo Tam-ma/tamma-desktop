@@ -289,6 +289,95 @@ impl Connectors {
         }))
     }
 
+    /// Returns whether the person chose "Work only on this computer" (remembered) for `project_id`.
+    pub fn is_project_local_only(&self, project_id: &str) -> Result<bool> {
+        let project_id = project_id.trim();
+        if project_id.is_empty() {
+            return Ok(false);
+        }
+        self.read(|c| {
+            let found: Option<String> = c
+                .query_row(
+                    "SELECT project_id FROM project_local_only WHERE project_id = ?1",
+                    [project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
+    /// `connector.project_local_only.set`: remembers or clears "Work only on this computer"
+    /// for a project locally (zero network calls).
+    pub(super) fn project_local_only_set(&self, raw: Value, principal: &str) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SetLocalOnlyParams {
+            project_id: String,
+            local_only: bool,
+        }
+        let p: SetLocalOnlyParams = parse(raw)?;
+        validate_remote_id("project_id", &p.project_id)?;
+        let now = tamma_core::now_rfc3339();
+        self.tx(|tx| {
+            if p.local_only {
+                tx.execute(
+                    "INSERT INTO project_local_only (project_id, set_by, set_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT (project_id) DO UPDATE SET
+                       set_by = excluded.set_by,
+                       set_at = excluded.set_at",
+                    params![p.project_id, principal, now],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM project_local_only WHERE project_id = ?1",
+                    params![p.project_id],
+                )?;
+            }
+            ev(
+                "CONNECTOR.PROJECT_LOCAL_ONLY.SET",
+                json!({
+                    "project_id": p.project_id,
+                    "local_only": p.local_only,
+                }),
+            )
+            .tag("projectId", &p.project_id)
+            .emit(tx)?;
+            Ok(())
+        })?;
+        Ok(json!({
+            "project_id": p.project_id,
+            "local_only": p.local_only,
+        }))
+    }
+
+    /// `connector.project_local_only.get`: reads remembered local-only mode for a project.
+    pub(super) fn project_local_only_get(&self, raw: Value) -> Result<Value> {
+        let p: GetProjectRepoParams = parse(raw)?;
+        validate_remote_id("project_id", &p.project_id)?;
+        let local_only = self.is_project_local_only(&p.project_id)?;
+        Ok(json!({
+            "project_id": p.project_id,
+            "local_only": local_only,
+        }))
+    }
+
+    /// `connector.project_local_only.list`: lists all projects with remembered local-only mode.
+    pub(super) fn project_local_only_list(&self, raw: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct EmptyParams {}
+        let _: EmptyParams = parse(raw)?;
+        let projects: Vec<String> = self.read(|c| {
+            let mut stmt =
+                c.prepare("SELECT project_id FROM project_local_only ORDER BY project_id ASC")?;
+            let mapped = stmt.query_map([], |r| r.get(0))?;
+            Ok(mapped.collect::<rusqlite::Result<_>>()?)
+        })?;
+        Ok(json!({ "projects": projects }))
+    }
+
     /// `connector.repo_consent.record`: records one per-run consent decision (`allow` or `deny`)
     /// for one `(host, repo, action, access)`. A prior `deny` for the run always wins.
     pub(super) fn repo_consent_record(&self, raw: Value, principal: &str) -> Result<Value> {

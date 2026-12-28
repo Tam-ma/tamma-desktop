@@ -73,6 +73,7 @@ pub mod proofs;
 pub mod provider_health;
 pub mod read_only_watch;
 pub(crate) mod remote_cancel;
+pub mod repo_confirm;
 pub mod repo_files;
 pub mod repo_hygiene;
 pub mod requirements;

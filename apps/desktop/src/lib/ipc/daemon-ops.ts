@@ -288,7 +288,7 @@ export type DaemonOp =
   | { op: "document_list"; issue_id?: string; workflow_id?: string; document_type?: string; limit?: number }
   | { op: "document_lineage"; document_id?: string; issue_id?: string }
   | { op: "task_inbox"; state?: "pending" | "resolved" | "cancelled" | "all"; workflow_id?: string; limit?: number }
-  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate" | "retry"; feedback?: string; reason?: string; wait?: boolean; choice?: string; answers?: { questionId: string; answer: string }[] }
+  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate" | "retry"; feedback?: string; reason?: string; wait?: boolean; choice?: string; answers?: { questionId: string; answer: string }[]; lint_command?: string; repo_choice?: "confirm" | "other" | "local_only"; repo?: string; remember_local_only?: boolean }
   // D8-6 connectors, branch stacks and document publishing
   | { op: "connector_account_list"; kind?: string }
   | {
@@ -309,6 +309,8 @@ export type DaemonOp =
   | { op: "connector_project_repo_get"; project_id: string }
   | { op: "connector_project_repo_list" }
   | { op: "connector_project_repo_remove"; project_id: string }
+  | { op: "connector_project_local_only_set"; project_id: string; local_only: boolean }
+  | { op: "connector_project_local_only_list" }
   | { op: "connector_account_status"; account_id: string; probe?: boolean }
   | { op: "connector_sync_run"; resource: string; account_id?: string; project_id?: string }
   | { op: "connector_sync_remove"; account_id: string; resource: string }

@@ -667,7 +667,7 @@ export interface LawhDecision {
   /** Origin of this decision: `"task"` (workflow gate via `task.respond`) or `"lawh"`. */
   source?: "lawh" | "task";
   /** Workflow task gate kind when `source === "task"`. */
-  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "peer_message" | "reviewer" | "help" | "test_command" | "asked_drop";
+  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "peer_message" | "reviewer" | "help" | "test_command" | "repo_confirm" | "asked_drop";
   /** Workflow task subject kind (e.g. `"requirements"`, `"document"`, `"not_done"`). */
   subjectKind?: string;
   notDone?: boolean;
@@ -719,6 +719,8 @@ export interface LawhDecision {
    * offered while the project has no confirmed one. Undefined until loaded; `[]` when none is offered.
    */
   lintCommandCandidates?: string[];
+  /** A pre-start repository confirmation card's suggested push target (`host`, `repo`, `projectId`). */
+  repoConfirm?: { host: string; repo: string; projectId: string };
   /** A test command card asking about the project's lint command only (its test command is confirmed). */
   lintOnly?: boolean;
   /** A test command card whose commands could not be loaded (after retries): the person may retry or type one. */

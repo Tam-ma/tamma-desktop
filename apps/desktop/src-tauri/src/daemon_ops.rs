@@ -1241,6 +1241,15 @@ pub enum DaemonOp {
         /// with `accept` or `request_revision`.
         #[serde(default)]
         lint_command: Option<String>,
+        /// The pre-start repository confirmation card: `confirm`, `other`, or `local_only`.
+        #[serde(default)]
+        repo_choice: Option<String>,
+        /// The chosen `owner/repo` when `repo_choice == "other"`.
+        #[serde(default)]
+        repo: Option<String>,
+        /// Whether "Work only on this computer" should be remembered for this project.
+        #[serde(default)]
+        remember_local_only: Option<bool>,
     },
     ConnectorAccountList {
         #[serde(default)]
@@ -1287,6 +1296,11 @@ pub enum DaemonOp {
     ConnectorProjectRepoRemove {
         project_id: String,
     },
+    ConnectorProjectLocalOnlySet {
+        project_id: String,
+        local_only: bool,
+    },
+    ConnectorProjectLocalOnlyList,
     ConnectorRepoConsentRecord {
         run_id: String,
         #[serde(default)]
@@ -4362,6 +4376,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             choice,
             answers,
             lint_command,
+            repo_choice,
+            repo: chosen_repo,
+            remember_local_only,
         } => {
             if *expected_revision < 1 {
                 return Err(bad("expected_revision must be >= 1"));
@@ -4449,6 +4466,27 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     "lint_command".into(),
                     json!(text("lint_command", lint, MAX_BODY)?),
                 );
+            }
+            if let Some(rc) = repo_choice {
+                let rc = rc.trim();
+                if resp != "accept" || !["confirm", "other", "local_only"].contains(&rc) {
+                    return Err(bad(
+                        "repo_choice must be confirm, other, or local_only, only with accept",
+                    ));
+                }
+                m.insert("repo_choice".into(), json!(rc));
+            }
+            if let Some(r) = chosen_repo {
+                if resp != "accept" {
+                    return Err(bad("repo applies only with accept"));
+                }
+                m.insert("repo".into(), json!(repo(r)?));
+            }
+            if let Some(rem) = remember_local_only {
+                if resp != "accept" {
+                    return Err(bad("remember_local_only applies only with accept"));
+                }
+                m.insert("remember_local_only".into(), json!(rem));
             }
             "task.respond"
         }
@@ -4584,6 +4622,15 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "connector.project_repo.remove"
         }
+        DaemonOp::ConnectorProjectLocalOnlySet {
+            project_id,
+            local_only,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("local_only".into(), json!(local_only));
+            "connector.project_local_only.set"
+        }
+        DaemonOp::ConnectorProjectLocalOnlyList => "connector.project_local_only.list",
         DaemonOp::ConnectorRepoConsentRecord {
             run_id,
             host,

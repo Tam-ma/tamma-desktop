@@ -257,6 +257,12 @@ CREATE TABLE IF NOT EXISTS run_repo_consents (
     PRIMARY KEY (run_id, host, repo, action)
 );
 CREATE INDEX IF NOT EXISTS run_repo_consents_run ON run_repo_consents(run_id, host, repo);
+
+CREATE TABLE IF NOT EXISTS project_local_only (
+    project_id TEXT PRIMARY KEY,
+    set_by TEXT NOT NULL,
+    set_at TEXT NOT NULL
+);
 ";
 
 /// Opens (creating and migrating) the cache.

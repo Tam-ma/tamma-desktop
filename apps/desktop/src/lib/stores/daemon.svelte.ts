@@ -1623,7 +1623,7 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "peer_message" || kind === "reviewer" || kind === "help" || kind === "test_command" || kind === "asked_drop"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "peer_message" || kind === "reviewer" || kind === "help" || kind === "test_command" || kind === "repo_confirm" || kind === "asked_drop"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
@@ -1716,6 +1716,14 @@ export class DaemonStore {
     const lintCommandCandidates =
       taskKind === "test_command" && "lint_candidates" in subject ? commandCandidates(subject["lint_candidates"]) : undefined;
     const lintOnly = (taskKind === "test_command" && subject["lint_only"] === true) || existing?.lintOnly === true;
+    const repoConfirm =
+      taskKind === "repo_confirm" && s(subject["repo"])
+        ? {
+            host: s(subject["host"], "github.com"),
+            repo: s(subject["repo"]),
+            projectId: s(subject["project_id"], s(o["project_id"])),
+          }
+        : existing?.repoConfirm;
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
     const commitPush = subject["kind"] === "git-commit-push";
@@ -1803,6 +1811,7 @@ export class DaemonStore {
           ? { lintCommandCandidates: existing.lintCommandCandidates }
           : {}),
       ...(lintOnly ? { lintOnly: true } : {}),
+      ...(repoConfirm ? { repoConfirm } : {}),
       ...(!testCommandCandidates && existing?.testCommandLoadFailed ? { testCommandLoadFailed: true } : {}),
       ...(existing?.repoHygiene ? { repoHygiene: true } : {}),
       ...(commitPush || existing?.commitPush ? { commitPush: true } : {}),
@@ -1982,7 +1991,15 @@ export class DaemonStore {
   private async answerTaskDecision(
     decisionId: string,
     optionId: string,
-    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[]; lintCommand?: string },
+    opts: {
+      notes?: string;
+      idempotencyKey?: string;
+      answers?: { questionId: string; answer: string }[];
+      lintCommand?: string;
+      repoChoice?: "confirm" | "other" | "local_only";
+      repo?: string;
+      rememberLocalOnly?: boolean;
+    },
   ): Promise<DecisionAnswerResult> {
     // An agent's question offers its own options (`option_<n>`): answered as accept + choice.
     const agentChoice = /^option_\d{1,2}$/.test(optionId) ? optionId : null;
@@ -2019,6 +2036,9 @@ export class DaemonStore {
           ...(response === "accept" && opts.answers?.length ? { answers: opts.answers } : {}),
           // Sent whenever the card offered lint: empty, the person cleared it (declined).
           ...(opts.lintCommand !== undefined ? { lint_command: opts.lintCommand.trim() } : {}),
+          ...(opts.repoChoice ? { repo_choice: opts.repoChoice } : {}),
+          ...(opts.repo ? { repo: opts.repo.trim() } : {}),
+          ...(opts.rememberLocalOnly !== undefined ? { remember_local_only: opts.rememberLocalOnly } : {}),
           ...(opts.idempotencyKey ? { command_id: opts.idempotencyKey } : {}),
           ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
         },
@@ -2061,7 +2081,15 @@ export class DaemonStore {
   async answerDecision(
     decisionId: string,
     optionId: string,
-    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[]; lintCommand?: string } = {},
+    opts: {
+      notes?: string;
+      idempotencyKey?: string;
+      answers?: { questionId: string; answer: string }[];
+      lintCommand?: string;
+      repoChoice?: "confirm" | "other" | "local_only";
+      repo?: string;
+      rememberLocalOnly?: boolean;
+    } = {},
   ): Promise<DecisionAnswerResult> {
     let current = this.state.decisions.find((d) => d.id === decisionId);
     if (this.isTaskDecision(decisionId, current)) {

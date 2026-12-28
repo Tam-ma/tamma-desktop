@@ -6328,6 +6328,33 @@ impl Workflows {
             None => self.asked_drop_hold(wf, &stage)?,
             held => held,
         };
+        // Local workflows that push or open a PR confirm the project's repository before
+        // stage 0 runs any AI turn.
+        let reloaded_repo_wf;
+        let (wf, gated) = match gated {
+            None if wf.stage_index == 0
+                && wf.graph.iter().any(|s| {
+                    matches!(
+                        s,
+                        StageDef::Effect { action_key, .. }
+                            if matches!(
+                                action_key.as_str(),
+                                "effect:git.push" | "effect:forge.pr.create"
+                            )
+                    )
+                }) =>
+            {
+                match self.repo_confirm_gate(wf)? {
+                    crate::repo_confirm::Stage::Ready => (wf, None),
+                    crate::repo_confirm::Stage::Updated => {
+                        reloaded_repo_wf = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                        (&reloaded_repo_wf, None)
+                    }
+                    crate::repo_confirm::Stage::Stop(step) => (wf, Some(step)),
+                }
+            }
+            held => (wf, held),
+        };
         let step = if let Some(step) = gated {
             step
         } else {
@@ -8562,6 +8589,19 @@ impl Workflows {
                 // Preliminary `delivers_changes` comes strictly from the trusted cached catalog,
                 // never caller-supplied workflow start parameters.
                 let prelim_delivers = cached_dc().unwrap_or(true);
+                let reloaded_repo;
+                let wf = if prelim_delivers {
+                    match self.repo_confirm_gate(wf)? {
+                        crate::repo_confirm::Stage::Ready => wf,
+                        crate::repo_confirm::Stage::Updated => {
+                            reloaded_repo = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                            &reloaded_repo
+                        }
+                        crate::repo_confirm::Stage::Stop(step) => return Ok(step),
+                    }
+                } else {
+                    wf
+                };
                 let reloaded;
                 let wf = if prelim_delivers {
                     match self.test_command_gate(wf)? {
@@ -11617,6 +11657,11 @@ impl Workflows {
                     } => {
                         self.save_stage_state(&wf.workflow_id, stage_name, &result)?;
                         if action == "effect:git.push"
+                            && result["reason"] == "work_only_on_this_computer"
+                        {
+                            return Ok(CloudDelivered::DeliveredLocalReady);
+                        }
+                        if action == "effect:git.push"
                             && delivery == CloudDelivery::Push
                             && result["mode"] == "local"
                         {
@@ -12387,6 +12432,12 @@ impl Workflows {
         test_spec_stage: &str,
     ) -> Result<Step> {
         self.stop_previous_generation_ask(wf);
+        // Pre-start repository confirmation: ask before any coding AI turn runs.
+        match self.repo_confirm_gate(wf)? {
+            crate::repo_confirm::Stage::Ready => {}
+            crate::repo_confirm::Stage::Updated => return Ok(Step::RevisitImplementation),
+            crate::repo_confirm::Stage::Stop(step) => return Ok(step),
+        }
         // The test command stage: a run needs a confirmed test command before it implements.
         match self.test_command_gate(wf)? {
             crate::test_command::Stage::Ready => {}
@@ -14723,6 +14774,32 @@ impl Workflows {
             previous,
             merge_allowed: false,
         };
+        let run_local_only = wf.params["local_only"] == true
+            || self
+                .cfg
+                .ports
+                .forge
+                .is_project_local_only(&wf.project_id)
+                .unwrap_or(false);
+        if run_local_only
+            && matches!(
+                action_key,
+                "effect:git.push"
+                    | "effect:forge.pr.create"
+                    | "effect:forge.pr.merge"
+                    | "effect:git.merge.base"
+            )
+        {
+            return self.finish_effect(
+                &wf.workflow_id,
+                json!({
+                    "mode": "local",
+                    "skipped": action_key,
+                    "reason": "work_only_on_this_computer",
+                    "merged": false
+                }),
+            );
+        }
         let is_pr_merge = action_key == "effect:forge.pr.merge"
             && req
                 .previous
