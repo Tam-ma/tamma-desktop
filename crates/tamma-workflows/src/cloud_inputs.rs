@@ -30,8 +30,15 @@ pub const MAX_STEPS: usize = 32;
 pub const MAX_TEXT: usize = 64 * 1024;
 /// The most stage ids a step may list in `reads_stages`.
 pub const MAX_READS_STAGES: usize = 8;
-/// The most of a diff or a check output one step gets.
+/// The most of a check output one step gets. Review diffs use [`crate::inputs::MAX_REVIEW_DIFF`].
 const MAX_LIVE: usize = 48 * 1024;
+pub use crate::inputs::{
+    format_bounded_diff, format_partial_review_notice, BoundedDiff, MAX_REVIEW_DIFF,
+};
+/// Local-only scope for persisted partial-review block state (`{ hash, note }`), keyed by
+/// workflow id so retry-without-change and `wait_note` survive restarts without leaving this
+/// computer.
+const PARTIAL_REVIEW_SCOPE: &str = "partial_review";
 /// Cap on evicted run/stage tombstones kept per workflow row.
 const MAX_EVICTED_RUNS: usize = 64;
 const MAX_EVICTED_STAGES_PER_RUN: usize = 64;
@@ -764,7 +771,62 @@ impl Workflows {
     /// request, the person's answers and the approved requirements, then what the step's role
     /// needs from earlier steps, the change and Tamma's own checks. Fails closed when a needed
     /// input the run has would be left out; records the step's input set.
+    /// Persists the full diff SHA-256 and local human notice for a blocked partial review so
+    /// a retry with the same unchanged diff does not start another AI turn and `wait_note`
+    /// survives restarts. Never leaves this computer.
+    pub fn record_partial_review_block(
+        &self,
+        workflow_id: &str,
+        full_diff_sha256: &str,
+        note: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            inputs::keep(
+                tx,
+                PARTIAL_REVIEW_SCOPE,
+                workflow_id,
+                &serde_json::json!({ "hash": full_diff_sha256, "note": note }),
+            )
+        })
+    }
+
+    /// Loads the persisted `(full_diff_sha256, local_note)` for a blocked partial review, if any.
+    pub fn load_partial_review_block(&self, workflow_id: &str) -> Result<Option<(String, String)>> {
+        self.read(|c| {
+            Ok(
+                inputs::kept(c, PARTIAL_REVIEW_SCOPE, workflow_id)?.and_then(|v| {
+                    let hash = v
+                        .get("hash")
+                        .and_then(serde_json::Value::as_str)?
+                        .to_owned();
+                    let note = v
+                        .get("note")
+                        .and_then(serde_json::Value::as_str)?
+                        .to_owned();
+                    Some((hash, note))
+                }),
+            )
+        })
+    }
+
+    /// Clears any persisted partial-review block once the diff changes or a review completes.
+    pub fn clear_partial_review_block(&self, workflow_id: &str) -> Result<()> {
+        self.tx(|tx| inputs::forget(tx, PARTIAL_REVIEW_SCOPE, workflow_id))
+    }
+
     pub fn cloud_turn_inputs(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<String> {
+        self.cloud_turn_inputs_with_diff_limit(wf, step, MAX_REVIEW_DIFF)
+    }
+
+    /// Builds the local context section for `step` with an explicit byte limit for `step.diff`
+    /// (allowing argv-based harnesses to enforce platform-safe command-line limits while stdin /
+    /// protocol harnesses use [`MAX_REVIEW_DIFF`]).
+    pub fn cloud_turn_inputs_with_diff_limit(
+        &self,
+        wf: &WorkflowRow,
+        step: &CloudStep<'_>,
+        max_diff_bytes: usize,
+    ) -> Result<String> {
         let explicit_reads = !step.reads_stages.is_empty();
         let turn_id = format!(
             "{}:{}:{}:{}",
@@ -904,17 +966,17 @@ impl Workflows {
             }
             if let Some(diff) = step.diff.filter(|d| !d.trim().is_empty()) {
                 available.insert(InputKind::Diff);
-                set.add(
-                    InputKind::Diff,
-                    &format!(
-                        "diff:{}",
-                        &crate::requirements::stages::sha256_hex(diff.as_bytes())[..16]
-                    ),
-                );
+                let bounded = inputs::format_bounded_diff(diff, max_diff_bytes);
+                let id = if bounded.partial {
+                    format!("diff:{}:partial", bounded.shown_sha256_prefix())
+                } else {
+                    format!("diff:{}", bounded.shown_sha256_prefix())
+                };
+                set.add(InputKind::Diff, &id);
                 section(
                     &mut out,
                     "Local diff to review (given as data):",
-                    &inputs::fenced("tamma-diff", diff, MAX_LIVE),
+                    &inputs::fenced_verbatim("tamma-diff", &bounded.shown),
                 );
             }
             if let Some(checks) = step.checks.filter(|c| !c.trim().is_empty()) {
@@ -923,7 +985,12 @@ impl Workflows {
                 section(
                     &mut out,
                     "Local verification output (Tamma ran the checks itself):",
-                    &inputs::fenced("tamma-check-output", checks, MAX_LIVE),
+                    &inputs::fenced_tail_with_notice(
+                        "tamma-check-output",
+                        checks,
+                        MAX_LIVE,
+                        "CHECK OUTPUT",
+                    ),
                 );
             }
         } else {
@@ -987,17 +1054,17 @@ impl Workflows {
             if let Some(diff) = step.diff.filter(|d| !d.trim().is_empty()) {
                 available.insert(InputKind::Diff);
                 if wants(InputKind::Diff) {
-                    set.add(
-                        InputKind::Diff,
-                        &format!(
-                            "diff:{}",
-                            &crate::requirements::stages::sha256_hex(diff.as_bytes())[..16]
-                        ),
-                    );
+                    let bounded = inputs::format_bounded_diff(diff, max_diff_bytes);
+                    let id = if bounded.partial {
+                        format!("diff:{}:partial", bounded.shown_sha256_prefix())
+                    } else {
+                        format!("diff:{}", bounded.shown_sha256_prefix())
+                    };
+                    set.add(InputKind::Diff, &id);
                     section(
                         &mut out,
                         "Local diff to review (given as data):",
-                        &inputs::fenced("tamma-diff", diff, MAX_LIVE),
+                        &inputs::fenced_verbatim("tamma-diff", &bounded.shown),
                     );
                 }
             }
@@ -1008,7 +1075,12 @@ impl Workflows {
                     section(
                         &mut out,
                         "Local verification output (Tamma ran the checks itself):",
-                        &inputs::fenced("tamma-check-output", checks, MAX_LIVE),
+                        &inputs::fenced_tail_with_notice(
+                            "tamma-check-output",
+                            checks,
+                            MAX_LIVE,
+                            "CHECK OUTPUT",
+                        ),
                     );
                 }
             }

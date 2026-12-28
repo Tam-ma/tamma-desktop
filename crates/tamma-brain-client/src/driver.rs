@@ -481,6 +481,12 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         None
     }
 
+    /// True when this wait must be answered by a person only (never by the Orchestrator or an
+    /// automation level), even if the server did not mark it person-only.
+    fn wait_requires_person(&self, _wait: &AwaitHumanDirective) -> bool {
+        false
+    }
+
     /// Local-only plan/proposal evidence to display in the approval card for `wait` and bind its
     /// approval to via SHA-256. Never sent to the Brain server.
     fn wait_plan_evidence(
@@ -1179,6 +1185,16 @@ impl PendingHuman {
             plan_invalid: false,
             has_structured_bind,
         }
+    }
+
+    /// Marks this wait as person-only: clears every option's `orchestrator` flag and sets
+    /// `requires_user_answer = true` so `takes_auto` returns `false` at every automation level.
+    pub fn with_person_only(mut self) -> Self {
+        self.requires_user_answer = true;
+        for opt in &mut self.options {
+            opt.orchestrator = false;
+        }
+        self
     }
 
     /// True when an automatic answer (`answered_by: auto`) may pick `choice`: one of the
@@ -3106,9 +3122,13 @@ impl RemoteRunDriver {
             (None, None) => None,
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
-        let pending = PendingHuman::from_directive(run_id, wait)
+        let requires_person = self.exec.wait_requires_person(&wait);
+        let mut pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
+        if requires_person {
+            pending = pending.with_person_only();
+        }
         let wait_id = pending.wait_id.clone();
         let wait_kind = pending.kind;
         let bind_unapprovable = pending.is_structured_bind_unapprovable();

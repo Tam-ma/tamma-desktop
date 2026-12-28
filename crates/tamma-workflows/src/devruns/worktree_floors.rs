@@ -418,19 +418,25 @@ pub fn has_ui_changes(changed_files: &[String]) -> bool {
     })
 }
 
-/// Returns `(changed_files, unified_diff)` against `base_ref` so review steps always receive
-/// both the list of changed files and the diff.
+/// Returns `Some((changed_files, unified_diff))` against `base_ref` so review steps always
+/// receive both the list of changed files (committed since `base_ref` plus uncommitted dirty
+/// files) and the diff. Returns `None` when the repository or diff cannot be read — never
+/// turning an unreadable change into an empty diff.
 pub fn review_diff_context(
     git: &tamma_git::Git,
     root: &Path,
     base_ref: &str,
-) -> (Vec<String>, String) {
-    let changed: Vec<String> = trusted::dirty_files(git, root)
-        .into_iter()
-        .map(|(p, _)| p)
-        .collect();
-    let diff = trusted::diff_against(git, root, base_ref).unwrap_or_default();
-    (changed, diff)
+) -> Option<(Vec<String>, String)> {
+    let dirty = trusted::try_dirty_files(git, root)?;
+    let committed = trusted::changed_paths_since(git, root, base_ref)?;
+    let diff = trusted::diff_against(git, root, base_ref)?;
+    let mut changed: Vec<String> = committed;
+    for (p, _) in dirty {
+        if !changed.iter().any(|existing| existing == &p) {
+            changed.push(p);
+        }
+    }
+    Some((changed, diff))
 }
 
 #[cfg(test)]
@@ -631,5 +637,42 @@ mod tests {
             bad_new_test,
             FloorOutcome::NewTestsPassOnBase { .. }
         ));
+    }
+
+    #[test]
+    fn review_diff_context_returns_none_on_refused_or_unreadable_repo_and_some_on_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(dir.path()).args(["init", "-q"]).run().unwrap();
+        git.cmd(dir.path())
+            .args(["config", "user.email", "t@e.com"])
+            .run()
+            .unwrap();
+        git.cmd(dir.path())
+            .args(["config", "user.name", "T"])
+            .run()
+            .unwrap();
+        std::fs::write(dir.path().join("README.md"), "hi\n").unwrap();
+        git.cmd(dir.path()).args(["add", "."]).run().unwrap();
+        git.cmd(dir.path())
+            .args(["commit", "-q", "-m", "init"])
+            .run()
+            .unwrap();
+
+        // Truly empty diff returns Some((vec![], ""))
+        let (changed, diff) = review_diff_context(&git, dir.path(), "HEAD").unwrap();
+        assert!(changed.is_empty());
+        assert!(diff.is_empty());
+
+        // Partial clone (`promisor = true`) is refused by GuardedRead::new -> must return None,
+        // never an empty diff.
+        git.cmd(dir.path())
+            .args(["config", "remote.origin.promisor", "true"])
+            .run()
+            .unwrap();
+        assert!(
+            review_diff_context(&git, dir.path(), "HEAD").is_none(),
+            "unreadable/refused checkout must return None instead of empty diff"
+        );
     }
 }

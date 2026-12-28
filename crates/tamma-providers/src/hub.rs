@@ -10405,6 +10405,26 @@ impl ProviderHub {
         })
     }
 
+    /// True if any currently admissible (enabled, non-removed) account delivers prompts via
+    /// command-line arguments (`argv`) rather than stdin/JSON-RPC/HTTP (`opencode` without
+    /// `serve_bridge`, `cursor`, or `gemini`). Used to keep review diff prompts within
+    /// platform `argv` limits (Windows 32 KB, Linux 128 KB per argument).
+    pub fn has_argv_prompt_account(&self) -> bool {
+        let inner = self.lock();
+        inner.state.registry.list(false).into_iter().any(|inst| {
+            if !inst.admissible() {
+                return false;
+            }
+            match inst.driver {
+                crate::ids::DriverKind::Cursor | crate::ids::DriverKind::Gemini => true,
+                crate::ids::DriverKind::OpenCode => {
+                    inst.config.get("transport").and_then(Value::as_str) != Some("serve_bridge")
+                }
+                _ => false,
+            }
+        })
+    }
+
     fn restriction_gate(
         &self,
         spec: &TurnSpec,

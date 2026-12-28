@@ -1224,3 +1224,199 @@ async fn working_tree_review_diff_fails_closed_on_damaged_nested_git_and_corrupt
         );
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_review_blocks_yes_allows_no_skips_unchanged_retry_and_refuses_auto_answer() {
+    use tamma_brain_client::driver::PendingHuman;
+    use tamma_brain_client::protocol::{AwaitHumanDirective, HumanWaitKind, WaitOption};
+
+    let run = Run::new().await;
+    // Write a >256 KB uncommitted diff across two files so `format_bounded_diff` cuts it.
+    std::fs::write(
+        run.wt.join("big_first.txt"),
+        format!("{}\n", "a".repeat(200 * 1024)),
+    )
+    .unwrap();
+    std::fs::write(
+        run.wt.join("big_second.txt"),
+        format!("{}\n", "b".repeat(120 * 1024)),
+    )
+    .unwrap();
+
+    let turns_started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let exec = DaemonExecutor::new(
+        Some(run.w.hub.clone()),
+        Some(run.repo.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let _ = exec.worktree.set(run.wt.clone());
+    // Default hub only has stdin/scripted accounts -> full 256 KB review diff limit.
+    assert_eq!(
+        exec.review_diff_limit(),
+        tamma_workflows::cloud_inputs::MAX_REVIEW_DIFF
+    );
+
+    let review_dir = |seq: u32| {
+        let mut d = lone_step("review");
+        d.step_seq = seq;
+        d.role = Role::Reviewer;
+        d.exact_calls = vec![ExactCall::ProviderTurn {
+            role: Role::Reviewer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: Some(2),
+            skill: None,
+            timeout_ms: None,
+        }];
+        d
+    };
+
+    // 1. A NO on a partial review still counts as a normal NO (`NeedsRevision`, `Some(false)`).
+    let cnt = turns_started.clone();
+    run.w.account.next_turn_from(move |_| {
+        cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::triage_run::reply(
+            json!({"verdict": "request_changes", "issues": [{"id": "F1", "severity": "major", "description": "fix first file"}]}).to_string(),
+        )
+    });
+    let no_out = tokio::task::block_in_place(|| {
+        let d = review_dir(10);
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-partial-1",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        exec.execute(&ctx, &d.exact_calls[0])
+    });
+    assert_eq!(no_out.status, CallStatus::NeedsRevision);
+    assert_eq!(no_out.review_approved, Some(false));
+    assert_eq!(turns_started.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 2. A YES on a partial review NEVER passes: returns `Blocked`, `review_approved: None`,
+    // short code `review_partial` (no filenames in wire note!), local `wait_note` names unseen
+    // files, and `wait_requires_person` blocks auto-answer at every level.
+    let cnt = turns_started.clone();
+    run.w.account.next_turn_from(move |_| {
+        cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::triage_run::reply(json!({"verdict": "approve", "issues": []}).to_string())
+    });
+    let yes_out = tokio::task::block_in_place(|| {
+        let d = review_dir(11);
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-partial-1",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        exec.execute(&ctx, &d.exact_calls[0])
+    });
+    assert_eq!(yes_out.status, CallStatus::Blocked);
+    assert_eq!(yes_out.review_approved, None);
+    assert_eq!(yes_out.note.as_deref(), Some("review_partial"));
+    assert_eq!(turns_started.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let blocked_wait = AwaitHumanDirective {
+        wait_id: "w-partial".into(),
+        step_seq: 11,
+        stage_id: "review".into(),
+        kind: HumanWaitKind::Escalation,
+        reason_code: Some("blocked".into()),
+        question: "Step blocked".into(),
+        options: vec![
+            WaitOption {
+                id: "retry".into(),
+                label: "Retry".into(),
+                orchestrator: true,
+                action_key: None,
+            },
+            WaitOption {
+                id: "abort".into(),
+                label: "Abort".into(),
+                orchestrator: false,
+                action_key: None,
+            },
+        ],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: 0,
+        questions: Vec::new(),
+        binds: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        answer_stays_local: Some(false),
+    };
+    let local_note = exec.wait_note(&blocked_wait).expect("local wait_note");
+    assert!(local_note.contains("The reviewer saw only part of this change."));
+    assert!(local_note.contains("big_second.txt"));
+    assert!(exec.wait_requires_person(&blocked_wait));
+    let pending = PendingHuman::from_directive("run-partial-1", blocked_wait).with_person_only();
+    assert!(!pending.takes_auto("retry"));
+    assert!(!pending.takes_auto("abort"));
+
+    // Also verify full-server `step_failed` at `push` surfaces `done_checks` local note.
+    exec.delivery.lock().unwrap().done_checks = Some(Zeroizing::new(
+        "Missing item X. Your work is safe on branch `feat/x`. Answering here only repeats the check."
+            .into(),
+    ));
+    let push_failed_wait = AwaitHumanDirective {
+        wait_id: "w-push-failed".into(),
+        step_seq: 13,
+        stage_id: "push".into(),
+        kind: HumanWaitKind::Escalation,
+        reason_code: Some("step_failed".into()),
+        question: "The push stage is still not done".into(),
+        options: Vec::new(),
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: 0,
+        questions: Vec::new(),
+        binds: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        answer_stays_local: None,
+    };
+    let push_note = exec
+        .wait_note(&push_failed_wait)
+        .expect("push step_failed must show done_checks local note");
+    assert!(push_note.contains("Missing item X"));
+    assert!(push_note.contains("feat/x"));
+
+    // 3. Retry with the same unchanged diff (even on a fresh executor simulating restart)
+    // must NOT start another AI turn.
+    let exec_restarted = DaemonExecutor::new(
+        Some(run.w.hub.clone()),
+        Some(run.repo.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let _ = exec_restarted.worktree.set(run.wt.clone());
+    let retry_out = tokio::task::block_in_place(|| {
+        let d = review_dir(12);
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-partial-1",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        exec_restarted.execute(&ctx, &d.exact_calls[0])
+    });
+    assert_eq!(retry_out.status, CallStatus::Blocked);
+    assert_eq!(retry_out.review_approved, None);
+    assert_eq!(retry_out.note.as_deref(), Some("review_partial"));
+    assert_eq!(
+        turns_started.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "retrying an unchanged partial diff must not start another AI turn"
+    );
+}

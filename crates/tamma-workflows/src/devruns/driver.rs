@@ -4924,24 +4924,51 @@ impl Workflows {
         }
 
         // Review steps always receive the list of changed files and the diff against base.
+        // An unreadable checkout/diff fails closed without asking any reviewer; a truly empty
+        // diff is stated explicitly; a cut diff uses the shared partial-diff helper so a yes
+        // on a partial view never counts as approved.
+        let mut partial_review_bounded: Option<crate::inputs::BoundedDiff> = None;
         if meta.is_review {
-            if let Some(g) = git.as_ref() {
-                let (changed, diff) =
-                    super::worktree_floors::review_diff_context(g, &root, &base_ref);
-                // File names and the diff are the project's text: given as data.
-                if !changed.is_empty() {
-                    prompt.push_str("\n\nChanged files (given as data):\n");
-                    prompt.push_str(&crate::inputs::fenced(
-                        "tamma-changed-files",
-                        &changed.join("\n"),
-                        MAX_DIFF,
-                    ));
+            let diff_ctx = git
+                .as_ref()
+                .and_then(|g| super::worktree_floors::review_diff_context(g, &root, &base_ref));
+            let Some((changed, diff)) = diff_ctx else {
+                let mut receipt = StepReceipt::with_status(Status::Failed);
+                receipt.notes = Some("review_diff_unreadable".into());
+                receipt.review_approved = None;
+                let now_ms = self.now_ms();
+                facts.notes =
+                    Some("The change could not be read for review. No reviewer was asked.".into());
+                self.tx(|tx| {
+                    let mut r = store::load(tx, &row.run_id)?;
+                    r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+                    r.updated_at_ms = now_ms;
+                    store::save(tx, &r)?;
+                    store::save_facts(tx, &row.run_id, &facts)
+                })?;
+                return Ok(Some(receipt));
+            };
+            // File names and the diff are the project's text: given as data.
+            if !changed.is_empty() {
+                prompt.push_str("\n\nChanged files (given as data):\n");
+                prompt.push_str(&crate::inputs::fenced(
+                    "tamma-changed-files",
+                    &changed.join("\n"),
+                    MAX_DIFF,
+                ));
+            }
+            if !diff.trim().is_empty() {
+                let bounded = crate::inputs::format_bounded_diff(&diff, MAX_DIFF);
+                prompt.push_str("\n\nDiff against base (given as data):\n");
+                prompt.push_str(&crate::inputs::fenced_verbatim(
+                    "tamma-diff",
+                    &bounded.shown,
+                ));
+                if bounded.partial {
+                    partial_review_bounded = Some(bounded);
                 }
-                if !diff.trim().is_empty() {
-                    prompt.push_str("\n\nDiff against base (given as data):\n");
-                    let diff = head(&diff, MAX_DIFF);
-                    prompt.push_str(&crate::inputs::fenced("tamma-diff", &diff, diff.len()));
-                }
+            } else if changed.is_empty() {
+                prompt.push_str("\n\nThere are no changes against base.");
             }
             prompt.push_str(
                 "\n\nReturn a JSON object with:\n\
@@ -5253,7 +5280,17 @@ impl Workflows {
                             receipt.review_approved = approved;
                             receipt.review_issues = issues;
                             if approved == Some(true) && !has_blocking {
-                                receipt.status = Status::Succeeded;
+                                if let Some(bd) = partial_review_bounded.as_ref() {
+                                    receipt.status = Status::Blocked;
+                                    receipt.review_approved = None;
+                                    receipt.notes = Some("review_partial".into());
+                                    facts.notes = Some(clip(
+                                        &crate::inputs::format_partial_review_notice(bd, None),
+                                        coding::MAX_NOTES_CHARS,
+                                    ));
+                                } else {
+                                    receipt.status = Status::Succeeded;
+                                }
                             } else {
                                 receipt.status = Status::NeedsRevision;
                             }
@@ -12927,6 +12964,18 @@ fn backup_before_overwrite(
             Ok(mut f) => {
                 use std::io::Write;
                 f.write_all(current)?;
+                let mut body = serde_json::Map::new();
+                body.insert("files".into(), json!([{"path": rel, "kind": "created"}]));
+                body.insert("count".into(), json!(1));
+                body.insert("more".into(), json!(0));
+                body.insert("truncated".into(), json!(false));
+                tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+                    event_type: tamma_core::act_events::FILES_CHANGED,
+                    action_id: "fs.write",
+                    key: format!("preserved_edit:{}:{rel}", backup_root.display()),
+                    body,
+                    fold: true,
+                });
                 return Ok(dst);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
