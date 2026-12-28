@@ -861,7 +861,10 @@ impl BrainStore {
         Ok(())
     }
 
-    /// Whether a person previously rejected or requested changes on `(run_id, stage_id, wait_kind)`.
+    /// Whether a person previously rejected or requested changes on this `run_id` for either the
+    /// same `stage_id` or the same `wait_kind`. Intentionally uses `OR` so a follow-up wait on the
+    /// same stage (with a different kind) or of the same kind (under another stage id) still goes
+    /// to the person.
     pub fn has_person_rejection(
         &self,
         run_id: &str,
@@ -872,7 +875,7 @@ impl BrainStore {
             .lock()?
             .query_row(
                 "SELECT 1 FROM brain_person_rejected_stages
-                 WHERE run_id = ?1 AND stage_id = ?2 AND wait_kind = ?3
+                 WHERE run_id = ?1 AND (stage_id = ?2 OR wait_kind = ?3)
                  LIMIT 1",
                 params![run_id, stage_id, wait_kind],
                 |r| r.get(0),

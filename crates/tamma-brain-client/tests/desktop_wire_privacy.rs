@@ -552,6 +552,10 @@ async fn recording_http_proxy_sees_zero_user_text_bytes_on_the_wire() {
         "proxy must have captured outgoing HTTP traffic"
     );
     let wire_text = String::from_utf8_lossy(&raw);
+    assert!(
+        !wire_text.contains("suggested_fix"),
+        "raw HTTP stream must never carry `suggested_fix`"
+    );
     for canary in [CANARY_TITLE, CANARY_SUMMARY, CANARY_LABEL, CANARY_ANSWER] {
         assert!(
             !wire_text.contains(canary),
@@ -807,7 +811,10 @@ fn exhaustive_outgoing_message_fields_and_hardened_gate() {
         .unwrap();
     assert_eq!(first, echoed, "echoed wire finding id must stay unchanged");
 
-    // 4. Persisted person-rejection guard matches on BOTH stage_id AND wait_kind.
+    // 4. Persisted person-rejection guard intentionally uses OR on (stage_id, wait_kind):
+    //    a rejection on `plan`/`plan_decision` routes both same-kind waits on another stage and
+    //    same-stage waits of another kind to the person, while a different stage AND different
+    //    kind stays free.
     store
         .record_person_rejection("run-imm", "plan", "plan_decision")
         .unwrap();
@@ -815,15 +822,21 @@ fn exhaustive_outgoing_message_fields_and_hardened_gate() {
         .has_person_rejection("run-imm", "plan", "plan_decision")
         .unwrap());
     assert!(
-        !store
+        store
             .has_person_rejection("run-imm", "review", "plan_decision")
             .unwrap(),
-        "rejection on stage `plan` must not lock unrelated stage `review`"
+        "rejection on `plan_decision` must route later `plan_decision` waits to the person"
+    );
+    assert!(
+        store
+            .has_person_rejection("run-imm", "plan", "escalation")
+            .unwrap(),
+        "rejection on stage `plan` must route later waits on `plan` to the person"
     );
     assert!(
         !store
-            .has_person_rejection("run-imm", "plan", "escalation")
+            .has_person_rejection("run-imm", "review", "escalation")
             .unwrap(),
-        "rejection on `plan_decision` must not lock unrelated wait kind `escalation`"
+        "different stage AND different wait kind stays free"
     );
 }
