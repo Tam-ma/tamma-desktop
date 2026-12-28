@@ -8654,6 +8654,15 @@ impl Premerge {
         if !open.is_empty() {
             record["ask_open_items"] = json!(open);
         }
+        if let Some(reason) = self
+            .checks
+            .iter()
+            .find(|c| c.id == DoneGate::AskCompleted.id() && !c.ok)
+            .and_then(|c| c.reason.as_deref())
+            .filter(|r| r.contains("The reviewer saw only part of this change."))
+        {
+            record["partial_review_notice"] = json!(reason);
+        }
         record
     }
 
@@ -14190,6 +14199,105 @@ mod tests {
         assert!(prompts[1].contains("FORMAT CORRECTION:"));
         assert!(prompts[1].contains("returned 1 inner list"));
         drop(prompts);
+
+        // Partial-diff pre-merge check: >256 KB diff must NOT pass on a `done: true` reply,
+        // must NOT set `reuse`, and must record `partial_review_notice` for `premerge_repair_note`.
+        {
+            let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+            let big_dir = tempfile::tempdir().unwrap();
+            let big_repo = big_dir.path().to_path_buf();
+            assert_eq!(
+                git.cmd(&big_repo).args(["init", "-q"]).run().unwrap().code,
+                Some(0)
+            );
+            git.cmd(&big_repo)
+                .args(["config", "user.email", "test@example.com"])
+                .run()
+                .unwrap();
+            git.cmd(&big_repo)
+                .args(["config", "user.name", "Test User"])
+                .run()
+                .unwrap();
+            std::fs::write(big_repo.join("base.txt"), "base\n").unwrap();
+            git.cmd(&big_repo).args(["add", "."]).run().unwrap();
+            git.cmd(&big_repo)
+                .args(["commit", "-q", "-m", "base"])
+                .run()
+                .unwrap();
+            let base_sha = git
+                .cmd(&big_repo)
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .unwrap()
+                .text()
+                .trim()
+                .to_owned();
+            // Commit > 256 KB across two files so `big_b.txt` is omitted.
+            let huge = "x".repeat(300 * 1024);
+            std::fs::write(big_repo.join("big_a.txt"), format!("{huge}\n")).unwrap();
+            std::fs::write(big_repo.join("big_b.txt"), "second file content\n").unwrap();
+            git.cmd(&big_repo).args(["add", "."]).run().unwrap();
+            git.cmd(&big_repo)
+                .args(["commit", "-q", "-m", "big change"])
+                .run()
+                .unwrap();
+            let big_sha = git
+                .cmd(&big_repo)
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .unwrap()
+                .text()
+                .trim()
+                .to_owned();
+
+            let big_inputs = AskInputs {
+                generation: 1,
+                repo: big_repo.clone(),
+                worktree_id: None,
+                parent: base_sha.clone(),
+                head: big_sha,
+                sources: vec!["Asked item ASK-1: Add big change".into()],
+                requirements: None,
+                ledger: None,
+                plan: json!([]),
+                replies: Value::Null,
+            };
+            let approve_chat = ScriptedAskChat {
+                replies: Mutex::new(std::collections::VecDeque::from([
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Big change done","done":true}]],"tasks":[]}"#.into(),
+                ])),
+                prompts: Mutex::new(Vec::new()),
+            };
+            let partial_read = big_inputs
+                .asked_before_merge(&r.wf, git, &approve_chat, make_req(), true)
+                .expect("partial pre-merge read");
+            assert!(
+                !partial_read.check.ok,
+                "a yes on a >256 KB pre-merge diff must NOT pass"
+            );
+            assert!(
+                partial_read.reuse.is_none(),
+                "a partial pre-merge read must NEVER be reusable after merge"
+            );
+            let notice = partial_read
+                .check
+                .reason
+                .as_deref()
+                .expect("partial_review_notice must be populated");
+            assert!(notice.contains("big_b.txt"), "{notice}");
+            let prompt_sent = &approve_chat.prompts.lock().unwrap()[0];
+            assert!(prompt_sent.contains("\"change_diff_partial\":true"));
+            assert!(prompt_sent.contains("big_b.txt"));
+            let premerge_val = json!({
+                "passed": false,
+                "failed_checks": [DoneGate::AskCompleted.id()],
+                "partial_review_notice": notice,
+            });
+            let repair = crate::done_gates::premerge_repair_note(&premerge_val, &json!({}))
+                .expect("premerge_repair_note");
+            assert!(repair.contains("big_b.txt"), "{repair}");
+            assert!(!repair.contains("Complete the missing parts"), "{repair}");
+        }
 
         // If the retry ALSO mismatches, still fail closed (never pass unverified).
         let still_bad = ScriptedAskChat {

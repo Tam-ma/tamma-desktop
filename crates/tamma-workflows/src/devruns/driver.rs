@@ -4927,7 +4927,7 @@ impl Workflows {
         // An unreadable checkout/diff fails closed without asking any reviewer; a truly empty
         // diff is stated explicitly; a cut diff uses the shared partial-diff helper so a yes
         // on a partial view never counts as approved.
-        let mut partial_review_bounded: Option<crate::inputs::BoundedDiff> = None;
+        let mut partial_review_bounded: Option<(crate::inputs::BoundedDiff, String)> = None;
         if meta.is_review {
             let diff_ctx = git
                 .as_ref()
@@ -4954,20 +4954,46 @@ impl Workflows {
                 prompt.push_str(&crate::inputs::fenced(
                     "tamma-changed-files",
                     &changed.join("\n"),
-                    MAX_DIFF,
+                    crate::inputs::MAX_REVIEW_DIFF,
                 ));
             }
             if !diff.trim().is_empty() {
-                let bounded = crate::inputs::format_bounded_diff(&diff, MAX_DIFF);
+                let bounded =
+                    crate::inputs::format_bounded_diff(&diff, crate::inputs::MAX_REVIEW_DIFF);
+                let full_hash = crate::requirements::stages::sha256_hex(diff.as_bytes());
+                if bounded.partial {
+                    if self
+                        .load_partial_review_block(&row.run_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| b.hash == full_hash)
+                    {
+                        let notice = crate::inputs::format_partial_review_notice(&bounded, None);
+                        let mut receipt = StepReceipt::with_status(Status::Blocked);
+                        receipt.notes = Some("review_partial".into());
+                        receipt.review_approved = None;
+                        let now_ms = self.now_ms();
+                        facts.notes = Some(clip(&notice, coding::MAX_NOTES_CHARS));
+                        self.tx(|tx| {
+                            let mut r = store::load(tx, &row.run_id)?;
+                            r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+                            r.updated_at_ms = now_ms;
+                            store::save(tx, &r)?;
+                            store::save_facts(tx, &row.run_id, &facts)
+                        })?;
+                        return Ok(Some(receipt));
+                    }
+                    partial_review_bounded = Some((bounded.clone(), full_hash));
+                } else {
+                    let _ = self.clear_partial_review_block(&row.run_id);
+                }
                 prompt.push_str("\n\nDiff against base (given as data):\n");
                 prompt.push_str(&crate::inputs::fenced_verbatim(
                     "tamma-diff",
                     &bounded.shown,
                 ));
-                if bounded.partial {
-                    partial_review_bounded = Some(bounded);
-                }
             } else if changed.is_empty() {
+                let _ = self.clear_partial_review_block(&row.run_id);
                 prompt.push_str("\n\nThere are no changes against base.");
             }
             prompt.push_str(
@@ -5280,18 +5306,41 @@ impl Workflows {
                             receipt.review_approved = approved;
                             receipt.review_issues = issues;
                             if approved == Some(true) && !has_blocking {
-                                if let Some(bd) = partial_review_bounded.as_ref() {
+                                if let Some((bd, full_hash)) = partial_review_bounded.as_ref() {
+                                    let notice =
+                                        crate::inputs::format_partial_review_notice(bd, None);
+                                    let _ = self.record_partial_review_block(
+                                        &row.run_id,
+                                        &crate::cloud_inputs::PartialReviewBlock {
+                                            hash: full_hash.clone(),
+                                            note: notice.clone(),
+                                            run_id: row.run_id.clone(),
+                                            stage_id: stage.clone(),
+                                            step_seq: row.step_seq,
+                                        },
+                                    );
+                                    if let Some(work_id) = row.work_workflow_id.as_deref() {
+                                        let _ = self.record_partial_review_block(
+                                            work_id,
+                                            &crate::cloud_inputs::PartialReviewBlock {
+                                                hash: full_hash.clone(),
+                                                note: notice.clone(),
+                                                run_id: row.run_id.clone(),
+                                                stage_id: "implement".into(),
+                                                step_seq: 0,
+                                            },
+                                        );
+                                    }
                                     receipt.status = Status::Blocked;
                                     receipt.review_approved = None;
                                     receipt.notes = Some("review_partial".into());
-                                    facts.notes = Some(clip(
-                                        &crate::inputs::format_partial_review_notice(bd, None),
-                                        coding::MAX_NOTES_CHARS,
-                                    ));
+                                    facts.notes = Some(clip(&notice, coding::MAX_NOTES_CHARS));
                                 } else {
+                                    let _ = self.clear_partial_review_block(&row.run_id);
                                     receipt.status = Status::Succeeded;
                                 }
                             } else {
+                                let _ = self.clear_partial_review_block(&row.run_id);
                                 receipt.status = Status::NeedsRevision;
                             }
                         } else {

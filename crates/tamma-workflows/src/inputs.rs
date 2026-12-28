@@ -1017,9 +1017,11 @@ pub struct BoundedDiff {
 }
 
 impl BoundedDiff {
-    /// First 16 lowercase hex characters of the SHA-256 of the exact text shown to the model.
+    /// First 16 lowercase hex characters of the SHA-256 of the exact escaped text presented
+    /// inside `<tamma-diff>...</tamma-diff>`.
     pub fn shown_sha256_prefix(&self) -> String {
-        crate::requirements::stages::sha256_hex(self.shown.as_bytes())[..16].to_owned()
+        let presented = escape_closing_tags(&self.shown);
+        crate::requirements::stages::sha256_hex(presented.as_bytes())[..16].to_owned()
     }
 
     /// Files that were either partially cut or completely omitted.
@@ -1132,7 +1134,11 @@ pub fn format_partial_review_notice(bounded: &BoundedDiff, branch: Option<&str>)
         msg.pop();
     }
     if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
-        msg.push_str(&format!("\nStopping keeps your work on branch `{b}`."));
+        msg.push_str(&format!(
+            "\nStopping keeps your work on branch `{b}` (and in the run's folder)."
+        ));
+    } else {
+        msg.push_str("\nStopping keeps your work in the run's folder.");
     }
     msg
 }

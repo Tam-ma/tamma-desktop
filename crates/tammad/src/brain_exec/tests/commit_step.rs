@@ -1114,7 +1114,7 @@ async fn working_tree_review_diff_captures_uncommitted_changes_when_no_commit_re
             directive: &directive,
             cancel: &cancel,
         };
-        String::from_utf8(exec.working_tree_review_diff(&ctx).unwrap()).unwrap()
+        String::from_utf8(exec.working_tree_review_diff(&ctx).unwrap().0).unwrap()
     });
     assert!(
         diff.contains("updated-by-child"),
@@ -1218,7 +1218,7 @@ async fn working_tree_review_diff_fails_closed_on_damaged_nested_git_and_corrupt
         );
         let _ = exec_unborn.worktree.set(unborn_dir.path().to_path_buf());
         assert_eq!(
-            exec_unborn.working_tree_review_diff(&ctx).unwrap(),
+            exec_unborn.working_tree_review_diff(&ctx).unwrap().0,
             Vec::<u8>::new(),
             "genuine unborn branch must return empty diff cleanly"
         );
@@ -1356,9 +1356,87 @@ async fn partial_review_blocks_yes_allows_no_skips_unchanged_retry_and_refuses_a
     assert!(local_note.contains("The reviewer saw only part of this change."));
     assert!(local_note.contains("big_second.txt"));
     assert!(exec.wait_requires_person(&blocked_wait));
-    let pending = PendingHuman::from_directive("run-partial-1", blocked_wait).with_person_only();
+    let pending =
+        PendingHuman::from_directive("run-partial-1", blocked_wait.clone()).with_person_only();
     assert!(!pending.takes_auto("retry"));
     assert!(!pending.takes_auto("abort"));
+
+    // An unrelated `blocked` wait on another stage (e.g. `sync`) must NOT inherit the
+    // partial-review note or become person-only!
+    let mut unrelated_sync = blocked_wait;
+    unrelated_sync.stage_id = "sync".into();
+    unrelated_sync.step_seq = 99;
+    assert_eq!(
+        exec.wait_note(&unrelated_sync),
+        None,
+        "unrelated blocked wait on sync must not show partial-review note"
+    );
+    assert!(
+        !exec.wait_requires_person(&unrelated_sync),
+        "unrelated blocked wait on sync must not be locked person-only by partial review"
+    );
+
+    // A child-workflow partial review records its block under `stage_id = "implement"`;
+    // the parent issue cycle's `child_escalated` wait at `implement` must show the local note
+    // and lock person-only, while `child_escalated` on another stage must not.
+    {
+        let child_block = tamma_workflows::cloud_inputs::PartialReviewBlock {
+            hash: "child-hash".into(),
+            note: "The reviewer saw only part of this change. Unseen: sub.rs".into(),
+            run_id: run.row.workflow_id.clone(),
+            stage_id: "implement".into(),
+            step_seq: 0,
+        };
+        run.w
+            .wf
+            .record_partial_review_block(&run.row.workflow_id, &child_block)
+            .unwrap();
+        let child_exec = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let child_esc = AwaitHumanDirective {
+            wait_id: "w-child-esc".into(),
+            step_seq: 5,
+            stage_id: "implement".into(),
+            kind: HumanWaitKind::Escalation,
+            reason_code: Some("child_escalated".into()),
+            question: "Subtask escalated".into(),
+            options: Vec::new(),
+            action_key: None,
+            assumed: None,
+            assumption_reason: None,
+            expires_at_ms: 0,
+            questions: Vec::new(),
+            binds: None,
+            question_fill: None,
+            questions_from: None,
+            reads_stages: Vec::new(),
+            answer_stays_local: None,
+        };
+        let child_note = child_exec
+            .wait_note(&child_esc)
+            .expect("child_escalated at implement must surface partial-review note");
+        assert!(child_note.contains("sub.rs"), "{child_note}");
+        assert!(child_exec.wait_requires_person(&child_esc));
+
+        let mut other_child_esc = child_esc;
+        other_child_esc.stage_id = "plan".into();
+        assert_eq!(child_exec.wait_note(&other_child_esc), None);
+        assert!(!child_exec.wait_requires_person(&other_child_esc));
+
+        // Restore the original partial-review block for step 3 below.
+        let _ = run.w.wf.clear_partial_review_block(&run.row.workflow_id);
+        if let Some(orig) = exec.delivery.lock().unwrap().partial_review_block.clone() {
+            let _ = run
+                .w
+                .wf
+                .record_partial_review_block(&run.row.workflow_id, &orig);
+        }
+    }
 
     // Also verify full-server `step_failed` at `push` surfaces `done_checks` local note.
     exec.delivery.lock().unwrap().done_checks = Some(Zeroizing::new(

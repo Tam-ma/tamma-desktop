@@ -35,10 +35,23 @@ const MAX_LIVE: usize = 48 * 1024;
 pub use crate::inputs::{
     format_bounded_diff, format_partial_review_notice, BoundedDiff, MAX_REVIEW_DIFF,
 };
-/// Local-only scope for persisted partial-review block state (`{ hash, note }`), keyed by
-/// workflow id so retry-without-change and `wait_note` survive restarts without leaving this
-/// computer.
+/// Local-only scope for persisted partial-review block state, keyed by workflow or run id so
+/// retry-without-change and `wait_note` survive restarts without leaving this computer.
 const PARTIAL_REVIEW_SCOPE: &str = "partial_review";
+
+/// Persisted local-only state for a blocked partial review, scoped to the exact wait so
+/// unrelated `blocked` waits at other stages never display a stale partial-review notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialReviewBlock {
+    pub hash: String,
+    pub note: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub stage_id: String,
+    #[serde(default)]
+    pub step_seq: u32,
+}
 /// Cap on evicted run/stage tombstones kept per workflow row.
 const MAX_EVICTED_RUNS: usize = 64;
 const MAX_EVICTED_STAGES_PER_RUN: usize = 64;
@@ -771,41 +784,26 @@ impl Workflows {
     /// request, the person's answers and the approved requirements, then what the step's role
     /// needs from earlier steps, the change and Tamma's own checks. Fails closed when a needed
     /// input the run has would be left out; records the step's input set.
-    /// Persists the full diff SHA-256 and local human notice for a blocked partial review so
-    /// a retry with the same unchanged diff does not start another AI turn and `wait_note`
-    /// survives restarts. Never leaves this computer.
+    /// Persists the full diff SHA-256, local human notice, and exact wait scope for a blocked
+    /// partial review so retrying an unchanged diff starts no new AI turn and `wait_note`
+    /// survives restarts while matching only that wait. Never leaves this computer.
     pub fn record_partial_review_block(
         &self,
         workflow_id: &str,
-        full_diff_sha256: &str,
-        note: &str,
+        block: &PartialReviewBlock,
     ) -> Result<()> {
-        self.tx(|tx| {
-            inputs::keep(
-                tx,
-                PARTIAL_REVIEW_SCOPE,
-                workflow_id,
-                &serde_json::json!({ "hash": full_diff_sha256, "note": note }),
-            )
-        })
+        let val = serde_json::to_value(block)?;
+        self.tx(|tx| inputs::keep(tx, PARTIAL_REVIEW_SCOPE, workflow_id, &val))
     }
 
-    /// Loads the persisted `(full_diff_sha256, local_note)` for a blocked partial review, if any.
-    pub fn load_partial_review_block(&self, workflow_id: &str) -> Result<Option<(String, String)>> {
+    /// Loads the persisted [`PartialReviewBlock`] for `workflow_id`, if any.
+    pub fn load_partial_review_block(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<PartialReviewBlock>> {
         self.read(|c| {
-            Ok(
-                inputs::kept(c, PARTIAL_REVIEW_SCOPE, workflow_id)?.and_then(|v| {
-                    let hash = v
-                        .get("hash")
-                        .and_then(serde_json::Value::as_str)?
-                        .to_owned();
-                    let note = v
-                        .get("note")
-                        .and_then(serde_json::Value::as_str)?
-                        .to_owned();
-                    Some((hash, note))
-                }),
-            )
+            Ok(inputs::kept(c, PARTIAL_REVIEW_SCOPE, workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok()))
         })
     }
 
@@ -814,6 +812,7 @@ impl Workflows {
         self.tx(|tx| inputs::forget(tx, PARTIAL_REVIEW_SCOPE, workflow_id))
     }
 
+    /// Builds the local context section for `step` using [`MAX_REVIEW_DIFF`] as the diff cap.
     pub fn cloud_turn_inputs(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<String> {
         self.cloud_turn_inputs_with_diff_limit(wf, step, MAX_REVIEW_DIFF)
     }

@@ -1394,6 +1394,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
     match value {
         "cancelled"
         | "review.missing_verdict"
+        | "review_partial"
         | "governance.denied"
         | "inputs.missing"
         | "inputs.stage_missing"
@@ -4066,5 +4067,18 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy_wait.binds, None);
+
+        // `review_partial` is an allowlisted receipt reason so the server receives it verbatim
+        // instead of rewriting it to `step.failed`.
+        assert_eq!(receipt_reason("review_partial"), Some("review_partial"));
+        let partial_receipt = crate::driver::build_receipt(vec![crate::driver::CallOutcome {
+            status: crate::driver::CallStatus::Blocked,
+            review_approved: None,
+            note: Some("review_partial".into()),
+            ..Default::default()
+        }]);
+        let partial_wire = serde_json::to_value(&partial_receipt).unwrap();
+        assert_eq!(partial_wire["status"], "blocked");
+        assert_eq!(partial_wire["notes"], "review_partial");
     }
 }

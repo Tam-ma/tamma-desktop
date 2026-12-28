@@ -934,6 +934,64 @@ const CHANGES_SCOPE: &str = "requirements.changes";
 /// How many times a run's approval was answered with its late messages (see
 /// [`MAX_LATE_CHANGES`]).
 const LATE_SCOPE: &str = "requirements.late";
+/// An automatic answer staged while `phase == RESPOND` awaits server acceptance. Promoted into
+/// `data.answers`, `data.assumed`, and `CHANGES_SCOPE` only when the server accepts the
+/// response; discarded if the server hands the wait to the person or refuses `answered_by: auto`.
+const PENDING_AUTO_ANSWER_SCOPE: &str = "requirements.pending_auto_answer";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingAutoAnswer {
+    wait_id: String,
+    #[serde(default)]
+    answer_round: Option<AnswerRound>,
+    #[serde(default)]
+    assumed: Vec<super::assumed::Assumed>,
+    #[serde(default)]
+    change_text: Option<String>,
+    #[serde(default)]
+    change_author: Option<String>,
+    #[serde(default)]
+    person_words: Option<String>,
+}
+
+fn apply_pending_auto_answer(
+    conn: &Connection,
+    run_id: &str,
+    data: &mut store::LocalData,
+) -> Result<()> {
+    let raw = crate::inputs::kept(conn, PENDING_AUTO_ANSWER_SCOPE, run_id)?;
+    crate::inputs::forget(conn, PENDING_AUTO_ANSWER_SCOPE, run_id)?;
+    let Some(v) = raw else {
+        return Ok(());
+    };
+    let pending: PendingAutoAnswer = serde_json::from_value(v).map_err(|_| {
+        WorkflowError::internal("The staged automatic requirements answer could not be read.")
+    })?;
+    if let Some(round) = pending.answer_round {
+        data.answers.push(round);
+    }
+    data.assumed.extend(pending.assumed);
+    if let Some(text) = pending.change_text {
+        let mut all = changes(conn, run_id)?;
+        if let Some(words) = pending.person_words {
+            all.push(KeptChange::Authored {
+                text: words,
+                by: Some(crate::orc::asks::PERSON.to_owned()),
+            });
+        }
+        let author = pending
+            .change_author
+            .unwrap_or_else(|| crate::orc::asks::BY.to_owned());
+        all.push(KeptChange::Authored {
+            text: text.clone(),
+            by: Some(author.clone()),
+        });
+        crate::inputs::keep(conn, CHANGES_SCOPE, run_id, &json!(all))?;
+        data.change_request = Some(text);
+        data.change_by = Some(author);
+    }
+    Ok(())
+}
 
 use super::assumed::KeptChange;
 
@@ -1584,6 +1642,17 @@ impl Workflows {
                         }
                     }
                 }
+                Err(e)
+                    if row.phase == phase::RESPOND
+                        && row
+                            .answered_by
+                            .as_deref()
+                            .is_some_and(|b| b != crate::orc::asks::PERSON)
+                        && e.stable_code() == Some(crate::devruns::ANSWER_IS_THE_PERSONS) =>
+                {
+                    self.requirements_back_to_person(&row)?;
+                    return Ok(status::ACTIVE.into());
+                }
                 Err(e) if e.stable_code() == Some(crate::inputs::WORKFLOW_NOT_AVAILABLE) => {
                     if has_server_run(&row) {
                         self.requirements_error(&row, &e)?;
@@ -1786,6 +1855,40 @@ impl Workflows {
                 None
             }
         }
+    }
+
+    fn requirements_back_to_person(&self, row: &RequirementsRunRow) -> Result<()> {
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            crate::inputs::forget(tx, PENDING_AUTO_ANSWER_SCOPE, &row.run_id)?;
+            let mut cur = store::load(tx, &row.run_id)?;
+            if cur.status != status::ACTIVE || cur.phase != phase::RESPOND {
+                return Ok(());
+            }
+            cur.phase = phase::HUMAN.into();
+            cur.waiting_for = "human".into();
+            cur.pending_choice = None;
+            cur.choice_at_ms = None;
+            cur.choice_command_id = None;
+            cur.answered_by = None;
+            cur.answered_on_device_id = None;
+            cur.last_error = None;
+            store::set_last_error_code(tx, &cur.run_id, None)?;
+            if let Some(w) = cur.wait.as_mut() {
+                for opt in &mut w.options {
+                    opt.orchestrator = false;
+                }
+            }
+            cur.updated_at_ms = now_ms;
+            store::save(tx, &cur)?;
+            crate::engine::set_stage_waiting_on_person(
+                tx,
+                cur.work_workflow_id.as_deref(),
+                true,
+                "requirements",
+            )?;
+            Ok(())
+        })
     }
 
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
@@ -2262,6 +2365,9 @@ impl Workflows {
                     brain_role,
                     reads_stages,
                 } => {
+                    if prev_phase == phase::RESPOND {
+                        apply_pending_auto_answer(tx, run_id, &mut data)?;
+                    }
                     if reads_stages.is_empty() {
                         crate::inputs::forget(tx, READS_SCOPE, &row.run_id)?;
                     } else {
@@ -2330,6 +2436,9 @@ impl Workflows {
                     }
                 }
                 ReqDecision::Await(mut w) => {
+                    // If the server handed the wait back instead of advancing, discard any staged
+                    // automatic answer so it never enters local history.
+                    crate::inputs::forget(tx, PENDING_AUTO_ANSWER_SCOPE, run_id)?;
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
                     if fresh && w.stage_id == ASK {
                         row.round += 1;
@@ -2533,6 +2642,9 @@ impl Workflows {
                     }
                 }
                 ReqDecision::Complete { document, assumed, next_workflow_id } => {
+                    if prev_phase == phase::RESPOND {
+                        apply_pending_auto_answer(tx, run_id, &mut data)?;
+                    }
                     let local = data.document.as_deref().map(|d| stages::sha256_hex(d.as_bytes()));
                     let matches = match (&document, &local) {
                         (Some(sent), Some(local)) => sent.sha256 == *local,
@@ -2564,6 +2676,7 @@ impl Workflows {
                     }
                 }
                 ReqDecision::Escalate { reason_code, .. } => {
+                    crate::inputs::forget(tx, PENDING_AUTO_ANSWER_SCOPE, run_id)?;
                     // Never cancel parent work on requirements escalation. If a remote engine
                     // returned Escalate, continue locally so the person is asked concretely or
                     // given a requirements draft to approve/revise.
@@ -2587,6 +2700,7 @@ impl Workflows {
                     }
                 }
                 ReqDecision::Halt { code, .. } => {
+                    crate::inputs::forget(tx, PENDING_AUTO_ANSWER_SCOPE, run_id)?;
                     let cancelled = code == "cancelled";
                     if cancelled {
                         row.status = status::CANCELLED.into();
@@ -3106,12 +3220,12 @@ impl Workflows {
                     "An assumption names an ask_id that is not one of the open questions.",
                 ));
             }
-            let assumed: Vec<super::assumed::Assumed> = assumptions
+            let initial_assumed: Vec<super::assumed::Assumed> = assumptions
                 .into_iter()
                 .map(|e| super::assumed::Assumed::of_entry(e, author, "assumptions"))
                 .collect();
             // Tamma's choice for a question it was asked is its answer to it, as Tamma's.
-            let tamma_answers: Vec<Answer> = assumed
+            let tamma_answers: Vec<Answer> = initial_assumed
                 .iter()
                 .filter(|_| rounds)
                 .filter_map(|a| {
@@ -3121,7 +3235,9 @@ impl Workflows {
                     })
                 })
                 .collect();
-            data.assumed.extend(assumed);
+            if tamma_by.is_none() {
+                data.assumed.extend(initial_assumed.clone());
+            }
             if automated_only && choice == policy::CHOICE_APPROVE {
                 match evaluate_approval_policy(tx, &row, &data, &wait)? {
                     Ok(d) if is_automated_threshold(&d) => {}
@@ -3329,7 +3445,11 @@ impl Workflows {
                     note => (note, false),
                 },
             };
-            let mut assumed = Vec::new();
+            let mut assumed = if tamma_by.is_some() {
+                initial_assumed
+            } else {
+                Vec::new()
+            };
             let tamma = |from: &str, chose: &str| super::assumed::Assumed {
                 about: String::new(),
                 chose: chose.to_owned(),
@@ -3354,15 +3474,23 @@ impl Workflows {
             if let Some(n) = &tamma_note {
                 assumed.push(tamma("note", n));
             }
-            if !tamma_answers.is_empty() || tamma_note.is_some() {
-                data.answers.push(AnswerRound {
+            let staged_answer_round = if !tamma_answers.is_empty() || tamma_note.is_some() {
+                let r = AnswerRound {
                     round: row.round,
                     answers: tamma_answers,
                     note: tamma_note,
                     by: Some(author.to_owned()),
                     ..AnswerRound::default()
-                });
-            }
+                };
+                if tamma_by.is_some() {
+                    Some(r)
+                } else {
+                    data.answers.push(r);
+                    None
+                }
+            } else {
+                None
+            };
             // When the person approves requirements that carry `## Open points` with a note on the
             // card that answers them, record ONLY the points that text actually addresses so
             // unanswered points stay open.
@@ -3390,6 +3518,8 @@ impl Workflows {
                     }
                 }
             }
+            let mut staged_change_text: Option<String> = None;
+            let mut staged_change_author: Option<String> = None;
             if let Some(text) = change.as_deref().filter(|_| choice == policy::CHOICE_CHANGE) {
                 // The person's change as they wrote it: the whole message passed on, or the
                 // card's. Tamma's in its own words.
@@ -3398,39 +3528,60 @@ impl Workflows {
                 } else {
                     person_words.as_deref().unwrap_or(text)
                 };
-                let mut all = changes(tx, run_id)?;
-                if tamma_change {
-                    // The person's message, when one was passed on, is theirs.
-                    if let Some(words) = &person_words {
-                        all.push(KeptChange::Authored {
-                            text: words.clone(),
-                            by: Some(crate::orc::asks::PERSON.to_owned()),
-                        });
-                    }
-                    all.push(KeptChange::Authored {
-                        text: text.to_owned(),
-                        by: Some(author.to_owned()),
-                    });
-                    // A change to the written requirements changes them, whether or not
-                    // its author named other assumptions.
+                if tamma_by.is_some() && tamma_change {
                     let mut e = tamma("change", text);
                     e.keeps_existing = Some(false);
                     assumed.push(e);
-                    data.change_by = Some(author.to_owned());
+                    staged_change_text = Some(text.to_owned());
+                    staged_change_author = Some(author.to_owned());
                 } else {
-                    all.push(KeptChange::Authored {
-                        text: text.to_owned(),
-                        by: Some(crate::orc::asks::PERSON.to_owned()),
-                    });
-                    data.change_by = Some(crate::orc::asks::PERSON.to_owned());
-                    // The person's own change settles what of Tamma's keeps existing
-                    // behaviour; the rest stays until they approve it.
-                    super::assumed::after_persons_change(&mut data.assumed);
+                    let mut all = changes(tx, run_id)?;
+                    if tamma_change {
+                        // The person's message, when one was passed on, is theirs.
+                        if let Some(words) = &person_words {
+                            all.push(KeptChange::Authored {
+                                text: words.clone(),
+                                by: Some(crate::orc::asks::PERSON.to_owned()),
+                            });
+                        }
+                        all.push(KeptChange::Authored {
+                            text: text.to_owned(),
+                            by: Some(author.to_owned()),
+                        });
+                        // A change to the written requirements changes them, whether or not
+                        // its author named other assumptions.
+                        let mut e = tamma("change", text);
+                        e.keeps_existing = Some(false);
+                        assumed.push(e);
+                        data.change_by = Some(author.to_owned());
+                    } else {
+                        all.push(KeptChange::Authored {
+                            text: text.to_owned(),
+                            by: Some(crate::orc::asks::PERSON.to_owned()),
+                        });
+                        data.change_by = Some(crate::orc::asks::PERSON.to_owned());
+                        // The person's own change settles what of Tamma's keeps existing
+                        // behaviour; the rest stays until they approve it.
+                        super::assumed::after_persons_change(&mut data.assumed);
+                    }
+                    crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
+                    data.change_request = Some(text.to_owned());
                 }
-                crate::inputs::keep(tx, CHANGES_SCOPE, run_id, &json!(all))?;
-                data.change_request = Some(text.to_owned());
             }
-            data.assumed.extend(assumed);
+            if tamma_by.is_some() {
+                // Stage automatic answers/assumptions/changes until the server accepts `RESPOND`.
+                let pending = PendingAutoAnswer {
+                    wait_id: wait_id.to_owned(),
+                    answer_round: staged_answer_round,
+                    assumed,
+                    change_text: staged_change_text,
+                    change_author: staged_change_author,
+                    person_words: person_words.clone(),
+                };
+                crate::inputs::keep(tx, PENDING_AUTO_ANSWER_SCOPE, run_id, &json!(pending))?;
+            } else {
+                data.assumed.extend(assumed);
+            }
             if let Some(message_id) = held {
                 take_held(&mut data, message_id);
             }
@@ -3509,6 +3660,7 @@ impl Workflows {
             row.pending_choice = None;
             row.outcome_code = Some("cancelled".into());
             row.updated_at_ms = now_ms;
+            crate::inputs::forget(tx, PENDING_AUTO_ANSWER_SCOPE, run_id)?;
             store::save(tx, &row)?;
             event(
                 tx,

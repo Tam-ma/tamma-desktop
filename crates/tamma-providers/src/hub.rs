@@ -10405,24 +10405,65 @@ impl ProviderHub {
         })
     }
 
+    /// True if an account uses a local HTTP driver whose active context window is unknown and
+    /// may silently drop leading prompt tokens while returning HTTP 200 (`Ollama`, `LmStudio`).
+    pub fn is_local_unknown_window_account(&self, account_id: &str) -> bool {
+        let inner = self.lock();
+        inner.state.registry.get(account_id).is_some_and(|inst| {
+            matches!(
+                inst.driver,
+                crate::ids::DriverKind::Ollama | crate::ids::DriverKind::LmStudio
+            )
+        })
+    }
+
+    /// True if at least one admissible account delivers prompts via stdin/JSON-RPC/HTTP rather
+    /// than command-line `argv`.
+    pub fn has_non_argv_admissible_account(&self) -> bool {
+        let inner = self.lock();
+        inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .any(|inst| inst.admissible() && !Self::is_argv_prompt_driver(inst))
+    }
+
+    /// Account IDs of currently admissible accounts that deliver prompts via command-line
+    /// `argv` (`cursor`, `gemini`, or `opencode` without `serve_bridge`).
+    pub fn argv_prompt_account_ids(&self) -> Vec<String> {
+        let inner = self.lock();
+        inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|inst| inst.admissible() && Self::is_argv_prompt_driver(inst))
+            .map(|inst| inst.instance_id.as_str().to_owned())
+            .collect()
+    }
+
+    fn is_argv_prompt_driver(inst: &ProviderInstance) -> bool {
+        match inst.driver {
+            crate::ids::DriverKind::Cursor | crate::ids::DriverKind::Gemini => true,
+            crate::ids::DriverKind::OpenCode => {
+                inst.config.get("transport").and_then(Value::as_str) != Some("serve_bridge")
+            }
+            _ => false,
+        }
+    }
+
     /// True if any currently admissible (enabled, non-removed) account delivers prompts via
     /// command-line arguments (`argv`) rather than stdin/JSON-RPC/HTTP (`opencode` without
-    /// `serve_bridge`, `cursor`, or `gemini`). Used to keep review diff prompts within
-    /// platform `argv` limits (Windows 32 KB, Linux 128 KB per argument).
+    /// `serve_bridge`, `cursor`, or `gemini`).
     pub fn has_argv_prompt_account(&self) -> bool {
         let inner = self.lock();
-        inner.state.registry.list(false).into_iter().any(|inst| {
-            if !inst.admissible() {
-                return false;
-            }
-            match inst.driver {
-                crate::ids::DriverKind::Cursor | crate::ids::DriverKind::Gemini => true,
-                crate::ids::DriverKind::OpenCode => {
-                    inst.config.get("transport").and_then(Value::as_str) != Some("serve_bridge")
-                }
-                _ => false,
-            }
-        })
+        inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .any(|inst| inst.admissible() && Self::is_argv_prompt_driver(inst))
     }
 
     fn restriction_gate(

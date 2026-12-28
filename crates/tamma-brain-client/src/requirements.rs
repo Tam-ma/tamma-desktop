@@ -49,11 +49,25 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
 /// Builds the idempotency key for `POST /v1/workflows/respond`, scoped to `run_id` so two
 /// runs whose waits share a per-run wait id (such as `wait-approve-1`) never collide.
 pub fn respond_client_request_id(run_id: &str, wait_id: &str, choice: &str) -> String {
-    let direct = format!("{run_id}:{wait_id}:{choice}");
+    respond_client_request_id_for(run_id, wait_id, choice, Some(AnsweredBy::User))
+}
+
+fn respond_client_request_id_for(
+    run_id: &str,
+    wait_id: &str,
+    choice: &str,
+    answered_by: Option<AnsweredBy>,
+) -> String {
+    let suffix = match answered_by {
+        Some(AnsweredBy::User) | None => "",
+        Some(_) => ":auto",
+    };
+    let direct = format!("{run_id}:{wait_id}:{choice}{suffix}");
     if direct.len() <= 128 {
         return direct;
     }
-    let digest = crate::device::sha256_hex(format!("{run_id}\0{wait_id}\0{choice}").as_bytes());
+    let digest =
+        crate::device::sha256_hex(format!("{run_id}\0{wait_id}\0{choice}\0{suffix}").as_bytes());
     format!("req-respond-{}", &digest[..32])
 }
 
@@ -129,7 +143,12 @@ impl BrainService {
             answered_by,
             reason_code: None,
             resume_state: None,
-            client_request_id: Some(respond_client_request_id(run_id, wait_id, choice)),
+            client_request_id: Some(respond_client_request_id_for(
+                run_id,
+                wait_id,
+                choice,
+                answered_by,
+            )),
         };
         self.check_can_continue(Some(run_token))?;
         self.client()?.respond(&req).await
