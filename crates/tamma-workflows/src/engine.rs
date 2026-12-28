@@ -8786,8 +8786,17 @@ impl Workflows {
                     }
                     let continuations = prev_continuations + 1;
                     // Run both preliminary confirmation gates on continuations too when the
-                    // catalog (or a prior server override / outstanding gate) says delivering.
+                    // catalog, the previous run's persisted `delivers_changes: true`, a prior
+                    // server override, or an outstanding gate says delivering.
+                    let prev_delivers = latest
+                        .outputs
+                        .get("cloud_runs")
+                        .and_then(|v| v.get(&id))
+                        .and_then(|v| v.get("delivers_changes"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
                     let cont_delivers = cached_dc().unwrap_or(true)
+                        || prev_delivers
                         || binding_field(&latest, playbook, "gate_attempts")
                             .and_then(Value::as_u64)
                             .unwrap_or(0)

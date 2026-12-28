@@ -698,8 +698,22 @@ impl Workflows {
                 })),
             };
         }
-        match self.repo_confirm_stage(project, repo)? {
-            RepoConfirmState::Confirmed(slug) if !slug.is_empty() => {
+        if let Ok(mut map) = self.repo_confirm_paths.lock() {
+            map.insert(project.to_owned(), repo.to_path_buf());
+        }
+        let target = if self
+            .cfg
+            .ports
+            .forge
+            .is_project_local_only(project)
+            .unwrap_or(false)
+        {
+            PushTargetCheck::LocalOnly
+        } else {
+            self.check_push_target(project, repo)?
+        };
+        match target {
+            PushTargetCheck::Confirmed(slug) if !slug.is_empty() => {
                 let now = self.now();
                 self.tx(|tx| {
                     tx.execute(
@@ -710,8 +724,8 @@ impl Workflows {
                 })?;
                 Ok(Stage::Updated)
             }
-            RepoConfirmState::Confirmed(_) => Ok(Stage::Ready),
-            RepoConfirmState::LocalOnly => {
+            PushTargetCheck::Confirmed(_) | PushTargetCheck::NoTarget => Ok(Stage::Ready),
+            PushTargetCheck::LocalOnly => {
                 let now = self.now();
                 self.tx(|tx| {
                     tx.execute(
@@ -728,19 +742,13 @@ impl Workflows {
                 })?;
                 Ok(Stage::Updated)
             }
-            RepoConfirmState::Mismatch { origin, chosen } => Ok(Stage::Stop(Step::Rejected {
-                reason: mismatch_message(&origin, &chosen),
-            })),
-            RepoConfirmState::Declined => Ok(Stage::Stop(Step::Rejected {
-                reason: "Repository confirmation was declined.".into(),
-            })),
-            RepoConfirmState::Asked {
-                task_id,
-                bookmark_id,
-                ..
-            } => {
+            PushTargetCheck::Unconfirmed { host, repo: slug } => {
+                // Create/reuse the card AND record `repo_confirm_wait` in one atomic transaction
+                // so a concurrent `task.respond` cannot observe the card without the waiting
+                // workflow and falsely report `resumed: false`.
                 let now = self.now();
-                self.tx(|tx| {
+                let bookmark_id = self.tx(|tx| {
+                    let (task_id, bookmark_id) = open_card(tx, project, &host, &slug, &now)?;
                     tx.execute(
                         "UPDATE workflows SET outputs = json_set(outputs, '$.repo_confirm_wait', ?2), updated_at = ?3 WHERE workflow_id = ?1",
                         params![wf.workflow_id, task_id, now],
@@ -751,7 +759,7 @@ impl Workflows {
                     )
                     .tag("workflowId", &wf.workflow_id)
                     .emit(tx)?;
-                    Ok(())
+                    Ok(bookmark_id)
                 })?;
                 Ok(Stage::Stop(Step::Waiting {
                     bookmark_id,
