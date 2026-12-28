@@ -285,9 +285,7 @@ async fn hydrate_past_5000_events_bootstraps_projects_and_open_workflows() {
         .any(|e| e["type"] == "PROJECT.REGISTRATION.RECORDED"
             && e["payload"]["projectId"] == "p-old"
             && e["payload"]["name"] == "Old Project"));
-    assert!(!evs
-        .iter()
-        .any(|e| e["payload"]["projectId"] == "p-removed"));
+    assert!(!evs.iter().any(|e| e["payload"]["projectId"] == "p-removed"));
     assert!(evs
         .iter()
         .any(|e| e["type"] == "WORKFLOW.RUN.STARTED"
