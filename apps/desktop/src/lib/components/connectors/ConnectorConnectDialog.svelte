@@ -68,6 +68,7 @@
   let selectedResources = $state<string[]>([]);
   let resourceQuery = $state("");
   let projectRepoIds = $state<string[]>([]);
+  let projectRepoDetectionSucceeded = $state(false);
   let customResource = $state("");
   let syncing = $state(false);
   let syncSummary = $state<string | null>(null);
@@ -112,6 +113,7 @@
       selectedResources = [];
       resourceQuery = "";
       projectRepoIds = [];
+      projectRepoDetectionSucceeded = false;
       customResource = "";
       syncing = false;
       syncSummary = null;
@@ -177,11 +179,15 @@
     await loadResources(id);
   }
 
-  async function loadProjectRepoIds(): Promise<string[]> {
+  async function loadProjectRepoIds(): Promise<{ ids: string[]; ok: boolean }> {
     const activeProjectId = daemon.activeProject?.id;
-    if (!activeProjectId || item.kind === "linear" || item.kind === "jira") return [];
+    if (!activeProjectId || item.kind === "linear" || item.kind === "jira") {
+      return { ids: [], ok: false };
+    }
     const expectedHost = (boundHost || item.defaultHost || "").toLowerCase();
     const found = new Set<string>();
+    let reposOk = false;
+    let confirmedOk = false;
     try {
       const raw = obj(await call({ op: "project_repos_list", project_id: activeProjectId }));
       for (const entry of arr(raw["repos"])) {
@@ -190,6 +196,7 @@
         const slug = repoSlugFromRemoteUrl(s(r["remote_url"]), expectedHost || undefined);
         if (slug) found.add(`repo:${slug.toLowerCase()}`);
       }
+      reposOk = true;
     } catch {
       // Best-effort: older mocks or non-git projects may not have discovered repos.
     }
@@ -201,10 +208,11 @@
       if (repo && (!expectedHost || !confirmedHost || confirmedHost === expectedHost)) {
         found.add(`repo:${repo.toLowerCase()}`);
       }
+      confirmedOk = true;
     } catch {
       // Best-effort.
     }
-    return [...found];
+    return { ids: [...found], ok: reposOk && confirmedOk };
   }
 
   async function loadResources(accountId: string): Promise<void> {
@@ -213,13 +221,14 @@
     syncError = null;
     resourceQuery = "";
     try {
-      const [rawResources, suggested] = await Promise.all([
+      const [rawResources, detected] = await Promise.all([
         call({ op: "connector_account_resources", account_id: accountId }),
         loadProjectRepoIds(),
       ]);
       const list = normalizeResources(rawResources);
-      const suggestedSet = new Set(suggested);
-      projectRepoIds = suggested;
+      const suggestedSet = new Set(detected.ids);
+      projectRepoIds = detected.ids;
+      projectRepoDetectionSucceeded = detected.ok;
       // Put the open project's own repository first; leave everything unchecked by default
       // (except Linear's single workspace resource) so nothing is synced by accident.
       resources = [
@@ -230,6 +239,7 @@
     } catch (e) {
       resourcesWarning = friendlyConnectError(e);
       projectRepoIds = [];
+      projectRepoDetectionSucceeded = false;
       if (item.kind === "linear") {
         resources = [
           {
@@ -358,7 +368,8 @@
         if (activeProjectId && resource.startsWith("repo:")) {
           const slug = resource.slice(5);
           const shouldConfirm =
-            isProjectResource(resource) || (projectRepoIds.length === 0 && targets.length === 1);
+            isProjectResource(resource) ||
+            (projectRepoDetectionSucceeded && projectRepoIds.length === 0 && targets.length === 1);
           if (shouldConfirm) {
             const matched = resources.find((r) => r.id.toLowerCase() === resource.toLowerCase());
             await call({
