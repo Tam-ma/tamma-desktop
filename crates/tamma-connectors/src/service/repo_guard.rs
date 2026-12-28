@@ -300,6 +300,19 @@ impl Connectors {
                     now,
                 ],
             )?;
+            ev(
+                "CONNECTOR.REPO_CONSENT.RECORDED",
+                json!({
+                    "run_id": p.run_id,
+                    "host": host,
+                    "repo": repo_norm,
+                    "action": p.action,
+                    "access": access.as_str(),
+                    "decision": decision,
+                }),
+            )
+            .tag("runId", &p.run_id)
+            .emit(tx)?;
             Ok(())
         })?;
         Ok(json!({

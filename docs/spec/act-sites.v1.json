@@ -1198,6 +1198,14 @@
       "file": "crates/tamma-connectors/src/db.rs",
       "function": "open",
       "kind": "durable_state",
+      "site": "conn.execute_batch(MIGRATION_3)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/db.rs",
+      "function": "open",
+      "kind": "durable_state",
       "site": "let conn = Connection::open_with_flags("
     },
     {
@@ -1233,6 +1241,14 @@
       "function": "mark_delivered",
       "kind": "durable_state",
       "site": ".execute(params![id, tamma_core::now_rfc3339()])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/http.rs",
+      "function": "checked",
+      "kind": "network",
+      "site": ".and_then(|loc| reqwest::Url::parse(loc).ok())"
     },
     {
       "count": 1,
@@ -1641,6 +1657,26 @@
       ],
       "file": "crates/tamma-connectors/src/service/publish.rs",
       "function": "retain_proposal",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "CONNECTOR.PROJECT_REPO.CONFIRMED"
+      ],
+      "file": "crates/tamma-connectors/src/service/repo_guard.rs",
+      "function": "project_repo_confirm",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "CONNECTOR.REPO_CONSENT.RECORDED"
+      ],
+      "file": "crates/tamma-connectors/src/service/repo_guard.rs",
+      "function": "repo_consent_record",
       "kind": "durable_state",
       "site": "tx.execute("
     },
