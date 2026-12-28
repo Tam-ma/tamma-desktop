@@ -250,7 +250,8 @@ fn zero_http_requests_reach_fake_github_for_foreign_repo_on_every_write_and_read
         assert_eq!(
             err.stable_code(),
             Some(codes::REPO_CONSENT_REQUIRED),
-            "{method} must refuse with REPO_CONSENT_REQUIRED, got {err:?}"
+            "{method} must refuse with REPO_CONSENT_REQUIRED (code={:?})",
+            err.stable_code()
         );
     }
 
