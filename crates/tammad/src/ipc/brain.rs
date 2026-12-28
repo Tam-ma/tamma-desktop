@@ -416,7 +416,38 @@ async fn repo_confirm_stage(
                 let _waiter = workflows.register_repo_confirm_waiter(&task_id);
                 let answer = wait_for_repo_confirm(&workflows, &task_id, None).await?;
                 return match answer {
-                    Some(RepoConfirmState::Confirmed(_)) => Ok(None),
+                    Some(RepoConfirmState::Confirmed(_)) => {
+                        // Re-verify against the live `origin` push URL in case it changed while
+                        // the card was pending.
+                        match workflows
+                            .repo_confirm_stage(&project, &folder)
+                            .map_err(wf_error)?
+                        {
+                            RepoConfirmState::Confirmed(_) => Ok(None),
+                            RepoConfirmState::Asked {
+                                task_id: new_task,
+                                host: new_host,
+                                repo: new_repo,
+                                ..
+                            } => Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                format!(
+                                    "The project's push address changed to `{new_repo}` while waiting for confirmation. Confirm `{new_repo}` before starting."
+                                ),
+                            )
+                            .with_data(json!({
+                                "code": "REPO_CONFIRM.REQUIRED",
+                                "task_id": new_task,
+                                "host": new_host,
+                                "repo": new_repo,
+                            }))),
+                            _ => Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                "Repository confirmation is no longer valid. Nothing was sent to Tamma AI.",
+                            )
+                            .with_data(json!({"code": "REPO_CONFIRM.DECLINED"}))),
+                        }
+                    }
                     Some(RepoConfirmState::LocalOnly) => {
                         // Start the run in local-only mode right here.
                         let p: tamma_brain_client::RunStartParams = params(Some(raw))?;
@@ -469,7 +500,16 @@ async fn repo_confirm_stage(
                 )
                 .await;
                 let local_only = match answer {
-                    Ok(Some(RepoConfirmState::Confirmed(_))) => false,
+                    Ok(Some(RepoConfirmState::Confirmed(_))) => {
+                        // Re-verify against the live `origin` push URL in case it changed while
+                        // the card was pending.
+                        match deferred_workflows
+                            .repo_confirm_stage(&deferred_project, &deferred_folder)
+                        {
+                            Ok(RepoConfirmState::Confirmed(_)) => false,
+                            _ => return,
+                        }
+                    }
                     Ok(Some(RepoConfirmState::LocalOnly)) => true,
                     _ => return,
                 };
@@ -512,11 +552,11 @@ async fn wait_for_repo_confirm(
 ) -> Result<Option<tamma_workflows::repo_confirm::RepoConfirmState>, RpcError> {
     let started = tokio::time::Instant::now();
     loop {
-        if let Some(answer) = workflows.repo_confirm_answer(task_id).map_err(wf_error)? {
-            return Ok(Some(answer));
-        }
         if limit.is_some_and(|l| started.elapsed() >= l) {
             return Ok(None);
+        }
+        if let Some(answer) = workflows.repo_confirm_answer(task_id).map_err(wf_error)? {
+            return Ok(Some(answer));
         }
         tokio::time::sleep(TEST_COMMAND_POLL).await;
     }
@@ -775,7 +815,7 @@ async fn start_brain_workflow_run_opts(
     let seat_scope = brain
         .signed_in_identity()
         .or_else(|| brain.github_seat_key());
-    let wf = workflows
+    let mut wf = workflows
         .create_cloud_workflow_for_brain_run(tamma_workflows::engine::BrainWorkflowStart {
             playbook: &playbook,
             project_id: &project_id,
@@ -793,6 +833,9 @@ async fn start_brain_workflow_run_opts(
         workflows
             .set_workflow_local_only(&wf.workflow_id)
             .map_err(|e| BrainClientError::Local(e.message))?;
+        if let Some(obj) = wf.params.as_object_mut() {
+            obj.insert("local_only".into(), json!(true));
+        }
     }
     if let Some(retry_cid) = wf
         .outputs

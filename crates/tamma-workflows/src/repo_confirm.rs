@@ -68,11 +68,12 @@ fn card_owner(project_id: &str) -> String {
 
 fn validate_repo_slug(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_start_matches("repo:");
-    let Some((owner, name)) = trimmed.split_once('/') else {
+    let Some((owner, raw_name)) = trimmed.split_once('/') else {
         return Err(WorkflowError::invalid(
             "repository must be in `owner/repo` format",
         ));
     };
+    let name = raw_name.strip_suffix(".git").unwrap_or(raw_name);
     let valid_part = |s: &str| {
         !s.is_empty()
             && s.len() <= 100
@@ -97,17 +98,42 @@ fn open_card(
     now: &str,
 ) -> Result<(String, String)> {
     let owner = card_owner(project_id);
-    if let Some(open) = tx
+    if let Some((task_id, bookmark_id, subject_raw)) = tx
         .query_row(
-            "SELECT task_id, bookmark_id FROM tasks
+            "SELECT task_id, bookmark_id, subject FROM tasks
              WHERE workflow_id = ?1 AND kind = ?2 AND state = 'pending'
              ORDER BY created_at DESC LIMIT 1",
             params![owner, KIND],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         )
         .optional()?
     {
-        return Ok(open);
+        let subject: Value = serde_json::from_str(&subject_raw).unwrap_or(Value::Null);
+        let same_host = subject["host"]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(host));
+        let same_repo = subject["repo"]
+            .as_str()
+            .is_some_and(|r| r.eq_ignore_ascii_case(repo));
+        if same_host && same_repo {
+            return Ok((task_id, bookmark_id));
+        }
+        // Origin changed while the previous card was pending: cancel the stale card so
+        // confirming it cannot approve an outdated repository.
+        tx.execute(
+            "UPDATE tasks SET state = 'cancelled', revision = revision + 1, updated_at = ?2 WHERE task_id = ?1 AND state = 'pending'",
+            params![task_id, now],
+        )?;
+        tx.execute(
+            "UPDATE bookmarks SET closed_at = ?2, consumed_by = 'superseded' WHERE bookmark_id = ?1 AND closed_at IS NULL",
+            params![bookmark_id, now],
+        )?;
     }
     let attempt: i64 = tx.query_row(
         "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2",
@@ -179,8 +205,13 @@ pub struct RepoConfirmWaiterGuard {
 
 impl Drop for RepoConfirmWaiterGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.workflows.live_repo_confirm_waiters.lock() {
-            set.remove(&self.task_id);
+        if let Ok(mut map) = self.workflows.live_repo_confirm_waiters.lock() {
+            if let Some(count) = map.get_mut(&self.task_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.task_id);
+                }
+            }
         }
     }
 }
@@ -200,8 +231,8 @@ fn task_has_waiting_local_workflow(tx: &Connection, task_id: &str) -> bool {
 impl Workflows {
     /// Registers an active in-process waiter for `task_id`; dropped when the waiter exits.
     pub fn register_repo_confirm_waiter(&self, task_id: &str) -> RepoConfirmWaiterGuard {
-        if let Ok(mut set) = self.live_repo_confirm_waiters.lock() {
-            set.insert(task_id.to_owned());
+        if let Ok(mut map) = self.live_repo_confirm_waiters.lock() {
+            *map.entry(task_id.to_owned()).or_insert(0) += 1;
         }
         RepoConfirmWaiterGuard {
             workflows: self.clone(),
@@ -212,7 +243,7 @@ impl Workflows {
     pub(crate) fn has_live_repo_confirm_waiter(&self, task_id: &str) -> bool {
         self.live_repo_confirm_waiters
             .lock()
-            .map(|set| set.contains(task_id))
+            .map(|map| map.get(task_id).copied().unwrap_or(0) > 0)
             .unwrap_or(false)
     }
 
@@ -668,11 +699,18 @@ pub(crate) fn answer(
     }
     let has_waiter = workflows.has_live_repo_confirm_waiter(&task.task_id)
         || task_has_waiting_local_workflow(tx, &task.task_id);
+    let remembered = payload["remember_local_only"] == true;
     let (resumed, notice) = match choice {
         "declined" => (false, None),
-        "local_only" if !has_waiter => (
+        "local_only" if !has_waiter && remembered => (
             false,
             Some("Saved: work only on this computer. Please start the run again."),
+        ),
+        "local_only" if !has_waiter => (
+            false,
+            Some(
+                "Work only on this computer was selected for a run that is no longer waiting. Please start the run again.",
+            ),
         ),
         "confirm" | "other" if !has_waiter => (
             false,
@@ -693,4 +731,16 @@ pub(crate) fn answer(
         out["notice"] = json!(msg);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_repo_slug_strips_optional_git_suffix() {
+        assert_eq!(validate_repo_slug("acme/app.git").unwrap(), "acme/app");
+        assert_eq!(validate_repo_slug("repo:acme/app").unwrap(), "acme/app");
+        assert!(validate_repo_slug("not-a-slug").is_err());
+    }
 }

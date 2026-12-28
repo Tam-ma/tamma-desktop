@@ -161,6 +161,7 @@ export interface DecisionAnswerResult {
   decision?: LawhDecision;
   code?: string;
   reason?: string;
+  notice?: string;
 }
 
 /**
@@ -192,6 +193,12 @@ export class DaemonStore {
   failedSecretRequests = $state<SecretRequestItem[]>([]);
   /** `seenAt`: when this Desktop first saw the ask, for a daemon that does not say when it was asked. */
   approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null; seenAt?: number })[]>([]);
+  /** Survives Reading Room settlement when a card unmounts after answering. */
+  decisionNotice = $state<string | null>(null);
+
+  dismissDecisionNotice(): void {
+    this.decisionNotice = null;
+  }
   chatProvider = $state<string | null>(null);
   /** The account and model the project's chat resolves to when no turn picks one. */
   chatModel = $state<ChatModelPick | null>(null);
@@ -2057,6 +2064,9 @@ export class DaemonStore {
         sOrNull(obj(raw)["notice"]) ??
         sOrNull(obj(obj(raw)["mismatch"])["message"]) ??
         undefined;
+      if (notice) {
+        this.decisionNotice = notice;
+      }
       return {
         state: "committed",
         // "Try again" keeps the same card open until a reviewer is available.

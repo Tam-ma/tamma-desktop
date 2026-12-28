@@ -34,6 +34,8 @@ enum RemoteState {
 struct TestForge {
     ws: Arc<Workspace>,
     state: Mutex<RemoteState>,
+    push_calls: Mutex<usize>,
+    pr_create_calls: Mutex<usize>,
     pr_merge_calls: Mutex<usize>,
     local_merge_calls: Mutex<usize>,
 }
@@ -43,6 +45,8 @@ impl TestForge {
         Self {
             ws,
             state: Mutex::new(state),
+            push_calls: Mutex::new(0),
+            pr_create_calls: Mutex::new(0),
             pr_merge_calls: Mutex::new(0),
             local_merge_calls: Mutex::new(0),
         }
@@ -71,34 +75,40 @@ impl Forge for TestForge {
         let base = req.base_branch.as_deref().unwrap_or("refs/heads/main");
         let state = &*self.state.lock().unwrap();
         match req.action_key.as_str() {
-            "effect:git.push" => match state {
-                RemoteState::PresentWithPr => Ok(json!({
-                    "mode": "github",
-                    "repo": "acme/app",
-                    "account_id": "gh-1",
-                    "pushed": req.branch,
-                    "head": head,
-                })),
-                _ => Ok(json!({
-                    "mode": "local",
-                    "skipped": "effect:git.push",
-                    "head": head,
-                })),
-            },
-            "effect:forge.pr.create" => match state {
-                RemoteState::PresentWithPr => Ok(json!({
-                    "mode": "github",
-                    "repo": "acme/app",
-                    "account_id": "gh-1",
-                    "head": head,
-                    "pr": { "number": 42, "url": "https://github.com/acme/app/pull/42" },
-                })),
-                _ => Ok(json!({
-                    "mode": "local",
-                    "skipped": "effect:forge.pr.create",
-                    "head": head,
-                })),
-            },
+            "effect:git.push" => {
+                *self.push_calls.lock().unwrap() += 1;
+                match state {
+                    RemoteState::PresentWithPr => Ok(json!({
+                        "mode": "github",
+                        "repo": "acme/app",
+                        "account_id": "gh-1",
+                        "pushed": req.branch,
+                        "head": head,
+                    })),
+                    _ => Ok(json!({
+                        "mode": "local",
+                        "skipped": "effect:git.push",
+                        "head": head,
+                    })),
+                }
+            }
+            "effect:forge.pr.create" => {
+                *self.pr_create_calls.lock().unwrap() += 1;
+                match state {
+                    RemoteState::PresentWithPr => Ok(json!({
+                        "mode": "github",
+                        "repo": "acme/app",
+                        "account_id": "gh-1",
+                        "head": head,
+                        "pr": { "number": 42, "url": "https://github.com/acme/app/pull/42" },
+                    })),
+                    _ => Ok(json!({
+                        "mode": "local",
+                        "skipped": "effect:forge.pr.create",
+                        "head": head,
+                    })),
+                }
+            }
             "effect:git.merge.base" | "effect:forge.pr.merge" => {
                 if req.previous.as_ref().is_some_and(|v| v["mode"] == "github") {
                     *self.pr_merge_calls.lock().unwrap() += 1;
@@ -1239,7 +1249,8 @@ fn local_only_on_remote_repo_returns_denied_on_push_pr_and_merge_with_zero_remot
     let wf = fx.open_workflows(forge.clone(), 100);
     let row = fx.start_run(&wf);
     wf.set_workflow_local_only(&row.workflow_id).unwrap();
-    let row = wf.workflow_row(&row.workflow_id).unwrap();
+    // Deliberately pass the ORIGINAL stale `row` (without reloading) to prove
+    // `cloud_deliver_effects` refreshes `wf.params` from SQLite.
 
     // Engine sends Push -> must return Denied (never DeliveredLocalReady/done) so the server
     // does not mark the run as delivered_via_pr.
@@ -1260,6 +1271,9 @@ fn local_only_on_remote_repo_returns_denied_on_push_pr_and_merge_with_zero_remot
         .unwrap();
     assert_eq!(merge_res, CloudDelivered::Denied);
 
+    assert_eq!(*forge.push_calls.lock().unwrap(), 0);
+    assert_eq!(*forge.pr_create_calls.lock().unwrap(), 0);
+    assert_eq!(*forge.pr_merge_calls.lock().unwrap(), 0);
     assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
     fx.assert_main_untouched();
 
@@ -1274,6 +1288,14 @@ fn local_only_on_remote_repo_returns_denied_on_push_pr_and_merge_with_zero_remot
     assert!(
         body.contains("work only on this computer"),
         "expected local-only notice, got: {body}"
+    );
+    let expected_branch = fx.change["branch"]
+        .as_str()
+        .unwrap_or("feat/work")
+        .trim_start_matches("refs/heads/");
+    assert!(
+        body.contains(expected_branch),
+        "local-only notice must name branch `{expected_branch}`, got: {body}"
     );
     assert!(
         !body.contains("Sign in or connect"),

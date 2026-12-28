@@ -11516,6 +11516,7 @@ impl Workflows {
         let head = change["head"].as_str().unwrap_or_default();
         let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
         let mut wf = wf.clone();
+        wf.params = fresh.params;
         wf.outputs = fresh.outputs;
         wf.generation = fresh.generation;
         wf.status = fresh.status;

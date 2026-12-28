@@ -640,12 +640,19 @@ async fn local_issue_to_pr_and_cloud_coding_debug_ask_before_first_ai_turn() {
     );
 
     // Zero provider turns were started while repo_confirm is pending.
-    let status = call(
-        &mut desktop,
-        "workflow.status",
-        json!({"workflow_id": workflow_id}),
-    )
-    .await;
+    let mut status = Value::Null;
+    for _ in 0..40 {
+        status = call(
+            &mut desktop,
+            "workflow.status",
+            json!({"workflow_id": workflow_id}),
+        )
+        .await;
+        if status["status"] == json!("waiting") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(status["stage_index"], json!(0));
     assert_eq!(status["status"], json!("waiting"));
 
@@ -720,7 +727,8 @@ async fn choose_another_mismatch_does_not_start_and_never_edits_git_config() {
         "mismatch notice must name both origin and chosen repo: {notice}"
     );
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait past the 500ms deferred-waiter poll interval so any faulty start would have fired.
+    tokio::time::sleep(Duration::from_millis(750)).await;
     assert_eq!(
         mock.count("/v1/workflows/start"),
         0,
@@ -828,4 +836,99 @@ async fn confirm_after_restart_returns_honest_start_again_notice() {
     assert_eq!(mock.count("/v1/workflows/start"), 0);
 
     daemon2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn origin_change_while_card_pending_blocks_stale_start_and_opens_fresh_card() {
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN, "101", "alice");
+
+    let repo = home.dir.path().join("origin-shift-repo");
+    init_repo(&repo, Some("https://github.com/acme/app.git"));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.connectors.transport = fake.clone();
+    cfg.schedule_tick = None;
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    let mut desktop = client(&daemon).await;
+    setup_brain_ready(&mut desktop).await;
+
+    let proj = call(&mut desktop, "project.add", json!({"path": repo})).await;
+    let project_id = proj["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({
+            "account_id": "gh-1",
+            "kind": "github",
+            "credential": {"secret": GH_TOKEN},
+            "scopes": ["repo"],
+            "bindings": [{"project_id": project_id, "purpose": "forge"}]
+        }),
+    )
+    .await;
+    confirm_test_command(&mut desktop, &repo, &["true"]).await;
+
+    let first = call(
+        &mut desktop,
+        "brain.run.start",
+        json!({"workflow_id": "bugfix-fast", "issue": {"title": "Origin shift"}}),
+    )
+    .await;
+    assert_eq!(first["status"], json!("awaiting_repo_confirm"));
+    assert_eq!(first["repo_confirm"]["repo"], json!("acme/app"));
+    let old_task_id = first["repo_confirm"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Change origin while the card is pending.
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://github.com/other/moved.git",
+        ],
+    );
+
+    // Confirming the old card must NOT start the run against the moved origin.
+    call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": old_task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-stale-confirm",
+            "response": "accept",
+            "repo_choice": "confirm"
+        }),
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        mock.count("/v1/workflows/start"),
+        0,
+        "confirming a card whose origin changed must NOT call POST /v1/workflows/start"
+    );
+
+    // Starting again must open a fresh card for `other/moved` (not reuse `acme/app`).
+    let second = call(
+        &mut desktop,
+        "brain.run.start",
+        json!({"workflow_id": "bugfix-fast", "issue": {"title": "After shift"}}),
+    )
+    .await;
+    assert_eq!(second["status"], json!("awaiting_repo_confirm"));
+    assert_eq!(second["repo_confirm"]["repo"], json!("other/moved"));
+    assert_ne!(second["repo_confirm"]["task_id"], json!(old_task_id));
+
+    daemon.shutdown().await;
 }

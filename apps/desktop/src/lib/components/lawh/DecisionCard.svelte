@@ -339,7 +339,7 @@
     repoConfirmNotice = null;
     try {
       const r = await daemon.answerDecision(decision.id, response, extra);
-      if ("notice" in r && typeof r.notice === "string" && r.notice.trim()) {
+      if (r.notice?.trim()) {
         repoConfirmNotice = r.notice.trim();
       }
       if (r.state !== "committed") {

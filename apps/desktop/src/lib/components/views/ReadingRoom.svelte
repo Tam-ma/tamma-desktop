@@ -76,6 +76,23 @@
     <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={() => ui.openRight("lawh")}><Icon name="panelRight" size={14} />{i18n.t("reading.openRight")}</button>
   </div>
 
+  {#if daemon.decisionNotice}
+    <div
+      class="flex items-start justify-between gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-ink"
+      role="status"
+      data-testid="decision-notice"
+    >
+      <span>{daemon.decisionNotice}</span>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost !h-6 shrink-0 px-2 text-2xs"
+        onclick={() => daemon.dismissDecisionNotice()}
+      >
+        {i18n.t("common.close")}
+      </button>
+    </div>
+  {/if}
+
   {#if selected && (selected.contentUrl || (selected.source !== "task" && !selected.id.startsWith("task-") && !selected.documentBody && !selected.documentId))}
     <div class="card p-3" data-testid="reading-content">
       <p class="mb-2 flex items-center gap-2 text-xs font-medium"><Icon name="book" size={13} class="text-faint" />{selected.title}</p>
