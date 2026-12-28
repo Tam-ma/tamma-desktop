@@ -1,0 +1,74 @@
+# Checks that this repository can call the Claude API without a stored key: GitHub signs an
+# identity token for the job, Claude exchanges it for a token that is valid for minutes.
+# The rule at Claude accepts only pushes to main of this repository, so no pull request can use it.
+# Every run sends one small billed message. It isn't a required check.
+name: Claude API
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/claude-api.yml"
+
+permissions: {}
+
+concurrency:
+  group: claude-api
+  cancel-in-progress: false
+
+jobs:
+  connection:
+    name: Claude API connection
+    if: github.repository == 'Tam-ma/tamma-desktop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Exchange the identity token and send one message
+        env:
+          RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
+          ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
+          SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
+        run: |
+          set -euo pipefail
+
+          # Whatever Claude sends back is printed only as plain words: no line breaks, no commands.
+          field() { jq -r "($1) // \"unknown\" | tostring | gsub(\"[^A-Za-z0-9 ._-]\"; \" \") | .[0:200]" <<<"$2"; }
+
+          # Both tokens stay in this step: masked, never written to a file or to later steps.
+          jwt=$(curl -sS --fail --max-time 30 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -er .value)
+          echo "::add-mask::$jwt"
+
+          reply=$(JWT="$jwt" jq -n '{
+              grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+              assertion: env.JWT,
+              federation_rule_id: env.RULE_ID,
+              organization_id: env.ORGANIZATION_ID,
+              service_account_id: env.SERVICE_ACCOUNT_ID,
+              workspace_id: env.WORKSPACE_ID
+            }' | curl -sS --max-time 30 https://api.anthropic.com/v1/oauth/token \
+              -H "content-type: application/json" --data-binary @-)
+          token=$(jq -r '.access_token // empty' <<<"$reply")
+          if [ -z "$token" ]; then
+            echo "::error::Claude refused the exchange: $(field '.error.type? // .error?' "$reply")"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "Exchange worked. The token is valid for $(field .expires_in "$reply") seconds."
+
+          answer=$(curl -sS --max-time 120 https://api.anthropic.com/v1/messages \
+            -H "authorization: Bearer $token" \
+            -H "anthropic-version: 2026-10-21" \
+            -H "content-type: application/json" \
+            --data '{"model": "claude-haiku-5-5", "max_tokens": 1024,
+                     "messages": [{"role": "user", "content": "Answer with the word: ready"}]}')
+          if ! jq -e '.type == "message" and .stop_reason == "end_turn"' <<<"$answer" >/dev/null; then
+            echo "::error::The message failed: $(field '.error.type? // .stop_reason?' "$answer"): $(field .error.message? "$answer")"
+            exit 1
+          fi
+          echo "$(field .model "$answer"): $(field .usage.input_tokens "$answer") tokens in, $(field .usage.output_tokens "$answer") tokens out" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
