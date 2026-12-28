@@ -3557,12 +3557,28 @@ impl Workflows {
             .join("preserved-edits")
             .join(run_id)
             .join(format!("base-verify-{}", uuid::Uuid::now_v7()));
-        let preserved_any = restore_base_verify_journal(&git, &journal, Some(&backup_root))
-            .map_err(|why| {
-                WorkflowError::internal(format!(
-                    "could not replay pending base-verification restore journal: {why}"
-                ))
-            })?;
+        let mut preserved_any = false;
+        let restore_res =
+            restore_base_verify_journal(&git, &journal, Some((&backup_root, &mut preserved_any)));
+        if let Err(why) = restore_res {
+            if preserved_any {
+                let note = format!(
+                    "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                    backup_root.display()
+                );
+                let _ = self.tx(|tx| {
+                    let mut data = store::data(tx, run_id)?;
+                    data.facts.notes = Some(match data.facts.notes.take() {
+                        Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                        _ => note.clone(),
+                    });
+                    store::save_facts(tx, run_id, &data.facts)
+                });
+            }
+            return Err(WorkflowError::internal(format!(
+                "could not replay pending base-verification restore journal: {why}"
+            )));
+        }
         self.tx(|tx| {
             let mut data = store::data(tx, run_id)?;
             data.facts.base_verify_journal = None;
@@ -3736,13 +3752,31 @@ impl Workflows {
                     .join("preserved-edits")
                     .join(self.run_id)
                     .join(format!("base-verify-{}", uuid::Uuid::now_v7()));
-                let preserved_any = write_working_tree_entries_preserving(
+                let mut preserved_any = false;
+                let restore_res = write_working_tree_entries_preserving(
                     self.root,
                     &self.entries,
                     &self.saved_blobs,
                     "base_verify_restore",
-                    Some((&backup_root, &self.swapped_hashes)),
-                )?;
+                    Some((&backup_root, &self.swapped_hashes, &mut preserved_any)),
+                );
+                if let Err(why) = restore_res {
+                    if preserved_any {
+                        let note = format!(
+                            "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                            backup_root.display()
+                        );
+                        let _ = self.wf.tx(|tx| {
+                            let mut data = store::data(tx, self.run_id)?;
+                            data.facts.notes = Some(match data.facts.notes.take() {
+                                Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                                _ => note.clone(),
+                            });
+                            store::save_facts(tx, self.run_id, &data.facts)
+                        });
+                    }
+                    return Err(why);
+                }
                 self.wf
                     .tx(|tx| {
                         let mut data = store::data(tx, self.run_id)?;
@@ -3862,17 +3896,13 @@ impl Workflows {
                                         swapped: &std::collections::BTreeMap<String, String>|
          -> std::result::Result<(), String> {
             let state = base_entry_map.get(rel).copied().cloned().unwrap_or(None);
-            let preserved = write_working_tree_entries_preserving(
+            write_working_tree_entries_preserving(
                 root,
                 &[(rel.to_owned(), state)],
                 &base_blobs,
                 "base_verify_reset_target",
-                Some((&isolated_backup_root, swapped)),
-            )?;
-            if preserved {
-                isolated_preserved_any = true;
-            }
-            Ok(())
+                Some((&isolated_backup_root, swapped, &mut isolated_preserved_any)),
+            )
         };
 
         let any_isolated = validated
@@ -12940,9 +12970,12 @@ fn write_working_tree_entries_preserving(
     entries: &[(String, Option<String>)],
     blobs: &std::collections::BTreeMap<String, Vec<u8>>,
     key_prefix: &str,
-    preserve: Option<(&Path, &std::collections::BTreeMap<String, String>)>,
-) -> std::result::Result<bool, String> {
-    let mut preserved_any = false;
+    mut preserve: Option<(
+        &Path,
+        &std::collections::BTreeMap<String, String>,
+        &mut bool,
+    )>,
+) -> std::result::Result<(), String> {
     let mut touched = Vec::new();
     for (rel, state) in entries {
         if rel.is_empty()
@@ -12956,7 +12989,7 @@ fn write_working_tree_entries_preserving(
         }
         let target = trusted::contained_file(root, rel)
             .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
-        if let Some((backup_root, swapped_hashes)) = preserve {
+        if let Some((backup_root, swapped_hashes, ref mut preserved_any)) = preserve {
             match std::fs::symlink_metadata(&target) {
                 Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
                     let cur = std::fs::read(&target)
@@ -12975,7 +13008,7 @@ fn write_working_tree_entries_preserving(
                             backup_before_overwrite(backup_root, rel, &cur).map_err(|e| {
                                 format!("could not preserve intervening edit for `{rel}`: {e}")
                             })?;
-                            preserved_any = true;
+                            **preserved_any = true;
                         }
                     }
                 }
@@ -12983,7 +13016,7 @@ fn write_working_tree_entries_preserving(
                     if backup_dir_before_overwrite(backup_root, rel, &target).map_err(|e| {
                         format!("could not preserve intervening directory `{rel}`: {e}")
                     })? {
-                        preserved_any = true;
+                        **preserved_any = true;
                     }
                 }
                 Ok(meta) if meta.file_type().is_symlink() => {
@@ -13004,7 +13037,7 @@ fn write_working_tree_entries_preserving(
                         .map_err(|e| {
                             format!("could not preserve intervening symlink `{rel}`: {e}")
                         })?;
-                        preserved_any = true;
+                        **preserved_any = true;
                     }
                 }
                 Ok(_) => {}
@@ -13084,16 +13117,17 @@ fn write_working_tree_entries_preserving(
             fold: true,
         });
     }
-    Ok(preserved_any)
+    Ok(())
 }
 
 /// Replays a persisted [`store::BaseVerifyJournal`] from git's object database after a crash or
-/// cancellation. Returns `true` if any intervening edits were backed up outside the worktree.
+/// cancellation. Sets the `preserve` flag to `true` as soon as any intervening edit is backed up,
+/// even if a later entry fails.
 fn restore_base_verify_journal(
     git: &tamma_git::Git,
     journal: &store::BaseVerifyJournal,
-    backup_root: Option<&Path>,
-) -> std::result::Result<bool, String> {
+    preserve: Option<(&Path, &mut bool)>,
+) -> std::result::Result<(), String> {
     let root = Path::new(&journal.worktree);
     let mut specs = Vec::new();
     for (rel, state) in &journal.entries {
@@ -13104,7 +13138,7 @@ fn restore_base_verify_journal(
         }
     }
     let blobs = tracked_guard::git_batch_read_blobs(git, root, &specs)?;
-    let preserve = backup_root.map(|dir| (dir, &journal.swapped_hashes));
+    let preserve = preserve.map(|(dir, flag)| (dir, &journal.swapped_hashes, flag));
     write_working_tree_entries_preserving(
         root,
         &journal.entries,
@@ -15914,12 +15948,17 @@ diff --git a/src/greet.rs b/src/greet.rs
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("notes.txt"), b"my notes").unwrap();
         let dir_backup = dir.path().join("dir-preserved");
-        let preserved = write_working_tree_entries_preserving(
+        let mut preserved = false;
+        write_working_tree_entries_preserving(
             &worktree,
             &[("src/extra".to_owned(), None)],
             &std::collections::BTreeMap::new(),
             "test_restore",
-            Some((&dir_backup, &std::collections::BTreeMap::new())),
+            Some((
+                &dir_backup,
+                &std::collections::BTreeMap::new(),
+                &mut preserved,
+            )),
         )
         .unwrap();
         assert!(preserved);

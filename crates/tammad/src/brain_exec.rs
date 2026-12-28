@@ -1933,10 +1933,21 @@ Return a JSON object with:
                     .as_bytes(),
                 );
             } else if meta.file_type().is_file() {
-                let bytes = std::fs::read(&p).map_err(|_| ())?;
+                const MAX_UNTRACKED_REVIEW_BYTES: u64 = 2 * 1024 * 1024;
                 if !out.is_empty() && !out.ends_with(b"\n") {
                     out.push(b'\n');
                 }
+                if meta.len() > MAX_UNTRACKED_REVIEW_BYTES {
+                    out.extend_from_slice(
+                        format!(
+                            "diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ ({} bytes)\n",
+                            meta.len()
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
+                let bytes = std::fs::read(&p).map_err(|_| ())?;
                 match std::str::from_utf8(&bytes) {
                     Ok(text) => {
                         out.extend_from_slice(
