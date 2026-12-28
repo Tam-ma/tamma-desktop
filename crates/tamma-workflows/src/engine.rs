@@ -15054,8 +15054,42 @@ impl Workflows {
             }
             v
         };
+        let verify_reconciled_pr_head = |v: &Value| -> Result<()> {
+            if action_key != "effect:forge.pr.create" {
+                return Ok(());
+            }
+            let Some(expected) = req.head.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                return Ok(());
+            };
+            let Some(pr) = v.get("pr").and_then(Value::as_object) else {
+                return Ok(());
+            };
+            let returned_sha = pr
+                .get("head_sha")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if returned_sha.is_empty() || !returned_sha.eq_ignore_ascii_case(expected) {
+                return Err(WorkflowError::conflict(format!(
+                    "Pull request head commit ({}) does not match the reviewed commit ({expected}). Not marking delivery complete; the remote branch may have been updated by another commit.",
+                    if returned_sha.is_empty() {
+                        "unknown"
+                    } else {
+                        returned_sha
+                    }
+                )));
+            }
+            Ok(())
+        };
         let reconciled = if row.is_some() {
-            self.cfg.ports.forge.reconcile(&effect_key).map(enrich)
+            match self.cfg.ports.forge.reconcile(&effect_key).map(enrich) {
+                Some(v) => {
+                    verify_reconciled_pr_head(&v)?;
+                    Some(v)
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -15078,7 +15112,9 @@ impl Workflows {
                         // Read the existing receipt. An absent receipt cannot authorize
                         // a second push, merge, or pull request.
                         if let Some(result) = self.cfg.ports.forge.reconcile(&effect_key) {
-                            return Ok(enrich(result));
+                            let enriched = enrich(result);
+                            verify_reconciled_pr_head(&enriched)?;
+                            return Ok(enriched);
                         }
                     }
                     // The staged-secret guard stopped the push before anything was sent.

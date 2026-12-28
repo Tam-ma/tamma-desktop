@@ -3846,15 +3846,33 @@ impl Workflows {
 
         let base_entry_map: std::collections::BTreeMap<&str, &Option<String>> =
             base_entries.iter().map(|(p, s)| (p.as_str(), s)).collect();
+        let mut isolated_swapped_hashes: std::collections::BTreeMap<String, String> = base_blobs
+            .iter()
+            .map(|(rel, bytes)| (rel.clone(), crate::requirements::stages::sha256_hex(bytes)))
+            .collect();
+        let isolated_backup_root = self
+            .cfg
+            .dir
+            .join("preserved-edits")
+            .join(run_id)
+            .join(format!("base-verify-iso-{}", uuid::Uuid::now_v7()));
+        let mut isolated_preserved_any = false;
 
-        let reset_single_to_base = |rel: &str| -> std::result::Result<(), String> {
+        let mut reset_single_to_base = |rel: &str,
+                                        swapped: &std::collections::BTreeMap<String, String>|
+         -> std::result::Result<(), String> {
             let state = base_entry_map.get(rel).copied().cloned().unwrap_or(None);
-            write_working_tree_entries(
+            let preserved = write_working_tree_entries_preserving(
                 root,
                 &[(rel.to_owned(), state)],
                 &base_blobs,
                 "base_verify_reset_target",
-            )
+                Some((&isolated_backup_root, swapped)),
+            )?;
+            if preserved {
+                isolated_preserved_any = true;
+            }
+            Ok(())
         };
 
         let any_isolated = validated
@@ -3865,7 +3883,7 @@ impl Workflows {
 
         if any_isolated {
             for target in &validated.altered_tests_needing_base_fail {
-                if let Err(why) = reset_single_to_base(&target.path) {
+                if let Err(why) = reset_single_to_base(&target.path, &isolated_swapped_hashes) {
                     res = BaseVerify::Unavailable(format!(
                         "Could not reset `{}` to base to verify `{}` ({why}).",
                         target.path, target.name
@@ -3875,6 +3893,14 @@ impl Workflows {
                 if let Err(e) = apply_single_test_overlay(root, target) {
                     res = BaseVerify::Unavailable(e);
                     break;
+                }
+                if let Some(target_file) = trusted::contained_file(root, &target.path) {
+                    if let Ok(bytes) = std::fs::read(&target_file) {
+                        isolated_swapped_hashes.insert(
+                            target.path.clone(),
+                            crate::requirements::stages::sha256_hex(&bytes),
+                        );
+                    }
                 }
                 let base_out = match run_one(root) {
                     Ok(o) => o,
@@ -3906,8 +3932,36 @@ impl Workflows {
                     ));
                     break;
                 }
-                let _ = reset_single_to_base(&target.path);
+                if let Err(why) = reset_single_to_base(&target.path, &isolated_swapped_hashes) {
+                    res = BaseVerify::Unavailable(format!(
+                        "Could not restore `{}` after isolated verification ({why}).",
+                        target.path
+                    ));
+                    break;
+                }
+                if let Some(base_bytes) = base_blobs.get(&target.path) {
+                    isolated_swapped_hashes.insert(
+                        target.path.clone(),
+                        crate::requirements::stages::sha256_hex(base_bytes),
+                    );
+                } else {
+                    isolated_swapped_hashes.remove(&target.path);
+                }
             }
+        }
+        if isolated_preserved_any {
+            let note = format!(
+                "Intervening edits made during isolated verification were kept outside the repository at {}.",
+                isolated_backup_root.display()
+            );
+            let _ = self.tx(|tx| {
+                let mut data = store::data(tx, run_id)?;
+                data.facts.notes = Some(match data.facts.notes.take() {
+                    Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                    _ => note.clone(),
+                });
+                store::save_facts(tx, run_id, &data.facts)
+            });
         }
 
         if matches!(res, BaseVerify::Confirmed)
@@ -10430,11 +10484,29 @@ impl Workflows {
         if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
             agent.cancel_turns(&workflow, kind);
         }
-        // Only replay a pending base-verification restore journal when no live driver is
-        // currently running on this run (e.g. orphaned children stopped after restart). While
-        // a live driver is active, its own `JournalRestoreGuard` owns restoration on exit so
-        // cancellation never clears a live journal out from under an active verifier.
-        if !lock(&self.driving).contains_key(run_id) {
+        // Reserve exclusive ownership in `self.driving` while replaying a pending
+        // base-verification restore journal so neither a concurrent driver nor another cancel
+        // can overlap with recovery. When a live driver is already registered, its own
+        // `JournalRestoreGuard` owns restoration on exit.
+        let acquired_recovery = {
+            let mut driving = lock(&self.driving);
+            if driving.contains_key(run_id) {
+                false
+            } else {
+                driving.insert(run_id.to_owned(), false);
+                true
+            }
+        };
+        if acquired_recovery {
+            struct RecoverySlot<'a>(&'a Workflows, &'a str);
+            impl Drop for RecoverySlot<'_> {
+                fn drop(&mut self) {
+                    let mut driving = lock(&self.0.driving);
+                    driving.remove(self.1);
+                    self.0.drive_done.notify_all();
+                }
+            }
+            let _slot = RecoverySlot(self, run_id);
             if let Err(e) = self.recover_base_verify_journal(run_id) {
                 tracing::warn!(run_id, error = %e, "could not replay pending restore journal during cancel");
             }
