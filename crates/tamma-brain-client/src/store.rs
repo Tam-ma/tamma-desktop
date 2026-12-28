@@ -437,8 +437,21 @@ impl BrainStore {
     }
 
     pub fn insert_run(&self, run: &NewRun<'_>) -> BrainResult<bool> {
+        self.insert_run_with_request(run, None)
+    }
+
+    /// Inserts a root run row and, atomically in the same SQLite transaction, its local request
+    /// title and summary when first inserted so a storage failure never strands an active run
+    /// without its local request context.
+    pub fn insert_run_with_request(
+        &self,
+        run: &NewRun<'_>,
+        local_request: Option<(&str, &str)>,
+    ) -> BrainResult<bool> {
         let at = now();
-        let inserted = self.lock()?.execute(
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction()?;
+        let inserted = tx.execute(
             "INSERT INTO brain_runs (run_id, parent_run_id, depth, workflow_id, pack_version,
                 workflow_version, status, stage_id, step_seq, run_token, delivers_changes,
                 created_at, updated_at)
@@ -459,6 +472,16 @@ impl BrainStore {
                 at,
             ],
         )?;
+        if inserted == 1 {
+            if let Some((title, summary)) = local_request {
+                tx.execute(
+                    "INSERT OR IGNORE INTO brain_local_requests (run_id, title, summary, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![run.run_id, title, summary, at],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(inserted == 1)
     }
 

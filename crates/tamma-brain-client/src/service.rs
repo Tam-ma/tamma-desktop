@@ -1739,21 +1739,20 @@ impl BrainService {
         crate::client::validate_start(&req)?;
         let cancel = self.shutdown.child_token();
         let driver = self.driver(exec, cancel.clone())?;
+        let local_req_pair = (local_title != crate::protocol::WIRE_REQUEST_TITLE
+            || !local_summary.is_empty())
+        .then_some((local_title.as_str(), local_summary.as_str()));
         let (started, inserted, route) = match pinned {
             Some(route) => driver
-                .start_on(route, &req)
+                .start_on_with_request(route, &req, local_req_pair)
                 .await
                 .map(|(s, i)| (s, i, route))?,
-            None => driver.start_routed(&req).await?,
+            None => {
+                driver
+                    .start_routed_with_request(&req, local_req_pair)
+                    .await?
+            }
         };
-        // Save the real request title and summary locally on this computer ONLY on first insert
-        // (never overwriting an active run's request on a replayed `client_request_id`).
-        if inserted
-            && (local_title != crate::protocol::WIRE_REQUEST_TITLE || !local_summary.is_empty())
-        {
-            self.store
-                .save_local_request(&started.run_id, &local_title, &local_summary)?;
-        }
         // Also on a replay: the event is recorded once per run (a crash between the start and
         // the record is mended by the retry).
         self.report_engine(&req.workflow_id, route, &started.run_id, &started.run_token);

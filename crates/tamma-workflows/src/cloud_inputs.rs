@@ -316,7 +316,9 @@ fn pin(kept: Vec<KeptStep>, run_id: &str, pinned: &PinnedOutput<'_>) -> Result<V
     Ok(kept
         .into_iter()
         .filter(|s| {
-            pinned.row.is(run_id, s) || !(s.run_id == run_id && s.stage_id == pinned.row.stage_id)
+            s.role == "user"
+                || pinned.row.is(run_id, s)
+                || !(s.run_id == run_id && s.stage_id == pinned.row.stage_id)
         })
         .collect())
 }
@@ -657,7 +659,7 @@ impl Workflows {
             .cloud_outputs(workflow_id)?
             .into_iter()
             .rev()
-            .find(|s| !run_id.is_empty() && s.run_id == run_id))
+            .find(|s| !run_id.is_empty() && s.run_id == run_id && s.role != "user"))
     }
 
     /// Appends one successfully filed issue (`{number, url, reused, doc_location}`) to the
@@ -730,7 +732,7 @@ impl Workflows {
         Ok(kept
             .into_iter()
             .rev()
-            .find(|s| s.run_id == run_id && s.stage_id == stage_id))
+            .find(|s| s.run_id == run_id && s.stage_id == stage_id && s.role != "user"))
     }
 
     /// Resolves the local step output to show to the person (and hash-bind) for a human wait in
@@ -756,7 +758,7 @@ impl Workflows {
         let kept: Vec<KeptStep> = self
             .cloud_outputs(workflow_id)?
             .into_iter()
-            .filter(|s| s.run_id == run_id)
+            .filter(|s| s.run_id == run_id && s.role != "user")
             .collect();
         if let Some(bind_key) = binds.filter(|s| !s.is_empty()) {
             if let Some(exact) = kept.iter().rev().find(|s| s.stage_id == bind_key) {

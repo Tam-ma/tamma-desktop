@@ -1590,8 +1590,17 @@ impl RemoteRunDriver {
         &self,
         req: &StartRunRequest,
     ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
+        self.start_routed_with_request(req, None).await
+    }
+
+    /// [`Self::start_routed`], atomically persisting the local request text with the run row.
+    pub async fn start_routed_with_request(
+        &self,
+        req: &StartRunRequest,
+        local_request: Option<(&str, &str)>,
+    ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
         let route = self.brain.route().await?;
-        self.start_on(route, req)
+        self.start_on_with_request(route, req, local_request)
             .await
             .map(|(resp, inserted)| (resp, inserted, route))
     }
@@ -1603,21 +1612,34 @@ impl RemoteRunDriver {
         route: crate::engine::Route,
         req: &StartRunRequest,
     ) -> BrainResult<(StartRunResponse, bool)> {
+        self.start_on_with_request(route, req, None).await
+    }
+
+    /// [`Self::start_on`], atomically persisting the local request text with the run row.
+    pub async fn start_on_with_request(
+        &self,
+        route: crate::engine::Route,
+        req: &StartRunRequest,
+        local_request: Option<(&str, &str)>,
+    ) -> BrainResult<(StartRunResponse, bool)> {
         let resp = self
             .with_retries(|| self.brain.start_run_on(route, req))
             .await?;
-        let inserted = self.store.insert_run(&NewRun {
-            run_id: &resp.run_id,
-            parent_run_id: None,
-            depth: 0,
-            workflow_id: &req.workflow_id,
-            pack_version: &resp.pack_version,
-            workflow_version: &resp.workflow_version,
-            stage_id: &resp.directive.stage_id,
-            step_seq: resp.directive.step_seq,
-            run_token: &resp.run_token,
-            delivers_changes: resp.delivers_changes,
-        })?;
+        let inserted = self.store.insert_run_with_request(
+            &NewRun {
+                run_id: &resp.run_id,
+                parent_run_id: None,
+                depth: 0,
+                workflow_id: &req.workflow_id,
+                pack_version: &resp.pack_version,
+                workflow_version: &resp.workflow_version,
+                stage_id: &resp.directive.stage_id,
+                step_seq: resp.directive.step_seq,
+                run_token: &resp.run_token,
+                delivers_changes: resp.delivers_changes,
+            },
+            local_request,
+        )?;
         if !req.inputs.is_empty() {
             self.set_run_inputs(&resp.run_id, req.inputs.clone());
         }

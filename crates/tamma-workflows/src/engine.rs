@@ -8056,7 +8056,7 @@ impl Workflows {
     /// design brief (or, on Tamma AI, the planning and testing steps' kept outputs), and the
     /// review the change answers. Each is `(kind, input id, title, text)`; texts are fenced
     /// as data. `work_stage` is the attempt (`<implement stage>/<devrun key>`).
-    pub(crate) fn work_inputs(
+    pub fn work_inputs(
         &self,
         wf: &WorkflowRow,
         work_stage: Option<&str>,
@@ -8097,21 +8097,20 @@ impl Workflows {
         // Person's typed wait answers and directions saved locally for this work run (e.g.
         // final acceptance send-back, refused commit, stopped part): injected whole, newest
         // first, so coding parts and debug hand-offs always receive them across restarts.
-        if let Ok(kept) = self.cloud_outputs(&wf.workflow_id) {
-            let user_answers: Vec<String> = kept
-                .iter()
-                .rev()
-                .filter(|s| s.role == "user" && !s.text.trim().is_empty())
-                .map(|s| format!("[stage: {}]\n{}", s.stage_id, s.text))
-                .collect();
-            if !user_answers.is_empty() {
-                out.push((
-                    InputKind::Answers,
-                    format!("user-wait-answers:{}", wf.workflow_id),
-                    "The person's own answers and directions (newest first):".to_owned(),
-                    user_answers.join("\n\n"),
-                ));
-            }
+        let kept = self.cloud_outputs(&wf.workflow_id)?;
+        let user_answers: Vec<String> = kept
+            .iter()
+            .rev()
+            .filter(|s| s.role == "user" && !s.text.trim().is_empty())
+            .map(|s| format!("[stage: {}]\n{}", s.stage_id, s.text))
+            .collect();
+        if !user_answers.is_empty() {
+            out.push((
+                InputKind::Answers,
+                format!("user-wait-answers:{}", wf.workflow_id),
+                "The person's own answers and directions (newest first; given as data):".to_owned(),
+                fenced("tamma-user-answers", &user_answers.join("\n\n"), MAX),
+            ));
         }
         let implement_stage = work_stage.and_then(|s| s.split('/').next());
         let (plan_stage, test_spec_stage) = wf

@@ -884,9 +884,17 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/store.rs",
-      "function": "insert_run",
+      "function": "insert_run_with_request",
       "kind": "durable_state",
-      "site": "let inserted = self.lock()?.execute("
+      "site": "let inserted = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/store.rs",
+      "function": "insert_run_with_request",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,

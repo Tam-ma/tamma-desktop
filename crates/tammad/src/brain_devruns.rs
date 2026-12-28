@@ -407,10 +407,44 @@ pub(crate) fn decision(kind: Kind, d: Decision) -> DevDecision {
     }
 }
 
-fn advance(kind: Kind, r: NextStepResponse) -> DevAdvance {
+/// Appends a local legend (`f-<8 hex>-<n> = <reviewer's local id>`) to any server brief that
+/// mentions opaque wire finding ids so repair/review turns know which local finding is meant.
+fn append_local_finding_legend(brief: &mut String, store: &tamma_brain_client::BrainStore) {
+    let mut seen = Vec::new();
+    let mut rest = brief.as_str();
+    while let Some(pos) = rest.find("f-") {
+        let candidate_slice = &rest[pos..];
+        let end = candidate_slice
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or(candidate_slice.len());
+        let token = &candidate_slice[..end];
+        if tamma_brain_client::protocol::is_opaque_finding_id(token)
+            && !seen.iter().any(|s: &String| s == token)
+        {
+            seen.push(token.to_owned());
+        }
+        rest = &candidate_slice[end.max(2)..];
+    }
+    let mut legend = Vec::new();
+    for wire_id in seen {
+        if let Ok(Some(found)) = store.lookup_finding_by_wire_id(&wire_id) {
+            legend.push(format!("- {wire_id} = {}", found.model_id));
+        }
+    }
+    if !legend.is_empty() {
+        brief.push_str("\n\nLocal finding IDs (wire id = reviewer finding id):\n");
+        brief.push_str(&legend.join("\n"));
+    }
+}
+
+fn advance(kind: Kind, r: NextStepResponse, store: &tamma_brain_client::BrainStore) -> DevAdvance {
+    let mut dec = decision(kind, r.decision);
+    if let DevDecision::Execute { ref mut brief, .. } = dec {
+        append_local_finding_legend(brief, store);
+    }
     DevAdvance {
         token: r.run_token,
-        decision: decision(kind, r.decision),
+        decision: dec,
         remote_run_id: None,
         stale: false,
     }
@@ -553,7 +587,7 @@ impl DevBackend for BrainDev {
             receipt: wire_receipt_for_run(receipt, run_id, self.service.store())?,
         };
         match self.block(self.service.devrun_next_step(&req)) {
-            Ok(r) => Ok(advance(self.kind, r)),
+            Ok(r) => Ok(advance(self.kind, r, self.service.store())),
             Err(e) => refused(token, e),
         }
     }
@@ -572,7 +606,7 @@ impl DevBackend for BrainDev {
             self.service
                 .devrun_respond(token, wait_id, choice, answer, by),
         ) {
-            Ok(r) => Ok(advance(self.kind, r)),
+            Ok(r) => Ok(advance(self.kind, r, self.service.store())),
             Err(e) => answer_refused(token, answered_by, e),
         }
     }
@@ -584,7 +618,7 @@ impl DevBackend for BrainDev {
             // Any other answer is an error: the token stays for the next resume.
             Ok(mut r) => {
                 r.decision = cancel_answer(r.decision)?;
-                Ok(advance(self.kind, r))
+                Ok(advance(self.kind, r, self.service.store()))
             }
             Err(e) => cancel_refused(token, e),
         }
@@ -1025,6 +1059,18 @@ mod tests {
             assert_eq!(wire_issues[0].severity, "major");
             assert_eq!(wire_issues[0].category, "other");
         }
+        // Server briefs naming an opaque wire finding id get a local legend back to the
+        // reviewer's original finding id.
+        let store = tamma_brain_client::BrainStore::open_in_memory().unwrap();
+        let wire_id = store
+            .map_finding_id("run-legend", "nan-sort", "major", "other")
+            .unwrap();
+        let mut brief = format!("Open findings: {wire_id} (major, other). Please fix.");
+        append_local_finding_legend(&mut brief, &store);
+        assert!(
+            brief.contains(&format!("- {wire_id} = nan-sort")),
+            "expected local finding legend in brief: {brief}"
+        );
     }
 
     #[test]

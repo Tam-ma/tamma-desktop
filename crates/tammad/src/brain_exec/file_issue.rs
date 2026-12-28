@@ -283,17 +283,21 @@ mod tests {
 
     #[test]
     fn private_wait_answers_reach_coding_work_inputs_across_restart_and_never_enter_filed_issue() {
+        use tamma_brain_client::ExactCallExecutor;
+
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         let row = {
-            let wf = tamma_workflows::Workflows::open(
-                tamma_workflows::WorkflowsConfig::new(
-                    data_dir.clone(),
-                    tamma_core::agent_pids::AgentPidRegistry::new(),
-                ),
-                tamma_workflows::null_sink(),
-            )
-            .unwrap();
+            let wf = std::sync::Arc::new(
+                tamma_workflows::Workflows::open(
+                    tamma_workflows::WorkflowsConfig::new(
+                        data_dir.clone(),
+                        tamma_core::agent_pids::AgentPidRegistry::new(),
+                    ),
+                    tamma_workflows::null_sink(),
+                )
+                .unwrap(),
+            );
             let row = wf
                 .create_cloud_workflow_for_brain_run(tamma_workflows::engine::BrainWorkflowStart {
                     playbook: "desktop-issue-cycle",
@@ -308,29 +312,63 @@ mod tests {
                     client_request_id: None,
                 })
                 .unwrap();
-            // Two answers on the same stage must both be kept (not overwrite step_seq 0).
-            wf.keep_cloud_output(
-                &row,
-                "run-1",
-                "user",
+            let exec = DaemonExecutor::new(
+                None,
+                None,
+                std::sync::Arc::downgrade(&wf),
+                Some(row.clone()),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            // Save all three cases through the real DaemonExecutor::on_local_wait_answer:
+            // (1) final acceptance send-back, (2) refused commit, (3) stopped part (`child_escalated`),
+            // plus a duplicate retry of the same text (must not duplicate) and a second answer on the
+            // same stage (must keep both).
+            exec.on_local_wait_answer(
+                "issue-run-1",
                 "final_acceptance",
-                1,
-                "PRIVATE-DIRECTION-FIRST-a1b2c3",
+                "w-acc-1",
+                "revise",
+                "PRIVATE-ACCEPTANCE-FIRST-a1b2c3",
             )
             .unwrap();
-            wf.keep_cloud_output(
-                &row,
-                "run-1",
-                "user",
+            exec.on_local_wait_answer(
+                "issue-run-1",
                 "final_acceptance",
-                2,
-                "PRIVATE-DIRECTION-SECOND-d4e5f6",
+                "w-acc-1",
+                "revise",
+                "PRIVATE-ACCEPTANCE-FIRST-a1b2c3",
             )
             .unwrap();
+            exec.on_local_wait_answer(
+                "issue-run-1",
+                "commit",
+                "w-commit-1",
+                "retry",
+                "PRIVATE-COMMIT-DIRECTION-b2c3d4",
+            )
+            .unwrap();
+            exec.on_local_wait_answer(
+                "issue-run-1",
+                "implement",
+                "w-part-1",
+                "retry",
+                "PRIVATE-STOPPED-PART-c3d4e5",
+            )
+            .unwrap();
+            // User wait answers must never be returned as completed step / plan evidence.
+            assert!(wf
+                .cloud_step_output_by_stage(&row.workflow_id, "issue-run-1", "final_acceptance")
+                .unwrap()
+                .is_none());
+            assert!(wf
+                .latest_cloud_output_for_run(&row.workflow_id, "issue-run-1")
+                .unwrap()
+                .is_none());
             row
         };
 
-        // Reopen store to prove answers survive a restart and reach step inputs newest-first.
+        // Reopen Workflows after simulated restart and call `work_inputs` (the exact function
+        // coding parts and debug hand-offs read to build their prompts).
         let reopened = tamma_workflows::Workflows::open(
             tamma_workflows::WorkflowsConfig::new(
                 data_dir,
@@ -339,30 +377,34 @@ mod tests {
             tamma_workflows::null_sink(),
         )
         .unwrap();
-        let inputs = reopened
-            .cloud_turn_inputs(
-                &row,
-                &tamma_workflows::cloud_inputs::CloudStep {
-                    run_id: "run-1",
-                    stage_id: "implement",
-                    step_seq: 3,
-                    role: "implementer",
-                    reads_stages: &[],
-                    mutating: false,
-                    pinned: None,
-                    diff: None,
-                    checks: None,
-                    live_turn_id: None,
-                },
-            )
-            .unwrap();
-        let pos_second = inputs
-            .find("PRIVATE-DIRECTION-SECOND-d4e5f6")
-            .expect("newest answer present");
-        let pos_first = inputs
-            .find("PRIVATE-DIRECTION-FIRST-a1b2c3")
-            .expect("earlier answer preserved");
-        assert!(pos_second < pos_first, "newest answer must come first");
+        let coding_inputs = reopened.work_inputs(&row, None).unwrap();
+        let joined: String = coding_inputs
+            .iter()
+            .map(|(_, _, heading, body)| format!("{heading}\n{body}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let pos_part = joined
+            .find("PRIVATE-STOPPED-PART-c3d4e5")
+            .expect("stopped-part direction must reach coding part work_inputs");
+        let pos_commit = joined
+            .find("PRIVATE-COMMIT-DIRECTION-b2c3d4")
+            .expect("refused-commit direction must reach coding part work_inputs");
+        let pos_acc = joined
+            .find("PRIVATE-ACCEPTANCE-FIRST-a1b2c3")
+            .expect("final-acceptance direction must reach coding part work_inputs");
+        assert!(
+            pos_part < pos_commit && pos_commit < pos_acc,
+            "newest answers must appear first in work_inputs"
+        );
+        assert_eq!(
+            joined.matches("PRIVATE-ACCEPTANCE-FIRST-a1b2c3").count(),
+            1,
+            "retried identical answer must not duplicate"
+        );
+        assert!(
+            joined.contains("<tamma-user-answers untrusted=\"true\">"),
+            "person answers in work_inputs must be fenced as data: {joined}"
+        );
 
         // A filed issue call built from a generic server payload never pulls in private answers.
         let call: FileIssueCall = serde_json::from_value(serde_json::json!({
@@ -377,7 +419,8 @@ mod tests {
         }))
         .unwrap();
         let built = deferred_issue(&call);
-        assert!(!built.body.contains("PRIVATE-DIRECTION-FIRST-a1b2c3"));
-        assert!(!built.body.contains("PRIVATE-DIRECTION-SECOND-d4e5f6"));
+        assert!(!built.body.contains("PRIVATE-ACCEPTANCE-FIRST-a1b2c3"));
+        assert!(!built.body.contains("PRIVATE-COMMIT-DIRECTION-b2c3d4"));
+        assert!(!built.body.contains("PRIVATE-STOPPED-PART-c3d4e5"));
     }
 }

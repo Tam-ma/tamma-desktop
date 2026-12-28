@@ -1248,6 +1248,35 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
             crate::protocol::MAX_REPORT_FIELDS
         )));
     }
+    if let Some(ver) = req.protocol_version.as_deref() {
+        if ver != crate::protocol::PROTOCOL_VERSION && ver != PROTOCOL_VERSION_V2 {
+            return Err(BrainClientError::Invalid(format!(
+                "unsupported protocol_version `{ver}`"
+            )));
+        }
+    }
+    if let Some(caps) = req.capabilities.as_deref() {
+        const KNOWN_CAPABILITIES: &[&str] = &[
+            crate::protocol::CAPABILITY_FILE_ISSUE,
+            crate::protocol::CAPABILITY_OPTIONAL_MAX_TURNS,
+            crate::protocol::CAPABILITY_READS_STAGES,
+            crate::protocol::CAPABILITY_FOR_EACH,
+            crate::protocol::CAPABILITY_CALLS_AND_FILL,
+            crate::protocol::CAPABILITY_SEATS,
+            crate::protocol::CAPABILITY_STAGE_PROMPTS,
+            crate::protocol::CAPABILITY_SETTLE_CHOICES,
+            crate::protocol::CAPABILITY_PRIVATE_RUN_SCRATCH,
+        ];
+        if caps.len() > 32
+            || caps
+                .iter()
+                .any(|c| !KNOWN_CAPABILITIES.contains(&c.as_str()))
+        {
+            return Err(BrainClientError::Invalid(
+                "start capabilities must contain only known closed capability tokens".into(),
+            ));
+        }
+    }
     validate_issue_context(&req.workflow_id, &req.issue)?;
     if let Some(cid) = &req.client_request_id {
         if !is_closed_id_token(cid, 128) {
