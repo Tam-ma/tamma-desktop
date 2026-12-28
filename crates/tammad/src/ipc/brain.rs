@@ -1060,6 +1060,9 @@ async fn start_brain_workflow_run_opts(
             tamma_brain_client::protocol::limits::MAX_SUMMARY_CHARS
         )));
     }
+    if playbook != tamma_brain_client::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
+        tamma_brain_client::devruns::check_unsupported_start_labels(&scrubbed_labels)?;
+    }
     let preview_req = tamma_brain_client::protocol::StartRunRequest {
         workflow_id: playbook.clone(),
         issue: tamma_brain_client::protocol::IssueContext {

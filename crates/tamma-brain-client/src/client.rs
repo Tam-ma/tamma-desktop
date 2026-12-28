@@ -1028,6 +1028,8 @@ pub fn validate_receipt(r: &crate::protocol::StepReceipt) -> BrainResult<()> {
         }
     }
     if let Some(req_rec) = r.requirements.as_ref() {
+        // `new_questions` is `Option<bool>` (closed boolean); only `questions` carries question
+        // payloads and must be restricted to `q-<hex>` fingerprints + `"option N"`.
         if let Some(questions) = req_rec.questions.as_deref() {
             if questions.len() > 5 {
                 return Err(BrainClientError::Invalid(

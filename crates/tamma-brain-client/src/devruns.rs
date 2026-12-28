@@ -49,6 +49,32 @@ pub fn allowed_labels(labels: &[String]) -> Vec<String> {
     out
 }
 
+/// Refuses flow-steering labels that `allowed_labels` no longer forwards to the server, so a
+/// caller passing e.g. `--label plan-approval` gets a clear refusal instead of silent loss.
+pub fn check_unsupported_start_labels(labels: &[String]) -> crate::BrainResult<()> {
+    for raw in labels {
+        let l = raw.trim().to_ascii_lowercase();
+        let is_dropped_control = matches!(
+            l.as_str(),
+            "plan-approval"
+                | "require-plan-approval"
+                | "plan-decision"
+                | "fanout"
+                | "epic"
+                | "tamma:fanout"
+        ) || l
+            .strip_prefix("fanout:")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if is_dropped_control {
+            return Err(crate::BrainClientError::Invalid(format!(
+                "label `{}` is not supported in this release and would be ignored; remove it before starting the run",
+                raw.trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The start body of a debug or coding run.
 pub fn start_request(
     workflow_id: &str,

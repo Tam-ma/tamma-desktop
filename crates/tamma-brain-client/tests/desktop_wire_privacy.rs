@@ -745,6 +745,36 @@ fn exhaustive_outgoing_message_fields_and_hardened_gate() {
     });
     assert!(tamma_brain_client::client::validate_receipt(&bad_req_q).is_err());
 
+    let mut unreadable_receipt = tamma_brain_client::build_receipt(vec![]);
+    unreadable_receipt.notes = Some("review_diff_unreadable".into());
+    assert!(
+        tamma_brain_client::client::validate_receipt(&unreadable_receipt).is_ok(),
+        "review_diff_unreadable must pass the outgoing gate"
+    );
+
+    for blocked in [
+        "plan-approval",
+        "require-plan-approval",
+        "plan-decision",
+        "fanout",
+        "epic",
+        "tamma:fanout",
+        "fanout:3",
+    ] {
+        assert!(
+            tamma_brain_client::devruns::check_unsupported_start_labels(&[blocked.to_owned()])
+                .is_err(),
+            "dropped control label `{blocked}` must be refused rather than silently ignored"
+        );
+    }
+    assert!(
+        tamma_brain_client::devruns::check_unsupported_start_labels(&[
+            "bug".to_owned(),
+            "tamma:feature".to_owned(),
+        ])
+        .is_ok()
+    );
+
     let mut bad_action = tamma_brain_client::build_receipt(vec![]);
     bad_action.action_key = Some("custom secret action".into());
     assert!(tamma_brain_client::client::validate_receipt(&bad_action).is_err());
@@ -776,4 +806,24 @@ fn exhaustive_outgoing_message_fields_and_hardened_gate() {
         .map_finding_id("run-imm", &first, "major", "security")
         .unwrap();
     assert_eq!(first, echoed, "echoed wire finding id must stay unchanged");
+
+    // 4. Persisted person-rejection guard matches on BOTH stage_id AND wait_kind.
+    store
+        .record_person_rejection("run-imm", "plan", "plan_decision")
+        .unwrap();
+    assert!(store
+        .has_person_rejection("run-imm", "plan", "plan_decision")
+        .unwrap());
+    assert!(
+        !store
+            .has_person_rejection("run-imm", "review", "plan_decision")
+            .unwrap(),
+        "rejection on stage `plan` must not lock unrelated stage `review`"
+    );
+    assert!(
+        !store
+            .has_person_rejection("run-imm", "plan", "escalation")
+            .unwrap(),
+        "rejection on `plan_decision` must not lock unrelated wait kind `escalation`"
+    );
 }

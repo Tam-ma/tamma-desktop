@@ -1712,6 +1712,7 @@ impl BrainService {
                 language: None,
             })
         } else {
+            crate::devruns::check_unsupported_start_labels(&raw_labels)?;
             IssueContext {
                 title: crate::protocol::WIRE_REQUEST_TITLE.to_owned(),
                 summary: String::new(),

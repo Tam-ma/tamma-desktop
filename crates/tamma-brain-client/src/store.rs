@@ -872,7 +872,7 @@ impl BrainStore {
             .lock()?
             .query_row(
                 "SELECT 1 FROM brain_person_rejected_stages
-                 WHERE run_id = ?1 AND (stage_id = ?2 OR wait_kind = ?3)
+                 WHERE run_id = ?1 AND stage_id = ?2 AND wait_kind = ?3
                  LIMIT 1",
                 params![run_id, stage_id, wait_kind],
                 |r| r.get(0),

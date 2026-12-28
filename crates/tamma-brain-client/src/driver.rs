@@ -2142,10 +2142,9 @@ impl RemoteRunDriver {
         let workflow_id = workflow_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
         let local_brief_context = if !exec.owns_local_brief_context() {
-            format_local_brief_context(
-                self.store.local_request(&run_id).ok().flatten().as_ref(),
-                &self.store.local_answers(&run_id).unwrap_or_default(),
-            )
+            let req = self.store.local_request(&run_id)?;
+            let answers = self.store.local_answers(&run_id)?;
+            format_local_brief_context(req.as_ref(), &answers)
         } else {
             None
         };

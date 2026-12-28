@@ -1399,6 +1399,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         "cancelled"
         | "review.missing_verdict"
         | "review_partial"
+        | "review_diff_unreadable"
         | "governance.denied"
         | "inputs.missing"
         | "inputs.stage_missing"

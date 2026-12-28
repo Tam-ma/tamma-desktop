@@ -12453,20 +12453,25 @@ impl Workflows {
         );
         // A settled answer on this gate's bookmark always takes precedence over subsequent
         // automation-level changes: an explicit refusal wins at every level.
-        if let Some(existing) = self.read(|c| get_bookmark(c, &gate_bookmark))? {
-            if !existing.is_open() {
-                return match existing
-                    .response
-                    .as_ref()
-                    .and_then(|r| r["decision"].as_str())
-                {
-                    Some("accept") => Ok(None),
-                    _ => Ok(Some(Step::Rejected {
-                        reason: "The approval request was declined.".into(),
-                    })),
-                };
+        let settled = |c: &rusqlite::Connection| -> Result<Option<Option<Step>>> {
+            if let Some(existing) = get_bookmark(c, &gate_bookmark)? {
+                if !existing.is_open() {
+                    return Ok(Some(
+                        match existing
+                            .response
+                            .as_ref()
+                            .and_then(|r| r["decision"].as_str())
+                        {
+                            Some("accept") => None,
+                            _ => Some(Step::Rejected {
+                                reason: "The approval request was declined.".into(),
+                            }),
+                        },
+                    ));
+                }
             }
-        }
+            Ok(None)
+        };
         let route = |tx: &rusqlite::Transaction<'_>| {
             crate::orc::agent::route_action_gate(
                 tx,
@@ -12479,18 +12484,25 @@ impl Workflows {
                 &now,
             )
         };
-        if resolved.decision != Decision::Human
-            && !self.read(|c| crate::orc::agent::gate_routed(c, &gate_bookmark))?
-        {
-            self.tx(|tx| {
-                let current = load_workflow(tx, &wf.workflow_id)?;
-                if current.generation == wf.generation
-                    && matches!(current.status.as_str(), "running" | "waiting")
-                {
-                    route(tx)?;
+        if resolved.decision != Decision::Human {
+            if let Some(outcome) = self.tx(|tx| {
+                if let Some(outcome) = settled(tx)? {
+                    return Ok(Some(outcome));
                 }
-                Ok(())
-            })?;
+                if !crate::orc::agent::gate_routed(tx, &gate_bookmark)? {
+                    let current = load_workflow(tx, &wf.workflow_id)?;
+                    if current.generation == wf.generation
+                        && matches!(current.status.as_str(), "running" | "waiting")
+                    {
+                        route(tx)?;
+                    }
+                }
+                Ok(None)
+            })? {
+                return Ok(outcome);
+            }
+        } else if let Some(outcome) = self.read(settled)? {
+            return Ok(outcome);
         }
         match resolved.decision {
             Decision::Automated => return Ok(None),
