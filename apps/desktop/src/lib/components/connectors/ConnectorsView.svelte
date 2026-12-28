@@ -68,6 +68,7 @@
   let statuses = $state<Record<string, AccountStatus>>({});
   let probing = $state<string | null>(null);
   let syncing = $state<string | null>(null);
+  let removingSync = $state<string | null>(null);
   let initialResources = $state<Record<string, string>>({});
   let connectModal = $state<{ catalogId: ConnectorCatalogId; reconnectAccount: ConnectorAccount | null } | null>(null);
   let confirmDisconnect = $state<string | null>(null);
@@ -142,9 +143,17 @@
   }
   async function syncNow(resource: string, account: ConnectorAccount): Promise<void> {
     const provider = i18n.t(`connectors.kind.${account.kind}`);
+    const activeProjectId = daemon.activeProject?.id ?? null;
     syncing = account.id;
     try {
-      const report = obj(await call({ op: "connector_sync_run", resource, account_id: account.id }));
+      const report = obj(
+        await call({
+          op: "connector_sync_run",
+          resource,
+          account_id: account.id,
+          ...(activeProjectId && resource.startsWith("repo:") ? { project_id: activeProjectId } : {}),
+        }),
+      );
       await loadStatus(account.id, false);
       if (report["partial"] === true) {
         const first = obj(arr(report["errors"])[0]);
@@ -159,6 +168,21 @@
       ui.notice = { level: "error", message: syncError(obj(e)["code"], provider, message(e)) };
     } finally {
       syncing = null;
+    }
+  }
+
+  async function removeSyncedResource(resource: string, account: ConnectorAccount): Promise<void> {
+    const provider = i18n.t(`connectors.kind.${account.kind}`);
+    const key = `${account.id}|${resource}`;
+    removingSync = key;
+    try {
+      await call({ op: "connector_sync_remove", account_id: account.id, resource });
+      await loadStatus(account.id, false);
+      ui.notice = { level: "info", message: i18n.t("connectors.syncRemoved", { resource, provider }) };
+    } catch (e) {
+      ui.notice = { level: "error", message: message(e) };
+    } finally {
+      removingSync = null;
     }
   }
 
@@ -309,9 +333,11 @@
                       <button type="button" class="btn btn-sm btn-ghost" data-testid="connector-sync-first-{a.id}" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
                     {/if}
                     {#each st.sync as c (c.resource)}
+                      {@const removeKey = `${a.id}|${c.resource}`}
                       <span class="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 {c.stale ? 'text-warn' : ''}">
                         <span class="font-mono">{c.resource}</span>· {c.syncedAt ? i18n.t("connectors.syncedAt", { time: i18n.time(c.syncedAt) }) : i18n.t("connectors.neverSynced")}
-                        <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing !== null} onclick={() => void syncNow(c.resource, a)} data-testid="connector-sync-{a.id}-{c.resource}">{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                        <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing !== null || removingSync !== null} onclick={() => void syncNow(c.resource, a)} data-testid="connector-sync-{a.id}-{c.resource}">{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                        <button type="button" class="btn btn-sm btn-ghost !h-5 text-muted hover:text-danger" disabled={syncing !== null || removingSync !== null} onclick={() => void removeSyncedResource(c.resource, a)} data-testid="connector-sync-remove-{a.id}-{c.resource}">{removingSync === removeKey ? i18n.t("connectors.removingSync") : i18n.t("connectors.removeSync")}</button>
                       </span>
                     {/each}
                     {#if st.budget}<span>{i18n.t("connectors.budget", { remaining: st.budget.remaining, limit: st.budget.limit })}</span>{/if}

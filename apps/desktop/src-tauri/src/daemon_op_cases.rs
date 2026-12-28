@@ -318,6 +318,7 @@ cases! {
     ConnectorRepoConsentRecord "connector_repo_consent_record" => "connector.repo_consent.record", r#"{"run_id":"run-1","host":"github.com","repo":"other/repo","action":"forge.pr.read","access":"read","decision":"allow"}"#;
     ConnectorAccountStatus "connector_account_status" => "connector.account.status", r#"{"account_id":"gh-work","probe":true}"#;
     ConnectorSyncRun "connector_sync_run" => "connector.sync.run", r#"{"resource":"github_project:PVT_demo"}"#;
+    ConnectorSyncRemove "connector_sync_remove" => "connector.sync.remove", r#"{"account_id":"gh-work","resource":"repo:acme/app"}"#;
     StackList "stack_list" => "stack.list", "{}";
     StackMerge "stack_merge" => "stack.merge", r#"{"stack_id":"s1","confirmed":true}"#
         => r#"{"stack_id":"s1","confirmed":true,"command_id":"<uuid>"}"#;

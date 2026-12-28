@@ -12,6 +12,7 @@
   import {
     catalogEntry,
     normalizeResources,
+    repoSlugFromRemoteUrl,
     sanitizeConnectorError,
     type ConnectorAccount,
     type ConnectorCatalogId,
@@ -65,10 +66,24 @@
   let loadingResources = $state(false);
   let resourcesWarning = $state<string | null>(null);
   let selectedResources = $state<string[]>([]);
+  let resourceQuery = $state("");
+  let projectRepoIds = $state<string[]>([]);
   let customResource = $state("");
   let syncing = $state(false);
   let syncSummary = $state<string | null>(null);
   let syncError = $state<string | null>(null);
+
+  const filteredResources = $derived.by(() => {
+    const q = resourceQuery.trim().toLowerCase();
+    if (!q) return resources;
+    return resources.filter(
+      (r) => r.label.toLowerCase().includes(q) || (r.description?.toLowerCase().includes(q) ?? false),
+    );
+  });
+
+  function isProjectResource(id: string): boolean {
+    return projectRepoIds.includes(id.toLowerCase());
+  }
 
   $effect(() => {
     const isOpen = open;
@@ -95,6 +110,8 @@
       loadingResources = false;
       resourcesWarning = null;
       selectedResources = [];
+      resourceQuery = "";
+      projectRepoIds = [];
       customResource = "";
       syncing = false;
       syncSummary = null;
@@ -160,18 +177,59 @@
     await loadResources(id);
   }
 
+  async function loadProjectRepoIds(): Promise<string[]> {
+    const activeProjectId = daemon.activeProject?.id;
+    if (!activeProjectId || item.kind === "linear" || item.kind === "jira") return [];
+    const expectedHost = (boundHost || item.defaultHost || "").toLowerCase();
+    const found = new Set<string>();
+    try {
+      const raw = obj(await call({ op: "project_repos_list", project_id: activeProjectId }));
+      for (const entry of arr(raw["repos"])) {
+        const r = obj(entry);
+        if (s(r["state"], "active") === "excluded") continue;
+        const slug = repoSlugFromRemoteUrl(s(r["remote_url"]), expectedHost || undefined);
+        if (slug) found.add(`repo:${slug.toLowerCase()}`);
+      }
+    } catch {
+      // Best-effort: older mocks or non-git projects may not have discovered repos.
+    }
+    try {
+      const raw = obj(await call({ op: "connector_project_repo_get", project_id: activeProjectId }));
+      const confirmed = obj(raw["confirmed"]);
+      const repo = s(confirmed["repo"]);
+      const confirmedHost = s(confirmed["host"]).toLowerCase();
+      if (repo && (!expectedHost || !confirmedHost || confirmedHost === expectedHost)) {
+        found.add(`repo:${repo.toLowerCase()}`);
+      }
+    } catch {
+      // Best-effort.
+    }
+    return [...found];
+  }
+
   async function loadResources(accountId: string): Promise<void> {
     loadingResources = true;
     resourcesWarning = null;
     syncError = null;
+    resourceQuery = "";
     try {
-      const list = normalizeResources(await call({ op: "connector_account_resources", account_id: accountId }));
-      resources = list;
-      if (list.length > 0) {
-        selectedResources = [list[0]!.id];
-      }
+      const [rawResources, suggested] = await Promise.all([
+        call({ op: "connector_account_resources", account_id: accountId }),
+        loadProjectRepoIds(),
+      ]);
+      const list = normalizeResources(rawResources);
+      const suggestedSet = new Set(suggested);
+      projectRepoIds = suggested;
+      // Put the open project's own repository first; leave everything unchecked by default
+      // (except Linear's single workspace resource) so nothing is synced by accident.
+      resources = [
+        ...list.filter((r) => suggestedSet.has(r.id.toLowerCase())),
+        ...list.filter((r) => !suggestedSet.has(r.id.toLowerCase())),
+      ];
+      selectedResources = item.kind === "linear" && resources.length > 0 ? [resources[0]!.id] : [];
     } catch (e) {
       resourcesWarning = friendlyConnectError(e);
+      projectRepoIds = [];
       if (item.kind === "linear") {
         resources = [
           {
@@ -294,9 +352,32 @@
     syncSummary = null;
     let completed = 0;
     const partialErrors: string[] = [];
+    const activeProjectId = daemon.activeProject?.id ?? null;
     try {
       for (const resource of targets) {
-        const report = obj(await call({ op: "connector_sync_run", account_id: boundAccountId, resource }));
+        if (activeProjectId && resource.startsWith("repo:")) {
+          const slug = resource.slice(5);
+          const shouldConfirm =
+            isProjectResource(resource) || (projectRepoIds.length === 0 && targets.length === 1);
+          if (shouldConfirm) {
+            const matched = resources.find((r) => r.id.toLowerCase() === resource.toLowerCase());
+            await call({
+              op: "connector_project_repo_confirm",
+              project_id: activeProjectId,
+              host: boundHost || item.defaultHost || "github.com",
+              repo: slug,
+              ...(matched?.repoId ? { repo_id: matched.repoId } : {}),
+            });
+          }
+        }
+        const report = obj(
+          await call({
+            op: "connector_sync_run",
+            account_id: boundAccountId,
+            resource,
+            ...(activeProjectId && resource.startsWith("repo:") ? { project_id: activeProjectId } : {}),
+          }),
+        );
         if (report["partial"] === true) {
           const first = obj(arr(report["errors"])[0]);
           partialErrors.push(formatSyncReportFailure(first["code"], resource, first["message"]));
@@ -312,6 +393,7 @@
       } else {
         syncSummary = targets.length === 1 ? `Synced ${targets[0]}.` : `Synced ${targets.length} items.`;
         ui.notice = { level: "info", message: syncSummary };
+        close();
       }
     } catch (e) {
       syncError = friendlyConnectError(e);
@@ -527,24 +609,47 @@
               {#if loadingResources}
                 <p class="text-muted" role="status">Loading repositories and projects…</p>
               {:else if resources.length > 0}
-                <ul class="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-line bg-surface-2 p-2">
-                  {#each resources as r (r.id)}
-                    <li>
-                      <label class="flex cursor-pointer items-start gap-2 rounded px-1.5 py-1 hover:bg-hover">
-                        <input data-testid="connector-resource-{r.id}"
-                          type="checkbox"
-                          class="mt-0.5"
-                          checked={selectedResources.includes(r.id)}
-                          onchange={() => toggleResource(r.id)}
-                        />
-                        <span class="min-w-0 flex-1">
-                          <span class="block font-medium text-fg">{r.label}</span>
-                          {#if r.description}<span class="block truncate text-2xs text-muted">{r.description}</span>{/if}
-                        </span>
-                      </label>
-                    </li>
-                  {/each}
-                </ul>
+                {#if item.kind !== "linear"}
+                  <input {...plainText} data-testid="connector-resource-search"
+                    type="search"
+                    class="field h-8 text-xs"
+                    aria-label={i18n.t("connectors.searchPlaceholder")}
+                    placeholder={i18n.t("connectors.searchPlaceholder")}
+                    bind:value={resourceQuery}
+                    autocomplete="off"
+                  />
+                {/if}
+                {#if filteredResources.length > 0}
+                  <ul class="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-line bg-surface-2 p-2">
+                    {#each filteredResources as r (r.id)}
+                      <li>
+                        <label class="flex cursor-pointer items-start gap-2 rounded px-1.5 py-1 hover:bg-hover">
+                          <input data-testid="connector-resource-{r.id}"
+                            type="checkbox"
+                            class="mt-0.5"
+                            checked={selectedResources.includes(r.id)}
+                            onchange={() => toggleResource(r.id)}
+                          />
+                          <span class="min-w-0 flex-1">
+                            <span class="flex items-center gap-1.5 font-medium text-fg">
+                              <span class="truncate">{r.label}</span>
+                              {#if isProjectResource(r.id)}
+                                <span class="chip !h-4 shrink-0 text-2xs text-accent" data-testid="connector-resource-project-badge">
+                                  {i18n.t("connectors.thisProject")}
+                                </span>
+                              {/if}
+                            </span>
+                            {#if r.description}<span class="block truncate text-2xs text-muted">{r.description}</span>{/if}
+                          </span>
+                        </label>
+                      </li>
+                    {/each}
+                  </ul>
+                {:else}
+                  <p class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-xs text-muted" data-testid="connector-resource-no-match">
+                    {i18n.t("connectors.noMatchingResources")}
+                  </p>
+                {/if}
               {/if}
 
               {#if item.kind !== "linear"}

@@ -30,5 +30,5 @@ it("rechecks the CLI and recovers when it disappears between detection and conse
   removed = false;
   await fireEvent.click(screen.getByTestId("connector-gh-cli-confirm"));
   expect(await screen.findByText("Shared release notes")).toBeVisible();
-  expect(screen.getByRole("checkbox", { name: /Team repository/ })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /Team repository/ })).not.toBeChecked();
 });

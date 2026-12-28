@@ -116,6 +116,7 @@ pub(crate) async fn dispatch(
         "connector.account.resources"
             | "connector.project_repo.confirm"
             | "connector.repo_consent.record"
+            | "connector.sync.remove"
     ) && peer.user_session != super::UserSessionKind::DesktopCapability
     {
         return Err(RpcError::new(
