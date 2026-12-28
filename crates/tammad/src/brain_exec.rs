@@ -3167,32 +3167,13 @@ fn resolve_tracker_matrix_id(action: &str) -> Option<&'static str> {
 }
 
 impl DaemonExecutor {
-    /// Byte cap for argv-based CLI harnesses (`opencode` CLI, `cursor`, `gemini`) whose
-    /// prompt is passed as a command-line argument (Linux 128 KB/arg, Windows 32 KB total).
-    fn argv_prompt_diff_limit() -> usize {
-        #[cfg(windows)]
-        {
-            24 * 1024
-        }
-        #[cfg(not(windows))]
-        {
-            96 * 1024
-        }
-    }
-
-    /// Byte cap for review diffs: 256 KB when every admissible account delivers prompts via
-    /// stdin/JSON-RPC/HTTP, or platform argv headroom (96 KB Unix, 24 KB Windows) when an
-    /// argv-based CLI account (`opencode` CLI, `cursor`, `gemini`) is configured. Reviewer
-    /// independence is never altered by diff size.
+    /// Byte cap for review diffs, shared with the pre-merge check (`ProviderHub::review_diff_limit`).
     fn review_diff_limit(&self) -> usize {
-        let Some(hub) = self.hub.as_ref() else {
-            return tamma_workflows::cloud_inputs::MAX_REVIEW_DIFF;
-        };
-        if hub.has_argv_prompt_account() {
-            Self::argv_prompt_diff_limit()
-        } else {
-            tamma_workflows::cloud_inputs::MAX_REVIEW_DIFF
-        }
+        self.hub
+            .as_ref()
+            .map_or(tamma_workflows::cloud_inputs::MAX_REVIEW_DIFF, |h| {
+                h.review_diff_limit()
+            })
     }
 
     fn current_worktree_branch(&self) -> Option<String> {
@@ -4171,6 +4152,23 @@ impl DaemonExecutor {
                         .ok()
                         .is_some_and(|d| self.is_partial_review_blocked(&d, full_hash));
                     if already_blocked {
+                        let branch = self.current_worktree_branch();
+                        let notice = tamma_workflows::cloud_inputs::format_partial_review_notice(
+                            bd,
+                            branch.as_deref(),
+                        );
+                        if let Ok(mut d_guard) = self.delivery.lock() {
+                            self.record_partial_review_block(
+                                &mut d_guard,
+                                tamma_workflows::cloud_inputs::PartialReviewBlock {
+                                    hash: full_hash.clone(),
+                                    note: notice,
+                                    run_id: ctx.run_id.to_owned(),
+                                    stage_id: d.stage_id.clone(),
+                                    step_seq: d.step_seq,
+                                },
+                            );
+                        }
                         return SeatReviewOutcome::Aborted(CallOutcome {
                             status: CallStatus::Blocked,
                             review_approved: None,

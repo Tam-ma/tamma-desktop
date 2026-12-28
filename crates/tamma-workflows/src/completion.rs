@@ -139,7 +139,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 13;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 14;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -9273,10 +9273,7 @@ impl AskInputs {
             .map(|d| String::from_utf8_lossy(&d.stdout).into_owned())
             .filter(|d| !d.trim().is_empty())?;
         let asked = source_labels(&self.sources);
-        #[cfg(windows)]
-        let premerge_diff_limit = 24 * 1024;
-        #[cfg(not(windows))]
-        let premerge_diff_limit = 96 * 1024;
+        let premerge_diff_limit = chat.max_review_diff_bytes();
         let bounded_diff = crate::inputs::format_bounded_diff(&diff, premerge_diff_limit);
         let mut data = json!({
             "sources": self.sources,
@@ -9491,7 +9488,21 @@ impl AskInputs {
         }
         let first = parse_reply(reply, &request);
         let (assessment, groups, mut items, verdict) = match first {
-            ParseOutcome::NonJsonProse => return None,
+            ParseOutcome::NonJsonProse => {
+                if bounded_diff.partial {
+                    return Some(AskRead {
+                        check: Check::new(
+                            DoneGate::AskCompleted,
+                            Err(crate::inputs::format_partial_review_notice(
+                                &bounded_diff,
+                                None,
+                            )),
+                        ),
+                        reuse: None,
+                    });
+                }
+                return None;
+            }
             ParseOutcome::NegativePreserved { verdict, open } => {
                 return fail_closed_on_malformed_json.then(|| AskRead {
                     check: Check::new(DoneGate::AskCompleted, verdict).with_open(open),
@@ -14300,6 +14311,65 @@ mod tests {
                 .expect("premerge_repair_note");
             assert!(repair.contains("big_b.txt"), "{repair}");
             assert!(!repair.contains("Complete the missing parts"), "{repair}");
+
+            // Non-JSON prose on a partial diff must still fail closed (never return None).
+            let prose_chat = ScriptedAskChat {
+                replies: Mutex::new(std::collections::VecDeque::from([
+                    "Looks great to me, ship it!".into(),
+                ])),
+                prompts: Mutex::new(Vec::new()),
+            };
+            let prose_read = big_inputs
+                .asked_before_merge(&r.wf, git, &prose_chat, make_req(), true)
+                .expect("partial diff with non-JSON prose must fail closed, not return None");
+            assert!(!prose_read.check.ok);
+            assert!(prose_read.reuse.is_none());
+
+            // A 150 KB change (under 256 KB) must pass pre-merge check and remain reusable.
+            let med = "m".repeat(150 * 1024);
+            std::fs::write(big_repo.join("med.txt"), format!("{med}\n")).unwrap();
+            let _ = std::fs::remove_file(big_repo.join("big_a.txt"));
+            let _ = std::fs::remove_file(big_repo.join("big_b.txt"));
+            git.cmd(&big_repo).args(["add", "-A"]).run().unwrap();
+            git.cmd(&big_repo)
+                .args(["commit", "-q", "-m", "150kb change"])
+                .run()
+                .unwrap();
+            let med_sha = git
+                .cmd(&big_repo)
+                .args(["rev-parse", "HEAD"])
+                .run()
+                .unwrap()
+                .text()
+                .trim()
+                .to_owned();
+            let med_inputs = AskInputs {
+                generation: 1,
+                repo: big_repo.clone(),
+                worktree_id: None,
+                parent: base_sha,
+                head: med_sha,
+                sources: vec!["Asked item ASK-1: Add 150 KB change".into()],
+                requirements: None,
+                ledger: None,
+                plan: json!([]),
+                replies: Value::Null,
+            };
+            let med_chat = ScriptedAskChat {
+                replies: Mutex::new(std::collections::VecDeque::from([
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"150 KB change done","done":true}]],"tasks":[]}"#.into(),
+                ])),
+                prompts: Mutex::new(Vec::new()),
+            };
+            let med_read = med_inputs
+                .asked_before_merge(&r.wf, git, &med_chat, make_req(), true)
+                .expect("150 KB pre-merge read");
+            assert!(
+                med_read.check.ok,
+                "150 KB change must pass pre-merge check: {:?}",
+                med_read.check
+            );
+            assert!(med_read.reuse.is_some());
         }
 
         // If the retry ALSO mismatches, still fail closed (never pass unverified).

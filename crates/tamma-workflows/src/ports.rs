@@ -3386,6 +3386,11 @@ pub trait ChatModel: Send + Sync + Debug {
         None
     }
 
+    /// Byte cap for pre-merge review diffs sent through this chat model.
+    fn max_review_diff_bytes(&self) -> usize {
+        crate::inputs::MAX_REVIEW_DIFF
+    }
+
     /// Runs a reply turn that can also be aborted early via a per-call cancel flag (used by
     /// bounded-timeout callers so a cancel before registration only affects that one call).
     fn reply_cancellable(
@@ -3467,6 +3472,10 @@ impl ChatModel for HubChat {
 
     fn has_approval_gated_program(&self) -> Option<bool> {
         Some(self.hub.has_approval_gated_account())
+    }
+
+    fn max_review_diff_bytes(&self) -> usize {
+        self.hub.review_diff_limit()
     }
 
     fn forget_turn(&self, req: &ChatRequest) {
