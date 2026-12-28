@@ -856,6 +856,9 @@ pub(crate) fn is_reserved_cloud_output_key(key: &str) -> bool {
             | "visual_verify"
             | "planned"
             | "failure_baseline"
+            | "repo_confirm_wait"
+            | "repo_confirm_expected"
+            | "test_command_wait"
     )
 }
 

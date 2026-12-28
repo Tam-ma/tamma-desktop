@@ -270,16 +270,15 @@ impl Drop for RepoConfirmWaiterGuard {
     }
 }
 
-fn task_has_waiting_local_workflow(tx: &Connection, task_id: &str) -> bool {
-    tx.query_row(
-        "SELECT 1 FROM workflows WHERE status IN ('running', 'waiting') AND json_extract(outputs, '$.repo_confirm_wait') = ?1 LIMIT 1",
-        [task_id],
-        |_| Ok(()),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
+fn task_has_waiting_local_workflow(tx: &Connection, task_id: &str) -> Result<bool> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM workflows WHERE status IN ('running', 'waiting') AND json_extract(outputs, '$.repo_confirm_wait') = ?1 LIMIT 1",
+            [task_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// Result of resolving the live GitHub `origin` push target for a project during `answer`.
@@ -1003,7 +1002,7 @@ pub(crate) fn answer(
         workflows.claim_live_repo_confirm_waiters(&task.task_id)
     };
     let has_waiter =
-        !claimed_tokens.is_empty() || task_has_waiting_local_workflow(tx, &task.task_id);
+        !claimed_tokens.is_empty() || task_has_waiting_local_workflow(tx, &task.task_id)?;
     let remembered = payload["remember_local_only"] == true;
     let (resumed, notice) = match choice {
         "declined" => (false, None),
