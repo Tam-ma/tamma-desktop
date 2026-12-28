@@ -402,8 +402,9 @@ impl std::ops::Deref for Workflows {
     }
 }
 
-/// One registered in-process waiter `(token, optional deadline)` for a `repo_confirm` card.
-pub(crate) type RepoConfirmWaiterEntry = (u64, Option<std::time::Instant>);
+/// One registered in-process waiter for a `repo_confirm` card:
+/// `(token, optional deadline, claimed_by_answer)`.
+pub(crate) type RepoConfirmWaiterEntry = (u64, Option<std::time::Instant>, bool);
 
 #[doc(hidden)]
 pub struct WorkflowState {

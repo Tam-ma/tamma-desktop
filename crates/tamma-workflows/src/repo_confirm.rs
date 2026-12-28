@@ -215,11 +215,41 @@ pub struct RepoConfirmWaiterGuard {
     token: u64,
 }
 
+impl RepoConfirmWaiterGuard {
+    /// Atomically checks whether this waiter has expired without being claimed by a
+    /// committed `repo_confirm` answer. If it has expired and was NOT claimed, removes this
+    /// waiter under the lock and returns `true` (meaning a later answer will see no live
+    /// waiter and return `resumed: false`). If an answer already claimed this waiter before
+    /// the deadline, returns `false` so the waiter proceeds to read the answer and start.
+    pub fn expire_if_unclaimed(&self, deadline: std::time::Instant) -> bool {
+        let now = std::time::Instant::now();
+        if now < deadline {
+            return false;
+        }
+        let Ok(mut map) = self.workflows.live_repo_confirm_waiters.lock() else {
+            return true;
+        };
+        if let Some(entries) = map.get_mut(&self.task_id) {
+            if let Some(pos) = entries.iter().position(|(tok, _, _)| *tok == self.token) {
+                if entries[pos].2 {
+                    // Already claimed by a committed answer before expiry: do NOT expire.
+                    return false;
+                }
+                entries.remove(pos);
+                if entries.is_empty() {
+                    map.remove(&self.task_id);
+                }
+            }
+        }
+        true
+    }
+}
+
 impl Drop for RepoConfirmWaiterGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.workflows.live_repo_confirm_waiters.lock() {
             if let Some(entries) = map.get_mut(&self.task_id) {
-                entries.retain(|(tok, _)| *tok != self.token);
+                entries.retain(|(tok, _, _)| *tok != self.token);
                 if entries.is_empty() {
                     map.remove(&self.task_id);
                 }
@@ -264,7 +294,7 @@ impl Workflows {
         if let Ok(mut map) = self.live_repo_confirm_waiters.lock() {
             map.entry(task_id.to_owned())
                 .or_default()
-                .push((token, deadline));
+                .push((token, deadline, false));
         }
         RepoConfirmWaiterGuard {
             workflows: self.clone(),
@@ -273,15 +303,31 @@ impl Workflows {
         }
     }
 
-    pub(crate) fn has_live_repo_confirm_waiter(&self, task_id: &str) -> bool {
+    /// Atomically claims all still-live waiters for `task_id` under the lock and returns
+    /// whether at least one live waiter was claimed (coordinating with `expire_if_unclaimed`
+    /// so `resumed: true` and waiter expiry can never disagree).
+    pub(crate) fn claim_live_repo_confirm_waiters(&self, task_id: &str) -> bool {
         let now = std::time::Instant::now();
-        self.live_repo_confirm_waiters
-            .lock()
-            .map(|map| {
-                map.get(task_id)
-                    .is_some_and(|entries| entries.iter().any(|(_, dl)| dl.is_none_or(|d| now < d)))
-            })
-            .unwrap_or(false)
+        let Ok(mut map) = self.live_repo_confirm_waiters.lock() else {
+            return false;
+        };
+        let Some(entries) = map.get_mut(task_id) else {
+            return false;
+        };
+        let mut claimed_any = false;
+        entries.retain_mut(|(_, dl, claimed)| {
+            if *claimed || dl.is_none_or(|d| now < d) {
+                *claimed = true;
+                claimed_any = true;
+                true
+            } else {
+                false
+            }
+        });
+        if entries.is_empty() {
+            map.remove(task_id);
+        }
+        claimed_any
     }
 
     /// Reads the live GitHub `origin` push target for `(project_id, repo)` regardless of
@@ -794,7 +840,7 @@ pub(crate) fn answer(
             },
         }));
     }
-    let has_waiter = workflows.has_live_repo_confirm_waiter(&task.task_id)
+    let has_waiter = workflows.claim_live_repo_confirm_waiters(&task.task_id)
         || task_has_waiting_local_workflow(tx, &task.task_id);
     let remembered = payload["remember_local_only"] == true;
     let (resumed, notice) = match choice {
