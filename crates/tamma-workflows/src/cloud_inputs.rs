@@ -239,7 +239,7 @@ fn evict_excess(steps: &mut Vec<KeptStep>, locks: &[HashLock]) -> Vec<(String, S
     evicted.retain(|(run, stage)| {
         !steps
             .iter()
-            .any(|s| s.run_id == *run && s.stage_id == *stage)
+            .any(|s| s.role != "user" && s.run_id == *run && s.stage_id == *stage)
     });
     evicted
 }
