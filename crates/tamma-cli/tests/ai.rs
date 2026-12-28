@@ -563,7 +563,16 @@ async fn tamma_ai_free_and_paid_flows() {
         .map(|(_, body)| body)
         .collect();
     assert_eq!(responds.len(), 1);
-    assert_eq!(responds[0]["answer"], ANSWER);
+    assert!(
+        responds[0].get("answer").is_none() || responds[0]["answer"].is_null(),
+        "CLI wait answer text must stay local and never leave on the wire: {}",
+        responds[0]
+    );
+    assert!(
+        !responds[0].to_string().contains(ANSWER),
+        "CLI wait answer leaked on the wire: {}",
+        responds[0]
+    );
     assert_eq!(responds[0]["answered_by"], "user");
     let v = ok(&tamma_async(p, &["ai", "run", "events", &paused_id, "--json"]).await);
     assert_eq!(v["command"], "ai.run.events");

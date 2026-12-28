@@ -82,7 +82,16 @@ async fn paused_run_consumes_the_desktop_answer_and_records_its_choice() {
         .filter(|(path, _)| path == "/v1/workflows/respond")
         .collect();
     assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0].1["answer"], answer);
+    assert!(
+        answers[0].1.get("answer").is_none() || answers[0].1["answer"].is_null(),
+        "person wait answer text must stay local and never leave on the wire: {}",
+        answers[0].1
+    );
+    assert!(
+        !answers[0].1.to_string().contains(answer),
+        "person wait answer leaked on the wire: {}",
+        answers[0].1
+    );
     assert_eq!(answers[0].1["answered_by"], "user");
     daemon.shutdown().await;
 }

@@ -400,7 +400,7 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
         .iter()
         .find(|b| b["workflow_id"] == debug::WORKFLOW_ID)
         .unwrap();
-    assert_eq!(debug_start["issue"]["title"], "Desktop bug report");
+    assert_eq!(debug_start["issue"]["title"], "-");
     assert_eq!(
         debug_start["run_context"], req_ctx,
         "the same run context as the requirements run"
