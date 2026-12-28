@@ -1034,6 +1034,29 @@ impl BoundedDiff {
     }
 }
 
+fn parse_diff_git_path(rest: &str) -> String {
+    let trimmed = rest.trim_end_matches(['\r', '\n']);
+    // For symmetric `a/<P> b/<P>` headers (including synthetic untracked headers where `<P>`
+    // itself contains `" b/"`), split at the exact midpoint so embedded `" b/"` never misparses.
+    if let Some(after_a) = trimmed.strip_prefix("a/") {
+        if let Some(mid) = after_a.len().checked_sub(3) {
+            if mid.is_multiple_of(2) {
+                let half = mid / 2;
+                if after_a.is_char_boundary(half)
+                    && after_a.as_bytes().get(half..half + 3) == Some(b" b/")
+                    && after_a[..half] == after_a[half + 3..]
+                {
+                    return after_a[..half].trim_matches('"').to_owned();
+                }
+            }
+        }
+    }
+    trimmed
+        .rsplit_once(" b/")
+        .map(|(_, b)| b.trim_matches('"').to_owned())
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
 /// Parses `(byte_offset, path)` for each `diff --git a/<old> b/<new>` header in `text`.
 fn diff_file_sections(text: &str) -> Vec<(usize, String)> {
     let mut sections = Vec::new();
@@ -1041,11 +1064,7 @@ fn diff_file_sections(text: &str) -> Vec<(usize, String)> {
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(rest) = trimmed.strip_prefix("diff --git ") {
-            let path = rest
-                .split_once(" b/")
-                .map(|(_, b)| b.trim_matches('"').to_owned())
-                .unwrap_or_else(|| rest.to_owned());
-            sections.push((offset, path));
+            sections.push((offset, parse_diff_git_path(rest)));
         }
         offset += line.len();
     }
@@ -1768,5 +1787,21 @@ mod tests {
             assert!(b_ar.shown_bytes <= limit);
             assert!(b_ar.shown.is_char_boundary(b_ar.shown.len()));
         }
+
+        // 5. Oversized file whose name contains `" b/"` is parsed once and marked `omitted`, never `shown`.
+        let tricky_name = "foo b/bar".to_owned();
+        let tricky_diff = format!(
+            "diff --git a/{tricky_name} b/{tricky_name}\nnew file mode 100644\n# content not shown: too large to review (3000000 bytes)\n"
+        );
+        let b_tricky = format_bounded_diff_with_omitted(
+            &tricky_diff,
+            4096,
+            std::slice::from_ref(&tricky_name),
+        );
+        assert!(b_tricky.partial);
+        assert_eq!(b_tricky.all_files, vec![tricky_name.clone()]);
+        assert_eq!(b_tricky.omitted_files, vec![tricky_name]);
+        assert!(b_tricky.shown.contains("- foo b/bar (omitted)\n"));
+        assert!(!b_tricky.shown.contains("(shown)"));
     }
 }
