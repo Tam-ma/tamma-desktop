@@ -1560,6 +1560,7 @@ fn run_exit(status: &str) -> Exit {
         | "running"
         | "awaiting_children"
         | "awaiting_human"
+        | "awaiting_repo_confirm"
         | "awaiting_test_command" => Exit::Ok,
         "escalated" => Exit::Governance,
         "suspended" => Exit::Unavailable,
@@ -1808,6 +1809,10 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                     .await?;
                 let st = cell(&v, &["status"]);
                 let mut human = match st.as_str() {
+                    "awaiting_repo_confirm" => format!(
+                        "waiting for repository confirmation · task {}\nConfirm this project's repository in Tamma Desktop. The run starts once it is confirmed.",
+                        cell(&v["repo_confirm"], &["task_id"])
+                    ),
                     "awaiting_test_command" => format!(
                         "waiting for the test command · task {}\nConfirm, edit or decline the command that checks work in this project in Tamma Desktop. The run starts once it is confirmed.",
                         cell(&v["test_command"], &["task_id"])

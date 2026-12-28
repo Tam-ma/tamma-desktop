@@ -427,6 +427,10 @@ pub struct WorkflowState {
     /// Ref-counted in-process deferred `brain.run.start` waiters for `repo_confirm` cards
     /// (RAM only; cleared on restart or when every waiter for a card exits).
     pub(crate) live_repo_confirm_waiters: Mutex<HashMap<String, usize>>,
+    /// RAM-only map from `project_id` to the project folder observed at `repo_confirm_stage`,
+    /// used to re-validate the live git `origin` push URL when the card is answered (never
+    /// persisted or emitted in events).
+    pub(crate) repo_confirm_paths: Mutex<HashMap<String, PathBuf>>,
     /// One optional read per run, shared by diff review and the premerge decision.
     pub(crate) review_asks: Mutex<HashMap<String, Arc<crate::completion::ReviewAsk>>>,
     /// Failed or merged checkout removals, keyed by the reader's driver id under `driving`.
@@ -615,6 +619,7 @@ impl Workflows {
             dev_file_issues: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
             live_repo_confirm_waiters: Mutex::new(HashMap::new()),
+            repo_confirm_paths: Mutex::new(HashMap::new()),
             review_asks: Mutex::new(HashMap::new()),
             checkout_cleanups: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),

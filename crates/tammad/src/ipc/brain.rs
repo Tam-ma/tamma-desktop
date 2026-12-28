@@ -416,39 +416,46 @@ async fn repo_confirm_stage(
                 let _waiter = workflows.register_repo_confirm_waiter(&task_id);
                 let answer = wait_for_repo_confirm(&workflows, &task_id, None).await?;
                 return match answer {
-                    Some(RepoConfirmState::Confirmed(_)) => {
-                        // Re-verify against the live `origin` push URL in case it changed while
-                        // the card was pending.
-                        match workflows
-                            .repo_confirm_stage(&project, &folder)
-                            .map_err(wf_error)?
-                        {
-                            RepoConfirmState::Confirmed(_) => Ok(None),
-                            RepoConfirmState::Asked {
-                                task_id: new_task,
-                                host: new_host,
-                                repo: new_repo,
-                                ..
-                            } => Err(RpcError::new(
+                    Some(RepoConfirmState::Confirmed(answered_repo)) => {
+                        // Require a positive match between the confirmed repository and the live
+                        // `origin` push URL (if `origin` was removed, switched to an unsupported
+                        // host, or switched to another repo while pending, do not start).
+                        let live = workflows
+                            .live_github_push_target(&project, &folder)
+                            .map_err(wf_error)?;
+                        match live {
+                            Some((_, live_slug))
+                                if !answered_repo.is_empty()
+                                    && live_slug.eq_ignore_ascii_case(&answered_repo) =>
+                            {
+                                Ok(None)
+                            }
+                            Some((_, live_slug)) => Err(RpcError::new(
                                 ErrorCode::Conflict,
                                 format!(
-                                    "The project's push address changed to `{new_repo}` while waiting for confirmation. Confirm `{new_repo}` before starting."
+                                    "The project's push address changed to `{live_slug}` while waiting for confirmation. Confirm `{live_slug}` before starting."
                                 ),
                             )
                             .with_data(json!({
-                                "code": "REPO_CONFIRM.REQUIRED",
-                                "task_id": new_task,
-                                "host": new_host,
-                                "repo": new_repo,
+                                "code": "REPO_CONFIRM.MISMATCH",
+                                "origin": live_slug,
+                                "chosen": answered_repo,
                             }))),
-                            _ => Err(RpcError::new(
+                            None => Err(RpcError::new(
                                 ErrorCode::Conflict,
-                                "Repository confirmation is no longer valid. Nothing was sent to Tamma AI.",
+                                "The project's git push address changed while waiting for confirmation. Please start the run again.",
                             )
-                            .with_data(json!({"code": "REPO_CONFIRM.DECLINED"}))),
+                            .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"}))),
                         }
                     }
                     Some(RepoConfirmState::LocalOnly) => {
+                        // Still require a confirmed test command before calling POST /v1/workflows/start.
+                        if let Some(early) =
+                            test_command_stage(state, peer, brain, raw.clone(), person, true)
+                                .await?
+                        {
+                            return Ok(Some(early));
+                        }
                         // Start the run in local-only mode right here.
                         let p: tamma_brain_client::RunStartParams = params(Some(raw))?;
                         let cached_dc = cached_delivers_changes(brain, p.workflow_id.trim());
@@ -500,19 +507,46 @@ async fn repo_confirm_stage(
                 )
                 .await;
                 let local_only = match answer {
-                    Ok(Some(RepoConfirmState::Confirmed(_))) => {
-                        // Re-verify against the live `origin` push URL in case it changed while
-                        // the card was pending.
+                    Ok(Some(RepoConfirmState::Confirmed(answered_repo))) => {
+                        // Require a positive match with the live `origin` push URL; if `origin`
+                        // was removed, changed to an unsupported host, or changed to another
+                        // repo while pending, do not start.
                         match deferred_workflows
-                            .repo_confirm_stage(&deferred_project, &deferred_folder)
+                            .live_github_push_target(&deferred_project, &deferred_folder)
                         {
-                            Ok(RepoConfirmState::Confirmed(_)) => false,
+                            Ok(Some((_, live_slug)))
+                                if !answered_repo.is_empty()
+                                    && live_slug.eq_ignore_ascii_case(&answered_repo) =>
+                            {
+                                false
+                            }
                             _ => return,
                         }
                     }
                     Ok(Some(RepoConfirmState::LocalOnly)) => true,
                     _ => return,
                 };
+                // Also chain the pre-start test command gate BEFORE calling POST /v1/workflows/start.
+                if deferred_workflows.has_test_command_store() {
+                    use tamma_workflows::test_command::TestCommandState;
+                    match deferred_workflows
+                        .test_command_stage(&deferred_project, &deferred_folder)
+                    {
+                        Ok(TestCommandState::Confirmed(_)) => {}
+                        Ok(TestCommandState::Asked { .. }) => {
+                            let tc = wait_for_answer(
+                                &deferred_workflows,
+                                &deferred_folder,
+                                Some(TEST_COMMAND_DEFERRED_START),
+                            )
+                            .await;
+                            if !matches!(tc, Ok(Some(TestCommandState::Confirmed(_)))) {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                }
                 let Ok(p) = serde_json::from_value::<tamma_brain_client::RunStartParams>(raw)
                 else {
                     return;

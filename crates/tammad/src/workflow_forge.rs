@@ -139,6 +139,27 @@ impl Forge for WorkflowForge {
         has_git_remote(self.workspace.git(), repo).map_err(git_error)
     }
 
+    fn live_github_push_target(
+        &self,
+        project_id: &str,
+        repo: &std::path::Path,
+    ) -> Result<Option<(String, String)>, PortError> {
+        if self
+            .workspace
+            .git()
+            .cmd(repo)
+            .args(["rev-parse", "--git-dir"])
+            .run()
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let Some((_svc, slug, _account)) = self.github_binding(repo, project_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(("github.com".to_owned(), slug)))
+    }
+
     fn unconfirmed_push_target(
         &self,
         project_id: &str,

@@ -3025,6 +3025,15 @@ pub trait Forge: Send + Sync + Debug {
             "no forge connector here can tell who opened a pull request",
         ))
     }
+    /// Returns `Some((host, owner_repo))` when the project currently has a GitHub `origin`
+    /// push URL with a project-bound GitHub account (whether confirmed or not).
+    fn live_github_push_target(
+        &self,
+        _project_id: &str,
+        _repo: &std::path::Path,
+    ) -> Result<Option<(String, String)>, PortError> {
+        Ok(None)
+    }
     /// Returns `Some((host, owner_repo))` when the project has a GitHub `origin` push URL
     /// with a project-bound GitHub account, is not in remembered local-only mode, and has no
     /// confirmed project repository matching `(host, owner_repo)`.

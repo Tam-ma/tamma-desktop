@@ -247,6 +247,40 @@ impl Workflows {
             .unwrap_or(false)
     }
 
+    /// Reads the live GitHub `origin` push target for `(project_id, repo)` regardless of
+    /// whether it is already confirmed.
+    pub fn live_github_push_target(
+        &self,
+        project_id: &str,
+        repo: &Path,
+    ) -> Result<Option<(String, String)>> {
+        self.cfg
+            .ports
+            .forge
+            .live_github_push_target(project_id, repo)
+            .map_err(|e| WorkflowError::conflict(e.message))
+    }
+
+    /// Re-reads the live GitHub `origin` push target for `project_id` when its folder was
+    /// observed in this process. Returns `None` if no folder is cached (e.g. after restart),
+    /// `Some(None)` if `origin` was removed or changed to an unsupported host, or
+    /// `Some(Some((host, slug)))` for the current GitHub `origin` push address.
+    pub(crate) fn live_push_target_for_project(
+        &self,
+        project_id: &str,
+    ) -> Option<Option<(String, String)>> {
+        let path = self
+            .repo_confirm_paths
+            .lock()
+            .ok()
+            .and_then(|map| map.get(project_id).cloned())?;
+        self.cfg
+            .ports
+            .forge
+            .live_github_push_target(project_id, &path)
+            .ok()
+    }
+
     /// Checks whether `project_id` at `repo` needs repository confirmation before starting
     /// work that may push or open a pull request; if so, opens (or reuses) a `repo_confirm`
     /// card. Never confirms silently.
@@ -256,6 +290,9 @@ impl Workflows {
         } else {
             project_id.trim()
         };
+        if let Ok(mut map) = self.repo_confirm_paths.lock() {
+            map.insert(project.to_owned(), repo.to_path_buf());
+        }
         if self
             .cfg
             .ports
@@ -551,57 +588,126 @@ pub(crate) fn answer(
         .unwrap_or("github.com");
     let subject_repo = task.subject["repo"].as_str().unwrap_or_default();
 
+    let live_target = workflows.live_push_target_for_project(project_id);
     let payload = match p.response {
         TaskResponse::Accept => {
             let choice = p.repo_choice.as_deref().unwrap_or("confirm");
             match choice {
                 "confirm" => {
                     let slug = validate_repo_slug(subject_repo)?;
-                    workflows
-                        .cfg
-                        .ports
-                        .forge
-                        .confirm_project_repo(project_id, host, &slug, principal)
-                        .map_err(|e| WorkflowError::conflict(e.message))?;
-                    json!({
-                        "decision": "accept",
-                        "repo_choice": "confirm",
-                        "host": host,
-                        "repo": slug,
-                        "by": principal,
-                        "task_revision": task.revision,
-                    })
+                    match live_target.as_ref() {
+                        Some(None) => json!({
+                            "decision": "accept",
+                            "repo_choice": "mismatch",
+                            "host": host,
+                            "origin": "",
+                            "chosen": slug,
+                            "origin_gone": true,
+                            "by": principal,
+                            "task_revision": task.revision,
+                        }),
+                        Some(Some((_, live_slug))) if !slug.eq_ignore_ascii_case(live_slug) => {
+                            json!({
+                                "decision": "accept",
+                                "repo_choice": "mismatch",
+                                "host": host,
+                                "origin": live_slug,
+                                "chosen": slug,
+                                "by": principal,
+                                "task_revision": task.revision,
+                            })
+                        }
+                        _ => {
+                            workflows
+                                .cfg
+                                .ports
+                                .forge
+                                .confirm_project_repo(project_id, host, &slug, principal)
+                                .map_err(|e| WorkflowError::conflict(e.message))?;
+                            json!({
+                                "decision": "accept",
+                                "repo_choice": "confirm",
+                                "host": host,
+                                "repo": slug,
+                                "by": principal,
+                                "task_revision": task.revision,
+                            })
+                        }
+                    }
                 }
                 "other" => {
                     let chosen = p.repo.as_deref().ok_or_else(|| {
                         WorkflowError::invalid("choose another requires a `repo` (owner/repo)")
                     })?;
                     let slug = validate_repo_slug(chosen)?;
-                    if !subject_repo.is_empty() && !slug.eq_ignore_ascii_case(subject_repo) {
-                        json!({
+                    match live_target.as_ref() {
+                        Some(None) => json!({
                             "decision": "accept",
                             "repo_choice": "mismatch",
                             "host": host,
-                            "origin": subject_repo,
+                            "origin": "",
                             "chosen": slug,
+                            "origin_gone": true,
                             "by": principal,
                             "task_revision": task.revision,
-                        })
-                    } else {
-                        workflows
-                            .cfg
-                            .ports
-                            .forge
-                            .confirm_project_repo(project_id, host, &slug, principal)
-                            .map_err(|e| WorkflowError::conflict(e.message))?;
-                        json!({
-                            "decision": "accept",
-                            "repo_choice": "other",
-                            "host": host,
-                            "repo": slug,
-                            "by": principal,
-                            "task_revision": task.revision,
-                        })
+                        }),
+                        Some(Some((_, live_slug))) => {
+                            if !slug.eq_ignore_ascii_case(live_slug) {
+                                json!({
+                                    "decision": "accept",
+                                    "repo_choice": "mismatch",
+                                    "host": host,
+                                    "origin": live_slug,
+                                    "chosen": slug,
+                                    "by": principal,
+                                    "task_revision": task.revision,
+                                })
+                            } else {
+                                workflows
+                                    .cfg
+                                    .ports
+                                    .forge
+                                    .confirm_project_repo(project_id, host, &slug, principal)
+                                    .map_err(|e| WorkflowError::conflict(e.message))?;
+                                json!({
+                                    "decision": "accept",
+                                    "repo_choice": "other",
+                                    "host": host,
+                                    "repo": slug,
+                                    "by": principal,
+                                    "task_revision": task.revision,
+                                })
+                            }
+                        }
+                        None => {
+                            if !subject_repo.is_empty() && !slug.eq_ignore_ascii_case(subject_repo)
+                            {
+                                json!({
+                                    "decision": "accept",
+                                    "repo_choice": "mismatch",
+                                    "host": host,
+                                    "origin": subject_repo,
+                                    "chosen": slug,
+                                    "by": principal,
+                                    "task_revision": task.revision,
+                                })
+                            } else {
+                                workflows
+                                    .cfg
+                                    .ports
+                                    .forge
+                                    .confirm_project_repo(project_id, host, &slug, principal)
+                                    .map_err(|e| WorkflowError::conflict(e.message))?;
+                                json!({
+                                    "decision": "accept",
+                                    "repo_choice": "other",
+                                    "host": host,
+                                    "repo": slug,
+                                    "by": principal,
+                                    "task_revision": task.revision,
+                                })
+                            }
+                        }
                     }
                 }
                 "local_only" => {
@@ -678,9 +784,13 @@ pub(crate) fn answer(
     if choice == "mismatch" {
         let origin = payload["origin"].as_str().unwrap_or(subject_repo);
         let chosen = payload["chosen"].as_str().unwrap_or_default();
-        let message = format!(
-            "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
-        );
+        let message = if payload["origin_gone"] == true || origin.is_empty() {
+            "The project's git push address changed while this card was open. Please start the run again.".to_owned()
+        } else {
+            format!(
+                "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
+            )
+        };
         return Ok(json!({
             "task": updated,
             "resumed": false,

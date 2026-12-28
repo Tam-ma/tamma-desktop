@@ -932,3 +932,195 @@ async fn origin_change_while_card_pending_blocks_stale_start_and_opens_fresh_car
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn neither_repo_nor_test_command_confirmed_chains_both_cards_before_server_start() {
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN, "101", "alice");
+
+    let repo = home.dir.path().join("both-unconfirmed");
+    init_repo(&repo, Some("https://github.com/acme/app.git"));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.connectors.transport = fake.clone();
+    cfg.schedule_tick = None;
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    let mut desktop = client(&daemon).await;
+    setup_brain_ready(&mut desktop).await;
+
+    let proj = call(&mut desktop, "project.add", json!({"path": repo})).await;
+    let project_id = proj["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({
+            "account_id": "gh-1",
+            "kind": "github",
+            "credential": {"secret": GH_TOKEN},
+            "scopes": ["repo"],
+            "bindings": [{"project_id": project_id, "purpose": "forge"}]
+        }),
+    )
+    .await;
+    // Deliberately do NOT confirm the test command.
+
+    // 1. Start pauses on repo_confirm with 0 server calls.
+    let first = call(
+        &mut desktop,
+        "brain.run.start",
+        json!({"workflow_id": "bugfix-fast", "issue": {"title": "Chain both cards"}}),
+    )
+    .await;
+    assert_eq!(first["status"], json!("awaiting_repo_confirm"));
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+    let repo_task_id = first["repo_confirm"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Confirm repo -> deferred waiter must open a test_command card, still 0 server calls.
+    call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": repo_task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-chain-repo",
+            "response": "accept",
+            "repo_choice": "confirm"
+        }),
+    )
+    .await;
+
+    let mut test_cmd_task_id = None;
+    for _ in 0..40 {
+        let inbox = call(&mut desktop, "task.inbox", json!({})).await;
+        if let Some(arr) = inbox["tasks"]
+            .as_array()
+            .or_else(|| inbox["items"].as_array())
+        {
+            if let Some(tc) = arr.iter().find(|t| t["kind"] == json!("test_command")) {
+                test_cmd_task_id = tc["task_id"].as_str().map(str::to_owned);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let test_cmd_task_id = test_cmd_task_id
+        .expect("a test_command card must open after confirming repo when test command is unset");
+    assert_eq!(
+        mock.count("/v1/workflows/start"),
+        0,
+        "POST /v1/workflows/start must NOT be called before the test command is confirmed"
+    );
+
+    // 3. Confirm test command -> now exactly 1 POST /v1/workflows/start call is sent.
+    call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": test_cmd_task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-chain-test-cmd",
+            "response": "accept",
+            "feedback": "true"
+        }),
+    )
+    .await;
+
+    for _ in 0..40 {
+        if mock.count("/v1/workflows/start") >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_origin_while_card_pending_refuses_stale_confirm_and_never_starts() {
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN, "101", "alice");
+
+    let repo = home.dir.path().join("removed-origin");
+    init_repo(&repo, Some("https://github.com/acme/app.git"));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.connectors.transport = fake.clone();
+    cfg.schedule_tick = None;
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    let mut desktop = client(&daemon).await;
+    setup_brain_ready(&mut desktop).await;
+
+    let proj = call(&mut desktop, "project.add", json!({"path": repo})).await;
+    let project_id = proj["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({
+            "account_id": "gh-1",
+            "kind": "github",
+            "credential": {"secret": GH_TOKEN},
+            "scopes": ["repo"],
+            "bindings": [{"project_id": project_id, "purpose": "forge"}]
+        }),
+    )
+    .await;
+    confirm_test_command(&mut desktop, &repo, &["true"]).await;
+
+    let first = call(
+        &mut desktop,
+        "brain.run.start",
+        json!({"workflow_id": "bugfix-fast", "issue": {"title": "Removed origin"}}),
+    )
+    .await;
+    assert_eq!(first["status"], json!("awaiting_repo_confirm"));
+    let task_id = first["repo_confirm"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Remove origin while card is pending.
+    git(&repo, &["remote", "remove", "origin"]);
+
+    let resp = call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-removed-origin",
+            "response": "accept",
+            "repo_choice": "confirm"
+        }),
+    )
+    .await;
+    assert_eq!(resp["resumed"], json!(false));
+    assert!(resp["notice"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("push address changed"));
+
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+
+    let confirmed = call(
+        &mut desktop,
+        "connector.project_repo.get",
+        json!({"project_id": project_id}),
+    )
+    .await;
+    assert!(confirmed["confirmed"].is_null());
+
+    daemon.shutdown().await;
+}
