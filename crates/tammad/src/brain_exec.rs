@@ -210,6 +210,12 @@ fn undelivered(
         }
         // The push range holds a secret file: nothing was sent.
         Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
+        // The connector repository guard stopped delivery before anything left this computer:
+        // keep only the opaque code for Brain and surface the local detail to the person.
+        Err(e) if e.is_repo_guard_refusal() => CallOutcome {
+            local_detail: Some(e.message),
+            ..CallOutcome::failed("git_action.failed")
+        },
         _ => CallOutcome::failed("git_action.failed"),
     }
 }
@@ -8920,6 +8926,28 @@ mod tests {
         assert_eq!(denied_out.status, CallStatus::Blocked);
         assert_eq!(denied_out.action_outcome, Some(ActionOutcome::Denied));
         assert_eq!(denied_out.note.as_deref(), Some("governance.denied"));
+
+        let repo_guard_err = tamma_workflows::WorkflowError::coded(
+            tamma_core::ErrorCode::Conflict,
+            "CONNECTOR.REPO.CONSENT_REQUIRED",
+            "`git.push` (write) on `github.com/acme/app` requires explicit confirmation. Confirm `acme/app` for this project in Settings → Connectors. Your work is safe on its run branch.",
+        );
+        let guard_out = undelivered(
+            &wf,
+            &row,
+            &serde_json::json!({}),
+            &mut delivery,
+            Err(repo_guard_err),
+        );
+        assert_eq!(guard_out.status, CallStatus::Failed);
+        assert_eq!(guard_out.note.as_deref(), Some("git_action.failed"));
+        let detail = guard_out
+            .local_detail
+            .as_deref()
+            .expect("repo guard refusal must surface local_detail to the person");
+        assert!(detail.contains("acme/app"));
+        assert!(detail.contains("Settings → Connectors"));
+        assert!(detail.contains("safe on its run branch"));
     }
 
     #[test]

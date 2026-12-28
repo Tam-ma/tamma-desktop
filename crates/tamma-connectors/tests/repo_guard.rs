@@ -574,3 +574,99 @@ fn every_connector_network_call_passes_through_repo_guard() {
         "service/mod.rs with_api must require RepoGuardProof"
     );
 }
+
+#[test]
+fn existing_binding_without_confirmation_names_repo_and_settings_until_confirmed() {
+    let fx = common::Fx::new();
+    // Simulate a project bound before repo confirmation existed: account is bound, no
+    // project_confirmed_repos row yet.
+    fx.call(
+        "connector.account.bind",
+        json!({
+            "account_id": "gh",
+            "kind": "github",
+            "credential": {"secret": common::GH_TOKEN_A},
+            "scopes": ["repo"],
+            "bindings": [{"project_id": "proj-old", "purpose": "forge"}]
+        }),
+    );
+    fx.fake.gh_set_branch(OWN_REPO, "main", HEAD_SHA);
+    fx.fake.gh_set_branch(OWN_REPO, "feat", HEAD_SHA);
+    fx.fake.requests();
+    let req_before = fx.fake.requests().len();
+
+    let err = fx.err(
+        "forge.pr.create",
+        json!({
+            "account_id": "gh",
+            "project_id": "proj-old",
+            "repo": OWN_REPO,
+            "head": "feat",
+            "base": "main",
+            "title": "PR",
+            "confirmed": true
+        }),
+    );
+    assert_eq!(err.stable_code(), Some(codes::REPO_CONSENT_REQUIRED));
+    assert!(
+        err.message.contains(OWN_REPO) && err.message.contains("Settings → Connectors"),
+        "refusal must tell the person which repo to confirm and where"
+    );
+    assert_eq!(fx.fake.requests().len(), req_before);
+
+    // After the person explicitly confirms the repository, the same call succeeds.
+    fx.call(
+        "connector.project_repo.confirm",
+        json!({"project_id": "proj-old", "host": "github.com", "repo": OWN_REPO}),
+    );
+    let listed = fx.call("connector.project_repo.list", json!({}));
+    assert_eq!(listed["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["repos"][0]["project_id"], json!("proj-old"));
+    assert_eq!(listed["repos"][0]["repo"], json!(OWN_REPO));
+
+    let created = fx.call(
+        "forge.pr.create",
+        json!({
+            "account_id": "gh",
+            "project_id": "proj-old",
+            "repo": OWN_REPO,
+            "head": "feat",
+            "base": "main",
+            "title": "PR",
+            "confirmed": true
+        }),
+    );
+    assert!(created["pr"]["number"].as_u64().is_some());
+
+    // A mismatched repo also directs the person to Settings → Connectors.
+    let mismatch = fx.err(
+        "forge.pr.create",
+        json!({
+            "account_id": "gh",
+            "project_id": "proj-old",
+            "repo": FOREIGN_REPO,
+            "head": "feat",
+            "base": "main",
+            "title": "PR",
+            "confirmed": true
+        }),
+    );
+    assert_eq!(mismatch.stable_code(), Some(codes::REPO_CONSENT_REQUIRED));
+    assert!(
+        mismatch.message.contains(FOREIGN_REPO)
+            && mismatch.message.contains(OWN_REPO)
+            && mismatch.message.contains("Settings → Connectors"),
+        "mismatch refusal must name both repos and Settings → Connectors"
+    );
+
+    // Removing the confirmation is purely local (zero HTTP requests) and blocks writes again.
+    let req_before_remove = fx.fake.requests().len();
+    let removed = fx.call(
+        "connector.project_repo.remove",
+        json!({"project_id": "proj-old"}),
+    );
+    assert_eq!(removed["removed"], json!(true));
+    assert_eq!(fx.fake.requests().len(), req_before_remove);
+    let after_list = fx.call("connector.project_repo.list", json!({}));
+    assert!(after_list["repos"].as_array().unwrap().is_empty());
+}

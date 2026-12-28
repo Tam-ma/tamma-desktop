@@ -27,6 +27,7 @@
     receiptFromLawh,
     receiptFromLinear,
     renderPreview,
+    repoSlugFromRemoteUrl,
     sanitizeConnectorError,
     stackResumable,
     type AccountStatus,
@@ -39,7 +40,7 @@
     type WorkDocument,
   } from "../../connectors/model";
   import { i18n } from "../../i18n/i18n.svelte";
-  import { arr, obj, type DaemonOp } from "../../ipc/daemon-ops";
+  import { arr, obj, s, type DaemonOp } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
   import { NO_KEY_STORE_NOTE } from "../../secrets/secrets";
   import { ui } from "../../stores/ui.svelte";
@@ -74,6 +75,101 @@
   let confirmDisconnect = $state<string | null>(null);
   let disconnecting = $state<string | null>(null);
   let disconnectErrors = $state<Record<string, string>>({});
+
+  // -- per-project confirmed repositories -----------------------------------------
+  type ConfirmedProjectRepo = { projectId: string; host: string; repo: string };
+  let confirmedRepos = $state<Record<string, ConfirmedProjectRepo>>({});
+  let detectedProjectRepos = $state<Record<string, { host: string; repo: string }>>({});
+  let editingProjectRepo = $state<string | null>(null);
+  let projectRepoDrafts = $state<Record<string, string>>({});
+  let savingProjectRepo = $state<string | null>(null);
+
+  const hasForgeAccount = $derived(
+    (accounts ?? []).some((a) => a.kind === "github" || a.kind === "gitlab" || a.kind === "gitea"),
+  );
+  const projectList = $derived(daemon.state.projects.filter((p) => !p.scratch));
+
+  function parseHostAndSlug(remoteUrl: string): { host: string; repo: string } | null {
+    const slug = repoSlugFromRemoteUrl(remoteUrl);
+    if (!slug) return null;
+    const trimmed = remoteUrl.trim();
+    const scp = /^[^@\s/]+@([^:\s/]+):/.exec(trimmed);
+    if (scp) return { host: scp[1]!.toLowerCase(), repo: slug };
+    try {
+      return { host: new URL(trimmed).hostname.toLowerCase(), repo: slug };
+    } catch {
+      return { host: "github.com", repo: slug };
+    }
+  }
+
+  async function loadProjectRepos(): Promise<void> {
+    if (projectList.length === 0) return;
+    try {
+      const raw = obj(await call({ op: "connector_project_repo_list" }));
+      const next: Record<string, ConfirmedProjectRepo> = {};
+      for (const item of arr(raw["repos"])) {
+        const r = obj(item);
+        const pid = s(r["project_id"]);
+        const repo = s(r["repo"]);
+        if (pid && repo) {
+          next[pid] = { projectId: pid, host: s(r["host"], "github.com"), repo };
+        }
+      }
+      confirmedRepos = next;
+    } catch {
+      // Best-effort when running against mocks or older daemons.
+    }
+    const detected: Record<string, { host: string; repo: string }> = {};
+    for (const proj of projectList) {
+      try {
+        const raw = obj(await call({ op: "project_repos_list", project_id: proj.id }));
+        for (const entry of arr(raw["repos"])) {
+          const r = obj(entry);
+          if (s(r["state"], "active") === "excluded") continue;
+          const parsed = parseHostAndSlug(s(r["remote_url"]));
+          if (parsed) {
+            detected[proj.id] = parsed;
+            break;
+          }
+        }
+      } catch {
+        // Best-effort.
+      }
+    }
+    detectedProjectRepos = detected;
+  }
+
+  async function confirmProjectRepo(projectId: string, projectName: string, host: string, repo: string): Promise<void> {
+    const trimmed = repo.trim().replace(/^repo:/i, "");
+    if (!trimmed) return;
+    savingProjectRepo = projectId;
+    try {
+      await call({ op: "connector_project_repo_confirm", project_id: projectId, host: host || "github.com", repo: trimmed });
+      confirmedRepos = { ...confirmedRepos, [projectId]: { projectId, host: host || "github.com", repo: trimmed } };
+      editingProjectRepo = null;
+      ui.notice = { level: "info", message: i18n.t("connectors.projectRepo.saved", { repo: trimmed, project: projectName }) };
+    } catch (e) {
+      ui.notice = { level: "error", message: message(e) };
+    } finally {
+      savingProjectRepo = null;
+    }
+  }
+
+  async function removeProjectRepo(projectId: string, projectName: string): Promise<void> {
+    savingProjectRepo = projectId;
+    try {
+      await call({ op: "connector_project_repo_remove", project_id: projectId });
+      const next = { ...confirmedRepos };
+      delete next[projectId];
+      confirmedRepos = next;
+      editingProjectRepo = null;
+      ui.notice = { level: "info", message: i18n.t("connectors.projectRepo.removed", { project: projectName }) };
+    } catch (e) {
+      ui.notice = { level: "error", message: message(e) };
+    } finally {
+      savingProjectRepo = null;
+    }
+  }
 
   const CATALOG_ICON: Record<ConnectorCatalogId, IconName> = {
     github: "branch",
@@ -120,6 +216,9 @@
     try {
       accounts = normalizeAccounts(await call({ op: "connector_account_list" }));
       for (const a of accounts) void loadStatus(a.id, false);
+      if (accounts.some((a) => a.kind === "github" || a.kind === "gitlab" || a.kind === "gitea")) {
+        void loadProjectRepos();
+      }
     } catch (e) {
       accounts = [];
       accountsError = message(e);
@@ -372,6 +471,122 @@
           {/if}
         {/if}
       </div>
+
+      {#if hasForgeAccount && projectList.length > 0}
+        <div class="flex flex-col gap-2" data-testid="connector-project-repos">
+          <h3 class="text-sm font-semibold">{i18n.t("connectors.projectRepo.title")}</h3>
+          <div role="list" class="flex flex-col gap-2">
+            {#each projectList as proj (proj.id)}
+              {@const confirmed = confirmedRepos[proj.id] ?? null}
+              {@const detected = detectedProjectRepos[proj.id] ?? null}
+              {@const editing = editingProjectRepo === proj.id}
+              <div role="listitem" class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-project-repo-{proj.id}">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-medium text-fg">{proj.name}</span>
+                  {#if confirmed && !editing}
+                    <span class="chip !h-5 font-mono text-2xs text-ok" data-testid="connector-project-repo-confirmed-{proj.id}">
+                      {confirmed.host}/{confirmed.repo}
+                    </span>
+                    <div class="ms-auto flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-ghost"
+                        disabled={savingProjectRepo === proj.id}
+                        onclick={() => {
+                          projectRepoDrafts[proj.id] = confirmed.repo;
+                          editingProjectRepo = proj.id;
+                        }}
+                        data-testid="connector-project-repo-change-{proj.id}"
+                      >
+                        {i18n.t("connectors.projectRepo.change")}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-ghost text-muted hover:text-danger"
+                        disabled={savingProjectRepo === proj.id}
+                        onclick={() => void removeProjectRepo(proj.id, proj.name)}
+                        data-testid="connector-project-repo-remove-{proj.id}"
+                      >
+                        {i18n.t("connectors.projectRepo.remove")}
+                      </button>
+                    </div>
+                  {:else if !editing && detected}
+                    <span class="text-muted">
+                      {i18n.t("connectors.projectRepo.ask", { repo: detected.repo, project: proj.name })}
+                    </span>
+                    <div class="ms-auto flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        disabled={savingProjectRepo === proj.id}
+                        onclick={() => void confirmProjectRepo(proj.id, proj.name, detected.host, detected.repo)}
+                        data-testid="connector-project-repo-confirm-{proj.id}"
+                      >
+                        {savingProjectRepo === proj.id
+                          ? i18n.t("connectors.projectRepo.confirming")
+                          : i18n.t("connectors.projectRepo.confirm", { repo: detected.repo })}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-ghost"
+                        disabled={savingProjectRepo === proj.id}
+                        onclick={() => {
+                          projectRepoDrafts[proj.id] = detected.repo;
+                          editingProjectRepo = proj.id;
+                        }}
+                        data-testid="connector-project-repo-change-{proj.id}"
+                      >
+                        {i18n.t("connectors.projectRepo.change")}
+                      </button>
+                    </div>
+                  {:else}
+                    <span class="text-muted">
+                      {i18n.t("connectors.projectRepo.askManual", { project: proj.name })}
+                    </span>
+                    <div class="ms-auto flex items-center gap-1.5">
+                      <input
+                        {...plainText}
+                        class="field !h-7 !w-52 font-mono text-xs"
+                        aria-label={i18n.t("connectors.projectRepo.title")}
+                        placeholder="owner/repository"
+                        bind:value={projectRepoDrafts[proj.id]}
+                        data-testid="connector-project-repo-input-{proj.id}"
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        disabled={savingProjectRepo === proj.id || !(projectRepoDrafts[proj.id] ?? "").trim()}
+                        onclick={() =>
+                          void confirmProjectRepo(
+                            proj.id,
+                            proj.name,
+                            confirmed?.host ?? detected?.host ?? "github.com",
+                            projectRepoDrafts[proj.id] ?? "",
+                          )}
+                        data-testid="connector-project-repo-save-{proj.id}"
+                      >
+                        {savingProjectRepo === proj.id
+                          ? i18n.t("connectors.projectRepo.confirming")
+                          : i18n.t("connectors.projectRepo.confirmBtn")}
+                      </button>
+                      {#if editing}
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-ghost"
+                          disabled={savingProjectRepo === proj.id}
+                          onclick={() => (editingProjectRepo = null)}
+                        >
+                          {i18n.t("common.cancel")}
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
 
       <div class="flex flex-col gap-2">
         <h3 class="text-sm font-semibold">{i18n.t("connectors.availableTitle")}</h3>

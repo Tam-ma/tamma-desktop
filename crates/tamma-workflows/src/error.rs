@@ -80,6 +80,19 @@ impl WorkflowError {
         self.stable_code() == Some(tamma_git::hygiene::BLOCKED_SECRET_CODE)
     }
 
+    /// Whether the connector repository guard refused this step before any network call.
+    pub fn is_repo_guard_refusal(&self) -> bool {
+        matches!(
+            self.stable_code(),
+            Some(
+                "CONNECTOR.REPO.CONSENT_REQUIRED"
+                    | "CONNECTOR.REPO.DENIED"
+                    | "CONNECTOR.REPO.REDIRECT"
+                    | "CONNECTOR.REPO.ID_MISMATCH"
+            )
+        )
+    }
+
     /// The stable machine code carried in `data.code`, if any.
     pub fn stable_code(&self) -> Option<&str> {
         self.data.as_ref()?.get("code")?.as_str()

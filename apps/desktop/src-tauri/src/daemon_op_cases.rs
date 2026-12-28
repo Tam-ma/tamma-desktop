@@ -315,6 +315,8 @@ cases! {
     ConnectorAccountResources "connector_account_resources" => "connector.account.resources", r#"{"account_id":"gh-test"}"#;
     ConnectorProjectRepoConfirm "connector_project_repo_confirm" => "connector.project_repo.confirm", r#"{"project_id":"proj","host":"github.com","repo":"acme/app"}"#;
     ConnectorProjectRepoGet "connector_project_repo_get" => "connector.project_repo.get", r#"{"project_id":"proj"}"#;
+    ConnectorProjectRepoList "connector_project_repo_list" => "connector.project_repo.list", r#"{}"#;
+    ConnectorProjectRepoRemove "connector_project_repo_remove" => "connector.project_repo.remove", r#"{"project_id":"proj"}"#;
     ConnectorRepoConsentRecord "connector_repo_consent_record" => "connector.repo_consent.record", r#"{"run_id":"run-1","host":"github.com","repo":"other/repo","action":"forge.pr.read","access":"read","decision":"allow"}"#;
     ConnectorAccountStatus "connector_account_status" => "connector.account.status", r#"{"account_id":"gh-work","probe":true}"#;
     ConnectorSyncRun "connector_sync_run" => "connector.sync.run", r#"{"resource":"github_project:PVT_demo"}"#;

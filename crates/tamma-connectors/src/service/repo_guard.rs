@@ -232,6 +232,63 @@ impl Connectors {
         }))
     }
 
+    /// `connector.project_repo.list`: lists all confirmed project repositories across projects.
+    pub(super) fn project_repo_list(&self, raw: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct EmptyParams {}
+        let _: EmptyParams = parse(raw)?;
+        let rows: Vec<ConfirmedProjectRepo> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT project_id, host, repo, repo_id, confirmed_by, confirmed_at
+                 FROM project_confirmed_repos
+                 ORDER BY project_id ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                let repo_id: Option<i64> = r.get(3)?;
+                Ok(ConfirmedProjectRepo {
+                    project_id: r.get(0)?,
+                    host: r.get(1)?,
+                    repo: r.get(2)?,
+                    repo_id: repo_id.and_then(|v| u64::try_from(v).ok()),
+                    confirmed_by: r.get(4)?,
+                    confirmed_at: r.get(5)?,
+                })
+            })?;
+            Ok(mapped.collect::<rusqlite::Result<_>>()?)
+        })?;
+        Ok(json!({
+            "repos": rows.into_iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// `connector.project_repo.remove`: removes a project's confirmed repository locally
+    /// without touching any connected account, credential, or remote provider.
+    pub(super) fn project_repo_remove(&self, raw: Value) -> Result<Value> {
+        let p: GetProjectRepoParams = parse(raw)?;
+        validate_remote_id("project_id", &p.project_id)?;
+        let removed = self.tx(|tx| {
+            let n = tx.execute(
+                "DELETE FROM project_confirmed_repos WHERE project_id = ?1",
+                params![p.project_id],
+            )?;
+            ev(
+                "CONNECTOR.PROJECT_REPO.REMOVED",
+                json!({
+                    "project_id": p.project_id,
+                    "removed": n > 0,
+                }),
+            )
+            .tag("projectId", &p.project_id)
+            .emit(tx)?;
+            Ok(n > 0)
+        })?;
+        Ok(json!({
+            "project_id": p.project_id,
+            "removed": removed,
+        }))
+    }
+
     /// `connector.repo_consent.record`: records one per-run consent decision (`allow` or `deny`)
     /// for one `(host, repo, action, access)`. A prior `deny` for the run always wins.
     pub(super) fn repo_consent_record(&self, raw: Value, principal: &str) -> Result<Value> {
@@ -425,13 +482,22 @@ impl Connectors {
         }
 
         // 4. Fail closed BEFORE any network request.
+        let message = match &confirmed {
+            None => format!(
+                "`{action}` ({}) on `{host}/{repo}` requires explicit confirmation. Confirm `{repo}` for this project in Settings → Connectors.",
+                access.as_str()
+            ),
+            Some(c) => format!(
+                "`{action}` ({}) on `{host}/{repo}` requires explicit confirmation (confirmed project repository is `{}/{}`). Change the confirmed repository in Settings → Connectors.",
+                access.as_str(),
+                c.host,
+                c.repo
+            ),
+        };
         Err(ConnectorError::coded(
             ErrorCode::InvalidRequest,
             codes::REPO_CONSENT_REQUIRED,
-            format!(
-                "`{action}` ({}) on `{host}/{repo}` requires explicit confirmation",
-                access.as_str()
-            ),
+            message,
         )
         .with_detail(json!({
             "host": host,

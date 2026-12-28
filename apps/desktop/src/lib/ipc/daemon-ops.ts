@@ -307,6 +307,8 @@ export type DaemonOp =
   | { op: "connector_account_resources"; account_id: string }
   | { op: "connector_project_repo_confirm"; project_id: string; host?: string; repo: string; repo_id?: number }
   | { op: "connector_project_repo_get"; project_id: string }
+  | { op: "connector_project_repo_list" }
+  | { op: "connector_project_repo_remove"; project_id: string }
   | { op: "connector_account_status"; account_id: string; probe?: boolean }
   | { op: "connector_sync_run"; resource: string; account_id?: string; project_id?: string }
   | { op: "connector_sync_remove"; account_id: string; resource: string }
