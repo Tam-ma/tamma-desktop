@@ -1283,6 +1283,10 @@ pub enum DaemonOp {
     ConnectorProjectRepoGet {
         project_id: String,
     },
+    ConnectorProjectRepoList,
+    ConnectorProjectRepoRemove {
+        project_id: String,
+    },
     ConnectorRepoConsentRecord {
         run_id: String,
         #[serde(default)]
@@ -4574,6 +4578,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ConnectorProjectRepoGet { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "connector.project_repo.get"
+        }
+        DaemonOp::ConnectorProjectRepoList => "connector.project_repo.list",
+        DaemonOp::ConnectorProjectRepoRemove { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "connector.project_repo.remove"
         }
         DaemonOp::ConnectorRepoConsentRecord {
             run_id,

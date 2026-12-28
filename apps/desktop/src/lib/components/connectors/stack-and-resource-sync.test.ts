@@ -103,3 +103,43 @@ it("removes one synced repository locally without disconnecting the account", as
     message: i18n.t("connectors.syncRemoved", { resource: "repo:acme/drop", provider: i18n.t("connectors.kind.github") }),
   });
 });
+
+it("lets a person confirm, change, and remove a project repository for an already-connected account", async () => {
+  const prevProjects = daemon.state.projects;
+  daemon.state.projects = [
+    { id: "proj-1", name: "tamma-test", scratch: false, branch: "main", pr: null, status: "idle", currentTask: "", activeSubThreads: 0, pendingDecisions: 0, completed: false },
+  ];
+  const calls: string[] = [];
+  try {
+    vi.spyOn(daemon, "request").mockImplementation(async (_, args) => {
+      if (!("op" in args)) throw new Error("Unexpected host request");
+      const op = args.op;
+      calls.push(op.op);
+      if (op.op === "connector_account_list") return { accounts: [{ kind: "github", account_id: "work", host: "github.com", login: "alice", auth_status: "ok" }] };
+      if (op.op === "connector_account_status") return { sync: [] };
+      if (op.op === "connector_project_repo_list") return { repos: [] };
+      if (op.op === "project_repos_list") {
+        return { repos: [{ name: "tamma-test", path: "/tmp/tamma-test", default_branch: "main", remote_url: "https://github.com/Tam-ma/tamma-test.git", state: "active" }] };
+      }
+      if (op.op === "connector_project_repo_confirm") {
+        return { confirmed: { project_id: op.project_id, host: op.host ?? "github.com", repo: op.repo } };
+      }
+      if (op.op === "connector_project_repo_remove") {
+        return { project_id: op.project_id, removed: true };
+      }
+      throw new Error("Unexpected connector action " + op.op);
+    });
+    render(ConnectorsView);
+    const confirmBtn = await screen.findByTestId("connector-project-repo-confirm-proj-1");
+    expect(confirmBtn).toHaveTextContent("Confirm Tam-ma/tamma-test");
+    await fireEvent.click(confirmBtn);
+    expect(await screen.findByTestId("connector-project-repo-confirmed-proj-1")).toHaveTextContent("github.com/Tam-ma/tamma-test");
+
+    await fireEvent.click(screen.getByTestId("connector-project-repo-remove-proj-1"));
+    expect(await screen.findByTestId("connector-project-repo-confirm-proj-1")).toBeInTheDocument();
+    expect(calls).toContain("connector_project_repo_confirm");
+    expect(calls).toContain("connector_project_repo_remove");
+  } finally {
+    daemon.state.projects = prevProjects;
+  }
+});

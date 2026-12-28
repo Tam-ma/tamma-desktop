@@ -14879,6 +14879,26 @@ impl Workflows {
                             || json!({"code": tamma_git::hygiene::BLOCKED_SECRET_CODE}),
                         )));
                     }
+                    // The connector repository guard stopped the push/PR before anything left
+                    // this computer. Preserve the coded reason and reassure the person that
+                    // their work is safe on its run branch.
+                    if let Some(code) = error.reason.as_deref().filter(|c| {
+                        matches!(
+                            *c,
+                            "CONNECTOR.REPO.CONSENT_REQUIRED"
+                                | "CONNECTOR.REPO.DENIED"
+                                | "CONNECTOR.REPO.REDIRECT"
+                                | "CONNECTOR.REPO.ID_MISMATCH"
+                        )
+                    }) {
+                        let msg = if error.message.contains("safe on its run branch") {
+                            error.message
+                        } else {
+                            format!("{} Your work is safe on its run branch.", error.message)
+                        };
+                        return Err(WorkflowError::new(tamma_core::ErrorCode::Conflict, msg)
+                            .with_data(error.data.unwrap_or_else(|| json!({"code": code}))));
+                    }
                     Err(WorkflowError::coded(
                         tamma_core::ErrorCode::Conflict,
                         "EFFECT.DISPATCH.FAILED",
