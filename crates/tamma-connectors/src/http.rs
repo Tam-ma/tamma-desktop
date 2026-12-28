@@ -386,6 +386,20 @@ impl Api<'_> {
     fn checked(&self, response: HttpResponse, mutation: bool) -> Result<HttpResponse> {
         if response.is_success() {
             Ok(response)
+        } else if (300..400).contains(&response.status) {
+            let location_host = response
+                .header("location")
+                .and_then(|loc| reqwest::Url::parse(loc).ok())
+                .and_then(|u| u.host_str().map(str::to_owned));
+            Err(ConnectorError::coded(
+                ErrorCode::InvalidRequest,
+                codes::REPO_REDIRECT,
+                "repository request returned a redirect; confirm the target repository before continuing",
+            )
+            .with_detail(json!({
+                "status": response.status,
+                "location_host": location_host,
+            })))
         } else {
             Err(scrub_secret_error(
                 status_error_with_secret(&response, mutation, Some(self.secret)),

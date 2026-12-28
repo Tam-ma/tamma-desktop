@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use tamma_git::RepoIdentity;
 
 use super::accounts::Sel;
-use super::{parse, Connectors};
+use super::{parse, AccessKind, Connectors};
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
 use crate::forge::{MergeStrategy, PrUpdate};
@@ -195,6 +195,10 @@ struct MergeParams {
     stack_id: String,
     #[serde(default)]
     account_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
     #[serde(default)]
     strategy: MergeStrategy,
     #[serde(default)]
@@ -589,6 +593,15 @@ impl Connectors {
             .forge_repo
             .clone()
             .ok_or_else(|| ConnectorError::invalid("the stack has no linked forge repository"))?;
+        self.guard_repo_access(
+            &account,
+            p.project_id.as_deref(),
+            p.run_id.as_deref(),
+            &repo,
+            None,
+            "stack.merge",
+            AccessKind::Write,
+        )?;
         let governance = self.govern("effect:forge.pr.merge", p.confirmed)?;
         let forge = super::forge::forge_of(&account)?;
         if !forge.capabilities().merge_head_guard {
@@ -610,7 +623,13 @@ impl Connectors {
             };
             // Resume: a leg whose merge outcome is unknown is reconciled before anything else.
             if leg.merge_state == "dispatched" {
-                let (pr, _) = self.fetch_pr(&account, &repo, number)?;
+                let (pr, _) = self.fetch_pr(
+                    &account,
+                    &repo,
+                    number,
+                    p.project_id.as_deref(),
+                    p.run_id.as_deref(),
+                )?;
                 if pr.merged {
                     self.record_leg(
                         &mut s,
@@ -632,7 +651,13 @@ impl Connectors {
                     json!({"branch": leg.branch, "recorded": leg.tip_oid, "current": local}),
                 );
             }
-            let (pr, _) = self.fetch_pr(&account, &repo, number)?;
+            let (pr, _) = self.fetch_pr(
+                &account,
+                &repo,
+                number,
+                p.project_id.as_deref(),
+                p.run_id.as_deref(),
+            )?;
             if pr.merged {
                 self.record_leg(
                     &mut s,
@@ -671,7 +696,16 @@ impl Connectors {
                     base: Some(s.trunk.clone()),
                     ..PrUpdate::default()
                 };
-                let pr2 = self.with_api(&account, None, |api| {
+                let proof = self.guard_repo_access(
+                    &account,
+                    p.project_id.as_deref(),
+                    p.run_id.as_deref(),
+                    &repo,
+                    None,
+                    "stack.merge",
+                    AccessKind::Write,
+                )?;
+                let pr2 = self.with_api(&account, None, proof, |api| {
                     forge.update_pr(api, &repo, number, &update)
                 })?;
                 let now = tamma_core::now_rfc3339();
@@ -692,6 +726,8 @@ impl Connectors {
             match self.merge_one(
                 principal,
                 &account,
+                p.project_id.as_deref(),
+                p.run_id.as_deref(),
                 &repo,
                 number,
                 &leg.tip_oid,

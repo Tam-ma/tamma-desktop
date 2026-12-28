@@ -162,6 +162,12 @@ async fn release_demo_forges_and_stacks() {
         let out = call(&mut c, "connector.account.bind", json!({"account_id": id, "kind": "github", "credential": {"secret": token}, "scopes": ["repo", "project"]})).await;
         assert_eq!(out["account"]["host"], "github.com");
     }
+    call(
+        &mut c,
+        "connector.project_repo.confirm",
+        json!({"project_id": "proj", "host": "github.com", "repo": "acme/app"}),
+    )
+    .await;
     let e = call_err(&mut c, "forge.pr.list", json!({"repo": "acme/app"})).await;
     assert_eq!(stable(&e), Some("CONNECTOR.ACCOUNT.AMBIGUOUS"));
     let accounts = call(&mut c, "connector.account.list", json!({})).await;
@@ -192,23 +198,23 @@ async fn release_demo_forges_and_stacks() {
     let e = call_err(
         &mut c,
         "forge.pr.create",
-        json!({"stack_id": stack_id, "account_id": "gh-work"}),
+        json!({"stack_id": stack_id, "account_id": "gh-work", "project_id": "proj"}),
     )
     .await;
     assert_eq!(stable(&e), Some("GOVERNANCE.CONFIRMATION_REQUIRED"));
-    let linked = call(&mut c, "forge.pr.create", json!({"stack_id": stack_id, "account_id": "gh-work", "confirmed": true, "command_id": "link-1"})).await;
+    let linked = call(&mut c, "forge.pr.create", json!({"stack_id": stack_id, "account_id": "gh-work", "project_id": "proj", "confirmed": true, "command_id": "link-1"})).await;
     assert_eq!(linked["created"].as_array().unwrap().len(), 2);
     assert_eq!(fx.fake.gh_pr("acme/app", 2).unwrap().base_ref, "feat-a");
 
     let read = call(
         &mut c,
         "forge.pr.read",
-        json!({"account_id":"gh-work","repo":"acme/app","number":2}),
+        json!({"account_id":"gh-work","project_id":"proj","repo":"acme/app","number":2}),
     )
     .await;
     assert_eq!(read["pr"]["base_ref"], "feat-a");
     let answer = "Reviewed the second invoice change";
-    let params = json!({"account_id":"gh-work","repo":"acme/app","number":2,"thread_id":"27","body":answer,
+    let params = json!({"account_id":"gh-work","project_id":"proj","repo":"acme/app","number":2,"thread_id":"27","body":answer,
         "confirmed":true,"command_id":"invoice-review-reply"});
     let posted = call(&mut c, "forge.pr.respond", params.clone()).await;
     let replay = call(&mut c, "forge.pr.respond", params).await;
@@ -243,21 +249,21 @@ async fn release_demo_forges_and_stacks() {
     let checks = call(
         &mut c,
         "forge.ci.checks",
-        json!({"account_id": "gh-work", "repo": "acme/app", "number": 1}),
+        json!({"account_id": "gh-work", "project_id": "proj", "repo": "acme/app", "number": 1}),
     )
     .await;
     assert_eq!(checks["readiness"]["ready"], false);
     let logs = call(
         &mut c,
         "forge.ci.logs",
-        json!({"account_id": "gh-work", "repo": "acme/app", "job_id": job.to_string()}),
+        json!({"account_id": "gh-work", "project_id": "proj", "repo": "acme/app", "job_id": job.to_string()}),
     )
     .await;
     assert!(logs["data"].as_str().unwrap().contains("flaky"));
     call(
         &mut c,
         "forge.ci.rerun",
-        json!({"account_id": "gh-work", "repo": "acme/app", "job_id": job.to_string()}),
+        json!({"account_id": "gh-work", "project_id": "proj", "repo": "acme/app", "job_id": job.to_string()}),
     )
     .await;
     assert_eq!(fx.fake.count(&format!("/actions/jobs/{job}/rerun")), 1);
@@ -271,7 +277,7 @@ async fn release_demo_forges_and_stacks() {
     let checks = call(
         &mut c,
         "forge.ci.checks",
-        json!({"account_id": "gh-work", "repo": "acme/app", "number": 1}),
+        json!({"account_id": "gh-work", "project_id": "proj", "repo": "acme/app", "number": 1}),
     )
     .await;
     assert_eq!(
@@ -284,7 +290,7 @@ async fn release_demo_forges_and_stacks() {
     let e = call_err(
         &mut c,
         "stack.merge",
-        json!({"stack_id": stack_id, "confirmed": true}),
+        json!({"stack_id": stack_id, "project_id": "proj", "confirmed": true}),
     )
     .await;
     assert_eq!(stable(&e), Some("CONNECTOR.UNCERTAIN"));
@@ -298,7 +304,7 @@ async fn release_demo_forges_and_stacks() {
     let done = call(
         &mut c,
         "stack.merge",
-        json!({"stack_id": stack_id, "confirmed": true}),
+        json!({"stack_id": stack_id, "project_id": "proj", "confirmed": true}),
     )
     .await;
     assert_eq!(
@@ -345,6 +351,12 @@ async fn release_demo_trackers_and_publication() {
     let mut c = client(&daemon).await;
     call(&mut c, "connector.account.bind", json!({"account_id": "linear", "kind": "linear", "credential": {"secret": TOKEN_LINEAR}, "scopes": ["read", "write"]})).await;
     call(&mut c, "connector.account.bind", json!({"account_id": "gh", "kind": "github", "credential": {"secret": TOKEN_WORK}, "scopes": ["repo", "project"]})).await;
+    call(
+        &mut c,
+        "connector.project_repo.confirm",
+        json!({"project_id": "proj", "host": "github.com", "repo": "acme/app"}),
+    )
+    .await;
     call(&mut c, "connector.account.bind", json!({"account_id": "jira", "kind": "jira", "host": "acme.atlassian.net", "credential": {"secret": TOKEN_JIRA, "username": "grace@example.invalid"}})).await;
 
     // Linear: sync, then navigate the cached graph offline.
@@ -478,10 +490,10 @@ async fn release_demo_trackers_and_publication() {
     call(
         &mut c,
         "connector.sync.run",
-        json!({"resource": "github_project:PVT_demo"}),
+        json!({"project_id": "proj", "resource": "github_project:PVT_demo"}),
     )
     .await;
-    let up = call(&mut c, "tracker.github_projects.update", json!({"gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_STATUS", "value": {"single_select_option_id": "opt_progress"}, "confirmed": true})).await;
+    let up = call(&mut c, "tracker.github_projects.update", json!({"project_id": "proj", "gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_STATUS", "value": {"single_select_option_id": "opt_progress"}, "confirmed": true})).await;
     assert_eq!(up["value"]["name"], "In Progress");
 
     // Jira sprint + transition.
@@ -587,5 +599,64 @@ async fn connector_labels_join_discovered_accounts_without_duplicate_rows_or_log
     let (env, flags) = labels.resolve(TargetKind::Connector, Some("zzz"));
     assert_eq!(env, Environment::Dev);
     assert!(flags.read_only_role && flags.redacting);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn resources_and_repo_consent_require_desktop_user_session() {
+    let fx = Fx::new();
+    fx.fake.gh_set_branch("acme/app", "main", &"0".repeat(40));
+    let daemon = fx.start().await;
+    let mut desktop = client(&daemon).await;
+    let mut plain = tammad::Client::connect_and_hello(daemon.endpoint(), "plain-cli")
+        .await
+        .unwrap();
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({"account_id": "gh", "kind": "github", "credential": {"secret": TOKEN_WORK}, "scopes": ["repo"]}),
+    )
+    .await;
+
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({"account_id": "linear", "kind": "linear", "credential": {"secret": TOKEN_LINEAR}, "scopes": ["read", "write"]}),
+    )
+    .await;
+    fx.fake.linear_seed_demo();
+
+    // Non-Desktop peers must be refused on connector.account.resources,
+    // connector.project_repo.confirm, and connector.repo_consent.record.
+    for (method, params) in [
+        (
+            "connector.account.resources",
+            json!({"account_id": "linear"}),
+        ),
+        (
+            "connector.project_repo.confirm",
+            json!({"project_id": "proj", "host": "github.com", "repo": "acme/app"}),
+        ),
+        (
+            "connector.repo_consent.record",
+            json!({
+                "run_id": "run-1",
+                "host": "github.com",
+                "repo": "other/repo",
+                "action": "forge.pr.read",
+                "access": "read",
+                "decision": "allow"
+            }),
+        ),
+    ] {
+        let err = call_err(&mut plain, method, params.clone()).await;
+        assert_eq!(
+            stable(&err),
+            Some(tammad::CODE_USER_SESSION_REQUIRED),
+            "{method} must refuse non-Desktop peer"
+        );
+        // Desktop capability peer succeeds.
+        call(&mut desktop, method, params).await;
+    }
     daemon.shutdown().await;
 }

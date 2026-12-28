@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::accounts::{Account, Sel};
-use super::{parse, Commit, Connectors, Mutation};
+use super::{parse, AccessKind, Commit, Connectors, Mutation};
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
 use crate::forge::{
@@ -479,6 +479,8 @@ impl Connectors {
         &self,
         principal: &str,
         account: &Account,
+        project_id: Option<&str>,
+        run_id: Option<&str>,
         repo: &str,
         new: NewPr,
         stack: Option<(String, String)>,
@@ -487,6 +489,24 @@ impl Connectors {
     ) -> Result<Value> {
         let forge = forge_of(account)?;
         account.require_writable("pull_requests")?;
+        let list_proof = self.guard_repo_access(
+            account,
+            project_id,
+            run_id,
+            repo,
+            None,
+            "forge.pr.create",
+            AccessKind::Write,
+        )?;
+        let create_proof = self.guard_repo_access(
+            account,
+            project_id,
+            run_id,
+            repo,
+            None,
+            "forge.pr.create",
+            AccessKind::Write,
+        )?;
         let params =
             json!({"repo": repo, "pr": new, "stack": stack, "account_id": account.account_id});
         let stack_json = stack
@@ -498,9 +518,13 @@ impl Connectors {
             "head": new.head,
             "base": new.base,
             "stack": stack_json,
+            "project_id": project_id,
+            "run_id": run_id,
         }));
         let account_id = account.account_id.clone();
         let repo_s = repo.to_owned();
+        let mut list_proof = Some(list_proof);
+        let mut create_proof = Some(create_proof);
         self.mutate(
             Mutation {
                 scope: "forge.pr.create",
@@ -514,14 +538,27 @@ impl Connectors {
                 metadata,
             },
             move || {
+                let lp = list_proof
+                    .take()
+                    .ok_or_else(|| ConnectorError::internal("missing repo guard proof"))?;
                 // Lookup-before-create: an earlier lost response already produced this PR.
-                let existing = self.with_api(account, None, |api| forge.list_prs(api, &repo_s))?;
+                let existing = self.with_api(account, None, lp, |api| forge.list_prs(api, &repo_s))?;
                 let (pr, reconciled) = match existing
                     .into_iter()
                     .find(|p| p.state == "open" && p.head_ref == new.head && p.base_ref == new.base)
                 {
                     Some(p) => (p, true),
-                    None => (self.with_api(account, None, |api| forge.create_pr(api, &repo_s, &new))?, false),
+                    None => {
+                        let cp = create_proof
+                            .take()
+                            .ok_or_else(|| ConnectorError::internal("missing repo guard proof"))?;
+                        (
+                            self.with_api(account, None, cp, |api| {
+                                forge.create_pr(api, &repo_s, &new)
+                            })?,
+                            false,
+                        )
+                    }
                 };
                 let response = json!({"pr": pr_json(&pr), "reconciled": reconciled, "stack": stack.as_ref().map(|(s, b)| json!({"stack_id": s, "branch": b}))});
                 let commit: Commit = Box::new(move |tx| {
@@ -592,6 +629,8 @@ impl Connectors {
                 created.push(self.create_one_pr(
                     principal,
                     &account,
+                    p.sel.project_id.as_deref(),
+                    p.sel.run_id.as_deref(),
                     &repo,
                     new,
                     Some((stack.stack_id.clone(), leg.branch.clone())),
@@ -623,6 +662,8 @@ impl Connectors {
         self.create_one_pr(
             principal,
             &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
             &repo,
             new,
             None,
@@ -637,9 +678,20 @@ impl Connectors {
         account: &Account,
         repo: &str,
         number: u64,
+        project_id: Option<&str>,
+        run_id: Option<&str>,
     ) -> Result<(PullRequest, bool)> {
         let forge = forge_of(account)?;
-        match self.with_api(account, None, |api| forge.get_pr(api, repo, number)) {
+        let proof = self.guard_repo_access(
+            account,
+            project_id,
+            run_id,
+            repo,
+            None,
+            "forge.pr.read",
+            AccessKind::Read,
+        )?;
+        match self.with_api(account, None, proof, |api| forge.get_pr(api, repo, number)) {
             Ok(pr) => {
                 let now = tamma_core::now_rfc3339();
                 self.tx(|tx| {
@@ -663,7 +715,13 @@ impl Connectors {
             .number
             .ok_or_else(|| ConnectorError::invalid("`number` is required"))?;
         let account = self.resolve(&p.sel, "forge")?;
-        let (pr, stale) = self.fetch_pr(&account, &p.repo, number)?;
+        let (pr, stale) = self.fetch_pr(
+            &account,
+            &p.repo,
+            number,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+        )?;
         let checks = self.read(|c| cached_checks(c, &account.account_id, &p.repo, &pr.head_sha))?;
         let runs: Vec<CheckRun> = checks.iter().map(|(c, _, _)| c.clone()).collect();
         Ok(json!({
@@ -678,9 +736,18 @@ impl Connectors {
         let p: PrRef = parse(raw)?;
         validate_repo(&p.repo)?;
         let account = self.resolve(&p.sel, "forge")?;
+        self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &p.repo,
+            None,
+            "forge.pr.list",
+            AccessKind::Read,
+        )?;
         let mut stale = false;
         if p.refresh.unwrap_or(true) {
-            match self.sync_repo(&account, &p.repo) {
+            match self.sync_repo(&account, &p.repo, &p.sel) {
                 Ok(_) => {}
                 Err(e) if e.stable_code() == Some(codes::OFFLINE) => stale = true,
                 Err(e) => return Err(e),
@@ -723,9 +790,18 @@ impl Connectors {
     }
 
     /// Refreshes every PR of a repository into the cache.
-    pub(crate) fn sync_repo(&self, account: &Account, repo: &str) -> Result<Value> {
+    pub(crate) fn sync_repo(&self, account: &Account, repo: &str, sel: &Sel) -> Result<Value> {
         let forge = forge_of(account)?;
-        let prs = self.with_api(account, None, |api| forge.list_prs(api, repo))?;
+        let proof = self.guard_repo_access(
+            account,
+            sel.project_id.as_deref(),
+            sel.run_id.as_deref(),
+            repo,
+            None,
+            "connector.sync.run",
+            AccessKind::Read,
+        )?;
+        let prs = self.with_api(account, None, proof, |api| forge.list_prs(api, repo))?;
         let now = tamma_core::now_rfc3339();
         let resource = format!("repo:{repo}");
         let n = prs.len();
@@ -762,8 +838,23 @@ impl Connectors {
         } else {
             "review_inline"
         })?;
+        let write_proof = self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &p.repo,
+            None,
+            "forge.pr.review",
+            AccessKind::Write,
+        )?;
         // Reviewed-head guard before anything is published.
-        let (pr, _) = self.fetch_pr(&account, &p.repo, p.number)?;
+        let (pr, _) = self.fetch_pr(
+            &account,
+            &p.repo,
+            p.number,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+        )?;
         if pr.head_sha != p.commit_sha {
             return Err(ConnectorError::conflict(
                 codes::STALE_ANCHOR,
@@ -782,6 +873,7 @@ impl Connectors {
         let account_id = account.account_id.clone();
         let repo = p.repo.clone();
         let number = p.number;
+        let mut write_proof = Some(write_proof);
         self.mutate(
             Mutation {
                 scope: "forge.pr.review",
@@ -795,7 +887,12 @@ impl Connectors {
                 metadata: None,
             },
             || {
-                let result = self.with_api(&account, None, |api| forge.review(api, &repo, number, &review))?;
+                let proof = write_proof
+                    .take()
+                    .ok_or_else(|| ConnectorError::internal("missing repo guard proof"))?;
+                let result = self.with_api(&account, None, proof, |api| {
+                    forge.review(api, &repo, number, &review)
+                })?;
                 let response = json!({"review": result});
                 let commit: Commit = Box::new(move |tx| {
                     ev(
@@ -833,6 +930,16 @@ impl Connectors {
         let target = format!("thread:{}:{}:{}", account.account_id, p.repo, p.thread_id);
         let account_id = account.account_id.clone();
         let (repo, number) = (p.repo.clone(), p.number);
+        let write_proof = self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &p.repo,
+            None,
+            "forge.pr.respond",
+            AccessKind::Write,
+        )?;
+        let mut write_proof = Some(write_proof);
         self.mutate(
             Mutation {
                 scope: "forge.pr.respond",
@@ -846,7 +953,10 @@ impl Connectors {
                 metadata: None,
             },
             || {
-                let r = self.with_api(&account, None, |api| {
+                let proof = write_proof
+                    .take()
+                    .ok_or_else(|| ConnectorError::internal("missing repo guard proof"))?;
+                let r = self.with_api(&account, None, proof, |api| {
                     forge.reply(api, &repo, number, &reply)
                 })?;
                 let response = json!({"reply": r});
@@ -954,6 +1064,15 @@ impl Connectors {
         let (head, base) = self
             .own_pr_branches(&account.account_id, &p.repo, p.number)?
             .ok_or_else(not_own)?;
+        self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &p.repo,
+            None,
+            "forge.pr.edit",
+            AccessKind::Write,
+        )?;
         let target = format!("pr:{}:{}:{}", account.account_id, p.repo, p.number);
         let account_id = account.account_id.clone();
         let (repo, number) = (p.repo.clone(), p.number);
@@ -970,7 +1089,20 @@ impl Connectors {
                 metadata: Some(json!({"repo": repo, "number": number})),
             },
             || {
-                let read = || self.with_api(&account, None, |api| forge.get_pr(api, &repo, number));
+                let read = || {
+                    let proof = self.guard_repo_access(
+                        &account,
+                        p.sel.project_id.as_deref(),
+                        p.sel.run_id.as_deref(),
+                        &repo,
+                        None,
+                        "forge.pr.edit",
+                        AccessKind::Write,
+                    )?;
+                    self.with_api(&account, None, proof, |api| {
+                        forge.get_pr(api, &repo, number)
+                    })
+                };
                 let pr = read()?;
                 // The number alone is not enough: the live pull request must still be the
                 // one Tamma opened, on the same branches and by the bound account.
@@ -1003,7 +1135,16 @@ impl Connectors {
                     body: Some(body),
                     ..PrUpdate::default()
                 };
-                let pr = self.with_api(&account, None, |api| {
+                let proof = self.guard_repo_access(
+                    &account,
+                    p.sel.project_id.as_deref(),
+                    p.sel.run_id.as_deref(),
+                    &repo,
+                    None,
+                    "forge.pr.edit",
+                    AccessKind::Write,
+                )?;
+                let pr = self.with_api(&account, None, proof, |api| {
                     forge.update_pr(api, &repo, number, &update)
                 })?;
                 let response = json!({"pr": pr_json(&pr), "changed": true});
@@ -1028,6 +1169,15 @@ impl Connectors {
         let account = self.resolve(&p.sel, "forge")?;
         let forge = forge_of(&account)?;
         account.require_writable("pull_requests")?;
+        self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &p.repo,
+            None,
+            "forge.pr.labels",
+            AccessKind::Write,
+        )?;
         let target = format!("pr:{}:{}:{}", account.account_id, p.repo, p.number);
         let (repo, number) = (p.repo.clone(), p.number);
         self.mutate(
@@ -1044,7 +1194,16 @@ impl Connectors {
             },
             || {
                 let api = |f: &dyn Fn(&crate::http::Api<'_>) -> Result<Vec<String>>| {
-                    self.with_api(&account, None, |a| f(a))
+                    let proof = self.guard_repo_access(
+                        &account,
+                        p.sel.project_id.as_deref(),
+                        p.sel.run_id.as_deref(),
+                        &repo,
+                        None,
+                        "forge.pr.labels",
+                        AccessKind::Write,
+                    )?;
+                    self.with_api(&account, None, proof, |a| f(a))
                 };
                 let had = api(&|a| forge.pr_labels(a, &repo, number))?;
                 let on =
@@ -1058,7 +1217,18 @@ impl Connectors {
                 }
                 // GitHub creates a missing label when it is put on: never here.
                 for l in &to_add {
-                    if !self.with_api(&account, None, |a| forge.repo_label_exists(a, &repo, l))? {
+                    let proof = self.guard_repo_access(
+                        &account,
+                        p.sel.project_id.as_deref(),
+                        p.sel.run_id.as_deref(),
+                        &repo,
+                        None,
+                        "forge.pr.labels",
+                        AccessKind::Write,
+                    )?;
+                    if !self.with_api(&account, None, proof, |a| {
+                        forge.repo_label_exists(a, &repo, l)
+                    })? {
                         return Err(ConnectorError::conflict(
                             codes::LABEL_MISSING,
                             "the repository has no such label; none was created",
@@ -1113,9 +1283,20 @@ impl Connectors {
         account: &Account,
         repo: &str,
         sha: &str,
+        project_id: Option<&str>,
+        run_id: Option<&str>,
     ) -> Result<(Vec<CachedCheck>, bool)> {
         let forge = forge_of(account)?;
-        let stale = match self.with_api(account, None, |api| forge.checks(api, repo, sha)) {
+        let proof = self.guard_repo_access(
+            account,
+            project_id,
+            run_id,
+            repo,
+            None,
+            "forge.ci.checks",
+            AccessKind::Read,
+        )?;
+        let stale = match self.with_api(account, None, proof, |api| forge.checks(api, repo, sha)) {
             Ok(runs) => {
                 let now = tamma_core::now_rfc3339();
                 self.tx(|tx| {
@@ -1150,7 +1331,13 @@ impl Connectors {
         let account = self.resolve(&p.sel, "forge")?;
         let (sha, pr) = match (p.number, &p.sha) {
             (Some(n), _) => {
-                let (pr, _) = self.fetch_pr(&account, &p.repo, n)?;
+                let (pr, _) = self.fetch_pr(
+                    &account,
+                    &p.repo,
+                    n,
+                    p.sel.project_id.as_deref(),
+                    p.sel.run_id.as_deref(),
+                )?;
                 (pr.head_sha.clone(), Some(pr))
             }
             (None, Some(sha)) => {
@@ -1159,7 +1346,13 @@ impl Connectors {
             }
             (None, None) => return Err(ConnectorError::invalid("pass `number` or `sha`")),
         };
-        let (rows, stale) = self.refresh_checks(&account, &p.repo, &sha)?;
+        let (rows, stale) = self.refresh_checks(
+            &account,
+            &p.repo,
+            &sha,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+        )?;
         let runs: Vec<CheckRun> = rows.iter().map(|(c, _, _)| c.clone()).collect();
         let latest: Vec<Value> = latest_attempts(&runs)
             .into_iter()
@@ -1193,7 +1386,18 @@ impl Connectors {
         if !forge.capabilities().ci_logs {
             return Err(crate::forge::unsupported(account.kind, "CI job logs"));
         }
-        let full = self.with_api(&account, None, |api| forge.job_log(api, &p.repo, &p.job_id))?;
+        let proof = self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &p.repo,
+            None,
+            "forge.ci.logs",
+            AccessKind::Read,
+        )?;
+        let full = self.with_api(&account, None, proof, |api| {
+            forge.job_log(api, &p.repo, &p.job_id)
+        })?;
         // Signed URLs and credentials never leave the daemon.
         let text = tamma_core::redact::redact(&full);
         let total = text.len();
@@ -1261,6 +1465,16 @@ impl Connectors {
         let account_id = account.account_id.clone();
         let repo = p.repo.clone();
         let job = p.job_id.clone();
+        let write_proof = self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &p.repo,
+            None,
+            "forge.ci.rerun",
+            AccessKind::Write,
+        )?;
+        let mut write_proof = Some(write_proof);
         self.mutate(
             Mutation {
                 scope: "forge.ci.rerun",
@@ -1274,7 +1488,12 @@ impl Connectors {
                 metadata: None,
             },
             || {
-                self.with_api(&account, None, |api| forge.rerun_job(api, &repo, &job))?;
+                let proof = write_proof
+                    .take()
+                    .ok_or_else(|| ConnectorError::internal("missing repo guard proof"))?;
+                self.with_api(&account, None, proof, |api| {
+                    forge.rerun_job(api, &repo, &job)
+                })?;
                 let response = json!({"requested": true, "job_id": job, "name": name, "head_sha": head, "previous_attempt": attempt});
                 let commit: Commit = Box::new(move |tx| {
                     ev(
@@ -1297,6 +1516,8 @@ impl Connectors {
         &self,
         principal: &str,
         account: &Account,
+        project_id: Option<&str>,
+        run_id: Option<&str>,
         repo: &str,
         number: u64,
         expected_head_sha: &str,
@@ -1307,6 +1528,15 @@ impl Connectors {
     ) -> Result<Value> {
         let forge = forge_of(account)?;
         account.require_writable("merge")?;
+        let write_proof = self.guard_repo_access(
+            account,
+            project_id,
+            run_id,
+            repo,
+            None,
+            "forge.pr.merge",
+            AccessKind::Write,
+        )?;
         let account_id = account.account_id.clone();
         let params = json!({"repo": repo, "number": number, "expected_head_sha": expected_head_sha, "strategy": strategy, "account_id": account_id});
         if let Some(cid) = command_id.as_deref() {
@@ -1324,7 +1554,7 @@ impl Connectors {
                 return Ok(replayed);
             }
         }
-        let (pr, stale) = self.fetch_pr(account, repo, number)?;
+        let (pr, stale) = self.fetch_pr(account, repo, number, project_id, run_id)?;
         if stale {
             return Err(ConnectorError::coded(
                 tamma_core::ErrorCode::Internal,
@@ -1348,7 +1578,7 @@ impl Connectors {
                 json!({"merged": true, "already_merged": true, "merge_sha": pr.merge_sha, "expected_head_sha": expected_head_sha, "pr": pr_json(&pr)}),
             );
         }
-        let (rows, _) = self.refresh_checks(account, repo, &pr.head_sha)?;
+        let (rows, _) = self.refresh_checks(account, repo, &pr.head_sha, project_id, run_id)?;
         let runs: Vec<CheckRun> = rows.iter().map(|(c, _, _)| c.clone()).collect();
         let blockers = readiness(&pr, &runs, expected_head_sha);
         self.tx(|tx| {
@@ -1379,9 +1609,12 @@ impl Connectors {
             "number": number,
             "expected_head_sha": expected_head_sha,
             "strategy": strategy,
+            "project_id": project_id,
+            "run_id": run_id,
         }));
         let repo_s = repo.to_owned();
         let expected = expected_head_sha.to_owned();
+        let mut write_proof = Some(write_proof);
         self.mutate(
             Mutation {
                 scope: "forge.pr.merge",
@@ -1395,7 +1628,12 @@ impl Connectors {
                 metadata,
             },
             move || {
-                let outcome = self.with_api(account, None, |api| forge.merge(api, &repo_s, number, &expected, strategy))?;
+                let proof = write_proof
+                    .take()
+                    .ok_or_else(|| ConnectorError::internal("missing repo guard proof"))?;
+                let outcome = self.with_api(account, None, proof, |api| {
+                    forge.merge(api, &repo_s, number, &expected, strategy)
+                })?;
                 // Only the provider's own "merged" counts: an answer that merged nothing is a
                 // refusal, never a settled merge.
                 if !outcome.merged {
@@ -1442,6 +1680,8 @@ impl Connectors {
         self.merge_one(
             principal,
             &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
             &p.repo,
             p.number,
             &p.expected_head_sha,
@@ -1678,7 +1918,18 @@ impl Connectors {
                         Some(pr) => pr,
                         None => {
                             let account = self.require_account(&row.account_id).ok()?;
-                            let (pr, stale) = self.fetch_pr(&account, &repo, number).ok()?;
+                            let proj = row
+                                .metadata
+                                .as_ref()
+                                .and_then(|m| m.get("project_id"))
+                                .and_then(Value::as_str);
+                            let run = row
+                                .metadata
+                                .as_ref()
+                                .and_then(|m| m.get("run_id"))
+                                .and_then(Value::as_str);
+                            let (pr, stale) =
+                                self.fetch_pr(&account, &repo, number, proj, run).ok()?;
                             if stale || !pr.merged {
                                 return None;
                             }
@@ -1687,7 +1938,17 @@ impl Connectors {
                     }
                 } else {
                     let account = self.require_account(&row.account_id).ok()?;
-                    let (pr, stale) = self.fetch_pr(&account, &repo, number).ok()?;
+                    let proj = row
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("project_id"))
+                        .and_then(Value::as_str);
+                    let run = row
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("run_id"))
+                        .and_then(Value::as_str);
+                    let (pr, stale) = self.fetch_pr(&account, &repo, number, proj, run).ok()?;
                     if stale || !pr.merged {
                         return None;
                     }
@@ -1784,18 +2045,60 @@ impl Connectors {
                         return None;
                     } else {
                         let account = self.require_account(&row.account_id).ok()?;
+                        let proj = row
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("project_id"))
+                            .and_then(Value::as_str);
+                        let run = row
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("run_id"))
+                            .and_then(Value::as_str);
+                        let proof = self
+                            .guard_repo_access(
+                                &account,
+                                proj,
+                                run,
+                                &repo,
+                                None,
+                                "forge.pr.list",
+                                AccessKind::Read,
+                            )
+                            .ok()?;
                         let forge = forge_of(&account).ok()?;
                         let prs = self
-                            .with_api(&account, None, |api| forge.list_prs(api, &repo))
+                            .with_api(&account, None, proof, |api| forge.list_prs(api, &repo))
                             .ok()?;
                         select_pr_for_settled_create(prs, &head, base.as_deref())?
                     }
                 } else {
                     let required_base = base.as_deref()?;
                     let account = self.require_account(&row.account_id).ok()?;
+                    let proj = row
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("project_id"))
+                        .and_then(Value::as_str);
+                    let run = row
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("run_id"))
+                        .and_then(Value::as_str);
+                    let proof = self
+                        .guard_repo_access(
+                            &account,
+                            proj,
+                            run,
+                            &repo,
+                            None,
+                            "forge.pr.list",
+                            AccessKind::Read,
+                        )
+                        .ok()?;
                     let forge = forge_of(&account).ok()?;
                     let prs = self
-                        .with_api(&account, None, |api| forge.list_prs(api, &repo))
+                        .with_api(&account, None, proof, |api| forge.list_prs(api, &repo))
                         .ok()?;
                     select_open_pr_for_uncertain_create(prs, &head, required_base)?
                 };

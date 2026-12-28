@@ -111,6 +111,19 @@ pub(crate) async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    if matches!(
+        method,
+        "connector.account.resources"
+            | "connector.project_repo.confirm"
+            | "connector.repo_consent.record"
+    ) && peer.user_session != super::UserSessionKind::DesktopCapability
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            format!("`{method}` is only allowed from the Tamma Desktop window"),
+        )
+        .with_data(json!({"code": super::CODE_USER_SESSION_REQUIRED})));
+    }
     let svc = state.connectors.clone().ok_or_else(|| {
         RpcError::new(
             ErrorCode::Internal,

@@ -263,8 +263,17 @@ fn bind_and_sync_all_adapters_over_tls() {
     let svc = Connectors::open(cfg, null_sink()).unwrap();
     for (kind, host, _, _, _, _) in accounts {
         svc.call("connector.account.bind","test",json!({"account_id":host,"kind":kind,"host":host,"credential":{"secret":"fake-tls-token-0001","username":"u"}})).unwrap();
+        if matches!(kind, "github" | "gitlab" | "gitea") {
+            svc.call(
+                "connector.project_repo.confirm",
+                "test",
+                json!({"project_id": host, "host": host, "repo": "org/repo"}),
+            )
+            .unwrap();
+        }
     }
-    let params = json!({"account_id":"github.com","resource":"repo:org/repo"});
+    let params =
+        json!({"account_id":"github.com","project_id":"github.com","resource":"repo:org/repo"});
     assert_eq!(
         svc.call("connector.sync.run", "test", params.clone())
             .unwrap()["pull_requests"],
@@ -289,7 +298,7 @@ fn bind_and_sync_all_adapters_over_tls() {
             .call(
                 "connector.sync.run",
                 "test",
-                json!({"account_id":account,"resource":"repo:org/repo"}),
+                json!({"account_id":account,"project_id":account,"resource":"repo:org/repo"}),
             )
             .unwrap();
         assert_eq!(report["pull_requests"], 0);

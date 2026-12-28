@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::accounts::{Account, Sel};
-use super::{parse, Commit, Connectors, Mutation};
+use super::{parse, Commit, Connectors, Mutation, NonRepoService, RepoGuardProof};
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
 use crate::ids::{validate_remote_id, LINEAR_GRAPHQL_URL};
@@ -323,9 +323,12 @@ impl Connectors {
     fn fetch_document(&self, account: &Account, url: &str, id: &str) -> Result<Option<Remote>> {
         self.budgets
             .note_complexity(&Self::budget_key(account), model::DOCUMENT_COST);
-        let resp = self.with_api(account, Some(url), |api| {
-            api.graphql(url, "Document", model::DOCUMENT, json!({"id": id}), false)
-        })?;
+        let resp = self.with_api(
+            account,
+            Some(url),
+            RepoGuardProof::for_non_repo_service(NonRepoService::Linear),
+            |api| api.graphql(url, "Document", model::DOCUMENT, json!({"id": id}), false),
+        )?;
         Ok(remote_of(&resp.data["document"]))
     }
 
@@ -341,15 +344,20 @@ impl Connectors {
         let first = model::PROJECT_DOCUMENTS_FIRST;
         self.budgets
             .note_complexity(&Self::budget_key(account), first * 4 + 1);
-        let resp = self.with_api(account, Some(url), |api| {
-            api.graphql(
-                url,
-                "ProjectDocuments",
-                model::PROJECT_DOCUMENTS,
-                json!({"projectId": project, "first": first}),
-                false,
-            )
-        })?;
+        let resp = self.with_api(
+            account,
+            Some(url),
+            RepoGuardProof::for_non_repo_service(NonRepoService::Linear),
+            |api| {
+                api.graphql(
+                    url,
+                    "ProjectDocuments",
+                    model::PROJECT_DOCUMENTS,
+                    json!({"projectId": project, "first": first}),
+                    false,
+                )
+            },
+        )?;
         Ok(resp.data["documents"]["nodes"]
             .as_array()
             .into_iter()
@@ -541,9 +549,20 @@ impl Connectors {
             || {
                 self.budgets.note_complexity(&Self::budget_key(account), model::DOCUMENT_COST);
                 let input = json!({"title": source_c.title, "content": rendered, "projectId": project_s});
-                let resp = self.with_api(account, Some(url), |api| {
-                    api.graphql(url, "DocumentCreate", model::DOCUMENT_CREATE, json!({"input": input}), true)
-                })?;
+                let resp = self.with_api(
+                    account,
+                    Some(url),
+                    RepoGuardProof::for_non_repo_service(NonRepoService::Linear),
+                    |api| {
+                        api.graphql(
+                            url,
+                            "DocumentCreate",
+                            model::DOCUMENT_CREATE,
+                            json!({"input": input}),
+                            true,
+                        )
+                    },
+                )?;
                 if self.faults().hit("publish.create.after_dispatch") {
                     return Err(ConnectorError::coded(
                         tamma_core::ErrorCode::Internal,
@@ -701,9 +720,20 @@ impl Connectors {
             || {
                 self.budgets.note_complexity(&Self::budget_key(account), model::DOCUMENT_COST);
                 let input = json!({"title": title, "content": rendered});
-                let resp = self.with_api(account, Some(url), |api| {
-                    api.graphql(url, "DocumentUpdate", model::DOCUMENT_UPDATE, json!({"id": remote_id, "input": input}), true)
-                })?;
+                let resp = self.with_api(
+                    account,
+                    Some(url),
+                    RepoGuardProof::for_non_repo_service(NonRepoService::Linear),
+                    |api| {
+                        api.graphql(
+                            url,
+                            "DocumentUpdate",
+                            model::DOCUMENT_UPDATE,
+                            json!({"id": remote_id, "input": input}),
+                            true,
+                        )
+                    },
+                )?;
                 let remote = remote_of(&resp.data["documentUpdate"]["document"]).ok_or_else(|| {
                     ConnectorError::coded(
                         tamma_core::ErrorCode::Internal,

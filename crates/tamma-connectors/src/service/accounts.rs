@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 
-use super::{parse, Connectors};
+use super::{parse, Connectors, NonRepoService, RepoGuardProof};
 use crate::cache;
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
@@ -229,6 +229,8 @@ pub(crate) struct Sel {
     pub account_id: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
     #[serde(default)]
     pub org: Option<String>,
     #[serde(default)]
@@ -802,9 +804,12 @@ impl Connectors {
         let mut resources: Vec<Value> = Vec::new();
         match account.kind {
             ConnectorKind::Github => {
-                let repos = self.with_api(&account, None, |api| {
-                    api.json("GET", "/user/repos?per_page=50&sort=updated", None)
-                })?;
+                let repos = self.with_api(
+                    &account,
+                    None,
+                    RepoGuardProof::for_non_repo_service(NonRepoService::AccountResourcesDialog),
+                    |api| api.json("GET", "/user/repos?per_page=50&sort=updated", None),
+                )?;
                 if let Some(items) = repos.as_array() {
                     for r in items {
                         if let Some(full) = r["full_name"].as_str() {
@@ -822,9 +827,14 @@ impl Connectors {
                 // Best-effort Projects v2 discovery; tokens without project scope still return repos.
                 if let Some(gql) = account.kind.graphql_url(&account.host) {
                     const GH_PROJECTS: &str = "query ViewerProjects { viewer { projectsV2(first: 20) { nodes { id title } } } }";
-                    if let Ok(resp) = self.with_api(&account, Some(&gql), |api| {
-                        api.graphql(&gql, "ViewerProjects", GH_PROJECTS, json!({}), false)
-                    }) {
+                    if let Ok(resp) = self.with_api(
+                        &account,
+                        Some(&gql),
+                        RepoGuardProof::for_non_repo_service(
+                            NonRepoService::AccountResourcesDialog,
+                        ),
+                        |api| api.graphql(&gql, "ViewerProjects", GH_PROJECTS, json!({}), false),
+                    ) {
                         if let Some(nodes) = resp.data["viewer"]["projectsV2"]["nodes"].as_array() {
                             for n in nodes {
                                 if let (Some(id), Some(title)) =
@@ -845,13 +855,18 @@ impl Connectors {
                 }
             }
             ConnectorKind::Gitlab => {
-                let projects = self.with_api(&account, None, |api| {
-                    api.json(
-                        "GET",
-                        "/projects?membership=true&per_page=50&order_by=last_activity_at",
-                        None,
-                    )
-                })?;
+                let projects = self.with_api(
+                    &account,
+                    None,
+                    RepoGuardProof::for_non_repo_service(NonRepoService::AccountResourcesDialog),
+                    |api| {
+                        api.json(
+                            "GET",
+                            "/projects?membership=true&per_page=50&order_by=last_activity_at",
+                            None,
+                        )
+                    },
+                )?;
                 if let Some(items) = projects.as_array() {
                     for r in items {
                         if let Some(path) = r["path_with_namespace"].as_str() {
@@ -868,9 +883,12 @@ impl Connectors {
                 }
             }
             ConnectorKind::Gitea => {
-                let repos = self.with_api(&account, None, |api| {
-                    api.json("GET", "/user/repos?limit=50", None)
-                })?;
+                let repos = self.with_api(
+                    &account,
+                    None,
+                    RepoGuardProof::for_non_repo_service(NonRepoService::AccountResourcesDialog),
+                    |api| api.json("GET", "/user/repos?limit=50", None),
+                )?;
                 if let Some(items) = repos.as_array() {
                     for r in items {
                         if let Some(full) = r["full_name"].as_str() {
@@ -889,9 +907,12 @@ impl Connectors {
             ConnectorKind::Linear => {
                 let url = LINEAR_GRAPHQL_URL.to_owned();
                 const DISCOVER: &str = "query DiscoverResources { teams(first: 50) { nodes { id key name } } projects(first: 50) { nodes { id name } } }";
-                let summary = match self.with_api(&account, Some(&url), |api| {
-                    api.graphql(&url, "DiscoverResources", DISCOVER, json!({}), false)
-                }) {
+                let summary = match self.with_api(
+                    &account,
+                    Some(&url),
+                    RepoGuardProof::for_non_repo_service(NonRepoService::AccountResourcesDialog),
+                    |api| api.graphql(&url, "DiscoverResources", DISCOVER, json!({}), false),
+                ) {
                     Ok(resp) => {
                         let teams: Vec<&str> = resp.data["teams"]["nodes"]
                             .as_array()
@@ -922,9 +943,12 @@ impl Connectors {
                 }));
             }
             ConnectorKind::Jira => {
-                let resp = self.with_api(&account, None, |api| {
-                    api.json("GET", "/rest/api/3/project/search?maxResults=50", None)
-                })?;
+                let resp = self.with_api(
+                    &account,
+                    None,
+                    RepoGuardProof::for_non_repo_service(NonRepoService::AccountResourcesDialog),
+                    |api| api.json("GET", "/rest/api/3/project/search?maxResults=50", None),
+                )?;
                 let items = resp["values"]
                     .as_array()
                     .or_else(|| resp.as_array())

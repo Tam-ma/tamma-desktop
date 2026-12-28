@@ -22,6 +22,7 @@ mod issues;
 mod juice;
 mod linear;
 mod publish;
+mod repo_guard;
 mod stacks;
 mod trackers;
 
@@ -41,6 +42,8 @@ use crate::ids::ConnectorKind;
 use crate::vault::{FileVault, Secret, SecretRef, SecretVault};
 
 pub(crate) use accounts::Account;
+pub use repo_guard::ConfirmedProjectRepo;
+pub(crate) use repo_guard::{AccessKind, NonRepoService, RepoGuardProof};
 
 /// Read-only link to a pull request already stored in the local connector cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +180,9 @@ pub const METHODS: &[&str] = &[
     "connector.account.remove",
     "connector.account.status",
     "connector.account.resources",
+    "connector.project_repo.confirm",
+    "connector.project_repo.get",
+    "connector.repo_consent.record",
     "connector.sync.run",
     "stack.create",
     "stack.list",
@@ -326,6 +332,9 @@ impl Connectors {
             "connector.account.remove" => self.account_remove(raw),
             "connector.account.status" => self.account_status(raw),
             "connector.account.resources" => self.account_resources(raw),
+            "connector.project_repo.confirm" => self.project_repo_confirm(raw, principal),
+            "connector.project_repo.get" => self.project_repo_get(raw),
+            "connector.repo_consent.record" => self.repo_consent_record(raw, principal),
             "connector.sync.run" => self.sync_run(raw),
             "stack.create" => self.stack_create(raw),
             "stack.list" => self.stack_list(raw),
@@ -612,10 +621,12 @@ impl Connectors {
     }
 
     /// Runs `f` with the account's authenticated API handle (base defaults to the REST base).
+    /// Requires a [`RepoGuardProof`] so no outbound call can bypass the central repository guard.
     pub(crate) fn with_api<T>(
         &self,
         account: &Account,
         base: Option<&str>,
+        _proof: RepoGuardProof,
         f: impl FnOnce(&Api<'_>) -> Result<T>,
     ) -> Result<T> {
         let secret = self.secret(account)?;

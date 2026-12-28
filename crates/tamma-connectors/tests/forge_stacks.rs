@@ -18,7 +18,10 @@ fn two_accounts_on_one_host_resolve_explicitly_and_never_leak_secrets() {
     assert_eq!(a["account"]["host"], b["account"]["host"]);
 
     // Two forge accounts: an unscoped call is ambiguous, never guessed.
-    let e = fx.err("forge.pr.list", json!({"repo": "acme/app"}));
+    let e = fx.err(
+        "forge.pr.list",
+        json!({"project_id": "proj", "repo": "acme/app"}),
+    );
     assert_eq!(e.stable_code(), Some("CONNECTOR.ACCOUNT.AMBIGUOUS"));
     // A project binding makes the choice explicit.
     fx.call(
@@ -26,9 +29,10 @@ fn two_accounts_on_one_host_resolve_explicitly_and_never_leak_secrets() {
         json!({"account_id": "gh-oss", "kind": "github", "credential": {"secret": GH_TOKEN_B},
                "scopes": ["repo"], "bindings": [{"project_id": "proj-oss", "purpose": "forge"}]}),
     );
+    fx.confirm_repo("proj-oss", "github.com", "acme/app");
     let listed = fx.call(
         "forge.pr.list",
-        json!({"repo": "acme/app", "project_id": "proj-oss"}),
+        json!({"project_id": "proj", "repo": "acme/app", "project_id": "proj-oss"}),
     );
     assert_eq!(listed["prs"], json!([]));
     assert!(fx.fake.count("api.github.com/repos/acme/app/pulls") >= 1);
@@ -46,7 +50,7 @@ fn two_accounts_on_one_host_resolve_explicitly_and_never_leak_secrets() {
     // A stale generation fence is refused.
     let e = fx.err(
         "forge.pr.list",
-        json!({"repo": "acme/app", "account_id": "gh-oss", "expected_generation": 1}),
+        json!({"project_id": "proj", "repo": "acme/app", "account_id": "gh-oss", "expected_generation": 1}),
     );
     assert_eq!(e.stable_code(), Some("CONNECTOR.BINDING.STALE_GENERATION"));
 
@@ -57,7 +61,7 @@ fn two_accounts_on_one_host_resolve_explicitly_and_never_leak_secrets() {
     fx.call("connector.account.remove", json!({"account_id": "gh-work"}));
     let e = fx.err(
         "forge.pr.list",
-        json!({"repo": "acme/app", "account_id": "gh-work"}),
+        json!({"project_id": "proj", "repo": "acme/app", "account_id": "gh-work"}),
     );
     assert_eq!(e.stable_code(), Some("CONNECTOR.BINDING.STALE_GENERATION"));
 
@@ -77,8 +81,12 @@ fn two_accounts_on_one_host_resolve_explicitly_and_never_leak_secrets() {
 fn revoked_credentials_mark_the_account_expired() {
     let fx = Fx::new();
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     fx.fake.revoke_token(GH_TOKEN_A);
-    let e = fx.err("forge.pr.list", json!({"repo": "acme/app"}));
+    let e = fx.err(
+        "forge.pr.list",
+        json!({"project_id": "proj", "repo": "acme/app"}),
+    );
     assert_eq!(e.stable_code(), Some("CONNECTOR.AUTH.EXPIRED"));
     let status = fx.call("connector.account.status", json!({"account_id": "gh"}));
     assert_eq!(status["account"]["auth_status"], "expired");
@@ -88,6 +96,7 @@ fn revoked_credentials_mark_the_account_expired() {
 fn pr_lifecycle_checks_rerun_and_guarded_merge() {
     let fx = Fx::new();
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     let head = "1111111111111111111111111111111111111111";
     fx.fake.gh_set_branch(
         "acme/app",
@@ -97,31 +106,31 @@ fn pr_lifecycle_checks_rerun_and_guarded_merge() {
     fx.fake.gh_set_branch("acme/app", "fix", head);
     let pr = fx.call(
         "forge.pr.create",
-        json!({"repo": "acme/app", "head": "fix", "base": "main", "title": "Fix", "command_id": "pr-1"}),
+        json!({"project_id": "proj", "repo": "acme/app", "head": "fix", "base": "main", "title": "Fix", "command_id": "pr-1"}),
     );
     let number = pr["pr"]["number"].as_u64().unwrap();
     // Replay is idempotent; a different payload with the same id is refused.
     let again = fx.call(
         "forge.pr.create",
-        json!({"repo": "acme/app", "head": "fix", "base": "main", "title": "Fix", "command_id": "pr-1"}),
+        json!({"project_id": "proj", "repo": "acme/app", "head": "fix", "base": "main", "title": "Fix", "command_id": "pr-1"}),
     );
     assert_eq!(again["replayed"], true);
     let e = fx.err(
         "forge.pr.create",
-        json!({"repo": "acme/app", "head": "fix", "base": "main", "title": "Other", "command_id": "pr-1"}),
+        json!({"project_id": "proj", "repo": "acme/app", "head": "fix", "base": "main", "title": "Other", "command_id": "pr-1"}),
     );
     assert_eq!(e.stable_code(), Some("CONNECTOR.COMMAND_ID_REUSE"));
 
     // Review anchored to a stale head is refused before anything is published.
     let e = fx.err(
         "forge.pr.review",
-        json!({"repo": "acme/app", "number": number, "event": "comment", "body": "x",
+        json!({"project_id": "proj", "repo": "acme/app", "number": number, "event": "comment", "body": "x",
                "commit_sha": "2222222222222222222222222222222222222222"}),
     );
     assert_eq!(e.stable_code(), Some("FORGE.STALE_ANCHOR"));
     let review = fx.call(
         "forge.pr.review",
-        json!({"repo": "acme/app", "number": number, "event": "approve", "body": "LGTM", "commit_sha": head,
+        json!({"project_id": "proj", "repo": "acme/app", "number": number, "event": "approve", "body": "LGTM", "commit_sha": head,
                "comments": [{"path": "a.txt", "line": 1, "side": "right", "body": "nit"}]}),
     );
     assert_eq!(review["review"]["state"], "APPROVED");
@@ -145,7 +154,7 @@ fn pr_lifecycle_checks_rerun_and_guarded_merge() {
     );
     let checks = fx.call(
         "forge.ci.checks",
-        json!({"repo": "acme/app", "sha": head, "number": number}),
+        json!({"project_id": "proj", "repo": "acme/app", "sha": head, "number": number}),
     );
     assert!(checks["readiness"]["blockers"]
         .as_array()
@@ -154,7 +163,7 @@ fn pr_lifecycle_checks_rerun_and_guarded_merge() {
         .any(|b| b == "check_failed:test"));
     let logs = fx.call(
         "forge.ci.logs",
-        json!({"repo": "acme/app", "job_id": job.to_string()}),
+        json!({"project_id": "proj", "repo": "acme/app", "job_id": job.to_string()}),
     );
     let text = logs["data"].as_str().unwrap();
     assert!(text.contains("error: boom"));
@@ -167,12 +176,12 @@ fn pr_lifecycle_checks_rerun_and_guarded_merge() {
         .unwrap();
     let e = fx.err(
         "forge.ci.rerun",
-        json!({"repo": "acme/app", "job_id": external.id.to_string()}),
+        json!({"project_id": "proj", "repo": "acme/app", "job_id": external.id.to_string()}),
     );
     assert_eq!(e.stable_code(), Some("CONNECTOR.UNSUPPORTED"));
     fx.call(
         "forge.ci.rerun",
-        json!({"repo": "acme/app", "job_id": job.to_string()}),
+        json!({"project_id": "proj", "repo": "acme/app", "job_id": job.to_string()}),
     );
     assert_eq!(fx.fake.count(&format!("/actions/jobs/{job}/rerun")), 1);
     let rerun = fx
@@ -184,7 +193,7 @@ fn pr_lifecycle_checks_rerun_and_guarded_merge() {
     fx.fake.gh_complete_check(rerun.id, "success");
     let checks = fx.call(
         "forge.ci.checks",
-        json!({"repo": "acme/app", "sha": head, "number": number}),
+        json!({"project_id": "proj", "repo": "acme/app", "sha": head, "number": number}),
     );
     assert_eq!(checks["readiness"]["blockers"], json!([]));
     let latest = checks["latest"].as_array().unwrap();
@@ -197,19 +206,19 @@ fn pr_lifecycle_checks_rerun_and_guarded_merge() {
     // reconciled from a fresh read instead of being retried blindly.
     let e = fx.err(
         "forge.pr.merge",
-        json!({"repo": "acme/app", "number": number, "expected_head_sha": "3333333333333333333333333333333333333333"}),
+        json!({"project_id": "proj", "repo": "acme/app", "number": number, "expected_head_sha": "3333333333333333333333333333333333333333"}),
     );
     assert_eq!(e.stable_code(), Some("FORGE.HEAD_MISMATCH"));
     fx.fake.lose_after_apply("/merge");
     let e = fx.err(
         "forge.pr.merge",
-        json!({"repo": "acme/app", "number": number, "expected_head_sha": head, "command_id": "m-1"}),
+        json!({"project_id": "proj", "repo": "acme/app", "number": number, "expected_head_sha": head, "command_id": "m-1"}),
     );
     assert_eq!(e.stable_code(), Some("CONNECTOR.UNCERTAIN"));
     // The retry reads the provider first and reconciles the landed merge.
     let merged = fx.call(
         "forge.pr.merge",
-        json!({"repo": "acme/app", "number": number, "expected_head_sha": head, "command_id": "m-1"}),
+        json!({"project_id": "proj", "repo": "acme/app", "number": number, "expected_head_sha": head, "command_id": "m-1"}),
     );
     assert_eq!(merged["merged"], true);
     assert_eq!(merged["already_merged"], true);
@@ -229,6 +238,7 @@ fn pr_lifecycle_checks_rerun_and_guarded_merge() {
 fn human_governance_requires_confirmation_and_denied_blocks() {
     let fx = Fx::with(Decision::Human);
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     fx.fake.gh_set_branch(
         "acme/app",
         "main",
@@ -239,7 +249,7 @@ fn human_governance_requires_confirmation_and_denied_blocks() {
         "fix",
         "1111111111111111111111111111111111111111",
     );
-    let params = json!({"repo": "acme/app", "head": "fix", "base": "main"});
+    let params = json!({"project_id": "proj", "repo": "acme/app", "head": "fix", "base": "main"});
     let e = fx.err("forge.pr.create", params.clone());
     assert_eq!(e.stable_code(), Some("GOVERNANCE.CONFIRMATION_REQUIRED"));
     assert_eq!(
@@ -253,9 +263,10 @@ fn human_governance_requires_confirmation_and_denied_blocks() {
 
     let denied = Fx::with(Decision::Denied);
     denied.bind_github("gh", GH_TOKEN_A);
+    denied.confirm_repo("proj", "github.com", "acme/app");
     let e = denied.err(
         "forge.pr.create",
-        json!({"repo": "acme/app", "head": "fix", "base": "main", "confirmed": true}),
+        json!({"project_id": "proj", "repo": "acme/app", "head": "fix", "base": "main", "confirmed": true}),
     );
     assert_eq!(e.stable_code(), Some("GOVERNANCE.DENIED"));
     let _ = Fixed(Decision::Automated);
@@ -265,6 +276,7 @@ fn human_governance_requires_confirmation_and_denied_blocks() {
 fn unpublished_parent_stack_links_prs_and_resumes_an_interrupted_merge() {
     let mut fx = Fx::new();
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     let repo = stacked_repo(fx.dir.path());
     let repo_s = repo.to_string_lossy().to_string();
     let (a, b) = (rev(&repo, "feat-a"), rev(&repo, "feat-b"));
@@ -289,7 +301,7 @@ fn unpublished_parent_stack_links_prs_and_resumes_an_interrupted_merge() {
     fx.fake.gh_set_branch("acme/app", "feat-b", &b);
     let linked = fx.call(
         "forge.pr.create",
-        json!({"stack_id": stack_id, "command_id": "stack-prs"}),
+        json!({"stack_id": stack_id, "project_id": "proj", "command_id": "stack-prs"}),
     );
     let created_prs = linked["created"].as_array().unwrap();
     assert_eq!(created_prs.len(), 2);
@@ -302,7 +314,10 @@ fn unpublished_parent_stack_links_prs_and_resumes_an_interrupted_merge() {
 
     // Interrupt the stack merge right after the first leg's merge is dispatched.
     fx.faults.arm("stack.merge.after_dispatch", 1);
-    let e = fx.err("stack.merge", json!({"stack_id": stack_id}));
+    let e = fx.err(
+        "stack.merge",
+        json!({"stack_id": stack_id, "project_id": "proj"}),
+    );
     assert_eq!(e.stable_code(), Some("CONNECTOR.UNCERTAIN"));
     assert!(
         fx.fake.gh_pr("acme/app", pa).unwrap().merged,
@@ -311,7 +326,10 @@ fn unpublished_parent_stack_links_prs_and_resumes_an_interrupted_merge() {
     fx.restart();
 
     // A moved branch is drift: the resumed merge pauses instead of merging unverified code.
-    let done = fx.call("stack.merge", json!({"stack_id": stack_id}));
+    let done = fx.call(
+        "stack.merge",
+        json!({"stack_id": stack_id, "project_id": "proj"}),
+    );
     assert_eq!(
         done["status"], "merged",
         "resumed stack merge did not finish"
@@ -338,6 +356,7 @@ fn unpublished_parent_stack_links_prs_and_resumes_an_interrupted_merge() {
 fn stack_merge_verifies_heads_and_restack_rebases_children() {
     let fx = Fx::new();
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     let repo = stacked_repo(fx.dir.path());
     let repo_s = repo.to_string_lossy().to_string();
     let created = fx.call(
@@ -352,7 +371,10 @@ fn stack_merge_verifies_heads_and_restack_rebases_children() {
         .gh_set_branch("acme/app", "feat-a", &rev(&repo, "feat-a"));
     fx.fake
         .gh_set_branch("acme/app", "feat-b", &rev(&repo, "feat-b"));
-    fx.call("forge.pr.create", json!({"stack_id": stack_id}));
+    fx.call(
+        "forge.pr.create",
+        json!({"stack_id": stack_id, "project_id": "proj"}),
+    );
 
     // The remote PR head moves (someone pushed): the merge pauses on head mismatch.
     fx.fake.gh_set_branch(
@@ -360,7 +382,10 @@ fn stack_merge_verifies_heads_and_restack_rebases_children() {
         "feat-a",
         "4444444444444444444444444444444444444444",
     );
-    let paused = fx.call("stack.merge", json!({"stack_id": stack_id}));
+    let paused = fx.call(
+        "stack.merge",
+        json!({"stack_id": stack_id, "project_id": "proj"}),
+    );
     assert_eq!(paused["status"], "paused");
     assert_eq!(paused["reason"], "head_mismatch");
     fx.fake
@@ -397,7 +422,10 @@ fn stack_merge_verifies_heads_and_restack_rebases_children() {
     );
 
     // An unpublished rewrite: the PR head no longer matches the local tip → paused, not merged.
-    let paused = fx.call("stack.merge", json!({"stack_id": stack_id}));
+    let paused = fx.call(
+        "stack.merge",
+        json!({"stack_id": stack_id, "project_id": "proj"}),
+    );
     assert_eq!(paused["reason"], "head_mismatch");
     assert!(!fx.fake.gh_pr("acme/app", 1).unwrap().merged);
     let listed = fx.call("stack.list", json!({"repo_path": repo_s}));

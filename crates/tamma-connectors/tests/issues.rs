@@ -12,6 +12,7 @@ use tamma_connectors::Decision;
 fn seeded() -> Fx {
     let fx = Fx::new();
     fx.bind_github("gh-a", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     fx.fake.gh_add_issue(
         "acme/app",
         7,
@@ -30,7 +31,7 @@ fn reads_a_github_issue_with_comments_and_linked_pull_requests() {
     let fx = seeded();
     let v = fx.call(
         "tracker.issue.read",
-        json!({"account_id": "gh-a", "repo": "acme/app", "number": 7}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "number": 7}),
     );
     let issue = &v["issue"];
     assert_eq!(issue["tracker"], "github");
@@ -51,7 +52,7 @@ fn refuses_ambiguous_references_and_pull_requests() {
     let fx = seeded();
     let e = fx.err(
         "tracker.issue.read",
-        json!({"account_id": "gh-a", "repo": "acme/app"}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app"}),
     );
     assert!(
         e.to_string().contains("repo"),
@@ -60,7 +61,7 @@ fn refuses_ambiguous_references_and_pull_requests() {
     );
     let e = fx.err(
         "tracker.issue.read",
-        json!({"account_id": "gh-a", "repo": "acme/app", "number": 99}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "number": 99}),
     );
     assert!(
         e.to_string().to_lowercase().contains("not found"),
@@ -73,7 +74,7 @@ fn refuses_ambiguous_references_and_pull_requests() {
 fn updates_state_labels_and_comments_once_per_command() {
     let fx = seeded();
     let params = json!({
-        "account_id": "gh-a", "repo": "acme/app", "number": 7,
+        "account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "number": 7,
         "state": "closed", "labels_add": ["fixed"], "labels_remove": ["web"],
         "comment": "Fixed in the latest build.", "link_pr": "acme/app#12",
         "command_id": "cmd-issue-7",
@@ -114,22 +115,23 @@ fn updates_state_labels_and_comments_once_per_command() {
 fn updates_follow_the_connector_autonomy_gate() {
     let fx = Fx::with(Decision::Human);
     fx.bind_github("gh-a", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     fx.fake.gh_add_issue("acme/app", 3, "Typo", "", &[]);
     let e = fx.err(
         "tracker.issue.update",
-        json!({"account_id": "gh-a", "repo": "acme/app", "number": 3, "comment": "On it."}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "number": 3, "comment": "On it."}),
     );
     assert_eq!(e.stable_code(), Some("GOVERNANCE.CONFIRMATION_REQUIRED"));
     assert!(fx.fake.gh_issue("acme/app", 3).unwrap().comments.is_empty());
     fx.call(
         "tracker.issue.update",
-        json!({"account_id": "gh-a", "repo": "acme/app", "number": 3, "comment": "On it.", "confirmed": true}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "number": 3, "comment": "On it.", "confirmed": true}),
     );
     assert_eq!(fx.fake.gh_issue("acme/app", 3).unwrap().comments.len(), 1);
 
     let e = fx.err(
         "tracker.issue.update",
-        json!({"account_id": "gh-a", "repo": "acme/app", "number": 3}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "number": 3}),
     );
     assert!(
         e.to_string().contains("no issue changes"),
@@ -152,7 +154,7 @@ fn search_lists_issue_keys_without_pull_requests_and_open_alerts() {
     fx.fake.gh_add_alert("acme/app", 4);
     let v = fx.call(
         "tracker.issue.search",
-        json!({"account_id": "gh-a", "repo": "acme/app", "labels": ["bug"]}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "labels": ["bug"]}),
     );
     let keys: Vec<&str> = v["items"]
         .as_array()
@@ -167,7 +169,7 @@ fn search_lists_issue_keys_without_pull_requests_and_open_alerts() {
 
     let v = fx.call(
         "tracker.issue.search",
-        json!({"account_id": "gh-a", "repo": "acme/app", "source": "security_alerts"}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "source": "security_alerts"}),
     );
     assert_eq!(v["items"][0]["key"], "alert:4");
     assert_eq!(v["items"][0]["number"], 4);
@@ -178,14 +180,14 @@ fn reads_a_repository_id_and_nothing_else() {
     let fx = seeded();
     let v = fx.call(
         "tracker.github.repo_id",
-        json!({"account_id": "gh-a", "repo": "acme/app"}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app"}),
     );
     let id = v["repo_id"].as_u64().unwrap();
     assert!(id > 0);
     assert_eq!(v, json!({"repo_id": id}));
     let again = fx.call(
         "tracker.github.repo_id",
-        json!({"account_id": "gh-a", "repo": "acme/app"}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app"}),
     );
     assert_eq!(again["repo_id"], id);
     fx.err(
@@ -203,7 +205,10 @@ fn repository_ids_use_a_github_account_on_the_remotes_host() {
     let fx = seeded();
     // A second GitHub account: without a binding the choice is ambiguous.
     fx.bind_github("gh-b", GH_TOKEN_B);
-    let e = fx.err("tracker.github.repo_id", json!({"repo": "acme/app"}));
+    let e = fx.err(
+        "tracker.github.repo_id",
+        json!({"project_id": "proj", "repo": "acme/app"}),
+    );
     assert_eq!(e.stable_code(), Some("CONNECTOR.ACCOUNT.AMBIGUOUS"));
     // An org binding for the repository's owner settles it.
     fx.call(
@@ -211,17 +216,20 @@ fn repository_ids_use_a_github_account_on_the_remotes_host() {
         json!({"account_id": "gh-b", "kind": "github", "credential": {"secret": GH_TOKEN_B},
                "scopes": ["repo"], "bindings": [{"org": "Acme", "purpose": "forge"}]}),
     );
-    let v = fx.call("tracker.github.repo_id", json!({"repo": "acme/app"}));
+    let v = fx.call(
+        "tracker.github.repo_id",
+        json!({"project_id": "proj", "repo": "acme/app"}),
+    );
     assert!(v["repo_id"].as_u64().is_some());
     // A remote on another host never uses a github.com account.
     let e = fx.err(
         "tracker.github.repo_id",
-        json!({"repo": "acme/app", "host": "ghe.example.com"}),
+        json!({"project_id": "proj", "repo": "acme/app", "host": "ghe.example.com"}),
     );
     assert_eq!(e.stable_code(), Some("CONNECTOR.ACCOUNT.NOT_FOUND"));
     let e = fx.err(
         "tracker.github.repo_id",
-        json!({"account_id": "gh-a", "repo": "acme/app", "host": "ghe.example.com"}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "host": "ghe.example.com"}),
     );
     assert!(e.to_string().contains("not a GitHub account on"));
 }
@@ -271,7 +279,7 @@ fn reads_linear_issues_from_the_offline_cache() {
 fn files_an_issue_once_per_command_and_finds_it_by_its_labels() {
     let fx = seeded();
     let params = json!({
-        "account_id": "gh-a", "repo": "acme/app",
+        "account_id": "gh-a", "project_id": "proj", "repo": "acme/app",
         "title": "Tech debt: self-review findings sum_order",
         "body": "## Findings\n- `sum_order` (minor, plan)\n",
         "labels": ["tech-debt", "tamma:p2"],
@@ -292,7 +300,7 @@ fn files_an_issue_once_per_command_and_finds_it_by_its_labels() {
 
     let found = fx.call(
         "tracker.issue.search",
-        json!({"account_id": "gh-a", "repo": "acme/app", "labels": ["tech-debt"]}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "labels": ["tech-debt"]}),
     );
     let items = found["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
@@ -314,14 +322,15 @@ fn files_an_issue_once_per_command_and_finds_it_by_its_labels() {
 fn filing_follows_the_connector_autonomy_gate_and_refuses_bad_titles() {
     let fx = Fx::with(Decision::Human);
     fx.bind_github("gh-a", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     let e = fx.err(
         "tracker.issue.create",
-        json!({"account_id": "gh-a", "repo": "acme/app", "title": "Known issue: x"}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "title": "Known issue: x"}),
     );
     assert_eq!(e.stable_code(), Some("GOVERNANCE.CONFIRMATION_REQUIRED"));
     let e = fx.err(
         "tracker.issue.create",
-        json!({"account_id": "gh-a", "repo": "acme/app", "title": "a\nb", "confirmed": true}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "title": "a\nb", "confirmed": true}),
     );
     assert!(e.to_string().contains("title"));
 }
@@ -334,7 +343,7 @@ fn filing_posts_no_credential_or_home_path_whatever_the_caller_sent() {
     let home = format!("/Users/{}/work/app/.env", "pat-example");
     let v = fx.call(
         "tracker.issue.create",
-        json!({"account_id": "gh-a", "repo": "acme/app",
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app",
                "title": format!("Known issue: login fails with {token}"),
                "body": format!("Seen in {home} with {token}.\n"),
                "labels": ["known-issue", "tamma:p2"], "command_id": "file-issue:scrub"}),
@@ -362,7 +371,7 @@ fn filing_an_issue_needs_issue_writes() {
     );
     let e = fx.err(
         "tracker.issue.create",
-        json!({"account_id": "gh-ro", "repo": "acme/app", "title": "Tech debt: x",
+        json!({"account_id": "gh-ro", "project_id": "proj", "repo": "acme/app", "title": "Tech debt: x",
                "confirmed": true}),
     );
     assert_eq!(e.data.as_ref().unwrap()["operation"], "issues");
@@ -376,7 +385,7 @@ fn a_marked_issue_is_reused_only_when_this_account_filed_it_with_the_label() {
     let find = |label: &str, marker: &str| {
         fx.call(
             "tracker.issue.find_marked",
-            json!({"account_id": "gh-a", "repo": "acme/app", "label": label, "marker": marker}),
+            json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "label": label, "marker": marker}),
         )["found"]
             .clone()
     };
@@ -445,7 +454,7 @@ fn a_marked_issue_is_reused_only_when_this_account_filed_it_with_the_label() {
     ] {
         let e = fx.err(
             "tracker.issue.find_marked",
-            json!({"account_id": "gh-a", "repo": "acme/app", "label": "tech-debt", "marker": bad}),
+            json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "label": "tech-debt", "marker": bad}),
         );
         assert!(e.to_string().contains("marker"));
     }

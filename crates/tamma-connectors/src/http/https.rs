@@ -25,20 +25,7 @@ fn builder() -> ClientBuilder {
         .timeout(Duration::from_secs(30))
         .referer(false)
         .retry(reqwest::retry::never())
-        .redirect(redirect::Policy::custom(|attempt| {
-            let previous = attempt.previous();
-            if previous.len() > 3
-                || !attempt.url().username().is_empty()
-                || attempt.url().password().is_some()
-                || previous
-                    .first()
-                    .is_none_or(|url| url.origin() != attempt.url().origin())
-            {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
+        .redirect(redirect::Policy::none())
 }
 
 fn build_client(builder: ClientBuilder) -> Result<Client, TransportError> {

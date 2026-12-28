@@ -24,15 +24,20 @@ fn malformed_parameters_cannot_commit_connector_effects() {
 fn workflow_reconciliation_reads_the_pr_receipt_and_cached_branch_after_restart() {
     let mut fx = common::Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
+    fx.confirm_repo("proj-team", "github.com", "team/app");
     let head = "1".repeat(40);
     fx.fake.gh_set_branch("acme/app", "main", &"0".repeat(40));
     fx.fake.gh_set_branch("acme/app", "fix", &head);
-    let pr = fx.call("forge.pr.create",json!({"repo":"acme/app","head":"fix","base":"main","title":"Fix","command_id":"create-one"}));
+    let pr = fx.call("forge.pr.create",json!({"project_id":"proj","repo":"acme/app","head":"fix","base":"main","title":"Fix","command_id":"create-one"}));
     let number = pr["pr"]["number"].as_u64().unwrap();
     fx.fake.gh_merge_externally("acme/app", number);
     let merge_sha = "2".repeat(40);
     fx.fake.gh_set_pr_merge_sha("acme/app", number, &merge_sha);
-    let read = fx.call("forge.pr.read", json!({"repo":"acme/app","number":number}));
+    let read = fx.call(
+        "forge.pr.read",
+        json!({"project_id":"proj","repo":"acme/app","number":number}),
+    );
     assert_eq!(read["pr"]["merged"], true);
     assert_eq!(read["pr"]["merge_sha"], merge_sha);
     fx.restart();
@@ -56,12 +61,14 @@ fn workflow_reconciliation_reads_the_pr_receipt_and_cached_branch_after_restart(
 fn reconciled_uncertain_pr_create_and_merge_remain_replayable_offline_after_restart() {
     let mut fx = common::Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
+    fx.confirm_repo("proj-team", "github.com", "team/app");
     let head = "1".repeat(40);
     fx.fake.gh_set_branch("team/app", "main", &"0".repeat(40));
     fx.fake.gh_set_branch("team/app", "fix", &head);
 
     let create_params = json!({
-        "repo": "team/app",
+        "project_id": "proj-team", "repo": "team/app",
         "head": "fix",
         "base": "main",
         "title": "Fix",
@@ -100,7 +107,7 @@ fn reconciled_uncertain_pr_create_and_merge_remain_replayable_offline_after_rest
     let reuse_err = fx.err(
         "forge.pr.create",
         json!({
-            "repo": "team/app",
+            "project_id": "proj-team", "repo": "team/app",
             "head": "fix",
             "base": "main",
             "title": "Different title",
@@ -112,7 +119,7 @@ fn reconciled_uncertain_pr_create_and_merge_remain_replayable_offline_after_rest
     // Uncertain merge reconciliation also persists a receipt replayable offline after restart.
     fx.fake.set_offline(false);
     let merge_params = json!({
-        "repo": "team/app",
+        "project_id": "proj-team", "repo": "team/app",
         "number": number,
         "expected_head_sha": head,
         "command_id": "merge-lost-1",
@@ -143,7 +150,7 @@ fn reconciled_uncertain_pr_create_and_merge_remain_replayable_offline_after_rest
     let merge_replay = fx.call(
         "forge.pr.merge",
         json!({
-            "repo": "team/app",
+            "project_id": "proj-team", "repo": "team/app",
             "number": number,
             "expected_head_sha": head,
             "command_id": "merge-lost-1",
@@ -164,7 +171,7 @@ fn reconciled_uncertain_pr_create_and_merge_remain_replayable_offline_after_rest
         let reuse_err = fx.err(
             "forge.pr.merge",
             json!({
-                "repo": "team/app",
+                "project_id": "proj-team", "repo": "team/app",
                 "number": number,
                 "expected_head_sha": different_head,
                 "command_id": "merge-lost-1",
@@ -182,6 +189,8 @@ fn reconciled_uncertain_pr_create_and_merge_remain_replayable_offline_after_rest
 fn pr_create_reconciliation_matches_head_and_base_unambiguously() {
     let mut fx = common::Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
+    fx.confirm_repo("proj-team", "github.com", "team/app");
     let head = "1".repeat(40);
     fx.fake
         .gh_set_branch("team/app", "release", &"0".repeat(40));
@@ -192,7 +201,7 @@ fn pr_create_reconciliation_matches_head_and_base_unambiguously() {
     let old_pr = fx.call(
         "forge.pr.create",
         json!({
-            "repo": "team/app",
+            "project_id": "proj-team", "repo": "team/app",
             "head": "fix",
             "base": "release",
             "title": "Backport to release",
@@ -204,7 +213,7 @@ fn pr_create_reconciliation_matches_head_and_base_unambiguously() {
 
     // Lost-reply create: fix -> main.
     let main_params = json!({
-        "repo": "team/app",
+        "project_id": "proj-team", "repo": "team/app",
         "head": "fix",
         "base": "main",
         "title": "Land on main",
@@ -255,11 +264,13 @@ fn pr_create_reconciliation_matches_head_and_base_unambiguously() {
 fn failed_pr_create_retried_with_corrected_title_reconciles_with_refreshed_digest() {
     let mut fx = common::Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
+    fx.confirm_repo("proj-team", "github.com", "team/app");
     let head = "2".repeat(40);
     fx.fake.gh_set_branch("team/app", "main", &"0".repeat(40));
     // Head branch does not exist on remote yet -> deterministic 422 -> outbox state = 'failed'.
     let failed_params = json!({
-        "repo": "team/app",
+        "project_id": "proj-team", "repo": "team/app",
         "head": "fix",
         "base": "main",
         "title": "Initial broken title",
@@ -271,7 +282,7 @@ fn failed_pr_create_retried_with_corrected_title_reconciles_with_refreshed_diges
     // Push head branch, retry the same command_id with a corrected title, and lose the reply.
     fx.fake.gh_set_branch("team/app", "fix", &head);
     let corrected_params = json!({
-        "repo": "team/app",
+        "project_id": "proj-team", "repo": "team/app",
         "head": "fix",
         "base": "main",
         "title": "Corrected title",
@@ -365,9 +376,15 @@ fn concurrent_reconciliation_racing_ahead_of_live_create_does_not_roll_back_live
         json!({"account_id": "gh", "kind": "github", "credential": {"secret": common::GH_TOKEN_A}, "scopes": ["repo"]}),
     )
     .unwrap();
+    svc.call(
+        "connector.project_repo.confirm",
+        "local:test",
+        json!({"project_id": "proj-team", "host": "github.com", "repo": "team/app"}),
+    )
+    .unwrap();
 
     let params = json!({
-        "repo": "team/app",
+        "project_id": "proj-team", "repo": "team/app",
         "head": "fix",
         "base": "main",
         "title": "Raced create",
@@ -394,6 +411,8 @@ fn concurrent_reconciliation_racing_ahead_of_live_create_does_not_roll_back_live
 fn reconciled_stack_pr_create_preserves_stack_shape_in_receipt() {
     let mut fx = common::Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
+    fx.confirm_repo("proj-team", "github.com", "team/app");
     let repo = common::stacked_repo(fx.dir.path());
     let repo_s = repo.to_string_lossy().to_string();
     let created = fx.call(
@@ -411,7 +430,7 @@ fn reconciled_stack_pr_create_preserves_stack_shape_in_receipt() {
     assert!(fx
         .err(
             "forge.pr.create",
-            json!({"stack_id": stack_id, "command_id": "stack-lost"}),
+            json!({"stack_id": stack_id, "project_id": "proj", "command_id": "stack-lost"}),
         )
         .is_uncertain());
 
@@ -430,7 +449,7 @@ fn reconciled_stack_pr_create_preserves_stack_shape_in_receipt() {
     fx.fake.set_offline(true);
     let replayed = fx.call(
         "forge.pr.create",
-        json!({"stack_id": stack_id, "head": "feat-a", "command_id": "stack-lost"}),
+        json!({"stack_id": stack_id, "project_id": "proj", "head": "feat-a", "command_id": "stack-lost"}),
     );
     let item = &replayed["created"][0];
     assert_eq!(item["replayed"], true);
@@ -445,12 +464,14 @@ fn reconciled_stack_pr_create_preserves_stack_shape_in_receipt() {
 fn upgrade_repairs_receiptless_settled_outbox_rows_from_cached_prs() {
     let mut fx = common::Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
+    fx.confirm_repo("proj-team", "github.com", "team/app");
     let head = "4".repeat(40);
     fx.fake.gh_set_branch("team/app", "main", &"0".repeat(40));
     fx.fake.gh_set_branch("team/app", "fix", &head);
 
     let create_params = json!({
-        "repo": "team/app",
+        "project_id": "proj-team", "repo": "team/app",
         "head": "fix",
         "base": "main",
         "title": "Legacy PR",
@@ -460,7 +481,7 @@ fn upgrade_repairs_receiptless_settled_outbox_rows_from_cached_prs() {
     let number = created["pr"]["number"].as_u64().unwrap();
 
     let merge_params = json!({
-        "repo": "team/app",
+        "project_id": "proj-team", "repo": "team/app",
         "number": number,
         "expected_head_sha": head,
         "command_id": "legacy-merge-1",
@@ -543,7 +564,7 @@ fn upgrade_repairs_receiptless_settled_outbox_rows_from_cached_prs() {
     let bad_merge = fx.err(
         "forge.pr.merge",
         json!({
-            "repo": "team/app",
+            "project_id": "proj-team", "repo": "team/app",
             "number": number,
             "expected_head_sha": "8".repeat(40),
             "command_id": "legacy-merge-1",
@@ -637,7 +658,17 @@ fn workflow_push_rejects_invalid_targets_before_requesting_a_remote() {
     ] {
         let err = fx
             .svc
-            .push_workflow_branch("absent", slug, &git, fx.dir.path(), branch, head, "main")
+            .push_workflow_branch(
+                "absent",
+                "proj",
+                None,
+                slug,
+                &git,
+                fx.dir.path(),
+                branch,
+                head,
+                "main",
+            )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidParams);
     }
@@ -648,6 +679,8 @@ fn workflow_push_rejects_invalid_targets_before_requesting_a_remote() {
 fn uncertain_pr_create_never_binds_merged_pr_or_legacy_baseless_row() {
     let fx = common::Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
+    fx.confirm_repo("proj-team", "github.com", "team/app");
     let head = "5".repeat(40);
     fx.fake.gh_set_branch("team/app", "main", &"0".repeat(40));
     fx.fake
@@ -658,7 +691,7 @@ fn uncertain_pr_create_never_binds_merged_pr_or_legacy_baseless_row() {
     let old_main = fx.call(
         "forge.pr.create",
         json!({
-            "repo": "team/app",
+            "project_id": "proj-team", "repo": "team/app",
             "head": "fix",
             "base": "main",
             "title": "Old merged main PR",
@@ -669,7 +702,7 @@ fn uncertain_pr_create_never_binds_merged_pr_or_legacy_baseless_row() {
     fx.call(
         "forge.pr.merge",
         json!({
-            "repo": "team/app",
+            "project_id": "proj-team", "repo": "team/app",
             "number": old_main_num,
             "expected_head_sha": head,
             "command_id": "old-main-merge",
@@ -708,7 +741,7 @@ fn uncertain_pr_create_never_binds_merged_pr_or_legacy_baseless_row() {
     fx.call(
         "forge.pr.create",
         json!({
-            "repo": "team/app",
+            "project_id": "proj-team", "repo": "team/app",
             "head": "fix2",
             "base": "release",
             "title": "Release PR",
