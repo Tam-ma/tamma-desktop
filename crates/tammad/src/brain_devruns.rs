@@ -108,6 +108,12 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
                     x.evidence = String::new();
                 }
             }
+            // Normalize any legacy persisted `fail_reason: "other"` into the contract-accepted
+            // `"test_error"` so already-saved pending receipts can be delivered once without
+            // re-running the turn or double-counting.
+            if c.fail_reason.as_deref() == Some("other") {
+                c.fail_reason = Some("test_error".into());
+            }
             tamma_workflows::devruns::receipt::CodingReceipt {
                 already_passing: None,
                 head_red_tests_sha256: None,
@@ -1691,5 +1697,35 @@ mod tests {
             matches!(bad_tracker, DevDecision::Halt { ref code, .. } if code == "tracker_action.unsupported"),
             "unsupported tracker_action in devrun must halt closed: {bad_tracker:?}"
         );
+    }
+
+    #[test]
+    fn every_app_fail_reason_and_legacy_other_passes_wire_validation() {
+        // Every fail_reason the app can produce plus legacy persisted `"other"` must normalize
+        // to a wire-valid fail_reason accepted by `tamma_brain_client::devruns`.
+        for (raw, expected) in [
+            ("assertion", "assertion"),
+            ("missing_code", "missing_code"),
+            ("test_error", "test_error"),
+            ("environment", "environment"),
+            ("other", "test_error"),
+        ] {
+            let mut r = StepReceipt::succeeded();
+            r.coding = Some(tamma_workflows::devruns::receipt::CodingReceipt {
+                fail_reason: Some(raw.into()),
+                ..Default::default()
+            });
+            let wire = wire_receipt(&r);
+            let actual = wire
+                .coding
+                .as_ref()
+                .and_then(|c| c.fail_reason.as_deref())
+                .unwrap();
+            assert_eq!(actual, expected, "raw `{raw}`");
+            assert!(
+                ["assertion", "missing_code", "test_error", "environment"].contains(&actual),
+                "wire fail_reason `{actual}` must be in the allowed wire set"
+            );
+        }
     }
 }

@@ -710,3 +710,57 @@ fn after_a_restart_a_run_that_waits_for_the_person_holds_up_nothing_else() {
     assert!(done(waiting), "it goes on once answered");
     assert_eq!(cloud.started.lock().unwrap().len(), 2, "no second start");
 }
+
+struct RetryFailedHost {
+    starts: Mutex<Vec<String>>,
+}
+
+impl CloudPlanner for RetryFailedHost {
+    fn enabled(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn validate_request(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn start(&self, _: &WorkflowRow, _: &str) -> Result<String> {
+        let mut starts = self.starts.lock().unwrap();
+        let id = format!("fresh-run-{}", starts.len() + 1);
+        starts.push(id.clone());
+        Ok(id)
+    }
+    fn status(&self, run_id: &str) -> Result<String> {
+        if run_id == "server-run" {
+            Ok("failed".into())
+        } else {
+            Ok("completed".into())
+        }
+    }
+    fn cancel(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_resumed_failed_cloud_run_starts_a_fresh_continuation_run() {
+    let (h, _, row) = start();
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET status='failed', escalation='{\"reason\":\"step failed\"}' WHERE workflow_id=?1",
+        params![row.workflow_id],
+    )
+    .unwrap();
+    let host = Arc::new(RetryFailedHost {
+        starts: Mutex::new(Vec::new()),
+    });
+    let next = h.open();
+    next.set_cloud_planner(host.clone());
+    let resumed = next
+        .workflow_resume(
+            json!({"workflow_id": row.workflow_id, "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(resumed["stages"][0]["state"], "done", "{resumed}");
+    assert_eq!(host.starts.lock().unwrap().as_slice(), ["fresh-run-1"]);
+    assert_eq!(resumed["outputs"]["cloud_binding"]["run_id"], "fresh-run-1");
+}

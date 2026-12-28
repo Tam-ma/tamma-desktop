@@ -1302,3 +1302,68 @@ fn local_only_on_remote_repo_returns_denied_on_push_pr_and_merge_with_zero_remot
         "must not tell a local-only user to sign in: {body}"
     );
 }
+
+#[test]
+fn settled_refusal_wins_after_automation_level_raised() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::PresentWithPr));
+    // Start at dial 25 so push opens a human approval card.
+    let wf = fx.open_workflows(forge.clone(), 25);
+    let row = fx.start_run(&wf);
+
+    // Drive Push in a background thread so it opens the approval card and waits.
+    let wf_bg = wf.clone();
+    let row_bg = row.clone();
+    let change_bg = fx.change.clone();
+    let handle = std::thread::spawn(move || {
+        wf_bg.cloud_deliver_effects(&row_bg, &change_bg, CloudDelivery::Push, || false)
+    });
+
+    // Wait for the pending push action card.
+    let mut task_id = None;
+    for _ in 0..80 {
+        let inbox = wf.task_inbox(json!({})).unwrap();
+        if let Some(t) = inbox["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["action_key"] == "effect:git.push" && t["state"] == "pending")
+        {
+            task_id = t["task_id"].as_str().map(str::to_owned);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let task_id = task_id.expect("push approval card must open at dial 25");
+
+    // Raise automation dial to 100 BEFORE rejecting the open card.
+    wf.governance_dial_set(json!({"surface": "settings", "value": 100}), "local:person")
+        .unwrap();
+
+    // Explicitly reject the open push card.
+    wf.task_respond(
+        json!({
+            "task_id": task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-reject-push-raised-dial",
+            "response": "reject",
+        }),
+        "local:person",
+    )
+    .unwrap();
+
+    let first = handle.join().unwrap().unwrap();
+    assert_eq!(first, CloudDelivered::Denied);
+    assert_eq!(
+        *forge.push_calls.lock().unwrap(),
+        0,
+        "raising automation dial must never override an explicit refusal"
+    );
+
+    // Re-checking the same delivery gate at dial 100 must STILL return Denied.
+    let second = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::Push, || false)
+        .unwrap();
+    assert_eq!(second, CloudDelivered::Denied);
+    assert_eq!(*forge.push_calls.lock().unwrap(), 0);
+}

@@ -936,6 +936,10 @@ pub struct RoundCodingSession {
 pub struct BaseVerifyJournal {
     pub worktree: String,
     pub entries: Vec<(String, Option<String>)>,
+    /// SHA-256 hex digest of each file written during the base swap, so restore can detect and
+    /// preserve any intervening edits made while the check ran or after a crash.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub swapped_hashes: std::collections::BTreeMap<String, String>,
 }
 
 /// An edit of the red tests, in words: the files it changed and a few of the lines each
@@ -1009,6 +1013,9 @@ pub struct RedRestore {
     pub restored: Vec<String>,
     #[serde(default)]
     pub left: Vec<String>,
+    /// Directory outside the git worktree where overwritten test edits were preserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_dir: Option<String>,
 }
 
 /// The local data of a run.

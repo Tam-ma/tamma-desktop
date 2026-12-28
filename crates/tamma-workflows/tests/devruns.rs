@@ -20797,3 +20797,183 @@ fn continue_after_a_refused_start_says_when_the_next_start_fails() {
     let stalled = f.h.events_of("DEVRUN.RUN.STALLED");
     assert_eq!(stalled.len(), before + 1, "{stalled:?}");
 }
+
+#[test]
+fn restart_replays_base_verify_journal_for_interrupted_child_and_preserves_edits() {
+    const NEW_SRC: &str = "exports.ics = (s) => 'new';\n";
+    const BASE_SRC: &str = "exports.ics = (s) => s;\n";
+    const USER_EDIT: &str = "exports.ics = (s) => 'user-edit';\n";
+
+    // Case 1: clean crash recovery restores swapped file on restart when orphaned child stops.
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    spawn_child(&f, &wf, &brains[1], "run-1-coding-2", Inject::Fail).unwrap_err();
+    let id = child_run(&wf, "run-1-coding-2")["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(wf);
+    std::fs::create_dir_all(f.repo.join("src")).unwrap();
+    std::fs::write(f.repo.join("src/ics.js"), BASE_SRC).unwrap();
+    let oid = {
+        let g = tamma_git::Git::system().unwrap();
+        g.cmd(&f.repo)
+            .args(["hash-object", "-w", "--no-filters", "--stdin"])
+            .stdin(NEW_SRC.as_bytes().to_vec())
+            .run()
+            .unwrap()
+            .text()
+    };
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut facts: Value = serde_json::from_str(&raw).unwrap();
+    facts["base_verify_journal"] =
+        json!({"worktree": f.repo.to_string_lossy(), "entries": [["src/ics.js", oid]]});
+    conn.execute(
+        "UPDATE dev_run_data SET facts = ?1 WHERE run_id = ?2",
+        rusqlite::params![facts.to_string(), &id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Also verify intervening edit made after the crash is backed up outside the worktree.
+    std::fs::write(f.repo.join("src/ics.js"), USER_EDIT).unwrap();
+
+    let wf = f.open_on_brain(&brains);
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    // Safe to call a second time (idempotent).
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("src/ics.js")).unwrap(),
+        NEW_SRC,
+        "restart must replay the pending restore journal before stopping the orphaned child"
+    );
+    let backup =
+        f.h.base
+            .join("state/workflows/preserved-edits")
+            .join(&id)
+            .join("base-verify/src/ics.js");
+    assert_eq!(
+        std::fs::read_to_string(&backup).unwrap(),
+        USER_EDIT,
+        "intervening edits made after a crash must be preserved outside the git worktree"
+    );
+}
+
+#[test]
+fn refused_red_step_emits_contract_allowed_fail_reason() {
+    const OLD: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-q", "--no-verify", "-m", "existing"]);
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 1.", "checks": ok_checks_coding(coding::RED)}),
+        &[
+            ("tests/ics.test.js", "test('ics_title', () => { assert.ok(true); });\n"),
+            ("tests/move.test.js", "test('ac5', () => { assert.equal(move(), 'ok'); });\n"),
+        ],
+    );
+    f.runner.push(
+        0,
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n",
+    );
+    f.runner.push(101, "running 2 tests\ntest ics_title ... ok\ntest ac5 ... FAILED\nfailures:\nac5\ntest result: FAILED. 1 passed; 1 failed;\n");
+    *brains[1].inject.lock().unwrap() = Some(Inject::Then(
+        Box::new(Inject::Policy),
+        Box::new(Inject::Fail),
+    ));
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    let _ = wf.devrun_drive(&id);
+    let sent = brains[1].sent.lock().unwrap().clone();
+    assert!(!sent.is_empty());
+    for s in &sent {
+        let v: Value = serde_json::from_str(s).unwrap();
+        if let Some(r) = v["coding"]["fail_reason"].as_str() {
+            assert!(
+                ["assertion", "missing_code", "test_error", "environment"].contains(&r),
+                "fail_reason `{r}` must be allowed by the wire contract"
+            );
+        }
+    }
+}
+
+#[test]
+fn restore_red_tests_preserves_intervening_edit_outside_worktree() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    f.runner
+        .push(0, "running 0 tests\ntest result: ok. 0 passed; 0 failed;\n");
+    f.runner.push(101, "running 2 tests\ntest greets ... FAILED\ntest greets_twice ... FAILED\nfailures:\n    greets\n    greets_twice\ntest result: FAILED. 0 passed; 2 failed;\n");
+    *brains[1].inject.lock().unwrap() = Some(Inject::Then(
+        Box::new(Inject::Policy),
+        Box::new(Inject::Fail),
+    ));
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    let _ = wf.devrun_drive(&id);
+    let file = f.repo.join("tests/greet_test.rs");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), RED_TEST);
+    let mine = format!("{RED_TEST}// corrected by the person\n");
+    std::fs::write(&file, &mine).unwrap();
+    script_coding_rest(&f.agent, 1);
+    let _ = wf.devrun_drive(&id);
+    assert!(
+        f.agent.calls().iter().any(|c| c.stage == coding::GREEN),
+        "green ran"
+    );
+    // The restored red test is back in the worktree, AND the person's edit was preserved
+    // outside the git worktree (never committed) with its path recorded in the run notes.
+    let preserved_root = f.h.base.join("state/workflows/preserved-edits").join(&id);
+    let mut found_backup = None;
+    for entry in std::fs::read_dir(&preserved_root).unwrap() {
+        let candidate = entry.unwrap().path().join("tests/greet_test.rs");
+        if candidate.is_file() {
+            found_backup = Some(candidate);
+            break;
+        }
+    }
+    let backup_path = found_backup.expect("intervening test edit must be preserved outside git");
+    assert_eq!(std::fs::read_to_string(&backup_path).unwrap(), mine);
+    assert!(
+        !backup_path.starts_with(&f.repo),
+        "preserved copy must live outside the git repository"
+    );
+}
+
+#[test]
+fn devrun_work_authors_collects_child_authors_for_parent_review() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner
+        .push(0, "running 0 tests\ntest result: ok. 0 passed; 0 failed;\n");
+    f.runner.push(101, "running 2 tests\ntest greets ... FAILED\ntest greets_twice ... FAILED\nfailures:\n    greets\n    greets_twice\ntest result: FAILED. 0 passed; 2 failed;\n");
+    f.runner.push(0, "running 2 tests\ntest greets ... ok\ntest greets_twice ... ok\ntest result: ok. 2 passed; 0 failed;\n");
+    f.runner.push(0, "running 2 tests\ntest greets ... ok\ntest greets_twice ... ok\ntest result: ok. 2 passed; 0 failed;\n");
+    f.runner.push(0, "running 2 tests\ntest greets ... ok\ntest greets_twice ... ok\ntest result: ok. 2 passed; 0 failed;\n");
+    let _ = spawn_child(&f, &wf, &brains[1], "run-authors-child", Inject::Policy);
+    let authors = wf.devrun_work_authors("wf-none").unwrap();
+    assert!(
+        !authors.is_empty(),
+        "coding child authors must be collected for the parent workflow's review independence check"
+    );
+}

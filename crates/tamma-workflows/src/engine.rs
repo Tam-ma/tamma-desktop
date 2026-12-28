@@ -12433,6 +12433,22 @@ impl Workflows {
             &revision,
             0,
         );
+        // A settled answer on this gate's bookmark always takes precedence over subsequent
+        // automation-level changes: an explicit refusal wins at every level.
+        if let Some(existing) = self.read(|c| get_bookmark(c, &gate_bookmark))? {
+            if !existing.is_open() {
+                return match existing
+                    .response
+                    .as_ref()
+                    .and_then(|r| r["decision"].as_str())
+                {
+                    Some("accept") => Ok(None),
+                    _ => Ok(Some(Step::Rejected {
+                        reason: "The approval request was declined.".into(),
+                    })),
+                };
+            }
+        }
         let route = |tx: &rusqlite::Transaction<'_>| {
             crate::orc::agent::route_action_gate(
                 tx,

@@ -685,11 +685,25 @@ impl DaemonExecutor {
             input.push_str(extra);
         }
         // The change under work, read before an implementing step starts a new one: a review
-        // operation reviews it and the repairer repairs it.
-        let diff = if (is_review || role == Role::Repairer) && delivery.change.is_some() {
-            match self.review_diff(ctx, delivery) {
-                Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
-                Err(()) => return CallOutcome::blocked("git_action.failed"),
+        // operation reviews it and the repairer repairs it. When no explicit commit has been
+        // recorded yet (e.g. changes produced by a coding child), fall back to the worktree's
+        // diff against HEAD so the reviewer still sees the actual changes.
+        let diff = if is_review || role == Role::Repairer {
+            if delivery.change.is_some() {
+                match self.review_diff(ctx, delivery) {
+                    Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
+                    Err(()) => return CallOutcome::blocked("git_action.failed"),
+                }
+            } else if self.worktree.get().is_some() {
+                match self.working_tree_review_diff(ctx) {
+                    Ok(d) if !d.is_empty() => {
+                        Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned()))
+                    }
+                    Ok(_) => None,
+                    Err(()) => return CallOutcome::blocked("git_action.failed"),
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -1873,6 +1887,50 @@ Return a JSON object with:
         Ok(result.stdout)
     }
 
+    fn working_tree_review_diff(&self, ctx: &StepContext<'_>) -> Result<Vec<u8>, ()> {
+        let root = self.worktree.get().ok_or(())?;
+        if !self.allowed(
+            ctx,
+            "tool:git_operations.read",
+            "Read the changes proposed for review?",
+        ) {
+            return Err(());
+        }
+        let git = tamma_git::Git::system().map_err(|_| ())?;
+        let git = tamma_git::repo_guard::for_checks(&git, root, false).map_err(|_| ())?;
+        let mut out = git
+            .cmd(root)
+            .args(["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"])
+            .run()
+            .map_err(|_| ())?
+            .stdout;
+        if let Ok(untracked) = git
+            .cmd(root)
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .run()
+        {
+            for rel in untracked.text().lines().filter(|l| !l.trim().is_empty()) {
+                let p = root.join(rel);
+                if p.symlink_metadata().is_ok_and(|m| m.file_type().is_file()) {
+                    if let Ok(text) = std::fs::read_to_string(&p) {
+                        if !out.is_empty() && !out.ends_with(b"\n") {
+                            out.push(b'\n');
+                        }
+                        out.extend_from_slice(
+                            format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n").as_bytes(),
+                        );
+                        for line in text.lines() {
+                            out.push(b'+');
+                            out.extend_from_slice(line.as_bytes());
+                            out.push(b'\n');
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn sync_branch(&self, ctx: &StepContext<'_>, delivery: &mut Delivery) -> CallOutcome {
         if !self.allowed(
             ctx,
@@ -2264,7 +2322,21 @@ merge from it. Push the base branch to have it synced."
             if commits_as_its_own_call(ctx.directive) {
                 return self.commit_step(ctx, &w, wf, &turn, delivery);
             }
-            if self.allowed(ctx, COMMIT_ACTION, COMMIT_TITLE) && self.ensure_worktree(ctx) {
+            match w.ask_cloud_action(Some(wf), COMMIT_ACTION, COMMIT_TITLE, None, || {
+                ctx.cancel.is_cancelled()
+            }) {
+                Ok(tamma_workflows::engine::CloudAnswer::Allowed) => {}
+                Ok(tamma_workflows::engine::CloudAnswer::Refused) => {
+                    return CallOutcome {
+                        action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+                        ..CallOutcome::blocked("governance.denied")
+                    };
+                }
+                Ok(tamma_workflows::engine::CloudAnswer::NotAsked) | Err(_) => {
+                    return CallOutcome::failed("git_action.failed");
+                }
+            }
+            if self.ensure_worktree(ctx) {
                 delivery.invalidate_verification();
                 // Before the commit, and the commit records exactly the tree that was checked:
                 // an agent's own commit of a weakened test stays behind it in the branch's
@@ -2578,6 +2650,17 @@ impl DaemonExecutor {
             "escalated" => ChildOutcome::Escalated,
             _ => ChildOutcome::Halted,
         };
+        // Propagate every coding child (and debug hand-off) author into the parent cycle's
+        // author list so the parent review enforces author independence across child turns.
+        if let Ok(child_authors) = w.devrun_work_authors(&work.workflow_id) {
+            if let Ok(mut delivery) = self.delivery.lock() {
+                for a in child_authors {
+                    if !delivery.authors.iter().any(|o| o.same(&a)) {
+                        delivery.authors.push(a);
+                    }
+                }
+            }
+        }
         Ok(tamma_brain_client::ChildRun {
             outcome,
             completion_proof: token,
@@ -4165,13 +4248,24 @@ Return a JSON object with:
                 }
             }
         }
-        // Any unsuccessful step — including a person's `denied` refusal on push, PR, merge,
-        // commit, or review — invalidates delivery authorization so a later fallback `merge`
-        // stage can never land a change the person refused.
+        // A person's `denied` refusal on push, PR, merge, commit, or review (or any
+        // non-delivery failure) invalidates delivery authorization so a later fallback `merge`
+        // stage can never land a change the person refused. A technical failure during a
+        // delivery step (e.g. a transient push/network error) keeps the review's approval so
+        // retrying delivery does not trap the run in an unrecoverable approval loop.
+        let is_delivery_call = matches!(
+            call,
+            ExactCall::GitAction { action_key, .. }
+                if matches!(action_key.as_str(), "push" | "open_pull_request" | "merge")
+        );
         if !matches!(call, ExactCall::FileIssue(_)) && outcome.status != CallStatus::Succeeded {
-            delivery.approved = false;
-            if outcome.action_outcome == Some(tamma_brain_client::protocol::ActionOutcome::Denied) {
+            let denied =
+                outcome.action_outcome == Some(tamma_brain_client::protocol::ActionOutcome::Denied);
+            if denied {
                 delivery.refused = true;
+                delivery.approved = false;
+            } else if !is_delivery_call {
+                delivery.approved = false;
             }
         }
         outcome

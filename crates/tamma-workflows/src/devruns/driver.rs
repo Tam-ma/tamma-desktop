@@ -1580,6 +1580,23 @@ impl Workflows {
         self.devrun_cancel_run(run_id, "tamma", false, false)
     }
 
+    /// Authors of every coding/debug child run (and its debug hand-offs) linked to `workflow_id`.
+    pub fn devrun_work_authors(&self, workflow_id: &str) -> Result<Vec<crate::ports::TurnAuthor>> {
+        self.read(|c| {
+            let mut out = Vec::new();
+            for row in store::list(c, None, None, None, false, 500)? {
+                if row.work_workflow_id.as_deref() == Some(workflow_id) {
+                    for a in super::authors(c, &row.run_id)? {
+                        if !out.iter().any(|o: &crate::ports::TurnAuthor| o.same(&a)) {
+                            out.push(a);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Whether implement stages hand changes to debug and coding runs.
     pub(crate) fn devruns_enabled(&self) -> bool {
         self.cfg.devruns.enabled && self.cfg.ports.dev_agent.is_some()
@@ -2711,11 +2728,26 @@ impl Workflows {
             remaining_left.push(path);
         }
         plan.left = remaining_left;
-        // One file back: a symlink in its place is removed (never written through), and `None`
-        // (missing at red) removes the file. The path is checked again right here.
-        let restore_one = |path: &str, bytes: Option<&[u8]>| -> std::io::Result<()> {
+        // One file back: preserve any differing on-disk contents outside the git worktree first
+        // so intervening edits are never lost or committed, remove symlinks (never write through),
+        // and `None` (missing at red) removes the file.
+        let backup_root = self
+            .cfg
+            .dir
+            .join("preserved-edits")
+            .join(&row.run_id)
+            .join(format!("step-{}", row.step_seq));
+        let mut preserved_any = false;
+        let mut restore_one = |path: &str, bytes: Option<&[u8]>| -> std::io::Result<()> {
             let outside = || std::io::Error::other("the path leaves the worktree");
             let target = trusted::contained_file(root, path).ok_or_else(outside)?;
+            if !trusted::is_symlink(&target) && target.is_file() {
+                let current = std::fs::read(&target)?;
+                if Some(current.as_slice()) != bytes {
+                    backup_before_overwrite(&backup_root, path, &current)?;
+                    preserved_any = true;
+                }
+            }
             if trusted::is_symlink(&target) {
                 std::fs::remove_file(&target)?;
             }
@@ -2746,14 +2778,26 @@ impl Workflows {
         if restored.is_empty() && left.is_empty() {
             return None;
         }
+        let backup_dir = preserved_any.then(|| backup_root.to_string_lossy().into_owned());
         // Tamma changed the worktree itself: recorded, with counts only (no paths).
         let recorded = self.tx(|tx| {
             let r = store::load(tx, &row.run_id)?;
+            if let Some(dir) = &backup_dir {
+                let mut data = store::data(tx, &row.run_id)?;
+                let note = format!(
+                    "Previous test file edits were kept outside the repository at {dir} before restoring the saved red tests."
+                );
+                data.facts.notes = Some(match data.facts.notes.take() {
+                    Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                    _ => note,
+                });
+                store::save_facts(tx, &row.run_id, &data.facts)?;
+            }
             devrun_event(
                 tx,
                 "DEVRUN.RED.RESTORED",
                 &r,
-                json!({"restored": restored.len(), "left": left.len()}),
+                json!({"restored": restored.len(), "left": left.len(), "preserved": preserved_any}),
             )
         });
         if let Err(e) = recorded {
@@ -2763,6 +2807,7 @@ impl Workflows {
             step_seq: row.step_seq,
             restored,
             left,
+            backup_dir,
         })
     }
 
@@ -3508,14 +3553,31 @@ impl Workflows {
                     "git is unavailable to replay pending base-verification restore journal",
                 )
             })?;
-        restore_base_verify_journal(&git, &journal).map_err(|why| {
-            WorkflowError::internal(format!(
-                "could not replay pending base-verification restore journal: {why}"
-            ))
-        })?;
+        let backup_root = self
+            .cfg
+            .dir
+            .join("preserved-edits")
+            .join(run_id)
+            .join("base-verify");
+        let preserved_any = restore_base_verify_journal(&git, &journal, Some(&backup_root))
+            .map_err(|why| {
+                WorkflowError::internal(format!(
+                    "could not replay pending base-verification restore journal: {why}"
+                ))
+            })?;
         self.tx(|tx| {
             let mut data = store::data(tx, run_id)?;
             data.facts.base_verify_journal = None;
+            if preserved_any {
+                let note = format!(
+                    "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                    backup_root.display()
+                );
+                data.facts.notes = Some(match data.facts.notes.take() {
+                    Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                    _ => note,
+                });
+            }
             store::save_facts(tx, run_id, &data.facts)
         })?;
         Ok(())
@@ -3631,10 +3693,16 @@ impl Workflows {
             }
         }
 
+        // Record hashes of the base-swapped files so restoration preserves any intervening edits.
+        let swapped_hashes: std::collections::BTreeMap<String, String> = base_blobs
+            .iter()
+            .map(|(rel, bytes)| (rel.clone(), crate::requirements::stages::sha256_hex(bytes)))
+            .collect();
         // Persist the restore journal to the run store BEFORE modifying any file in `root`.
         let journal = store::BaseVerifyJournal {
             worktree: root.to_string_lossy().into_owned(),
             entries: journal_entries.clone(),
+            swapped_hashes: swapped_hashes.clone(),
         };
         if let Err(e) = self.tx(|tx| {
             let mut data = store::data(tx, run_id)?;
@@ -3653,25 +3721,47 @@ impl Workflows {
             root: &'a Path,
             entries: Vec<(String, Option<String>)>,
             saved_blobs: std::collections::BTreeMap<String, Vec<u8>>,
+            swapped_hashes: std::collections::BTreeMap<String, String>,
         }
         impl Drop for JournalRestoreGuard<'_> {
             fn drop(&mut self) {
-                if let Err(why) = write_working_tree_entries(
+                let backup_root = self
+                    .wf
+                    .cfg
+                    .dir
+                    .join("preserved-edits")
+                    .join(self.run_id)
+                    .join("base-verify");
+                let preserved_any = match write_working_tree_entries_preserving(
                     self.root,
                     &self.entries,
                     &self.saved_blobs,
                     "base_verify_restore",
+                    Some((&backup_root, &self.swapped_hashes)),
                 ) {
-                    tracing::error!(
-                        run_id = self.run_id,
-                        error = %why,
-                        "failed to restore working tree after in-place base verification"
-                    );
-                    return;
-                }
+                    Ok(p) => p,
+                    Err(why) => {
+                        tracing::error!(
+                            run_id = self.run_id,
+                            error = %why,
+                            "failed to restore working tree after in-place base verification"
+                        );
+                        return;
+                    }
+                };
                 if let Err(e) = self.wf.tx(|tx| {
                     let mut data = store::data(tx, self.run_id)?;
                     data.facts.base_verify_journal = None;
+                    if preserved_any {
+                        let note = format!(
+                            "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                            backup_root.display()
+                        );
+                        data.facts.notes = Some(match data.facts.notes.take() {
+                            Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                            _ => note,
+                        });
+                    }
                     store::save_facts(tx, self.run_id, &data.facts)
                 }) {
                     tracing::warn!(
@@ -3688,6 +3778,7 @@ impl Workflows {
             root,
             entries: journal_entries,
             saved_blobs: saved_blobs.clone(),
+            swapped_hashes,
         };
 
         // Set when the load gate turned a run away because Tamma is shutting down.
@@ -6914,7 +7005,7 @@ impl Workflows {
                         "Refused in `red`: pre-existing tracked test/helper file(s) were modified relative to base ({detail}). Leave existing tracked tests and test helpers unchanged during `red` (only add new failing tests; when requirements explicitly ask to change existing behaviour, update the superseded existing test in `green` with a `red_change_reason` citing that requirement). Restored to base."
                     );
                     let c = receipt.coding.get_or_insert_with(Default::default);
-                    c.fail_reason = Some("other".into());
+                    c.fail_reason = Some("test_error".into());
                     c.red_tests_sha256 = None;
                     c.tests_written = None;
                     c.tests_failed = None;
@@ -10235,6 +10326,11 @@ impl Workflows {
         with_reason: bool,
         wake: bool,
     ) -> Result<()> {
+        // Always replay any pending base-verification restore journal before ending the run
+        // (including orphaned children stopped on restart). Idempotent when already cleared.
+        if let Err(e) = self.recover_base_verify_journal(run_id) {
+            tracing::warn!(run_id, error = %e, "could not replay pending restore journal during cancel");
+        }
         let now_ms = self.now_ms();
         let (remote, wake_after, children, turns) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
@@ -12610,12 +12706,156 @@ fn write_working_tree_entries(
     Ok(())
 }
 
+/// Preserves `current` bytes outside the git worktree (under `backup_root/rel`) before a
+/// restore overwrites or removes a file, so intervening edits are never lost or committed.
+fn backup_before_overwrite(
+    backup_root: &Path,
+    rel: &str,
+    current: &[u8],
+) -> std::io::Result<PathBuf> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(std::io::Error::other("unsafe backup path"));
+    }
+    let dst = backup_root.join(rel);
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&dst, current)?;
+    Ok(dst)
+}
+
+/// Writes `entries` into `root` from `blobs`. When `preserve` is `Some((backup_root,
+/// swapped_hashes))`, any existing regular file whose bytes differ from both the target and the
+/// recorded swapped-in hash is backed up under `backup_root` (outside the git worktree) first.
+fn write_working_tree_entries_preserving(
+    root: &Path,
+    entries: &[(String, Option<String>)],
+    blobs: &std::collections::BTreeMap<String, Vec<u8>>,
+    key_prefix: &str,
+    preserve: Option<(&Path, &std::collections::BTreeMap<String, String>)>,
+) -> std::result::Result<bool, String> {
+    let mut preserved_any = false;
+    let mut touched = Vec::new();
+    for (rel, state) in entries {
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.contains('\\')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refused unsafe journal path `{rel}`"));
+        }
+        let target = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
+        if let Some((backup_root, swapped_hashes)) = preserve {
+            if !trusted::is_symlink(&target) && target.is_file() {
+                if let Ok(cur) = std::fs::read(&target) {
+                    let target_bytes = match state.as_deref() {
+                        Some(s) if !s.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) => {
+                            blobs.get(rel).map(Vec::as_slice)
+                        }
+                        _ => None,
+                    };
+                    if Some(cur.as_slice()) != target_bytes {
+                        let cur_hash = crate::requirements::stages::sha256_hex(&cur);
+                        let matches_swapped =
+                            swapped_hashes.get(rel).is_some_and(|h| h == &cur_hash);
+                        if !matches_swapped {
+                            backup_before_overwrite(backup_root, rel, &cur).map_err(|e| {
+                                format!("could not preserve intervening edit for `{rel}`: {e}")
+                            })?;
+                            preserved_any = true;
+                        }
+                    }
+                }
+            }
+        }
+        match state.as_deref() {
+            None => {
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    if target.is_dir() && !trusted::is_symlink(&target) {
+                        std::fs::remove_dir_all(&target)
+                            .map_err(|e| format!("could not remove `{rel}`: {e}"))?;
+                    } else {
+                        std::fs::remove_file(&target)
+                            .map_err(|e| format!("could not remove `{rel}`: {e}"))?;
+                    }
+                    touched.push(rel.clone());
+                }
+            }
+            Some(s) if s.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) => {
+                let link_target = s
+                    .strip_prefix(tracked_guard::SYMLINK_SNAPSHOT_PREFIX)
+                    .unwrap_or_default();
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    let _ = std::fs::remove_file(&target);
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("could not create parent for `{rel}`: {e}"))?;
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(link_target, &target)
+                    .map_err(|e| format!("could not restore symlink `{rel}`: {e}"))?;
+                #[cfg(not(unix))]
+                let _ = link_target;
+                touched.push(rel.clone());
+            }
+            Some(_) => {
+                let bytes = blobs
+                    .get(rel)
+                    .ok_or_else(|| format!("missing saved blob for `{rel}`"))?;
+                if trusted::is_symlink(&target) {
+                    std::fs::remove_file(&target)
+                        .map_err(|e| format!("could not replace symlink `{rel}`: {e}"))?;
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("could not create parent for `{rel}`: {e}"))?;
+                }
+                let target = trusted::contained_file(root, rel)
+                    .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
+                std::fs::write(&target, bytes)
+                    .map_err(|e| format!("could not write `{rel}`: {e}"))?;
+                touched.push(rel.clone());
+            }
+        }
+    }
+    if !touched.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<Value> = touched
+            .iter()
+            .map(|p| json!({"path": p, "kind": "modified"}))
+            .collect();
+        body.insert("files".into(), Value::Array(files));
+        body.insert("count".into(), json!(touched.len()));
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("{key_prefix}:{}", root.display()),
+            body,
+            fold: true,
+        });
+    }
+    Ok(preserved_any)
+}
+
 /// Replays a persisted [`store::BaseVerifyJournal`] from git's object database after a crash or
-/// cancellation.
+/// cancellation. Returns `true` if any intervening edits were backed up outside the worktree.
 fn restore_base_verify_journal(
     git: &tamma_git::Git,
     journal: &store::BaseVerifyJournal,
-) -> std::result::Result<(), String> {
+    backup_root: Option<&Path>,
+) -> std::result::Result<bool, String> {
     let root = Path::new(&journal.worktree);
     let mut specs = Vec::new();
     for (rel, state) in &journal.entries {
@@ -12626,7 +12866,14 @@ fn restore_base_verify_journal(
         }
     }
     let blobs = tracked_guard::git_batch_read_blobs(git, root, &specs)?;
-    write_working_tree_entries(root, &journal.entries, &blobs, "base_verify_journal_replay")
+    let preserve = backup_root.map(|dir| (dir, &journal.swapped_hashes));
+    write_working_tree_entries_preserving(
+        root,
+        &journal.entries,
+        &blobs,
+        "base_verify_journal_replay",
+        preserve,
+    )
 }
 
 /// Overlays modified guarded test/helper files from pre-swap `saved_blobs` onto `root` (currently

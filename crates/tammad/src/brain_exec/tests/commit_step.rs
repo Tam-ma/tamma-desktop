@@ -982,3 +982,146 @@ async fn an_agents_commit_with_autocrlf_is_the_tree_tamma_sees() {
         "after\r\nmore\r\n"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_inline_commit_returns_denied_not_failed() {
+    let run = Run::new().await;
+    run.asks();
+    std::fs::write(run.wt.join("notes.md"), "edited\n").unwrap();
+
+    // Reject the pending commit approval card once it opens.
+    let wf_bg = run.w.wf.clone();
+    let responder = std::thread::spawn(move || {
+        for _ in 0..80 {
+            let inbox = wf_bg.task_inbox(json!({})).unwrap();
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["action_key"] == COMMIT_ACTION && t["state"] == "pending")
+            {
+                let tid = t["task_id"].as_str().unwrap().to_owned();
+                wf_bg
+                    .task_respond(
+                        json!({
+                            "task_id": tid,
+                            "expected_revision": 1,
+                            "command_id": "cmd-deny-inline-commit",
+                            "response": "reject",
+                        }),
+                        "local:person",
+                    )
+                    .unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    });
+
+    let out = tokio::task::block_in_place(|| {
+        let exec = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let mut directive = lone_step("implement");
+        directive.step_seq = 3;
+        directive.exact_calls = vec![turn_call(), commit_call()];
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-inline-deny",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let mut delivery = Delivery::default();
+        exec.git_action(&ctx, "commit", &mut delivery)
+    });
+    assert!(
+        responder.join().unwrap(),
+        "commit card must open at dial 25"
+    );
+    assert_eq!(out.action_outcome, Some(ActionOutcome::Denied), "{out:?}");
+    assert_eq!(out.status, CallStatus::Blocked, "{out:?}");
+    run.assert_no_commit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn technical_push_failure_preserves_review_approval_for_retry() {
+    let run = Run::new().await;
+    tokio::task::block_in_place(|| {
+        let exec = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        {
+            let mut d = exec.delivery.lock().unwrap();
+            d.approved = true;
+        }
+        let push_call = ExactCall::GitAction {
+            action_key: "push".into(),
+            base_ref: None,
+            allow_detached: None,
+        };
+        let mut directive = lone_step("push");
+        directive.step_seq = 5;
+        directive.exact_calls = vec![push_call.clone()];
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-push-tech-fail",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        // No `delivery.change` -> technical failure (`git_action.failed`, NOT `ActionOutcome::Denied`).
+        let out = exec.execute(&ctx, &push_call);
+        assert_ne!(out.status, CallStatus::Succeeded);
+        assert_ne!(out.action_outcome, Some(ActionOutcome::Denied));
+        assert!(
+            exec.delivery.lock().unwrap().approved,
+            "technical delivery failure must preserve review approval for retry"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn working_tree_review_diff_captures_uncommitted_changes_when_no_commit_recorded() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "updated-by-child\n").unwrap();
+    std::fs::write(run.wt.join("new_feature.txt"), "brand new file\n").unwrap();
+
+    let diff = tokio::task::block_in_place(|| {
+        let exec = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec.worktree.set(run.wt.clone());
+        let mut directive = lone_step("review");
+        directive.step_seq = 6;
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-wt-diff",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        String::from_utf8(exec.working_tree_review_diff(&ctx).unwrap()).unwrap()
+    });
+    assert!(
+        diff.contains("updated-by-child"),
+        "working-tree review diff must include modified tracked files: {diff}"
+    );
+    assert!(
+        diff.contains("brand new file"),
+        "working-tree review diff must include new untracked files: {diff}"
+    );
+}

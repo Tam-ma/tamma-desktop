@@ -757,6 +757,21 @@ impl Forge for WorkflowForge {
                         }),
                     )
                     .map_err(connector_error)?;
+                let returned_sha = created
+                    .pointer("/pr/head_sha")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if returned_sha.is_empty() || !returned_sha.eq_ignore_ascii_case(head) {
+                    return Err(PortError::fatal(format!(
+                        "Pull request head commit ({}) does not match the reviewed commit ({head}). Not marking delivery complete; the remote branch may have been updated by another commit.",
+                        if returned_sha.is_empty() {
+                            "unknown"
+                        } else {
+                            returned_sha
+                        }
+                    )));
+                }
                 if let Some(obj) = created.as_object_mut() {
                     obj.insert("mode".into(), json!("github"));
                     obj.insert("repo".into(), json!(slug));
@@ -1689,5 +1704,57 @@ mod tests {
             .unwrap()
             .text()
             .is_empty());
+    }
+
+    #[test]
+    fn pr_create_rejects_mismatched_remote_head_sha() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            _svc,
+            fake,
+            forge,
+            wt_id,
+            branch,
+            head_oid,
+            ..
+        } = setup_pr_mode();
+
+        // Simulate another writer advancing the remote branch to a different commit B before
+        // `effect:forge.pr.create` runs for reviewed commit A (`head_oid`).
+        let other_commit = "b".repeat(40);
+        fake.gh_set_branch(
+            "acme/app",
+            branch.trim_start_matches("refs/heads/"),
+            &other_commit,
+        );
+
+        let pr_req = EffectRequest {
+            repo_path: Some(repo),
+            project_id: "proj-1".into(),
+            base_branch: Some("refs/heads/main".into()),
+            worktree_id: Some(wt_id),
+            effect_key: "wf-pr-1:pr-mismatch:g1".into(),
+            action_key: "effect:forge.pr.create".into(),
+            workflow_id: "wf-pr-1".into(),
+            branch: Some(branch.clone()),
+            head: Some(head_oid.clone()),
+            title: "Ship feature".into(),
+            previous: Some(json!({
+                "mode": "github",
+                "repo": "acme/app",
+                "account_id": "gh-1",
+                "pushed": branch,
+                "head": head_oid,
+            })),
+            merge_allowed: false,
+        };
+        let err = forge
+            .perform(&pr_req)
+            .expect_err("PR with head_sha != reviewed head must not report delivery success");
+        assert!(
+            err.message.contains(&other_commit) && err.message.contains(&head_oid),
+            "error must name both remote PR head and reviewed commit: {err:?}"
+        );
     }
 }
