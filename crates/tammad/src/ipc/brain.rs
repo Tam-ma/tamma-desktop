@@ -376,6 +376,17 @@ async fn repo_confirm_stage(
         .map_err(wf_error)?
     {
         RepoConfirmState::Confirmed(_) | RepoConfirmState::LocalOnly => Ok(None),
+        RepoConfirmState::Mismatch { origin, chosen } => Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!(
+                "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
+            ),
+        )
+        .with_data(json!({
+            "code": "REPO_CONFIRM.MISMATCH",
+            "origin": origin,
+            "chosen": chosen,
+        }))),
         RepoConfirmState::Declined => Err(RpcError::new(
             ErrorCode::Conflict,
             "Repository confirmation was declined. Nothing was sent to Tamma AI.",
@@ -402,6 +413,7 @@ async fn repo_confirm_stage(
                 })));
             }
             if wait {
+                let _waiter = workflows.register_repo_confirm_waiter(&task_id);
                 let answer = wait_for_repo_confirm(&workflows, &task_id, None).await?;
                 return match answer {
                     Some(RepoConfirmState::Confirmed(_)) => Ok(None),
@@ -422,6 +434,18 @@ async fn repo_confirm_stage(
                         .map_err(rpc_error)?;
                         Ok(Some(started))
                     }
+                    Some(RepoConfirmState::Mismatch { origin, chosen }) => Err(RpcError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
+                        ),
+                    )
+                    .with_data(json!({
+                        "code": "REPO_CONFIRM.MISMATCH",
+                        "task_id": task_id,
+                        "origin": origin,
+                        "chosen": chosen,
+                    }))),
                     _ => Err(RpcError::new(
                         ErrorCode::Conflict,
                         "Repository confirmation was declined. Nothing was sent to Tamma AI.",
@@ -434,7 +458,10 @@ async fn repo_confirm_stage(
             let deferred_project = project.clone();
             let deferred_folder = folder.clone();
             let deferred_task_id = task_id.clone();
+            // Register BEFORE returning so an immediate click sees the live waiter.
+            let waiter_guard = deferred_workflows.register_repo_confirm_waiter(&deferred_task_id);
             tokio::spawn(async move {
+                let _waiter_guard = waiter_guard;
                 let answer = wait_for_repo_confirm(
                     &deferred_workflows,
                     &deferred_task_id,
@@ -472,7 +499,7 @@ async fn repo_confirm_stage(
                 "status": "awaiting_repo_confirm",
                 "run_id": Value::Null,
                 "repo_confirm": {"task_id": task_id, "host": host, "repo": repo},
-                "message": format!("Is {repo} this project's repository? The run starts once you confirm."),
+                "message": format!("Is {repo} this project's repository? Confirm within 24 hours to start this run automatically."),
             })))
         }
     }

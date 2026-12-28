@@ -81,6 +81,7 @@
   let choosingOtherRepo = $state(false);
   let otherRepoInput = $state("");
   let rememberLocalOnly = $state(false);
+  let repoConfirmNotice = $state<string | null>(null);
   let command = $state<string | null>(null);
   const commandValue = $derived(command ?? decision.testCommandCandidates?.[0] ?? "");
   // The project's lint command, offered with the test command while it has none confirmed (or,
@@ -335,8 +336,15 @@
     busy = true;
     submittingId = response;
     error = null;
+    repoConfirmNotice = null;
     try {
-      await daemon.answerDecision(decision.id, response, extra);
+      const r = await daemon.answerDecision(decision.id, response, extra);
+      if ("notice" in r && typeof r.notice === "string" && r.notice.trim()) {
+        repoConfirmNotice = r.notice.trim();
+      }
+      if (r.state !== "committed") {
+        error = r.reason?.trim() || i18n.t("decision.notRecorded", { state: r.state });
+      }
       choosingOtherRepo = false;
       otherRepoInput = "";
       rememberLocalOnly = false;
@@ -1061,5 +1069,14 @@
         {/if}
       </footer>
     {/if}
+  {/if}
+  {#if repoConfirmNotice}
+    <p
+      class="mt-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-xs text-ink"
+      role="status"
+      data-testid="repo-confirm-notice"
+    >
+      {repoConfirmNotice}
+    </p>
   {/if}
 </article>

@@ -11615,6 +11615,20 @@ impl Workflows {
                 let _ = self.note_cloud_merge_blocked(&wf, head, &text);
                 return Ok(CloudDelivered::Denied);
             }
+            let is_local_only = wf.params["local_only"] == true
+                || self
+                    .cfg
+                    .ports
+                    .forge
+                    .is_project_local_only(&wf.project_id)
+                    .unwrap_or(false);
+            if is_local_only {
+                let text = format!(
+                    "Not pushed or merged: you chose to work only on this computer. Your verified work stays safely on branch `{run_branch}`."
+                );
+                let _ = self.note_cloud_merge_blocked(&wf, head, &text);
+                return Ok(CloudDelivered::Denied);
+            }
             if repo_has_remote {
                 let text = format!(
                     "Not merged locally: this repository has a remote, so changes stay on branch `{run_branch}` instead of merging directly into your starting branch. Sign in or connect your remote and try again to open a pull request."
@@ -11656,10 +11670,19 @@ impl Workflows {
                         ..
                     } => {
                         self.save_stage_state(&wf.workflow_id, stage_name, &result)?;
-                        if action == "effect:git.push"
-                            && result["reason"] == "work_only_on_this_computer"
+                        if matches!(
+                            action,
+                            "effect:git.push"
+                                | "effect:forge.pr.create"
+                                | "effect:forge.pr.merge"
+                                | "effect:git.merge.base"
+                        ) && result["reason"] == "work_only_on_this_computer"
                         {
-                            return Ok(CloudDelivered::DeliveredLocalReady);
+                            let text = format!(
+                                "Not pushed or merged: you chose to work only on this computer. Your verified work stays safely on branch `{run_branch}`."
+                            );
+                            let _ = self.note_cloud_merge_blocked(&wf, head, &text);
+                            return Ok(CloudDelivered::Denied);
                         }
                         if action == "effect:git.push"
                             && delivery == CloudDelivery::Push

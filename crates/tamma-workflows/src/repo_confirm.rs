@@ -39,6 +39,8 @@ pub enum RepoConfirmState {
     Confirmed(String),
     /// Person chose "Work only on this computer" (this run only or remembered for project).
     LocalOnly,
+    /// Person chose "Choose another" with a repository that does not match `origin`'s push URL.
+    Mismatch { origin: String, chosen: String },
     /// Person declined / cancelled on the card.
     Declined,
     /// Card is open and waiting for the person's click in Tamma Desktop.
@@ -166,7 +168,54 @@ fn open_card(
     Ok((task.task_id, bm.bookmark_id))
 }
 
+/// RAII guard that keeps `task_id` registered as an active in-process waiter for a
+/// deferred `brain.run.start` so `repo_confirm::answer` knows whether confirming will
+/// actually start the run or whether the person must start it again.
+#[derive(Debug)]
+pub struct RepoConfirmWaiterGuard {
+    workflows: Workflows,
+    task_id: String,
+}
+
+impl Drop for RepoConfirmWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.workflows.live_repo_confirm_waiters.lock() {
+            set.remove(&self.task_id);
+        }
+    }
+}
+
+fn task_has_waiting_local_workflow(tx: &Connection, task_id: &str) -> bool {
+    tx.query_row(
+        "SELECT 1 FROM workflows WHERE status IN ('running', 'waiting') AND json_extract(outputs, '$.repo_confirm_wait') = ?1 LIMIT 1",
+        [task_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 impl Workflows {
+    /// Registers an active in-process waiter for `task_id`; dropped when the waiter exits.
+    pub fn register_repo_confirm_waiter(&self, task_id: &str) -> RepoConfirmWaiterGuard {
+        if let Ok(mut set) = self.live_repo_confirm_waiters.lock() {
+            set.insert(task_id.to_owned());
+        }
+        RepoConfirmWaiterGuard {
+            workflows: self.clone(),
+            task_id: task_id.to_owned(),
+        }
+    }
+
+    pub(crate) fn has_live_repo_confirm_waiter(&self, task_id: &str) -> bool {
+        self.live_repo_confirm_waiters
+            .lock()
+            .map(|set| set.contains(task_id))
+            .unwrap_or(false)
+    }
+
     /// Checks whether `project_id` at `repo` needs repository confirmation before starting
     /// work that may push or open a pull request; if so, opens (or reuses) a `repo_confirm`
     /// card. Never confirms silently.
@@ -226,6 +275,12 @@ impl Workflows {
                     .unwrap_or(Value::Null);
                 if resp["decision"] == "reject" || resp["repo_choice"] == "declined" {
                     return Ok(Some(RepoConfirmState::Declined));
+                }
+                if resp["repo_choice"] == "mismatch" {
+                    return Ok(Some(RepoConfirmState::Mismatch {
+                        origin: resp["origin"].as_str().unwrap_or_default().to_owned(),
+                        chosen: resp["chosen"].as_str().unwrap_or_default().to_owned(),
+                    }));
                 }
                 if resp["repo_choice"] == "local_only" {
                     Ok(Some(RepoConfirmState::LocalOnly))
@@ -305,6 +360,27 @@ impl Workflows {
                     })?;
                     return Ok(Stage::Updated);
                 }
+                Some(RepoConfirmState::Mismatch { origin, chosen }) => {
+                    let now = self.now();
+                    self.tx(|tx| {
+                        tx.execute(
+                            "UPDATE workflows SET outputs = json_remove(outputs, '$.repo_confirm_wait'), updated_at = ?2 WHERE workflow_id = ?1",
+                            params![wf.workflow_id, now],
+                        )?;
+                        ev(
+                            "WORKFLOW.REPO_CONFIRM.RECORDED",
+                            json!({"workflow_id": wf.workflow_id, "outcome": "mismatch"}),
+                        )
+                        .tag("workflowId", &wf.workflow_id)
+                        .emit(tx)?;
+                        Ok(())
+                    })?;
+                    return Ok(Stage::Stop(Step::Rejected {
+                        reason: format!(
+                            "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
+                        ),
+                    }));
+                }
                 Some(RepoConfirmState::Declined) => {
                     let now = self.now();
                     self.tx(|tx| {
@@ -346,6 +422,11 @@ impl Workflows {
                 })?;
                 Ok(Stage::Updated)
             }
+            RepoConfirmState::Mismatch { origin, chosen } => Ok(Stage::Stop(Step::Rejected {
+                reason: format!(
+                    "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
+                ),
+            })),
             RepoConfirmState::Declined => Ok(Stage::Stop(Step::Rejected {
                 reason: "Repository confirmation was declined.".into(),
             })),
@@ -465,20 +546,32 @@ pub(crate) fn answer(
                         WorkflowError::invalid("choose another requires a `repo` (owner/repo)")
                     })?;
                     let slug = validate_repo_slug(chosen)?;
-                    workflows
-                        .cfg
-                        .ports
-                        .forge
-                        .confirm_project_repo(project_id, host, &slug, principal)
-                        .map_err(|e| WorkflowError::conflict(e.message))?;
-                    json!({
-                        "decision": "accept",
-                        "repo_choice": "other",
-                        "host": host,
-                        "repo": slug,
-                        "by": principal,
-                        "task_revision": task.revision,
-                    })
+                    if !subject_repo.is_empty() && !slug.eq_ignore_ascii_case(subject_repo) {
+                        json!({
+                            "decision": "accept",
+                            "repo_choice": "mismatch",
+                            "host": host,
+                            "origin": subject_repo,
+                            "chosen": slug,
+                            "by": principal,
+                            "task_revision": task.revision,
+                        })
+                    } else {
+                        workflows
+                            .cfg
+                            .ports
+                            .forge
+                            .confirm_project_repo(project_id, host, &slug, principal)
+                            .map_err(|e| WorkflowError::conflict(e.message))?;
+                        json!({
+                            "decision": "accept",
+                            "repo_choice": "other",
+                            "host": host,
+                            "repo": slug,
+                            "by": principal,
+                            "task_revision": task.revision,
+                        })
+                    }
                 }
                 "local_only" => {
                     let remember = p.remember_local_only == Some(true);
@@ -550,13 +643,54 @@ pub(crate) fn answer(
     .tag("projectId", &task.project_id)
     .emit(tx)?;
     let updated = get_task(tx, &task.task_id)?;
-    Ok(json!({
+    let choice = payload["repo_choice"].as_str().unwrap_or_default();
+    if choice == "mismatch" {
+        let origin = payload["origin"].as_str().unwrap_or(subject_repo);
+        let chosen = payload["chosen"].as_str().unwrap_or_default();
+        let message = format!(
+            "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
+        );
+        return Ok(json!({
+            "task": updated,
+            "resumed": false,
+            "notice": message,
+            "mismatch": {
+                "origin": origin,
+                "chosen": chosen,
+                "message": message,
+            },
+            "repo_confirm": {
+                "task_id": task.task_id,
+                "project_id": project_id,
+                "repo_choice": "mismatch",
+            },
+        }));
+    }
+    let has_waiter = workflows.has_live_repo_confirm_waiter(&task.task_id)
+        || task_has_waiting_local_workflow(tx, &task.task_id);
+    let (resumed, notice) = match choice {
+        "declined" => (false, None),
+        "local_only" if !has_waiter => (
+            false,
+            Some("Saved: work only on this computer. Please start the run again."),
+        ),
+        "confirm" | "other" if !has_waiter => (
+            false,
+            Some("Repository confirmed. Please start the run again."),
+        ),
+        _ => (true, None),
+    };
+    let mut out = json!({
         "task": updated,
-        "resumed": true,
+        "resumed": resumed,
         "repo_confirm": {
             "task_id": task.task_id,
             "project_id": project_id,
             "repo_choice": payload["repo_choice"],
         },
-    }))
+    });
+    if let Some(msg) = notice {
+        out["notice"] = json!(msg);
+    }
+    Ok(out)
 }

@@ -1231,3 +1231,52 @@ fn dispatched_pr_create_without_result_blocks_local_merge_after_remote_removed()
     assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
     fx.assert_main_untouched();
 }
+
+#[test]
+fn local_only_on_remote_repo_returns_denied_on_push_pr_and_merge_with_zero_remote_calls() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::PresentWithPr));
+    let wf = fx.open_workflows(forge.clone(), 100);
+    let row = fx.start_run(&wf);
+    wf.set_workflow_local_only(&row.workflow_id).unwrap();
+    let row = wf.workflow_row(&row.workflow_id).unwrap();
+
+    // Engine sends Push -> must return Denied (never DeliveredLocalReady/done) so the server
+    // does not mark the run as delivered_via_pr.
+    let push_res = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::Push, || false)
+        .unwrap();
+    assert_eq!(push_res, CloudDelivered::Denied);
+
+    // Engine sends PullRequest -> must also return Denied with zero remote calls.
+    let pr_res = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::PullRequest, || false)
+        .unwrap();
+    assert_eq!(pr_res, CloudDelivered::Denied);
+
+    // Engine sends follow-up LocalMerge -> must return Denied with zero local merge calls.
+    let merge_res = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || false)
+        .unwrap();
+    assert_eq!(merge_res, CloudDelivered::Denied);
+
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+    fx.assert_main_untouched();
+
+    let db = rusqlite::Connection::open(fx.h.config().dir.join("workflows.sqlite")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT body FROM orc_messages ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        body.contains("work only on this computer"),
+        "expected local-only notice, got: {body}"
+    );
+    assert!(
+        !body.contains("Sign in or connect"),
+        "must not tell a local-only user to sign in: {body}"
+    );
+}

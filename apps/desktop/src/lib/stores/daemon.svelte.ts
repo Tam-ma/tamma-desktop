@@ -2053,11 +2053,16 @@ export class DaemonStore {
         const normalizedEsc = this.normalizeTaskItem(escalationTask, escExisting);
         if (normalizedEsc) this.upsertConfirmedDecision(normalizedEsc);
       }
+      const notice =
+        sOrNull(obj(raw)["notice"]) ??
+        sOrNull(obj(obj(raw)["mismatch"])["message"]) ??
+        undefined;
       return {
         state: "committed",
         // "Try again" keeps the same card open until a reviewer is available.
         settled: confirmed.status === "decided",
         decision: confirmed,
+        ...(notice ? { notice } : {}),
       };
     } catch (e) {
       const t = toTransportError(e);

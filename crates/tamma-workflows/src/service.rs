@@ -424,6 +424,9 @@ pub struct WorkflowState {
     pub(crate) dev_file_issues: Mutex<HashMap<String, crate::deferred_issue::DeferredIssue>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
     pub(crate) live_evidence: crate::evidence::LiveEvidence,
+    /// In-process deferred `brain.run.start` waiters for `repo_confirm` cards (RAM only;
+    /// cleared on restart or when the 24h waiter exits so late clicks get an honest notice).
+    pub(crate) live_repo_confirm_waiters: Mutex<std::collections::HashSet<String>>,
     /// One optional read per run, shared by diff review and the premerge decision.
     pub(crate) review_asks: Mutex<HashMap<String, Arc<crate::completion::ReviewAsk>>>,
     /// Failed or merged checkout removals, keyed by the reader's driver id under `driving`.
@@ -611,6 +614,7 @@ impl Workflows {
             req_brain_roles: Mutex::new(HashMap::new()),
             dev_file_issues: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
+            live_repo_confirm_waiters: Mutex::new(std::collections::HashSet::new()),
             review_asks: Mutex::new(HashMap::new()),
             checkout_cleanups: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
