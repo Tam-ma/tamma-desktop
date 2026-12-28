@@ -10349,7 +10349,6 @@ impl Workflows {
             "person"
         };
         self.devrun_cancel_run(&p.run_id, by, p.reason.is_some(), true)?;
-        let _ = self.recover_base_verify_journal(&p.run_id);
         self.read(|c| view(c, &store::load(c, &p.run_id)?))
     }
 
