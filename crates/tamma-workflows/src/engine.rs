@@ -8614,14 +8614,20 @@ impl Workflows {
                 };
                 let reloaded;
                 let wf = if prelim_delivers {
-                    match self.test_command_gate(wf)? {
+                    let wf = match self.test_command_gate(wf)? {
                         crate::test_command::Stage::Ready => wf,
                         crate::test_command::Stage::Updated => {
                             reloaded = self.read(|c| load_workflow(c, &wf.workflow_id))?;
                             &reloaded
                         }
                         crate::test_command::Stage::Stop(step) => return Ok(step),
+                    };
+                    if !self.cloud_test_command_ready(wf)? {
+                        return Ok(Step::Rejected {
+                            reason: "Confirm a test command for this project before running a delivering playbook.".into(),
+                        });
                     }
+                    wf
                 } else {
                     wf
                 };
@@ -8655,6 +8661,11 @@ impl Workflows {
                             crate::test_command::Stage::Ready
                             | crate::test_command::Stage::Updated => {
                                 let fresh_wf = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                                if !self.cloud_test_command_ready(&fresh_wf)? {
+                                    return Ok(Step::Rejected {
+                                        reason: "Confirm a test command for this project before running a delivering playbook.".into(),
+                                    });
+                                }
                                 cloud.start_run(&fresh_wf, playbook)?
                             }
                         }
@@ -8821,6 +8832,11 @@ impl Workflows {
                             }
                             crate::test_command::Stage::Stop(step) => return Ok(step),
                         }
+                        if !self.cloud_test_command_ready(&latest)? {
+                            return Ok(Step::Rejected {
+                                reason: "Confirm a test command for this project before running a delivering playbook.".into(),
+                            });
+                        }
                     }
                     let prev_gate_attempts = binding_field(&latest, playbook, "gate_attempts")
                         .and_then(Value::as_u64)
@@ -8869,6 +8885,11 @@ impl Workflows {
                                 | crate::test_command::Stage::Updated => {
                                     let mut fresh =
                                         self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                                    if !self.cloud_test_command_ready(&fresh)? {
+                                        return Ok(Step::Rejected {
+                                            reason: "Confirm a test command for this project before running a delivering playbook.".into(),
+                                        });
+                                    }
                                     let hint = json!({
                                         "run_id": id,
                                         "playbook": playbook,

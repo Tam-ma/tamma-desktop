@@ -478,7 +478,7 @@ fn revalidate_pinned_start(
         PushTargetCheck::NoTarget if expected_repo.is_none() => Ok(()),
         _ => Err(RpcError::new(
             ErrorCode::Conflict,
-            "The project's git push address changed while waiting for confirmation. Please start the run again.",
+            "This project's repository or confirmation changed while waiting. Please start the run again.",
         )
         .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"}))),
     }

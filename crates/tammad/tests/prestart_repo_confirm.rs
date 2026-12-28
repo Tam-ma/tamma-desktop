@@ -1312,3 +1312,120 @@ async fn stale_catalog_override_enforces_repo_confirm_before_directive_one() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declining_test_command_on_cloud_workflow_never_calls_server_start() {
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN, "101", "alice");
+
+    let repo = home.dir.path().join("decline-tc-cloud-wf");
+    init_repo(&repo, Some("https://github.com/acme/app.git"));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.connectors.transport = fake.clone();
+    cfg.schedule_tick = None;
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    let mut desktop = client(&daemon).await;
+    setup_brain_ready(&mut desktop).await;
+
+    let proj = call(&mut desktop, "project.add", json!({"path": repo})).await;
+    let project_id = proj["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({
+            "account_id": "gh-1",
+            "kind": "github",
+            "credential": {"secret": GH_TOKEN},
+            "scopes": ["repo"],
+            "bindings": [{"project_id": project_id, "purpose": "forge"}]
+        }),
+    )
+    .await;
+    call(
+        &mut desktop,
+        "connector.project_repo.confirm",
+        json!({"project_id": project_id, "host": "github.com", "repo": "acme/app"}),
+    )
+    .await;
+    // Deliberately do NOT confirm test command.
+
+    let started = call(
+        &mut desktop,
+        "workflow.start",
+        json!({
+            "definition_id": "tamma-ai.issue-to-pr",
+            "project_id": project_id,
+            "brief": "Decline test command",
+            "wait": false
+        }),
+    )
+    .await;
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+
+    let mut tc_task_id = None;
+    for _ in 0..40 {
+        let inbox = call(&mut desktop, "task.inbox", json!({})).await;
+        if let Some(arr) = inbox["tasks"]
+            .as_array()
+            .or_else(|| inbox["items"].as_array())
+        {
+            if let Some(tc) = arr.iter().find(|t| t["kind"] == json!("test_command")) {
+                tc_task_id = tc["task_id"].as_str().map(str::to_owned);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let tc_task_id = tc_task_id.expect("test_command card must open before server start");
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+
+    // Decline the test command card, then resume the workflow.
+    call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": tc_task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-decline-tc-cloud",
+            "response": "reject"
+        }),
+    )
+    .await;
+    let _ = call(
+        &mut desktop,
+        "workflow.resume",
+        json!({"workflow_id": wf_id, "wait": true}),
+    )
+    .await;
+
+    let mut status = Value::Null;
+    for _ in 0..40 {
+        status = call(
+            &mut desktop,
+            "workflow.status",
+            json!({"workflow_id": wf_id}),
+        )
+        .await;
+        if status["status"] != json!("waiting") && status["status"] != json!("running") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        status["status"],
+        json!("rejected"),
+        "declining test_command on a delivering cloud workflow must reject: {status}"
+    );
+    assert_eq!(
+        mock.count("/v1/workflows/start"),
+        0,
+        "POST /v1/workflows/start must NOT be called when test_command is declined"
+    );
+
+    daemon.shutdown().await;
+}
