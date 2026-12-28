@@ -824,13 +824,16 @@ impl Connectors {
                         if let Some(full) = r["full_name"].as_str() {
                             let key = full.to_ascii_lowercase();
                             if validate_repo(full).is_ok() && seen.insert(key) {
-                                resources.push(json!({
+                                let mut entry = json!({
                                     "id": format!("repo:{full}"),
                                     "label": full,
                                     "kind": "repo",
                                     "description": r["description"].as_str(),
-                                    "repo_id": r["id"].as_u64(),
-                                }));
+                                });
+                                if let Some(rid) = r["id"].as_u64() {
+                                    entry["repo_id"] = json!(rid);
+                                }
+                                resources.push(entry);
                             }
                         }
                     }
@@ -890,13 +893,16 @@ impl Connectors {
                         if let Some(path) = r["path_with_namespace"].as_str() {
                             let key = path.to_ascii_lowercase();
                             if validate_repo(path).is_ok() && seen.insert(key) {
-                                resources.push(json!({
+                                let mut entry = json!({
                                     "id": format!("repo:{path}"),
                                     "label": path,
                                     "kind": "repo",
                                     "description": r["description"].as_str(),
-                                    "repo_id": r["id"].as_u64(),
-                                }));
+                                });
+                                if let Some(rid) = r["id"].as_u64() {
+                                    entry["repo_id"] = json!(rid);
+                                }
+                                resources.push(entry);
                             }
                         }
                     }
@@ -925,13 +931,16 @@ impl Connectors {
                         if let Some(full) = r["full_name"].as_str() {
                             let key = full.to_ascii_lowercase();
                             if validate_repo(full).is_ok() && seen.insert(key) {
-                                resources.push(json!({
+                                let mut entry = json!({
                                     "id": format!("repo:{full}"),
                                     "label": full,
                                     "kind": "repo",
                                     "description": r["description"].as_str(),
-                                    "repo_id": r["id"].as_u64(),
-                                }));
+                                });
+                                if let Some(rid) = r["id"].as_u64() {
+                                    entry["repo_id"] = json!(rid);
+                                }
+                                resources.push(entry);
                             }
                         }
                     }
