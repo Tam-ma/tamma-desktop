@@ -736,7 +736,7 @@ impl Connectors {
         let p: PrRef = parse(raw)?;
         validate_repo(&p.repo)?;
         let account = self.resolve(&p.sel, "forge")?;
-        self.guard_repo_access(
+        let proof = self.guard_repo_access(
             &account,
             p.sel.project_id.as_deref(),
             p.sel.run_id.as_deref(),
@@ -747,7 +747,7 @@ impl Connectors {
         )?;
         let mut stale = false;
         if p.refresh.unwrap_or(true) {
-            match self.sync_repo(&account, &p.repo, &p.sel) {
+            match self.sync_repo_with_proof(&account, &p.repo, proof) {
                 Ok(_) => {}
                 Err(e) if e.stable_code() == Some(codes::OFFLINE) => stale = true,
                 Err(e) => return Err(e),
@@ -791,7 +791,6 @@ impl Connectors {
 
     /// Refreshes every PR of a repository into the cache.
     pub(crate) fn sync_repo(&self, account: &Account, repo: &str, sel: &Sel) -> Result<Value> {
-        let forge = forge_of(account)?;
         let proof = self.guard_repo_access(
             account,
             sel.project_id.as_deref(),
@@ -801,6 +800,16 @@ impl Connectors {
             "connector.sync.run",
             AccessKind::Read,
         )?;
+        self.sync_repo_with_proof(account, repo, proof)
+    }
+
+    fn sync_repo_with_proof(
+        &self,
+        account: &Account,
+        repo: &str,
+        proof: super::RepoGuardProof,
+    ) -> Result<Value> {
+        let forge = forge_of(account)?;
         let prs = self.with_api(account, None, proof, |api| forge.list_prs(api, repo))?;
         let now = tamma_core::now_rfc3339();
         let resource = format!("repo:{repo}");

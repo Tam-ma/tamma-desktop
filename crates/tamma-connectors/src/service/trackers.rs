@@ -444,10 +444,22 @@ impl Connectors {
         let account = self.resolve(&p.sel, "github_projects")?;
         account.require_writable("projects_v2")?;
         // Check the target item's repository BEFORE any write mutation leaves the machine.
+        // If the caller explicitly named a foreign repo, fail closed immediately with zero
+        // network calls. Otherwise ALWAYS resolve the item's actual repository from cache or
+        // GitHub (`ITEM_REPO`) so a caller cannot spoof `repo` to write to a foreign item.
         let url = github_graphql_url(&account.host);
-        let item_repo = if let Some(r) = p.repo.as_deref().filter(|s| !s.trim().is_empty()) {
-            r.trim().to_owned()
-        } else if let Some(cached) =
+        if let Some(claimed) = p.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self.guard_repo_access(
+                &account,
+                p.sel.project_id.as_deref(),
+                p.sel.run_id.as_deref(),
+                claimed,
+                None,
+                "tracker.github_projects.update",
+                AccessKind::Write,
+            )?;
+        }
+        let item_repo = if let Some(cached) =
             self.read(|c| cache::get(c, &account.account_id, "gh_project_item", &p.item_id))?
         {
             cached.fields["repo"]
@@ -490,6 +502,17 @@ impl Connectors {
                     )
                 })?
         };
+        if let Some(claimed) = p.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !claimed.eq_ignore_ascii_case(&item_repo) {
+                return Err(ConnectorError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    codes::REPO_CONSENT_REQUIRED,
+                    format!(
+                        "project item belongs to `{item_repo}`, not `{claimed}`; confirm before modifying"
+                    ),
+                ));
+            }
+        }
         let write_proof = self.guard_repo_access(
             &account,
             p.sel.project_id.as_deref(),

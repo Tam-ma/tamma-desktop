@@ -485,6 +485,34 @@ fn github_projects_sync_withholds_foreign_repo_items() {
     );
     assert_eq!(synced["items"], 1);
     assert_eq!(synced["filtered_foreign_items"], 1);
+
+    // Spoofing `repo: OWN_REPO` when updating a foreign-repo item must still be refused
+    // and never dispatch UpdateProjectV2ItemFieldValue.
+    let spoof_err = fx.err(
+        "tracker.github_projects.update",
+        json!({
+            "account_id": "gh",
+            "project_id": "proj-1",
+            "gh_project_id": "PVT_1",
+            "item_id": "PVTI_foreign",
+            "field_id": "PVT_1_F_STATUS",
+            "repo": OWN_REPO,
+            "value": {"single_select_option_id": "opt_done"},
+            "confirmed": true
+        }),
+    );
+    assert_eq!(spoof_err.stable_code(), Some(codes::REPO_CONSENT_REQUIRED));
+    let mutations = fx
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.body.as_ref().is_some_and(|b| {
+                String::from_utf8_lossy(b).contains("UpdateProjectV2ItemFieldValue")
+            })
+        })
+        .count();
+    assert_eq!(mutations, 0, "spoofed project update must never mutate");
 }
 
 /// Source-level contract test: fails if anyone adds a new write or read path in
