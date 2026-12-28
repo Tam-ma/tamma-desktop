@@ -3781,7 +3781,7 @@ impl Workflows {
                 }
             }
         }
-        let restore_guard = JournalRestoreGuard {
+        let mut restore_guard = JournalRestoreGuard {
             wf: self,
             run_id,
             root,
@@ -3951,63 +3951,58 @@ impl Workflows {
         if matches!(res, BaseVerify::Confirmed)
             && (!any_isolated || validated.helper_or_shared_needs_base_fail)
         {
-            match apply_guarded_overlay_from_blobs(
+            if let Err(why) = apply_guarded_overlay_from_blobs(
                 root,
                 &validated.changed_files,
                 &saved_blobs,
-                Some((&isolated_backup_root, &mut isolated_swapped_hashes)),
+                Some((
+                    &isolated_backup_root,
+                    &mut isolated_swapped_hashes,
+                    &mut isolated_preserved_any,
+                )),
             ) {
-                Err(why) => {
-                    res = BaseVerify::Unavailable(format!(
-                        "Could not overlay guarded test/helper files onto base ({why})."
-                    ));
-                }
-                Ok(preserved) => {
-                    if preserved {
-                        isolated_preserved_any = true;
-                    }
-                    match run_one(root) {
-                        Err(why) => {
-                            res = BaseVerify::Unavailable(format!(
+                res = BaseVerify::Unavailable(format!(
+                    "Could not overlay guarded test/helper files onto base ({why})."
+                ));
+            } else {
+                match run_one(root) {
+                    Err(why) => {
+                        res = BaseVerify::Unavailable(format!(
                             "Could not run the modified existing test(s) against the base implementation ({why})."
                         ));
-                        }
-                        Ok(base_out) => {
-                            let text = base_out.full_text();
-                            let base_failing = trusted::failing_tests(&base_out);
-                            let base_counts = trusted::parse_counts(&base_out);
-                            if trusted::compile_error(text)
-                                || (!base_out.passed()
-                                    && base_failing.is_empty()
-                                    && base_counts.total.unwrap_or(0) == 0)
-                            {
-                                res = BaseVerify::Unavailable(
+                    }
+                    Ok(base_out) => {
+                        let text = base_out.full_text();
+                        let base_failing = trusted::failing_tests(&base_out);
+                        let base_counts = trusted::parse_counts(&base_out);
+                        if trusted::compile_error(text)
+                            || (!base_out.passed()
+                                && base_failing.is_empty()
+                                && base_counts.total.unwrap_or(0) == 0)
+                        {
+                            res = BaseVerify::Unavailable(
                                 "The base implementation could not build or run tests with the modified existing test(s).".into(),
                             );
-                            } else {
-                                if !any_isolated {
-                                    for target in &validated.altered_tests_needing_base_fail {
-                                        if !base_outcome_fails_target(
-                                            &base_out,
-                                            &base_failing,
-                                            target,
-                                        ) {
-                                            res = BaseVerify::Refused(format!(
+                        } else {
+                            if !any_isolated {
+                                for target in &validated.altered_tests_needing_base_fail {
+                                    if !base_outcome_fails_target(&base_out, &base_failing, target)
+                                    {
+                                        res = BaseVerify::Refused(format!(
                                             "Refused edit to existing tracked test `{}` in `{}`: running the modified test against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
                                             target.name, target.path, target.name
                                         ));
-                                            break;
-                                        }
+                                        break;
                                     }
                                 }
-                                if matches!(res, BaseVerify::Confirmed)
-                                    && validated.helper_or_shared_needs_base_fail
-                                    && (base_out.passed() || base_failing.is_empty())
-                                {
-                                    res = BaseVerify::Refused(
+                            }
+                            if matches!(res, BaseVerify::Confirmed)
+                                && validated.helper_or_shared_needs_base_fail
+                                && (base_out.passed() || base_failing.is_empty())
+                            {
+                                res = BaseVerify::Refused(
                                     "Refused edit to tracked test helper or shared test setup: running the test suite against the base implementation still passes with zero failures, so the edit weakens or bypasses existing checks instead of asserting a requested behaviour change. Restoring tracked test/helper files.".into(),
                                 );
-                                }
                             }
                         }
                     }
@@ -4030,6 +4025,7 @@ impl Workflows {
             });
         }
 
+        restore_guard.swapped_hashes.extend(isolated_swapped_hashes);
         if let Err(why) = restore_guard.finish() {
             return BaseVerify::Unavailable(format!(
                 "Could not restore the working tree after base verification ({why})."
@@ -13125,10 +13121,13 @@ fn apply_guarded_overlay_from_blobs(
     root: &Path,
     paths: &[String],
     saved_blobs: &std::collections::BTreeMap<String, Vec<u8>>,
-    mut preserve: Option<(&Path, &mut std::collections::BTreeMap<String, String>)>,
-) -> std::result::Result<bool, String> {
+    mut preserve: Option<(
+        &Path,
+        &mut std::collections::BTreeMap<String, String>,
+        &mut bool,
+    )>,
+) -> std::result::Result<(), String> {
     let mut applied = Vec::new();
-    let mut preserved_any = false;
     for rel in paths {
         if rel.is_empty()
             || rel.contains('\0')
@@ -13168,7 +13167,7 @@ fn apply_guarded_overlay_from_blobs(
         if trusted::is_symlink(&dst) {
             return Err(format!("refused symlink target in worktree: {rel}"));
         }
-        if let Some((backup_root, ref mut swapped_hashes)) = preserve {
+        if let Some((backup_root, ref mut swapped_hashes, ref mut preserved_any)) = preserve {
             match std::fs::symlink_metadata(&dst) {
                 Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
                     let cur = std::fs::read(&dst)
@@ -13179,7 +13178,7 @@ fn apply_guarded_overlay_from_blobs(
                         backup_before_overwrite(backup_root, rel, &cur).map_err(|e| {
                             format!("could not preserve intervening edit for `{rel}`: {e}")
                         })?;
-                        preserved_any = true;
+                        **preserved_any = true;
                     }
                 }
                 Ok(_) => {}
@@ -13212,7 +13211,7 @@ fn apply_guarded_overlay_from_blobs(
             fold: true,
         });
     }
-    Ok(preserved_any)
+    Ok(())
 }
 
 /// Checks whether `base_out` proves that `target` (matched by file/scope + test identity) failed
@@ -15928,6 +15927,42 @@ diff --git a/src/greet.rs b/src/greet.rs
         assert_eq!(
             std::fs::read(dir_backup.join("src/extra/sub/notes.txt")).unwrap(),
             b"my notes"
+        );
+    }
+
+    #[test]
+    fn apply_guarded_overlay_reports_preserved_edits_even_on_partial_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let backup_root = dir.path().join("preserved");
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/a.test.js"), b"user edit").unwrap();
+
+        let mut saved_blobs = std::collections::BTreeMap::new();
+        saved_blobs.insert("tests/a.test.js".to_owned(), b"overlay a".to_vec());
+        saved_blobs.insert("../escape.js".to_owned(), b"bad".to_vec());
+
+        let mut swapped_hashes = std::collections::BTreeMap::new();
+        swapped_hashes.insert(
+            "tests/a.test.js".to_owned(),
+            crate::requirements::stages::sha256_hex(b"base a"),
+        );
+        let mut preserved_any = false;
+        let err = apply_guarded_overlay_from_blobs(
+            &root,
+            &["tests/a.test.js".to_owned(), "../escape.js".to_owned()],
+            &saved_blobs,
+            Some((&backup_root, &mut swapped_hashes, &mut preserved_any)),
+        )
+        .unwrap_err();
+        assert!(err.contains("unsafe overlay path"), "{err}");
+        assert!(
+            preserved_any,
+            "preservation flag must remain true when a later file fails"
+        );
+        assert_eq!(
+            std::fs::read(backup_root.join("tests/a.test.js")).unwrap(),
+            b"user edit"
         );
     }
 }
