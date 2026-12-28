@@ -80,6 +80,9 @@ impl WorkflowForge {
         repo: &std::path::Path,
         project_id: &str,
     ) -> Result<Option<(Arc<Connectors>, String, String)>, PortError> {
+        if !self.is_git_repo(repo)? {
+            return Ok(None);
+        }
         let git = self.workspace.git();
         let remotes = git.cmd(repo).arg("remote").run().map_err(git_error)?.text();
         if !remotes.lines().any(|r| r.trim() == "origin") {
@@ -126,10 +129,12 @@ impl WorkflowForge {
     }
 
     /// Returns `Ok(true)` if `repo` is a readable git repository, `Ok(false)` ONLY when `repo`
-    /// is an existing directory that git explicitly reports is not a git repository, and
-    /// `Err(...)` for any other failure (missing/moved folder, ownership/permission refusal,
-    /// corrupt `.git`, or git execution failure) so callers fail closed.
+    /// is an existing directory with no `.git` entry that git explicitly reports is not a git
+    /// repository, and `Err(...)` for any other failure (missing/moved folder, ownership or
+    /// permission refusal, corrupt `.git` directory/file — including a damaged nested `.git`
+    /// inside a healthy parent repository — or git execution failure) so callers fail closed.
     fn is_git_repo(&self, repo: &std::path::Path) -> Result<bool, PortError> {
+        let has_dot_git = repo.join(".git").symlink_metadata().is_ok();
         match self
             .workspace
             .git()
@@ -137,10 +142,30 @@ impl WorkflowForge {
             .args(["rev-parse", "--git-dir"])
             .run()
         {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                if has_dot_git {
+                    // When the folder has its own `.git` entry (directory, worktree file, or
+                    // submodule file), git must resolve this folder itself as the repository
+                    // top-level — never walk past a damaged nested `.git` to a parent repo.
+                    let toplevel = self
+                        .workspace
+                        .git()
+                        .cmd(repo)
+                        .args(["rev-parse", "--show-toplevel"])
+                        .run()
+                        .map_err(git_error)?
+                        .text();
+                    let top = std::path::Path::new(toplevel.trim());
+                    if !same_real_path(top, repo) {
+                        return Err(PortError::fatal(
+                            "this project's .git entry is damaged or resolves to a different repository",
+                        ));
+                    }
+                }
+                Ok(true)
+            }
             Err(e) => {
                 let msg = e.to_string().to_ascii_lowercase();
-                let has_dot_git = repo.join(".git").symlink_metadata().is_ok();
                 if repo.is_dir() && !has_dot_git && msg.contains("not a git repository") {
                     Ok(false)
                 } else {
@@ -148,6 +173,24 @@ impl WorkflowForge {
                 }
             }
         }
+    }
+}
+
+fn same_real_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let (Ok(ca), Ok(cb)) = (
+        tamma_core::paths::canonicalize(a),
+        tamma_core::paths::canonicalize(b),
+    ) else {
+        return false;
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        ca.to_string_lossy()
+            .eq_ignore_ascii_case(&cb.to_string_lossy())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        ca == cb
     }
 }
 
@@ -161,6 +204,9 @@ impl Forge for WorkflowForge {
     }
 
     fn try_has_remote(&self, repo: &std::path::Path) -> Result<bool, PortError> {
+        if !self.is_git_repo(repo)? {
+            return Ok(false);
+        }
         has_git_remote(self.workspace.git(), repo).map_err(git_error)
     }
 

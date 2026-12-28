@@ -1546,3 +1546,185 @@ async fn missing_or_unreadable_repo_folder_fails_closed_before_server_start() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_nested_git_fails_closed_while_worktree_and_plain_subfolder_work() {
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN, "101", "alice");
+
+    // Healthy parent repo pointing at `parent/repo`.
+    let parent = home.dir.path().join("parent-repo");
+    init_repo(&parent, Some("https://github.com/parent/repo.git"));
+
+    // Healthy git worktree (`.git` as a file) outside parent, with its own origin.
+    let wt_base = home.dir.path().join("wt-base");
+    init_repo(&wt_base, Some("https://github.com/acme/worktree-app.git"));
+    let healthy_wt = home.dir.path().join("healthy-wt");
+    git(
+        &wt_base,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-branch",
+            healthy_wt.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        healthy_wt.join(".git").is_file(),
+        "worktree must have .git as a file"
+    );
+
+    // Case A & B: damaged nested `.git` dir and `.git` file must BOTH fail closed (never
+    // resolve to `parent/repo`, even if `parent/repo` were confirmed, and 0 server starts).
+    for (label, corrupt_as_file) in [("damaged-nested-dir", false), ("damaged-nested-file", true)] {
+        let h = Home::new();
+        let nested_path = parent.join(label);
+        // Healthy nested repo when added via `project.add`, then its `.git` becomes damaged.
+        init_repo(&nested_path, Some("https://github.com/nested/app.git"));
+
+        let mut cfg = h.config();
+        cfg.brain.url_override = Some(mock.url());
+        cfg.connectors.transport = fake.clone();
+        cfg.schedule_tick = None;
+        let daemon = tammad::start(cfg).await.unwrap();
+        let mut desktop = client(&daemon).await;
+        setup_brain_ready(&mut desktop).await;
+
+        let proj = call(&mut desktop, "project.add", json!({"path": &nested_path})).await;
+        let project_id = proj["project_id"].as_str().unwrap().to_owned();
+        call(
+            &mut desktop,
+            "connector.account.bind",
+            json!({
+                "account_id": "gh-1",
+                "kind": "github",
+                "credential": {"secret": GH_TOKEN},
+                "scopes": ["repo"],
+                "bindings": [{"project_id": project_id, "purpose": "forge"}]
+            }),
+        )
+        .await;
+        // Even if the parent repo is confirmed for this project, damaged nested `.git` must fail!
+        call(
+            &mut desktop,
+            "connector.project_repo.confirm",
+            json!({"project_id": project_id, "host": "github.com", "repo": "parent/repo"}),
+        )
+        .await;
+        confirm_test_command(&mut desktop, &nested_path, &["true"]).await;
+
+        // Damage the nested `.git` after registration.
+        std::fs::remove_dir_all(nested_path.join(".git")).unwrap();
+        if corrupt_as_file {
+            std::fs::write(nested_path.join(".git"), "gitdir: /nonexistent/path\n").unwrap();
+        } else {
+            std::fs::create_dir_all(nested_path.join(".git")).unwrap();
+            std::fs::write(nested_path.join(".git").join("HEAD"), "corrupt\n").unwrap();
+        }
+
+        let err = desktop
+            .call(
+                "brain.run.start",
+                json!({"workflow_id": "bugfix-fast", "issue": {"title": label}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "{label}: must fail closed rather than resolving to parent repo"
+        );
+        assert_eq!(
+            mock.count("/v1/workflows/start"),
+            0,
+            "{label}: POST /v1/workflows/start must NOT be called"
+        );
+        daemon.shutdown().await;
+    }
+
+    // Case C: healthy worktree (`.git` file) resolves cleanly to `acme/worktree-app`.
+    {
+        let h = Home::new();
+        let mut cfg = h.config();
+        cfg.brain.url_override = Some(mock.url());
+        cfg.connectors.transport = fake.clone();
+        cfg.schedule_tick = None;
+        let daemon = tammad::start(cfg).await.unwrap();
+        let mut desktop = client(&daemon).await;
+        setup_brain_ready(&mut desktop).await;
+
+        let proj = call(&mut desktop, "project.add", json!({"path": &healthy_wt})).await;
+        let project_id = proj["project_id"].as_str().unwrap().to_owned();
+        call(
+            &mut desktop,
+            "connector.account.bind",
+            json!({
+                "account_id": "gh-1",
+                "kind": "github",
+                "credential": {"secret": GH_TOKEN},
+                "scopes": ["repo"],
+                "bindings": [{"project_id": project_id, "purpose": "forge"}]
+            }),
+        )
+        .await;
+        confirm_test_command(&mut desktop, &healthy_wt, &["true"]).await;
+
+        let started = call(
+            &mut desktop,
+            "brain.run.start",
+            json!({"workflow_id": "bugfix-fast", "issue": {"title": "Worktree check"}}),
+        )
+        .await;
+        assert_eq!(started["status"], json!("awaiting_repo_confirm"));
+        assert_eq!(started["repo_confirm"]["repo"], json!("acme/worktree-app"));
+        daemon.shutdown().await;
+    }
+
+    // Case D: plain subfolder of a healthy parent repo (no `.git` of its own) keeps today's
+    // behavior and resolves to `parent/repo`.
+    {
+        let h = Home::new();
+        let plain_parent = home.dir.path().join("plain-parent");
+        let sub = plain_parent.join("packages").join("app");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut cfg = h.config();
+        cfg.brain.url_override = Some(mock.url());
+        cfg.connectors.transport = fake.clone();
+        cfg.schedule_tick = None;
+        let daemon = tammad::start(cfg).await.unwrap();
+        let mut desktop = client(&daemon).await;
+        setup_brain_ready(&mut desktop).await;
+
+        // Registered before the parent became a git repo (or via workspace_roots).
+        let proj = call(&mut desktop, "project.add", json!({"path": &sub})).await;
+        let project_id = proj["project_id"].as_str().unwrap().to_owned();
+        init_repo(&plain_parent, Some("https://github.com/parent/repo.git"));
+        call(
+            &mut desktop,
+            "connector.account.bind",
+            json!({
+                "account_id": "gh-1",
+                "kind": "github",
+                "credential": {"secret": GH_TOKEN},
+                "scopes": ["repo"],
+                "bindings": [{"project_id": project_id, "purpose": "forge"}]
+            }),
+        )
+        .await;
+        confirm_test_command(&mut desktop, &sub, &["true"]).await;
+
+        let started = call(
+            &mut desktop,
+            "brain.run.start",
+            json!({"workflow_id": "bugfix-fast", "issue": {"title": "Plain subfolder"}}),
+        )
+        .await;
+        assert_eq!(started["status"], json!("awaiting_repo_confirm"));
+        assert_eq!(started["repo_confirm"]["repo"], json!("parent/repo"));
+        daemon.shutdown().await;
+    }
+}
