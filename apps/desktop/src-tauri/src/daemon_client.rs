@@ -341,6 +341,26 @@ pub struct EventPage {
     pub head: u64,
 }
 
+/// One materialized projection row from `events.bootstrap`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BootstrapRow {
+    pub id: String,
+    pub status: String,
+    #[serde(default)]
+    pub state: Value,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Active projects and unfinished workflows from `events.bootstrap`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct BootstrapSnapshot {
+    #[serde(default)]
+    pub projects: Vec<BootstrapRow>,
+    #[serde(default)]
+    pub workflows: Vec<BootstrapRow>,
+}
+
 /// One event proposed by `command.submit` (`tamma_core::NewEvent`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NewEvent {
@@ -553,6 +573,7 @@ pub struct DaemonClient {
     pending: Pending,
     next_id: AtomicU64,
     closed: watch::Receiver<bool>,
+    shutdown: watch::Sender<bool>,
     ack: Mutex<Option<HelloAck>>,
 }
 
@@ -593,13 +614,24 @@ impl DaemonClient {
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE);
         let (note_tx, note_rx) = mpsc::channel::<Notification>(NOTIFICATION_QUEUE);
         let (closed_tx, closed_rx) = watch::channel(false);
+        let (shutdown_tx, mut writer_shutdown) = watch::channel(false);
+        let mut reader_shutdown = shutdown_tx.subscribe();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
 
         tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                if write_half.write_all(&frame).await.is_err() || write_half.flush().await.is_err()
-                {
+            loop {
+                if *writer_shutdown.borrow() {
                     break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = writer_shutdown.changed() => break,
+                    maybe = out_rx.recv() => {
+                        let Some(frame) = maybe else { break };
+                        if write_half.write_all(&frame).await.is_err() || write_half.flush().await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             let _ = write_half.shutdown().await;
@@ -608,7 +640,15 @@ impl DaemonClient {
         let reader_pending = pending.clone();
         tokio::spawn(async move {
             loop {
-                let payload = match read_frame(&mut read_half).await {
+                if *reader_shutdown.borrow() {
+                    break;
+                }
+                let frame = tokio::select! {
+                    biased;
+                    _ = reader_shutdown.changed() => break,
+                    res = read_frame(&mut read_half) => res,
+                };
+                let payload = match frame {
                     Ok(Some(p)) => p,
                     Ok(None) | Err(_) => break,
                 };
@@ -639,9 +679,16 @@ impl DaemonClient {
             pending,
             next_id: AtomicU64::new(1),
             closed: closed_rx,
+            shutdown: shutdown_tx,
             ack: Mutex::new(None),
         });
         (client, note_rx)
+    }
+
+    /// Actively closes the underlying connection and stops reader/writer tasks so a failed
+    /// hydration or subscription never leaves a dangling open socket.
+    pub fn close(&self) {
+        let _ = self.shutdown.send(true);
     }
 
     /// The negotiated hello ack (set once `hello` succeeded).
@@ -764,6 +811,11 @@ impl DaemonClient {
             params["store_id"] = json!(sid);
         }
         self.call("events.subscribe", params).await
+    }
+
+    pub async fn bootstrap(&self) -> Result<BootstrapSnapshot, ClientError> {
+        let v = self.call("events.bootstrap", json!({})).await?;
+        Ok(serde_json::from_value(v)?)
     }
 
     pub async fn replay(&self, after_seq: u64, limit: usize) -> Result<EventPage, ClientError> {

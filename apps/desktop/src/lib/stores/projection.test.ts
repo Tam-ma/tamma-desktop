@@ -1411,4 +1411,43 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
     applyStoredEvents(s, [ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", messageId: "m" })], false, []);
     expect(s.projects[0]?.pendingQuestion).toBeUndefined();
   });
+
+  it("applies seq-0 bootstrap events on reset without blocking subsequent tail events", () => {
+    const s = initialDaemonState();
+    const bootstrapEv = (id: string, type: string, payload: Record<string, unknown>): StoredEvent => ({
+      ...ev(type, payload, "0"),
+      event_id: id,
+    });
+    const batch: StoredEvent[] = [
+      bootstrapEv("bootstrap:project:p-old", "PROJECT.REGISTRATION.RECORDED", {
+        projectId: "p-old",
+        name: "Old Project",
+        registered: true,
+        repoPath: "/tmp/old",
+      }),
+      bootstrapEv("bootstrap:project:p-tail-removed", "PROJECT.REGISTRATION.RECORDED", {
+        projectId: "p-tail-removed",
+        name: "Soon Gone",
+        registered: true,
+      }),
+      bootstrapEv("bootstrap:workflow:wf-open", "WORKFLOW.RUN.STARTED", {
+        project_id: "p-old",
+        workflow_id: "wf-open",
+        definition_id: "implement",
+        title: "Open run",
+      }),
+      bootstrapEv("bootstrap:workflow-wait:wf-open", "WORKFLOW.RUN.WAITING", {
+        project_id: "p-old",
+        workflow_id: "wf-open",
+      }),
+      ev("PROJECT.REGISTRATION.REMOVED", { projectId: "p-tail-removed" }, "5001"),
+    ];
+    applyStoredEvents(s, batch, true, []);
+    expect(s.projects.map((p) => p.id)).toEqual(["p-old"]);
+    expect(s.projects[0]?.name).toBe("Old Project");
+    expect(s.workflowRuns["wf-open"]?.status).toBe("waiting");
+    expect(s.lastSeq).toBe("5001");
+    // Bootstrap events are synthetic seeds and do not pollute the raw DCB log.
+    expect(s.dcb.map((e) => e.seq)).toEqual(["5001"]);
+  });
 });

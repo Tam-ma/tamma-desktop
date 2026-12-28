@@ -54,3 +54,104 @@ fn replay_filters_match_in_memory_routing_and_both_sync_modes_pin_the_same_head(
         matches!(snapshot, SyncResponse::Snapshot { snapshot, .. } if snapshot.head == last.seq)
     );
 }
+
+#[test]
+fn bootstrap_snapshot_survives_over_5000_events_and_restart() {
+    let root = common::Fixture::new();
+    {
+        let store = root.open();
+        common::append_one(
+            &store,
+            common::ev(
+                "PROJECT.REGISTRATION.RECORDED",
+                json!({
+                    "project_id": "proj-keep",
+                    "projectId": "proj-keep",
+                    "name": "Kept Project",
+                    "registered": true
+                }),
+                &[],
+            ),
+        );
+        common::append_one(
+            &store,
+            common::ev(
+                "PROJECT.REGISTRATION.RECORDED",
+                json!({
+                    "project_id": "proj-gone",
+                    "projectId": "proj-gone",
+                    "name": "Removed Project",
+                    "registered": true
+                }),
+                &[],
+            ),
+        );
+        common::append_one(
+            &store,
+            common::ev(
+                "PROJECT.REGISTRATION.REMOVED",
+                json!({
+                    "project_id": "proj-gone",
+                    "projectId": "proj-gone"
+                }),
+                &[],
+            ),
+        );
+        common::append_one(
+            &store,
+            common::ev(
+                "WORKFLOW.RUN.WAITING",
+                json!({
+                    "workflow_id": "wf-open",
+                    "project_id": "proj-keep",
+                    "definition_id": "implement",
+                    "title": "Waiting run"
+                }),
+                &[],
+            ),
+        );
+        common::append_one(
+            &store,
+            common::ev(
+                "WORKFLOW.RUN.COMPLETED",
+                json!({
+                    "workflow_id": "wf-done",
+                    "project_id": "proj-keep",
+                    "definition_id": "implement",
+                    "title": "Finished run"
+                }),
+                &[],
+            ),
+        );
+        // Append > 5,000 filler events in batches so the original registrations fall past HYDRATE_CAP.
+        for batch in 0..52 {
+            let events: Vec<_> = (0..100)
+                .map(|i| {
+                    common::ev(
+                        "DAEMON.HEALTH.HEALED",
+                        json!({ "tick": batch * 100 + i }),
+                        &[],
+                    )
+                })
+                .collect();
+            store
+                .append(tamma_store::AppendRequest::events(events))
+                .unwrap();
+        }
+        store.shutdown();
+    }
+
+    // Reopen the store from disk (simulating a daemon/app restart) and read bootstrap_snapshot.
+    let reopened = root.open();
+    let snap = reopened.bootstrap_snapshot().unwrap();
+    assert!(
+        snap.head.get() > 5_000,
+        "head={} must exceed 5,000",
+        snap.head.get()
+    );
+    assert_eq!(snap.projects.len(), 1);
+    assert_eq!(snap.projects[0].id, "proj-keep");
+    assert_eq!(snap.projects[0].state["name"], "Kept Project");
+    assert_eq!(snap.workflows.len(), 1);
+    assert_eq!(snap.workflows[0].id, "wf-open");
+}

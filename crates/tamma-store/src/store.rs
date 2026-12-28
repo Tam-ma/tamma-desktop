@@ -114,6 +114,26 @@ pub struct StoreDiagnostics {
     pub live_expendable_blob_bytes: u64,
 }
 
+/// One materialized projection row returned in [`BootstrapSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapRow {
+    pub id: String,
+    pub status: String,
+    pub state: serde_json::Value,
+    pub created_seq: Seq,
+    pub last_seq: Seq,
+    pub updated_at: String,
+}
+
+/// Active projects and unfinished workflows read directly from the projection tables on connect
+/// so a client hydrating only a bounded event tail never loses older projects or open runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapSnapshot {
+    pub head: Seq,
+    pub projects: Vec<BootstrapRow>,
+    pub workflows: Vec<BootstrapRow>,
+}
+
 /// Outcome of startup blob reconciliation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileReport {
@@ -669,6 +689,71 @@ impl Store {
             checkpoint_log_frames: log,
             checkpoint_checkpointed_frames: ckpt,
             live_expendable_blob_bytes: u64::try_from(live_expendable).unwrap_or(0),
+        })
+    }
+
+    /// Reads active projects and unfinished workflows from the materialized projection tables so
+    /// clients that only replay a bounded tail of the event log never lose older projects or
+    /// open runs. Read-only.
+    pub fn bootstrap_snapshot(&self) -> Result<BootstrapSnapshot> {
+        self.read(|c| {
+            let head = Seq::from_sql(c.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM dcb_events",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)?;
+            let read_rows = |sql: &str| -> Result<Vec<BootstrapRow>> {
+                let mut stmt = c.prepare(sql)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        let state_text: String = r.get(2)?;
+                        let state =
+                            serde_json::from_str(&state_text).unwrap_or(serde_json::Value::Null);
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            state,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (id, status, state, created_seq, last_seq, updated_at) in rows {
+                    out.push(BootstrapRow {
+                        id,
+                        status,
+                        state,
+                        created_seq: Seq::from_sql(created_seq)?,
+                        last_seq: Seq::from_sql(last_seq)?,
+                        updated_at,
+                    });
+                }
+                Ok(out)
+            };
+            let projects = read_rows(
+                "SELECT project_id, status, state, created_seq, last_seq, updated_at
+                 FROM projects
+                 WHERE status != 'registration_removed'
+                 ORDER BY created_seq ASC
+                 LIMIT 500",
+            )?;
+            let workflows = read_rows(
+                "SELECT workflow_id, status, state, created_seq, last_seq, updated_at
+                 FROM workflows
+                 WHERE LOWER(status) NOT IN (
+                     'completed', 'done', 'failed', 'cancelled', 'rejected',
+                     'run_completed', 'run_failed', 'run_cancelled', 'run_rejected'
+                 )
+                 ORDER BY last_seq DESC
+                 LIMIT 200",
+            )?;
+            Ok(BootstrapSnapshot {
+                head,
+                projects,
+                workflows,
+            })
         })
     }
 

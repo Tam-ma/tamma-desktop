@@ -3356,9 +3356,13 @@ export function applyStoredEvents(
   const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
-    if (!seqGreater(ev.seq, state.lastSeq)) continue;
-    state.lastSeq = ev.seq;
-    state.dcb.push(ev);
+    const isBootstrap =
+      reset && ev.seq === "0" && typeof ev.event_id === "string" && ev.event_id.startsWith("bootstrap:");
+    if (!isBootstrap) {
+      if (!seqGreater(ev.seq, state.lastSeq)) continue;
+      state.lastSeq = ev.seq;
+      state.dcb.push(ev);
+    }
     projectStoredEvent(state, ev, eventEffects);
     if (!suppressTransients && ev.type === "ORC.MESSAGE.APPENDED" && ev.payload?.["asks"] === true) {
       chatQuestions.add(ev.event_id);

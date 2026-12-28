@@ -30,8 +30,8 @@ pub use error::{Result, StoreError};
 pub use query::{EventPage, EventQuery, Snapshot, SnapshotReason, SyncResponse};
 pub use shred::{ShredReport, ShredScope};
 pub use store::{
-    BackupManifest, PragmaReport, ReconcileReport, ReplaySession, Store, StoreConfig,
-    StoreDiagnostics, Synchronous,
+    BackupManifest, BootstrapRow, BootstrapSnapshot, PragmaReport, ReconcileReport, ReplaySession,
+    Store, StoreConfig, StoreDiagnostics, Synchronous,
 };
 pub use telemetry::{
     AppendStats, CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats,
