@@ -3712,7 +3712,9 @@ impl Workflows {
             ));
         }
 
-        // Drop guard ALWAYS restores the exact pre-swap working tree and clears the journal.
+        // Guard restores the exact pre-swap working tree and clears the journal. Normal exit
+        // calls `finish()` so restoration failures propagate instead of silently succeeding;
+        // `Drop` remains as an unwind safety net.
         struct JournalRestoreGuard<'a> {
             wf: &'a Workflows,
             run_id: &'a str,
@@ -3720,9 +3722,13 @@ impl Workflows {
             entries: Vec<(String, Option<String>)>,
             saved_blobs: std::collections::BTreeMap<String, Vec<u8>>,
             swapped_hashes: std::collections::BTreeMap<String, String>,
+            restored: bool,
         }
-        impl Drop for JournalRestoreGuard<'_> {
-            fn drop(&mut self) {
+        impl JournalRestoreGuard<'_> {
+            fn restore_now(&mut self) -> std::result::Result<(), String> {
+                if self.restored {
+                    return Ok(());
+                }
                 let backup_root = self
                     .wf
                     .cfg
@@ -3730,53 +3736,59 @@ impl Workflows {
                     .join("preserved-edits")
                     .join(self.run_id)
                     .join(format!("base-verify-{}", uuid::Uuid::now_v7()));
-                let preserved_any = match write_working_tree_entries_preserving(
+                let preserved_any = write_working_tree_entries_preserving(
                     self.root,
                     &self.entries,
                     &self.saved_blobs,
                     "base_verify_restore",
                     Some((&backup_root, &self.swapped_hashes)),
-                ) {
-                    Ok(p) => p,
-                    Err(why) => {
+                )?;
+                self.wf
+                    .tx(|tx| {
+                        let mut data = store::data(tx, self.run_id)?;
+                        data.facts.base_verify_journal = None;
+                        if preserved_any {
+                            let note = format!(
+                                "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                                backup_root.display()
+                            );
+                            data.facts.notes = Some(match data.facts.notes.take() {
+                                Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                                _ => note,
+                            });
+                        }
+                        store::save_facts(tx, self.run_id, &data.facts)
+                    })
+                    .map_err(|e| format!("could not clear base_verify_journal after restore: {e}"))?;
+                self.restored = true;
+                Ok(())
+            }
+
+            fn finish(mut self) -> std::result::Result<(), String> {
+                self.restore_now()
+            }
+        }
+        impl Drop for JournalRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if !self.restored {
+                    if let Err(why) = self.restore_now() {
                         tracing::error!(
                             run_id = self.run_id,
                             error = %why,
                             "failed to restore working tree after in-place base verification"
                         );
-                        return;
                     }
-                };
-                if let Err(e) = self.wf.tx(|tx| {
-                    let mut data = store::data(tx, self.run_id)?;
-                    data.facts.base_verify_journal = None;
-                    if preserved_any {
-                        let note = format!(
-                            "Intervening edits made while files were swapped were kept outside the repository at {}.",
-                            backup_root.display()
-                        );
-                        data.facts.notes = Some(match data.facts.notes.take() {
-                            Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
-                            _ => note,
-                        });
-                    }
-                    store::save_facts(tx, self.run_id, &data.facts)
-                }) {
-                    tracing::warn!(
-                        run_id = self.run_id,
-                        error = %e,
-                        "could not clear base_verify_journal after restore"
-                    );
                 }
             }
         }
-        let _restore_guard = JournalRestoreGuard {
+        let restore_guard = JournalRestoreGuard {
             wf: self,
             run_id,
             root,
             entries: journal_entries,
             saved_blobs: saved_blobs.clone(),
             swapped_hashes,
+            restored: false,
         };
 
         // Set when the load gate turned a run away because Tamma is shutting down.
@@ -3951,6 +3963,12 @@ impl Workflows {
                     }
                 }
             }
+        }
+
+        if let Err(why) = restore_guard.finish() {
+            return BaseVerify::Unavailable(format!(
+                "Could not restore the working tree after base verification ({why})."
+            ));
         }
 
         // A run the shutdown turned away decides nothing: the step runs after the restart.
@@ -6167,6 +6185,24 @@ impl Workflows {
                 thread_note(tx, &r, note, &now)?;
             }
             facts.pending_work_ms = now_ms.saturating_sub(turn_started_ms).max(0);
+            if let Ok(live) = store::data(tx, &row.run_id) {
+                if live.facts.base_verify_journal.is_some() {
+                    facts.base_verify_journal = live.facts.base_verify_journal;
+                }
+                if let Some(live_notes) = live.facts.notes {
+                    if !live_notes.is_empty()
+                        && facts
+                            .notes
+                            .as_deref()
+                            .is_none_or(|n| !n.contains(&live_notes))
+                    {
+                        facts.notes = Some(match facts.notes.take() {
+                            Some(prev) if !prev.is_empty() => format!("{prev}\n{live_notes}"),
+                            _ => live_notes,
+                        });
+                    }
+                }
+            }
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })
@@ -12878,7 +12914,8 @@ fn write_working_tree_entries_preserving(
                 std::os::unix::fs::symlink(link_target, &target)
                     .map_err(|e| format!("could not restore symlink `{rel}`: {e}"))?;
                 #[cfg(not(unix))]
-                let _ = link_target;
+                std::os::windows::fs::symlink_file(link_target, &target)
+                    .map_err(|e| format!("could not restore symlink `{rel}`: {e}"))?;
                 touched.push(rel.clone());
             }
             Some(_) => {

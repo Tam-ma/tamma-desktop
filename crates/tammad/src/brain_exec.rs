@@ -1904,25 +1904,29 @@ Return a JSON object with:
             .run()
             .map_err(|_| ())?
             .stdout;
-        if let Ok(untracked) = git
+        let untracked = git
             .cmd(root)
             .args(["ls-files", "--others", "--exclude-standard", "-z"])
             .run()
+            .map_err(|_| ())?;
+        if untracked.code != Some(0) {
+            return Err(());
+        }
+        for raw in untracked
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
         {
-            for raw in untracked
-                .stdout
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-            {
-                let Ok(rel) = std::str::from_utf8(raw) else {
-                    continue;
-                };
-                let p = root.join(rel);
-                if p.symlink_metadata().is_ok_and(|m| m.file_type().is_file()) {
-                    if let Ok(text) = std::fs::read_to_string(&p) {
-                        if !out.is_empty() && !out.ends_with(b"\n") {
-                            out.push(b'\n');
-                        }
+            let rel = std::str::from_utf8(raw).map_err(|_| ())?;
+            let p = root.join(rel);
+            let meta = p.symlink_metadata().map_err(|_| ())?;
+            if meta.file_type().is_file() {
+                let bytes = std::fs::read(&p).map_err(|_| ())?;
+                if !out.is_empty() && !out.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => {
                         out.extend_from_slice(
                             format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n").as_bytes(),
                         );
@@ -1931,6 +1935,11 @@ Return a JSON object with:
                             out.extend_from_slice(line.as_bytes());
                             out.push(b'\n');
                         }
+                    }
+                    Err(_) => {
+                        out.extend_from_slice(
+                            format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n").as_bytes(),
+                        );
                     }
                 }
             }
