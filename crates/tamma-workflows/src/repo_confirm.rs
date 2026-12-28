@@ -315,21 +315,23 @@ impl Workflows {
     }
 
     /// Atomically claims all still-live waiters for `task_id` under the lock and returns
-    /// whether at least one live waiter was claimed (coordinating with `expire_if_unclaimed`
-    /// so `resumed: true` and waiter expiry can never disagree).
-    pub(crate) fn claim_live_repo_confirm_waiters(&self, task_id: &str) -> bool {
+    /// the newly claimed tokens (empty if no live waiter exists). Callers roll back via
+    /// [`Self::release_repo_confirm_claims`] if the enclosing SQLite transaction fails.
+    pub(crate) fn claim_live_repo_confirm_waiters(&self, task_id: &str) -> Vec<u64> {
         let now = std::time::Instant::now();
         let Ok(mut map) = self.live_repo_confirm_waiters.lock() else {
-            return false;
+            return Vec::new();
         };
         let Some(entries) = map.get_mut(task_id) else {
-            return false;
+            return Vec::new();
         };
-        let mut claimed_any = false;
-        entries.retain_mut(|(_, dl, claimed)| {
-            if *claimed || dl.is_none_or(|d| now < d) {
+        let mut newly_claimed = Vec::new();
+        entries.retain_mut(|(tok, dl, claimed)| {
+            if *claimed {
+                true
+            } else if dl.is_none_or(|d| now < d) {
                 *claimed = true;
-                claimed_any = true;
+                newly_claimed.push(*tok);
                 true
             } else {
                 false
@@ -338,7 +340,39 @@ impl Workflows {
         if entries.is_empty() {
             map.remove(task_id);
         }
-        claimed_any
+        newly_claimed
+    }
+
+    /// Releases waiter claims recorded inside a `task.respond` transaction that rolled back
+    /// before committing, so those waiters can expire normally.
+    pub(crate) fn release_repo_confirm_claims(&self, task_id: &str, tokens: &[u64]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let Ok(mut map) = self.live_repo_confirm_waiters.lock() else {
+            return;
+        };
+        if let Some(entries) = map.get_mut(task_id) {
+            for (tok, _, claimed) in entries.iter_mut() {
+                if tokens.contains(tok) {
+                    *claimed = false;
+                }
+            }
+        }
+    }
+
+    /// Single-lookup check of the live GitHub `origin` push target against remembered
+    /// local-only mode and confirmed project repository bindings.
+    pub fn check_push_target(
+        &self,
+        project_id: &str,
+        repo: &Path,
+    ) -> Result<crate::ports::PushTargetCheck> {
+        self.cfg
+            .ports
+            .forge
+            .check_push_target(project_id, repo)
+            .map_err(|e| WorkflowError::conflict(e.message))
     }
 
     /// Reads the live GitHub `origin` push target for `(project_id, repo)` regardless of
@@ -684,7 +718,7 @@ pub(crate) fn answer(
     principal: &str,
     desktop: bool,
     now: &str,
-) -> Result<Value> {
+) -> Result<(Value, Vec<u64>)> {
     if !desktop {
         return Err(WorkflowError::coded(
             tamma_core::ErrorCode::InvalidRequest,
@@ -848,24 +882,32 @@ pub(crate) fn answer(
         } else {
             mismatch_message(origin, chosen)
         };
-        return Ok(json!({
-            "task": updated,
-            "resumed": false,
-            "notice": message,
-            "mismatch": {
-                "origin": origin,
-                "chosen": chosen,
-                "message": message,
-            },
-            "repo_confirm": {
-                "task_id": task.task_id,
-                "project_id": project_id,
-                "repo_choice": "mismatch",
-            },
-        }));
+        return Ok((
+            json!({
+                "task": updated,
+                "resumed": false,
+                "notice": message,
+                "mismatch": {
+                    "origin": origin,
+                    "chosen": chosen,
+                    "message": message,
+                },
+                "repo_confirm": {
+                    "task_id": task.task_id,
+                    "project_id": project_id,
+                    "repo_choice": "mismatch",
+                },
+            }),
+            Vec::new(),
+        ));
     }
-    let has_waiter = workflows.claim_live_repo_confirm_waiters(&task.task_id)
-        || task_has_waiting_local_workflow(tx, &task.task_id);
+    let claimed_tokens = if choice == "declined" {
+        Vec::new()
+    } else {
+        workflows.claim_live_repo_confirm_waiters(&task.task_id)
+    };
+    let has_waiter =
+        !claimed_tokens.is_empty() || task_has_waiting_local_workflow(tx, &task.task_id);
     let remembered = payload["remember_local_only"] == true;
     let (resumed, notice) = match choice {
         "declined" => (false, None),
@@ -897,7 +939,7 @@ pub(crate) fn answer(
     if let Some(msg) = notice {
         out["notice"] = json!(msg);
     }
-    Ok(out)
+    Ok((out, claimed_tokens))
 }
 
 #[cfg(test)]
@@ -933,19 +975,31 @@ mod tests {
         // `expire_if_unclaimed` returns false and `is_claimed()` remains true.
         let soon = std::time::Instant::now() + std::time::Duration::from_millis(250);
         let g1 = wf.register_repo_confirm_waiter("task-1", Some(soon));
-        assert!(wf.claim_live_repo_confirm_waiters("task-1"));
+        let tokens1 = wf.claim_live_repo_confirm_waiters("task-1");
+        assert!(!tokens1.is_empty());
         assert!(g1.is_claimed());
         std::thread::sleep(std::time::Duration::from_millis(270));
         assert!(!g1.expire_if_unclaimed(soon));
         assert!(g1.is_claimed());
         drop(g1);
 
-        // Case 2: Answer arrives AFTER deadline -> claim returns false (resumed: false),
+        // Case 2: Answer arrives AFTER deadline -> claim returns empty (resumed: false),
         // and `g2.is_claimed()` is false so waiter cannot consume the late answer.
         let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
         let g2 = wf.register_repo_confirm_waiter("task-2", Some(past));
-        assert!(!wf.claim_live_repo_confirm_waiters("task-2"));
+        assert!(wf.claim_live_repo_confirm_waiters("task-2").is_empty());
         assert!(!g2.is_claimed());
         assert!(g2.expire_if_unclaimed(past));
+
+        // Case 3: Transaction rollback releases claims so the waiter expires normally.
+        let soon3 = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let g3 = wf.register_repo_confirm_waiter("task-3", Some(soon3));
+        let tokens3 = wf.claim_live_repo_confirm_waiters("task-3");
+        assert_eq!(tokens3.len(), 1);
+        assert!(g3.is_claimed());
+        wf.release_repo_confirm_claims("task-3", &tokens3);
+        assert!(!g3.is_claimed());
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(g3.expire_if_unclaimed(soon3));
     }
 }

@@ -429,26 +429,26 @@ fn wf_error(e: tamma_workflows::WorkflowError) -> RpcError {
 
 /// Re-validates the pinned project identity and live `origin` immediately before calling
 /// `POST /v1/workflows/start`, preventing a stale start if the active project or `origin`
-/// changed while waiting on confirmation cards.
+/// changed (including a project that initially had no remote acquiring one) while waiting
+/// on confirmation cards.
 fn revalidate_pinned_start(
     state: &Arc<ServerState>,
     pinned_project: &Option<(String, PathBuf)>,
     expected_repo: Option<&str>,
     run_local_only: bool,
 ) -> Result<(), RpcError> {
-    if expected_repo.is_none() && !run_local_only {
+    use tamma_workflows::ports::PushTargetCheck;
+    let Some((project, folder)) = pinned_project.as_ref() else {
+        if expected_repo.is_some() || run_local_only {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "The project context changed while waiting for confirmation. Please start the run again.",
+            )
+            .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
+        }
         return Ok(());
-    }
-    let current_project = standalone_project(state);
-    let (Some(workflows), Some((project, folder))) =
-        (state.workflows.as_ref(), pinned_project.as_ref())
-    else {
-        return Err(RpcError::new(
-            ErrorCode::Conflict,
-            "The project context changed while waiting for confirmation. Please start the run again.",
-        )
-        .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
     };
+    let current_project = standalone_project(state);
     if current_project.as_ref() != Some(&(project.clone(), folder.clone())) {
         return Err(RpcError::new(
             ErrorCode::Conflict,
@@ -456,22 +456,28 @@ fn revalidate_pinned_start(
         )
         .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
     }
-    if let Some(expected_slug) = expected_repo {
-        let live = workflows
-            .live_github_push_target(project, folder)
-            .map_err(wf_error)?;
-        match live {
-            Some((_, live_slug)) if live_slug.eq_ignore_ascii_case(expected_slug) => {}
-            _ => {
-                return Err(RpcError::new(
-                    ErrorCode::Conflict,
-                    "The project's git push address changed while waiting for confirmation. Please start the run again.",
-                )
-                .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
-            }
-        }
+    if run_local_only {
+        return Ok(());
     }
-    Ok(())
+    let Some(workflows) = state.workflows.as_ref() else {
+        return Ok(());
+    };
+    match workflows
+        .check_push_target(project, folder)
+        .map_err(wf_error)?
+    {
+        PushTargetCheck::Confirmed(live_slug)
+            if expected_repo.is_some_and(|exp| live_slug.eq_ignore_ascii_case(exp)) =>
+        {
+            Ok(())
+        }
+        PushTargetCheck::NoTarget if expected_repo.is_none() => Ok(()),
+        _ => Err(RpcError::new(
+            ErrorCode::Conflict,
+            "The project's git push address changed while waiting for confirmation. Please start the run again.",
+        )
+        .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"}))),
+    }
 }
 
 enum RepoConfirmGateOutcome {
@@ -508,6 +514,9 @@ async fn repo_confirm_stage(
             local_only: false,
         });
     };
+    // Resolve peer agent status BEFORE opening the card so there is no `.await` gap between
+    // card creation and waiter registration.
+    let is_agent = super::governance::peer_is_agent(state, peer).await;
     match workflows
         .repo_confirm_stage(&project, &folder)
         .map_err(wf_error)?
@@ -540,7 +549,7 @@ async fn repo_confirm_stage(
             repo,
             ..
         } => {
-            if !person || super::governance::peer_is_agent(state, peer).await {
+            if !person || is_agent {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
                     format!(
@@ -779,15 +788,13 @@ async fn wait_for_repo_confirm(
             }
         }
         if let Some(answer) = workflows.repo_confirm_answer(task_id).map_err(wf_error)? {
-            // For timed waiters, only consume an affirmative answer if the answer transaction
-            // explicitly claimed this waiter (i.e. returned `resumed: true`). If the answer
-            // crossed the deadline and returned `resumed: false`, do not start a duplicate run.
-            if deadline.is_some()
-                && matches!(
-                    answer,
-                    RepoConfirmState::Confirmed(_) | RepoConfirmState::LocalOnly
-                )
-                && !guard.is_claimed()
+            // Only consume an affirmative answer if the answer transaction explicitly claimed
+            // this waiter (i.e. returned `resumed: true`). If the answer returned `resumed: false`
+            // (expired or answered before registration), do not start a duplicate run.
+            if matches!(
+                answer,
+                RepoConfirmState::Confirmed(_) | RepoConfirmState::LocalOnly
+            ) && !guard.is_claimed()
             {
                 return Ok(None);
             }
@@ -888,15 +895,20 @@ async fn test_command_stage(
             return;
         }
         // Re-validate pinned project identity and live `origin` immediately before starting
-        // in case the active project or `origin` changed while the test-command card was pending.
+        // (including when the project initially had no remote and acquired one while waiting).
         if standalone_project(&deferred_state).as_ref()
             != Some(&(deferred_project.clone(), deferred_folder.clone()))
         {
             return;
         }
-        if let Some(expected_slug) = &expected_repo {
-            match deferred_workflows.live_github_push_target(&deferred_project, &deferred_folder) {
-                Ok(Some((_, live_slug))) if live_slug.eq_ignore_ascii_case(expected_slug) => {}
+        if !local_only {
+            use tamma_workflows::ports::PushTargetCheck;
+            match deferred_workflows.check_push_target(&deferred_project, &deferred_folder) {
+                Ok(PushTargetCheck::Confirmed(live_slug))
+                    if expected_repo
+                        .as_deref()
+                        .is_some_and(|exp| live_slug.eq_ignore_ascii_case(exp)) => {}
+                Ok(PushTargetCheck::NoTarget) if expected_repo.is_none() => {}
                 _ => return,
             }
         }
