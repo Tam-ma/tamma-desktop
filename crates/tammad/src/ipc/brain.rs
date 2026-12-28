@@ -168,6 +168,12 @@ pub(crate) async fn dispatch(
                 }
             };
             let p: tamma_brain_client::RunStartParams = params(Some(raw.clone()))?;
+            if p.workflow_id.trim() != tamma_brain_client::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
+                if let Some(labels) = p.issue.labels.as_deref() {
+                    tamma_brain_client::devruns::check_unsupported_start_labels(labels)
+                        .map_err(rpc_error)?;
+                }
+            }
             // Until the automation tutorial is finished, nothing is sent to Tamma AI and no run
             // starts: its steps could only be refused one by one. Say so up front instead.
             if !state
