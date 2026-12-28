@@ -11,17 +11,18 @@ const HEAD: &str = "1111111111111111111111111111111111111111";
 fn project() -> Fx {
     let fx = Fx::new();
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", REPO);
     fx.fake.gh_set_branch(REPO, "main", &"0".repeat(40));
     fx.fake.gh_set_branch(REPO, "fix", HEAD);
     fx
 }
 
 fn create() -> Value {
-    json!({"repo":REPO,"head":"fix","base":"main","title":"Fix","command_id":"open-1"})
+    json!({"project_id":"proj","repo":REPO,"head":"fix","base":"main","title":"Fix","command_id":"open-1"})
 }
 
 fn merge(number: u64) -> Value {
-    json!({"repo":REPO,"number":number,"expected_head_sha":HEAD,"command_id":"merge-1"})
+    json!({"project_id":"proj","repo":REPO,"number":number,"expected_head_sha":HEAD,"command_id":"merge-1"})
 }
 
 #[test]
@@ -47,10 +48,16 @@ fn settled_and_uncertain_merges_recover_the_same_target_without_repeating_the_me
         let check = fx
             .fake
             .gh_add_check(REPO, HEAD, "build", Some("success"), true, "");
-        let polled = fx.call("forge.ci.checks", json!({"repo":REPO,"number":number}));
+        let polled = fx.call(
+            "forge.ci.checks",
+            json!({"project_id":"proj","repo":REPO,"number":number}),
+        );
         assert!(polled["latest"][0]["name"] == "build");
         fx.fake.set_offline(true);
-        let cached = fx.call("forge.pr.read", json!({"repo":REPO,"number":number}));
+        let cached = fx.call(
+            "forge.pr.read",
+            json!({"project_id":"proj","repo":REPO,"number":number}),
+        );
         assert!(cached["stale"] == true && cached["pr"]["head_sha"] == HEAD);
         assert!(cached["readiness"]["blockers"]
             .as_array()
@@ -118,7 +125,7 @@ fn incomplete_stack_and_forge_requests_do_not_modify_the_remote() {
         ("forge.pr.read", json!({"repo":REPO}), "number"),
         (
             "forge.ci.rerun",
-            json!({"repo":REPO,"job_id":"17"}),
+            json!({"project_id":"proj","repo":REPO,"job_id":"17"}),
             "refresh forge.ci.checks",
         ),
     ] {
@@ -134,7 +141,7 @@ fn incomplete_stack_and_forge_requests_do_not_modify_the_remote() {
     }
     let only = fx.call(
         "forge.pr.create",
-        json!({"repo":REPO,"stack_id":id,"head":"feat-b","title":"Selected leg"}),
+        json!({"project_id":"proj","repo":REPO,"stack_id":id,"head":"feat-b","title":"Selected leg"}),
     );
     assert!(only["created"].as_array().unwrap().len() == 1);
     let pr = &only["created"][0]["pr"];
@@ -154,6 +161,12 @@ fn incomplete_advertisements_refuse_the_workflow_push_before_any_pack_is_sent() 
     cfg.transport = transport.clone();
     cfg.vault = Some(fx.vault.clone());
     let svc = Connectors::open(cfg, null_sink()).unwrap();
+    svc.call(
+        "connector.project_repo.confirm",
+        "local:test",
+        json!({"project_id": "proj", "host": "github.com", "repo": REPO}),
+    )
+    .unwrap();
     let git = tamma_git::Git::system().unwrap();
     for (wire, reason) in [
         ("xxx", "malformed git packet length"),
@@ -164,6 +177,8 @@ fn incomplete_advertisements_refuse_the_workflow_push_before_any_pack_is_sent() 
         let err = svc
             .push_workflow_branch(
                 "gh",
+                "proj",
+                None,
                 REPO,
                 &git,
                 &repo,
@@ -202,10 +217,18 @@ fn a_held_value_in_an_ordinary_file_is_never_pushed() {
     cfg.transport = transport.clone();
     cfg.vault = Some(fx.vault.clone());
     let svc = Connectors::open(cfg, null_sink()).unwrap();
+    svc.call(
+        "connector.project_repo.confirm",
+        "local:test",
+        json!({"project_id": "proj", "host": "github.com", "repo": REPO}),
+    )
+    .unwrap();
     let git = tamma_git::Git::system().unwrap();
     let err = svc
         .push_workflow_branch(
             "gh",
+            "proj",
+            None,
             REPO,
             &git,
             &repo,
@@ -246,10 +269,16 @@ fn merged_pull_requests_are_identified_by_the_issues_that_link_to_them() {
     let n = pr["pr"]["number"].as_u64().unwrap();
     fx.fake.gh_add_issue(REPO, 100, "Issue", "body", &[]);
     fx.fake.gh_link_issue_pr(REPO, 100, n);
-    let list = fx.call("tracker.issue.search", json!({"repo":REPO}));
+    let list = fx.call(
+        "tracker.issue.search",
+        json!({"project_id":"proj","repo":REPO}),
+    );
     assert!(list["items"].as_array().unwrap().len() == 1 && list["items"][0]["key"] == "#100");
     fx.fake.gh_merge_externally(REPO, n);
-    let issue = fx.call("tracker.issue.read", json!({"repo":REPO,"number":100}));
+    let issue = fx.call(
+        "tracker.issue.read",
+        json!({"project_id":"proj","repo":REPO,"number":100}),
+    );
     let linked = &issue["issue"]["linked_prs"][0];
     assert!(linked["reference"] == format!("{REPO}#{n}") && linked["state"] == "merged");
 }
@@ -292,7 +321,10 @@ fn a_merge_reply_that_did_not_merge_is_refused_and_leaves_the_pull_request_open(
         Some(tamma_connectors::error::codes::NOT_MERGEABLE)
     );
     fx.fake.set_offline(true);
-    let cached = fx.call("forge.pr.read", json!({"repo":REPO,"number":number}));
+    let cached = fx.call(
+        "forge.pr.read",
+        json!({"project_id":"proj","repo":REPO,"number":number}),
+    );
     assert!(cached["pr"]["merged"] != true);
 }
 

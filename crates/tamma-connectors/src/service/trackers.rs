@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::accounts::{Account, Sel};
-use super::{parse, Commit, Connectors, Mutation};
+use super::{parse, AccessKind, Commit, Connectors, Mutation, NonRepoService, RepoGuardProof};
 use crate::cache::{self, Entity};
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
@@ -52,6 +52,8 @@ struct GhUpdateParams {
     item_id: String,
     field_id: String,
     value: FieldValue,
+    #[serde(default)]
+    repo: Option<String>,
     #[serde(default)]
     command_id: Option<String>,
     #[serde(default)]
@@ -157,6 +159,7 @@ fn map_item(
             .to_owned(),
         fields: json!({
             "project_id": project,
+            "repo": content["repository"]["nameWithOwner"],
             "content_id": content["id"],
             "content_type": content["__typename"],
             "url": content["url"],
@@ -221,15 +224,20 @@ impl Connectors {
         project: &str,
     ) -> Result<(String, Vec<ProjectField>, bool)> {
         let url = github_graphql_url(&account.host);
-        let resp = self.with_api(account, Some(&url), |api| {
-            api.graphql(
-                &url,
-                "ProjectFields",
-                ghp::PROJECT_FIELDS,
-                json!({"id": project}),
-                false,
-            )
-        });
+        let resp = self.with_api(
+            account,
+            Some(&url),
+            RepoGuardProof::for_non_repo_service(NonRepoService::GithubProjectsBoardMetadata),
+            |api| {
+                api.graphql(
+                    &url,
+                    "ProjectFields",
+                    ghp::PROJECT_FIELDS,
+                    json!({"id": project}),
+                    false,
+                )
+            },
+        );
         match resp {
             Ok(r) => {
                 if r.data.is_null() && !r.errors.is_empty() {
@@ -303,7 +311,12 @@ impl Connectors {
         )
     }
 
-    pub(super) fn sync_github_project(&self, account: &Account, project: &str) -> Result<Value> {
+    pub(super) fn sync_github_project(
+        &self,
+        account: &Account,
+        project: &str,
+        sel: &Sel,
+    ) -> Result<Value> {
         let (_, fields, stale) = self.discover_project(account, project)?;
         if stale {
             return Err(ConnectorError::coded(
@@ -316,17 +329,22 @@ impl Connectors {
         let resource = format!("github_project:{project}");
         let acct = account.account_id.clone();
         let mut after: Option<String> = None;
-        let (mut seen, mut changed, mut pages) = (0usize, 0usize, 0usize);
+        let (mut seen, mut changed, mut filtered, mut pages) = (0usize, 0usize, 0usize, 0usize);
         loop {
-            let resp = self.with_api(account, Some(&url), |api| {
-                api.graphql(
-                    &url,
-                    "ProjectItems",
-                    ghp::PROJECT_ITEMS,
-                    json!({"id": project, "first": ITEMS_PAGE, "after": after}),
-                    false,
-                )
-            })?;
+            let resp = self.with_api(
+                account,
+                Some(&url),
+                RepoGuardProof::for_non_repo_service(NonRepoService::GithubProjectsBoardMetadata),
+                |api| {
+                    api.graphql(
+                        &url,
+                        "ProjectItems",
+                        ghp::PROJECT_ITEMS,
+                        json!({"id": project, "first": ITEMS_PAGE, "after": after}),
+                        false,
+                    )
+                },
+            )?;
             let conn_v = &resp.data["node"]["items"];
             if conn_v.is_null() {
                 return Err(ConnectorError::coded(
@@ -336,12 +354,32 @@ impl Connectors {
                 ));
             }
             let now = tamma_core::now_rfc3339();
-            let items: Vec<Entity> = conn_v["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|i| map_item(&acct, project, i, &fields, &now))
-                .collect();
+            let mut items = Vec::new();
+            for node in conn_v["nodes"].as_array().into_iter().flatten() {
+                let Some(e) = map_item(&acct, project, node, &fields, &now) else {
+                    continue;
+                };
+                let allowed = e.fields["repo"]
+                    .as_str()
+                    .filter(|r| !r.is_empty())
+                    .is_some_and(|item_repo| {
+                        self.guard_repo_access(
+                            account,
+                            sel.project_id.as_deref(),
+                            sel.run_id.as_deref(),
+                            item_repo,
+                            None,
+                            "tracker.github_projects.read",
+                            AccessKind::Read,
+                        )
+                        .is_ok()
+                    });
+                if allowed {
+                    items.push(e);
+                } else {
+                    filtered += 1;
+                }
+            }
             let has_next = conn_v["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
             let end = conn_v["pageInfo"]["endCursor"].as_str().map(str::to_owned);
             seen += items.len();
@@ -384,7 +422,13 @@ impl Connectors {
             .tag("accountId", &acct)
             .emit(tx)
         })?;
-        Ok(json!({"resource": resource, "items": seen, "changed": changed, "pages": pages}))
+        Ok(json!({
+            "resource": resource,
+            "items": seen,
+            "changed": changed,
+            "filtered_foreign_items": filtered,
+            "pages": pages,
+        }))
     }
 
     pub(super) fn gh_project_update(&self, raw: Value, principal: &str) -> Result<Value> {
@@ -399,6 +443,85 @@ impl Connectors {
         }
         let account = self.resolve(&p.sel, "github_projects")?;
         account.require_writable("projects_v2")?;
+        // Check the target item's repository BEFORE any write mutation leaves the machine.
+        // If the caller explicitly named a foreign repo, fail closed immediately with zero
+        // network calls. Otherwise ALWAYS resolve the item's actual repository from cache or
+        // GitHub (`ITEM_REPO`) so a caller cannot spoof `repo` to write to a foreign item.
+        let url = github_graphql_url(&account.host);
+        if let Some(claimed) = p.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self.guard_repo_access(
+                &account,
+                p.sel.project_id.as_deref(),
+                p.sel.run_id.as_deref(),
+                claimed,
+                None,
+                "tracker.github_projects.update",
+                AccessKind::Write,
+            )?;
+        }
+        let item_repo = if let Some(cached) =
+            self.read(|c| cache::get(c, &account.account_id, "gh_project_item", &p.item_id))?
+        {
+            cached.fields["repo"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ConnectorError::coded(
+                        tamma_core::ErrorCode::InvalidRequest,
+                        codes::REPO_CONSENT_REQUIRED,
+                        "project item has no repository; confirm before modifying",
+                    )
+                })?
+        } else {
+            let resp = self.with_api(
+                &account,
+                Some(&url),
+                RepoGuardProof::for_non_repo_service(NonRepoService::GithubProjectsBoardMetadata),
+                |api| {
+                    api.graphql(
+                        &url,
+                        "ProjectItemRepo",
+                        ghp::ITEM_REPO,
+                        json!({"id": p.item_id}),
+                        false,
+                    )
+                },
+            )?;
+            resp.data["node"]["content"]["repository"]["nameWithOwner"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ConnectorError::coded(
+                        tamma_core::ErrorCode::InvalidRequest,
+                        codes::REPO_CONSENT_REQUIRED,
+                        "project item repository could not be confirmed; confirm before modifying",
+                    )
+                })?
+        };
+        if let Some(claimed) = p.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !claimed.eq_ignore_ascii_case(&item_repo) {
+                return Err(ConnectorError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    codes::REPO_CONSENT_REQUIRED,
+                    format!(
+                        "project item belongs to `{item_repo}`, not `{claimed}`; confirm before modifying"
+                    ),
+                ));
+            }
+        }
+        let write_proof = self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &item_repo,
+            None,
+            "tracker.github_projects.update",
+            AccessKind::Write,
+        )?;
         // Validate against metadata discovered now, never against a stale schema.
         let (_, fields, stale) = self.discover_project(&account, &p.gh_project_id)?;
         if stale {
@@ -417,9 +540,9 @@ impl Connectors {
                     .with_detail(json!({"fields": fields.iter().map(|f| json!({"id": f.id, "name": f.name})).collect::<Vec<_>>()}))
             })?;
         let value = ghp::validate_value(&field, &p.value)?;
-        let url = github_graphql_url(&account.host);
         let acct = account.account_id.clone();
         let (project, item) = (p.gh_project_id.clone(), p.item_id.clone());
+        let mut write_proof = Some(write_proof);
         self.mutate(
             Mutation {
                 scope: "tracker.github_projects.update",
@@ -439,7 +562,8 @@ impl Connectors {
                     None => ("ClearProjectV2ItemFieldValue", ghp::CLEAR_FIELD, "clearProjectV2ItemFieldValue",
                              json!({"projectId": project, "itemId": item, "fieldId": field.id})),
                 };
-                let resp = self.with_api(&account, Some(&url), |api| api.graphql(&url, op, query, json!({"input": input}), true))?;
+                let proof = write_proof.take().ok_or_else(|| ConnectorError::internal("missing repo guard proof"))?;
+                let resp = self.with_api(&account, Some(&url), proof, |api| api.graphql(&url, op, query, json!({"input": input}), true))?;
                 let updated = &resp.data[root]["projectV2Item"];
                 if updated["id"].as_str().is_none() {
                     return Err(ConnectorError::coded(
@@ -510,9 +634,12 @@ impl Connectors {
                 }
             }
         }
-        let fields = self.with_api(account, None, |api| {
-            api.json("GET", "/rest/api/3/field", None)
-        })?;
+        let fields = self.with_api(
+            account,
+            None,
+            RepoGuardProof::for_non_repo_service(NonRepoService::Jira),
+            |api| api.json("GET", "/rest/api/3/field", None),
+        )?;
         let ctx = jira::discover_fields(&fields);
         let now = tamma_core::now_rfc3339();
         let entity = metadata_entity(
@@ -544,16 +671,21 @@ impl Connectors {
         validate_project_key(&p.project_key)?;
         let account = self.resolve(&p.sel, "jira")?;
         let ctx = self.jira_context(&account, true)?;
-        let boards = self.with_api(&account, None, |api| {
-            api.json(
-                "GET",
-                &format!(
-                    "/rest/agile/1.0/board?projectKeyOrId={}",
-                    encode_segment(&p.project_key)
-                ),
-                None,
-            )
-        })?;
+        let boards = self.with_api(
+            &account,
+            None,
+            RepoGuardProof::for_non_repo_service(NonRepoService::Jira),
+            |api| {
+                api.json(
+                    "GET",
+                    &format!(
+                        "/rest/agile/1.0/board?projectKeyOrId={}",
+                        encode_segment(&p.project_key)
+                    ),
+                    None,
+                )
+            },
+        )?;
         let boards: Vec<Value> = boards["values"]
             .as_array()
             .into_iter()
@@ -582,13 +714,18 @@ impl Connectors {
         let sprints = if board["type"] == "kanban" {
             Vec::new()
         } else {
-            let v = self.with_api(&account, None, |api| {
-                api.json(
-                    "GET",
-                    &format!("/rest/agile/1.0/board/{board_id}/sprint?state=active,future"),
-                    None,
-                )
-            })?;
+            let v = self.with_api(
+                &account,
+                None,
+                RepoGuardProof::for_non_repo_service(NonRepoService::Jira),
+                |api| {
+                    api.json(
+                        "GET",
+                        &format!("/rest/agile/1.0/board/{board_id}/sprint?state=active,future"),
+                        None,
+                    )
+                },
+            )?;
             v["values"]
                 .as_array()
                 .into_iter()
@@ -623,16 +760,21 @@ impl Connectors {
     }
 
     fn discover_transitions(&self, account: &Account, key: &str) -> Result<Vec<jira::Transition>> {
-        let v = self.with_api(account, None, |api| {
-            api.json(
-                "GET",
-                &format!(
-                    "/rest/api/3/issue/{}/transitions?expand=transitions.fields",
-                    encode_segment(key)
-                ),
-                None,
-            )
-        })?;
+        let v = self.with_api(
+            account,
+            None,
+            RepoGuardProof::for_non_repo_service(NonRepoService::Jira),
+            |api| {
+                api.json(
+                    "GET",
+                    &format!(
+                        "/rest/api/3/issue/{}/transitions?expand=transitions.fields",
+                        encode_segment(key)
+                    ),
+                    None,
+                )
+            },
+        )?;
         Ok(jira::parse_transitions(&v))
     }
 
@@ -648,17 +790,22 @@ impl Connectors {
         let mut fields: Vec<String> = JIRA_BASE_FIELDS.iter().map(|s| (*s).to_owned()).collect();
         fields.extend(ctx.story_points_field.clone());
         fields.extend(ctx.sprint_field.clone());
-        self.with_api(account, None, |api| {
-            api.json(
-                "GET",
-                &format!(
-                    "/rest/api/3/issue/{}?fields={}",
-                    encode_segment(key),
-                    fields.join(",")
-                ),
-                None,
-            )
-        })
+        self.with_api(
+            account,
+            None,
+            RepoGuardProof::for_non_repo_service(NonRepoService::Jira),
+            |api| {
+                api.json(
+                    "GET",
+                    &format!(
+                        "/rest/api/3/issue/{}?fields={}",
+                        encode_segment(key),
+                        fields.join(",")
+                    ),
+                    None,
+                )
+            },
+        )
     }
 
     pub(super) fn jira_transition(&self, raw: Value, principal: &str) -> Result<Value> {
@@ -734,9 +881,19 @@ impl Connectors {
                 if fields.as_object().is_some_and(|o| !o.is_empty()) {
                     body["fields"] = fields.clone();
                 }
-                self.with_api(&account, None, |api| post_effect(api, &format!("/rest/api/3/issue/{}/transitions", encode_segment(&key)), &body))?;
+                self.with_api(
+                    &account,
+                    None,
+                    RepoGuardProof::for_non_repo_service(NonRepoService::Jira),
+                    |api| post_effect(api, &format!("/rest/api/3/issue/{}/transitions", encode_segment(&key)), &body),
+                )?;
                 if let Some(sprint) = p.sprint_id {
-                    self.with_api(&account, None, |api| post_effect(api, &format!("/rest/agile/1.0/sprint/{sprint}/issue"), &json!({"issues": [key]})))?;
+                    self.with_api(
+                        &account,
+                        None,
+                        RepoGuardProof::for_non_repo_service(NonRepoService::Jira),
+                        |api| post_effect(api, &format!("/rest/agile/1.0/sprint/{sprint}/issue"), &json!({"issues": [key]})),
+                    )?;
                 }
                 let fresh = self.fetch_jira_issue(&account, &key, &ctx)?;
                 let now = tamma_core::now_rfc3339();
@@ -775,9 +932,12 @@ impl Connectors {
         loop {
             let body = json!({"jql": format!("project = \"{key}\" ORDER BY updated ASC"), "fields": fields,
                               "maxResults": JIRA_PAGE, "nextPageToken": token});
-            let v = self.with_api(account, None, |api| {
-                post_read(api, "/rest/api/3/search/jql", &body)
-            })?;
+            let v = self.with_api(
+                account,
+                None,
+                RepoGuardProof::for_non_repo_service(NonRepoService::Jira),
+                |api| post_read(api, "/rest/api/3/search/jql", &body),
+            )?;
             let now = tamma_core::now_rfc3339();
             let issues: Vec<Entity> = v["issues"]
                 .as_array()

@@ -20,6 +20,12 @@ async fn confirming_an_issue_change_updates_the_item_the_orchestrator_reads() {
         }),
     )
     .await;
+    call(
+        &mut c,
+        "connector.project_repo.confirm",
+        json!({"project_id": project, "host": "github.com", "repo": "acme/app"}),
+    )
+    .await;
     fx.fake.gh_add_issue(
         "acme/app",
         7,

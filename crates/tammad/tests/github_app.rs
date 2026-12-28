@@ -113,10 +113,16 @@ async fn connect_bind_route_and_unbind_through_the_background_service() {
         json!({"account_id": "gh", "kind": "github", "credential": {"secret": gh_token}, "scopes": ["repo"]}),
     )
     .await;
+    call(
+        &mut c,
+        "connector.project_repo.confirm",
+        json!({"project_id": "default", "host": "github.com", "repo": "acme/app"}),
+    )
+    .await;
     let repo_id = call(
         &mut c,
         "tracker.github.repo_id",
-        json!({"repo": "acme/app"}),
+        json!({"project_id": "default", "repo": "acme/app"}),
     )
     .await["repo_id"]
         .as_u64()

@@ -574,6 +574,12 @@ pub(crate) mod tests {
                    "scopes": ["repo"], "bindings": [{"project_id": project, "purpose": "forge"}]}),
         )
         .unwrap();
+        svc.call(
+            "connector.project_repo.confirm",
+            "test",
+            json!({"project_id": project, "host": "github.com", "repo": "acme/app"}),
+        )
+        .unwrap();
         let cell = Arc::new(OnceLock::new());
         let _ = cell.set(Arc::downgrade(&svc));
         Fx {
@@ -686,13 +692,16 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(same.title, "Broken login");
 
-        // Reading another repository is fine (the account decides what it can see);
-        // changing it is not.
-        let other = f
+        // Reading another unconfirmed repository is refused by the connector repo guard,
+        // and changing it is refused as well.
+        let other_err = f
             .issues
             .read(&f.ctx, &IssueRef::parse("other/secret#1").unwrap())
-            .unwrap();
-        assert_eq!(other.reference, "other/secret#1");
+            .unwrap_err();
+        assert_eq!(
+            other_err.reason.as_deref(),
+            Some("CONNECTOR.REPO.CONSENT_REQUIRED")
+        );
         let e = f
             .issues
             .update(
@@ -711,7 +720,7 @@ pub(crate) mod tests {
             .comments
             .is_empty());
 
-        // A second repository the project tracks may be changed too.
+        // A second repository the project tracks may be changed once confirmed.
         let api = f._dir.path().join("api");
         std::fs::create_dir(&api).unwrap();
         let git = f.issues.workspace.as_ref().unwrap().git();
@@ -729,6 +738,27 @@ pub(crate) mod tests {
             tracked_repos: vec![f.ctx.repo_path.clone().unwrap(), api],
             ..f.ctx.clone()
         };
+        let unconfirmed = f
+            .issues
+            .update(
+                &two,
+                &IssueRef::parse("acme/api#3").unwrap(),
+                &comment("on it"),
+                "cmd-2-unconfirmed",
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(
+            unconfirmed.reason.as_deref(),
+            Some("CONNECTOR.REPO.CONSENT_REQUIRED")
+        );
+        f.svc
+            .call(
+                "connector.project_repo.confirm",
+                "test",
+                json!({"project_id": "p1", "host": "github.com", "repo": "acme/api"}),
+            )
+            .unwrap();
         f.issues
             .update(
                 &two,

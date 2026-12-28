@@ -111,6 +111,7 @@ fn failed_document_mutations_preserve_the_last_published_revision() {
 fn a_project_field_mutation_without_an_item_id_reports_the_remote_refusal() {
     let mut fx = Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     let project = "PVT_demo";
     fx.fake.gh_add_project(project, "Roadmap");
     fx.fake
@@ -127,6 +128,7 @@ fn a_project_field_mutation_without_an_item_id_reports_the_remote_refusal() {
         .unwrap();
     replace_reply(&mut fx, "UpdateProjectV2ItemFieldValue", json!({"data":{}}));
     let update = json!({
+        "project_id":"proj",
         "gh_project_id":project,
         "item_id":"PVTI_1",
         "field_id":field["id"],
@@ -143,11 +145,12 @@ fn a_project_field_mutation_without_an_item_id_reports_the_remote_refusal() {
 fn tracker_reads_identify_missing_records_and_keep_usable_string_labels() {
     let mut fx = Fx::new();
     fx.bind_github("gh", common::GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     fx.fake.gh_add_issue("acme/app", 7, "A", "body", &[]);
     replace_reply(&mut fx, "/repos/acme/app", json!({}));
     let failure = fx.err(
         "tracker.github.repo_id",
-        json!({"repo":"acme/app","account_id":"gh"}),
+        json!({"project_id":"proj","repo":"acme/app","account_id":"gh"}),
     );
     assert!(failure.message == "GitHub did not return a repository id");
     replace_reply(
@@ -157,7 +160,7 @@ fn tracker_reads_identify_missing_records_and_keep_usable_string_labels() {
     );
     let issue = fx.call(
         "tracker.issue.read",
-        json!({"repo":"acme/app","number":7,"account_id":"gh"}),
+        json!({"project_id":"proj","repo":"acme/app","number":7,"account_id":"gh"}),
     );
     assert_eq!(issue["issue"]["labels"], json!(["old", "new"]));
     fx.bind_linear();

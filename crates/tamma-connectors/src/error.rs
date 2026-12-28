@@ -61,6 +61,14 @@ pub mod codes {
     pub const TRANSITION_UNAVAILABLE: &str = "TRACKER.TRANSITION_UNAVAILABLE";
     pub const JUICE_SIGN_IN: &str = "CONNECTOR.JUICE.SIGN_IN";
     pub const TRACKER_HIERARCHY: &str = "TRACKER.HIERARCHY_INVALID";
+    /// A repository request targeting a repo not confirmed for the project (consent needed).
+    pub const REPO_CONSENT_REQUIRED: &str = "CONNECTOR.REPO.CONSENT_REQUIRED";
+    /// A repository request previously refused for this run.
+    pub const REPO_DENIED: &str = "CONNECTOR.REPO.DENIED";
+    /// A repository request returned an HTTP redirect (possible rename or transfer).
+    pub const REPO_REDIRECT: &str = "CONNECTOR.REPO.REDIRECT";
+    /// A repository's stable remote id did not match the confirmed repository id.
+    pub const REPO_ID_MISMATCH: &str = "CONNECTOR.REPO.ID_MISMATCH";
 }
 
 impl From<tamma_secrets::SecretError> for ConnectorError {

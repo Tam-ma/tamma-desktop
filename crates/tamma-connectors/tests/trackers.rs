@@ -289,6 +289,7 @@ fn typed_documents_publish_only_when_accepted() {
 fn github_projects_fields_are_discovered_and_updates_typed() {
     let fx = Fx::new();
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     fx.fake.gh_add_project("PVT_demo", "Roadmap");
     fx.fake
         .gh_add_project_item("PVT_demo", "PVTI_1", "acme/app", 7, "Ship connectors");
@@ -302,7 +303,7 @@ fn github_projects_fields_are_discovered_and_updates_typed() {
         .any(|x| x["name"] == "Assignees" && x["writable"] == false));
     let sync = fx.call(
         "connector.sync.run",
-        json!({"resource": "github_project:PVT_demo"}),
+        json!({"project_id": "proj", "resource": "github_project:PVT_demo"}),
     );
     assert_eq!(sync["items"], 1);
     let task = fx.of_type("TASK.ISSUE.SYNCED").pop().unwrap();
@@ -310,11 +311,11 @@ fn github_projects_fields_are_discovered_and_updates_typed() {
     assert_eq!(task["status"], "todo");
     assert_eq!(task["taskId"], "github:PVTI_1");
 
-    let e = fx.err("tracker.github_projects.update", json!({"gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_ESTIMATE", "value": {"text": "five"}}));
+    let e = fx.err("tracker.github_projects.update", json!({"project_id": "proj", "gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_ESTIMATE", "value": {"text": "five"}}));
     assert_eq!(e.stable_code(), Some("TRACKER.FIELD_INVALID"));
-    let e = fx.err("tracker.github_projects.update", json!({"gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_STATUS", "value": {"single_select_option_id": "opt_nope"}}));
+    let e = fx.err("tracker.github_projects.update", json!({"project_id": "proj", "gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_STATUS", "value": {"single_select_option_id": "opt_nope"}}));
     assert_eq!(e.stable_code(), Some("TRACKER.FIELD_INVALID"));
-    let e = fx.err("tracker.github_projects.update", json!({"gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_ASSIGNEES", "value": {"text": "x"}}));
+    let e = fx.err("tracker.github_projects.update", json!({"project_id": "proj", "gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_ASSIGNEES", "value": {"text": "x"}}));
     assert_eq!(e.stable_code(), Some("CONNECTOR.UNSUPPORTED"));
     assert_eq!(
         fx.fake.count("UpdateProjectV2ItemFieldValue")
@@ -328,8 +329,8 @@ fn github_projects_fields_are_discovered_and_updates_typed() {
         0
     );
 
-    fx.call("tracker.github_projects.update", json!({"gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_ESTIMATE", "value": {"number": 5.0}}));
-    let out = fx.call("tracker.github_projects.update", json!({"gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_STATUS", "value": {"single_select_option_id": "opt_done"}, "command_id": "ghp-1"}));
+    fx.call("tracker.github_projects.update", json!({"project_id": "proj", "gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_ESTIMATE", "value": {"number": 5.0}}));
+    let out = fx.call("tracker.github_projects.update", json!({"project_id": "proj", "gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_STATUS", "value": {"single_select_option_id": "opt_done"}, "command_id": "ghp-1"}));
     assert_eq!(out["value"]["name"], "Done");
     let values = fx.fake.gh_item_values("PVT_demo", "PVTI_1").to_string();
     assert!(
@@ -338,7 +339,7 @@ fn github_projects_fields_are_discovered_and_updates_typed() {
     );
     let task = fx.of_type("TASK.ISSUE.SYNCED").pop().unwrap();
     assert_eq!(task["status"], "done");
-    fx.call("tracker.github_projects.update", json!({"gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_ESTIMATE", "value": {"clear": true}}));
+    fx.call("tracker.github_projects.update", json!({"project_id": "proj", "gh_project_id": "PVT_demo", "item_id": "PVTI_1", "field_id": "PVT_demo_F_ESTIMATE", "value": {"clear": true}}));
     assert!(!fx
         .fake
         .gh_item_values("PVT_demo", "PVTI_1")

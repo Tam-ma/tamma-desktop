@@ -41,6 +41,7 @@ fn linear_requires_cached_references_and_writes_the_selected_labels() {
 fn github_project_metadata_survives_offline_and_governs_iteration_updates() {
     let fx = Fx::new();
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     let project = "PVT_demo";
     fx.fake.gh_add_project(project, "Roadmap");
     fx.fake
@@ -65,7 +66,7 @@ fn github_project_metadata_survives_offline_and_governs_iteration_updates() {
         .iter()
         .find(|f| f["data_type"] == "ITERATION")
         .unwrap();
-    let mut input = json!({"gh_project_id":project,"item_id":"PVTI_1","field_id":"missing","value":{"iteration_id":"iter_1"}});
+    let mut input = json!({"project_id":"proj","gh_project_id":project,"item_id":"PVTI_1","field_id":"missing","value":{"iteration_id":"iter_1"}});
     let refusal = fx.err("tracker.github_projects.update", input.clone());
     assert!(refusal.data.unwrap()["fields"]
         .as_array()
@@ -162,6 +163,7 @@ fn incompatible_cached_field_schema_is_reported_before_sending_a_write() {
 fn a_missing_vault_reference_or_changed_account_state_does_not_delete_other_generations() {
     let fx = Fx::new();
     fx.bind_github("gh", GH_TOKEN_A);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     let db =
         rusqlite::Connection::open(fx.dir.path().join("connectors/connectors.sqlite")).unwrap();
     db.execute(
@@ -172,7 +174,7 @@ fn a_missing_vault_reference_or_changed_account_state_does_not_delete_other_gene
     let before = fx.fake.requests().len();
     let err = fx.err(
         "forge.pr.read",
-        json!({"account_id":"gh","repo":"acme/app","number":1}),
+        json!({"account_id":"gh","project_id":"proj","repo":"acme/app","number":1}),
     );
     assert!(err.stable_code() == Some("CONNECTOR.AUTH.EXPIRED"));
     assert_eq!(fx.fake.requests().len(), before);

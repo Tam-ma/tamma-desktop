@@ -143,6 +143,13 @@ impl Fx {
         )
     }
 
+    pub fn confirm_repo(&self, project_id: &str, host: &str, repo: &str) -> Value {
+        self.call(
+            "connector.project_repo.confirm",
+            json!({"project_id": project_id, "host": host, "repo": repo}),
+        )
+    }
+
     pub fn bind_linear(&self) -> Value {
         self.call(
             "connector.account.bind",

@@ -14,7 +14,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -235,6 +235,30 @@ CREATE TABLE IF NOT EXISTS publication_proposals (
 );
 ";
 
+const MIGRATION_3: &str = r"
+CREATE TABLE IF NOT EXISTS project_confirmed_repos (
+    project_id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    repo_id INTEGER,
+    confirmed_by TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_repo_consents (
+    run_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    action TEXT NOT NULL,
+    access_kind TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, host, repo, action)
+);
+CREATE INDEX IF NOT EXISTS run_repo_consents_run ON run_repo_consents(run_id, host, repo);
+";
+
 /// Opens (creating and migrating) the cache.
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
@@ -251,6 +275,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(MIGRATION_1)?;
+    conn.execute_batch(MIGRATION_3)?;
     if !has_column(&conn, "outbox_mutations", "metadata")? {
         conn.execute("ALTER TABLE outbox_mutations ADD COLUMN metadata TEXT", [])?;
     }

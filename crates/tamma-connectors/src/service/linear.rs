@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::accounts::{Account, Sel};
-use super::{parse, Commit, Connectors, Mutation};
+use super::{parse, Commit, Connectors, Mutation, NonRepoService, RepoGuardProof};
 use crate::cache::{self, Entity, IssueFilter};
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
@@ -170,12 +170,12 @@ impl Connectors {
         if let Some(repo) = p.resource.strip_prefix("repo:") {
             crate::ids::validate_repo(repo)?;
             let account = self.resolve(&p.sel, "forge")?;
-            return self.sync_repo(&account, repo);
+            return self.sync_repo(&account, repo, &p.sel);
         }
         if let Some(project) = p.resource.strip_prefix("github_project:") {
             validate_remote_id("project", project)?;
             let account = self.resolve(&p.sel, "github_projects")?;
-            return self.sync_github_project(&account, project);
+            return self.sync_github_project(&account, project, &p.sel);
         }
         if let Some(key) = p.resource.strip_prefix("jira_project:") {
             let account = self.resolve(&p.sel, "jira")?;
@@ -320,9 +320,12 @@ impl Connectors {
                     .clone()
                     .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into()));
             }
-            let resp = self.with_api(account, Some(url), |api| {
-                api.graphql(url, stream.operation, stream.query, vars, false)
-            })?;
+            let resp = self.with_api(
+                account,
+                Some(url),
+                RepoGuardProof::for_non_repo_service(NonRepoService::Linear),
+                |api| api.graphql(url, stream.operation, stream.query, vars, false),
+            )?;
             let conn_v = &resp.data[stream.root];
             if conn_v.is_null() {
                 let msg = resp
@@ -816,7 +819,11 @@ impl Connectors {
             },
             || {
                 self.budgets.note_complexity(&budget_key, model::ISSUE_UPDATE_COST);
-                let resp = self.with_api(&account, Some(&url), |api| {
+                let resp = self.with_api(
+                    &account,
+                    Some(&url),
+                    RepoGuardProof::for_non_repo_service(NonRepoService::Linear),
+                    |api| {
                     api.graphql(&url, "IssueUpdate", model::ISSUE_UPDATE, json!({"id": issue_id, "input": Value::Object(input)}), true)
                 })?;
                 let node = &resp.data["issueUpdate"]["issue"];

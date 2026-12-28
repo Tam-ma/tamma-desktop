@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::accounts::{Account, Sel};
-use super::{parse, Commit, Connectors, Mutation};
+use super::{parse, AccessKind, Commit, Connectors, Mutation};
 use crate::cache;
 use crate::error::{ConnectorError, Result};
 use crate::events::ev;
@@ -304,7 +304,16 @@ impl Connectors {
             Target::Github { repo, number } => {
                 let account = self.resolve(&p.sel, "forge")?;
                 require_github(&account)?;
-                let (issue, comments, linked) = self.with_api(&account, None, |api| {
+                let proof = self.guard_repo_access(
+                    &account,
+                    p.sel.project_id.as_deref(),
+                    p.sel.run_id.as_deref(),
+                    &repo,
+                    None,
+                    "tracker.issue.read",
+                    AccessKind::Read,
+                )?;
+                let (issue, comments, linked) = self.with_api(&account, None, proof, |api| {
                     let issue = gh_issue(api, &repo, number)?;
                     let comments = api.json(
                         "GET",
@@ -447,7 +456,16 @@ impl Connectors {
                 metadata: None,
             },
             || {
-                let (after, comment_id) = self.with_api(&account, None, |api| {
+                let proof = self.guard_repo_access(
+                    &account,
+                    p.sel.project_id.as_deref(),
+                    p.sel.run_id.as_deref(),
+                    &repo,
+                    None,
+                    "tracker.issue.update",
+                    AccessKind::Write,
+                )?;
+                let (after, comment_id) = self.with_api(&account, None, proof, |api| {
                     let mut after = None;
                     if state.is_some() || !add.is_empty() || !remove.is_empty() {
                         let current = gh_issue(api, &repo, number)?;
@@ -559,7 +577,16 @@ impl Connectors {
                 if !labels.is_empty() {
                     request["labels"] = json!(labels);
                 }
-                let created = self.with_api(&account, None, |api| {
+                let proof = self.guard_repo_access(
+                    &account,
+                    p.sel.project_id.as_deref(),
+                    p.sel.run_id.as_deref(),
+                    &repo,
+                    None,
+                    "tracker.issue.create",
+                    AccessKind::Write,
+                )?;
+                let created = self.with_api(&account, None, proof, |api| {
                     api.json("POST", &format!("/repos/{repo}/issues"), Some(&request))
                 })?;
                 let number = created["number"].as_u64().unwrap_or(0);
@@ -601,12 +628,22 @@ impl Connectors {
         let owner = p.repo.split('/').next().unwrap_or_default().to_owned();
         let account = self.github_account_for(&p.sel, &host, &owner)?;
         let repo = p.repo;
-        let v = self.with_api(&account, None, |api| {
+        let proof = self.guard_repo_access(
+            &account,
+            p.sel.project_id.as_deref(),
+            p.sel.run_id.as_deref(),
+            &repo,
+            None,
+            "tracker.github.repo_id",
+            AccessKind::Read,
+        )?;
+        let v = self.with_api(&account, None, proof, |api| {
             api.json("GET", &format!("/repos/{repo}"), None)
         })?;
         let id = v["id"]
             .as_u64()
             .ok_or_else(|| ConnectorError::invalid("GitHub did not return a repository id"))?;
+        self.verify_response_repo_id(p.sel.project_id.as_deref(), &account.host, &repo, id)?;
         Ok(json!({"repo_id": id}))
     }
 
@@ -701,7 +738,16 @@ impl Connectors {
         );
         for page in 1..=MAX_MARKED_PAGES {
             let path = format!("{base}&page={page}");
-            let v = self.with_api(&account, None, |api| api.json("GET", &path, None))?;
+            let proof = self.guard_repo_access(
+                &account,
+                p.sel.project_id.as_deref(),
+                p.sel.run_id.as_deref(),
+                &repo,
+                None,
+                "tracker.issue.find_marked",
+                AccessKind::Read,
+            )?;
+            let v = self.with_api(&account, None, proof, |api| api.json("GET", &path, None))?;
             let items = v.as_array().cloned().unwrap_or_default();
             let found = items.iter().find(|i| {
                 !i["pull_request"].is_object()
@@ -746,7 +792,16 @@ impl Connectors {
                     let l: Vec<String> = labels.iter().map(|l| encode_segment(l)).collect();
                     path.push_str(&format!("&labels={}", l.join(",")));
                 }
-                let v = self.with_api(&account, None, |api| api.json("GET", &path, None))?;
+                let proof = self.guard_repo_access(
+                    &account,
+                    p.sel.project_id.as_deref(),
+                    p.sel.run_id.as_deref(),
+                    repo,
+                    None,
+                    "tracker.issue.search",
+                    AccessKind::Read,
+                )?;
+                let v = self.with_api(&account, None, proof, |api| api.json("GET", &path, None))?;
                 let items: Vec<Value> = v
                     .as_array()
                     .into_iter()
@@ -772,7 +827,16 @@ impl Connectors {
                 validate_repo(repo)?;
                 let account = self.resolve(&p.sel, "forge")?;
                 require_github(&account)?;
-                let v = self.with_api(&account, None, |api| {
+                let proof = self.guard_repo_access(
+                    &account,
+                    p.sel.project_id.as_deref(),
+                    p.sel.run_id.as_deref(),
+                    repo,
+                    None,
+                    "tracker.issue.search",
+                    AccessKind::Read,
+                )?;
+                let v = self.with_api(&account, None, proof, |api| {
                     api.json(
                         "GET",
                         &format!("/repos/{repo}/dependabot/alerts?state=open&per_page=100"),

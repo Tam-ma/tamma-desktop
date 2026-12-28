@@ -446,6 +446,16 @@ async fn verify_completion(
     let project_id = project["project_id"].as_str().unwrap();
     if remote {
         call(&mut c,"connector.account.bind",json!({"account_id":"fixture","kind":"github","credential":{"secret":"fixture-token"},"scopes":["repo"],"bindings":[{"project_id":project_id,"purpose":"forge"}]})).await;
+        host(
+            &desktop,
+            json!({
+                "op": "connector_project_repo_confirm",
+                "project_id": project_id,
+                "host": "github.com",
+                "repo": "example/repo"
+            }),
+        )
+        .await;
     }
     if let Some(value) = dial {
         // Below 94 the chat's `workflow.start` would ask first: start at 94, then lower the

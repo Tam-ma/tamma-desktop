@@ -2,7 +2,7 @@
 //! connector transport. Git packs exactly the objects missing from the advertised base.
 use std::{collections::BTreeMap, path::Path};
 
-use super::Connectors;
+use super::{AccessKind, Connectors};
 use crate::{
     error::{ConnectorError, Result},
     http::{Api, Auth},
@@ -117,6 +117,8 @@ impl Connectors {
     pub fn push_workflow_branch(
         &self,
         account: &str,
+        project_id: &str,
+        run_id: Option<&str>,
         slug: &str,
         git: &Git,
         wt: &Path,
@@ -147,6 +149,15 @@ impl Connectors {
                 "push requires an active github.com binding",
             ));
         }
+        let proof = self.guard_repo_access(
+            &account,
+            Some(project_id),
+            run_id,
+            slug,
+            None,
+            "git.push",
+            AccessKind::Write,
+        )?;
         // Never push a secret: the commits being published pass the secret commit guard.
         tamma_git::secret_guard::guard_range(
             git,
@@ -157,6 +168,7 @@ impl Connectors {
         self.with_api(
             &account,
             Some(&format!("https://github.com/{slug}.git")),
+            proof,
             |api| {
                 let api = Api {
                     auth: Auth::Basic {

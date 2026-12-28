@@ -26,6 +26,7 @@ fn has_null(v: &Value) -> bool {
 fn exercise(fx: &mut Fx) {
     fx.bind_github("gh-a", GH_TOKEN_A);
     fx.bind_github("gh-b", GH_TOKEN_B);
+    fx.confirm_repo("proj", "github.com", "acme/app");
     fx.bind_linear();
     fx.bind_jira();
     let repo = stacked_repo(fx.dir.path());
@@ -43,7 +44,7 @@ fn exercise(fx: &mut Fx) {
     }
     fx.call(
         "forge.pr.create",
-        json!({"stack_id": stack_id, "account_id": "gh-a"}),
+        json!({"stack_id": stack_id, "account_id": "gh-a", "project_id": "proj"}),
     );
     let head = rev(&repo, "feat-a");
     let job = fx
@@ -51,29 +52,34 @@ fn exercise(fx: &mut Fx) {
         .gh_add_check("acme/app", &head, "test", Some("failure"), true, "boom\n");
     fx.call(
         "forge.ci.checks",
-        json!({"account_id": "gh-a", "repo": "acme/app", "sha": head, "number": 1}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "sha": head, "number": 1}),
     );
     fx.call(
         "forge.ci.rerun",
-        json!({"account_id": "gh-a", "repo": "acme/app", "job_id": job.to_string()}),
+        json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "job_id": job.to_string()}),
     );
-    fx.call("forge.pr.review", json!({"account_id": "gh-a", "repo": "acme/app", "number": 1, "event": "approve", "body": "ok", "commit_sha": head}));
-    fx.call("forge.pr.respond", json!({"account_id": "gh-a", "repo": "acme/app", "number": 1, "thread_id": "77", "body": "done"}));
+    fx.call("forge.pr.review", json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "number": 1, "event": "approve", "body": "ok", "commit_sha": head}));
+    fx.call("forge.pr.respond", json!({"account_id": "gh-a", "project_id": "proj", "repo": "acme/app", "number": 1, "thread_id": "77", "body": "done"}));
     for c in fx.fake.gh_checks("acme/app", &head) {
         if c.conclusion.is_none() {
             fx.fake.gh_complete_check(c.id, "success");
         }
     }
     fx.faults.arm("stack.merge.after_dispatch", 1);
-    let _ = fx
-        .svc
-        .call("stack.merge", "local:test", json!({"stack_id": stack_id}));
+    let _ = fx.svc.call(
+        "stack.merge",
+        "local:test",
+        json!({"stack_id": stack_id, "project_id": "proj"}),
+    );
     fx.restart();
-    let merged = fx.call("stack.merge", json!({"stack_id": stack_id}));
+    let merged = fx.call(
+        "stack.merge",
+        json!({"stack_id": stack_id, "project_id": "proj"}),
+    );
     assert_eq!(merged["status"], "merged", "stack merge did not finish");
     fx.call(
         "forge.pr.list",
-        json!({"account_id": "gh-b", "repo": "acme/app"}),
+        json!({"account_id": "gh-b", "project_id": "proj", "repo": "acme/app"}),
     );
 
     // Linear sync, update and publication with a conflict.
@@ -108,9 +114,9 @@ fn exercise(fx: &mut Fx) {
         .gh_add_project_item("PVT_x", "PVTI_x", "acme/app", 1, "Item");
     fx.call(
         "connector.sync.run",
-        json!({"account_id": "gh-a", "resource": "github_project:PVT_x"}),
+        json!({"account_id": "gh-a", "project_id": "proj", "resource": "github_project:PVT_x"}),
     );
-    fx.call("tracker.github_projects.update", json!({"account_id": "gh-a", "gh_project_id": "PVT_x", "item_id": "PVTI_x", "field_id": "PVT_x_F_STATUS", "value": {"single_select_option_id": "opt_progress"}}));
+    fx.call("tracker.github_projects.update", json!({"account_id": "gh-a", "project_id": "proj", "gh_project_id": "PVT_x", "item_id": "PVTI_x", "field_id": "PVT_x_F_STATUS", "value": {"single_select_option_id": "opt_progress"}}));
     fx.fake.jira_seed_demo("TAM");
     fx.call("tracker.jira.sprints", json!({"project_key": "TAM"}));
     fx.call(
@@ -127,7 +133,7 @@ fn exercise(fx: &mut Fx) {
     let _ = fx.svc.call(
         "forge.pr.list",
         "local:test",
-        json!({"account_id": "gh-b", "repo": "acme/app"}),
+        json!({"account_id": "gh-b", "project_id": "proj", "repo": "acme/app"}),
     );
     fx.call("connector.account.remove", json!({"account_id": "gh-b"}));
 }

@@ -912,6 +912,25 @@ pub(super) fn handle_graphql(gh: &mut GitHub, body: &Value, now: &str) -> HttpRe
                 ),
             }
         }
+        "ProjectItemRepo" => {
+            let id = vars["id"].as_str().unwrap_or_default();
+            let found = gh
+                .projects
+                .values()
+                .flat_map(|p| p.items.iter())
+                .find(|i| i["id"].as_str() == Some(id))
+                .cloned();
+            match found {
+                Some(item) => json_resp(
+                    200,
+                    &json!({"data": {"node": {"id": id, "content": item["content"]}}}),
+                ),
+                None => json_resp(
+                    200,
+                    &json!({"data": {"node": null}, "errors": [{"message": "Could not resolve to a node"}]}),
+                ),
+            }
+        }
         "ProjectItems" => {
             let id = vars["id"].as_str().unwrap_or_default();
             let Some(p) = gh.projects.get(id) else {

@@ -151,6 +151,7 @@ impl Forge for WorkflowForge {
             }
         };
         params["account_id"] = json!(account);
+        params["project_id"] = json!(req.project_id);
         params["repo"] = json!(slug);
         params["number"] = json!(number);
         params["command_id"] = json!(req.effect_key);
@@ -454,6 +455,8 @@ impl Forge for WorkflowForge {
                     "workflow",
                     json!({
                         "account_id": account,
+                        "project_id": req.project_id,
+                        "run_id": req.workflow_id,
                         "repo": slug,
                         "number": pr_number,
                         "expected_head_sha": head,
@@ -469,6 +472,8 @@ impl Forge for WorkflowForge {
                     "workflow",
                     json!({
                         "account_id": account,
+                        "project_id": req.project_id,
+                        "run_id": req.workflow_id,
                         "repo": slug,
                         "number": pr_number,
                         "refresh": true,
@@ -505,8 +510,18 @@ impl Forge for WorkflowForge {
         };
         match req.action_key.as_str() {
             "effect:git.push" => {
-                svc.push_workflow_branch(&account, &slug, &guarded, &wt, branch, head, base)
-                    .map_err(connector_error)?;
+                svc.push_workflow_branch(
+                    &account,
+                    &req.project_id,
+                    Some(&req.workflow_id),
+                    &slug,
+                    &guarded,
+                    &wt,
+                    branch,
+                    head,
+                    base,
+                )
+                .map_err(connector_error)?;
                 // The connector checks the advertised range, which can differ from the
                 // local base range. A blocked push leaves the run branch at its old tip.
                 advance_branch()?;
@@ -521,6 +536,8 @@ impl Forge for WorkflowForge {
                         "workflow",
                         json!({
                             "account_id": account,
+                            "project_id": req.project_id,
+                            "run_id": req.workflow_id,
                             "repo": slug,
                             "head": branch.trim_start_matches("refs/heads/"),
                             "base": base,
@@ -726,6 +743,16 @@ mod tests {
             }),
         )
         .unwrap();
+        svc.call(
+            "connector.project_repo.confirm",
+            "test",
+            json!({
+                "project_id": "proj-1",
+                "host": "github.com",
+                "repo": "acme/app",
+            }),
+        )
+        .unwrap();
 
         let cell = Arc::new(OnceLock::new());
         let _ = cell.set(Arc::downgrade(&svc));
@@ -766,7 +793,7 @@ mod tests {
             .call(
                 "forge.pr.create",
                 "test",
-                json!({"account_id": "gh-1", "repo": "acme/app", "head": short, "base": "main",
+                json!({"account_id": "gh-1", "project_id": "proj-1", "repo": "acme/app", "head": short, "base": "main",
                        "title": "Fix", "command_id": "create-own", "confirmed": true}),
             )
             .unwrap();
