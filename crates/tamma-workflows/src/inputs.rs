@@ -1073,50 +1073,80 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
             omitted_files: Vec::new(),
         };
     }
+    // Reserve room for header, bounded inventory, and footer so `shown.len() <= max_bytes`
+    // holds strictly even with many long file paths.
+    const MAX_INVENTORY_LINES: usize = 128;
+    const FOOTER: &str = "\n…[cut]";
+    let max_inventory_bytes = (max_bytes / 4).min(4096);
     let mut cut = max_bytes.min(total_bytes);
+    // Estimate header + inventory budget first, then tighten `cut` to fit `max_bytes`.
+    let build_header = |cut_pos: usize| -> (String, Vec<String>, Vec<String>) {
+        let mut cut_files = Vec::new();
+        let mut omitted_files = Vec::new();
+        let mut inventory = String::new();
+        let mut inventory_lines = 0usize;
+        let mut extra_inventory = 0usize;
+        for (idx, (start, path)) in sections.iter().enumerate() {
+            let end = sections
+                .get(idx + 1)
+                .map_or(total_bytes, |(next_start, _)| *next_start);
+            let status = if end <= cut_pos {
+                "shown"
+            } else if *start < cut_pos {
+                cut_files.push(path.clone());
+                "cut"
+            } else {
+                omitted_files.push(path.clone());
+                "omitted"
+            };
+            let line = format!("- {path} ({status})\n");
+            if inventory_lines < MAX_INVENTORY_LINES
+                && inventory.len().saturating_add(line.len()) <= max_inventory_bytes
+            {
+                inventory.push_str(&line);
+                inventory_lines += 1;
+            } else {
+                extra_inventory += 1;
+            }
+        }
+        if extra_inventory > 0 {
+            inventory.push_str(&format!("- ... and {extra_inventory} more files\n"));
+        }
+        let missing_bytes = total_bytes.saturating_sub(cut_pos);
+        let mut header = format!(
+            "[PARTIAL DIFF: showing {cut_pos} of {total_bytes} bytes ({missing_bytes} bytes omitted).\n"
+        );
+        if !all_files.is_empty() {
+            header.push_str(&format!("Changed files ({}):\n", all_files.len()));
+            header.push_str(&inventory);
+        }
+        header.push_str("]\n");
+        (header, cut_files, omitted_files)
+    };
+    let (mut header, mut cut_files, mut omitted_files) = build_header(cut);
+    if max_bytes >= 1024 {
+        let body_budget = max_bytes.saturating_sub(header.len().saturating_add(FOOTER.len()));
+        if cut > body_budget {
+            cut = body_budget;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            (header, cut_files, omitted_files) = build_header(cut);
+            let body_budget2 = max_bytes.saturating_sub(header.len().saturating_add(FOOTER.len()));
+            if cut > body_budget2 {
+                cut = body_budget2;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+            }
+        }
+    }
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    const MAX_INVENTORY_LINES: usize = 128;
-    let mut cut_files = Vec::new();
-    let mut omitted_files = Vec::new();
-    let mut inventory = String::new();
-    let mut inventory_lines = 0usize;
-    let mut extra_inventory = 0usize;
-    for (idx, (start, path)) in sections.iter().enumerate() {
-        let end = sections
-            .get(idx + 1)
-            .map_or(total_bytes, |(next_start, _)| *next_start);
-        let status = if end <= cut {
-            "shown"
-        } else if *start < cut {
-            cut_files.push(path.clone());
-            "cut"
-        } else {
-            omitted_files.push(path.clone());
-            "omitted"
-        };
-        if inventory_lines < MAX_INVENTORY_LINES {
-            inventory.push_str(&format!("- {path} ({status})\n"));
-            inventory_lines += 1;
-        } else {
-            extra_inventory += 1;
-        }
-    }
-    if extra_inventory > 0 {
-        inventory.push_str(&format!("- ... and {extra_inventory} more files\n"));
-    }
-    let missing_bytes = total_bytes.saturating_sub(cut);
-    let mut shown = format!(
-        "[PARTIAL DIFF: showing {cut} of {total_bytes} bytes ({missing_bytes} bytes omitted).\n"
-    );
-    if !all_files.is_empty() {
-        shown.push_str(&format!("Changed files ({}):\n", all_files.len()));
-        shown.push_str(&inventory);
-    }
-    shown.push_str("]\n");
+    let mut shown = header;
     shown.push_str(&text[..cut]);
-    shown.push_str("\n…[cut]");
+    shown.push_str(FOOTER);
     BoundedDiff {
         shown,
         partial: true,

@@ -2114,7 +2114,19 @@ Return a JSON object with:
         }
         let git = tamma_git::repo_guard::for_checks(&git, root, false).map_err(|_| ())?;
         let diff_base = if is_unborn {
-            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            let fmt = git
+                .cmd(root)
+                .args(["rev-parse", "--show-object-format"])
+                .run()
+                .map_err(|_| ())?;
+            if fmt.code != Some(0) {
+                return Err(());
+            }
+            if fmt.text().trim() == "sha256" {
+                "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+            } else {
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            }
         } else {
             "HEAD"
         };
@@ -2142,7 +2154,24 @@ Return a JSON object with:
             .filter(|s| !s.is_empty())
         {
             let rel = std::str::from_utf8(raw).map_err(|_| ())?;
-            let p = root.join(rel);
+            // Reject any `..` or symlinked ancestor component inside `root`.
+            let mut cur = root.to_path_buf();
+            let comps: Vec<_> = Path::new(rel).components().collect();
+            for (i, comp) in comps.iter().enumerate() {
+                match comp {
+                    std::path::Component::Normal(seg) => {
+                        cur.push(seg);
+                        if i + 1 < comps.len() {
+                            let m = std::fs::symlink_metadata(&cur).map_err(|_| ())?;
+                            if m.file_type().is_symlink() || !m.is_dir() {
+                                return Err(());
+                            }
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
+            let p = cur;
             let meta = p.symlink_metadata().map_err(|_| ())?;
             if meta.file_type().is_symlink() {
                 let link_target = std::fs::read_link(&p).map_err(|_| ())?;
@@ -2162,18 +2191,24 @@ Return a JSON object with:
                 if !out.is_empty() && !out.ends_with(b"\n") {
                     out.push(b'\n');
                 }
-                if meta.len() > MAX_UNTRACKED_REVIEW_BYTES {
+                // Open with `O_NOFOLLOW` and inspect the opened handle's metadata to avoid
+                // TOCTOU symlink replacement between `symlink_metadata` and `open`.
+                let f = tamma_core::private_dir::open_regular_nofollow(&p).map_err(|_| ())?;
+                let fd_meta = f.metadata().map_err(|_| ())?;
+                if !fd_meta.is_file() {
+                    return Err(());
+                }
+                if fd_meta.len() > MAX_UNTRACKED_REVIEW_BYTES {
                     omitted_oversized.push(rel.to_owned());
                     out.extend_from_slice(
                         format!(
                             "diff --git a/{rel} b/{rel}\nnew file mode 100644\n# content not shown: too large to review ({} bytes)\n",
-                            meta.len()
+                            fd_meta.len()
                         )
                         .as_bytes(),
                     );
                     continue;
                 }
-                let f = std::fs::File::open(&p).map_err(|_| ())?;
                 let mut bytes = Vec::new();
                 f.take(MAX_UNTRACKED_REVIEW_BYTES + 1)
                     .read_to_end(&mut bytes)
