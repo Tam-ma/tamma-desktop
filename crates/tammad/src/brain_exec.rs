@@ -1889,6 +1889,25 @@ Return a JSON object with:
 
     fn working_tree_review_diff(&self, ctx: &StepContext<'_>) -> Result<Vec<u8>, ()> {
         let root = self.worktree.get().ok_or(())?;
+        let git = tamma_git::Git::system().map_err(|_| ())?;
+        // Non-git worktrees (e.g. triage/review runs without a checkout) or repos without a
+        // HEAD commit have no working-tree diff to attach; leave `diff` as `None`. Fail closed
+        // if the worktree has its own damaged `.git` entry that git cannot open.
+        match git.cmd(root).args(["rev-parse", "--verify", "HEAD"]).run() {
+            Ok(out) if out.code == Some(0) => {}
+            _ => {
+                let has_local_git = root.join(".git").symlink_metadata().is_ok();
+                let git_dir_ok = git
+                    .cmd(root)
+                    .args(["rev-parse", "--git-dir"])
+                    .run()
+                    .is_ok_and(|o| o.code == Some(0));
+                if has_local_git && !git_dir_ok {
+                    return Err(());
+                }
+                return Ok(Vec::new());
+            }
+        }
         if !self.allowed(
             ctx,
             "tool:git_operations.read",
@@ -1896,7 +1915,6 @@ Return a JSON object with:
         ) {
             return Err(());
         }
-        let git = tamma_git::Git::system().map_err(|_| ())?;
         let git = tamma_git::repo_guard::for_checks(&git, root, false).map_err(|_| ())?;
         let mut out = git
             .cmd(root)
