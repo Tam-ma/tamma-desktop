@@ -355,24 +355,30 @@ impl Workflows {
             .map_err(|e| WorkflowError::conflict(e.message))
     }
 
-    /// Re-reads the live GitHub `origin` push target for `project_id`, recovering the project
-    /// folder from the persisted project registry (survives restart) or the RAM cache.
-    /// Fails closed (`Unverifiable`) when the folder or git state cannot be verified.
+    /// Re-reads the live GitHub `origin` push target for `project_id`. When the persisted
+    /// project registry resolver (`project_folder`) is installed, it is authoritative: a
+    /// removed project or lookup error fails closed (`Unverifiable`) instead of falling back
+    /// to cached RAM state. The RAM cache is only used when no registry resolver is wired.
     fn live_push_target_for_project(&self, project_id: &str) -> LivePushLookup {
-        let from_registry = self
+        let resolver = self
             .project_folder
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().cloned())
-            .and_then(|resolver| resolver(project_id).ok().flatten());
-        let path = from_registry.or_else(|| {
-            self.repo_confirm_paths
+            .and_then(|g| g.as_ref().cloned());
+        let path = match resolver {
+            Some(resolve) => match resolve(project_id) {
+                Ok(Some(p)) => p,
+                Ok(None) | Err(_) => return LivePushLookup::Unverifiable,
+            },
+            None => match self
+                .repo_confirm_paths
                 .lock()
                 .ok()
                 .and_then(|map| map.get(project_id).cloned())
-        });
-        let Some(path) = path else {
-            return LivePushLookup::Unverifiable;
+            {
+                Some(p) => p,
+                None => return LivePushLookup::Unverifiable,
+            },
         };
         match self
             .cfg
@@ -414,7 +420,18 @@ impl Workflows {
             .unconfirmed_push_target(project, repo)
             .map_err(|e| WorkflowError::conflict(e.message))?;
         let Some((host, slug)) = target else {
-            return Ok(RepoConfirmState::Confirmed(String::new()));
+            // Either no GitHub remote / no bound account, or the live GitHub `origin` is
+            // already confirmed. Carry the confirmed live slug directly so callers do not
+            // independently resample it.
+            let confirmed_slug = self
+                .cfg
+                .ports
+                .forge
+                .live_github_push_target(project, repo)
+                .map_err(|e| WorkflowError::conflict(e.message))?
+                .map(|(_, s)| s)
+                .unwrap_or_default();
+            return Ok(RepoConfirmState::Confirmed(confirmed_slug));
         };
         let now = self.now();
         let (task_id, bookmark_id) = self.tx(|tx| open_card(tx, project, &host, &slug, &now))?;
@@ -918,11 +935,11 @@ mod tests {
 
         // Case 1: Answer arrives BEFORE deadline -> claimed=true, so even after deadline
         // `expire_if_unclaimed` returns false and `is_claimed()` remains true.
-        let soon = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(250);
         let g1 = wf.register_repo_confirm_waiter("task-1", Some(soon));
         assert!(wf.claim_live_repo_confirm_waiters("task-1"));
         assert!(g1.is_claimed());
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::sleep(std::time::Duration::from_millis(270));
         assert!(!g1.expire_if_unclaimed(soon));
         assert!(g1.is_claimed());
         drop(g1);

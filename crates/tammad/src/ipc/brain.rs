@@ -437,15 +437,9 @@ async fn repo_confirm_stage(
         RepoConfirmState::LocalOnly => Ok(RepoConfirmGateOutcome::Proceed {
             expected_repo: None,
         }),
-        RepoConfirmState::Confirmed(_) => {
-            let live_slug = workflows
-                .live_github_push_target(&project, &folder)
-                .map_err(wf_error)?
-                .map(|(_, s)| s);
-            Ok(RepoConfirmGateOutcome::Proceed {
-                expected_repo: live_slug,
-            })
-        }
+        RepoConfirmState::Confirmed(confirmed_slug) => Ok(RepoConfirmGateOutcome::Proceed {
+            expected_repo: (!confirmed_slug.is_empty()).then_some(confirmed_slug),
+        }),
         RepoConfirmState::Mismatch { origin, chosen } => Err(RpcError::new(
             ErrorCode::Conflict,
             tamma_workflows::repo_confirm::mismatch_message(&origin, &chosen),
@@ -519,12 +513,30 @@ async fn repo_confirm_stage(
                         }
                     }
                     Some(RepoConfirmState::LocalOnly) => {
+                        if standalone_project(state).as_ref()
+                            != Some(&(project.clone(), folder.clone()))
+                        {
+                            return Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                "The active project changed while waiting for confirmation. Please start the run again.",
+                            )
+                            .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
+                        }
                         // Still require a confirmed test command before calling POST /v1/workflows/start.
                         if let Some(early) =
                             test_command_stage(state, peer, brain, raw.clone(), person, true, None)
                                 .await?
                         {
                             return Ok(RepoConfirmGateOutcome::Early(early));
+                        }
+                        if standalone_project(state).as_ref()
+                            != Some(&(project.clone(), folder.clone()))
+                        {
+                            return Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                "The active project changed while waiting for confirmation. Please start the run again.",
+                            )
+                            .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
                         }
                         // Start the run in local-only mode right here.
                         let p: tamma_brain_client::RunStartParams = params(Some(raw))?;
@@ -615,8 +627,13 @@ async fn repo_confirm_stage(
                         _ => return,
                     }
                 }
-                // Re-validate live `origin` immediately before starting in case it changed while
-                // the test-command card was pending.
+                // Re-validate pinned project identity and live `origin` immediately before
+                // starting in case the active project or `origin` changed while waiting.
+                if standalone_project(&deferred_state).as_ref()
+                    != Some(&(deferred_project.clone(), deferred_folder.clone()))
+                {
+                    return;
+                }
                 if let Some(expected_slug) = &confirmed_slug {
                     match deferred_workflows
                         .live_github_push_target(&deferred_project, &deferred_folder)
@@ -777,8 +794,13 @@ async fn test_command_stage(
         if !matches!(answer, Ok(Some(TestCommandState::Confirmed(_)))) {
             return;
         }
-        // Re-validate live `origin` immediately before starting in case it changed or was
-        // removed while the test-command card was pending.
+        // Re-validate pinned project identity and live `origin` immediately before starting
+        // in case the active project or `origin` changed while the test-command card was pending.
+        if standalone_project(&deferred_state).as_ref()
+            != Some(&(deferred_project.clone(), deferred_folder.clone()))
+        {
+            return;
+        }
         if let Some(expected_slug) = &expected_repo {
             match deferred_workflows.live_github_push_target(&deferred_project, &deferred_folder) {
                 Ok(Some((_, live_slug))) if live_slug.eq_ignore_ascii_case(expected_slug) => {}
