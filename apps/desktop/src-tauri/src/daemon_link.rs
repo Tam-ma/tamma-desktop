@@ -2175,9 +2175,114 @@ fn hydrate_page_event(
     }
 }
 
+/// Converts materialized `events.bootstrap` rows into synthetic `seq: "0"` projection events
+/// applied on page 1 (`reset: true`) before the bounded tail replay, so projects and unfinished
+/// workflows older than [`HYDRATE_CAP`] never vanish on restart while newer tail events cleanly
+/// override them.
+fn bootstrap_events(snap: &daemon_client::BootstrapSnapshot) -> Vec<Value> {
+    let mut out = Vec::new();
+    for row in &snap.projects {
+        if row.status == "registration_removed" {
+            continue;
+        }
+        let state = row.state.as_object();
+        let mut payload = serde_json::Map::new();
+        payload.insert("projectId".into(), json!(row.id));
+        if let Some(obj) = state {
+            for key in [
+                "name",
+                "registered",
+                "repoPath",
+                "repo_path",
+                "path",
+                "branch",
+                "git",
+                "currentTask",
+                "scratch",
+            ] {
+                if let Some(v) = obj.get(key) {
+                    payload.insert(key.into(), v.clone());
+                }
+            }
+        }
+        if !payload.contains_key("registered") {
+            payload.insert("registered".into(), json!(true));
+        }
+        out.push(json!({
+            "seq": "0",
+            "event_id": format!("bootstrap:project:{}", row.id),
+            "type": "PROJECT.REGISTRATION.RECORDED",
+            "recorded_at": row.updated_at,
+            "payload": Value::Object(payload),
+        }));
+        if state
+            .and_then(|o| o.get("completed"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            out.push(json!({
+                "seq": "0",
+                "event_id": format!("bootstrap:project-completed:{}", row.id),
+                "type": "PROJECT.COMPLETION.FLAGGED",
+                "recorded_at": row.updated_at,
+                "payload": {
+                    "projectId": row.id,
+                    "completed": true,
+                },
+            }));
+        }
+    }
+    for row in &snap.workflows {
+        let state = row.state.as_object();
+        let def_id = state
+            .and_then(|o| o.get("definition_id").or_else(|| o.get("definitionId")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(def_id, "status-answer" | "status_answer") {
+            continue;
+        }
+        let project_id = state
+            .and_then(|o| o.get("project_id").or_else(|| o.get("projectId")))
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let title = state
+            .and_then(|o| o.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.push(json!({
+            "seq": "0",
+            "event_id": format!("bootstrap:workflow:{}", row.id),
+            "type": "WORKFLOW.RUN.STARTED",
+            "recorded_at": row.updated_at,
+            "payload": {
+                "project_id": project_id,
+                "workflow_id": row.id,
+                "definition_id": def_id,
+                "title": title,
+            },
+        }));
+        let st = row.status.to_ascii_lowercase();
+        if st.contains("waiting") || st.contains("escalated") || st.contains("paused") {
+            out.push(json!({
+                "seq": "0",
+                "event_id": format!("bootstrap:workflow-wait:{}", row.id),
+                "type": "WORKFLOW.RUN.WAITING",
+                "recorded_at": row.updated_at,
+                "payload": {
+                    "project_id": project_id,
+                    "workflow_id": row.id,
+                },
+            }));
+        }
+    }
+    out
+}
+
 /// Page `(from, head]` through `events.replay`, emitting one UI batch per page.
 /// `from = None` hydrates the most recent [`HYDRATE_CAP`] events with `reset` on
-/// page 1 and `replay = true` on every page.
+/// page 1 and `replay = true` on every page; when older history is skipped
+/// (`head > HYDRATE_CAP`), active projects and unfinished workflows are loaded
+/// first via `events.bootstrap` so they never vanish on restart.
 /// Returns the cursor (last seq seen).
 async fn hydrate<R: Runtime>(
     app: &AppHandle<R>,
@@ -2198,11 +2303,23 @@ async fn hydrate<R: Runtime>(
             head.saturating_sub(HYDRATE_CAP)
         }
     };
+    let mut seed = if reset && cursor > 0 {
+        match client.bootstrap().await {
+            Ok(snap) => bootstrap_events(&snap),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let mut first = true;
     loop {
-        let page = client.replay(cursor, daemon_client::REPLAY_WINDOW).await?;
+        let mut page = client.replay(cursor, daemon_client::REPLAY_WINDOW).await?;
         let advanced = page.next_after_seq > cursor;
         cursor = cursor.max(page.next_after_seq);
+        if first && !seed.is_empty() {
+            seed.append(&mut page.events);
+            page.events = std::mem::take(&mut seed);
+        }
         if first || !page.events.is_empty() {
             emit_bridge(app, &hydrate_page_event(page.events, cursor, reset, first));
         }
@@ -2223,6 +2340,7 @@ async fn forward<R: Runtime>(
     let mut cursor = match hydrate(&app, &client, None).await {
         Ok(c) => c,
         Err(e) => {
+            client.close();
             emit_bridge(&app, &disconnected_event(&e));
             return;
         }
@@ -2234,6 +2352,7 @@ async fn forward<R: Runtime>(
             }
         }
         Err(e) => {
+            client.close();
             emit_bridge(&app, &disconnected_event(&e));
             return;
         }

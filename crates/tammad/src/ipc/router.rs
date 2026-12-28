@@ -620,6 +620,7 @@ impl Conn {
             m if m == "daemon.activity"
                 || m == "daemon.status"
                 || m == "events.replay"
+                || m == "events.bootstrap"
                 || m == "notification.decide"
                 || m == "command.submit"
                 || m.starts_with("worktree.")
@@ -1106,6 +1107,11 @@ async fn dispatch(
             }))
         }
         "notification.decide" => notifications::dispatch(state, raw).await,
+        "events.bootstrap" => {
+            let store = state.store.clone();
+            let snap = blocking(move || store.bootstrap_snapshot()).await?;
+            Ok(serde_json::to_value(snap).expect("bootstrap snapshot serializes"))
+        }
         "events.replay" => {
             let query: EventQuery = params(raw)?;
             let store = state.store.clone();

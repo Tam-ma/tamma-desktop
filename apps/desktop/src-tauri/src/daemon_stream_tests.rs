@@ -57,6 +57,13 @@ async fn socket_replay_and_notifications_drive_the_webview_projection() {
             json!({"result":{"head":"5003"}}),
         )
         .await;
+        reply(
+            &mut peer,
+            "events.bootstrap",
+            json!({}),
+            json!({"result":{"head":"5003","projects":[],"workflows":[]}}),
+        )
+        .await;
         page(&mut peer, 3, 5, json!([{"seq":"5"}]), true).await;
         page(&mut peer, 5, 6, json!([{"seq":"6"}]), false).await;
         reply(
@@ -158,8 +165,13 @@ async fn replay_or_subscription_failure_reaches_the_connection_indicator() {
                 .await;
             }
         });
-        forward(app.handle().clone(), client, notes).await;
+        forward(app.handle().clone(), client.clone(), notes).await;
         server.await.unwrap();
+        // A failed hydrate/subscribe must close the client rather than leaving the socket open.
+        tokio::time::timeout(Duration::from_secs(2), client.closed())
+            .await
+            .expect("client must close when forward fails");
+        assert!(client.is_closed());
         if !fails_at_replay {
             assert_eq!(events.try_recv().unwrap(), batch(json!([]), 0, true, true));
         }
@@ -172,6 +184,122 @@ async fn replay_or_subscription_failure_reaches_the_connection_indicator() {
             .contains("fixture refused"));
         assert!(events.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn hydrate_past_5000_events_bootstraps_projects_and_open_workflows() {
+    let app = tauri::test::mock_app();
+    let events = listen(app.handle());
+    let (wire, mut peer) = tokio::io::duplex(16_384);
+    let (client, notes) = DaemonClient::over(wire);
+    let head = HYDRATE_CAP + 500;
+    let tail_start = head - HYDRATE_CAP;
+    let server = tokio::spawn(async move {
+        reply(
+            &mut peer,
+            "daemon.status",
+            json!({}),
+            json!({"result": {"head": head.to_string()}}),
+        )
+        .await;
+        reply(
+            &mut peer,
+            "events.bootstrap",
+            json!({}),
+            json!({
+                "result": {
+                    "head": head.to_string(),
+                    "projects": [
+                        {
+                            "id": "p-old",
+                            "status": "registration_recorded",
+                            "state": {
+                                "projectId": "p-old",
+                                "name": "Old Project",
+                                "registered": true,
+                                "repoPath": "/tmp/old-project",
+                                "git": true
+                            },
+                            "updated_at": "2026-12-27T10:00:00Z"
+                        },
+                        {
+                            "id": "p-removed",
+                            "status": "registration_removed",
+                            "state": { "projectId": "p-removed", "name": "Gone" },
+                            "updated_at": "2026-12-27T10:05:00Z"
+                        }
+                    ],
+                    "workflows": [
+                        {
+                            "id": "wf-waiting-old",
+                            "status": "waiting",
+                            "state": {
+                                "project_id": "p-old",
+                                "definition_id": "implement",
+                                "title": "Waiting run"
+                            },
+                            "updated_at": "2026-12-27T10:10:00Z"
+                        },
+                        {
+                            "id": "wf-status-ignore",
+                            "status": "running",
+                            "state": {
+                                "project_id": "p-old",
+                                "definition_id": "status-answer",
+                                "title": "Status check"
+                            },
+                            "updated_at": "2026-12-27T10:11:00Z"
+                        }
+                    ]
+                }
+            }),
+        )
+        .await;
+        page(
+            &mut peer,
+            tail_start,
+            head,
+            json!([{"seq": head.to_string(), "type": "DAEMON.HEALTH.HEALED", "payload": {}}]),
+            false,
+        )
+        .await;
+        reply(
+            &mut peer,
+            "events.subscribe",
+            json!({"after_seq": head.to_string()}),
+            json!({"result": {"sync": {"mode": "delta", "events": [], "head": head.to_string()}}}),
+        )
+        .await;
+        drop(peer);
+    });
+    forward(app.handle().clone(), client, notes).await;
+    server.await.unwrap();
+
+    let first = events.try_recv().unwrap();
+    assert_eq!(first["kind"], "tammad.events");
+    assert_eq!(first["reset"], true);
+    assert_eq!(first["replay"], true);
+    let evs = first["events"].as_array().unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| e["type"] == "PROJECT.REGISTRATION.RECORDED"
+            && e["payload"]["projectId"] == "p-old"
+            && e["payload"]["name"] == "Old Project"));
+    assert!(!evs
+        .iter()
+        .any(|e| e["payload"]["projectId"] == "p-removed"));
+    assert!(evs
+        .iter()
+        .any(|e| e["type"] == "WORKFLOW.RUN.STARTED"
+            && e["payload"]["workflow_id"] == "wf-waiting-old"));
+    assert!(evs
+        .iter()
+        .any(|e| e["type"] == "WORKFLOW.RUN.WAITING"
+            && e["payload"]["workflow_id"] == "wf-waiting-old"));
+    assert!(!evs
+        .iter()
+        .any(|e| e["payload"]["workflow_id"] == "wf-status-ignore"));
+    assert!(evs.iter().any(|e| e["type"] == "DAEMON.HEALTH.HEALED"));
 }
 
 #[tokio::test]
