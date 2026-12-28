@@ -271,6 +271,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     assert_eq!(esc["task"]["state"], "resolved");
     assert_eq!(esc["workflow"]["status"], "escalated");
     respond(&wf, &esc["escalation_task"], "accept", json!({}));
+    wf.set_workflow_local_only(&id).unwrap();
 
     // D4-2 repair, revise, reject at acceptance, clarification, ambiguity escalation.
     // Dial 40: findings (35) and triage_decision (40) self-accept; plan (45) pauses for human review.

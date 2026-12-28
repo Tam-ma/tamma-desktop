@@ -53,6 +53,8 @@ fn git(dir: &Path, args: &[&str]) {
 fn init_repo(dir: &Path, origin_url: Option<&str>) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(dir.join("README.md"), "hello\n").unwrap();
     git(dir, &["add", "README.md"]);
     git(dir, &["commit", "-q", "-m", "init"]);

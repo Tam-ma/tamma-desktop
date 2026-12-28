@@ -144,6 +144,17 @@ impl Forge for WorkflowForge {
         project_id: &str,
         repo: &std::path::Path,
     ) -> Result<Option<(String, String)>, PortError> {
+        // Folders that are not git repositories have no remote to confirm.
+        if self
+            .workspace
+            .git()
+            .cmd(repo)
+            .args(["rev-parse", "--git-dir"])
+            .run()
+            .is_err()
+        {
+            return Ok(None);
+        }
         let Some((svc, slug, _account)) = self.github_binding(repo, project_id)? else {
             return Ok(None);
         };
