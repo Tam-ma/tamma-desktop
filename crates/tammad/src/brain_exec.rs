@@ -1920,7 +1920,19 @@ Return a JSON object with:
             let rel = std::str::from_utf8(raw).map_err(|_| ())?;
             let p = root.join(rel);
             let meta = p.symlink_metadata().map_err(|_| ())?;
-            if meta.file_type().is_file() {
+            if meta.file_type().is_symlink() {
+                let link_target = std::fs::read_link(&p).map_err(|_| ())?;
+                if !out.is_empty() && !out.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+                out.extend_from_slice(
+                    format!(
+                        "diff --git a/{rel} b/{rel}\nnew file mode 120000\n--- /dev/null\n+++ b/{rel}\n+{}\n",
+                        link_target.to_string_lossy()
+                    )
+                    .as_bytes(),
+                );
+            } else if meta.file_type().is_file() {
                 let bytes = std::fs::read(&p).map_err(|_| ())?;
                 if !out.is_empty() && !out.ends_with(b"\n") {
                     out.push(b'\n');

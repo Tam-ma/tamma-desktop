@@ -10360,11 +10360,6 @@ impl Workflows {
         with_reason: bool,
         wake: bool,
     ) -> Result<()> {
-        // Always replay any pending base-verification restore journal before ending the run
-        // (including orphaned children stopped on restart). Idempotent when already cleared.
-        if let Err(e) = self.recover_base_verify_journal(run_id) {
-            tracing::warn!(run_id, error = %e, "could not replay pending restore journal during cancel");
-        }
         let now_ms = self.now_ms();
         let (remote, wake_after, children, turns) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
@@ -10435,6 +10430,15 @@ impl Workflows {
         }
         if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
             agent.cancel_turns(&workflow, kind);
+        }
+        // Only replay a pending base-verification restore journal when no live driver is
+        // currently running on this run (e.g. orphaned children stopped after restart). While
+        // a live driver is active, its own `JournalRestoreGuard` owns restoration on exit so
+        // cancellation never clears a live journal out from under an active verifier.
+        if !lock(&self.driving).contains_key(run_id) {
+            if let Err(e) = self.recover_base_verify_journal(run_id) {
+                tracing::warn!(run_id, error = %e, "could not replay pending restore journal during cancel");
+            }
         }
         let _ = self.cleanup_or_defer_run_temp(run_id);
         for child in &children {
@@ -12809,6 +12813,14 @@ fn backup_dir_before_overwrite(
             let child_rel = format!("{cur_rel}/{name_str}");
             let meta = std::fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() {
+                let link_target = std::fs::read_link(&path)?;
+                let note = format!("symlink -> {}\n", link_target.to_string_lossy());
+                backup_before_overwrite(
+                    backup_root,
+                    &format!("{child_rel}.symlink"),
+                    note.as_bytes(),
+                )?;
+                preserved_any = true;
                 continue;
             }
             if meta.is_dir() {
@@ -12876,6 +12888,27 @@ fn write_working_tree_entries_preserving(
                     if backup_dir_before_overwrite(backup_root, rel, &target).map_err(|e| {
                         format!("could not preserve intervening directory `{rel}`: {e}")
                     })? {
+                        preserved_any = true;
+                    }
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let link_target = std::fs::read_link(&target).map_err(|e| {
+                        format!("could not read intervening symlink `{rel}` before restore: {e}")
+                    })?;
+                    let link_str = link_target.to_string_lossy();
+                    let expected_link = state
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix(tracked_guard::SYMLINK_SNAPSHOT_PREFIX));
+                    if expected_link != Some(link_str.as_ref()) {
+                        let note = format!("symlink -> {link_str}\n");
+                        backup_before_overwrite(
+                            backup_root,
+                            &format!("{rel}.symlink"),
+                            note.as_bytes(),
+                        )
+                        .map_err(|e| {
+                            format!("could not preserve intervening symlink `{rel}`: {e}")
+                        })?;
                         preserved_any = true;
                     }
                 }
