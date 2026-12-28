@@ -609,6 +609,19 @@ impl DevBackend for BrainDev {
         choice: &str,
         answer: Option<&str>,
         answered_by: Option<&str>,
+        now: i64,
+    ) -> Result<DevAdvance> {
+        self.respond_for_run("devrun", token, wait_id, choice, answer, answered_by, now)
+    }
+
+    fn respond_for_run(
+        &self,
+        run_id: &str,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        answered_by: Option<&str>,
         _: i64,
     ) -> Result<DevAdvance> {
         let by = crate::brain_requirements::wire_answered_by(answered_by);
@@ -616,7 +629,7 @@ impl DevBackend for BrainDev {
             self.service
                 .devrun_respond(token, wait_id, choice, answer, by),
         ) {
-            Ok(r) => Ok(advance(self.kind, r, None, self.service.store())),
+            Ok(r) => Ok(advance(self.kind, r, Some(run_id), self.service.store())),
             Err(e) => answer_refused(token, answered_by, e),
         }
     }

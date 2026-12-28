@@ -1012,7 +1012,10 @@ impl Workflows {
             let run_evicted = evicted.get(step.run_id);
             for req_stage in step.reads_stages {
                 match kept.iter().rev().find(|s| {
-                    s.stage_id == *req_stage && !s.run_id.is_empty() && s.run_id == step.run_id
+                    s.role != "user"
+                        && s.stage_id == *req_stage
+                        && !s.run_id.is_empty()
+                        && s.run_id == step.run_id
                 }) {
                     None => {
                         set.mark_missing_stage(req_stage);

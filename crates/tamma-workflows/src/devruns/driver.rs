@@ -2191,7 +2191,8 @@ impl Workflows {
                     } else {
                         self.answer_for_server(&row)?
                     };
-                    backend.respond(
+                    backend.respond_for_run(
+                        &row.run_id,
                         &token,
                         &wait_id,
                         &choice,
