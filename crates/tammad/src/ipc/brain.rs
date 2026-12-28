@@ -771,7 +771,7 @@ async fn repo_confirm_stage(
                 "status": "awaiting_repo_confirm",
                 "run_id": Value::Null,
                 "repo_confirm": {"task_id": task_id, "host": host, "repo": repo},
-                "message": format!("Is {repo} this project's repository? Confirm within 24 hours to start this run automatically."),
+                "message": format!("Is {repo} this project's repository? Confirm within 24 hours to continue this run (it starts once all required repository and test-command confirmations are complete)."),
             })))
         }
     }

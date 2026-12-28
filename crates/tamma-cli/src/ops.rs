@@ -1810,7 +1810,7 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 let st = cell(&v, &["status"]);
                 let mut human = match st.as_str() {
                     "awaiting_repo_confirm" => format!(
-                        "waiting for repository confirmation · task {}\nConfirm this project's repository in Tamma Desktop. The run starts once it is confirmed.",
+                        "waiting for repository confirmation · task {}\nConfirm this project's repository in Tamma Desktop to continue this run. It starts once all required repository and test-command confirmations are complete.",
                         cell(&v["repo_confirm"], &["task_id"])
                     ),
                     "awaiting_test_command" => format!(

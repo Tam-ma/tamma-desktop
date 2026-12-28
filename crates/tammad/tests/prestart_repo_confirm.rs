@@ -1447,3 +1447,102 @@ async fn declining_test_command_on_cloud_workflow_never_calls_server_start() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_or_unreadable_repo_folder_fails_closed_before_server_start() {
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN, "101", "alice");
+
+    let repo = home.dir.path().join("vanished-repo");
+    init_repo(&repo, Some("https://github.com/acme/app.git"));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.connectors.transport = fake.clone();
+    cfg.schedule_tick = None;
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    let mut desktop = client(&daemon).await;
+    setup_brain_ready(&mut desktop).await;
+
+    let proj = call(&mut desktop, "project.add", json!({"path": repo})).await;
+    let project_id = proj["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({
+            "account_id": "gh-1",
+            "kind": "github",
+            "credential": {"secret": GH_TOKEN},
+            "scopes": ["repo"],
+            "bindings": [{"project_id": project_id, "purpose": "forge"}]
+        }),
+    )
+    .await;
+    confirm_test_command(&mut desktop, &repo, &["true"]).await;
+
+    // Remove the project folder so `git rev-parse --git-dir` fails with a lookup error
+    // rather than "not a git repository".
+    std::fs::remove_dir_all(&repo).unwrap();
+
+    let err = desktop
+        .call(
+            "brain.run.start",
+            json!({"workflow_id": "bugfix-fast", "issue": {"title": "Vanished repo"}}),
+        )
+        .await
+        .expect_err("missing/unreadable repo folder must fail closed, not return NoTarget");
+    assert!(
+        !err.to_string().is_empty(),
+        "must return an error when git lookup fails"
+    );
+    assert_eq!(
+        mock.count("/v1/workflows/start"),
+        0,
+        "POST /v1/workflows/start must NOT be called when git repository lookup fails"
+    );
+
+    // Recreate the folder with a damaged `.git` entry: git reports "not a git repository",
+    // but because `.git` exists this must still fail closed (not return NoTarget).
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git").join("HEAD"), "corrupt-head\n").unwrap();
+    let err_damaged = desktop
+        .call(
+            "brain.run.start",
+            json!({"workflow_id": "bugfix-fast", "issue": {"title": "Damaged .git"}}),
+        )
+        .await
+        .expect_err("damaged .git must fail closed, not return NoTarget");
+    assert!(
+        !err_damaged.to_string().is_empty(),
+        "must return an error when .git is damaged"
+    );
+    assert_eq!(
+        mock.count("/v1/workflows/start"),
+        0,
+        "POST /v1/workflows/start must NOT be called when .git is damaged"
+    );
+
+    // Removing the damaged `.git` leaves a plain non-git directory -> NoTarget (not blocked
+    // as a git lookup error, and not asked for repository confirmation).
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    let plain = call(
+        &mut desktop,
+        "brain.run.start",
+        json!({"workflow_id": "bugfix-fast", "issue": {"title": "Plain non-git dir"}}),
+    )
+    .await;
+    assert_ne!(
+        plain["status"],
+        json!("awaiting_repo_confirm"),
+        "plain non-git folder should resolve as NoTarget: {plain}"
+    );
+    assert!(
+        mock.count("/v1/workflows/start") >= 1,
+        "plain non-git folder should proceed past repository gate"
+    );
+
+    daemon.shutdown().await;
+}

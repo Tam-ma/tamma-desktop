@@ -124,6 +124,31 @@ impl WorkflowForge {
             .map(str::to_owned);
         Ok(account.map(|id| (svc, slug, id)))
     }
+
+    /// Returns `Ok(true)` if `repo` is a readable git repository, `Ok(false)` ONLY when `repo`
+    /// is an existing directory that git explicitly reports is not a git repository, and
+    /// `Err(...)` for any other failure (missing/moved folder, ownership/permission refusal,
+    /// corrupt `.git`, or git execution failure) so callers fail closed.
+    fn is_git_repo(&self, repo: &std::path::Path) -> Result<bool, PortError> {
+        match self
+            .workspace
+            .git()
+            .cmd(repo)
+            .args(["rev-parse", "--git-dir"])
+            .run()
+        {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                let msg = e.to_string().to_ascii_lowercase();
+                let has_dot_git = repo.join(".git").symlink_metadata().is_ok();
+                if repo.is_dir() && !has_dot_git && msg.contains("not a git repository") {
+                    Ok(false)
+                } else {
+                    Err(git_error(e))
+                }
+            }
+        }
+    }
 }
 
 impl Forge for WorkflowForge {
@@ -153,14 +178,7 @@ impl Forge for WorkflowForge {
                 return Ok(PushTargetCheck::LocalOnly);
             }
         }
-        if self
-            .workspace
-            .git()
-            .cmd(repo)
-            .args(["rev-parse", "--git-dir"])
-            .run()
-            .is_err()
-        {
+        if !self.is_git_repo(repo)? {
             return Ok(PushTargetCheck::NoTarget);
         }
         let Some((svc, slug, _account)) = self.github_binding(repo, project_id)? else {
@@ -187,14 +205,7 @@ impl Forge for WorkflowForge {
         project_id: &str,
         repo: &std::path::Path,
     ) -> Result<Option<(String, String)>, PortError> {
-        if self
-            .workspace
-            .git()
-            .cmd(repo)
-            .args(["rev-parse", "--git-dir"])
-            .run()
-            .is_err()
-        {
+        if !self.is_git_repo(repo)? {
             return Ok(None);
         }
         let Some((_svc, slug, _account)) = self.github_binding(repo, project_id)? else {
@@ -209,14 +220,7 @@ impl Forge for WorkflowForge {
         repo: &std::path::Path,
     ) -> Result<Option<(String, String)>, PortError> {
         // Folders that are not git repositories have no remote to confirm.
-        if self
-            .workspace
-            .git()
-            .cmd(repo)
-            .args(["rev-parse", "--git-dir"])
-            .run()
-            .is_err()
-        {
+        if !self.is_git_repo(repo)? {
             return Ok(None);
         }
         let Some((svc, slug, _account)) = self.github_binding(repo, project_id)? else {
