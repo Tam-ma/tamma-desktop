@@ -74,6 +74,7 @@ fn cycle_with_context(context: Value) -> (Harness, Workflows, WorkflowRow) {
 fn step<'a>(role: &'a str, stage: &'a str, seq: u32) -> CloudStep<'a> {
     CloudStep {
         role,
+        review: role == "reviewer",
         stage_id: stage,
         step_seq: seq,
         run_id: "cell-run-1",
@@ -186,6 +187,159 @@ fn an_implementer_after_its_own_change_does_not_answer_an_older_review() {
     assert!(!kinds_of(&h, "developer")[0]
         .iter()
         .any(|k| k == "review_history"));
+}
+
+/// A `reviewer` step that only reports is not the review: the implementer and the re-review get the
+/// real one's issues, also when the report is the newest.
+#[test]
+fn a_reviewer_steps_report_is_never_read_as_the_review() {
+    use tamma_workflows::cloud_inputs::StepRow;
+    let row_of = |stage: &str, step_seq| StepRow {
+        stage_id: stage.into(),
+        step_seq,
+        role: "reviewer".into(),
+    };
+    for (role, stage) in [("implementer", "build"), ("reviewer", "review")] {
+        let (h, wf, row) = cycle();
+        wf.keep_cloud_output(&row, "run-1", "implementer", "build", 1, "built")
+            .unwrap();
+        wf.keep_cloud_step(
+            &row,
+            "run-1",
+            &row_of("review", 2),
+            Some(true),
+            "issue A open",
+        )
+        .unwrap();
+        wf.keep_cloud_step(
+            &row,
+            "run-1",
+            &row_of("size_up", 3),
+            Some(false),
+            "REPORT-ONLY",
+        )
+        .unwrap();
+        let text = wf.cloud_turn_inputs(&row, &step(role, stage, 4)).unwrap();
+        assert!(text.contains("issue A open"), "{role}: {text}");
+        assert!(!text.contains("REPORT-ONLY"), "{role}: {text}");
+        let policy = if role == "implementer" {
+            "developer"
+        } else {
+            role
+        };
+        assert!(kinds_of(&h, policy)[0]
+            .iter()
+            .any(|k| k == "review_history"));
+    }
+
+    // Only a report: there is no review to answer.
+    let (h, wf, row) = cycle();
+    wf.keep_cloud_step(
+        &row,
+        "run-1",
+        &row_of("size_up", 1),
+        Some(false),
+        "REPORT-ONLY",
+    )
+    .unwrap();
+    let text = wf
+        .cloud_turn_inputs(&row, &step("implementer", "build", 2))
+        .unwrap();
+    assert!(!text.contains("REPORT-ONLY"), "{text}");
+    assert!(!kinds_of(&h, "developer")[0]
+        .iter()
+        .any(|k| k == "review_history"));
+}
+
+/// The mark decides, whatever the role: a `tester` step that voted is the review a later change
+/// answers and a later vote goes on from, and is neither a test specification nor a change. A
+/// `reviewer` step that only reports is shown it as what it is, not as its own.
+#[test]
+fn a_review_of_any_role_is_the_review_and_a_report_is_not_told_it_is_its_own() {
+    use tamma_workflows::cloud_inputs::StepRow;
+    const OWN: &str = "Your previous review of this work.";
+    let kept = |by: &str| {
+        let (h, wf, row) = cycle();
+        for (stage, step_seq, role, review, text) in [
+            ("spec", 1, "tester", Some(false), "THE-SPEC"),
+            ("build", 2, "implementer", Some(false), "built"),
+            ("judge", 3, by, Some(true), "issue A open"),
+        ] {
+            let of = StepRow {
+                stage_id: stage.into(),
+                step_seq,
+                role: role.into(),
+            };
+            wf.keep_cloud_step(&row, "run-1", &of, review, text)
+                .unwrap();
+        }
+        (h, wf, row)
+    };
+    for by in [
+        "tester",
+        "pentester",
+        "developer",
+        "implementer",
+        "reviewer",
+    ] {
+        let (h, wf, row) = kept(by);
+        let text = wf
+            .cloud_turn_inputs(&row, &step("implementer", "fix", 4))
+            .unwrap();
+        assert!(
+            text.contains("The review this change answers") && text.contains("issue A open"),
+            "{by}: {text}"
+        );
+        assert_eq!(text.matches("issue A open").count(), 1, "{by}: {text}");
+        assert!(text.contains("THE-SPEC"), "{by}: {text}");
+        assert!(kinds_of(&h, "developer")[0]
+            .iter()
+            .any(|k| k == "review_history"));
+
+        // In a flow file the change is a `developer` step's. One that only reads answers nothing.
+        let mut change = step("developer", "fix", 4);
+        change.mutating = true;
+        let text = wf.cloud_turn_inputs(&row, &change).unwrap();
+        assert!(
+            text.contains("The review this change answers") && text.contains("issue A open"),
+            "{by}: {text}"
+        );
+        let text = wf
+            .cloud_turn_inputs(&row, &step("developer", "explain", 4))
+            .unwrap();
+        assert!(!text.contains("issue A open"), "{by}: {text}");
+
+        for role in ["tester", "pentester", "developer"] {
+            let mut again = step(role, "judge", 5);
+            again.review = true;
+            let text = wf.cloud_turn_inputs(&row, &again).unwrap();
+            assert!(
+                text.contains(OWN) && text.contains("issue A open"),
+                "{by}, then {role}: {text}"
+            );
+        }
+
+        let mut report = step("reviewer", "size_up", 6);
+        report.review = false;
+        let text = wf.cloud_turn_inputs(&row, &report).unwrap();
+        assert!(!text.contains(OWN), "{by}: {text}");
+        assert!(
+            text.contains("The latest review of this work") && text.contains("issue A open"),
+            "{by}: {text}"
+        );
+    }
+}
+
+/// A row an older version wrote does not say what its step was: it counts as a review.
+#[test]
+fn a_reviewer_row_from_an_older_version_is_a_review() {
+    use tamma_workflows::cloud_inputs::KeptStep;
+    let old = json!({"run_id": "run-1", "role": "reviewer", "stage_id": "review",
+                     "step_seq": 1, "text": "issue A open"});
+    let old: KeptStep = serde_json::from_value(old).unwrap();
+    assert_eq!(old.review, None);
+    assert!(old.is_review());
+    assert!(serde_json::to_value(&old).unwrap().get("review").is_none());
 }
 
 #[test]

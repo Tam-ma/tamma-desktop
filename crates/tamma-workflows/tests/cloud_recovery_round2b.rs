@@ -108,6 +108,7 @@ fn a_resumed_planner_reads_legacy_question_ids_and_knows_which_decisions_are_set
     assert_eq!(source.origin, "issue");
     let step = CloudStep {
         role: "planner",
+        review: false,
         stage_id: "plan",
         step_seq: 1,
         run_id: "server-run",
