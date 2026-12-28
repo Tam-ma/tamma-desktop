@@ -190,8 +190,9 @@ impl DaemonExecutor {
             return CallOutcome::blocked(file_issue::UNSUPPORTED);
         };
         // The card shows the scrubbed call: what the person approves is what is posted.
-        // Enrich title/body locally when the server only had `"-"` or opaque finding ids, and
-        // include any local suggested fix the person wrote for this run.
+        // Enrich the title locally when the server only had `"-"` so two runs never collide on
+        // the same deferred-issue title. Never automatically append private wait answers to a
+        // public tracker issue body.
         let mut issue = deferred_issue(call);
         let local_title = tamma_workflows::engine::work_request_text(&wf.params)
             .lines()
@@ -207,26 +208,8 @@ impl DaemonExecutor {
                 issue.title.replace(": -", &format!(": {short_req}"))
             };
         }
-        if let Ok(kept) = w.cloud_outputs(&wf.workflow_id) {
-            let user_notes: Vec<&str> = kept
-                .iter()
-                .rev()
-                .filter(|s| s.role == "user" && s.run_id == ctx.run_id && !s.text.trim().is_empty())
-                .map(|s| s.text.as_str())
-                .collect();
-            if !user_notes.is_empty() {
-                issue.body.push_str("\n\n### Local notes / suggested fix\n");
-                for note in user_notes {
-                    issue.body.push_str(note);
-                    issue.body.push('\n');
-                }
-            }
-        }
         if issue.title.chars().count() > 200 {
             issue.title = issue.title.chars().take(200).collect();
-        }
-        if issue.body.chars().count() > 4000 {
-            issue.body = issue.body.chars().take(4000).collect();
         }
         let issue = issue.scrubbed();
         if !self.allowed(ctx, file_issue::ACTION_KEY, &issue.approval_question()) {
@@ -296,5 +279,105 @@ mod tests {
             message: format!("token /{}/me/secret", "Users"),
         })]);
         assert_eq!(r.notes.as_deref(), Some("file_issue.no_permission"));
+    }
+
+    #[test]
+    fn private_wait_answers_reach_coding_work_inputs_across_restart_and_never_enter_filed_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let row = {
+            let wf = tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    data_dir.clone(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                tamma_workflows::null_sink(),
+            )
+            .unwrap();
+            let row = wf
+                .create_cloud_workflow_for_brain_run(tamma_workflows::engine::BrainWorkflowStart {
+                    playbook: "desktop-issue-cycle",
+                    project_id: "proj-1",
+                    repo_path: None,
+                    brief: "Fix invoice rounding bug",
+                    issue_title: "Fix invoice rounding bug",
+                    issue_summary: "",
+                    issue_labels: &[],
+                    seat_scope: None,
+                    person: true,
+                    client_request_id: None,
+                })
+                .unwrap();
+            // Two answers on the same stage must both be kept (not overwrite step_seq 0).
+            wf.keep_cloud_output(
+                &row,
+                "run-1",
+                "user",
+                "final_acceptance",
+                1,
+                "PRIVATE-DIRECTION-FIRST-a1b2c3",
+            )
+            .unwrap();
+            wf.keep_cloud_output(
+                &row,
+                "run-1",
+                "user",
+                "final_acceptance",
+                2,
+                "PRIVATE-DIRECTION-SECOND-d4e5f6",
+            )
+            .unwrap();
+            row
+        };
+
+        // Reopen store to prove answers survive a restart and reach step inputs newest-first.
+        let reopened = tamma_workflows::Workflows::open(
+            tamma_workflows::WorkflowsConfig::new(
+                data_dir,
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            tamma_workflows::null_sink(),
+        )
+        .unwrap();
+        let inputs = reopened
+            .cloud_turn_inputs(
+                &row,
+                &tamma_workflows::cloud_inputs::CloudStep {
+                    run_id: "run-1",
+                    stage_id: "implement",
+                    step_seq: 3,
+                    role: "implementer",
+                    reads_stages: &[],
+                    mutating: false,
+                    pinned: None,
+                    diff: None,
+                    checks: None,
+                    live_turn_id: None,
+                },
+            )
+            .unwrap();
+        let pos_second = inputs
+            .find("PRIVATE-DIRECTION-SECOND-d4e5f6")
+            .expect("newest answer present");
+        let pos_first = inputs
+            .find("PRIVATE-DIRECTION-FIRST-a1b2c3")
+            .expect("earlier answer preserved");
+        assert!(pos_second < pos_first, "newest answer must come first");
+
+        // A filed issue call built from a generic server payload never pulls in private answers.
+        let call: FileIssueCall = serde_json::from_value(serde_json::json!({
+            "kind": "tech_debt",
+            "title": "Tech debt: -",
+            "body": "Clean up helper.",
+            "labels": ["tech-debt"],
+            "when": "later",
+            "finding_ids": ["f-01234567-1"],
+            "code_comment": {"prefix": "TODO", "sites": []},
+            "doc_location_hint": "none"
+        }))
+        .unwrap();
+        let built = deferred_issue(&call);
+        assert!(!built.body.contains("PRIVATE-DIRECTION-FIRST-a1b2c3"));
+        assert!(!built.body.contains("PRIVATE-DIRECTION-SECOND-d4e5f6"));
     }
 }

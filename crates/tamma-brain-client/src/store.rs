@@ -610,13 +610,13 @@ impl BrainStore {
         Ok(())
     }
 
-    /// Saves the local request title and summary for `run_id` so it is injected into step briefs
-    /// locally without leaving this computer.
+    /// Saves the local request title and summary for `run_id` once (never overwriting an
+    /// existing run's request on a replayed start) so it is injected into step briefs locally
+    /// without leaving this computer.
     pub fn save_local_request(&self, run_id: &str, title: &str, summary: &str) -> BrainResult<()> {
         self.lock()?.execute(
-            "INSERT INTO brain_local_requests (run_id, title, summary, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(run_id) DO UPDATE SET title = excluded.title, summary = excluded.summary",
+            "INSERT OR IGNORE INTO brain_local_requests (run_id, title, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
             params![run_id, title, summary, now()],
         )?;
         Ok(())
@@ -733,6 +733,23 @@ impl BrainStore {
         category: &str,
     ) -> BrainResult<String> {
         let conn = self.lock()?;
+        // If the reviewer echoed back an already-assigned wire id for this run, keep it
+        // unchanged so the engine sees the exact same finding across review rounds.
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT wire_id FROM brain_local_findings WHERE run_id = ?1 AND wire_id = ?2",
+                params![run_id, model_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let _ = conn.execute(
+                "UPDATE brain_local_findings SET severity = ?3, category = ?4
+                 WHERE run_id = ?1 AND wire_id = ?2",
+                params![run_id, model_id, severity, category],
+            );
+            return Ok(existing);
+        }
         if let Some(existing) = conn
             .query_row(
                 "SELECT wire_id FROM brain_local_findings WHERE run_id = ?1 AND model_id = ?2",

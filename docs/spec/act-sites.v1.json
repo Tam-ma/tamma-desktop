@@ -905,7 +905,7 @@
       "site": "conn.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [],
       "file": "crates/tamma-brain-client/src/store.rs",
       "function": "map_finding_id",

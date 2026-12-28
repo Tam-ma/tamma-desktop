@@ -3232,7 +3232,7 @@ impl RemoteRunDriver {
         let person_rejected_before = self
             .store
             .has_person_rejection(run_id, &wait.stage_id, wait_kind_key)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let requires_person = self.exec.wait_requires_person(&wait) || person_rejected_before;
         let mut pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())

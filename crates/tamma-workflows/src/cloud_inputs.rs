@@ -202,7 +202,7 @@ pub fn format_unavailable_reads_stages(reads_stages: &[String]) -> String {
 /// evicted `(run_id, stage_id)` pairs that no longer have any kept copy.
 fn evict_excess(steps: &mut Vec<KeptStep>, locks: &[HashLock]) -> Vec<(String, String)> {
     let unlocked: Vec<usize> = (0..steps.len())
-        .filter(|&i| !locks.iter().any(|l| l.names(&steps[i])))
+        .filter(|&i| steps[i].role != "user" && !locks.iter().any(|l| l.names(&steps[i])))
         .collect();
     let extra = unlocked.len().saturating_sub(MAX_STEPS);
     if extra == 0 {

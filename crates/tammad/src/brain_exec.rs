@@ -3729,7 +3729,18 @@ impl ExactCallExecutor for DaemonExecutor {
                 "cannot persist answer_stays_local without an attached workflow store".into(),
             ));
         };
-        w.keep_cloud_output(wf, run_id, "user", stage_id, 0, answer)
+        // Assign a monotonic per-(run_id, stage_id) step_seq so repeated waits on the same stage
+        // keep every earlier answer in chronological order rather than overwriting sequence 0.
+        let next_seq = w
+            .cloud_outputs(&wf.workflow_id)
+            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))?
+            .iter()
+            .filter(|s| s.role == "user" && s.run_id == run_id && s.stage_id == stage_id)
+            .map(|s| s.step_seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        w.keep_cloud_output(wf, run_id, "user", stage_id, next_seq, answer)
             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 

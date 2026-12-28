@@ -795,7 +795,24 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
     assert_eq!(mock.request_count(), 0);
     store.accept_workflow_consent().unwrap();
     client.register_device(None, None).await.unwrap();
-    client.evaluate(&req).await.unwrap();
+    // The central outgoing gate refuses dirty evaluate requests carrying user text/labels.
+    assert!(client.evaluate(&req).await.is_err());
+    assert_eq!(mock.count("/v1/workflows/evaluate"), 0);
+    // A clean evaluate request with closed values is accepted and sent.
+    let clean_req: EvaluateRequest = serde_json::from_value(json!({
+        "run_token": "test",
+        "kind": "gate",
+        "autonomy": "guided",
+        "issue": {"title": "-"},
+        "receipt": {
+            "status": "blocked",
+            "notes": "step.failed",
+            "documents": [{"kind": "plan", "sha256": "a".repeat(64), "byte_len": 1, "summary": "planning result"}],
+            "child_summaries": [{"child_run_id": "child", "outcome": "completed", "completion_proof": "proof"}]
+        }
+    }))
+    .unwrap();
+    client.evaluate(&clean_req).await.unwrap();
     assert_eq!(mock.count("/v1/workflows/evaluate"), 1);
     let bodies = mock.request_bodies();
     assert_eq!(

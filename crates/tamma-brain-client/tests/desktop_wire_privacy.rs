@@ -563,3 +563,213 @@ async fn recording_http_proxy_sees_zero_user_text_bytes_on_the_wire() {
     assert!(briefs[0].contains(CANARY_TITLE) && briefs[0].contains(CANARY_SUMMARY));
     assert!(briefs.last().unwrap().contains(CANARY_ANSWER));
 }
+
+/// Exhaustive compile-time field-coverage guard for every outgoing Desktop message type:
+/// destructuring without `..` guarantees that adding any new field to an outgoing wire struct
+/// fails compilation until the central allowlist gate in `client.rs` and this test are updated.
+#[test]
+fn exhaustive_outgoing_message_fields_and_hardened_gate() {
+    use tamma_brain_client::protocol::{
+        AutonomyLevel, ChildRunSummary, DocumentKind, DocumentSummary, EvaluateKind,
+        EvaluateRequest, RequirementsReceipt, StepReceipt, WaitQuestion,
+    };
+    use tamma_brain_client::triage::TriageReceipt;
+
+    // 1. Exhaustive field destructuring (compile-time check: NO `..` allowed).
+    let _check_start = |r: StartRunRequest| {
+        let StartRunRequest {
+            workflow_id: _,
+            issue:
+                IssueContext {
+                    title: _,
+                    summary: _,
+                    labels: _,
+                    language: _,
+                },
+            client_request_id: _,
+            protocol_version: _,
+            run_context: _,
+            capabilities: _,
+            follow_up_of: _,
+            client_facts: _,
+            inputs: _,
+        } = r;
+    };
+    let _check_run_ctx = |c: RunContext| {
+        let RunContext {
+            device_id: _,
+            thread_id: _,
+            project_id: _,
+            request_id: _,
+            origin: _,
+        } = c;
+    };
+    let _check_next = |r: NextStepRequest| {
+        let NextStepRequest {
+            run_token: _,
+            step_seq: _,
+            stage_id: _,
+            receipt:
+                StepReceipt {
+                    status: _,
+                    documents: _,
+                    tests_passed: _,
+                    lint_passed: _,
+                    review_approved: _,
+                    changed: _,
+                    notes: _,
+                    child_summaries: _,
+                    triage: _,
+                    action_outcome: _,
+                    action_key: _,
+                    requirements: _,
+                    debug: _,
+                    coding: _,
+                    review_issues: _,
+                    filed_issue: _,
+                    executed_role: _,
+                    acceptance: _,
+                    result: _,
+                    report: _,
+                    hashes: _,
+                    items: _,
+                    calls: _,
+                    reason_code: _,
+                    votes: _,
+                    targets: _,
+                },
+        } = r;
+    };
+    let _check_respond = |r: RespondRequest| {
+        let RespondRequest {
+            run_token: _,
+            wait_id: _,
+            choice: _,
+            answer: _,
+            answered_by: _,
+            reason_code: _,
+            resume_state: _,
+            client_request_id: _,
+        } = r;
+    };
+    let _check_eval = |r: EvaluateRequest| {
+        let EvaluateRequest {
+            run_token: _,
+            kind: _,
+            autonomy: _,
+            issue: _,
+            receipt: _,
+        } = r;
+    };
+    let _check_doc = |d: DocumentSummary| {
+        let DocumentSummary {
+            kind: _,
+            sha256: _,
+            byte_len: _,
+            summary: _,
+        } = d;
+    };
+    let _check_child = |c: ChildRunSummary| {
+        let ChildRunSummary {
+            child_run_id: _,
+            outcome: _,
+            completion_proof: _,
+            summary_id: _,
+        } = c;
+    };
+    let _check_filed = |f: FiledIssue| {
+        let FiledIssue {
+            number: _,
+            url: _,
+            reused: _,
+            doc_location: _,
+        } = f;
+    };
+    let _check_finding = |f: ReviewIssueRef| {
+        let ReviewIssueRef {
+            id: _,
+            severity: _,
+            category: _,
+        } = f;
+    };
+
+    // 2. Hardened gate rejects free text in respond choice/wait_id, start run_context/cid,
+    //    evaluate issue, document summary, requirements questions, action_key, and triage.
+    let bad_choice = RespondRequest {
+        run_token: "tok".into(),
+        wait_id: Some("w-1".into()),
+        choice: Some("approve and ship the billing fix".into()),
+        answer: None,
+        answered_by: Some(AnsweredBy::User),
+        reason_code: None,
+        resume_state: None,
+        client_request_id: Some("cid-1".into()),
+    };
+    assert!(tamma_brain_client::client::validate_respond(&bad_choice).is_err());
+
+    let bad_eval = EvaluateRequest {
+        run_token: "tok".into(),
+        kind: EvaluateKind::Ambiguity,
+        autonomy: AutonomyLevel::Guided,
+        issue: Some(IssueContext {
+            title: CANARY_TITLE.into(),
+            summary: String::new(),
+            labels: vec![],
+            language: None,
+        }),
+        receipt: None,
+    };
+    assert!(tamma_brain_client::client::validate_evaluate(&bad_eval).is_err());
+
+    let mut bad_doc_receipt = tamma_brain_client::build_receipt(vec![]);
+    bad_doc_receipt.documents.push(DocumentSummary {
+        kind: DocumentKind::Plan,
+        sha256: "a".repeat(64),
+        byte_len: 10,
+        summary: "secret plan summary".into(),
+    });
+    assert!(tamma_brain_client::client::validate_receipt(&bad_doc_receipt).is_err());
+
+    let mut bad_req_q = tamma_brain_client::build_receipt(vec![]);
+    bad_req_q.requirements = Some(RequirementsReceipt {
+        questions: Some(vec![WaitQuestion {
+            id: Some("q1".into()),
+            text: "What is the customer's billing email?".into(),
+            options: vec!["option 1".into()],
+        }]),
+        ..Default::default()
+    });
+    assert!(tamma_brain_client::client::validate_receipt(&bad_req_q).is_err());
+
+    let mut bad_action = tamma_brain_client::build_receipt(vec![]);
+    bad_action.action_key = Some("custom secret action".into());
+    assert!(tamma_brain_client::client::validate_receipt(&bad_action).is_err());
+
+    let mut bad_triage = tamma_brain_client::build_receipt(vec![]);
+    bad_triage.triage = Some(TriageReceipt {
+        kind: Some("secret-custom-kind".into()),
+        ..Default::default()
+    });
+    assert!(tamma_brain_client::client::validate_receipt(&bad_triage).is_err());
+
+    // 3. Echoing an already-assigned finding wire id keeps it unchanged (Brain #3), and
+    //    replayed save_local_request never overwrites the original request (Astra P2).
+    let store = tamma_brain_client::store::BrainStore::open_in_memory().unwrap();
+    store
+        .save_local_request("run-imm", CANARY_TITLE, CANARY_SUMMARY)
+        .unwrap();
+    store
+        .save_local_request("run-imm", "OVERWRITTEN", "OVERWRITTEN")
+        .unwrap();
+    let kept = store.local_request("run-imm").unwrap().unwrap();
+    assert_eq!(kept.title, CANARY_TITLE);
+    assert_eq!(kept.summary, CANARY_SUMMARY);
+
+    let first = store
+        .map_finding_id("run-imm", "checkout-bug", "major", "security")
+        .unwrap();
+    let echoed = store
+        .map_finding_id("run-imm", &first, "major", "security")
+        .unwrap();
+    assert_eq!(first, echoed, "echoed wire finding id must stay unchanged");
+}

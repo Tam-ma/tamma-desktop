@@ -1746,10 +1746,11 @@ impl BrainService {
                 .map(|(s, i)| (s, i, route))?,
             None => driver.start_routed(&req).await?,
         };
-        // Save the real request title and summary locally on this computer BEFORE running any
-        // step, so every step (including child/part runs and restarts) receives the request
-        // locally while the server only ever saw `title: "-"` and `summary: ""`.
-        if local_title != crate::protocol::WIRE_REQUEST_TITLE || !local_summary.is_empty() {
+        // Save the real request title and summary locally on this computer ONLY on first insert
+        // (never overwriting an active run's request on a replayed `client_request_id`).
+        if inserted
+            && (local_title != crate::protocol::WIRE_REQUEST_TITLE || !local_summary.is_empty())
+        {
             self.store
                 .save_local_request(&started.run_id, &local_title, &local_summary)?;
         }

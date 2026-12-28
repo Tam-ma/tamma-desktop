@@ -453,6 +453,7 @@ impl RemoteWorkflowBrain {
 
     /// `POST /v1/workflows/evaluate`.
     pub async fn evaluate(&self, req: &EvaluateRequest) -> BrainResult<EvaluateResponse> {
+        validate_evaluate(req)?;
         self.post(paths::EVALUATE, req, None).await
     }
 
@@ -911,10 +912,177 @@ fn clip(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
-/// Central outgoing allowlist gate for `POST /v1/workflows/next-step`. Refuses any
-/// disallowed field or free text before the request leaves this machine.
-pub fn validate_next_step(req: &NextStepRequest) -> BrainResult<()> {
-    let r = &req.receipt;
+fn is_closed_id_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_question_fingerprint(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("q-") else {
+        return false;
+    };
+    (8..=78).contains(&hex.len())
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_issue_context(
+    workflow_id: &str,
+    issue: &crate::protocol::IssueContext,
+) -> BrainResult<()> {
+    if issue.title != crate::protocol::WIRE_REQUEST_TITLE {
+        return Err(BrainClientError::Invalid(format!(
+            "desktop start issue title must be `{}` (request text stays on this computer)",
+            crate::protocol::WIRE_REQUEST_TITLE
+        )));
+    }
+    if !issue.summary.is_empty() {
+        return Err(BrainClientError::Invalid(
+            "desktop start issue summary must be empty (request text stays on this computer)"
+                .into(),
+        ));
+    }
+    let labels_ok = if workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
+        issue.labels.len() <= limits::MAX_LABELS
+            && issue
+                .labels
+                .iter()
+                .all(|l| crate::triage::allow_tamma_label(l).is_some())
+    } else {
+        let allowed_labels = crate::devruns::allowed_labels(&issue.labels);
+        issue.labels.len() <= limits::MAX_LABELS
+            && issue.labels.len() == allowed_labels.len()
+            && issue
+                .labels
+                .iter()
+                .all(|l| allowed_labels.iter().any(|a| a == l))
+    };
+    if !labels_ok {
+        return Err(BrainClientError::Invalid(
+            "desktop start labels must be closed kind/bug/revision labels only".into(),
+        ));
+    }
+    if issue.language.is_some() {
+        return Err(BrainClientError::Invalid(
+            "desktop start issue language must be omitted".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates every field of a [`StepReceipt`] against the Desktop outgoing allowlist.
+pub fn validate_receipt(r: &crate::protocol::StepReceipt) -> BrainResult<()> {
+    if r.documents.len() > limits::MAX_DOCUMENTS {
+        return Err(BrainClientError::Invalid(format!(
+            "receipt may carry at most {} documents",
+            limits::MAX_DOCUMENTS
+        )));
+    }
+    for doc in &r.documents {
+        if !is_valid_sha256_hex(&doc.sha256)
+            || !crate::protocol::is_allowed_document_label(&doc.summary)
+        {
+            return Err(BrainClientError::Invalid(
+                "receipt document must carry a 64-hex sha256 and a closed label only".into(),
+            ));
+        }
+    }
+    if r.child_summaries.len() > limits::MAX_CHILD_SUMMARIES {
+        return Err(BrainClientError::Invalid(format!(
+            "receipt may carry at most {} child summaries",
+            limits::MAX_CHILD_SUMMARIES
+        )));
+    }
+    for child in &r.child_summaries {
+        if !is_closed_id_token(&child.child_run_id, limits::MAX_ID_CHARS)
+            || child
+                .summary_id
+                .as_deref()
+                .is_some_and(|id| !is_closed_id_token(id, limits::MAX_ID_CHARS))
+            || child.completion_proof.is_empty()
+            || child.completion_proof.len() > 4096
+            || child
+                .completion_proof
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(BrainClientError::Invalid(
+                "child_summaries must carry only closed ids and opaque completion proofs".into(),
+            ));
+        }
+    }
+    if let Some(action_key) = r.action_key.as_deref() {
+        if !crate::protocol::is_delivery_action(action_key) {
+            return Err(BrainClientError::Invalid(format!(
+                "receipt action_key `{action_key}` is not an allowed delivery action"
+            )));
+        }
+    }
+    if let Some(req_rec) = r.requirements.as_ref() {
+        if let Some(questions) = req_rec.questions.as_deref() {
+            if questions.len() > 5 {
+                return Err(BrainClientError::Invalid(
+                    "requirements receipt may carry at most 5 questions".into(),
+                ));
+            }
+            for q in questions {
+                let id_ok = q.id.as_deref().is_none_or(|id| is_closed_id_token(id, 32));
+                let text_ok = is_valid_question_fingerprint(&q.text);
+                let opts_ok = q.options.len() <= 5
+                    && q.options
+                        .iter()
+                        .enumerate()
+                        .all(|(i, o)| *o == format!("option {}", i + 1));
+                if !id_ok || !text_ok || !opts_ok {
+                    return Err(BrainClientError::Invalid(
+                        "requirements questions must carry only q-<hex> fingerprints and numbered options".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(triage) = r.triage.as_ref() {
+        let sanitized = triage.sanitize();
+        if sanitized.as_ref() != Some(triage) {
+            return Err(BrainClientError::Invalid(
+                "triage receipt contains values outside the closed allowlist".into(),
+            ));
+        }
+    }
+    if let Some(result) = r.result.as_deref() {
+        if !crate::protocol::is_valid_receipt_result(result) {
+            return Err(BrainClientError::Invalid(format!(
+                "invalid receipt result `{result}`"
+            )));
+        }
+    }
+    if r.report.len() > crate::protocol::MAX_REPORT_FIELDS
+        || r.report
+            .iter()
+            .any(|(k, v)| !crate::protocol::is_valid_report_key(k) || !v.is_valid())
+    {
+        return Err(BrainClientError::Invalid(
+            "receipt report must carry only closed scalar values".into(),
+        ));
+    }
+    if r.hashes.len() > 4
+        || r.hashes
+            .iter()
+            .any(|(k, v)| !crate::protocol::is_valid_report_key(k) || !is_valid_sha256_hex(v))
+    {
+        return Err(BrainClientError::Invalid(
+            "receipt hashes must carry at most 4 closed keys with 64-hex sha256 values".into(),
+        ));
+    }
     if let Some(items) = r.items.as_deref() {
         let require_contiguous = r.child_summaries.is_empty();
         crate::protocol::validate_outbound_items(items, require_contiguous)
@@ -974,15 +1142,38 @@ pub fn validate_next_step(req: &NextStepRequest) -> BrainResult<()> {
     Ok(())
 }
 
+/// Central outgoing allowlist gate for `POST /v1/workflows/next-step`. Refuses any
+/// disallowed field or free text before the request leaves this machine.
+pub fn validate_next_step(req: &NextStepRequest) -> BrainResult<()> {
+    if !is_closed_id_token(&req.stage_id, limits::MAX_ID_CHARS) {
+        return Err(BrainClientError::Invalid(
+            "stage_id must be a closed identifier".into(),
+        ));
+    }
+    validate_receipt(&req.receipt)
+}
+
+/// Central outgoing allowlist gate for `POST /v1/workflows/evaluate`. Refuses any user issue
+/// text or disallowed receipt field before leaving this machine.
+pub fn validate_evaluate(req: &EvaluateRequest) -> BrainResult<()> {
+    if let Some(issue) = req.issue.as_ref() {
+        validate_issue_context("", issue)?;
+    }
+    if let Some(receipt) = req.receipt.as_ref() {
+        validate_receipt(receipt)?;
+    }
+    Ok(())
+}
+
 /// Client-side pre-validation and outgoing allowlist gate for `respond`.
 pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
     let id_ok = |v: &Option<String>| {
         v.as_deref()
-            .is_none_or(|s| !s.is_empty() && s.chars().count() <= limits::MAX_ID_CHARS)
+            .is_none_or(|s| is_closed_id_token(s, limits::MAX_ID_CHARS))
     };
     if !id_ok(&req.wait_id) || !id_ok(&req.choice) || !id_ok(&req.client_request_id) {
         return Err(BrainClientError::Invalid(format!(
-            "wait_id, choice and client_request_id must be 1-{} characters",
+            "wait_id, choice and client_request_id must be closed identifiers (1-{} of A-Za-z0-9._:-)",
             limits::MAX_ID_CHARS
         )));
     }
@@ -1057,56 +1248,24 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
             crate::protocol::MAX_REPORT_FIELDS
         )));
     }
-    if req.issue.title != crate::protocol::WIRE_REQUEST_TITLE {
-        return Err(BrainClientError::Invalid(format!(
-            "desktop start issue title must be `{}` (request text stays on this computer)",
-            crate::protocol::WIRE_REQUEST_TITLE
-        )));
-    }
-    if !req.issue.summary.is_empty() {
-        return Err(BrainClientError::Invalid(
-            "desktop start issue summary must be empty (request text stays on this computer)"
-                .into(),
-        ));
-    }
-    let labels_ok = if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
-        req.issue.labels.len() <= limits::MAX_LABELS
-            && req
-                .issue
-                .labels
-                .iter()
-                .all(|l| crate::triage::allow_tamma_label(l).is_some())
-    } else {
-        let allowed_labels = crate::devruns::allowed_labels(&req.issue.labels);
-        req.issue.labels.len() <= limits::MAX_LABELS
-            && req.issue.labels.len() == allowed_labels.len()
-            && req
-                .issue
-                .labels
-                .iter()
-                .all(|l| allowed_labels.iter().any(|a| a == l))
-    };
-    if !labels_ok {
-        return Err(BrainClientError::Invalid(
-            "desktop start labels must be closed kind/bug/revision labels only".into(),
-        ));
-    }
-    if req.issue.language.is_some() {
-        return Err(BrainClientError::Invalid(
-            "desktop start issue language must be omitted".into(),
-        ));
-    }
+    validate_issue_context(&req.workflow_id, &req.issue)?;
     if let Some(cid) = &req.client_request_id {
-        if cid.is_empty() || cid.len() > 128 {
+        if !is_closed_id_token(cid, 128) {
             return Err(BrainClientError::Invalid(
-                "client_request_id must be 1-128 characters".into(),
+                "client_request_id must be a closed identifier (1-128 of A-Za-z0-9._:-)".into(),
             ));
         }
     }
     if let Some(ctx) = &req.run_context {
-        if !ctx.is_bounded() {
+        let ctx_id_ok = |s: &str| is_closed_id_token(s, limits::MAX_RUN_CONTEXT_FIELD_CHARS);
+        if !ctx.is_bounded()
+            || !ctx_id_ok(&ctx.device_id)
+            || !ctx_id_ok(&ctx.thread_id)
+            || ctx.project_id.as_deref().is_some_and(|s| !ctx_id_ok(s))
+            || ctx.request_id.as_deref().is_some_and(|s| !ctx_id_ok(s))
+        {
             return Err(BrainClientError::Invalid(format!(
-                "run_context fields must be 1-{} characters",
+                "run_context fields must be closed identifiers (1-{} of A-Za-z0-9._:-)",
                 limits::MAX_RUN_CONTEXT_FIELD_CHARS
             )));
         }

@@ -1377,6 +1377,10 @@ pub struct DocumentSummary {
     pub summary: String,
 }
 
+pub(crate) fn is_allowed_document_label(label: &str) -> bool {
+    label.is_empty() || !unknown_document_label(label)
+}
+
 /// Only locally defined labels and reason codes may be serialized, including
 /// when a caller constructs an evaluation directly instead of using the driver.
 fn unknown_document_label(label: &str) -> bool {

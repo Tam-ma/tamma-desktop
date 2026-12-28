@@ -95,14 +95,15 @@ impl BrainDev {
 /// failure. An item that really failed (a build Tamma ran included) goes as `failed`.
 #[cfg(test)]
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
-    wire_receipt_for_run(r, "local", None)
+    let store = tamma_brain_client::BrainStore::open_in_memory().expect("in-memory brain store");
+    wire_receipt_for_run(r, "local", &store).expect("in-memory finding mapping")
 }
 
 pub(crate) fn wire_receipt_for_run(
     r: &StepReceipt,
     run_id: &str,
-    store: Option<&tamma_brain_client::BrainStore>,
-) -> WireReceipt {
+    store: &tamma_brain_client::BrainStore,
+) -> Result<WireReceipt> {
     // Whether the turn was stopped is the local policy's business, not the cell's; the names of
     // the new tests that already pass are the project's, and stay on this computer.
     let mut r = StepReceipt {
@@ -138,41 +139,24 @@ pub(crate) fn wire_receipt_for_run(
         filed.url = None;
     }
     // Map model-written finding ids to opaque per-run wire ids (`f-<8 hex>-<n>`) and normalize
-    // severity/category to closed allowlists before sending to the server.
+    // severity/category to closed allowlists before sending to the server. Fail closed on
+    // storage failure rather than substituting unstable positional fallback ids.
     if let Some(issues) = r.review_issues.as_mut() {
-        let mut fallback_hex = String::new();
-        for (idx, issue) in issues.iter_mut().enumerate() {
+        for issue in issues.iter_mut() {
             let norm_sev = tamma_brain_client::protocol::normalize_review_severity(&issue.severity);
             let norm_cat = tamma_brain_client::protocol::normalize_review_category(&issue.category);
-            let wire_id = match store {
-                Some(s) => s
-                    .map_finding_id(run_id, &issue.id, norm_sev, norm_cat)
-                    .unwrap_or_else(|_| {
-                        if fallback_hex.is_empty() {
-                            fallback_hex =
-                                tamma_brain_client::device::sha256_hex(run_id.as_bytes())[..8]
-                                    .to_owned();
-                        }
-                        format!("f-{fallback_hex}-{}", idx + 1)
-                    }),
-                None => {
-                    if fallback_hex.is_empty() {
-                        fallback_hex = tamma_brain_client::device::sha256_hex(run_id.as_bytes())
-                            [..8]
-                            .to_owned();
-                    }
-                    format!("f-{fallback_hex}-{}", idx + 1)
-                }
-            };
+            let wire_id = store
+                .map_finding_id(run_id, &issue.id, norm_sev, norm_cat)
+                .map_err(remote_error)?;
             issue.id = wire_id;
             issue.severity = norm_sev.to_owned();
             issue.category = norm_cat.to_owned();
             issue.assessment = None;
         }
     }
-    serde_json::to_value(&r)
+    Ok(serde_json::to_value(&r)
         .and_then(serde_json::from_value)
-        .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
+        .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape"))
 }
 
 /// Parses Engine 12 `tracker_action` (`action: "file_issue"`) parameters for devrun steps.
@@ -566,7 +550,7 @@ impl DevBackend for BrainDev {
             run_token: token.to_owned(),
             step_seq,
             stage_id: stage_id.to_owned(),
-            receipt: wire_receipt_for_run(receipt, run_id, Some(self.service.store())),
+            receipt: wire_receipt_for_run(receipt, run_id, self.service.store())?,
         };
         match self.block(self.service.devrun_next_step(&req)) {
             Ok(r) => Ok(advance(self.kind, r)),

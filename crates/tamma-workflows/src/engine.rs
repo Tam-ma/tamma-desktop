@@ -8094,6 +8094,25 @@ impl Workflows {
                 text.clone(),
             ));
         }
+        // Person's typed wait answers and directions saved locally for this work run (e.g.
+        // final acceptance send-back, refused commit, stopped part): injected whole, newest
+        // first, so coding parts and debug hand-offs always receive them across restarts.
+        if let Ok(kept) = self.cloud_outputs(&wf.workflow_id) {
+            let user_answers: Vec<String> = kept
+                .iter()
+                .rev()
+                .filter(|s| s.role == "user" && !s.text.trim().is_empty())
+                .map(|s| format!("[stage: {}]\n{}", s.stage_id, s.text))
+                .collect();
+            if !user_answers.is_empty() {
+                out.push((
+                    InputKind::Answers,
+                    format!("user-wait-answers:{}", wf.workflow_id),
+                    "The person's own answers and directions (newest first):".to_owned(),
+                    user_answers.join("\n\n"),
+                ));
+            }
+        }
         let implement_stage = work_stage.and_then(|s| s.split('/').next());
         let (plan_stage, test_spec_stage) = wf
             .graph

@@ -22,7 +22,6 @@ use super::receipt::{
 use super::store::{ExperimentNote, Facts, HypothesisNote, UnavailableCheck};
 use super::{coding, debug, Kind};
 use crate::ports::{closing_object, extract_json_object, PortError};
-use crate::requirements::stages::sha256_hex;
 use crate::service::lock;
 
 /// Native provider session to continue across same-role, same-model coding stages within
@@ -1225,13 +1224,18 @@ fn one_of(v: &Value, k: &str, allowed: &[&str]) -> Option<String> {
         .filter(|x| allowed.contains(&x.as_str()))
 }
 
-/// The hash a piece of local evidence text leaves as (`sha256:<hex>`); empty text stays empty.
+/// An opaque random wire reference (`sha256:<64 random lowercase hex>`) for a piece of local
+/// evidence or reason text; empty text stays empty. Never sends the plain SHA-256 of the text.
 pub fn evidence_ref(text: &str) -> String {
     let t = text.trim();
     if t.is_empty() {
         String::new()
     } else {
-        format!("sha256:{}", sha256_hex(t.as_bytes()))
+        format!(
+            "sha256:{:x}{:x}",
+            uuid::Uuid::new_v4().as_simple(),
+            uuid::Uuid::new_v4().as_simple()
+        )
     }
 }
 
