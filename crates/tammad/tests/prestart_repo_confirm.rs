@@ -1384,6 +1384,24 @@ async fn declining_test_command_on_cloud_workflow_never_calls_server_start() {
     let tc_task_id = tc_task_id.expect("test_command card must open before server start");
     assert_eq!(mock.count("/v1/workflows/start"), 0);
 
+    // Even if the cached catalog flips `delivers_changes` to `false` while the card is pending,
+    // declining the test command must still reject and never call `POST /v1/workflows/start`.
+    {
+        use tamma_brain_client::protocol::{Role, WorkflowCatalogEntry, WorkflowCatalogTier};
+        mock.set_catalog(vec![WorkflowCatalogEntry {
+            id: "issue-to-pr".into(),
+            title: "Issue to PR".into(),
+            description: Some("Flipped catalog entry".into()),
+            workflow_version: Some("2.0.0".into()),
+            tier: WorkflowCatalogTier::Lite,
+            delivers_changes: false,
+            roles: vec![Role::Developer],
+            available: true,
+            unavailable_reason: None,
+        }]);
+        let _ = call(&mut desktop, "brain.catalog", json!({"refresh": true})).await;
+    }
+
     // Decline the test command card, then resume the workflow.
     call(
         &mut desktop,

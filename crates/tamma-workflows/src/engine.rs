@@ -859,6 +859,7 @@ pub(crate) fn is_reserved_cloud_output_key(key: &str) -> bool {
             | "repo_confirm_wait"
             | "repo_confirm_expected"
             | "test_command_wait"
+            | "test_command_asked"
     )
 }
 
@@ -8598,7 +8599,9 @@ impl Workflows {
                         .unwrap_or(0)
                         > 0
                     || wf.outputs.contains_key("repo_confirm_wait")
-                    || wf.outputs.contains_key("test_command_wait");
+                    || wf.outputs.contains_key("repo_confirm_expected")
+                    || wf.outputs.contains_key("test_command_wait")
+                    || wf.outputs.contains_key("test_command_asked");
                 let reloaded_repo;
                 let wf = if prelim_delivers {
                     match self.repo_confirm_gate(wf)? {
@@ -8816,7 +8819,9 @@ impl Workflows {
                             .unwrap_or(0)
                             > 0
                         || latest.outputs.contains_key("repo_confirm_wait")
-                        || latest.outputs.contains_key("test_command_wait");
+                        || latest.outputs.contains_key("repo_confirm_expected")
+                        || latest.outputs.contains_key("test_command_wait")
+                        || latest.outputs.contains_key("test_command_asked");
                     if cont_delivers {
                         match self.repo_confirm_gate(&latest)? {
                             crate::repo_confirm::Stage::Ready => {}
