@@ -191,6 +191,7 @@ pub(crate) async fn dispatch(
             };
             super::providers::require_ready_for(state, None, &role_refs)?;
             let cached_dc = cached_delivers_changes(&brain, p.workflow_id.trim());
+            let pinned_project = standalone_project(state);
             // Only delivering playbooks need repository confirmation and a test command before start.
             let mut expected_repo: Option<String> = None;
             if cached_dc != Some(false) {
@@ -211,15 +212,29 @@ pub(crate) async fn dispatch(
                 {
                     return Ok(early);
                 }
-                // Re-check live `origin` immediately before starting in case it changed or was
-                // removed while waiting on the test-command card.
-                if let (Some(workflows), Some((project, folder)), Some(expected_slug)) = (
-                    state.workflows.as_ref(),
-                    standalone_project(state),
-                    expected_repo.as_deref(),
-                ) {
+                // Re-check pinned project identity and live `origin` immediately before starting
+                // in case the project became ambiguous or `origin` changed/disappeared while
+                // waiting on the test-command card.
+                if let Some(expected_slug) = expected_repo.as_deref() {
+                    let current_project = standalone_project(state);
+                    let (Some(workflows), Some((project, folder))) =
+                        (state.workflows.as_ref(), pinned_project.as_ref())
+                    else {
+                        return Err(RpcError::new(
+                            ErrorCode::Conflict,
+                            "The project context changed while waiting for confirmation. Please start the run again.",
+                        )
+                        .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
+                    };
+                    if current_project.as_ref() != Some(&(project.clone(), folder.clone())) {
+                        return Err(RpcError::new(
+                            ErrorCode::Conflict,
+                            "The active project changed while waiting for confirmation. Please start the run again.",
+                        )
+                        .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
+                    }
                     let live = workflows
-                        .live_github_push_target(&project, &folder)
+                        .live_github_push_target(project, folder)
                         .map_err(wf_error)?;
                     match live {
                         Some((_, live_slug)) if live_slug.eq_ignore_ascii_case(expected_slug) => {}
@@ -233,7 +248,6 @@ pub(crate) async fn dispatch(
                     }
                 }
             }
-            let pinned_project = standalone_project(state);
             match start_brain_workflow_run(
                 state,
                 &brain,
@@ -650,6 +664,7 @@ async fn wait_for_repo_confirm(
     guard: &tamma_workflows::repo_confirm::RepoConfirmWaiterGuard,
     deadline: Option<std::time::Instant>,
 ) -> Result<Option<tamma_workflows::repo_confirm::RepoConfirmState>, RpcError> {
+    use tamma_workflows::repo_confirm::RepoConfirmState;
     loop {
         if let Some(dl) = deadline {
             if guard.expire_if_unclaimed(dl) {
@@ -657,6 +672,18 @@ async fn wait_for_repo_confirm(
             }
         }
         if let Some(answer) = workflows.repo_confirm_answer(task_id).map_err(wf_error)? {
+            // For timed waiters, only consume an affirmative answer if the answer transaction
+            // explicitly claimed this waiter (i.e. returned `resumed: true`). If the answer
+            // crossed the deadline and returned `resumed: false`, do not start a duplicate run.
+            if deadline.is_some()
+                && matches!(
+                    answer,
+                    RepoConfirmState::Confirmed(_) | RepoConfirmState::LocalOnly
+                )
+                && !guard.is_claimed()
+            {
+                return Ok(None);
+            }
             return Ok(Some(answer));
         }
         tokio::time::sleep(TEST_COMMAND_POLL).await;

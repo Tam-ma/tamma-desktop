@@ -216,6 +216,17 @@ pub struct RepoConfirmWaiterGuard {
 }
 
 impl RepoConfirmWaiterGuard {
+    /// Returns `true` iff a committed `repo_confirm` answer explicitly claimed this waiter
+    /// before its deadline (coordinating with `claim_live_repo_confirm_waiters` so a waiter
+    /// can never consume an affirmative answer that already returned `resumed: false`).
+    pub fn is_claimed(&self) -> bool {
+        let Ok(map) = self.workflows.live_repo_confirm_waiters.lock() else {
+            return false;
+        };
+        map.get(&self.task_id)
+            .is_some_and(|entries| entries.iter().any(|(tok, _, c)| *tok == self.token && *c))
+    }
+
     /// Atomically checks whether this waiter has expired without being claimed by a
     /// committed `repo_confirm` answer. If it has expired and was NOT claimed, removes this
     /// waiter under the lock and returns `true` (meaning a later answer will see no live
@@ -885,5 +896,43 @@ mod tests {
         assert_eq!(validate_repo_slug("acme/app.git").unwrap(), "acme/app");
         assert_eq!(validate_repo_slug("repo:acme/app").unwrap(), "acme/app");
         assert!(validate_repo_slug("not-a-slug").is_err());
+    }
+
+    #[test]
+    fn mismatch_message_handles_empty_origin() {
+        let gone = mismatch_message("", "acme/app");
+        assert!(gone.contains("push address changed"));
+        assert!(!gone.contains("pushes to ,"));
+        let diff = mismatch_message("acme/app", "other/repo");
+        assert!(diff.contains("acme/app") && diff.contains("other/repo"));
+    }
+
+    #[test]
+    fn waiter_claim_and_expiry_never_disagree_across_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::service::WorkflowsConfig::new(
+            dir.path().join("wf"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = Workflows::open(cfg, crate::events::null_sink()).unwrap();
+
+        // Case 1: Answer arrives BEFORE deadline -> claimed=true, so even after deadline
+        // `expire_if_unclaimed` returns false and `is_claimed()` remains true.
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let g1 = wf.register_repo_confirm_waiter("task-1", Some(soon));
+        assert!(wf.claim_live_repo_confirm_waiters("task-1"));
+        assert!(g1.is_claimed());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(!g1.expire_if_unclaimed(soon));
+        assert!(g1.is_claimed());
+        drop(g1);
+
+        // Case 2: Answer arrives AFTER deadline -> claim returns false (resumed: false),
+        // and `g2.is_claimed()` is false so waiter cannot consume the late answer.
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let g2 = wf.register_repo_confirm_waiter("task-2", Some(past));
+        assert!(!wf.claim_live_repo_confirm_waiters("task-2"));
+        assert!(!g2.is_claimed());
+        assert!(g2.expire_if_unclaimed(past));
     }
 }
