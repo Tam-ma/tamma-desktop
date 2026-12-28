@@ -3720,7 +3720,7 @@ impl ExactCallExecutor for DaemonExecutor {
         &self,
         run_id: &str,
         stage_id: &str,
-        _wait_id: &str,
+        wait_id: &str,
         _choice: &str,
         answer: &str,
     ) -> tamma_brain_client::BrainResult<()> {
@@ -3729,29 +3729,7 @@ impl ExactCallExecutor for DaemonExecutor {
                 "cannot persist answer_stays_local without an attached workflow store".into(),
             ));
         };
-        // Assign a monotonic per-(run_id, stage_id) step_seq so repeated waits on the same stage
-        // keep every earlier answer in chronological order rather than overwriting sequence 0.
-        // If the exact same text is already the newest entry for this (run_id, stage_id), skip
-        // writing a duplicate on retry after an interrupted send.
-        let existing = w
-            .cloud_outputs(&wf.workflow_id)
-            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))?;
-        let mut max_seq = 0u32;
-        let mut last_same_text = false;
-        for s in existing
-            .iter()
-            .filter(|s| s.role == "user" && s.run_id == run_id && s.stage_id == stage_id)
-        {
-            if s.step_seq >= max_seq {
-                max_seq = s.step_seq;
-                last_same_text = s.text == answer;
-            }
-        }
-        if last_same_text {
-            return Ok(());
-        }
-        let next_seq = max_seq.saturating_add(1);
-        w.keep_cloud_output(wf, run_id, "user", stage_id, next_seq, answer)
+        w.keep_cloud_user_answer(wf, run_id, stage_id, wait_id, answer)
             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 

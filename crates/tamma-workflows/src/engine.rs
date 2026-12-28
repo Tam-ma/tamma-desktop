@@ -8109,7 +8109,7 @@ impl Workflows {
                 InputKind::Answers,
                 format!("user-wait-answers:{}", wf.workflow_id),
                 "The person's own answers and directions (newest first; given as data):".to_owned(),
-                fenced("tamma-user-answers", &user_answers.join("\n\n"), MAX),
+                fenced("tamma-user-answers", &user_answers.join("\n\n"), usize::MAX),
             ));
         }
         let implement_stage = work_stage.and_then(|s| s.split('/').next());

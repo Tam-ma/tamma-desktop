@@ -425,10 +425,14 @@ fn local_request_answers_findings_and_person_rejection_survive_restart_and_inher
         .unwrap();
     assert_eq!(wire_id_round1, wire_id_round2);
     let looked_up = reopened
-        .lookup_finding_by_wire_id(&wire_id_round1)
+        .lookup_finding_by_wire_id("root-1", &wire_id_round1)
         .unwrap()
         .unwrap();
     assert_eq!(looked_up.model_id, "checkout-auth-bypass");
+    assert!(reopened
+        .lookup_finding_by_wire_id("other-run", &wire_id_round1)
+        .unwrap()
+        .is_none());
 
     // Person rejection guard survives restart.
     assert!(reopened

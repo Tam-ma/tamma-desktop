@@ -819,13 +819,18 @@ impl BrainStore {
         Ok(wire_id)
     }
 
-    /// Resolves an opaque wire finding id (`f-<8 hex>-<n>`) back to the local finding record.
-    pub fn lookup_finding_by_wire_id(&self, wire_id: &str) -> BrainResult<Option<LocalFinding>> {
+    /// Resolves an opaque wire finding id (`f-<8 hex>-<n>`) back to the local finding record,
+    /// strictly scoped to `run_id` so one run's brief can never disclose another run's findings.
+    pub fn lookup_finding_by_wire_id(
+        &self,
+        run_id: &str,
+        wire_id: &str,
+    ) -> BrainResult<Option<LocalFinding>> {
         self.lock()?
             .query_row(
                 "SELECT run_id, wire_id, model_id, severity, category
-                 FROM brain_local_findings WHERE wire_id = ?1",
-                params![wire_id],
+                 FROM brain_local_findings WHERE run_id = ?1 AND wire_id = ?2",
+                params![run_id, wire_id],
                 |r| {
                     Ok(LocalFinding {
                         run_id: r.get(0)?,

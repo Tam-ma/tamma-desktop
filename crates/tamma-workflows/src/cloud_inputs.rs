@@ -75,6 +75,11 @@ pub struct KeptStep {
     /// Empty on legacy rows written before plan-hash binding; use [`KeptStep::effective_sha256`].
     #[serde(default)]
     pub sha256: String,
+    /// For `role == "user"` wait answers, the `wait_id` that produced this answer so retries of
+    /// the same wait replace in place while distinct waits on the same stage each keep their own
+    /// monotonic sequence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
 }
 
 impl KeptStep {
@@ -334,6 +339,61 @@ fn is_plan(s: &KeptStep) -> bool {
 }
 
 impl Workflows {
+    /// Atomically persists a person's wait answer for `(run_id, stage_id, wait_id)` inside a
+    /// single SQLite transaction. Retrying the same `wait_id` replaces its text in place;
+    /// distinct `wait_id`s on the same stage allocate monotonic `step_seq` values so identical
+    /// text across distinct waits is preserved and concurrent writers cannot overwrite each other.
+    pub fn keep_cloud_user_answer(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        stage_id: &str,
+        wait_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let existing_seq = steps
+                .iter()
+                .find(|s| {
+                    s.role == "user" && s.run_id == run_id && s.wait_id.as_deref() == Some(wait_id)
+                })
+                .map(|s| s.step_seq);
+            let step_seq = match existing_seq {
+                Some(seq) => {
+                    steps.retain(|s| {
+                        !(s.role == "user"
+                            && s.run_id == run_id
+                            && s.wait_id.as_deref() == Some(wait_id))
+                    });
+                    seq
+                }
+                None => steps
+                    .iter()
+                    .filter(|s| s.role == "user" && s.run_id == run_id && s.stage_id == stage_id)
+                    .map(|s| s.step_seq)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            };
+            let truncated = text.len() > MAX_TEXT;
+            let sha256 = crate::requirements::stages::sha256_hex(text.as_bytes());
+            steps.push(KeptStep {
+                run_id: run_id.to_owned(),
+                role: "user".to_owned(),
+                stage_id: stage_id.to_owned(),
+                step_seq,
+                text: cut(text, MAX_TEXT),
+                truncated,
+                sha256,
+                wait_id: Some(wait_id.to_owned()),
+            });
+            inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
+        })
+    }
+
     /// Keeps one step's output (the text the server only has a hash of) for later steps.
     pub fn keep_cloud_output(
         &self,
@@ -364,6 +424,7 @@ impl Workflows {
                 text: cut(text, MAX_TEXT),
                 truncated,
                 sha256,
+                wait_id: None,
             });
             let evicted = evict_excess(&mut steps, &hash_locks(tx, &wf.workflow_id)?);
             let mut tombstones: std::collections::BTreeMap<String, Vec<String>> =
@@ -608,7 +669,10 @@ impl Workflows {
         let id_of = |s: &KeptStep| format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq);
         for req_stage in step.reads_stages {
             match kept.iter().rev().find(|s| {
-                s.stage_id == *req_stage && !s.run_id.is_empty() && s.run_id == step.run_id
+                s.role != "user"
+                    && s.stage_id == *req_stage
+                    && !s.run_id.is_empty()
+                    && s.run_id == step.run_id
             }) {
                 None => set.mark_missing_stage(req_stage),
                 Some(s) if s.text.trim().is_empty() => set.mark_missing_stage(req_stage),
@@ -1591,6 +1655,7 @@ mod plan_binding_tests {
             text: format!("cut body{CUT_MARKER}"),
             truncated: false,
             sha256: String::new(),
+            wait_id: None,
         };
         assert!(legacy.is_truncated());
         assert_eq!(

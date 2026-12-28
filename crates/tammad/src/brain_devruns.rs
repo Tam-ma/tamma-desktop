@@ -408,8 +408,13 @@ pub(crate) fn decision(kind: Kind, d: Decision) -> DevDecision {
 }
 
 /// Appends a local legend (`f-<8 hex>-<n> = <reviewer's local id>`) to any server brief that
-/// mentions opaque wire finding ids so repair/review turns know which local finding is meant.
-fn append_local_finding_legend(brief: &mut String, store: &tamma_brain_client::BrainStore) {
+/// mentions opaque wire finding ids belonging to `run_id` so repair/review turns know which
+/// local finding is meant without ever disclosing another run's findings.
+fn append_local_finding_legend(
+    brief: &mut String,
+    run_id: &str,
+    store: &tamma_brain_client::BrainStore,
+) {
     let mut seen = Vec::new();
     let mut rest = brief.as_str();
     while let Some(pos) = rest.find("f-") {
@@ -427,7 +432,7 @@ fn append_local_finding_legend(brief: &mut String, store: &tamma_brain_client::B
     }
     let mut legend = Vec::new();
     for wire_id in seen {
-        if let Ok(Some(found)) = store.lookup_finding_by_wire_id(&wire_id) {
+        if let Ok(Some(found)) = store.lookup_finding_by_wire_id(run_id, &wire_id) {
             legend.push(format!("- {wire_id} = {}", found.model_id));
         }
     }
@@ -437,10 +442,15 @@ fn append_local_finding_legend(brief: &mut String, store: &tamma_brain_client::B
     }
 }
 
-fn advance(kind: Kind, r: NextStepResponse, store: &tamma_brain_client::BrainStore) -> DevAdvance {
+fn advance(
+    kind: Kind,
+    r: NextStepResponse,
+    run_id: Option<&str>,
+    store: &tamma_brain_client::BrainStore,
+) -> DevAdvance {
     let mut dec = decision(kind, r.decision);
-    if let DevDecision::Execute { ref mut brief, .. } = dec {
-        append_local_finding_legend(brief, store);
+    if let (Some(rid), DevDecision::Execute { ref mut brief, .. }) = (run_id, &mut dec) {
+        append_local_finding_legend(brief, rid, store);
     }
     DevAdvance {
         token: r.run_token,
@@ -587,7 +597,7 @@ impl DevBackend for BrainDev {
             receipt: wire_receipt_for_run(receipt, run_id, self.service.store())?,
         };
         match self.block(self.service.devrun_next_step(&req)) {
-            Ok(r) => Ok(advance(self.kind, r, self.service.store())),
+            Ok(r) => Ok(advance(self.kind, r, Some(run_id), self.service.store())),
             Err(e) => refused(token, e),
         }
     }
@@ -606,7 +616,7 @@ impl DevBackend for BrainDev {
             self.service
                 .devrun_respond(token, wait_id, choice, answer, by),
         ) {
-            Ok(r) => Ok(advance(self.kind, r, self.service.store())),
+            Ok(r) => Ok(advance(self.kind, r, None, self.service.store())),
             Err(e) => answer_refused(token, answered_by, e),
         }
     }
@@ -618,7 +628,7 @@ impl DevBackend for BrainDev {
             // Any other answer is an error: the token stays for the next resume.
             Ok(mut r) => {
                 r.decision = cancel_answer(r.decision)?;
-                Ok(advance(self.kind, r, self.service.store()))
+                Ok(advance(self.kind, r, None, self.service.store()))
             }
             Err(e) => cancel_refused(token, e),
         }
@@ -1066,10 +1076,18 @@ mod tests {
             .map_finding_id("run-legend", "nan-sort", "major", "other")
             .unwrap();
         let mut brief = format!("Open findings: {wire_id} (major, other). Please fix.");
-        append_local_finding_legend(&mut brief, &store);
+        append_local_finding_legend(&mut brief, "run-legend", &store);
         assert!(
             brief.contains(&format!("- {wire_id} = nan-sort")),
             "expected local finding legend in brief: {brief}"
+        );
+        // A different run's brief referencing the same wire id must never disclose `run-legend`'s
+        // private reviewer finding id.
+        let mut other_brief = format!("Open findings: {wire_id} (major, other). Please fix.");
+        append_local_finding_legend(&mut other_brief, "other-run", &store);
+        assert!(
+            !other_brief.contains("nan-sort"),
+            "cross-run finding id must not be disclosed: {other_brief}"
         );
     }
 

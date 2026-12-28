@@ -347,6 +347,18 @@ mod tests {
                 "PRIVATE-COMMIT-DIRECTION-b2c3d4",
             )
             .unwrap();
+            // Add >36 KiB of older answers so total user answers exceed 32 KiB; the newest answer
+            // must still survive whole (never truncated by `fenced(..., MAX)` keeping the tail).
+            for i in 0..10 {
+                exec.on_local_wait_answer(
+                    "issue-run-1",
+                    "plan",
+                    &format!("w-bulk-{i}"),
+                    "revise",
+                    &format!("OLDER-BULK-{i}-{}", "x".repeat(4000)),
+                )
+                .unwrap();
+            }
             exec.on_local_wait_answer(
                 "issue-run-1",
                 "implement",
