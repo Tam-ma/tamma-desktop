@@ -45,9 +45,25 @@ type Call = (op: DaemonOp) => Promise<unknown>;
 export class StatusAnswerStore {
   byProject = $state<Record<string, ProjectStatusAnswer>>({});
   private seq = new Map<string, number>();
+  private ownRuns = new Map<string, Set<string>>();
 
   get(projectId: string | null | undefined): ProjectStatusAnswer | null {
     return projectId ? (this.byProject[projectId] ?? null) : null;
+  }
+
+  /** Workflow ids of `status-answer` runs this store itself started for `projectId`. */
+  ownRunIds(projectId: string | null | undefined): ReadonlySet<string> | undefined {
+    return projectId ? this.ownRuns.get(projectId) : undefined;
+  }
+
+  private recordOwnRun(projectId: string, workflowId: string | null | undefined): void {
+    if (!workflowId) return;
+    let ids = this.ownRuns.get(projectId);
+    if (!ids) {
+      ids = new Set();
+      this.ownRuns.set(projectId, ids);
+    }
+    ids.add(workflowId);
   }
 
   /** Whether the project has no good answer, or one older than `STATUS_STALE_AFTER_MS`. */
@@ -72,6 +88,7 @@ export class StatusAnswerStore {
     let error: StatusAnswerError;
     try {
       const answer = decodeStatusAnswer(await call({ op: "workflow_status_answer", project_id: projectId }));
+      if (answer?.workflowId) this.recordOwnRun(projectId, answer.workflowId);
       if (this.seq.get(projectId) !== seq) return;
       if (answer && answer.status === "completed") {
         this.byProject[projectId] = {
@@ -121,6 +138,7 @@ export class StatusAnswerStore {
   reset(): void {
     this.byProject = {};
     this.seq.clear();
+    this.ownRuns.clear();
   }
 }
 

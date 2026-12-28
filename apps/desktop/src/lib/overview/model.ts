@@ -40,17 +40,34 @@ export function overviewStatusFingerprint(
   state: Pick<DaemonState, "workflowRuns" | "decisions" | "tasks" | "completions" | "subThreads" | "projects">,
   approvals: readonly OverviewApproval[],
   projectId: string,
+  ignoredWorkflowIds?: ReadonlySet<string>,
 ): string {
+  const statusRunIds = new Set<string>(ignoredWorkflowIds);
+  for (const r of Object.values(state.workflowRuns)) {
+    if (isStatusAnswerRun(r)) statusRunIds.add(r.workflowId);
+  }
   const parts: string[] = [];
   for (const r of Object.values(state.workflowRuns)) {
-    if (r.projectId !== projectId || isStatusAnswerRun(r)) continue;
+    if (r.projectId !== projectId || statusRunIds.has(r.workflowId)) continue;
     const stages = Object.values(r.stages).map((st) => `${st.stageId}=${st.status}`).join(",");
     parts.push(`r|${r.workflowId}|${r.status}|${r.currentStageId ?? ""}|${stages}`);
   }
-  for (const d of state.decisions) if (!d.projectId || d.projectId === projectId) parts.push(`d|${d.id}|${d.status}|${d.lawhStatus ?? ""}`);
+  for (const d of state.decisions) {
+    if ((!d.projectId || d.projectId === projectId) && (!d.workflowId || !statusRunIds.has(d.workflowId))) {
+      parts.push(`d|${d.id}|${d.status}|${d.lawhStatus ?? ""}`);
+    }
+  }
   for (const t of state.tasks) if (!t.projectId || t.projectId === projectId) parts.push(`t|${t.id}|${t.status}`);
-  for (const c of Object.values(state.completions)) if (!c.projectId || c.projectId === projectId) parts.push(`c|${c.id}|${c.verdict}|${c.closed ? 1 : 0}`);
-  for (const s of state.subThreads) if (s.projectId === projectId) parts.push(`s|${s.id}|${s.status}`);
+  for (const c of Object.values(state.completions)) {
+    if ((!c.projectId || c.projectId === projectId) && (!c.workflowId || !statusRunIds.has(c.workflowId))) {
+      parts.push(`c|${c.id}|${c.verdict}|${c.closed ? 1 : 0}`);
+    }
+  }
+  for (const s of state.subThreads) {
+    if (s.projectId === projectId && (!s.workflowId || !statusRunIds.has(s.workflowId))) {
+      parts.push(`s|${s.id}|${s.status}`);
+    }
+  }
   for (const a of approvals) if (!a.projectId || a.projectId === projectId) parts.push(`a|${a.turnId}|${a.requestId}`);
   const pr = state.projects.find((p) => p.id === projectId)?.pr;
   if (pr) parts.push(`p|${pr.number}|${pr.state}|${pr.checks}`);
@@ -437,7 +454,14 @@ export function buildOverviewModel({ state, approvals, lawhEnabled, subThreads, 
 
   const projectTasks = state.tasks.filter((t) => !projectId || !t.projectId || t.projectId === projectId);
   const projectMilestones = state.milestones.filter((m) => !projectId || !m.projectId || m.projectId === projectId);
-  const projectSubThreads = (subThreads ?? state.subThreads).filter((s) => !projectId || s.projectId === projectId);
+  const statusRunIds = new Set(
+    Object.values(state.workflowRuns)
+      .filter((r) => isStatusAnswerRun(r))
+      .map((r) => r.workflowId),
+  );
+  const projectSubThreads = (subThreads ?? state.subThreads).filter(
+    (s) => (!projectId || s.projectId === projectId) && (!s.workflowId || !statusRunIds.has(s.workflowId)),
+  );
   const projectApprovals = approvals.filter((a) => !projectId || !a.projectId || a.projectId === projectId);
   const projectDecisions = state.decisions.filter((d) => {
     if (projectId && d.projectId && d.projectId !== projectId) return false;

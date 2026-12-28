@@ -46,7 +46,9 @@
 
   // -- Status: the `status-answer` flow's sourced claims --------------------------
   const projectId = $derived(model.project?.id ?? null);
-  const fingerprint = $derived(projectId ? overviewStatusFingerprint(daemon.state, daemon.approvals, projectId) : null);
+  const fingerprintFor = (pid: string) =>
+    overviewStatusFingerprint(daemon.state, daemon.approvals, pid, statusAnswers.ownRunIds(pid));
+  const fingerprint = $derived(projectId ? fingerprintFor(projectId) : null);
   const statusEntry = $derived(statusAnswers.get(projectId));
   const lines = $derived(statusEntry?.answer ? statusLinesFromAnswer(statusEntry.answer, (k, p) => i18n.t(k, p)) : null);
   const connected = $derived(daemon.connection.phase === "connected");
