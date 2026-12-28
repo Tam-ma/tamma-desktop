@@ -991,3 +991,67 @@ async fn a_refused_local_operation_returns_before_a_daemon_frame_is_sent() {
         Poll::Pending
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn different_version_idle_service_is_shut_down_cleanly_instead_of_attaching() {
+    use std::sync::atomic::Ordering;
+    let daemon = daemon_client::tests::mock::spawn_version("old-idle", "0.1.26").await;
+    let link = Arc::new(DaemonLink {
+        seam: TestSeam {
+            root: Some(daemon.root.clone()),
+            tammad: Some(daemon.root.join("missing-sidecar")),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = tauri::test::mock_app();
+    let status = link.ensure_connected(app.handle()).await;
+    // Idle older service was asked to shut down cleanly and we did not attach to it.
+    assert!(daemon.shutdown_seen.load(Ordering::SeqCst));
+    assert!(!status.connected);
+    // Tried to launch its own replacement (missing-sidecar fails with LAUNCH_FAILED).
+    assert_eq!(status.error_code, Some(start_code::LAUNCH_FAILED));
+    std::fs::remove_dir_all(daemon.root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn different_version_busy_service_is_never_shut_down_or_silently_attached() {
+    use std::sync::atomic::Ordering;
+    let daemon = daemon_client::tests::mock::spawn_version("old-busy", "0.1.26").await;
+    daemon.activity.store(1, Ordering::SeqCst);
+    let link = Arc::new(DaemonLink {
+        seam: TestSeam {
+            root: Some(daemon.root.clone()),
+            tammad: Some(daemon.root.join("missing-sidecar")),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = tauri::test::mock_app();
+    let status = link.ensure_connected(app.handle()).await;
+    assert!(!daemon.shutdown_seen.load(Ordering::SeqCst));
+    assert!(!status.connected);
+    assert_eq!(status.error_code, Some(start_code::OLD_SERVICE_BUSY));
+    std::fs::remove_dir_all(daemon.root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn different_version_service_without_activity_call_reports_manual_steps() {
+    use std::sync::atomic::Ordering;
+    let daemon =
+        daemon_client::tests::mock::spawn_version_without_activity("old-no-act", "0.1.26").await;
+    let link = Arc::new(DaemonLink {
+        seam: TestSeam {
+            root: Some(daemon.root.clone()),
+            tammad: Some(daemon.root.join("missing-sidecar")),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = tauri::test::mock_app();
+    let status = link.ensure_connected(app.handle()).await;
+    assert!(!daemon.shutdown_seen.load(Ordering::SeqCst));
+    assert!(!status.connected);
+    assert_eq!(status.error_code, Some(start_code::OLD_SERVICE_MANUAL));
+    std::fs::remove_dir_all(daemon.root).unwrap();
+}
