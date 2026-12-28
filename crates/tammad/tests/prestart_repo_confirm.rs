@@ -1236,3 +1236,79 @@ async fn withdrawing_consent_while_test_command_pending_blocks_deferred_start() 
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_catalog_override_enforces_repo_confirm_before_directive_one() {
+    use tamma_brain_client::protocol::{Role, WorkflowCatalogEntry, WorkflowCatalogTier};
+
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    mock.set_catalog(vec![WorkflowCatalogEntry {
+        id: "pinned-override".into(),
+        title: "Pinned override".into(),
+        description: Some("Stale catalog says non-delivering".into()),
+        workflow_version: Some("2.0.0".into()),
+        tier: WorkflowCatalogTier::Lite,
+        delivers_changes: false,
+        roles: vec![Role::Developer],
+        available: true,
+        unavailable_reason: None,
+    }]);
+    mock.set_start_delivers_changes("pinned-override", Some(true));
+
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN, "101", "alice");
+
+    let repo = home.dir.path().join("stale-catalog-repo");
+    init_repo(&repo, Some("https://github.com/acme/app.git"));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.connectors.transport = fake.clone();
+    cfg.schedule_tick = None;
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    let mut desktop = client(&daemon).await;
+    setup_brain_ready(&mut desktop).await;
+
+    let proj = call(&mut desktop, "project.add", json!({"path": repo})).await;
+    let project_id = proj["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({
+            "account_id": "gh-1",
+            "kind": "github",
+            "credential": {"secret": GH_TOKEN},
+            "scopes": ["repo"],
+            "bindings": [{"project_id": project_id, "purpose": "forge"}]
+        }),
+    )
+    .await;
+    // Test command is already confirmed, but repository is NOT confirmed.
+    confirm_test_command(&mut desktop, &repo, &["true"]).await;
+
+    // Populate the cached catalog with `delivers_changes: false`.
+    let _ = call(&mut desktop, "brain.catalog", json!({"refresh": true})).await;
+
+    let receipts_before = mock.receipts().len();
+    let started = call(
+        &mut desktop,
+        "brain.run.start",
+        json!({"workflow_id": "pinned-override", "issue": {"title": "Stale catalog check"}}),
+    )
+    .await;
+    assert_eq!(
+        started["status"],
+        json!("awaiting_repo_confirm"),
+        "stale catalog override must enforce repo_confirm before directive 1: {started}"
+    );
+    assert!(started["run_id"].is_null());
+    assert_eq!(
+        mock.receipts().len(),
+        receipts_before,
+        "no directive may execute before repository confirmation"
+    );
+
+    daemon.shutdown().await;
+}

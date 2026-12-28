@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use crate::engine::{Step, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
+use crate::ports::PushTargetCheck;
 use crate::service::Workflows;
 use crate::tasks::{
     consume_bookmark, create_task, get_task, open_bookmark, Gate, NewTask, RespondParams, TaskItem,
@@ -514,6 +515,34 @@ impl Workflows {
         }
     }
 
+    /// Returns whether a delivering cloud run for `wf` already satisfies repository confirmation
+    /// (local-only, no GitHub push target, or `origin` matches the confirmed project repo).
+    pub fn cloud_repo_confirm_ready(&self, wf: &WorkflowRow) -> Result<bool> {
+        if wf.params["local_only"] == true {
+            return Ok(true);
+        }
+        let Some(repo) = wf
+            .params
+            .get("repo_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(Path::new)
+        else {
+            return Ok(true);
+        };
+        let project = if wf.project_id.trim().is_empty() {
+            crate::orc::DEFAULT_PROJECT
+        } else {
+            wf.project_id.as_str()
+        };
+        match self.check_push_target(project, repo)? {
+            PushTargetCheck::Confirmed(_)
+            | PushTargetCheck::LocalOnly
+            | PushTargetCheck::NoTarget => Ok(true),
+            PushTargetCheck::Unconfirmed { .. } => Ok(false),
+        }
+    }
+
     /// Pre-start repository confirmation gate for a workflow run about to start coding or
     /// cloud execution.
     pub(crate) fn repo_confirm_gate(&self, wf: &WorkflowRow) -> Result<Stage> {
@@ -546,8 +575,15 @@ impl Workflows {
                         kind: KIND.into(),
                     }));
                 }
-                Some(RepoConfirmState::Confirmed(_)) => {
+                Some(RepoConfirmState::Confirmed(answered_repo)) => {
+                    let live_ok = matches!(
+                        self.check_push_target(project, repo)?,
+                        PushTargetCheck::Confirmed(live_slug)
+                            if !answered_repo.is_empty()
+                                && live_slug.eq_ignore_ascii_case(&answered_repo)
+                    );
                     let now = self.now();
+                    let outcome = if live_ok { "confirmed" } else { "mismatch" };
                     self.tx(|tx| {
                         tx.execute(
                             "UPDATE workflows SET outputs = json_remove(outputs, '$.repo_confirm_wait'), updated_at = ?2 WHERE workflow_id = ?1",
@@ -555,13 +591,18 @@ impl Workflows {
                         )?;
                         ev(
                             "WORKFLOW.REPO_CONFIRM.RECORDED",
-                            json!({"workflow_id": wf.workflow_id, "outcome": "confirmed"}),
+                            json!({"workflow_id": wf.workflow_id, "outcome": outcome}),
                         )
                         .tag("workflowId", &wf.workflow_id)
                         .emit(tx)?;
                         Ok(())
                     })?;
-                    return Ok(Stage::Ready);
+                    if live_ok {
+                        return Ok(Stage::Ready);
+                    }
+                    return Ok(Stage::Stop(Step::Rejected {
+                        reason: "This project's repository or confirmation changed while waiting. Please start the run again.".to_owned(),
+                    }));
                 }
                 Some(RepoConfirmState::LocalOnly) => {
                     let now = self.now();
@@ -1103,6 +1144,137 @@ mod tests {
             assert!(
                 guard.is_claimed(),
                 "live waiter must be claimed by the winning retry"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_confirm_gate_rejects_when_origin_removed_or_unconfirmed_after_answer() {
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct SwitchableForge {
+            check: Mutex<PushTargetCheck>,
+        }
+        impl crate::ports::Forge for SwitchableForge {
+            fn perform(
+                &self,
+                _req: &crate::ports::EffectRequest,
+            ) -> std::result::Result<Value, crate::ports::PortError> {
+                Ok(json!({}))
+            }
+            fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+                None
+            }
+            fn check_push_target(
+                &self,
+                _project_id: &str,
+                _repo: &Path,
+            ) -> std::result::Result<PushTargetCheck, crate::ports::PortError> {
+                Ok(self.check.lock().unwrap().clone())
+            }
+            fn live_github_push_target(
+                &self,
+                _project_id: &str,
+                _repo: &Path,
+            ) -> std::result::Result<Option<(String, String)>, crate::ports::PortError>
+            {
+                Ok(Some(("github.com".into(), "acme/app".into())))
+            }
+            fn confirm_project_repo(
+                &self,
+                _project_id: &str,
+                _host: &str,
+                _repo: &str,
+                _principal: &str,
+            ) -> std::result::Result<(), crate::ports::PortError> {
+                Ok(())
+            }
+        }
+
+        for (label, after_answer) in [
+            ("origin_removed", PushTargetCheck::NoTarget),
+            (
+                "consent_withdrawn",
+                PushTargetCheck::Unconfirmed {
+                    host: "github.com".into(),
+                    repo: "acme/app".into(),
+                },
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo_dir = dir.path().join("repo");
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            let forge = std::sync::Arc::new(SwitchableForge {
+                check: Mutex::new(PushTargetCheck::Unconfirmed {
+                    host: "github.com".into(),
+                    repo: "acme/app".into(),
+                }),
+            });
+            let mut cfg = crate::service::WorkflowsConfig::new(
+                dir.path().join("wf"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            cfg.ports.forge = forge.clone();
+            let wf = Workflows::open(cfg, crate::events::null_sink()).unwrap();
+
+            let wf_id = format!("wf-{label}");
+            let now = wf.now();
+            wf.tx(|tx| {
+                tx.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
+                        correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs,
+                        occurrence_id, created_at, updated_at)
+                     VALUES (?1, 'adl.coding', '1', 'iss-1', 'proj-1', 'corr-1', 'running', 0, 1, 0, ?2, '[]', '{}', '{}', NULL, ?3, ?3)",
+                    params![
+                        wf_id,
+                        json!({"repo_path": repo_dir.to_string_lossy()}).to_string(),
+                        now,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let row = wf
+                .read(|c| crate::engine::load_workflow(c, &wf_id))
+                .unwrap();
+
+            // 1. Gate opens a repo_confirm card.
+            let stage1 = wf.repo_confirm_gate(&row).unwrap();
+            assert!(
+                matches!(stage1, Stage::Stop(Step::Waiting { .. })),
+                "{label}"
+            );
+            let reloaded = wf
+                .read(|c| crate::engine::load_workflow(c, &wf_id))
+                .unwrap();
+            let task_id = reloaded.outputs["repo_confirm_wait"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 2. Person confirms acme/app on the card.
+            let _ = wf
+                .task_respond(
+                    json!({
+                        "task_id": task_id,
+                        "expected_revision": 1,
+                        "command_id": format!("cmd-confirm-{label}"),
+                        "response": "accept",
+                        "repo_choice": "confirm",
+                    }),
+                    "desktop",
+                )
+                .unwrap();
+
+            // 3. Before the workflow resumes, origin disappears or consent is withdrawn.
+            *forge.check.lock().unwrap() = after_answer;
+
+            // 4. Gate must reject rather than returning Stage::Ready.
+            let stage2 = wf.repo_confirm_gate(&reloaded).unwrap();
+            assert!(
+                matches!(stage2, Stage::Stop(Step::Rejected { .. })),
+                "{label}: stale confirmation must be rejected"
             );
         }
     }

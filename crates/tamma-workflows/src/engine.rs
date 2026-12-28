@@ -8617,12 +8617,29 @@ impl Workflows {
                 };
                 let started = match cloud.start_run(wf, playbook) {
                     Ok(s) => s,
-                    Err(e) if e.stable_code() == Some("TAMMA_AI.TEST_COMMAND_REQUIRED") => {
+                    Err(e)
+                        if matches!(
+                            e.stable_code(),
+                            Some(
+                                "TAMMA_AI.TEST_COMMAND_REQUIRED" | "TAMMA_AI.REPO_CONFIRM_REQUIRED"
+                            )
+                        ) =>
+                    {
                         // The server pinned `delivers_changes: true` and the pre-drive gate
                         // cancelled that remote attempt before directive 1. Bump `gate_attempts`
                         // so the retry after confirmation uses a fresh remote `client_request_id`
                         // and cannot replay the cancelled run on an idempotent server.
                         self.bump_cloud_gate_attempt(&wf.workflow_id)?;
+                        let reloaded_retry_repo;
+                        let wf = match self.repo_confirm_gate(wf)? {
+                            crate::repo_confirm::Stage::Stop(step) => return Ok(step),
+                            crate::repo_confirm::Stage::Ready => wf,
+                            crate::repo_confirm::Stage::Updated => {
+                                reloaded_retry_repo =
+                                    self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                                &reloaded_retry_repo
+                            }
+                        };
                         match self.test_command_gate(wf)? {
                             crate::test_command::Stage::Stop(step) => return Ok(step),
                             crate::test_command::Stage::Ready
@@ -8794,9 +8811,27 @@ impl Workflows {
                     }
                     let started = match cloud.start_run(&latest, playbook) {
                         Ok(s) => s,
-                        Err(e) if e.stable_code() == Some("TAMMA_AI.TEST_COMMAND_REQUIRED") => {
+                        Err(e)
+                            if matches!(
+                                e.stable_code(),
+                                Some(
+                                    "TAMMA_AI.TEST_COMMAND_REQUIRED"
+                                        | "TAMMA_AI.REPO_CONFIRM_REQUIRED"
+                                )
+                            ) =>
+                        {
                             let next_attempt = self.bump_cloud_gate_attempt(&latest.workflow_id)?;
-                            match self.test_command_gate(&latest)? {
+                            let reloaded_cont_repo;
+                            let latest_ref = match self.repo_confirm_gate(&latest)? {
+                                crate::repo_confirm::Stage::Stop(step) => return Ok(step),
+                                crate::repo_confirm::Stage::Ready => &latest,
+                                crate::repo_confirm::Stage::Updated => {
+                                    reloaded_cont_repo =
+                                        self.read(|c| load_workflow(c, &latest.workflow_id))?;
+                                    &reloaded_cont_repo
+                                }
+                            };
+                            match self.test_command_gate(latest_ref)? {
                                 crate::test_command::Stage::Stop(step) => return Ok(step),
                                 crate::test_command::Stage::Ready
                                 | crate::test_command::Stage::Updated => {

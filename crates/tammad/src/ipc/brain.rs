@@ -250,9 +250,11 @@ pub(crate) async fn dispatch(
             .await
             {
                 Ok(v) => Ok(v),
-                Err(BrainClientError::Local(msg)) if msg == "TEST_COMMAND.REQUIRED" => {
+                Err(BrainClientError::Local(msg))
+                    if msg == "TEST_COMMAND.REQUIRED" || msg == "REPO_CONFIRM.REQUIRED" =>
+                {
                     // Server pinned `delivers_changes: true` even though cached catalog said
-                    // `false` (or the test command became unavailable); pre-drive gate cancelled
+                    // `false` (or confirmation became unavailable); pre-drive gate cancelled
                     // the start before directive 1. Enforce BOTH repository confirmation and
                     // test-command confirmation on the original pinned project before retrying.
                     let wait_flag = raw["wait"].as_bool().unwrap_or(false);
@@ -1112,6 +1114,12 @@ async fn start_brain_workflow_run_opts(
         Arc::new(move |run_id: &str, started_dc: Option<bool>| {
             let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
             if effective_dc {
+                let repo_ready = wf_for_start
+                    .cloud_repo_confirm_ready(&wf_clone_start)
+                    .map_err(|e| BrainClientError::Local(e.message))?;
+                if !repo_ready {
+                    return Err(BrainClientError::Local("REPO_CONFIRM.REQUIRED".into()));
+                }
                 let ready = wf_for_start
                     .cloud_test_command_ready(&wf_clone_start)
                     .map_err(|e| BrainClientError::Local(e.message))?;
@@ -1141,7 +1149,11 @@ async fn start_brain_workflow_run_opts(
     {
         Ok(v) => v,
         Err(e) => {
-            if matches!(&e, BrainClientError::Local(msg) if msg == "TEST_COMMAND.REQUIRED") {
+            if matches!(
+                &e,
+                BrainClientError::Local(msg)
+                    if msg == "TEST_COMMAND.REQUIRED" || msg == "REPO_CONFIRM.REQUIRED"
+            ) {
                 let _ = workflows.bump_cloud_gate_attempt(&wf_id);
             }
             let _ = workflows.fail_unbound_cloud_workflow(&wf_id, &playbook);

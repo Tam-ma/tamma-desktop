@@ -5171,6 +5171,14 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 Arc::new(move |run_id: &str, started_dc: Option<bool>| {
                     let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
                     if effective_dc {
+                        let repo_ready = w
+                            .cloud_repo_confirm_ready(&wf_clone)
+                            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))?;
+                        if !repo_ready {
+                            return Err(tamma_brain_client::BrainClientError::Local(
+                                "REPO_CONFIRM.REQUIRED".into(),
+                            ));
+                        }
                         let ready = w
                             .cloud_test_command_ready(&wf_clone)
                             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))?;
@@ -5199,6 +5207,13 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 .block_on(self.service.run_from_chat_gated(params, exec, on_started)),
         }
         .map_err(|e| match &e {
+            tamma_brain_client::BrainClientError::Local(msg) if msg == "REPO_CONFIRM.REQUIRED" => {
+                tamma_workflows::WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "TAMMA_AI.REPO_CONFIRM_REQUIRED",
+                    "Confirm this project's repository before running a delivering playbook.",
+                )
+            }
             tamma_brain_client::BrainClientError::Local(msg) if msg == "TEST_COMMAND.REQUIRED" => {
                 tamma_workflows::WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
