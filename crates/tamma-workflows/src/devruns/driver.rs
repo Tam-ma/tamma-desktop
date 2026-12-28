@@ -4059,14 +4059,21 @@ impl Workflows {
                 "Intervening edits made during base verification were kept outside the repository at {}.",
                 isolated_backup_root.display()
             );
-            let _ = self.tx(|tx| {
+            if let Err(e) = self.tx(|tx| {
                 let mut data = store::data(tx, run_id)?;
                 data.facts.notes = Some(match data.facts.notes.take() {
                     Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
                     _ => note.clone(),
                 });
                 store::save_facts(tx, run_id, &data.facts)
-            });
+            }) {
+                tracing::warn!(
+                    run_id,
+                    backup_root = %isolated_backup_root.display(),
+                    error = %e,
+                    "could not persist preserved-edits note after isolated base verification"
+                );
+            }
         }
 
         restore_guard.swapped_hashes.extend(isolated_swapped_hashes);
