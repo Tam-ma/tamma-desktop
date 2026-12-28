@@ -3566,14 +3566,21 @@ impl Workflows {
                     "Intervening edits made while files were swapped were kept outside the repository at {}.",
                     backup_root.display()
                 );
-                let _ = self.tx(|tx| {
+                if let Err(e) = self.tx(|tx| {
                     let mut data = store::data(tx, run_id)?;
                     data.facts.notes = Some(match data.facts.notes.take() {
                         Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
                         _ => note.clone(),
                     });
                     store::save_facts(tx, run_id, &data.facts)
-                });
+                }) {
+                    tracing::warn!(
+                        run_id,
+                        backup_root = %backup_root.display(),
+                        error = %e,
+                        "could not persist preserved-edits note after partial journal replay failure"
+                    );
+                }
             }
             return Err(WorkflowError::internal(format!(
                 "could not replay pending base-verification restore journal: {why}"
@@ -3766,14 +3773,21 @@ impl Workflows {
                             "Intervening edits made while files were swapped were kept outside the repository at {}.",
                             backup_root.display()
                         );
-                        let _ = self.wf.tx(|tx| {
+                        if let Err(e) = self.wf.tx(|tx| {
                             let mut data = store::data(tx, self.run_id)?;
                             data.facts.notes = Some(match data.facts.notes.take() {
                                 Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
                                 _ => note.clone(),
                             });
                             store::save_facts(tx, self.run_id, &data.facts)
-                        });
+                        }) {
+                            tracing::warn!(
+                                run_id = self.run_id,
+                                backup_root = %backup_root.display(),
+                                error = %e,
+                                "could not persist preserved-edits note after partial restore failure"
+                            );
+                        }
                     }
                     return Err(why);
                 }
@@ -12922,8 +12936,8 @@ fn backup_dir_before_overwrite(
     backup_root: &Path,
     rel_prefix: &str,
     dir: &Path,
-) -> std::io::Result<bool> {
-    let mut preserved_any = false;
+    preserved_any: &mut bool,
+) -> std::io::Result<()> {
     let mut stack = vec![(rel_prefix.to_owned(), dir.to_path_buf())];
     while let Some((cur_rel, cur_dir)) = stack.pop() {
         for entry in std::fs::read_dir(&cur_dir)? {
@@ -12945,7 +12959,7 @@ fn backup_dir_before_overwrite(
                     &format!("{child_rel}.symlink"),
                     note.as_bytes(),
                 )?;
-                preserved_any = true;
+                *preserved_any = true;
                 continue;
             }
             if meta.is_dir() {
@@ -12953,11 +12967,11 @@ fn backup_dir_before_overwrite(
             } else if meta.is_file() {
                 let bytes = std::fs::read(&path)?;
                 backup_before_overwrite(backup_root, &child_rel, &bytes)?;
-                preserved_any = true;
+                *preserved_any = true;
             }
         }
     }
-    Ok(preserved_any)
+    Ok(())
 }
 
 /// Writes `entries` into `root` from `blobs`. When `preserve` is `Some((backup_root,
@@ -13013,11 +13027,9 @@ fn write_working_tree_entries_preserving(
                     }
                 }
                 Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
-                    if backup_dir_before_overwrite(backup_root, rel, &target).map_err(|e| {
-                        format!("could not preserve intervening directory `{rel}`: {e}")
-                    })? {
-                        **preserved_any = true;
-                    }
+                    backup_dir_before_overwrite(backup_root, rel, &target, preserved_any).map_err(
+                        |e| format!("could not preserve intervening directory `{rel}`: {e}"),
+                    )?;
                 }
                 Ok(meta) if meta.file_type().is_symlink() => {
                     let link_target = std::fs::read_link(&target).map_err(|e| {
