@@ -246,16 +246,20 @@ async fn host_call(client: &DaemonClient, op_json: Value) -> Result<Value, Strin
 async fn all_six_connectors_bind_discover_sync_and_disconnect_via_host_ipc() {
     let home = Home::new();
     let fake = MultiProviderFake::new();
+    let secret = tammad::UserSessionSecret::generate();
+    let secret_raw = secret.as_str().to_owned();
     let mut cfg = home.config();
     cfg.connectors.transport = fake.clone();
     cfg.schedule_tick = None;
+    cfg.user_session_secret = Some(secret);
     let daemon = tammad::start(cfg).await.unwrap();
 
     let ep = discover_endpoint(home.dir.path()).unwrap();
-    let (client, _events) = DaemonClient::connect(
+    let (client, _events) = DaemonClient::connect_with_user_session(
         &ep,
         env!("CARGO_PKG_VERSION"),
         std::time::Duration::from_secs(10),
+        Some(&secret_raw),
     )
     .await
     .unwrap();
@@ -387,9 +391,29 @@ async fn all_six_connectors_bind_discover_sync_and_disconnect_via_host_ipc() {
             "{name}: expected {expected_resource} in {ids:?}"
         );
 
+        let project_id = format!("proj-{name}");
+        if let Some(repo) = expected_resource.strip_prefix("repo:") {
+            host_call(
+                &client,
+                json!({
+                    "op": "connector_project_repo_confirm",
+                    "project_id": project_id,
+                    "host": expected_host,
+                    "repo": repo,
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name} confirm repo failed: {e}"));
+        }
+
         let sync = host_call(
             &client,
-            json!({"op": "connector_sync_run", "account_id": account_id, "resource": expected_resource}),
+            json!({
+                "op": "connector_sync_run",
+                "account_id": account_id,
+                "project_id": project_id,
+                "resource": expected_resource,
+            }),
         )
         .await
         .unwrap_or_else(|e| panic!("{name} sync failed: {e}"));

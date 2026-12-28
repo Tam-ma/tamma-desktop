@@ -1272,6 +1272,26 @@ pub enum DaemonOp {
     ConnectorAccountResources {
         account_id: String,
     },
+    ConnectorProjectRepoConfirm {
+        project_id: String,
+        #[serde(default)]
+        host: Option<String>,
+        repo: String,
+        #[serde(default)]
+        repo_id: Option<u64>,
+    },
+    ConnectorProjectRepoGet {
+        project_id: String,
+    },
+    ConnectorRepoConsentRecord {
+        run_id: String,
+        #[serde(default)]
+        host: Option<String>,
+        repo: String,
+        action: String,
+        access: String,
+        decision: String,
+    },
     ConnectorAccountStatus {
         account_id: String,
         #[serde(default)]
@@ -1281,6 +1301,8 @@ pub enum DaemonOp {
         resource: String,
         #[serde(default)]
         account_id: Option<String>,
+        #[serde(default)]
+        project_id: Option<String>,
     },
     StackList {
         #[serde(default)]
@@ -4531,6 +4553,40 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("account_id".into(), json!(id("account_id", account_id)?));
             "connector.account.resources"
         }
+        DaemonOp::ConnectorProjectRepoConfirm {
+            project_id,
+            host,
+            repo: r,
+            repo_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            put(&mut m, "host", opt_id("host", host)?);
+            m.insert("repo".into(), json!(repo(r)?));
+            if let Some(rid) = repo_id {
+                m.insert("repo_id".into(), json!(rid));
+            }
+            "connector.project_repo.confirm"
+        }
+        DaemonOp::ConnectorProjectRepoGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "connector.project_repo.get"
+        }
+        DaemonOp::ConnectorRepoConsentRecord {
+            run_id,
+            host,
+            repo: r,
+            action,
+            access,
+            decision,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            put(&mut m, "host", opt_id("host", host)?);
+            m.insert("repo".into(), json!(repo(r)?));
+            m.insert("action".into(), json!(id("action", action)?));
+            m.insert("access".into(), json!(id("access", access)?));
+            m.insert("decision".into(), json!(id("decision", decision)?));
+            "connector.repo_consent.record"
+        }
         DaemonOp::ConnectorAccountStatus { account_id, probe } => {
             m.insert("account_id".into(), json!(id("account_id", account_id)?));
             m.insert("probe".into(), json!(probe));
@@ -4539,9 +4595,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ConnectorSyncRun {
             resource: r,
             account_id,
+            project_id,
         } => {
             m.insert("resource".into(), json!(resource(r)?));
             put(&mut m, "account_id", opt_id("account_id", account_id)?);
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
             "connector.sync.run"
         }
         DaemonOp::StackList { repo_path } => {
