@@ -2154,92 +2154,143 @@ Return a JSON object with:
             .filter(|s| !s.is_empty())
         {
             let rel = std::str::from_utf8(raw).map_err(|_| ())?;
-            // Reject any `..` or symlinked ancestor component inside `root`.
-            let mut cur = root.to_path_buf();
-            let comps: Vec<_> = Path::new(rel).components().collect();
-            for (i, comp) in comps.iter().enumerate() {
-                match comp {
-                    std::path::Component::Normal(seg) => {
-                        cur.push(seg);
-                        if i + 1 < comps.len() {
-                            let m = std::fs::symlink_metadata(&cur).map_err(|_| ())?;
-                            if m.file_type().is_symlink() || !m.is_dir() {
-                                return Err(());
+            let comps: Vec<&std::ffi::OsStr> = Path::new(rel)
+                .components()
+                .map(|c| match c {
+                    std::path::Component::Normal(seg) => Ok(seg),
+                    _ => Err(()),
+                })
+                .collect::<Result<Vec<_>, ()>>()?;
+            let Some((leaf, dirs)) = comps.split_last() else {
+                return Err(());
+            };
+            enum UntrackedEntry {
+                Symlink(String),
+                File(std::fs::File),
+                Other,
+            }
+            #[cfg(unix)]
+            let entry = {
+                use rustix::fs::{AtFlags, FileType, Mode, OFlags, CWD};
+                const DIR_FLAGS: OFlags = OFlags::DIRECTORY
+                    .union(OFlags::NOFOLLOW)
+                    .union(OFlags::CLOEXEC)
+                    .union(OFlags::RDONLY);
+                let mut dir_fd =
+                    rustix::fs::openat(CWD, root, DIR_FLAGS, Mode::empty()).map_err(|_| ())?;
+                for d in dirs {
+                    dir_fd = rustix::fs::openat(&dir_fd, *d, DIR_FLAGS, Mode::empty())
+                        .map_err(|_| ())?;
+                }
+                let st = rustix::fs::statat(&dir_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|_| ())?;
+                match FileType::from_raw_mode(st.st_mode) {
+                    FileType::Symlink => {
+                        let target =
+                            rustix::fs::readlinkat(&dir_fd, *leaf, Vec::new()).map_err(|_| ())?;
+                        UntrackedEntry::Symlink(target.to_string_lossy().into_owned())
+                    }
+                    FileType::RegularFile => {
+                        let fd = rustix::fs::openat(
+                            &dir_fd,
+                            *leaf,
+                            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .map_err(|_| ())?;
+                        UntrackedEntry::File(std::fs::File::from(fd))
+                    }
+                    _ => UntrackedEntry::Other,
+                }
+            };
+            #[cfg(not(unix))]
+            let entry = {
+                let mut cur = root.to_path_buf();
+                for d in dirs {
+                    cur.push(d);
+                    let m = std::fs::symlink_metadata(&cur).map_err(|_| ())?;
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return Err(());
+                    }
+                }
+                cur.push(leaf);
+                let meta = cur.symlink_metadata().map_err(|_| ())?;
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&cur).map_err(|_| ())?;
+                    UntrackedEntry::Symlink(target.to_string_lossy().into_owned())
+                } else if meta.file_type().is_file() {
+                    let f = tamma_core::private_dir::open_regular_nofollow(&cur).map_err(|_| ())?;
+                    UntrackedEntry::File(f)
+                } else {
+                    UntrackedEntry::Other
+                }
+            };
+            match entry {
+                UntrackedEntry::Symlink(link_target) => {
+                    if !out.is_empty() && !out.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(
+                        format!(
+                            "diff --git a/{rel} b/{rel}\nnew file mode 120000\n--- /dev/null\n+++ b/{rel}\n+{link_target}\n"
+                        )
+                        .as_bytes(),
+                    );
+                }
+                UntrackedEntry::File(f) => {
+                    use std::io::Read;
+                    const MAX_UNTRACKED_REVIEW_BYTES: u64 = 2 * 1024 * 1024;
+                    if !out.is_empty() && !out.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    let fd_meta = f.metadata().map_err(|_| ())?;
+                    if !fd_meta.is_file() {
+                        return Err(());
+                    }
+                    if fd_meta.len() > MAX_UNTRACKED_REVIEW_BYTES {
+                        omitted_oversized.push(rel.to_owned());
+                        out.extend_from_slice(
+                            format!(
+                                "diff --git a/{rel} b/{rel}\nnew file mode 100644\n# content not shown: too large to review ({} bytes)\n",
+                                fd_meta.len()
+                            )
+                            .as_bytes(),
+                        );
+                        continue;
+                    }
+                    let mut bytes = Vec::new();
+                    f.take(MAX_UNTRACKED_REVIEW_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| ())?;
+                    if bytes.len() as u64 > MAX_UNTRACKED_REVIEW_BYTES {
+                        omitted_oversized.push(rel.to_owned());
+                        out.extend_from_slice(
+                            format!(
+                                "diff --git a/{rel} b/{rel}\nnew file mode 100644\n# content not shown: too large to review (>{MAX_UNTRACKED_REVIEW_BYTES} bytes)\n",
+                            )
+                            .as_bytes(),
+                        );
+                        continue;
+                    }
+                    match std::str::from_utf8(&bytes) {
+                        Ok(text) => {
+                            out.extend_from_slice(
+                                format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n").as_bytes(),
+                            );
+                            for line in text.lines() {
+                                out.push(b'+');
+                                out.extend_from_slice(line.as_bytes());
+                                out.push(b'\n');
                             }
                         }
-                    }
-                    _ => return Err(()),
-                }
-            }
-            let p = cur;
-            let meta = p.symlink_metadata().map_err(|_| ())?;
-            if meta.file_type().is_symlink() {
-                let link_target = std::fs::read_link(&p).map_err(|_| ())?;
-                if !out.is_empty() && !out.ends_with(b"\n") {
-                    out.push(b'\n');
-                }
-                out.extend_from_slice(
-                    format!(
-                        "diff --git a/{rel} b/{rel}\nnew file mode 120000\n--- /dev/null\n+++ b/{rel}\n+{}\n",
-                        link_target.to_string_lossy()
-                    )
-                    .as_bytes(),
-                );
-            } else if meta.file_type().is_file() {
-                use std::io::Read;
-                const MAX_UNTRACKED_REVIEW_BYTES: u64 = 2 * 1024 * 1024;
-                if !out.is_empty() && !out.ends_with(b"\n") {
-                    out.push(b'\n');
-                }
-                // Open with `O_NOFOLLOW` and inspect the opened handle's metadata to avoid
-                // TOCTOU symlink replacement between `symlink_metadata` and `open`.
-                let f = tamma_core::private_dir::open_regular_nofollow(&p).map_err(|_| ())?;
-                let fd_meta = f.metadata().map_err(|_| ())?;
-                if !fd_meta.is_file() {
-                    return Err(());
-                }
-                if fd_meta.len() > MAX_UNTRACKED_REVIEW_BYTES {
-                    omitted_oversized.push(rel.to_owned());
-                    out.extend_from_slice(
-                        format!(
-                            "diff --git a/{rel} b/{rel}\nnew file mode 100644\n# content not shown: too large to review ({} bytes)\n",
-                            fd_meta.len()
-                        )
-                        .as_bytes(),
-                    );
-                    continue;
-                }
-                let mut bytes = Vec::new();
-                f.take(MAX_UNTRACKED_REVIEW_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| ())?;
-                if bytes.len() as u64 > MAX_UNTRACKED_REVIEW_BYTES {
-                    omitted_oversized.push(rel.to_owned());
-                    out.extend_from_slice(
-                        format!(
-                            "diff --git a/{rel} b/{rel}\nnew file mode 100644\n# content not shown: too large to review (>{MAX_UNTRACKED_REVIEW_BYTES} bytes)\n",
-                        )
-                        .as_bytes(),
-                    );
-                    continue;
-                }
-                match std::str::from_utf8(&bytes) {
-                    Ok(text) => {
-                        out.extend_from_slice(
-                            format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n").as_bytes(),
-                        );
-                        for line in text.lines() {
-                            out.push(b'+');
-                            out.extend_from_slice(line.as_bytes());
-                            out.push(b'\n');
+                        Err(_) => {
+                            out.extend_from_slice(
+                                format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n").as_bytes(),
+                            );
                         }
                     }
-                    Err(_) => {
-                        out.extend_from_slice(
-                            format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n").as_bytes(),
-                        );
-                    }
                 }
+                UntrackedEntry::Other => {}
             }
         }
         Ok((out, omitted_oversized))

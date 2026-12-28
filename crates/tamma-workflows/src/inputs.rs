@@ -1058,11 +1058,28 @@ fn diff_file_sections(text: &str) -> Vec<(usize, String)> {
 /// characters such as Arabic text). When cut, prepends an explicit notice with bytes shown of
 /// total bytes and every changed file marked `(shown)`, `(cut)`, or `(omitted)`.
 pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
+    format_bounded_diff_with_omitted(diff, max_bytes, &[])
+}
+
+/// Like [`format_bounded_diff`], additionally marking any externally omitted files (such as
+/// oversized `>2 MiB` untracked files whose content was replaced by a placeholder) as
+/// `omitted` inside the single unified fixed-point header and inventory loop so `shown.len()
+/// <= max_bytes`, `cut_files`, and `omitted_files` are always mutually consistent.
+pub fn format_bounded_diff_with_omitted(
+    diff: &str,
+    max_bytes: usize,
+    extra_omitted: &[String],
+) -> BoundedDiff {
     let text = diff.trim_start_matches(['\n', '\r']).trim_end();
     let total_bytes = text.len();
     let sections = diff_file_sections(text);
-    let all_files: Vec<String> = sections.iter().map(|(_, p)| p.clone()).collect();
-    if total_bytes <= max_bytes {
+    let mut all_files: Vec<String> = sections.iter().map(|(_, p)| p.clone()).collect();
+    for f in extra_omitted {
+        if !all_files.contains(f) {
+            all_files.push(f.clone());
+        }
+    }
+    if total_bytes <= max_bytes && extra_omitted.is_empty() {
         return BoundedDiff {
             shown: text.to_owned(),
             partial: false,
@@ -1083,28 +1100,20 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
+    let extra_only: Vec<&String> = extra_omitted
+        .iter()
+        .filter(|f| !sections.iter().any(|(_, p)| p == *f))
+        .collect();
     let build_header = |cut_pos: usize| -> (String, Vec<String>, Vec<String>) {
         let mut cut_files = Vec::new();
         let mut omitted_files = Vec::new();
         let mut inventory = String::new();
         let mut inventory_lines = 0usize;
         let mut extra_inventory = 0usize;
-        let total_sections = sections.len();
-        for (idx, (start, path)) in sections.iter().enumerate() {
-            let end = sections
-                .get(idx + 1)
-                .map_or(total_bytes, |(next_start, _)| *next_start);
-            let status = if end <= cut_pos {
-                "shown"
-            } else if *start < cut_pos {
-                cut_files.push(path.clone());
-                "cut"
-            } else {
-                omitted_files.push(path.clone());
-                "omitted"
-            };
+        let total_entries = sections.len() + extra_only.len();
+        let mut push_entry = |idx: usize, path: &str, status: &str| {
             let line = format!("- {path} ({status})\n");
-            let remaining_after = total_sections.saturating_sub(idx + 1);
+            let remaining_after = total_entries.saturating_sub(idx + 1);
             let reserve_lines = usize::from(remaining_after > 0);
             let reserve_bytes = if remaining_after > 0 {
                 OVERFLOW_RESERVE_BYTES
@@ -1124,6 +1133,28 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
             } else {
                 extra_inventory += 1;
             }
+        };
+        for (idx, (start, path)) in sections.iter().enumerate() {
+            let end = sections
+                .get(idx + 1)
+                .map_or(total_bytes, |(next_start, _)| *next_start);
+            let status = if extra_omitted.contains(path) {
+                omitted_files.push(path.clone());
+                "omitted"
+            } else if end <= cut_pos {
+                "shown"
+            } else if *start < cut_pos {
+                cut_files.push(path.clone());
+                "cut"
+            } else {
+                omitted_files.push(path.clone());
+                "omitted"
+            };
+            push_entry(idx, path, status);
+        }
+        for (offset, path) in extra_only.iter().enumerate() {
+            omitted_files.push((*path).clone());
+            push_entry(sections.len() + offset, path, "omitted");
         }
         if extra_inventory > 0 {
             let overflow = format!("- ... and {extra_inventory} more files\n");
@@ -1146,7 +1177,8 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
     };
     let (header, cut_files, omitted_files) = loop {
         let (hdr, cf, of) = build_header(cut);
-        let body_budget = max_bytes.saturating_sub(hdr.len().saturating_add(FOOTER.len()));
+        let footer_len = if cut < total_bytes { FOOTER.len() } else { 0 };
+        let body_budget = max_bytes.saturating_sub(hdr.len().saturating_add(footer_len));
         if cut <= body_budget {
             break (hdr, cf, of);
         }
@@ -1157,7 +1189,9 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
     };
     let mut shown = header;
     shown.push_str(&text[..cut]);
-    shown.push_str(FOOTER);
+    if cut < total_bytes {
+        shown.push_str(FOOTER);
+    }
     if shown.len() > max_bytes {
         let mut clamp = max_bytes;
         while clamp > 0 && !shown.is_char_boundary(clamp) {
@@ -1174,62 +1208,6 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
         cut_files,
         omitted_files,
     }
-}
-
-/// Like [`format_bounded_diff`], additionally marking any externally omitted files (such as
-/// oversized `>2 MiB` untracked files whose content was replaced by a placeholder) as omitted
-/// and ensuring the rendered diff carries a `[PARTIAL DIFF: ...]` banner and `partial == true`.
-pub fn format_bounded_diff_with_omitted(
-    raw: &str,
-    max_bytes: usize,
-    extra_omitted: &[String],
-) -> BoundedDiff {
-    let mut b = format_bounded_diff(raw, max_bytes);
-    if extra_omitted.is_empty() {
-        return b;
-    }
-    let was_partial = b.partial;
-    b.partial = true;
-    for f in extra_omitted {
-        if !b.all_files.contains(f) {
-            b.all_files.push(f.clone());
-        }
-        if !b.omitted_files.contains(f) {
-            b.omitted_files.push(f.clone());
-        }
-    }
-    if !was_partial {
-        let mut banner = String::from(
-            "[PARTIAL DIFF: some oversized untracked files were omitted from this diff:\n",
-        );
-        for f in extra_omitted.iter().take(64) {
-            banner.push_str(&format!("- {f} (omitted: too large to review)\n"));
-        }
-        if extra_omitted.len() > 64 {
-            banner.push_str(&format!(
-                "- ... and {} more files\n",
-                extra_omitted.len() - 64
-            ));
-        }
-        banner.push_str("]\n");
-        let body_budget = max_bytes.saturating_sub(banner.len());
-        let mut keep = b.shown.len().min(body_budget);
-        while keep > 0 && !b.shown.is_char_boundary(keep) {
-            keep -= 1;
-        }
-        let mut combined = banner;
-        combined.push_str(&b.shown[..keep]);
-        if combined.len() > max_bytes {
-            let mut clamp = max_bytes;
-            while clamp > 0 && !combined.is_char_boundary(clamp) {
-                clamp -= 1;
-            }
-            combined.truncate(clamp);
-        }
-        b.shown = combined;
-        b.shown_bytes = keep;
-    }
-    b
 }
 
 /// Plain-language notice shown to the person when a review or pre-merge check only saw part
