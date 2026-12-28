@@ -33,7 +33,8 @@ pub const MAX_READS_STAGES: usize = 8;
 /// The most of a check output one step gets. Review diffs use [`crate::inputs::MAX_REVIEW_DIFF`].
 const MAX_LIVE: usize = 48 * 1024;
 pub use crate::inputs::{
-    format_bounded_diff, format_partial_review_notice, BoundedDiff, MAX_REVIEW_DIFF,
+    format_bounded_diff, format_bounded_diff_with_omitted, format_partial_review_notice,
+    BoundedDiff, MAX_REVIEW_DIFF,
 };
 /// Local-only scope for persisted partial-review block state, keyed by workflow or run id so
 /// retry-without-change and `wait_note` survive restarts without leaving this computer.
@@ -826,6 +827,16 @@ impl Workflows {
         step: &CloudStep<'_>,
         max_diff_bytes: usize,
     ) -> Result<String> {
+        self.cloud_turn_inputs_with_diff_limit_and_omitted(wf, step, max_diff_bytes, &[])
+    }
+
+    pub fn cloud_turn_inputs_with_diff_limit_and_omitted(
+        &self,
+        wf: &WorkflowRow,
+        step: &CloudStep<'_>,
+        max_diff_bytes: usize,
+        omitted_files: &[String],
+    ) -> Result<String> {
         let explicit_reads = !step.reads_stages.is_empty();
         let turn_id = format!(
             "{}:{}:{}:{}",
@@ -965,7 +976,8 @@ impl Workflows {
             }
             if let Some(diff) = step.diff.filter(|d| !d.trim().is_empty()) {
                 available.insert(InputKind::Diff);
-                let bounded = inputs::format_bounded_diff(diff, max_diff_bytes);
+                let bounded =
+                    inputs::format_bounded_diff_with_omitted(diff, max_diff_bytes, omitted_files);
                 let id = if bounded.partial {
                     format!("diff:{}:partial", bounded.shown_sha256_prefix())
                 } else {
@@ -1053,7 +1065,11 @@ impl Workflows {
             if let Some(diff) = step.diff.filter(|d| !d.trim().is_empty()) {
                 available.insert(InputKind::Diff);
                 if wants(InputKind::Diff) {
-                    let bounded = inputs::format_bounded_diff(diff, max_diff_bytes);
+                    let bounded = inputs::format_bounded_diff_with_omitted(
+                        diff,
+                        max_diff_bytes,
+                        omitted_files,
+                    );
                     let id = if bounded.partial {
                         format!("diff:{}:partial", bounded.shown_sha256_prefix())
                     } else {

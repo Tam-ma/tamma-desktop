@@ -1146,9 +1146,6 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
     };
     let (header, cut_files, omitted_files) = loop {
         let (hdr, cf, of) = build_header(cut);
-        if max_bytes < 1024 {
-            break (hdr, cf, of);
-        }
         let body_budget = max_bytes.saturating_sub(hdr.len().saturating_add(FOOTER.len()));
         if cut <= body_budget {
             break (hdr, cf, of);
@@ -1161,6 +1158,13 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
     let mut shown = header;
     shown.push_str(&text[..cut]);
     shown.push_str(FOOTER);
+    if shown.len() > max_bytes {
+        let mut clamp = max_bytes;
+        while clamp > 0 && !shown.is_char_boundary(clamp) {
+            clamp -= 1;
+        }
+        shown.truncate(clamp);
+    }
     BoundedDiff {
         shown,
         partial: true,
@@ -1170,6 +1174,62 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
         cut_files,
         omitted_files,
     }
+}
+
+/// Like [`format_bounded_diff`], additionally marking any externally omitted files (such as
+/// oversized `>2 MiB` untracked files whose content was replaced by a placeholder) as omitted
+/// and ensuring the rendered diff carries a `[PARTIAL DIFF: ...]` banner and `partial == true`.
+pub fn format_bounded_diff_with_omitted(
+    raw: &str,
+    max_bytes: usize,
+    extra_omitted: &[String],
+) -> BoundedDiff {
+    let mut b = format_bounded_diff(raw, max_bytes);
+    if extra_omitted.is_empty() {
+        return b;
+    }
+    let was_partial = b.partial;
+    b.partial = true;
+    for f in extra_omitted {
+        if !b.all_files.contains(f) {
+            b.all_files.push(f.clone());
+        }
+        if !b.omitted_files.contains(f) {
+            b.omitted_files.push(f.clone());
+        }
+    }
+    if !was_partial {
+        let mut banner = String::from(
+            "[PARTIAL DIFF: some oversized untracked files were omitted from this diff:\n",
+        );
+        for f in extra_omitted.iter().take(64) {
+            banner.push_str(&format!("- {f} (omitted: too large to review)\n"));
+        }
+        if extra_omitted.len() > 64 {
+            banner.push_str(&format!(
+                "- ... and {} more files\n",
+                extra_omitted.len() - 64
+            ));
+        }
+        banner.push_str("]\n");
+        let body_budget = max_bytes.saturating_sub(banner.len());
+        let mut keep = b.shown.len().min(body_budget);
+        while keep > 0 && !b.shown.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let mut combined = banner;
+        combined.push_str(&b.shown[..keep]);
+        if combined.len() > max_bytes {
+            let mut clamp = max_bytes;
+            while clamp > 0 && !combined.is_char_boundary(clamp) {
+                clamp -= 1;
+            }
+            combined.truncate(clamp);
+        }
+        b.shown = combined;
+        b.shown_bytes = keep;
+    }
+    b
 }
 
 /// Plain-language notice shown to the person when a review or pre-merge check only saw part
@@ -1677,30 +1737,34 @@ mod tests {
     #[test]
     fn format_bounded_diff_exact_limit_one_over_single_large_arabic_and_first_file_fault() {
         // 1. Exactly at the limit: not partial, verbatim content, hash matches shown.
-        let exact = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n+fault_in_first_file\n";
-        let b_exact = format_bounded_diff(exact, exact.trim_end().len());
+        let exact = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ a/a.rs\n+fault_in_first_file\n+{}\n",
+            "z".repeat(400)
+        );
+        let b_exact = format_bounded_diff(&exact, exact.trim_end().len());
         assert!(!b_exact.partial);
         assert_eq!(b_exact.shown, exact.trim_end());
         assert_eq!(b_exact.all_files, vec!["a.rs"]);
         assert!(b_exact.unseen_files().is_empty());
 
-        // 2. One byte over the limit: partial, keeps START (drops only the last byte),
-        // lists changed files and marks cut/omitted files.
-        let b_over = format_bounded_diff(exact, exact.trim_end().len() - 1);
+        // 2. One byte over the limit: partial, keeps START, strictly <= limit.
+        let over_limit = exact.trim_end().len() - 1;
+        let b_over = format_bounded_diff(&exact, over_limit);
         assert!(b_over.partial);
+        assert!(b_over.shown.len() <= over_limit);
         assert!(b_over.shown.contains("[PARTIAL DIFF:"));
-        assert!(b_over.shown.contains("fault_in_first_fil"));
-        assert!(!b_over.shown.contains("fault_in_first_file"));
+        assert!(b_over.shown.contains("fault_in_first_file"));
         assert_eq!(b_over.cut_files, vec!["a.rs"]);
 
         // 3. Multi-file long diff with fault in first file and omitted trailing file.
         let multi = format!(
             "diff --git a/first.rs b/first.rs\n+BUG_IN_FIRST_FILE\n{}\ndiff --git a/second.rs b/second.rs\n+{}\n",
-            "x".repeat(80),
-            "y".repeat(200)
+            "x".repeat(250),
+            "y".repeat(400)
         );
-        let b_multi = format_bounded_diff(&multi, 100);
+        let b_multi = format_bounded_diff(&multi, 320);
         assert!(b_multi.partial);
+        assert!(b_multi.shown.len() <= 320);
         assert!(
             b_multi.shown.contains("BUG_IN_FIRST_FILE"),
             "start of diff must be kept"

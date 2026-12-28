@@ -751,16 +751,11 @@ impl DaemonExecutor {
         };
         let diff_limit = self.review_diff_limit();
         let bounded_diff = diff.as_deref().filter(|d| !d.trim().is_empty()).map(|d| {
-            let mut b = tamma_workflows::cloud_inputs::format_bounded_diff(d, diff_limit);
-            if !omitted_oversized_files.is_empty() {
-                b.partial = true;
-                for f in &omitted_oversized_files {
-                    if !b.omitted_files.contains(f) {
-                        b.omitted_files.push(f.clone());
-                    }
-                }
-            }
-            b
+            tamma_workflows::cloud_inputs::format_bounded_diff_with_omitted(
+                d,
+                diff_limit,
+                &omitted_oversized_files,
+            )
         });
         let full_diff_sha256 = diff
             .as_deref()
@@ -827,7 +822,12 @@ impl DaemonExecutor {
                         tamma_workflows::cloud_inputs::PinnedOutput { row, sha256 }
                     }),
                 };
-                match w.cloud_turn_inputs_with_diff_limit(wf, &step, diff_limit) {
+                match w.cloud_turn_inputs_with_diff_limit_and_omitted(
+                    wf,
+                    &step,
+                    diff_limit,
+                    &omitted_oversized_files,
+                ) {
                     Ok(text) => Some(Zeroizing::new(text)),
                     Err(e) => return turn_inputs_refused(&e),
                 }
@@ -4174,16 +4174,11 @@ impl DaemonExecutor {
         input.push_str(&format!("\n\nReview seat role: {routed}."));
         let diff_limit = self.review_diff_limit();
         let bounded_diff = diff.as_deref().filter(|d| !d.trim().is_empty()).map(|d| {
-            let mut b = tamma_workflows::cloud_inputs::format_bounded_diff(d, diff_limit);
-            if !panel_omitted_oversized.is_empty() {
-                b.partial = true;
-                for f in &panel_omitted_oversized {
-                    if !b.omitted_files.contains(f) {
-                        b.omitted_files.push(f.clone());
-                    }
-                }
-            }
-            b
+            tamma_workflows::cloud_inputs::format_bounded_diff_with_omitted(
+                d,
+                diff_limit,
+                &panel_omitted_oversized,
+            )
         });
         let full_diff_sha256 = diff
             .as_deref()
@@ -4243,7 +4238,12 @@ impl DaemonExecutor {
                     // The driver refuses a seats step that declares a hash before it runs.
                     pinned: None,
                 };
-                match w.cloud_turn_inputs_with_diff_limit(wf, &step, diff_limit) {
+                match w.cloud_turn_inputs_with_diff_limit_and_omitted(
+                    wf,
+                    &step,
+                    diff_limit,
+                    &panel_omitted_oversized,
+                ) {
                     Ok(text) => Some(Zeroizing::new(text)),
                     Err(e) => {
                         return SeatReviewOutcome::Aborted(CallOutcome::blocked(
