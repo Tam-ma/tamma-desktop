@@ -1906,10 +1906,17 @@ Return a JSON object with:
             .stdout;
         if let Ok(untracked) = git
             .cmd(root)
-            .args(["ls-files", "--others", "--exclude-standard"])
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
             .run()
         {
-            for rel in untracked.text().lines().filter(|l| !l.trim().is_empty()) {
+            for raw in untracked
+                .stdout
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+            {
+                let Ok(rel) = std::str::from_utf8(raw) else {
+                    continue;
+                };
                 let p = root.join(rel);
                 if p.symlink_metadata().is_ok_and(|m| m.file_type().is_file()) {
                     if let Ok(text) = std::fs::read_to_string(&p) {
@@ -2652,15 +2659,35 @@ impl DaemonExecutor {
         };
         // Propagate every coding child (and debug hand-off) author into the parent cycle's
         // author list so the parent review enforces author independence across child turns.
-        if let Ok(child_authors) = w.devrun_work_authors(&work.workflow_id) {
-            if let Ok(mut delivery) = self.delivery.lock() {
-                for a in child_authors {
-                    if !delivery.authors.iter().any(|o| o.same(&a)) {
-                        delivery.authors.push(a);
-                    }
+        // Fail closed if child author evidence cannot be loaded.
+        let child_authors = w.devrun_work_authors(&work.workflow_id).map_err(|e| {
+            BrainClientError::Protocol(format!("could not load coding child authors: {e}"))
+        })?;
+        let mut delivery = self
+            .delivery
+            .lock()
+            .map_err(|_| BrainClientError::Protocol("delivery lock poisoned".into()))?;
+        for a in child_authors {
+            let vendor = self
+                .hub
+                .as_ref()
+                .and_then(|hub| hub.account_vendor(&a.provider_instance_id));
+            match vendor {
+                Some(v) => {
+                    delivery.author_vendors.insert(v);
+                    delivery
+                        .captured_author_ids
+                        .insert(a.provider_instance_id.to_ascii_lowercase());
+                }
+                None => {
+                    delivery.unknown_author_vendor = true;
                 }
             }
+            if !delivery.authors.iter().any(|o| o.same(&a)) {
+                delivery.authors.push(a);
+            }
         }
+        drop(delivery);
         Ok(tamma_brain_client::ChildRun {
             outcome,
             completion_proof: token,
@@ -3607,6 +3634,18 @@ impl DaemonExecutor {
             let diff = if delivery.change.is_some() {
                 match self.review_diff(ctx, &delivery) {
                     Ok(bytes) => Some(Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned())),
+                    Err(()) => {
+                        return SeatReviewOutcome::Aborted(CallOutcome::blocked(
+                            "git_action.failed",
+                        ));
+                    }
+                }
+            } else if self.worktree.get().is_some() {
+                match self.working_tree_review_diff(ctx) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        Some(Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned()))
+                    }
+                    Ok(_) => None,
                     Err(()) => {
                         return SeatReviewOutcome::Aborted(CallOutcome::blocked(
                             "git_action.failed",

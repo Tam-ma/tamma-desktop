@@ -1584,12 +1584,10 @@ impl Workflows {
     pub fn devrun_work_authors(&self, workflow_id: &str) -> Result<Vec<crate::ports::TurnAuthor>> {
         self.read(|c| {
             let mut out = Vec::new();
-            for row in store::list(c, None, None, None, false, 500)? {
-                if row.work_workflow_id.as_deref() == Some(workflow_id) {
-                    for a in super::authors(c, &row.run_id)? {
-                        if !out.iter().any(|o: &crate::ports::TurnAuthor| o.same(&a)) {
-                            out.push(a);
-                        }
+            for run_id in store::run_ids_for_work(c, workflow_id)? {
+                for a in super::authors(c, &run_id)? {
+                    if !out.iter().any(|o: &crate::ports::TurnAuthor| o.same(&a)) {
+                        out.push(a);
                     }
                 }
             }
@@ -3558,7 +3556,7 @@ impl Workflows {
             .dir
             .join("preserved-edits")
             .join(run_id)
-            .join("base-verify");
+            .join(format!("base-verify-{}", uuid::Uuid::now_v7()));
         let preserved_any = restore_base_verify_journal(&git, &journal, Some(&backup_root))
             .map_err(|why| {
                 WorkflowError::internal(format!(
@@ -3731,7 +3729,7 @@ impl Workflows {
                     .dir
                     .join("preserved-edits")
                     .join(self.run_id)
-                    .join("base-verify");
+                    .join(format!("base-verify-{}", uuid::Uuid::now_v7()));
                 let preserved_any = match write_working_tree_entries_preserving(
                     self.root,
                     &self.entries,
@@ -12722,17 +12720,78 @@ fn backup_before_overwrite(
     {
         return Err(std::io::Error::other("unsafe backup path"));
     }
-    let dst = backup_root.join(rel);
-    if let Some(parent) = dst.parent() {
+    let base_dst = backup_root.join(rel);
+    if let Some(parent) = base_dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&dst, current)?;
-    Ok(dst)
+    let mut attempt = 0u64;
+    loop {
+        let dst = if attempt == 0 {
+            base_dst.clone()
+        } else {
+            let mut os = base_dst.as_os_str().to_os_string();
+            os.push(format!(".v{}", attempt + 1));
+            PathBuf::from(os)
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(current)?;
+                return Ok(dst);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt = attempt.saturating_add(1);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Recursively preserves every regular file under an intervening directory `dir` (whose
+/// worktree-relative path is `rel_prefix`) into `backup_root` without following symlinks.
+fn backup_dir_before_overwrite(
+    backup_root: &Path,
+    rel_prefix: &str,
+    dir: &Path,
+) -> std::io::Result<bool> {
+    let mut preserved_any = false;
+    let mut stack = vec![(rel_prefix.to_owned(), dir.to_path_buf())];
+    while let Some((cur_rel, cur_dir)) = stack.pop() {
+        for entry in std::fs::read_dir(&cur_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return Err(std::io::Error::other(format!(
+                    "non-UTF-8 entry under `{cur_rel}` cannot be safely backed up"
+                )));
+            };
+            let child_rel = format!("{cur_rel}/{name_str}");
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push((child_rel, path));
+            } else if meta.is_file() {
+                let bytes = std::fs::read(&path)?;
+                backup_before_overwrite(backup_root, &child_rel, &bytes)?;
+                preserved_any = true;
+            }
+        }
+    }
+    Ok(preserved_any)
 }
 
 /// Writes `entries` into `root` from `blobs`. When `preserve` is `Some((backup_root,
 /// swapped_hashes))`, any existing regular file whose bytes differ from both the target and the
-/// recorded swapped-in hash is backed up under `backup_root` (outside the git worktree) first.
+/// recorded swapped-in hash (or any regular files inside an intervening directory being removed)
+/// is backed up under `backup_root` (outside the git worktree) first; restoration aborts if
+/// preservation fails.
 fn write_working_tree_entries_preserving(
     root: &Path,
     entries: &[(String, Option<String>)],
@@ -12755,8 +12814,10 @@ fn write_working_tree_entries_preserving(
         let target = trusted::contained_file(root, rel)
             .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
         if let Some((backup_root, swapped_hashes)) = preserve {
-            if !trusted::is_symlink(&target) && target.is_file() {
-                if let Ok(cur) = std::fs::read(&target) {
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    let cur = std::fs::read(&target)
+                        .map_err(|e| format!("could not read `{rel}` before restore: {e}"))?;
                     let target_bytes = match state.as_deref() {
                         Some(s) if !s.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) => {
                             blobs.get(rel).map(Vec::as_slice)
@@ -12774,6 +12835,18 @@ fn write_working_tree_entries_preserving(
                             preserved_any = true;
                         }
                     }
+                }
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    if backup_dir_before_overwrite(backup_root, rel, &target).map_err(|e| {
+                        format!("could not preserve intervening directory `{rel}`: {e}")
+                    })? {
+                        preserved_any = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("could not inspect `{rel}` before restore: {e}"));
                 }
             }
         }
@@ -15628,5 +15701,40 @@ diff --git a/src/greet.rs b/src/greet.rs
                 assert!(note.contains("Tamma put 8 files back"), "{note}");
             }
         }
+    }
+
+    #[test]
+    fn backup_preserves_repeated_versions_and_intervening_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup_root = dir.path().join("preserved");
+        let worktree = dir.path().join("repo");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        // Repeated backups to the same relative path must never overwrite earlier copies.
+        let p1 = backup_before_overwrite(&backup_root, "src/app.rs", b"first edit").unwrap();
+        let p2 = backup_before_overwrite(&backup_root, "src/app.rs", b"second edit").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(std::fs::read(&p1).unwrap(), b"first edit");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"second edit");
+
+        // An intervening directory scheduled for removal must have its files preserved first.
+        let nested = worktree.join("src/extra/sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("notes.txt"), b"my notes").unwrap();
+        let dir_backup = dir.path().join("dir-preserved");
+        let preserved = write_working_tree_entries_preserving(
+            &worktree,
+            &[("src/extra".to_owned(), None)],
+            &std::collections::BTreeMap::new(),
+            "test_restore",
+            Some((&dir_backup, &std::collections::BTreeMap::new())),
+        )
+        .unwrap();
+        assert!(preserved);
+        assert!(!worktree.join("src/extra").exists());
+        assert_eq!(
+            std::fs::read(dir_backup.join("src/extra/sub/notes.txt")).unwrap(),
+            b"my notes"
+        );
     }
 }

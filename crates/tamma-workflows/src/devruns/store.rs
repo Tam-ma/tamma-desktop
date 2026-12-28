@@ -217,6 +217,17 @@ pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevR
     Ok(rows)
 }
 
+/// Every run id (active or ended, with no global row cap) linked to `work_id`.
+pub(crate) fn run_ids_for_work(conn: &Connection, work_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1 ORDER BY started_at_ms ASC, rowid ASC",
+    )?;
+    let ids = stmt
+        .query_map([work_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
 /// The local facts of every coding run a work run started, oldest first, ended ones included.
 pub(crate) fn facts_of_work(conn: &Connection, work_id: &str) -> Result<Vec<Facts>> {
     let mut stmt = conn.prepare(

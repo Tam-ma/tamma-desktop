@@ -20857,11 +20857,17 @@ fn restart_replays_base_verify_journal_for_interrupted_child_and_preserves_edits
         NEW_SRC,
         "restart must replay the pending restore journal before stopping the orphaned child"
     );
-    let backup =
-        f.h.base
-            .join("state/workflows/preserved-edits")
-            .join(&id)
-            .join("base-verify/src/ics.js");
+    let preserved_root = f.h.base.join("state/workflows/preserved-edits").join(&id);
+    let mut found_backup = None;
+    for entry in std::fs::read_dir(&preserved_root).unwrap() {
+        let candidate = entry.unwrap().path().join("src/ics.js");
+        if candidate.is_file() {
+            found_backup = Some(candidate);
+            break;
+        }
+    }
+    let backup = found_backup
+        .expect("intervening edit must be preserved under a unique base-verify directory");
     assert_eq!(
         std::fs::read_to_string(&backup).unwrap(),
         USER_EDIT,
