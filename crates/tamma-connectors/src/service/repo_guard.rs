@@ -233,7 +233,11 @@ impl Connectors {
     }
 
     /// `connector.project_repo.list`: lists all confirmed project repositories across projects.
-    pub(super) fn project_repo_list(&self) -> Result<Value> {
+    pub(super) fn project_repo_list(&self, raw: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct EmptyParams {}
+        let _: EmptyParams = parse(raw)?;
         let rows: Vec<ConfirmedProjectRepo> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT project_id, host, repo, repo_id, confirmed_by, confirmed_at

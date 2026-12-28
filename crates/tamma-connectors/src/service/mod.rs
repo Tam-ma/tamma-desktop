@@ -337,7 +337,7 @@ impl Connectors {
             "connector.account.resources" => self.account_resources(raw),
             "connector.project_repo.confirm" => self.project_repo_confirm(raw, principal),
             "connector.project_repo.get" => self.project_repo_get(raw),
-            "connector.project_repo.list" => self.project_repo_list(),
+            "connector.project_repo.list" => self.project_repo_list(raw),
             "connector.project_repo.remove" => self.project_repo_remove(raw),
             "connector.repo_consent.record" => self.repo_consent_record(raw, principal),
             "connector.sync.run" => self.sync_run(raw),
