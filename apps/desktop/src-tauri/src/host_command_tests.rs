@@ -496,7 +496,7 @@ async fn restart_command_preserves_a_cli_owned_service_for_both_confirmation_cho
             .load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(
             host.invoke("daemon_service_info", json!({})).unwrap()["version"],
-            "0.1.0-mock"
+            env!("CARGO_PKG_VERSION")
         );
     }
     client.shutdown().await.unwrap();

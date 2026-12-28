@@ -1305,8 +1305,12 @@ impl DaemonLink {
                                     .await
                                     .ok()
                                     .and_then(|v| v.as_i64());
+                                let other_desktop_connected =
+                                    status["desktop_sessions"].as_u64().is_some_and(|n| n > 0);
                                 match activity {
-                                    Some(0) => {
+                                    Some(0)
+                                        if self.autospawn_allowed() && !other_desktop_connected =>
+                                    {
                                         eprintln!(
                                             "Tamma: stopping idle background service of another version"
                                         );
@@ -1333,6 +1337,13 @@ impl DaemonLink {
                                                 "An older Tamma background service is still running and could not be stopped automatically.".into(),
                                             ));
                                         }
+                                    }
+                                    Some(0) => {
+                                        client.close();
+                                        version_block = Some((
+                                            start_code::OLD_SERVICE_MANUAL,
+                                            "An older Tamma background service is still running; stop it manually before retrying.".into(),
+                                        ));
                                     }
                                     Some(n) if n > 0 => {
                                         client.close();

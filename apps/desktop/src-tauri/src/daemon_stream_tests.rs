@@ -1055,3 +1055,23 @@ async fn different_version_service_without_activity_call_reports_manual_steps() 
     assert_eq!(status.error_code, Some(start_code::OLD_SERVICE_MANUAL));
     std::fs::remove_dir_all(daemon.root).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn different_version_idle_service_is_not_stopped_when_autospawn_is_disabled() {
+    use std::sync::atomic::Ordering;
+    let daemon = daemon_client::tests::mock::spawn_version("old-no-autospawn", "0.1.26").await;
+    let link = Arc::new(DaemonLink {
+        seam: TestSeam {
+            root: Some(daemon.root.clone()),
+            tammad: None,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = tauri::test::mock_app();
+    let status = link.ensure_connected(app.handle()).await;
+    assert!(!daemon.shutdown_seen.load(Ordering::SeqCst));
+    assert!(!status.connected);
+    assert_eq!(status.error_code, Some(start_code::OLD_SERVICE_MANUAL));
+    std::fs::remove_dir_all(daemon.root).unwrap();
+}

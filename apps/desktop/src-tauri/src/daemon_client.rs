@@ -1446,7 +1446,10 @@ pub(crate) mod tests {
         assert_eq!(ack.head, 1);
 
         assert_eq!(client.ping().await.unwrap()["pong"], true);
-        assert_eq!(client.status().await.unwrap()["version"], "0.1.0-mock");
+        assert_eq!(
+            client.status().await.unwrap()["version"],
+            env!("CARGO_PKG_VERSION")
+        );
 
         let page = client.replay(0, 128).await.unwrap();
         assert_eq!(page.events.len(), 1);
