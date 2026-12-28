@@ -736,7 +736,8 @@ impl Store {
                 "SELECT project_id, status, state, created_seq, last_seq, updated_at
                  FROM projects
                  WHERE status != 'registration_removed'
-                 ORDER BY created_seq ASC",
+                 ORDER BY created_seq ASC
+                 LIMIT 500",
             )?;
             let workflows = read_rows(
                 "SELECT workflow_id, status, state, created_seq, last_seq, updated_at
