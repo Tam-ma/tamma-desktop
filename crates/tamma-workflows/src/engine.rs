@@ -8586,9 +8586,16 @@ impl Workflows {
         let mut id = match binding_field(wf, playbook, "run_id").and_then(Value::as_str) {
             Some(id) => id.to_owned(),
             None => {
-                // Preliminary `delivers_changes` comes strictly from the trusted cached catalog,
-                // never caller-supplied workflow start parameters.
-                let prelim_delivers = cached_dc().unwrap_or(true);
+                // Preliminary `delivers_changes` comes strictly from the trusted cached catalog
+                // or a prior server override / outstanding confirmation gate, never caller-supplied
+                // workflow start parameters.
+                let prelim_delivers = cached_dc().unwrap_or(true)
+                    || binding_field(wf, playbook, "gate_attempts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        > 0
+                    || wf.outputs.contains_key("repo_confirm_wait")
+                    || wf.outputs.contains_key("test_command_wait");
                 let reloaded_repo;
                 let wf = if prelim_delivers {
                     match self.repo_confirm_gate(wf)? {
@@ -8778,10 +8785,23 @@ impl Workflows {
                         });
                     }
                     let continuations = prev_continuations + 1;
-                    // Run the preliminary test-command gate on continuations too when the
-                    // catalog now says delivering (e.g. a non-delivering run followed by a
-                    // delivering continuation after a catalog refresh).
-                    if cached_dc().unwrap_or(true) {
+                    // Run both preliminary confirmation gates on continuations too when the
+                    // catalog (or a prior server override / outstanding gate) says delivering.
+                    let cont_delivers = cached_dc().unwrap_or(true)
+                        || binding_field(&latest, playbook, "gate_attempts")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            > 0
+                        || latest.outputs.contains_key("repo_confirm_wait")
+                        || latest.outputs.contains_key("test_command_wait");
+                    if cont_delivers {
+                        match self.repo_confirm_gate(&latest)? {
+                            crate::repo_confirm::Stage::Ready => {}
+                            crate::repo_confirm::Stage::Updated => {
+                                latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                            }
+                            crate::repo_confirm::Stage::Stop(step) => return Ok(step),
+                        }
                         match self.test_command_gate(&latest)? {
                             crate::test_command::Stage::Ready => {}
                             crate::test_command::Stage::Updated => {

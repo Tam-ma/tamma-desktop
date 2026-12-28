@@ -5172,7 +5172,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                     let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
                     if effective_dc {
                         let repo_ready = w
-                            .cloud_repo_confirm_ready(&wf_clone)
+                            .cloud_repo_confirm_ready(&wf_clone, None)
                             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))?;
                         if !repo_ready {
                             return Err(tamma_brain_client::BrainClientError::Local(

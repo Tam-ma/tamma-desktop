@@ -516,11 +516,22 @@ impl Workflows {
     }
 
     /// Returns whether a delivering cloud run for `wf` already satisfies repository confirmation
-    /// (local-only, no GitHub push target, or `origin` matches the confirmed project repo).
-    pub fn cloud_repo_confirm_ready(&self, wf: &WorkflowRow) -> Result<bool> {
+    /// (local-only, no GitHub push target when no repo was pinned, or `origin` matches the
+    /// confirmed project repo and any pinned `expected_repo`).
+    pub fn cloud_repo_confirm_ready(
+        &self,
+        wf: &WorkflowRow,
+        expected_repo: Option<&str>,
+    ) -> Result<bool> {
         if wf.params["local_only"] == true {
             return Ok(true);
         }
+        let expected = expected_repo.filter(|s| !s.is_empty()).or_else(|| {
+            wf.outputs
+                .get("repo_confirm_expected")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
         let Some(repo) = wf
             .params
             .get("repo_path")
@@ -528,7 +539,7 @@ impl Workflows {
             .filter(|s| !s.is_empty())
             .map(Path::new)
         else {
-            return Ok(true);
+            return Ok(expected.is_none());
         };
         let project = if wf.project_id.trim().is_empty() {
             crate::orc::DEFAULT_PROJECT
@@ -536,9 +547,10 @@ impl Workflows {
             wf.project_id.as_str()
         };
         match self.check_push_target(project, repo)? {
-            PushTargetCheck::Confirmed(_)
-            | PushTargetCheck::LocalOnly
-            | PushTargetCheck::NoTarget => Ok(true),
+            PushTargetCheck::Confirmed(live_slug) => {
+                Ok(expected.is_none_or(|exp| live_slug.eq_ignore_ascii_case(exp)))
+            }
+            PushTargetCheck::LocalOnly | PushTargetCheck::NoTarget => Ok(expected.is_none()),
             PushTargetCheck::Unconfirmed { .. } => Ok(false),
         }
     }
@@ -585,10 +597,17 @@ impl Workflows {
                     let now = self.now();
                     let outcome = if live_ok { "confirmed" } else { "mismatch" };
                     self.tx(|tx| {
-                        tx.execute(
-                            "UPDATE workflows SET outputs = json_remove(outputs, '$.repo_confirm_wait'), updated_at = ?2 WHERE workflow_id = ?1",
-                            params![wf.workflow_id, now],
-                        )?;
+                        if live_ok {
+                            tx.execute(
+                                "UPDATE workflows SET outputs = json_set(json_remove(outputs, '$.repo_confirm_wait'), '$.repo_confirm_expected', ?3), updated_at = ?2 WHERE workflow_id = ?1",
+                                params![wf.workflow_id, now, answered_repo],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE workflows SET outputs = json_remove(outputs, '$.repo_confirm_wait'), updated_at = ?2 WHERE workflow_id = ?1",
+                                params![wf.workflow_id, now],
+                            )?;
+                        }
                         ev(
                             "WORKFLOW.REPO_CONFIRM.RECORDED",
                             json!({"workflow_id": wf.workflow_id, "outcome": outcome}),
@@ -598,7 +617,7 @@ impl Workflows {
                         Ok(())
                     })?;
                     if live_ok {
-                        return Ok(Stage::Ready);
+                        return Ok(Stage::Updated);
                     }
                     return Ok(Stage::Stop(Step::Rejected {
                         reason: "This project's repository or confirmation changed while waiting. Please start the run again.".to_owned(),
@@ -662,7 +681,35 @@ impl Workflows {
                 Some(RepoConfirmState::Asked { .. }) => {}
             }
         }
+        if let Some(expected) = wf
+            .outputs
+            .get("repo_confirm_expected")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return match self.check_push_target(project, repo)? {
+                PushTargetCheck::Confirmed(live_slug)
+                    if live_slug.eq_ignore_ascii_case(expected) =>
+                {
+                    Ok(Stage::Ready)
+                }
+                _ => Ok(Stage::Stop(Step::Rejected {
+                    reason: "This project's repository or confirmation changed while waiting. Please start the run again.".to_owned(),
+                })),
+            };
+        }
         match self.repo_confirm_stage(project, repo)? {
+            RepoConfirmState::Confirmed(slug) if !slug.is_empty() => {
+                let now = self.now();
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET outputs = json_set(outputs, '$.repo_confirm_expected', ?3), updated_at = ?2 WHERE workflow_id = ?1",
+                        params![wf.workflow_id, now, slug],
+                    )?;
+                    Ok(())
+                })?;
+                Ok(Stage::Updated)
+            }
             RepoConfirmState::Confirmed(_) => Ok(Stage::Ready),
             RepoConfirmState::LocalOnly => {
                 let now = self.now();
@@ -1277,5 +1324,54 @@ mod tests {
                 "{label}: stale confirmation must be rejected"
             );
         }
+
+        // Also verify that after confirming `acme/app`, `repo_confirm_expected` is retained so
+        // if a subsequent test-command wait pauses and `origin` disappears, re-entering
+        // `repo_confirm_gate` rejects `NoTarget`.
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo-persist");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let forge = std::sync::Arc::new(SwitchableForge {
+            check: Mutex::new(PushTargetCheck::Confirmed("acme/app".into())),
+        });
+        let mut cfg = crate::service::WorkflowsConfig::new(
+            dir.path().join("wf"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg.ports.forge = forge.clone();
+        let wf = Workflows::open(cfg, crate::events::null_sink()).unwrap();
+        let wf_id = "wf-expected-retained";
+        let now = wf.now();
+        wf.tx(|tx| {
+            tx.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
+                    correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs,
+                    occurrence_id, created_at, updated_at)
+                 VALUES (?1, 'adl.coding', '1', 'iss-1', 'proj-1', 'corr-1', 'running', 0, 1, 0, ?2, '[]', '{}', '{}', NULL, ?3, ?3)",
+                params![
+                    wf_id,
+                    json!({"repo_path": repo_dir.to_string_lossy()}).to_string(),
+                    now,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let row = wf.read(|c| crate::engine::load_workflow(c, wf_id)).unwrap();
+        assert!(matches!(
+            wf.repo_confirm_gate(&row).unwrap(),
+            Stage::Updated
+        ));
+        let with_expected = wf.read(|c| crate::engine::load_workflow(c, wf_id)).unwrap();
+        assert_eq!(
+            with_expected.outputs.get("repo_confirm_expected"),
+            Some(&json!("acme/app"))
+        );
+        *forge.check.lock().unwrap() = PushTargetCheck::NoTarget;
+        assert!(matches!(
+            wf.repo_confirm_gate(&with_expected).unwrap(),
+            Stage::Stop(Step::Rejected { .. })
+        ));
+        assert!(!wf.cloud_repo_confirm_ready(&with_expected, None).unwrap());
     }
 }

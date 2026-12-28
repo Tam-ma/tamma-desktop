@@ -245,6 +245,7 @@ pub(crate) async fn dispatch(
                 person,
                 cached_dc,
                 pinned_project.clone(),
+                expected_repo.clone(),
                 run_local_only,
             )
             .await
@@ -311,6 +312,7 @@ pub(crate) async fn dispatch(
                         person,
                         Some(true),
                         pinned_project,
+                        expected_repo,
                         run_local_only,
                     )
                     .await
@@ -649,6 +651,7 @@ async fn repo_confirm_stage(
                             person,
                             cached_dc,
                             Some((project, folder)),
+                            None,
                             true,
                         )
                         .await
@@ -753,6 +756,7 @@ async fn repo_confirm_stage(
                     person,
                     cached_dc,
                     Some((deferred_project, deferred_folder)),
+                    confirmed_slug,
                     local_only,
                 )
                 .await
@@ -922,6 +926,7 @@ async fn test_command_stage(
             person,
             cached_dc,
             Some((deferred_project, deferred_folder)),
+            expected_repo,
             local_only,
         )
         .await
@@ -999,6 +1004,7 @@ const RESERVED_GATE_RETRY_PREFIX: &str = "tamma-gate-";
 /// Starts a `brain.run.start` request as a real `tamma-ai.<playbook>` workflow row so every
 /// playbook run gets managed worktree isolation, local step outputs, and standard completion
 /// checks (no standalone workflow-less runs).
+#[allow(clippy::too_many_arguments)]
 async fn start_brain_workflow_run_opts(
     state: &Arc<ServerState>,
     brain: &Arc<BrainService>,
@@ -1006,6 +1012,7 @@ async fn start_brain_workflow_run_opts(
     person: bool,
     cached_dc: Option<bool>,
     pinned_project: Option<(String, PathBuf)>,
+    expected_repo: Option<String>,
     local_only: bool,
 ) -> tamma_brain_client::BrainResult<Value> {
     let Some(workflows) = state.workflows.clone() else {
@@ -1110,12 +1117,13 @@ async fn start_brain_workflow_run_opts(
     let wf_clone_start = wf.clone();
     let wf_id_start = wf_id.clone();
     let playbook_start = playbook.clone();
+    let expected_repo_start = expected_repo;
     let on_started: tamma_brain_client::service::RunStartedObserver =
         Arc::new(move |run_id: &str, started_dc: Option<bool>| {
             let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
             if effective_dc {
                 let repo_ready = wf_for_start
-                    .cloud_repo_confirm_ready(&wf_clone_start)
+                    .cloud_repo_confirm_ready(&wf_clone_start, expected_repo_start.as_deref())
                     .map_err(|e| BrainClientError::Local(e.message))?;
                 if !repo_ready {
                     return Err(BrainClientError::Local("REPO_CONFIRM.REQUIRED".into()));
