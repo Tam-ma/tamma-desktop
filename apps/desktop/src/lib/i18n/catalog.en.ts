@@ -890,7 +890,6 @@ export const en = {
   "connectors.removingSync": "Removing…",
   "connectors.syncRemoved": "Removed {resource} from local sync. Nothing was changed on {provider}.",
   "connectors.projectRepo.title": "Project repository",
-  "connectors.projectRepo.confirmed": "Confirmed for {project}: {repo}",
   "connectors.projectRepo.ask": "Allow Tamma to use {repo} for {project}?",
   "connectors.projectRepo.askManual": "Confirm which repository Tamma may use for {project}.",
   "connectors.projectRepo.confirm": "Confirm {repo}",

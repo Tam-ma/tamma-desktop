@@ -638,6 +638,27 @@ fn existing_binding_without_confirmation_names_repo_and_settings_until_confirmed
     );
     assert!(created["pr"]["number"].as_u64().is_some());
 
+    // A mismatched repo also directs the person to Settings → Connectors.
+    let mismatch = fx.err(
+        "forge.pr.create",
+        json!({
+            "account_id": "gh",
+            "project_id": "proj-old",
+            "repo": FOREIGN_REPO,
+            "head": "feat",
+            "base": "main",
+            "title": "PR",
+            "confirmed": true
+        }),
+    );
+    assert_eq!(mismatch.stable_code(), Some(codes::REPO_CONSENT_REQUIRED));
+    assert!(
+        mismatch.message.contains(FOREIGN_REPO)
+            && mismatch.message.contains(OWN_REPO)
+            && mismatch.message.contains("Settings → Connectors"),
+        "mismatch refusal must name both repos and Settings → Connectors"
+    );
+
     // Removing the confirmation is purely local (zero HTTP requests) and blocks writes again.
     let req_before_remove = fx.fake.requests().len();
     let removed = fx.call(

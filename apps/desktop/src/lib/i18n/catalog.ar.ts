@@ -945,7 +945,6 @@ export const ar: Record<MessageKey, string> = {
   "connectors.removingSync": "جارٍ الإزالة…",
   "connectors.syncRemoved": "تمت إزالة {resource} من المزامنة المحلية. لم يتغير شيء على {provider}.",
   "connectors.projectRepo.title": "مستودع المشروع",
-  "connectors.projectRepo.confirmed": "مؤكد لمشروع {project}: {repo}",
   "connectors.projectRepo.ask": "هل تسمح لـ Tamma باستخدام {repo} لمشروع {project}؟",
   "connectors.projectRepo.askManual": "أكّد المستودع الذي يجوز لـ Tamma استخدامه لمشروع {project}.",
   "connectors.projectRepo.confirm": "تأكيد {repo}",

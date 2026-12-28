@@ -484,7 +484,7 @@ impl Connectors {
                 access.as_str()
             ),
             Some(c) => format!(
-                "`{action}` ({}) on `{host}/{repo}` requires explicit confirmation (confirmed project repository is `{}/{}`).",
+                "`{action}` ({}) on `{host}/{repo}` requires explicit confirmation (confirmed project repository is `{}/{}`). Change the confirmed repository in Settings → Connectors.",
                 access.as_str(),
                 c.host,
                 c.repo
