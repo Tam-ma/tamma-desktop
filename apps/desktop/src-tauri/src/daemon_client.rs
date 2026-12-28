@@ -1211,12 +1211,25 @@ pub(crate) mod tests {
         }
 
         pub async fn spawn(tag: &str) -> MockDaemon {
+            spawn_with(tag, env!("CARGO_PKG_VERSION"), false).await
+        }
+
+        pub async fn spawn_version(tag: &str, version: &str) -> MockDaemon {
+            spawn_with(tag, version, false).await
+        }
+
+        pub async fn spawn_version_without_activity(tag: &str, version: &str) -> MockDaemon {
+            spawn_with(tag, version, true).await
+        }
+
+        async fn spawn_with(tag: &str, version: &str, no_activity: bool) -> MockDaemon {
             let root = super::unique_dir(tag);
             let socket = root.join("daemon.sock");
             let listener = UnixListener::bind(&socket).unwrap();
+            let version_s = version.to_owned();
             std::fs::write(
                 root.join("daemon.pid"),
-                json!({"pid": std::process::id(), "endpoint": socket, "version": "0.1.0-mock",
+                json!({"pid": std::process::id(), "endpoint": socket, "version": version_s,
                        "protocol": {"major": 1, "minor": 0}, "store_id": "store-mock",
                        "started_at": "2026-11-28T00:00:00Z"})
                 .to_string(),
@@ -1241,6 +1254,7 @@ pub(crate) mod tests {
                     let count = count.clone();
                     let flag = flag.clone();
                     let hung = hung.clone();
+                    let ver = version_s.clone();
                     tokio::spawn(async move {
                         let (mut r, mut w) = tokio::io::split(stream);
                         let mut negotiated = false;
@@ -1258,7 +1272,7 @@ pub(crate) mod tests {
                                 let head = events.lock().unwrap().len();
                                 let _ = write(&mut w, json!({"jsonrpc":"2.0","id":id,"result":{
                                     "protocol":{"major":1,"minor":0},
-                                    "server":{"name":"tammad","version":"0.1.0-mock"},
+                                    "server":{"name":"tammad","version":ver},
                                     "encoding":"json",
                                     "capabilities":{"encodings":["json"],"features":["events.subscribe"],
                                         "max_frame_bytes":MAX_FRAME_BYTES,"replay_window":128},
@@ -1271,12 +1285,20 @@ pub(crate) mod tests {
                             {
                                 continue;
                             }
+                            if no_activity && method == "daemon.activity" {
+                                let _ = write(
+                                    &mut w,
+                                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"unknown method `daemon.activity`"}}),
+                                )
+                                .await;
+                                continue;
+                            }
                             let result = match method.as_str() {
                                 "daemon.activity" => json!(count.load(Ordering::SeqCst)),
                                 "daemon.ping" => json!({"pong": true}),
                                 "daemon.status" => {
                                     let head = events.lock().unwrap().len();
-                                    json!({"pid": 1, "instance_id": "current", "version": "0.1.0-mock", "head": head.to_string(), "connections": 1})
+                                    json!({"pid": 1, "instance_id": "current", "version": ver, "head": head.to_string(), "connections": 1})
                                 }
                                 "daemon.shutdown" => {
                                     flag.store(true, Ordering::SeqCst);
@@ -1424,7 +1446,10 @@ pub(crate) mod tests {
         assert_eq!(ack.head, 1);
 
         assert_eq!(client.ping().await.unwrap()["pong"], true);
-        assert_eq!(client.status().await.unwrap()["version"], "0.1.0-mock");
+        assert_eq!(
+            client.status().await.unwrap()["version"],
+            env!("CARGO_PKG_VERSION")
+        );
 
         let page = client.replay(0, 128).await.unwrap();
         assert_eq!(page.events.len(), 1);

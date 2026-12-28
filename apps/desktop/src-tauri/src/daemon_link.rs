@@ -85,6 +85,12 @@ pub mod start_code {
     /// The service exited at once because the OS refused it a folder
     /// (macOS privacy permission, EPERM / EACCES).
     pub const FOLDER_ACCESS: &str = "START.FOLDER_ACCESS";
+    /// Another version of the background service is running for this home with active or waiting
+    /// work; Tamma will not attach silently or cancel those runs.
+    pub const OLD_SERVICE_BUSY: &str = "START.OLD_SERVICE_BUSY";
+    /// Another version of the background service is running for this home and could not be
+    /// stopped automatically (or does not support activity/shutdown checks).
+    pub const OLD_SERVICE_MANUAL: &str = "START.OLD_SERVICE_MANUAL";
     /// The service exited at once for a reason Tamma can't name.
     pub const UNKNOWN: &str = "START.UNKNOWN";
     /// The service kept stopping: automatic restarts reached their limit and Tamma waits for
@@ -1266,41 +1272,127 @@ impl DaemonLink {
         // gone, is replaced rather than attached to (see `daemon_service`). Never one this app
         // owns right now, and never when this app could not start its own in its place. One
         // budget bounds the replacement and the wait for its lock together.
+        //
+        // If the running service behind `daemon.sock` is a DIFFERENT version from this app:
+        // never attach silently. Check `daemon.activity` first:
+        // - `0` (idle): ask ONLY this home's service to shut down cleanly via `daemon.shutdown`
+        //   (never by process name), wait for its lock to release, and start this app's own.
+        // - `> 0` (active or waiting work): never cancel silently; disconnect and report
+        //   `START.OLD_SERVICE_BUSY` so the person can finish/stop those runs first.
+        // - unsupported/error (or shutdown did not release the lock): disconnect and report
+        //   `START.OLD_SERVICE_MANUAL` so the person knows to quit the previous app and retry.
         let budget = tokio::time::Instant::now() + daemon_service::ATTACH_BUDGET;
-        if g.child.is_none() && self.autospawn_allowed() && !self.quit_blocked() {
+        let mut version_block: Option<(&'static str, String)> = None;
+        if g.child.is_none() && !self.quit_blocked() {
             if let Ok((_, client, _)) = &attempt {
                 let verified = client.ack().is_some_and(|a| a.user_session_verified);
                 if !verified {
                     match client.status().await {
                         Ok(status) => {
-                            let recorded = owned_instance(&root, &status, None).is_some();
-                            let legacy_gone =
-                                status.get("desktop_child").is_none() && recorded && {
-                                    let (root, status) = (root.clone(), status.clone());
-                                    tokio::task::spawn_blocking(move || {
-                                        daemon_service::legacy_app_gone(&root, &status)
-                                    })
+                            let server_version = status["version"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .or_else(|| client.ack().map(|a| a.server.version));
+                            let version_mismatch =
+                                server_version.as_deref() != Some(daemon_service::APP_VERSION);
+                            if version_mismatch {
+                                let activity = client
+                                    .call_with_timeout(
+                                        "daemon.activity",
+                                        json!({}),
+                                        ACTIVITY_TIMEOUT,
+                                    )
                                     .await
-                                    .unwrap_or(false)
-                                };
-                            let stale = daemon_service::stale_service(
-                                &status,
-                                verified,
-                                recorded,
-                                legacy_gone,
-                                daemon_service::APP_VERSION,
-                                daemon_service::APP_BUILD,
-                            );
-                            if let Some(why) = stale {
-                                eprintln!("Tamma: replacing the background service ({why:?})");
-                                if daemon_service::retire(&root, client, &status, budget).await {
-                                    attempt = Err((None, ClientError::Closed));
-                                } else {
-                                    eprintln!(
-                                        "Tamma: the previous background service did not stop"
-                                    );
-                                    attempt =
-                                        Self::try_dial_once(&root, CONNECT_TIMEOUT, None).await;
+                                    .ok()
+                                    .and_then(|v| v.as_i64());
+                                let other_desktop_connected =
+                                    status["desktop_sessions"].as_u64().is_some_and(|n| n > 0);
+                                match activity {
+                                    Some(0)
+                                        if self.autospawn_allowed() && !other_desktop_connected =>
+                                    {
+                                        eprintln!(
+                                            "Tamma: stopping idle background service of another version"
+                                        );
+                                        let drained_by = budget.min(
+                                            tokio::time::Instant::now()
+                                                + daemon_service::RETIRE_DRAIN,
+                                        );
+                                        let shutdown_ok =
+                                            tokio::time::timeout_at(drained_by, client.shutdown())
+                                                .await
+                                                .is_ok_and(|r| r.is_ok());
+                                        let _ =
+                                            tokio::time::timeout_at(drained_by, client.closed())
+                                                .await;
+                                        if shutdown_ok
+                                            && daemon_service::wait_lock_released(&root, drained_by)
+                                                .await
+                                        {
+                                            attempt = Err((None, ClientError::Closed));
+                                        } else {
+                                            client.close();
+                                            version_block = Some((
+                                                start_code::OLD_SERVICE_MANUAL,
+                                                "An older Tamma background service is still running and could not be stopped automatically.".into(),
+                                            ));
+                                        }
+                                    }
+                                    Some(0) => {
+                                        client.close();
+                                        version_block = Some((
+                                            start_code::OLD_SERVICE_MANUAL,
+                                            "An older Tamma background service is still running; stop it manually before retrying.".into(),
+                                        ));
+                                    }
+                                    Some(n) if n > 0 => {
+                                        client.close();
+                                        version_block = Some((
+                                            start_code::OLD_SERVICE_BUSY,
+                                            format!(
+                                                "An older Tamma background service is still running with {n} active or waiting run(s)."
+                                            ),
+                                        ));
+                                    }
+                                    _ => {
+                                        client.close();
+                                        version_block = Some((
+                                            start_code::OLD_SERVICE_MANUAL,
+                                            "An older Tamma background service is still running and does not report active work.".into(),
+                                        ));
+                                    }
+                                }
+                            } else if self.autospawn_allowed() {
+                                let recorded = owned_instance(&root, &status, None).is_some();
+                                let legacy_gone =
+                                    status.get("desktop_child").is_none() && recorded && {
+                                        let (root, status) = (root.clone(), status.clone());
+                                        tokio::task::spawn_blocking(move || {
+                                            daemon_service::legacy_app_gone(&root, &status)
+                                        })
+                                        .await
+                                        .unwrap_or(false)
+                                    };
+                                let stale = daemon_service::stale_service(
+                                    &status,
+                                    verified,
+                                    recorded,
+                                    legacy_gone,
+                                    daemon_service::APP_VERSION,
+                                    daemon_service::APP_BUILD,
+                                );
+                                if let Some(why) = stale {
+                                    eprintln!("Tamma: replacing the background service ({why:?})");
+                                    if daemon_service::retire(&root, client, &status, budget).await
+                                    {
+                                        attempt = Err((None, ClientError::Closed));
+                                    } else {
+                                        eprintln!(
+                                            "Tamma: the previous background service did not stop"
+                                        );
+                                        attempt =
+                                            Self::try_dial_once(&root, CONNECT_TIMEOUT, None).await;
+                                    }
                                 }
                             }
                         }
@@ -1310,6 +1402,23 @@ impl DaemonLink {
                     }
                 }
             }
+        }
+        if let Some((code, reason)) = version_block {
+            g.endpoint = None;
+            g.endpoint_display = Some(ipc::redact_home(&root, home.as_deref()));
+            g.last_error_code = Some(code);
+            g.last_error = Some(reason.clone());
+            g.last_error_folder = None;
+            emit_bridge(
+                app,
+                &BridgeEvent::Connection {
+                    state: ConnectionState::Disconnected,
+                    daemon: None,
+                    reason: Some(reason),
+                    code: Some(code),
+                },
+            );
+            return;
         }
         // A connection that closed while attaching is not one to publish.
         if attempt.as_ref().is_ok_and(|(_, c, _)| c.is_closed()) {
