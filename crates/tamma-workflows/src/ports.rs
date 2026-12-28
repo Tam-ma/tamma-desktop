@@ -2981,6 +2981,20 @@ pub struct StaleEditRequest {
     pub edit: StaleEdit,
 }
 
+/// Result of a single-read check of a project's live GitHub `origin` push address against
+/// remembered local-only mode and confirmed project repository bindings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushTargetCheck {
+    /// No GitHub `origin` push URL or no project-bound GitHub account.
+    NoTarget,
+    /// Project has remembered "Work only on this computer" mode enabled.
+    LocalOnly,
+    /// Live `origin` matches the project's confirmed repository (same slug verified).
+    Confirmed(String),
+    /// Live `origin` is not confirmed for this project.
+    Unconfirmed { host: String, repo: String },
+}
+
 /// Remote forge (Git push, pull requests, merges).
 pub trait Forge: Send + Sync + Debug {
     fn skip(&self, _req: &EffectRequest) -> Result<Option<Value>, PortError> {
@@ -3024,6 +3038,21 @@ pub trait Forge: Send + Sync + Debug {
         Err(PortError::fatal(
             "no forge connector here can tell who opened a pull request",
         ))
+    }
+    /// Single-lookup check of the project's live GitHub `origin` push target against
+    /// remembered local-only mode and confirmed project repository bindings.
+    fn check_push_target(
+        &self,
+        project_id: &str,
+        repo: &std::path::Path,
+    ) -> Result<PushTargetCheck, PortError> {
+        if self.is_project_local_only(project_id)? {
+            return Ok(PushTargetCheck::LocalOnly);
+        }
+        match self.unconfirmed_push_target(project_id, repo)? {
+            Some((host, slug)) => Ok(PushTargetCheck::Unconfirmed { host, repo: slug }),
+            None => Ok(PushTargetCheck::NoTarget),
+        }
     }
     /// Returns `Some((host, owner_repo))` when the project currently has a GitHub `origin`
     /// push URL with a project-bound GitHub account (whether confirmed or not).

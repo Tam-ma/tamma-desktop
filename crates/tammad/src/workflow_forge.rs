@@ -139,6 +139,49 @@ impl Forge for WorkflowForge {
         has_git_remote(self.workspace.git(), repo).map_err(git_error)
     }
 
+    fn check_push_target(
+        &self,
+        project_id: &str,
+        repo: &std::path::Path,
+    ) -> Result<tamma_workflows::ports::PushTargetCheck, PortError> {
+        use tamma_workflows::ports::PushTargetCheck;
+        if let Some(svc) = self.connectors.get().and_then(Weak::upgrade) {
+            if svc
+                .is_project_local_only(project_id)
+                .map_err(connector_error)?
+            {
+                return Ok(PushTargetCheck::LocalOnly);
+            }
+        }
+        if self
+            .workspace
+            .git()
+            .cmd(repo)
+            .args(["rev-parse", "--git-dir"])
+            .run()
+            .is_err()
+        {
+            return Ok(PushTargetCheck::NoTarget);
+        }
+        let Some((svc, slug, _account)) = self.github_binding(repo, project_id)? else {
+            return Ok(PushTargetCheck::NoTarget);
+        };
+        if let Some(confirmed) = svc
+            .confirmed_project_repo(project_id)
+            .map_err(connector_error)?
+        {
+            if confirmed.host.eq_ignore_ascii_case("github.com")
+                && confirmed.repo.eq_ignore_ascii_case(&slug)
+            {
+                return Ok(PushTargetCheck::Confirmed(slug));
+            }
+        }
+        Ok(PushTargetCheck::Unconfirmed {
+            host: "github.com".to_owned(),
+            repo: slug,
+        })
+    }
+
     fn live_github_push_target(
         &self,
         project_id: &str,

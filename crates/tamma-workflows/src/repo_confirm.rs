@@ -413,25 +413,21 @@ impl Workflows {
         {
             return Ok(RepoConfirmState::LocalOnly);
         }
-        let target = self
+        let (host, slug) = match self
             .cfg
             .ports
             .forge
-            .unconfirmed_push_target(project, repo)
-            .map_err(|e| WorkflowError::conflict(e.message))?;
-        let Some((host, slug)) = target else {
-            // Either no GitHub remote / no bound account, or the live GitHub `origin` is
-            // already confirmed. Carry the confirmed live slug directly so callers do not
-            // independently resample it.
-            let confirmed_slug = self
-                .cfg
-                .ports
-                .forge
-                .live_github_push_target(project, repo)
-                .map_err(|e| WorkflowError::conflict(e.message))?
-                .map(|(_, s)| s)
-                .unwrap_or_default();
-            return Ok(RepoConfirmState::Confirmed(confirmed_slug));
+            .check_push_target(project, repo)
+            .map_err(|e| WorkflowError::conflict(e.message))?
+        {
+            crate::ports::PushTargetCheck::LocalOnly => return Ok(RepoConfirmState::LocalOnly),
+            crate::ports::PushTargetCheck::NoTarget => {
+                return Ok(RepoConfirmState::Confirmed(String::new()));
+            }
+            crate::ports::PushTargetCheck::Confirmed(slug) => {
+                return Ok(RepoConfirmState::Confirmed(slug));
+            }
+            crate::ports::PushTargetCheck::Unconfirmed { host, repo: slug } => (host, slug),
         };
         let now = self.now();
         let (task_id, bookmark_id) = self.tx(|tx| open_card(tx, project, &host, &slug, &now))?;
