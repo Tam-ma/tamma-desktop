@@ -1,7 +1,7 @@
 # Checks that this repository can call the Claude API without a stored key: GitHub signs an
 # identity token for the job, Claude exchanges it for a token that is valid for minutes.
 # The rule at Claude accepts only pushes to main of this repository, so no pull request can use it.
-# Every run sends one small billed message. It isn't a required check.
+# Every run sends one small billed message per account. It isn't a required check.
 name: Claude API
 
 on:
@@ -25,13 +25,13 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - name: Exchange the identity token and send one message
+      - name: First account
         env:
           RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
           ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
           SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
-        run: |
+        run: &check |
           set -euo pipefail
 
           # Whatever Claude sends back is printed only as plain words: no line breaks, no commands.
@@ -72,3 +72,13 @@ jobs:
           fi
           echo "$(field .model "$answer"): $(field .usage.input_tokens "$answer") tokens in, $(field .usage.output_tokens "$answer") tokens out" \
             | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Runs even if the first account failed, so one run shows the state of both.
+      - name: Second account
+        if: ${{ !cancelled() }}
+        env:
+          RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID_2 }}
+          ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID_2 }}
+          SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID_2 }}
+          WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID_2 }}
+        run: *check
