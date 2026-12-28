@@ -2060,8 +2060,8 @@ Return a JSON object with:
         // reference (which must fail closed). A branch is genuinely unborn only when HEAD is a
         // valid symbolic ref under `refs/heads/`, its loose ref file does not exist on disk,
         // and `for-each-ref` succeeds with no matching ref (including packed-refs).
-        match git.cmd(root).args(["rev-parse", "--verify", "HEAD"]).run() {
-            Ok(out) if out.code == Some(0) => {}
+        let is_unborn = match git.cmd(root).args(["rev-parse", "--verify", "HEAD"]).run() {
+            Ok(out) if out.code == Some(0) => false,
             _ => {
                 let sym = git
                     .cmd(root)
@@ -2097,11 +2097,14 @@ Return a JSON object with:
                     .run()
                     .map_err(|_| ())?;
                 if refs.code == Some(0) && refs.text().trim().is_empty() {
-                    return Ok((Vec::new(), Vec::new()));
+                    // Genuinely unborn branch (no commits yet): diff against Git's empty tree
+                    // and include untracked files so pending changes are never silently skipped.
+                    true
+                } else {
+                    return Err(());
                 }
-                return Err(());
             }
-        }
+        };
         if !self.allowed(
             ctx,
             "tool:git_operations.read",
@@ -2110,12 +2113,20 @@ Return a JSON object with:
             return Err(());
         }
         let git = tamma_git::repo_guard::for_checks(&git, root, false).map_err(|_| ())?;
-        let mut out = git
+        let diff_base = if is_unborn {
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        } else {
+            "HEAD"
+        };
+        let diff_out = git
             .cmd(root)
-            .args(["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"])
+            .args(["diff", "--no-ext-diff", "--no-textconv", diff_base, "--"])
             .run()
-            .map_err(|_| ())?
-            .stdout;
+            .map_err(|_| ())?;
+        if diff_out.code != Some(0) {
+            return Err(());
+        }
+        let mut out = diff_out.stdout;
         let mut omitted_oversized = Vec::new();
         let untracked = git
             .cmd(root)

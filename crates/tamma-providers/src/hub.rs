@@ -10469,8 +10469,9 @@ impl ProviderHub {
     /// Byte cap for review and pre-merge diffs:
     /// - macOS: always 256 KB (argv handles >600 KB on macOS).
     /// - Linux / Windows: 256 KB unless an admissible argv-based CLI account (`cursor`,
-    ///   `gemini`, `opencode` CLI) is enabled, in which case 96 KB (Linux) or 24 KB (Windows)
-    ///   so an argv prompt never exceeds OS command-line limits.
+    ///   `gemini`, `opencode` CLI) is enabled, in which case 48 KB (Linux) or 12 KB (Windows)
+    ///   so even a quote-heavy JSON-escaped diff plus prompt stays under OS argv limits
+    ///   (Linux 128 KB/arg, Windows 32 KB CreateProcessW).
     pub fn review_diff_limit(&self) -> usize {
         #[cfg(target_os = "macos")]
         {
@@ -10481,11 +10482,11 @@ impl ProviderHub {
             if self.has_argv_prompt_account() {
                 #[cfg(windows)]
                 {
-                    24 * 1024
+                    12 * 1024
                 }
                 #[cfg(not(windows))]
                 {
-                    96 * 1024
+                    48 * 1024
                 }
             } else {
                 256 * 1024

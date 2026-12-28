@@ -1077,9 +1077,12 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
+    const MAX_INVENTORY_LINES: usize = 128;
     let mut cut_files = Vec::new();
     let mut omitted_files = Vec::new();
     let mut inventory = String::new();
+    let mut inventory_lines = 0usize;
+    let mut extra_inventory = 0usize;
     for (idx, (start, path)) in sections.iter().enumerate() {
         let end = sections
             .get(idx + 1)
@@ -1093,7 +1096,15 @@ pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
             omitted_files.push(path.clone());
             "omitted"
         };
-        inventory.push_str(&format!("- {path} ({status})\n"));
+        if inventory_lines < MAX_INVENTORY_LINES {
+            inventory.push_str(&format!("- {path} ({status})\n"));
+            inventory_lines += 1;
+        } else {
+            extra_inventory += 1;
+        }
+    }
+    if extra_inventory > 0 {
+        inventory.push_str(&format!("- ... and {extra_inventory} more files\n"));
     }
     let missing_bytes = total_bytes.saturating_sub(cut);
     let mut shown = format!(

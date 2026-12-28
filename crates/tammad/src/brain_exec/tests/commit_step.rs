@@ -1220,7 +1220,24 @@ async fn working_tree_review_diff_fails_closed_on_damaged_nested_git_and_corrupt
         assert_eq!(
             exec_unborn.working_tree_review_diff(&ctx).unwrap().0,
             Vec::<u8>::new(),
-            "genuine unborn branch must return empty diff cleanly"
+            "genuine unborn branch with no pending files must return empty diff cleanly"
+        );
+        // Pending staged and untracked files on an unborn branch MUST be included in review diff.
+        std::fs::write(unborn_dir.path().join("staged.txt"), "staged hello\n").unwrap();
+        std::fs::write(unborn_dir.path().join("untracked.txt"), "untracked hello\n").unwrap();
+        let add_ok = std::process::Command::new("git")
+            .current_dir(unborn_dir.path())
+            .args(["add", "staged.txt"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(add_ok);
+        let unborn_diff =
+            String::from_utf8_lossy(&exec_unborn.working_tree_review_diff(&ctx).unwrap().0)
+                .into_owned();
+        assert!(
+            unborn_diff.contains("staged hello") && unborn_diff.contains("untracked hello"),
+            "unborn branch must include both staged and untracked files: {unborn_diff}"
         );
     });
 }
