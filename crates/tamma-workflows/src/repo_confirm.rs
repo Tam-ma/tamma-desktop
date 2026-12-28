@@ -1002,4 +1002,108 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(120));
         assert!(g3.expire_if_unclaimed(soon3));
     }
+
+    #[test]
+    fn rollback_releases_claim_atomically_for_concurrent_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::service::WorkflowsConfig::new(
+            dir.path().join("wf"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = std::sync::Arc::new(Workflows::open(cfg, crate::events::null_sink()).unwrap());
+
+        // Inject a deterministic failure during `receipt_store` (AFTER `repo_confirm::answer`
+        // has claimed the live waiter) for a specific command_id.
+        wf.tx(|tx| {
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER fail_once_receipt
+                 BEFORE INSERT ON receipts
+                 WHEN NEW.command_id LIKE 'cmd-fail-%'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected receipt failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        for iter in 0..12 {
+            let project_id = format!("proj-rollback-{iter}");
+            let (task_id, _) = wf
+                .tx(|tx| open_card(tx, &project_id, "github.com", "acme/app", &wf.now()))
+                .unwrap();
+            let guard = wf.register_repo_confirm_waiter(
+                &task_id,
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            );
+
+            // First, verify sequential rollback immediately clears the claim before returning.
+            let fail_cmd = format!("cmd-fail-seq-{iter}");
+            let err = wf.task_respond(
+                json!({
+                    "task_id": task_id,
+                    "expected_revision": 1,
+                    "command_id": fail_cmd,
+                    "response": "accept",
+                    "repo_choice": "local_only",
+                }),
+                "desktop",
+            );
+            assert!(err.is_err(), "injected receipt failure must roll back");
+            assert!(
+                !guard.is_claimed(),
+                "rollback must release waiter claim before returning"
+            );
+
+            // Now race a failing answer against a concurrent retry under the writer lock.
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let wf1 = wf.clone();
+            let b1 = barrier.clone();
+            let t1_id = task_id.clone();
+            let h1 = std::thread::spawn(move || {
+                b1.wait();
+                wf1.task_respond(
+                    json!({
+                        "task_id": t1_id,
+                        "expected_revision": 1,
+                        "command_id": format!("cmd-fail-race-{iter}"),
+                        "response": "accept",
+                        "repo_choice": "local_only",
+                    }),
+                    "desktop",
+                )
+            });
+
+            let wf2 = wf.clone();
+            let b2 = barrier.clone();
+            let t2_id = task_id.clone();
+            let h2 = std::thread::spawn(move || {
+                b2.wait();
+                wf2.task_respond(
+                    json!({
+                        "task_id": t2_id,
+                        "expected_revision": 1,
+                        "command_id": format!("cmd-retry-ok-{iter}"),
+                        "response": "accept",
+                        "repo_choice": "local_only",
+                    }),
+                    "desktop",
+                )
+            });
+
+            let r1 = h1.join().unwrap();
+            let r2 = h2.join().unwrap();
+            assert!(r1.is_err(), "failing transaction must not succeed");
+            let ok = r2.expect("concurrent retry must succeed");
+            assert_eq!(
+                ok["resumed"],
+                json!(true),
+                "concurrent retry must never observe a rolled-back claim and report resumed: false"
+            );
+            assert!(
+                guard.is_claimed(),
+                "live waiter must be claimed by the winning retry"
+            );
+        }
+    }
 }

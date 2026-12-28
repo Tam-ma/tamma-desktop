@@ -726,21 +726,18 @@ async fn repo_confirm_stage(
                         _ => return,
                     }
                 }
-                // Re-validate pinned project identity and live `origin` immediately before
-                // starting in case the active project or `origin` changed while waiting.
-                if standalone_project(&deferred_state).as_ref()
-                    != Some(&(deferred_project.clone(), deferred_folder.clone()))
+                // Re-validate pinned project identity, live `origin`, and current repository
+                // consent immediately before starting in case any of them changed while waiting.
+                let pinned = Some((deferred_project.clone(), deferred_folder.clone()));
+                if revalidate_pinned_start(
+                    &deferred_state,
+                    &pinned,
+                    confirmed_slug.as_deref(),
+                    local_only,
+                )
+                .is_err()
                 {
                     return;
-                }
-                if let Some(expected_slug) = &confirmed_slug {
-                    match deferred_workflows
-                        .live_github_push_target(&deferred_project, &deferred_folder)
-                    {
-                        Ok(Some((_, live_slug)))
-                            if live_slug.eq_ignore_ascii_case(expected_slug) => {}
-                        _ => return,
-                    }
                 }
                 let Ok(p) = serde_json::from_value::<tamma_brain_client::RunStartParams>(raw)
                 else {

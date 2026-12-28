@@ -1124,3 +1124,115 @@ async fn removing_origin_while_card_pending_refuses_stale_confirm_and_never_star
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawing_consent_while_test_command_pending_blocks_deferred_start() {
+    let home = Home::new();
+    let mock = MockBrain::start("h.e30.s", "test-only").await.unwrap();
+    let fake = Arc::new(FakeProviders::new());
+    fake.add_token(GH_TOKEN, "101", "alice");
+
+    let repo = home.dir.path().join("consent-withdrawn-during-tc");
+    init_repo(&repo, Some("https://github.com/acme/app.git"));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.connectors.transport = fake.clone();
+    cfg.schedule_tick = None;
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    let mut desktop = client(&daemon).await;
+    setup_brain_ready(&mut desktop).await;
+
+    let proj = call(&mut desktop, "project.add", json!({"path": repo})).await;
+    let project_id = proj["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut desktop,
+        "connector.account.bind",
+        json!({
+            "account_id": "gh-1",
+            "kind": "github",
+            "credential": {"secret": GH_TOKEN},
+            "scopes": ["repo"],
+            "bindings": [{"project_id": project_id, "purpose": "forge"}]
+        }),
+    )
+    .await;
+    // Deliberately do NOT confirm test command yet.
+
+    // 1. Start without wait -> opens repo_confirm card; 0 server calls.
+    let started = call(
+        &mut desktop,
+        "brain.run.start",
+        json!({"workflow_id": "bugfix-fast", "issue": {"title": "Withdrawn consent"}}),
+    )
+    .await;
+    assert_eq!(started["status"], json!("awaiting_repo_confirm"));
+    let repo_task_id = started["repo_confirm"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Confirm repo -> chains into test_command card; still 0 server calls.
+    call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": repo_task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-withdraw-repo",
+            "response": "accept",
+            "repo_choice": "confirm"
+        }),
+    )
+    .await;
+
+    let mut test_cmd_task_id = None;
+    for _ in 0..40 {
+        let inbox = call(&mut desktop, "task.inbox", json!({})).await;
+        if let Some(arr) = inbox["tasks"]
+            .as_array()
+            .or_else(|| inbox["items"].as_array())
+        {
+            if let Some(tc) = arr.iter().find(|t| t["kind"] == json!("test_command")) {
+                test_cmd_task_id = tc["task_id"].as_str().map(str::to_owned);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let test_cmd_task_id = test_cmd_task_id
+        .expect("a test_command card must open after confirming repo when test command is unset");
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+
+    // 3. Withdraw repository consent while `origin` remains unchanged and test_command is open.
+    call(
+        &mut desktop,
+        "connector.project_repo.remove",
+        json!({"project_id": project_id}),
+    )
+    .await;
+
+    // 4. Confirm test command -> deferred start must re-validate consent and refuse to start.
+    call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": test_cmd_task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-withdraw-tc",
+            "response": "accept",
+            "feedback": "true"
+        }),
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        mock.count("/v1/workflows/start"),
+        0,
+        "POST /v1/workflows/start must NOT be called after repository consent is withdrawn"
+    );
+
+    daemon.shutdown().await;
+}

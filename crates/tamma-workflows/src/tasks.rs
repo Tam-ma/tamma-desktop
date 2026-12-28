@@ -932,8 +932,10 @@ impl Workflows {
         let p: RespondParams = parse(raw)?;
         let normalized = serde_json::to_value(&p)?;
         let now = self.now();
-        let mut claimed_repo_waiters: Option<(String, Vec<u64>)> = None;
-        let outcome = match self.tx(|tx| {
+        let claimed_repo_waiters: std::cell::RefCell<Option<(String, Vec<u64>)>> =
+            std::cell::RefCell::new(None);
+        let outcome = self.tx_with_rollback(
+            |tx| {
             let (digest, replay) = receipt_lookup(tx, "task.respond", &p.command_id, &normalized)?;
             if let Some(previous) = replay {
                 return Ok((previous, None, true));
@@ -971,7 +973,7 @@ impl Workflows {
                 let (response, tokens) =
                     crate::repo_confirm::answer(self, tx, &task, &p, principal, desktop, &now)?;
                 if !tokens.is_empty() {
-                    claimed_repo_waiters = Some((task.task_id.clone(), tokens));
+                    *claimed_repo_waiters.borrow_mut() = Some((task.task_id.clone(), tokens));
                 }
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
@@ -1413,15 +1415,13 @@ impl Workflows {
             let response = json!({"task": updated, "resumed": true});
             receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
             Ok((response, Some(task.workflow_id), false))
-        }) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some((tid, tokens)) = claimed_repo_waiters {
+            },
+            || {
+                if let Some((tid, tokens)) = claimed_repo_waiters.borrow_mut().take() {
                     self.release_repo_confirm_claims(&tid, &tokens);
                 }
-                return Err(e);
-            }
-        };
+            },
+        )?;
         let (mut response, workflow, replayed) = outcome;
         if replayed {
             response["replayed"] = json!(true);

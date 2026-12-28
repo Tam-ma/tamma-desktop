@@ -1038,6 +1038,16 @@ impl Workflows {
         self.store.tx(f)
     }
 
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction, invoking `on_rollback` while the SQLite
+    /// writer lock is still held if `f` or commit fails.
+    pub(crate) fn tx_with_rollback<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        on_rollback: impl FnOnce(),
+    ) -> Result<T> {
+        self.store.tx_with_rollback(f, on_rollback)
+    }
+
     /// Number of active executions for the desktop quit decision.
     ///
     /// Counts distinct active work items across `workflows` (`status = 'running'`),
@@ -1369,6 +1379,36 @@ impl WorkflowStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
+            out
+        };
+        self.flush();
+        Ok(out)
+    }
+
+    /// Runs one IMMEDIATE transaction on the writer connection. If `f` or commit fails (or
+    /// panics), `on_rollback` runs while the SQLite writer lock is still held so in-memory
+    /// state rolled back alongside SQLite is never observed stale by a concurrent writer.
+    pub(crate) fn tx_with_rollback<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        on_rollback: impl FnOnce(),
+    ) -> Result<T> {
+        struct RollbackGuard<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for RollbackGuard<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+        let out = {
+            let mut conn = lock(&self.conn);
+            // Declared AFTER `conn` so rollback cleanup runs BEFORE the writer lock drops.
+            let mut guard = RollbackGuard(Some(on_rollback));
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            guard.0.take();
             out
         };
         self.flush();
