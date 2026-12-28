@@ -15058,15 +15058,23 @@ impl Workflows {
             if action_key != "effect:forge.pr.create" {
                 return Ok(());
             }
-            let Some(expected) = req.head.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            else {
+            if v.get("skipped").and_then(Value::as_bool) == Some(true)
+                || v.get("mode").and_then(Value::as_str) == Some("local")
+            {
                 return Ok(());
-            };
-            let Some(pr) = v.get("pr").and_then(Value::as_object) else {
-                return Ok(());
-            };
-            let returned_sha = pr
-                .get("head_sha")
+            }
+            let expected = req
+                .head
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WorkflowError::conflict(
+                        "Cannot verify reconciled pull request head commit because the expected reviewed commit SHA is missing.",
+                    )
+                })?;
+            let returned_sha = v
+                .pointer("/pr/head_sha")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .trim();
