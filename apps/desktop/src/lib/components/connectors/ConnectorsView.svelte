@@ -475,12 +475,12 @@
       {#if hasForgeAccount && projectList.length > 0}
         <div class="flex flex-col gap-2" data-testid="connector-project-repos">
           <h3 class="text-sm font-semibold">{i18n.t("connectors.projectRepo.title")}</h3>
-          <ul class="flex flex-col gap-2">
+          <div role="list" class="flex flex-col gap-2">
             {#each projectList as proj (proj.id)}
               {@const confirmed = confirmedRepos[proj.id] ?? null}
               {@const detected = detectedProjectRepos[proj.id] ?? null}
               {@const editing = editingProjectRepo === proj.id}
-              <li class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-project-repo-{proj.id}">
+              <div role="listitem" class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-project-repo-{proj.id}">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="font-medium text-fg">{proj.name}</span>
                   {#if confirmed && !editing}
@@ -547,6 +547,7 @@
                       <input
                         {...plainText}
                         class="field !h-7 !w-52 font-mono text-xs"
+                        aria-label={i18n.t("connectors.projectRepo.title")}
                         placeholder="owner/repository"
                         bind:value={projectRepoDrafts[proj.id]}
                         data-testid="connector-project-repo-input-{proj.id}"
@@ -581,9 +582,9 @@
                     </div>
                   {/if}
                 </div>
-              </li>
+              </div>
             {/each}
-          </ul>
+          </div>
         </div>
       {/if}
 
