@@ -203,6 +203,13 @@ pub(crate) async fn dispatch(
                 {
                     return Ok(early);
                 }
+                // Re-check repository confirmation immediately before starting in case `origin`
+                // changed while waiting on the test-command card.
+                if let Some(early) =
+                    repo_confirm_stage(state, peer, &brain, raw.clone(), person, p.wait).await?
+                {
+                    return Ok(early);
+                }
             }
             let pinned_project = standalone_project(state);
             match start_brain_workflow_run(
@@ -378,9 +385,7 @@ async fn repo_confirm_stage(
         RepoConfirmState::Confirmed(_) | RepoConfirmState::LocalOnly => Ok(None),
         RepoConfirmState::Mismatch { origin, chosen } => Err(RpcError::new(
             ErrorCode::Conflict,
-            format!(
-                "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
-            ),
+            tamma_workflows::repo_confirm::mismatch_message(&origin, &chosen),
         )
         .with_data(json!({
             "code": "REPO_CONFIRM.MISMATCH",
@@ -413,7 +418,7 @@ async fn repo_confirm_stage(
                 })));
             }
             if wait {
-                let _waiter = workflows.register_repo_confirm_waiter(&task_id);
+                let _waiter = workflows.register_repo_confirm_waiter(&task_id, None);
                 let answer = wait_for_repo_confirm(&workflows, &task_id, None).await?;
                 return match answer {
                     Some(RepoConfirmState::Confirmed(answered_repo)) => {
@@ -474,9 +479,7 @@ async fn repo_confirm_stage(
                     }
                     Some(RepoConfirmState::Mismatch { origin, chosen }) => Err(RpcError::new(
                         ErrorCode::Conflict,
-                        format!(
-                            "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
-                        ),
+                        tamma_workflows::repo_confirm::mismatch_message(&origin, &chosen),
                     )
                     .with_data(json!({
                         "code": "REPO_CONFIRM.MISMATCH",
@@ -496,21 +499,18 @@ async fn repo_confirm_stage(
             let deferred_project = project.clone();
             let deferred_folder = folder.clone();
             let deferred_task_id = task_id.clone();
-            // Register BEFORE returning so an immediate click sees the live waiter.
-            let waiter_guard = deferred_workflows.register_repo_confirm_waiter(&deferred_task_id);
+            let deadline = std::time::Instant::now() + TEST_COMMAND_DEFERRED_START;
+            // Register BEFORE returning so an immediate click sees the live waiter, using the
+            // exact same `deadline` checked by `wait_for_repo_confirm`.
+            let waiter_guard =
+                deferred_workflows.register_repo_confirm_waiter(&deferred_task_id, Some(deadline));
             tokio::spawn(async move {
                 let _waiter_guard = waiter_guard;
-                let answer = wait_for_repo_confirm(
-                    &deferred_workflows,
-                    &deferred_task_id,
-                    Some(TEST_COMMAND_DEFERRED_START),
-                )
-                .await;
-                let local_only = match answer {
+                let answer =
+                    wait_for_repo_confirm(&deferred_workflows, &deferred_task_id, Some(deadline))
+                        .await;
+                let (local_only, confirmed_slug) = match answer {
                     Ok(Some(RepoConfirmState::Confirmed(answered_repo))) => {
-                        // Require a positive match with the live `origin` push URL; if `origin`
-                        // was removed, changed to an unsupported host, or changed to another
-                        // repo while pending, do not start.
                         match deferred_workflows
                             .live_github_push_target(&deferred_project, &deferred_folder)
                         {
@@ -518,19 +518,18 @@ async fn repo_confirm_stage(
                                 if !answered_repo.is_empty()
                                     && live_slug.eq_ignore_ascii_case(&answered_repo) =>
                             {
-                                false
+                                (false, Some(answered_repo))
                             }
                             _ => return,
                         }
                     }
-                    Ok(Some(RepoConfirmState::LocalOnly)) => true,
+                    Ok(Some(RepoConfirmState::LocalOnly)) => (true, None),
                     _ => return,
                 };
                 // Also chain the pre-start test command gate BEFORE calling POST /v1/workflows/start.
                 if deferred_workflows.has_test_command_store() {
                     use tamma_workflows::test_command::TestCommandState;
-                    match deferred_workflows
-                        .test_command_stage(&deferred_project, &deferred_folder)
+                    match deferred_workflows.test_command_stage(&deferred_project, &deferred_folder)
                     {
                         Ok(TestCommandState::Confirmed(_)) => {}
                         Ok(TestCommandState::Asked { .. }) => {
@@ -544,6 +543,17 @@ async fn repo_confirm_stage(
                                 return;
                             }
                         }
+                        _ => return,
+                    }
+                }
+                // Re-validate live `origin` immediately before starting in case it changed while
+                // the test-command card was pending.
+                if let Some(expected_slug) = &confirmed_slug {
+                    match deferred_workflows
+                        .live_github_push_target(&deferred_project, &deferred_folder)
+                    {
+                        Ok(Some((_, live_slug)))
+                            if live_slug.eq_ignore_ascii_case(expected_slug) => {}
                         _ => return,
                     }
                 }
@@ -582,11 +592,10 @@ async fn repo_confirm_stage(
 async fn wait_for_repo_confirm(
     workflows: &tamma_workflows::Workflows,
     task_id: &str,
-    limit: Option<Duration>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Option<tamma_workflows::repo_confirm::RepoConfirmState>, RpcError> {
-    let started = tokio::time::Instant::now();
     loop {
-        if limit.is_some_and(|l| started.elapsed() >= l) {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
             return Ok(None);
         }
         if let Some(answer) = workflows.repo_confirm_answer(task_id).map_err(wf_error)? {

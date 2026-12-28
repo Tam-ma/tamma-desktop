@@ -194,21 +194,33 @@ fn open_card(
     Ok((task.task_id, bm.bookmark_id))
 }
 
-/// RAII guard that keeps `task_id` registered as an active in-process waiter for a
-/// deferred `brain.run.start` so `repo_confirm::answer` knows whether confirming will
+/// Human-readable message when a repository confirmation does not match `origin`.
+pub fn mismatch_message(origin: &str, chosen: &str) -> String {
+    if origin.trim().is_empty() {
+        "The project's git push address changed while this card was open. Please start the run again.".to_owned()
+    } else {
+        format!(
+            "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
+        )
+    }
+}
+
+/// RAII guard that keeps one waiter `(task_id, token, deadline)` registered for a
+/// `brain.run.start` waiter so `repo_confirm::answer` knows whether confirming will
 /// actually start the run or whether the person must start it again.
 #[derive(Debug)]
 pub struct RepoConfirmWaiterGuard {
     workflows: Workflows,
     task_id: String,
+    token: u64,
 }
 
 impl Drop for RepoConfirmWaiterGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.workflows.live_repo_confirm_waiters.lock() {
-            if let Some(count) = map.get_mut(&self.task_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
+            if let Some(entries) = map.get_mut(&self.task_id) {
+                entries.retain(|(tok, _)| *tok != self.token);
+                if entries.is_empty() {
                     map.remove(&self.task_id);
                 }
             }
@@ -228,22 +240,47 @@ fn task_has_waiting_local_workflow(tx: &Connection, task_id: &str) -> bool {
     .is_some()
 }
 
+/// Result of resolving the live GitHub `origin` push target for a project during `answer`.
+enum LivePushLookup {
+    /// Confirmed live GitHub `origin` slug.
+    Target(String),
+    /// Folder resolved, but `origin` is absent or not a supported GitHub remote.
+    NoRemote,
+    /// Folder could not be resolved or git lookup errored (fail closed).
+    Unverifiable,
+}
+
 impl Workflows {
-    /// Registers an active in-process waiter for `task_id`; dropped when the waiter exits.
-    pub fn register_repo_confirm_waiter(&self, task_id: &str) -> RepoConfirmWaiterGuard {
+    /// Registers an active in-process waiter for `task_id` with optional expiry `deadline`;
+    /// dropped when the waiter exits.
+    pub fn register_repo_confirm_waiter(
+        &self,
+        task_id: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> RepoConfirmWaiterGuard {
+        let token = self
+            .next_repo_confirm_waiter_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut map) = self.live_repo_confirm_waiters.lock() {
-            *map.entry(task_id.to_owned()).or_insert(0) += 1;
+            map.entry(task_id.to_owned())
+                .or_default()
+                .push((token, deadline));
         }
         RepoConfirmWaiterGuard {
             workflows: self.clone(),
             task_id: task_id.to_owned(),
+            token,
         }
     }
 
     pub(crate) fn has_live_repo_confirm_waiter(&self, task_id: &str) -> bool {
+        let now = std::time::Instant::now();
         self.live_repo_confirm_waiters
             .lock()
-            .map(|map| map.get(task_id).copied().unwrap_or(0) > 0)
+            .map(|map| {
+                map.get(task_id)
+                    .is_some_and(|entries| entries.iter().any(|(_, dl)| dl.is_none_or(|d| now < d)))
+            })
             .unwrap_or(false)
     }
 
@@ -261,24 +298,35 @@ impl Workflows {
             .map_err(|e| WorkflowError::conflict(e.message))
     }
 
-    /// Re-reads the live GitHub `origin` push target for `project_id` when its folder was
-    /// observed in this process. Returns `None` if no folder is cached (e.g. after restart),
-    /// `Some(None)` if `origin` was removed or changed to an unsupported host, or
-    /// `Some(Some((host, slug)))` for the current GitHub `origin` push address.
-    pub(crate) fn live_push_target_for_project(
-        &self,
-        project_id: &str,
-    ) -> Option<Option<(String, String)>> {
-        let path = self
-            .repo_confirm_paths
+    /// Re-reads the live GitHub `origin` push target for `project_id`, recovering the project
+    /// folder from the persisted project registry (survives restart) or the RAM cache.
+    /// Fails closed (`Unverifiable`) when the folder or git state cannot be verified.
+    fn live_push_target_for_project(&self, project_id: &str) -> LivePushLookup {
+        let from_registry = self
+            .project_folder
             .lock()
             .ok()
-            .and_then(|map| map.get(project_id).cloned())?;
-        self.cfg
+            .and_then(|g| g.as_ref().cloned())
+            .and_then(|resolver| resolver(project_id).ok().flatten());
+        let path = from_registry.or_else(|| {
+            self.repo_confirm_paths
+                .lock()
+                .ok()
+                .and_then(|map| map.get(project_id).cloned())
+        });
+        let Some(path) = path else {
+            return LivePushLookup::Unverifiable;
+        };
+        match self
+            .cfg
             .ports
             .forge
             .live_github_push_target(project_id, &path)
-            .ok()
+        {
+            Ok(Some((_, slug))) => LivePushLookup::Target(slug),
+            Ok(None) => LivePushLookup::NoRemote,
+            Err(_) => LivePushLookup::Unverifiable,
+        }
     }
 
     /// Checks whether `project_id` at `repo` needs repository confirmation before starting
@@ -444,9 +492,7 @@ impl Workflows {
                         Ok(())
                     })?;
                     return Ok(Stage::Stop(Step::Rejected {
-                        reason: format!(
-                            "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
-                        ),
+                        reason: mismatch_message(&origin, &chosen),
                     }));
                 }
                 Some(RepoConfirmState::Declined) => {
@@ -491,9 +537,7 @@ impl Workflows {
                 Ok(Stage::Updated)
             }
             RepoConfirmState::Mismatch { origin, chosen } => Ok(Stage::Stop(Step::Rejected {
-                reason: format!(
-                    "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
-                ),
+                reason: mismatch_message(&origin, &chosen),
             })),
             RepoConfirmState::Declined => Ok(Stage::Stop(Step::Rejected {
                 reason: "Repository confirmation was declined.".into(),
@@ -593,10 +637,17 @@ pub(crate) fn answer(
         TaskResponse::Accept => {
             let choice = p.repo_choice.as_deref().unwrap_or("confirm");
             match choice {
-                "confirm" => {
-                    let slug = validate_repo_slug(subject_repo)?;
-                    match live_target.as_ref() {
-                        Some(None) => json!({
+                "confirm" | "other" => {
+                    let slug = if choice == "other" {
+                        let chosen = p.repo.as_deref().ok_or_else(|| {
+                            WorkflowError::invalid("choose another requires a `repo` (owner/repo)")
+                        })?;
+                        validate_repo_slug(chosen)?
+                    } else {
+                        validate_repo_slug(subject_repo)?
+                    };
+                    match &live_target {
+                        LivePushLookup::NoRemote => json!({
                             "decision": "accept",
                             "repo_choice": "mismatch",
                             "host": host,
@@ -606,7 +657,19 @@ pub(crate) fn answer(
                             "by": principal,
                             "task_revision": task.revision,
                         }),
-                        Some(Some((_, live_slug))) if !slug.eq_ignore_ascii_case(live_slug) => {
+                        LivePushLookup::Unverifiable => json!({
+                            "decision": "accept",
+                            "repo_choice": "mismatch",
+                            "host": host,
+                            "origin": "",
+                            "chosen": slug,
+                            "unverifiable": true,
+                            "by": principal,
+                            "task_revision": task.revision,
+                        }),
+                        LivePushLookup::Target(live_slug)
+                            if !slug.eq_ignore_ascii_case(live_slug) =>
+                        {
                             json!({
                                 "decision": "accept",
                                 "repo_choice": "mismatch",
@@ -617,96 +680,21 @@ pub(crate) fn answer(
                                 "task_revision": task.revision,
                             })
                         }
-                        _ => {
+                        LivePushLookup::Target(live_slug) => {
                             workflows
                                 .cfg
                                 .ports
                                 .forge
-                                .confirm_project_repo(project_id, host, &slug, principal)
+                                .confirm_project_repo(project_id, host, live_slug, principal)
                                 .map_err(|e| WorkflowError::conflict(e.message))?;
                             json!({
                                 "decision": "accept",
-                                "repo_choice": "confirm",
+                                "repo_choice": choice,
                                 "host": host,
-                                "repo": slug,
+                                "repo": live_slug,
                                 "by": principal,
                                 "task_revision": task.revision,
                             })
-                        }
-                    }
-                }
-                "other" => {
-                    let chosen = p.repo.as_deref().ok_or_else(|| {
-                        WorkflowError::invalid("choose another requires a `repo` (owner/repo)")
-                    })?;
-                    let slug = validate_repo_slug(chosen)?;
-                    match live_target.as_ref() {
-                        Some(None) => json!({
-                            "decision": "accept",
-                            "repo_choice": "mismatch",
-                            "host": host,
-                            "origin": "",
-                            "chosen": slug,
-                            "origin_gone": true,
-                            "by": principal,
-                            "task_revision": task.revision,
-                        }),
-                        Some(Some((_, live_slug))) => {
-                            if !slug.eq_ignore_ascii_case(live_slug) {
-                                json!({
-                                    "decision": "accept",
-                                    "repo_choice": "mismatch",
-                                    "host": host,
-                                    "origin": live_slug,
-                                    "chosen": slug,
-                                    "by": principal,
-                                    "task_revision": task.revision,
-                                })
-                            } else {
-                                workflows
-                                    .cfg
-                                    .ports
-                                    .forge
-                                    .confirm_project_repo(project_id, host, &slug, principal)
-                                    .map_err(|e| WorkflowError::conflict(e.message))?;
-                                json!({
-                                    "decision": "accept",
-                                    "repo_choice": "other",
-                                    "host": host,
-                                    "repo": slug,
-                                    "by": principal,
-                                    "task_revision": task.revision,
-                                })
-                            }
-                        }
-                        None => {
-                            if !subject_repo.is_empty() && !slug.eq_ignore_ascii_case(subject_repo)
-                            {
-                                json!({
-                                    "decision": "accept",
-                                    "repo_choice": "mismatch",
-                                    "host": host,
-                                    "origin": subject_repo,
-                                    "chosen": slug,
-                                    "by": principal,
-                                    "task_revision": task.revision,
-                                })
-                            } else {
-                                workflows
-                                    .cfg
-                                    .ports
-                                    .forge
-                                    .confirm_project_repo(project_id, host, &slug, principal)
-                                    .map_err(|e| WorkflowError::conflict(e.message))?;
-                                json!({
-                                    "decision": "accept",
-                                    "repo_choice": "other",
-                                    "host": host,
-                                    "repo": slug,
-                                    "by": principal,
-                                    "task_revision": task.revision,
-                                })
-                            }
                         }
                     }
                 }
@@ -782,14 +770,13 @@ pub(crate) fn answer(
     let updated = get_task(tx, &task.task_id)?;
     let choice = payload["repo_choice"].as_str().unwrap_or_default();
     if choice == "mismatch" {
-        let origin = payload["origin"].as_str().unwrap_or(subject_repo);
+        let origin = payload["origin"].as_str().unwrap_or("");
         let chosen = payload["chosen"].as_str().unwrap_or_default();
-        let message = if payload["origin_gone"] == true || origin.is_empty() {
-            "The project's git push address changed while this card was open. Please start the run again.".to_owned()
+        let message = if payload["unverifiable"] == true {
+            "Could not verify this project's git push address. Please start the run again."
+                .to_owned()
         } else {
-            format!(
-                "This project pushes to {origin}, but you chose {chosen}. Change the git push address for origin or confirm {origin}."
-            )
+            mismatch_message(origin, chosen)
         };
         return Ok(json!({
             "task": updated,

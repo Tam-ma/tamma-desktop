@@ -402,6 +402,9 @@ impl std::ops::Deref for Workflows {
     }
 }
 
+/// One registered in-process waiter `(token, optional deadline)` for a `repo_confirm` card.
+pub(crate) type RepoConfirmWaiterEntry = (u64, Option<std::time::Instant>);
+
 #[doc(hidden)]
 pub struct WorkflowState {
     store: Arc<WorkflowStore>,
@@ -424,9 +427,11 @@ pub struct WorkflowState {
     pub(crate) dev_file_issues: Mutex<HashMap<String, crate::deferred_issue::DeferredIssue>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
     pub(crate) live_evidence: crate::evidence::LiveEvidence,
-    /// Ref-counted in-process deferred `brain.run.start` waiters for `repo_confirm` cards
-    /// (RAM only; cleared on restart or when every waiter for a card exits).
-    pub(crate) live_repo_confirm_waiters: Mutex<HashMap<String, usize>>,
+    /// Per-waiter `(token, deadline)` registrations for in-process `brain.run.start` waiters
+    /// on `repo_confirm` cards (RAM only; cleared on restart or when a waiter exits/expires).
+    pub(crate) live_repo_confirm_waiters: Mutex<HashMap<String, Vec<RepoConfirmWaiterEntry>>>,
+    /// Monotonic token generator for `live_repo_confirm_waiters`.
+    pub(crate) next_repo_confirm_waiter_token: std::sync::atomic::AtomicU64,
     /// RAM-only map from `project_id` to the project folder observed at `repo_confirm_stage`,
     /// used to re-validate the live git `origin` push URL when the card is answered (never
     /// persisted or emitted in events).
@@ -619,6 +624,7 @@ impl Workflows {
             dev_file_issues: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
             live_repo_confirm_waiters: Mutex::new(HashMap::new()),
+            next_repo_confirm_waiter_token: std::sync::atomic::AtomicU64::new(1),
             repo_confirm_paths: Mutex::new(HashMap::new()),
             review_asks: Mutex::new(HashMap::new()),
             checkout_cleanups: Mutex::new(HashMap::new()),
