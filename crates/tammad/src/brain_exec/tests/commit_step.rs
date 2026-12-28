@@ -1188,5 +1188,39 @@ async fn working_tree_review_diff_fails_closed_on_damaged_nested_git_and_corrupt
             exec_corrupt.working_tree_review_diff(&ctx).is_err(),
             "corrupt branch ref must fail closed instead of returning empty diff"
         );
+
+        // 3. A nested checkout that lost its `.git` entry inside a healthy parent repository
+        // must fail closed rather than reviewing unrelated parent changes.
+        let lost_git = run.wt.join("nested-lost-git");
+        std::fs::create_dir_all(&lost_git).unwrap();
+        let exec_lost = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec_lost.worktree.set(lost_git);
+        assert!(
+            exec_lost.working_tree_review_diff(&ctx).is_err(),
+            "nested checkout without .git inside a parent repo must fail closed"
+        );
+
+        // 4. A genuinely unborn branch in a standalone repo returns an empty diff cleanly.
+        let unborn_dir = tempfile::tempdir().unwrap();
+        git(unborn_dir.path(), &["init", "-q", "-b", "main"]);
+        let exec_unborn = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec_unborn.worktree.set(unborn_dir.path().to_path_buf());
+        assert_eq!(
+            exec_unborn.working_tree_review_diff(&ctx).unwrap(),
+            Vec::<u8>::new(),
+            "genuine unborn branch must return empty diff cleanly"
+        );
     });
 }

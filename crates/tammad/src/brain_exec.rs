@@ -1898,6 +1898,21 @@ Return a JSON object with:
             Err(_) => return Err(()),
             Ok(true) => {}
         }
+        // Managed review worktrees must resolve as their own repository top-level so a
+        // checkout that lost its `.git` entry inside a healthy parent repository can never
+        // pull unrelated parent changes into the review.
+        let toplevel = git
+            .cmd(root)
+            .args(["rev-parse", "--show-toplevel"])
+            .run()
+            .map_err(|_| ())?;
+        if toplevel.code != Some(0) {
+            return Err(());
+        }
+        let top_text = toplevel.text();
+        if !crate::workflow_forge::same_real_path(Path::new(top_text.trim()), root) {
+            return Err(());
+        }
         // Distinguish a genuinely unborn branch from a corrupt or unreadable HEAD/branch
         // reference (which must fail closed). A branch is genuinely unborn only when HEAD is a
         // valid symbolic ref under `refs/heads/`, its loose ref file does not exist on disk,

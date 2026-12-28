@@ -176,9 +176,7 @@ pub(crate) fn check_is_git_repo(
     }
 }
 
-impl WorkflowForge {}
-
-fn same_real_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_real_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     let (Ok(ca), Ok(cb)) = (
         tamma_core::paths::canonicalize(a),
         tamma_core::paths::canonicalize(b),
