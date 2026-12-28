@@ -134,47 +134,49 @@ impl WorkflowForge {
     /// permission refusal, corrupt `.git` directory/file — including a damaged nested `.git`
     /// inside a healthy parent repository — or git execution failure) so callers fail closed.
     fn is_git_repo(&self, repo: &std::path::Path) -> Result<bool, PortError> {
-        let has_dot_git = repo.join(".git").symlink_metadata().is_ok();
-        match self
-            .workspace
-            .git()
-            .cmd(repo)
-            .args(["rev-parse", "--git-dir"])
-            .run()
-        {
-            Ok(_) => {
-                if has_dot_git {
-                    // When the folder has its own `.git` entry (directory, worktree file, or
-                    // submodule file), git must resolve this folder itself as the repository
-                    // top-level — never walk past a damaged nested `.git` to a parent repo.
-                    let toplevel = self
-                        .workspace
-                        .git()
-                        .cmd(repo)
-                        .args(["rev-parse", "--show-toplevel"])
-                        .run()
-                        .map_err(git_error)?
-                        .text();
-                    let top = std::path::Path::new(toplevel.trim());
-                    if !same_real_path(top, repo) {
-                        return Err(PortError::fatal(
-                            "this project's .git entry is damaged or resolves to a different repository",
-                        ));
-                    }
+        check_is_git_repo(self.workspace.git(), repo)
+    }
+}
+
+/// Shared fail-closed git repository check used by both `WorkflowForge` and `brain_exec`.
+pub(crate) fn check_is_git_repo(
+    git: &tamma_git::Git,
+    repo: &std::path::Path,
+) -> Result<bool, PortError> {
+    let has_dot_git = repo.join(".git").symlink_metadata().is_ok();
+    match git.cmd(repo).args(["rev-parse", "--git-dir"]).run() {
+        Ok(_) => {
+            if has_dot_git {
+                // When the folder has its own `.git` entry (directory, worktree file, or
+                // submodule file), git must resolve this folder itself as the repository
+                // top-level — never walk past a damaged nested `.git` to a parent repo.
+                let toplevel = git
+                    .cmd(repo)
+                    .args(["rev-parse", "--show-toplevel"])
+                    .run()
+                    .map_err(git_error)?
+                    .text();
+                let top = std::path::Path::new(toplevel.trim());
+                if !same_real_path(top, repo) {
+                    return Err(PortError::fatal(
+                        "this project's .git entry is damaged or resolves to a different repository",
+                    ));
                 }
-                Ok(true)
             }
-            Err(e) => {
-                let msg = e.to_string().to_ascii_lowercase();
-                if repo.is_dir() && !has_dot_git && msg.contains("not a git repository") {
-                    Ok(false)
-                } else {
-                    Err(git_error(e))
-                }
+            Ok(true)
+        }
+        Err(e) => {
+            let msg = e.to_string().to_ascii_lowercase();
+            if repo.is_dir() && !has_dot_git && msg.contains("not a git repository") {
+                Ok(false)
+            } else {
+                Err(git_error(e))
             }
         }
     }
 }
+
+impl WorkflowForge {}
 
 fn same_real_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     let (Ok(ca), Ok(cb)) = (

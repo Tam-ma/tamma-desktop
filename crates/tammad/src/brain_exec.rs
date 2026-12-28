@@ -1890,22 +1890,58 @@ Return a JSON object with:
     fn working_tree_review_diff(&self, ctx: &StepContext<'_>) -> Result<Vec<u8>, ()> {
         let root = self.worktree.get().ok_or(())?;
         let git = tamma_git::Git::system().map_err(|_| ())?;
-        // Non-git worktrees (e.g. triage/review runs without a checkout) or repos without a
-        // HEAD commit have no working-tree diff to attach; leave `diff` as `None`. Fail closed
-        // if the worktree has its own damaged `.git` entry that git cannot open.
+        // Verify repository identity first (failing closed on damaged `.git`, including a
+        // damaged nested `.git` inside a healthy parent repository). Plain non-git folders
+        // (e.g. triage runs without a checkout) have no working-tree diff to attach.
+        match crate::workflow_forge::check_is_git_repo(&git, root) {
+            Ok(false) => return Ok(Vec::new()),
+            Err(_) => return Err(()),
+            Ok(true) => {}
+        }
+        // Distinguish a genuinely unborn branch from a corrupt or unreadable HEAD/branch
+        // reference (which must fail closed). A branch is genuinely unborn only when HEAD is a
+        // valid symbolic ref under `refs/heads/`, its loose ref file does not exist on disk,
+        // and `for-each-ref` succeeds with no matching ref (including packed-refs).
         match git.cmd(root).args(["rev-parse", "--verify", "HEAD"]).run() {
             Ok(out) if out.code == Some(0) => {}
             _ => {
-                let has_local_git = root.join(".git").symlink_metadata().is_ok();
-                let git_dir_ok = git
+                let sym = git
                     .cmd(root)
-                    .args(["rev-parse", "--git-dir"])
+                    .args(["symbolic-ref", "-q", "HEAD"])
                     .run()
-                    .is_ok_and(|o| o.code == Some(0));
-                if has_local_git && !git_dir_ok {
+                    .map_err(|_| ())?;
+                let ref_name = sym.text().trim().to_owned();
+                if sym.code != Some(0) || !ref_name.starts_with("refs/heads/") {
                     return Err(());
                 }
-                return Ok(Vec::new());
+                let ref_path_out = git
+                    .cmd(root)
+                    .args(["rev-parse", "--git-path", &ref_name])
+                    .run()
+                    .map_err(|_| ())?;
+                if ref_path_out.code != Some(0) {
+                    return Err(());
+                }
+                let ref_path_text = ref_path_out.text();
+                let raw_path = Path::new(ref_path_text.trim());
+                let full_ref_path = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    root.join(raw_path)
+                };
+                match std::fs::symlink_metadata(&full_ref_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(()),
+                }
+                let refs = git
+                    .cmd(root)
+                    .args(["for-each-ref", "--", &ref_name])
+                    .run()
+                    .map_err(|_| ())?;
+                if refs.code == Some(0) && refs.text().trim().is_empty() {
+                    return Ok(Vec::new());
+                }
+                return Err(());
             }
         }
         if !self.allowed(

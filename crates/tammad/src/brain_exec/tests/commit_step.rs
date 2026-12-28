@@ -1125,3 +1125,68 @@ async fn working_tree_review_diff_captures_uncommitted_changes_when_no_commit_re
         "working-tree review diff must include new untracked files: {diff}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn working_tree_review_diff_fails_closed_on_damaged_nested_git_and_corrupt_head_ref() {
+    let run = Run::new().await;
+    // 1. Damaged nested `.git` directory inside a healthy parent repository must fail closed
+    // instead of walking up to the parent repository.
+    let nested = run.wt.join("nested-damaged");
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+
+    // 2. Corrupt branch ref in a standalone repository must fail closed instead of looking
+    // like an unborn branch.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    git(corrupt_dir.path(), &["init", "-q", "-b", "main"]);
+    git(corrupt_dir.path(), &["config", "user.email", "t@e.com"]);
+    git(corrupt_dir.path(), &["config", "user.name", "T"]);
+    std::fs::write(corrupt_dir.path().join("a.txt"), "one\n").unwrap();
+    git(corrupt_dir.path(), &["add", "."]);
+    git(
+        corrupt_dir.path(),
+        &["commit", "-q", "--no-verify", "-m", "init"],
+    );
+    std::fs::write(
+        corrupt_dir.path().join(".git/refs/heads/main"),
+        "not-a-valid-sha\n",
+    )
+    .unwrap();
+
+    tokio::task::block_in_place(|| {
+        let mut directive = lone_step("review");
+        directive.step_seq = 7;
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-wt-diff-damaged",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+
+        let exec_nested = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec_nested.worktree.set(nested.clone());
+        assert!(
+            exec_nested.working_tree_review_diff(&ctx).is_err(),
+            "damaged nested .git inside healthy parent must fail closed"
+        );
+
+        let exec_corrupt = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec_corrupt.worktree.set(corrupt_dir.path().to_path_buf());
+        assert!(
+            exec_corrupt.working_tree_review_diff(&ctx).is_err(),
+            "corrupt branch ref must fail closed instead of returning empty diff"
+        );
+    });
+}
