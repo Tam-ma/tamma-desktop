@@ -802,26 +802,43 @@ impl Connectors {
             ));
         }
         let mut resources: Vec<Value> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         match account.kind {
             ConnectorKind::Github => {
-                let repos = self.with_api(
-                    &account,
-                    None,
-                    RepoGuardProof::for_non_repo_service(NonRepoService::AccountResourcesDialog),
-                    |api| api.json("GET", "/user/repos?per_page=50&sort=updated", None),
-                )?;
-                if let Some(items) = repos.as_array() {
+                const PER_PAGE: usize = 100;
+                const MAX_PAGES: usize = 10;
+                for page in 1..=MAX_PAGES {
+                    let path = format!("/user/repos?per_page={PER_PAGE}&sort=updated&page={page}");
+                    let repos = self.with_api(
+                        &account,
+                        None,
+                        RepoGuardProof::for_non_repo_service(
+                            NonRepoService::AccountResourcesDialog,
+                        ),
+                        |api| api.json("GET", &path, None),
+                    )?;
+                    let Some(items) = repos.as_array() else {
+                        break;
+                    };
                     for r in items {
                         if let Some(full) = r["full_name"].as_str() {
-                            if validate_repo(full).is_ok() {
-                                resources.push(json!({
+                            let key = full.to_ascii_lowercase();
+                            if validate_repo(full).is_ok() && seen.insert(key) {
+                                let mut entry = json!({
                                     "id": format!("repo:{full}"),
                                     "label": full,
                                     "kind": "repo",
                                     "description": r["description"].as_str(),
-                                }));
+                                });
+                                if let Some(rid) = r["id"].as_u64() {
+                                    entry["repo_id"] = json!(rid);
+                                }
+                                resources.push(entry);
                             }
                         }
+                    }
+                    if items.len() < PER_PAGE {
+                        break;
                     }
                 }
                 // Best-effort Projects v2 discovery; tokens without project scope still return repos.
@@ -855,52 +872,80 @@ impl Connectors {
                 }
             }
             ConnectorKind::Gitlab => {
-                let projects = self.with_api(
-                    &account,
-                    None,
-                    RepoGuardProof::for_non_repo_service(NonRepoService::AccountResourcesDialog),
-                    |api| {
-                        api.json(
-                            "GET",
-                            "/projects?membership=true&per_page=50&order_by=last_activity_at",
-                            None,
-                        )
-                    },
-                )?;
-                if let Some(items) = projects.as_array() {
+                const PER_PAGE: usize = 100;
+                const MAX_PAGES: usize = 10;
+                for page in 1..=MAX_PAGES {
+                    let path = format!(
+                        "/projects?membership=true&per_page={PER_PAGE}&order_by=last_activity_at&page={page}"
+                    );
+                    let projects = self.with_api(
+                        &account,
+                        None,
+                        RepoGuardProof::for_non_repo_service(
+                            NonRepoService::AccountResourcesDialog,
+                        ),
+                        |api| api.json("GET", &path, None),
+                    )?;
+                    let Some(items) = projects.as_array() else {
+                        break;
+                    };
                     for r in items {
                         if let Some(path) = r["path_with_namespace"].as_str() {
-                            if validate_repo(path).is_ok() {
-                                resources.push(json!({
+                            let key = path.to_ascii_lowercase();
+                            if validate_repo(path).is_ok() && seen.insert(key) {
+                                let mut entry = json!({
                                     "id": format!("repo:{path}"),
                                     "label": path,
                                     "kind": "repo",
                                     "description": r["description"].as_str(),
-                                }));
+                                });
+                                if let Some(rid) = r["id"].as_u64() {
+                                    entry["repo_id"] = json!(rid);
+                                }
+                                resources.push(entry);
                             }
                         }
+                    }
+                    if items.len() < PER_PAGE {
+                        break;
                     }
                 }
             }
             ConnectorKind::Gitea => {
-                let repos = self.with_api(
-                    &account,
-                    None,
-                    RepoGuardProof::for_non_repo_service(NonRepoService::AccountResourcesDialog),
-                    |api| api.json("GET", "/user/repos?limit=50", None),
-                )?;
-                if let Some(items) = repos.as_array() {
+                const PER_PAGE: usize = 50;
+                const MAX_PAGES: usize = 10;
+                for page in 1..=MAX_PAGES {
+                    let path = format!("/user/repos?limit={PER_PAGE}&page={page}");
+                    let repos = self.with_api(
+                        &account,
+                        None,
+                        RepoGuardProof::for_non_repo_service(
+                            NonRepoService::AccountResourcesDialog,
+                        ),
+                        |api| api.json("GET", &path, None),
+                    )?;
+                    let Some(items) = repos.as_array() else {
+                        break;
+                    };
                     for r in items {
                         if let Some(full) = r["full_name"].as_str() {
-                            if validate_repo(full).is_ok() {
-                                resources.push(json!({
+                            let key = full.to_ascii_lowercase();
+                            if validate_repo(full).is_ok() && seen.insert(key) {
+                                let mut entry = json!({
                                     "id": format!("repo:{full}"),
                                     "label": full,
                                     "kind": "repo",
                                     "description": r["description"].as_str(),
-                                }));
+                                });
+                                if let Some(rid) = r["id"].as_u64() {
+                                    entry["repo_id"] = json!(rid);
+                                }
+                                resources.push(entry);
                             }
                         }
+                    }
+                    if items.len() < PER_PAGE {
+                        break;
                     }
                 }
             }

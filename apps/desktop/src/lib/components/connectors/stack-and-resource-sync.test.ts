@@ -75,3 +75,31 @@ it.each([
   expect(screen.getByTestId("stack-site")).toHaveAttribute("data-status", "open");
   expect(merged).toEqual(["docs"]);
 });
+
+it("removes one synced repository locally without disconnecting the account", async () => {
+  let synced = ["repo:acme/keep", "repo:acme/drop"];
+  const removed: string[] = [];
+  vi.spyOn(daemon, "request").mockImplementation(async (_, args) => {
+    if (!("op" in args)) throw new Error("Unexpected host request");
+    const op = args.op;
+    if (op.op === "connector_account_list") return { accounts: [{ kind: "github", account_id: "work", host: "github.com", login: "alice", auth_status: "ok" }] };
+    if (op.op === "connector_account_status") return { sync: synced.map((resource) => ({ resource })) };
+    if (op.op === "connector_sync_remove" && op.account_id === "work") {
+      removed.push(op.resource);
+      synced = synced.filter((r) => r !== op.resource);
+      return { removed: true, account_id: "work", resource: op.resource, removed_cursors: 1, removed_cached_rows: 2 };
+    }
+    throw new Error("Unexpected connector action " + op.op);
+  });
+  render(ConnectorsView);
+  const dropBtn = await screen.findByTestId("connector-sync-remove-work-repo:acme/drop");
+  await fireEvent.click(dropBtn);
+  expect(removed).toEqual(["repo:acme/drop"]);
+  expect(await screen.findByTestId("connector-sync-work-repo:acme/keep")).toBeInTheDocument();
+  expect(screen.queryByTestId("connector-sync-work-repo:acme/drop")).toBeNull();
+  expect(screen.getByTestId("connector-work")).toBeInTheDocument();
+  expect(ui.notice).toEqual({
+    level: "info",
+    message: i18n.t("connectors.syncRemoved", { resource: "repo:acme/drop", provider: i18n.t("connectors.kind.github") }),
+  });
+});

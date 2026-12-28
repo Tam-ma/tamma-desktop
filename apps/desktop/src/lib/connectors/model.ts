@@ -176,6 +176,7 @@ export interface ConnectorResource {
   label: string;
   kind: string;
   description: string | null;
+  repoId?: number | null;
 }
 
 export function normalizeResources(raw: unknown): ConnectorResource[] {
@@ -183,15 +184,47 @@ export function normalizeResources(raw: unknown): ConnectorResource[] {
     const o = obj(item);
     const id = s(o["id"]);
     if (!id) return [];
+    const repoId = nOrNull(o["repo_id"]);
     return [
       {
         id,
         label: s(o["label"], id),
         kind: s(o["kind"], "repo"),
         description: sOrNull(o["description"]),
+        ...(repoId !== null ? { repoId } : {}),
       },
     ];
   });
+}
+
+/**
+ * Extracts `owner/repo` from a Git remote URL (HTTPS, `ssh://`, or SCP-like `git@host:owner/repo.git`).
+ * When `expectedHost` is provided, returns `null` if the URL targets a different host.
+ */
+export function repoSlugFromRemoteUrl(remoteUrl: string, expectedHost?: string): string | null {
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return null;
+  let host = "";
+  let path = "";
+  const scp = /^[^@\s/]+@([^:\s/]+):(.+)$/.exec(trimmed);
+  if (scp) {
+    host = scp[1]!.toLowerCase();
+    path = scp[2]!;
+  } else {
+    try {
+      const u = new URL(trimmed);
+      host = u.hostname.toLowerCase();
+      path = u.pathname.replace(/^\/+/, "");
+    } catch {
+      return null;
+    }
+  }
+  const wantHost = expectedHost?.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  if (wantHost && host !== wantHost) return null;
+  const cleaned = path.replace(/\/+$/, "").replace(/\.git$/i, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  return parts.join("/");
 }
 
 /** Strips any submitted credential value and standard token shapes before showing an error. */

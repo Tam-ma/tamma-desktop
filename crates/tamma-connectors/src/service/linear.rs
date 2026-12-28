@@ -187,6 +187,102 @@ impl Connectors {
         )))
     }
 
+    /// Removes one synced resource's local sync cursors and cached rows without touching the
+    /// connected account, its saved credential, or anything on the remote provider.
+    pub(super) fn sync_remove(&self, raw: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SyncRemoveParams {
+            account_id: String,
+            resource: String,
+        }
+        let p: SyncRemoveParams = parse(raw)?;
+        let account = self.require_account(&p.account_id)?;
+        if account.status != "active" {
+            return Err(ConnectorError::conflict(
+                codes::STALE_GENERATION,
+                format!("connector account `{}` was removed", account.account_id),
+            ));
+        }
+        let resource = p.resource.trim().to_owned();
+        enum Scope<'a> {
+            Repo(&'a str),
+            Tenant(&'a str),
+            Linear,
+        }
+        let scope = if resource == RESOURCE {
+            Scope::Linear
+        } else if let Some(repo) = resource.strip_prefix("repo:") {
+            crate::ids::validate_repo(repo)?;
+            Scope::Repo(repo)
+        } else if let Some(project) = resource.strip_prefix("github_project:") {
+            validate_remote_id("project", project)?;
+            Scope::Tenant(project)
+        } else if let Some(key) = resource.strip_prefix("jira_project:") {
+            validate_remote_id("project", key)?;
+            Scope::Tenant(key)
+        } else {
+            return Err(ConnectorError::invalid(format!(
+                "unknown sync resource `{resource}`"
+            )));
+        };
+
+        let (removed_cursors, removed_cached) = self.tx(|tx| {
+            let removed_cursors = tx.execute(
+                "DELETE FROM sync_cursors WHERE account_id = ?1 AND lower(resource) = lower(?2)",
+                params![account.account_id, resource],
+            )?;
+            let removed_cached = match scope {
+                Scope::Repo(repo) => {
+                    let prs = tx.execute(
+                        "DELETE FROM cached_prs WHERE account_id = ?1 AND lower(repo) = lower(?2)",
+                        params![account.account_id, repo],
+                    )?;
+                    let checks = tx.execute(
+                        "DELETE FROM cached_ci_checks WHERE account_id = ?1 AND lower(repo) = lower(?2)",
+                        params![account.account_id, repo],
+                    )?;
+                    prs + checks
+                }
+                Scope::Tenant(tenant) => tx.execute(
+                    "DELETE FROM cached_tracker_entities WHERE account_id = ?1 AND tenant = ?2",
+                    params![account.account_id, tenant],
+                )?,
+                Scope::Linear => {
+                    let entities = tx.execute(
+                        "DELETE FROM cached_tracker_entities WHERE account_id = ?1",
+                        params![account.account_id],
+                    )?;
+                    let edges = tx.execute(
+                        "DELETE FROM tracker_edges WHERE account_id = ?1",
+                        params![account.account_id],
+                    )?;
+                    entities + edges
+                }
+            };
+            ev(
+                "CONNECTOR.SYNC.REMOVED",
+                json!({
+                    "account_id": account.account_id,
+                    "resource": resource,
+                    "removed_cursors": removed_cursors,
+                    "removed_cached_rows": removed_cached,
+                }),
+            )
+            .tag("accountId", &account.account_id)
+            .emit(tx)?;
+            Ok((removed_cursors, removed_cached))
+        })?;
+
+        Ok(json!({
+            "removed": true,
+            "account_id": account.account_id,
+            "resource": resource,
+            "removed_cursors": removed_cursors,
+            "removed_cached_rows": removed_cached,
+        }))
+    }
+
     /// Topology → work items → evidence, each stream resumable from its committed cursor.
     fn sync_linear(
         &self,

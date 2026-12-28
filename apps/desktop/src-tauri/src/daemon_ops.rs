@@ -1304,6 +1304,10 @@ pub enum DaemonOp {
         #[serde(default)]
         project_id: Option<String>,
     },
+    ConnectorSyncRemove {
+        account_id: String,
+        resource: String,
+    },
     StackList {
         #[serde(default)]
         repo_path: Option<String>,
@@ -4601,6 +4605,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "account_id", opt_id("account_id", account_id)?);
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             "connector.sync.run"
+        }
+        DaemonOp::ConnectorSyncRemove {
+            account_id,
+            resource: r,
+        } => {
+            m.insert("account_id".into(), json!(id("account_id", account_id)?));
+            m.insert("resource".into(), json!(resource(r)?));
+            "connector.sync.remove"
         }
         DaemonOp::StackList { repo_path } => {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
