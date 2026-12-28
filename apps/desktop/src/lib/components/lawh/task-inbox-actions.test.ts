@@ -25,6 +25,7 @@ const subjects = {
   reviewer: {},
   help: { options: [{ id: "option_1", label: "Use metric", recommended: true }] },
   test_command: { candidates: ["pnpm test"] },
+  repo_confirm: { kind: "repo_confirm", host: "github.com", repo: "acme/app", project_id: "repo_confirm" },
   asked_drop: { item: "ASK-3", source: "msg-1" },
 } satisfies Record<Kind, Record<string, unknown>>;
 
@@ -76,6 +77,7 @@ const buttons = {
   peer_message: ["accept", "reject"],
   reviewer: ["accept", "retry", "reject"], help: ["option_1", "request_revision", "reject"],
   test_command: ["command", "reject"],
+  repo_confirm: ["repo_yes", "repo_other", "repo_local_only", "repo_reject"],
   asked_drop: ["accept", "reject"],
 } satisfies Record<Kind, string[]>;
 
@@ -85,7 +87,7 @@ for (const kind of Object.keys(buttons) as Kind[]) {
     if (kind === "clarification" && button !== "answers") row.subject = { kind: "document", questions };
     const { decisions, responses } = await load(row);
     render(DecisionCard, { decision: decisions[0]! });
-    const acknowledgement = screen.queryByRole("checkbox");
+    const acknowledgement = kind === "repo_confirm" ? null : screen.queryByRole("checkbox");
     if (acknowledgement) await fireEvent.click(acknowledgement);
     const expected: Record<string, unknown> = {
       op: "task_respond", task_id: row.task_id, expected_revision: 7, response: button,
@@ -101,6 +103,26 @@ for (const kind of Object.keys(buttons) as Kind[]) {
       await fireEvent.click(screen.getByTestId("test-command-confirm"));
       expected["response"] = "accept";
       expected["feedback"] = "pnpm test:unit";
+    } else if (button === "repo_yes") {
+      await fireEvent.click(screen.getByTestId("repo-confirm-yes"));
+      expected["response"] = "accept";
+      expected["repo_choice"] = "confirm";
+    } else if (button === "repo_other") {
+      await fireEvent.click(screen.getByTestId("repo-confirm-other-toggle"));
+      await fireEvent.input(screen.getByTestId("repo-confirm-other-input"), { target: { value: "acme/other" } });
+      await fireEvent.click(screen.getByTestId("repo-confirm-other-submit"));
+      expected["response"] = "accept";
+      expected["repo_choice"] = "other";
+      expected["repo"] = "acme/other";
+    } else if (button === "repo_local_only") {
+      await fireEvent.click(screen.getByTestId("repo-confirm-remember-local"));
+      await fireEvent.click(screen.getByTestId("repo-confirm-local-only"));
+      expected["response"] = "accept";
+      expected["repo_choice"] = "local_only";
+      expected["remember_local_only"] = true;
+    } else if (button === "repo_reject") {
+      await fireEvent.click(screen.getByTestId("repo-confirm-reject"));
+      expected["response"] = "reject";
     } else {
       await fireEvent.click(screen.getByTestId("decision-option-" + button));
       if (button === "reject" || button === "request_revision") {

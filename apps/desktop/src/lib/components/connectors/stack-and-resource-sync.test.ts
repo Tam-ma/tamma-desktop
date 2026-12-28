@@ -118,6 +118,7 @@ it("lets a person confirm, change, and remove a project repository for an alread
       if (op.op === "connector_account_list") return { accounts: [{ kind: "github", account_id: "work", host: "github.com", login: "alice", auth_status: "ok" }] };
       if (op.op === "connector_account_status") return { sync: [] };
       if (op.op === "connector_project_repo_list") return { repos: [] };
+      if (op.op === "connector_project_local_only_list") return { projects: [] };
       if (op.op === "project_repos_list") {
         return { repos: [{ name: "tamma-test", path: "/tmp/tamma-test", default_branch: "main", remote_url: "https://github.com/Tam-ma/tamma-test.git", state: "active" }] };
       }
@@ -139,6 +140,41 @@ it("lets a person confirm, change, and remove a project repository for an alread
     expect(await screen.findByTestId("connector-project-repo-confirm-proj-1")).toBeInTheDocument();
     expect(calls).toContain("connector_project_repo_confirm");
     expect(calls).toContain("connector_project_repo_remove");
+  } finally {
+    daemon.state.projects = prevProjects;
+  }
+});
+
+it("shows remembered local-only mode in Settings > Connectors and lets the person undo it", async () => {
+  const prevProjects = daemon.state.projects;
+  daemon.state.projects = [
+    { id: "proj-local", name: "local-proj", scratch: false, branch: "main", pr: null, status: "idle", currentTask: "", activeSubThreads: 0, pendingDecisions: 0, completed: false },
+  ];
+  let localOnly = true;
+  const setCalls: { project_id: string; local_only: boolean }[] = [];
+  try {
+    vi.spyOn(daemon, "request").mockImplementation(async (_, args) => {
+      if (!("op" in args)) throw new Error("Unexpected host request");
+      const op = args.op;
+      if (op.op === "connector_account_list") return { accounts: [{ kind: "github", account_id: "work", host: "github.com", login: "alice", auth_status: "ok" }] };
+      if (op.op === "connector_account_status") return { sync: [] };
+      if (op.op === "connector_project_repo_list") return { repos: [] };
+      if (op.op === "connector_project_local_only_list") return { projects: localOnly ? ["proj-local"] : [] };
+      if (op.op === "project_repos_list") {
+        return { repos: [{ name: "local-proj", path: "/tmp/local-proj", default_branch: "main", remote_url: "https://github.com/acme/local-proj.git", state: "active" }] };
+      }
+      if (op.op === "connector_project_local_only_set") {
+        localOnly = op.local_only;
+        setCalls.push({ project_id: op.project_id, local_only: op.local_only });
+        return { project_id: op.project_id, local_only: op.local_only };
+      }
+      throw new Error("Unexpected connector action " + op.op);
+    });
+    render(ConnectorsView);
+    expect(await screen.findByTestId("connector-project-local-only-proj-local")).toHaveTextContent("Work only on this computer");
+    await fireEvent.click(screen.getByTestId("connector-project-local-only-undo-proj-local"));
+    expect(setCalls).toEqual([{ project_id: "proj-local", local_only: false }]);
+    expect(await screen.findByTestId("connector-project-repo-confirm-proj-local")).toBeInTheDocument();
   } finally {
     daemon.state.projects = prevProjects;
   }

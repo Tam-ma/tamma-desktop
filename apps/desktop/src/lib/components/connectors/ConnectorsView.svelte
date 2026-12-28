@@ -79,6 +79,7 @@
   // -- per-project confirmed repositories -----------------------------------------
   type ConfirmedProjectRepo = { projectId: string; host: string; repo: string };
   let confirmedRepos = $state<Record<string, ConfirmedProjectRepo>>({});
+  let localOnlyProjects = $state<Record<string, boolean>>({});
   let detectedProjectRepos = $state<Record<string, { host: string; repo: string }>>({});
   let editingProjectRepo = $state<string | null>(null);
   let projectRepoDrafts = $state<Record<string, string>>({});
@@ -118,6 +119,17 @@
       confirmedRepos = next;
     } catch {
       // Best-effort when running against mocks or older daemons.
+    }
+    try {
+      const raw = obj(await call({ op: "connector_project_local_only_list" }));
+      const nextLocal: Record<string, boolean> = {};
+      for (const pid of arr(raw["projects"])) {
+        const id = s(pid);
+        if (id) nextLocal[id] = true;
+      }
+      localOnlyProjects = nextLocal;
+    } catch {
+      // Best-effort.
     }
     const detected: Record<string, { host: string; repo: string }> = {};
     for (const proj of projectList) {
@@ -164,6 +176,21 @@
       confirmedRepos = next;
       editingProjectRepo = null;
       ui.notice = { level: "info", message: i18n.t("connectors.projectRepo.removed", { project: projectName }) };
+    } catch (e) {
+      ui.notice = { level: "error", message: message(e) };
+    } finally {
+      savingProjectRepo = null;
+    }
+  }
+
+  async function undoLocalOnly(projectId: string, projectName: string): Promise<void> {
+    savingProjectRepo = projectId;
+    try {
+      await call({ op: "connector_project_local_only_set", project_id: projectId, local_only: false });
+      const next = { ...localOnlyProjects };
+      delete next[projectId];
+      localOnlyProjects = next;
+      ui.notice = { level: "info", message: i18n.t("connectors.projectRepo.localOnlyUndone", { project: projectName }) };
     } catch (e) {
       ui.notice = { level: "error", message: message(e) };
     } finally {
@@ -478,12 +505,28 @@
           <div role="list" class="flex flex-col gap-2">
             {#each projectList as proj (proj.id)}
               {@const confirmed = confirmedRepos[proj.id] ?? null}
+              {@const isLocalOnly = localOnlyProjects[proj.id] === true}
               {@const detected = detectedProjectRepos[proj.id] ?? null}
               {@const editing = editingProjectRepo === proj.id}
               <div role="listitem" class="card flex flex-col gap-2 p-3 text-xs" data-testid="connector-project-repo-{proj.id}">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="font-medium text-fg">{proj.name}</span>
-                  {#if confirmed && !editing}
+                  {#if isLocalOnly && !editing}
+                    <span class="chip !h-5 text-2xs text-muted" data-testid="connector-project-local-only-{proj.id}">
+                      {i18n.t("connectors.projectRepo.localOnlyBadge")}
+                    </span>
+                    <div class="ms-auto flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-ghost"
+                        disabled={savingProjectRepo === proj.id}
+                        onclick={() => void undoLocalOnly(proj.id, proj.name)}
+                        data-testid="connector-project-local-only-undo-{proj.id}"
+                      >
+                        {i18n.t("connectors.projectRepo.undoLocalOnly")}
+                      </button>
+                    </div>
+                  {:else if confirmed && !editing}
                     <span class="chip !h-5 font-mono text-2xs text-ok" data-testid="connector-project-repo-confirmed-{proj.id}">
                       {confirmed.host}/{confirmed.repo}
                     </span>

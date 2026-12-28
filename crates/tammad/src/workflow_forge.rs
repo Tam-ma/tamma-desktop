@@ -90,6 +90,7 @@ impl WorkflowForge {
         let Some(slug) = origin
             .strip_prefix("https://github.com/")
             .or_else(|| origin.strip_prefix("git@github.com:"))
+            .or_else(|| origin.strip_prefix("ssh://git@github.com/"))
             .map(|s| s.trim_end_matches(".git").to_owned())
         else {
             return Ok(None);
@@ -138,6 +139,78 @@ impl Forge for WorkflowForge {
         has_git_remote(self.workspace.git(), repo).map_err(git_error)
     }
 
+    fn unconfirmed_push_target(
+        &self,
+        project_id: &str,
+        repo: &std::path::Path,
+    ) -> Result<Option<(String, String)>, PortError> {
+        let Some((svc, slug, _account)) = self.github_binding(repo, project_id)? else {
+            return Ok(None);
+        };
+        if svc
+            .is_project_local_only(project_id)
+            .map_err(connector_error)?
+        {
+            return Ok(None);
+        }
+        if let Some(confirmed) = svc
+            .confirmed_project_repo(project_id)
+            .map_err(connector_error)?
+        {
+            if confirmed.host.eq_ignore_ascii_case("github.com")
+                && confirmed.repo.eq_ignore_ascii_case(&slug)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(("github.com".to_owned(), slug)))
+    }
+
+    fn is_project_local_only(&self, project_id: &str) -> Result<bool, PortError> {
+        let Some(svc) = self.connectors.get().and_then(Weak::upgrade) else {
+            return Ok(false);
+        };
+        svc.is_project_local_only(project_id)
+            .map_err(connector_error)
+    }
+
+    fn confirm_project_repo(
+        &self,
+        project_id: &str,
+        host: &str,
+        repo: &str,
+        principal: &str,
+    ) -> Result<(), PortError> {
+        let Some(svc) = self.connectors.get().and_then(Weak::upgrade) else {
+            return Err(PortError::fatal("connector service is not available"));
+        };
+        svc.call(
+            "connector.project_repo.confirm",
+            principal,
+            json!({"project_id": project_id, "host": host, "repo": repo}),
+        )
+        .map(|_| ())
+        .map_err(connector_error)
+    }
+
+    fn set_project_local_only(
+        &self,
+        project_id: &str,
+        local_only: bool,
+        principal: &str,
+    ) -> Result<(), PortError> {
+        let Some(svc) = self.connectors.get().and_then(Weak::upgrade) else {
+            return Err(PortError::fatal("connector service is not available"));
+        };
+        svc.call(
+            "connector.project_local_only.set",
+            principal,
+            json!({"project_id": project_id, "local_only": local_only}),
+        )
+        .map(|_| ())
+        .map_err(connector_error)
+    }
+
     /// One stale-item edit through the project's GitHub connector (see [`Self::stale_target`]).
     /// The connector reads the pull request first and writes only when it still needs the
     /// change, edits a description only on a pull request it opened, and replays its receipt
@@ -179,6 +252,18 @@ impl Forge for WorkflowForge {
             req.action_key.as_str(),
             "effect:git.push" | "effect:forge.pr.create"
         ) {
+            if self.is_project_local_only(&req.project_id).unwrap_or(false)
+                || req
+                    .previous
+                    .as_ref()
+                    .is_some_and(|v| v["reason"] == "work_only_on_this_computer")
+            {
+                return Ok(Some(json!({
+                    "mode": "local",
+                    "skipped": req.action_key,
+                    "reason": "work_only_on_this_computer"
+                })));
+            }
             let repo = req
                 .repo_path
                 .as_ref()

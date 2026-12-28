@@ -810,6 +810,15 @@ pub(crate) struct RespondParams {
     /// (as typed; empty confirms none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lint_command: Option<String>,
+    /// The pre-start repository confirmation card: `confirm`, `other`, or `local_only`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_choice: Option<String>,
+    /// The chosen `owner/repo` when `repo_choice == "other"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Whether "Work only on this computer" should be remembered for this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember_local_only: Option<bool>,
 }
 
 /// The principal Lawh answers gates as (`tammad`'s own Lawh bridge). Transport-derived
@@ -953,6 +962,13 @@ impl Workflows {
             // The project's test command question: a person's answer, stored for the project.
             if task.kind == crate::test_command::KIND {
                 let response = crate::test_command::answer(self, tx, &task, &p, principal, &now)?;
+                receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
+                return Ok((response, None, false));
+            }
+            // The project's repository confirmation question: Desktop-only, before coding starts.
+            if task.kind == crate::repo_confirm::KIND {
+                let response =
+                    crate::repo_confirm::answer(self, tx, &task, &p, principal, desktop, &now)?;
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
@@ -1401,6 +1417,9 @@ impl Workflows {
         }
         if let Some(project) = response["test_command"]["project_id"].as_str() {
             self.test_command_resume(project)?;
+        }
+        if let Some(task_id) = response["repo_confirm"]["task_id"].as_str() {
+            self.repo_confirm_resume(task_id)?;
         }
         if let Some(peer) = response
             .as_object_mut()

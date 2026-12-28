@@ -191,8 +191,13 @@ pub(crate) async fn dispatch(
             };
             super::providers::require_ready_for(state, None, &role_refs)?;
             let cached_dc = cached_delivers_changes(&brain, p.workflow_id.trim());
-            // Only delivering playbooks need a confirmed project test command before start.
+            // Only delivering playbooks need repository confirmation and a test command before start.
             if cached_dc != Some(false) {
+                if let Some(early) =
+                    repo_confirm_stage(state, peer, &brain, raw.clone(), person, p.wait).await?
+                {
+                    return Ok(early);
+                }
                 if let Some(early) =
                     test_command_stage(state, peer, &brain, raw.clone(), person, p.wait).await?
                 {
@@ -348,13 +353,148 @@ fn wf_error(e: tamma_workflows::WorkflowError) -> RpcError {
     RpcError::new(e.code, e.message)
 }
 
-/// Before a standalone run starts. `None`: the project has a confirmed test command (or no
-/// folder or store to ask about), so the run starts. Otherwise the answer to return instead:
-/// * declined, or nobody can answer (an agent caller, or `person: false`): not done, with
-///   the failed check `test_command` (the CLI exits 8);
-/// * asked, with `wait`: waits here for the person's answer, then starts or ends not done;
-/// * asked, without `wait`: `awaiting_test_command` with the card's task id, and the run
-///   starts once the person confirms.
+/// Pre-start repository confirmation gate for delivering Tamma AI runs: asks BEFORE
+/// calling `POST /v1/workflows/start`, so a pending card, a "no", or a closed window leaves
+/// nothing on the server.
+async fn repo_confirm_stage(
+    state: &Arc<ServerState>,
+    peer: &Peer,
+    brain: &Arc<BrainService>,
+    raw: Value,
+    person: bool,
+    wait: bool,
+) -> Result<Option<Value>, RpcError> {
+    use tamma_workflows::repo_confirm::RepoConfirmState;
+    let Some(workflows) = state.workflows.clone() else {
+        return Ok(None);
+    };
+    let Some((project, folder)) = standalone_project(state) else {
+        return Ok(None);
+    };
+    match workflows
+        .repo_confirm_stage(&project, &folder)
+        .map_err(wf_error)?
+    {
+        RepoConfirmState::Confirmed(_) | RepoConfirmState::LocalOnly => Ok(None),
+        RepoConfirmState::Declined => Err(RpcError::new(
+            ErrorCode::Conflict,
+            "Repository confirmation was declined. Nothing was sent to Tamma AI.",
+        )
+        .with_data(json!({"code": "REPO_CONFIRM.DECLINED"}))),
+        RepoConfirmState::Asked {
+            task_id,
+            host,
+            repo,
+            ..
+        } => {
+            if !person || super::governance::peer_is_agent(state, peer).await {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Repository `{repo}` is not confirmed for project `{project}`. Confirm it in Tamma Desktop before starting."
+                    ),
+                )
+                .with_data(json!({
+                    "code": "REPO_CONFIRM.REQUIRED",
+                    "task_id": task_id,
+                    "host": host,
+                    "repo": repo,
+                })));
+            }
+            if wait {
+                let answer = wait_for_repo_confirm(&workflows, &task_id, None).await?;
+                return match answer {
+                    Some(RepoConfirmState::Confirmed(_)) => Ok(None),
+                    Some(RepoConfirmState::LocalOnly) => {
+                        // Start the run in local-only mode right here.
+                        let p: tamma_brain_client::RunStartParams = params(Some(raw))?;
+                        let cached_dc = cached_delivers_changes(brain, p.workflow_id.trim());
+                        let started = start_brain_workflow_run_opts(
+                            state,
+                            brain,
+                            p,
+                            person,
+                            cached_dc,
+                            Some((project, folder)),
+                            true,
+                        )
+                        .await
+                        .map_err(rpc_error)?;
+                        Ok(Some(started))
+                    }
+                    _ => Err(RpcError::new(
+                        ErrorCode::Conflict,
+                        "Repository confirmation was declined. Nothing was sent to Tamma AI.",
+                    )
+                    .with_data(json!({"code": "REPO_CONFIRM.DECLINED", "task_id": task_id}))),
+                };
+            }
+            let (brain, deferred_workflows, deferred_state) =
+                (brain.clone(), workflows.clone(), state.clone());
+            let deferred_project = project.clone();
+            let deferred_folder = folder.clone();
+            let deferred_task_id = task_id.clone();
+            tokio::spawn(async move {
+                let answer = wait_for_repo_confirm(
+                    &deferred_workflows,
+                    &deferred_task_id,
+                    Some(TEST_COMMAND_DEFERRED_START),
+                )
+                .await;
+                let local_only = match answer {
+                    Ok(Some(RepoConfirmState::Confirmed(_))) => false,
+                    Ok(Some(RepoConfirmState::LocalOnly)) => true,
+                    _ => return,
+                };
+                let Ok(p) = serde_json::from_value::<tamma_brain_client::RunStartParams>(raw)
+                else {
+                    return;
+                };
+                let cached_dc = cached_delivers_changes(&brain, p.workflow_id.trim());
+                if let Err(e) = start_brain_workflow_run_opts(
+                    &deferred_state,
+                    &brain,
+                    p,
+                    person,
+                    cached_dc,
+                    Some((deferred_project, deferred_folder)),
+                    local_only,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        code = %e.stable_code(),
+                        "a Tamma AI run waiting on repository confirmation could not start"
+                    );
+                }
+            });
+            Ok(Some(json!({
+                "status": "awaiting_repo_confirm",
+                "run_id": Value::Null,
+                "repo_confirm": {"task_id": task_id, "host": host, "repo": repo},
+                "message": format!("Is {repo} this project's repository? The run starts once you confirm."),
+            })))
+        }
+    }
+}
+
+async fn wait_for_repo_confirm(
+    workflows: &tamma_workflows::Workflows,
+    task_id: &str,
+    limit: Option<Duration>,
+) -> Result<Option<tamma_workflows::repo_confirm::RepoConfirmState>, RpcError> {
+    let started = tokio::time::Instant::now();
+    loop {
+        if let Some(answer) = workflows.repo_confirm_answer(task_id).map_err(wf_error)? {
+            return Ok(Some(answer));
+        }
+        if limit.is_some_and(|l| started.elapsed() >= l) {
+            return Ok(None);
+        }
+        tokio::time::sleep(TEST_COMMAND_POLL).await;
+    }
+}
+
 async fn test_command_stage(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -531,10 +671,22 @@ const RESERVED_GATE_RETRY_PREFIX: &str = "tamma-gate-";
 async fn start_brain_workflow_run(
     state: &Arc<ServerState>,
     brain: &Arc<BrainService>,
+    p: tamma_brain_client::RunStartParams,
+    person: bool,
+    cached_dc: Option<bool>,
+    pinned_project: Option<(String, PathBuf)>,
+) -> tamma_brain_client::BrainResult<Value> {
+    start_brain_workflow_run_opts(state, brain, p, person, cached_dc, pinned_project, false).await
+}
+
+async fn start_brain_workflow_run_opts(
+    state: &Arc<ServerState>,
+    brain: &Arc<BrainService>,
     mut p: tamma_brain_client::RunStartParams,
     person: bool,
     cached_dc: Option<bool>,
     pinned_project: Option<(String, PathBuf)>,
+    local_only: bool,
 ) -> tamma_brain_client::BrainResult<Value> {
     let Some(workflows) = state.workflows.clone() else {
         return brain.run_start(p).await;
@@ -610,6 +762,11 @@ async fn start_brain_workflow_run(
             seat_scope: seat_scope.as_deref(),
         })
         .map_err(|e| BrainClientError::Local(e.message))?;
+    if local_only {
+        workflows
+            .set_workflow_local_only(&wf.workflow_id)
+            .map_err(|e| BrainClientError::Local(e.message))?;
+    }
     if let Some(retry_cid) = wf
         .outputs
         .get("cloud_binding")

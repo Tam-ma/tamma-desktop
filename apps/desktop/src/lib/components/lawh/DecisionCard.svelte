@@ -77,6 +77,10 @@
   // A test command card: the suggested command in an editable field. Confirm sends the field's
   // command (edited or not); Decline is the only other choice.
   const isTestCommand = $derived(isTask && decision.taskKind === "test_command");
+  const isRepoConfirm = $derived(isTask && decision.taskKind === "repo_confirm");
+  let choosingOtherRepo = $state(false);
+  let otherRepoInput = $state("");
+  let rememberLocalOnly = $state(false);
   let command = $state<string | null>(null);
   const commandValue = $derived(command ?? decision.testCommandCandidates?.[0] ?? "");
   // The project's lint command, offered with the test command while it has none confirmed (or,
@@ -96,13 +100,15 @@
   );
   const testCommandLoading = $derived(isTestCommand && !locked && decision.testCommandCandidates === undefined && !testCommandFailed);
   const visibleOptions = $derived(
-    isTestCommand
-      ? decision.options.filter((o) => o.id === "reject")
-      : clarificationLoading
-        ? []
-        : isClarification
-          ? decision.options.filter((o) => o.id !== "accept")
-          : decision.options,
+    isRepoConfirm
+      ? []
+      : isTestCommand
+        ? decision.options.filter((o) => o.id === "reject")
+        : clarificationLoading
+          ? []
+          : isClarification
+            ? decision.options.filter((o) => o.id !== "accept")
+            : decision.options,
   );
   const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
@@ -319,6 +325,27 @@
     pendingOption = null;
     feedback = "";
     void submit(option.id);
+  }
+
+  async function submitRepoConfirm(
+    response: "accept" | "reject",
+    extra: { repoChoice?: "confirm" | "other" | "local_only"; repo?: string; rememberLocalOnly?: boolean } = {},
+  ): Promise<void> {
+    if (busy || locked) return;
+    busy = true;
+    submittingId = response;
+    error = null;
+    try {
+      await daemon.answerDecision(decision.id, response, extra);
+      choosingOtherRepo = false;
+      otherRepoInput = "";
+      rememberLocalOnly = false;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+      submittingId = null;
+    }
   }
 
   async function submit(optionId: string): Promise<void> {
@@ -784,6 +811,97 @@
               </button>
             </div>
           </form>
+        {/if}
+        {#if isRepoConfirm}
+          <div class="mb-2.5 flex flex-col gap-2" data-testid="repo-confirm-card">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={busy}
+                onclick={() => void submitRepoConfirm("accept", { repoChoice: "confirm" })}
+                data-testid="repo-confirm-yes"
+              >
+                {decision.repoConfirm?.repo
+                  ? i18n.t("decision.repoConfirm.yes", { repo: decision.repoConfirm.repo })
+                  : i18n.t("decision.repoConfirm.yesGeneric")}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                disabled={busy}
+                onclick={() => {
+                  choosingOtherRepo = !choosingOtherRepo;
+                  if (choosingOtherRepo && !otherRepoInput) {
+                    otherRepoInput = decision.repoConfirm?.repo ?? "";
+                  }
+                }}
+                data-testid="repo-confirm-other-toggle"
+              >
+                {i18n.t("decision.repoConfirm.chooseOther")}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                disabled={busy}
+                onclick={() =>
+                  void submitRepoConfirm("accept", {
+                    repoChoice: "local_only",
+                    rememberLocalOnly,
+                  })}
+                data-testid="repo-confirm-local-only"
+              >
+                {i18n.t("decision.repoConfirm.localOnly")}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost text-muted hover:text-danger"
+                disabled={busy}
+                onclick={() => void submitRepoConfirm("reject")}
+                data-testid="repo-confirm-reject"
+              >
+                {i18n.t("common.cancel")}
+              </button>
+            </div>
+            <label class="flex items-center gap-1.5 text-2xs text-muted">
+              <input
+                type="checkbox"
+                bind:checked={rememberLocalOnly}
+                disabled={busy}
+                data-testid="repo-confirm-remember-local"
+              />
+              <span>{i18n.t("decision.repoConfirm.rememberLocalOnly")}</span>
+            </label>
+            {#if choosingOtherRepo}
+              <form
+                class="flex items-center gap-1.5"
+                onsubmit={(e) => {
+                  e.preventDefault();
+                  if (otherRepoInput.trim()) {
+                    void submitRepoConfirm("accept", { repoChoice: "other", repo: otherRepoInput.trim() });
+                  }
+                }}
+              >
+                <input
+                  {...plainText}
+                  type="text"
+                  class="field !h-7 flex-1 font-mono text-xs"
+                  placeholder="owner/repository"
+                  bind:value={otherRepoInput}
+                  disabled={busy}
+                  data-testid="repo-confirm-other-input"
+                />
+                <button
+                  type="submit"
+                  class="btn btn-sm btn-primary"
+                  disabled={busy || !otherRepoInput.trim()}
+                  data-testid="repo-confirm-other-submit"
+                >
+                  {i18n.t("connectors.projectRepo.confirmBtn")}
+                </button>
+              </form>
+            {/if}
+          </div>
         {/if}
         {#if isTestCommand}
           <form
