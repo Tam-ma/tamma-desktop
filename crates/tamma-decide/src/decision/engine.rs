@@ -542,3 +542,86 @@ impl DecisionModule {
 pub fn forecast_planned_actions(dial: u8, actions: &[PlannedAction]) -> PlanForecast {
     DecisionModule::with_rules(dial).forecast_plan(actions)
 }
+
+#[cfg(test)]
+mod precedence_tests {
+    use super::*;
+
+    const LEVELS: [Option<u8>; 8] = [
+        None,
+        Some(0),
+        Some(1),
+        Some(50),
+        Some(99),
+        Some(100),
+        Some(101),
+        Some(255),
+    ];
+
+    fn entry(level: Option<u8>, flags: u8) -> ActionEntry {
+        let mut e = ActionEntry::unknown("a", "a");
+        e.level = level;
+        e.out_of_scope = flags & 1 != 0;
+        e.force_human = flags & 2 != 0;
+        e.refused = flags & 4 != 0;
+        e.read_only_turn = flags & 8 != 0;
+        e
+    }
+
+    /// Rule precedence across all 256 action levels and all 101 dial values.
+    #[test]
+    fn every_level_at_every_dial() {
+        for dial in 0..=100u8 {
+            for level in 0..=255u8 {
+                let a = ActionRef::from_entry(entry(Some(level), 0));
+                let out = evaluate_actions(&a, dial)
+                    .deterministic_outcome
+                    .map(|(o, _)| o);
+                let want = (level > dial).then_some(DecisionOutcome::Escalate);
+                assert_eq!(out, want, "level {level} dial {dial}");
+            }
+        }
+    }
+
+    /// Rule precedence across three combined actions over representative levels and all flag states.
+    #[test]
+    fn three_actions_on_a_grid() {
+        let all: Vec<ActionEntry> = LEVELS
+            .iter()
+            .flat_map(|l| (0..16).map(|f| entry(*l, f)))
+            .collect();
+        for dial in [1u8, 50, 100] {
+            for a in &all {
+                for b in &all {
+                    let mut r = ActionRef::from_entry(a.clone());
+                    r.additional = vec![b.clone(), b.clone()];
+                    for c in &all {
+                        r.additional[1].level = c.level;
+                        r.additional[1].out_of_scope = c.out_of_scope;
+                        r.additional[1].force_human = c.force_human;
+                        r.additional[1].refused = c.refused;
+                        r.additional[1].read_only_turn = c.read_only_turn;
+                        let e = [a, b, c];
+                        let out = evaluate_actions(&r, dial).deterministic_outcome;
+                        let kind = out.as_ref().map(|(o, _)| *o);
+                        let max = e
+                            .iter()
+                            .map(|x| x.level.unwrap_or(101))
+                            .max()
+                            .unwrap_or(101);
+                        if e.iter().any(|x| x.refused) {
+                            assert_eq!(kind, Some(DecisionOutcome::Refuse));
+                        } else if max >= 101 {
+                            assert_eq!(kind, Some(DecisionOutcome::Escalate), "{e:?} at {dial}");
+                            assert_ne!(out.map(|(_, r)| r.code()), Some(ReasonCode::ExceedsDial));
+                        } else if e.iter().any(|x| x.out_of_scope || x.force_human) || max > dial {
+                            assert_eq!(kind, Some(DecisionOutcome::Escalate));
+                        } else {
+                            assert_eq!(kind, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

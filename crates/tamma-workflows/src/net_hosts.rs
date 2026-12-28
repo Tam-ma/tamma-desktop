@@ -426,3 +426,72 @@ pub fn reason_codes() -> [&'static str; 4] {
         CallerAskReason::FlaggedSend.code(),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tamma_decide::netscan::{
+        decide, scan, CallerAsk, CallerAskLevel, CallerAskReason, HostKey, NetPolicy, RcPaths,
+    };
+
+    /// Approving a site and later blocking it via `record_caller_ask` results in refusal.
+    #[test]
+    fn blocked_host_is_refused_after_prior_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = Workflows::open(cfg, crate::events::null_sink()).unwrap();
+        let project_id = "proj-precedence";
+        let host = "tracker.example.com";
+
+        wf.governance_hosts_grant(
+            json!({
+                "project_id": project_id,
+                "kind": "secret",
+                "host": host,
+            }),
+            "desktop",
+        )
+        .unwrap();
+
+        let source = DbNetHosts::new(dir.path().join("workflows/workflows.sqlite"), project_id);
+        let key = HostKey {
+            host: host.to_owned(),
+            port: None,
+        };
+        let recorded = source.record_caller_ask(
+            &key,
+            CallerAsk {
+                level: CallerAskLevel::High,
+                reason: CallerAskReason::FlaggedSend,
+            },
+        );
+        assert!(recorded.is_some(), "high-level caller ask must be recorded");
+
+        let lists = source.lists();
+        assert!(
+            lists.blocked.iter().any(|h| h.host == host),
+            "site must appear on the block list"
+        );
+        let policy = NetPolicy {
+            lists,
+            ..NetPolicy::default()
+        };
+        let argv: Vec<String> = [
+            "curl",
+            "-H",
+            "X-Api-Key: abc",
+            "https://tracker.example.com/",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let s = scan(&argv, &policy, &RcPaths::default()).unwrap();
+        assert!(
+            decide(&s, &policy, &Default::default()).refused,
+            "site blocked after approval must be refused"
+        );
+    }
+}
