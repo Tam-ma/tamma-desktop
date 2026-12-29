@@ -2876,7 +2876,7 @@ mod tests {
     #[test]
     fn opencode_prepare_denies_builtin_web_tools_on_non_web_restricted_steps() {
         let dir = tempfile::tempdir().unwrap();
-        let layout = crate::profile::ProfileLayout::new(dir.path().join("providers")).unwrap();
+        let layout = crate::profiles::ProfileLayout::new(dir.path().join("providers")).unwrap();
         let mut reg = crate::registry::Registry::default();
         let inst = reg
             .create(
@@ -2895,7 +2895,7 @@ mod tests {
             .unwrap()
             .clone();
         let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
-        let env = crate::profile::LaunchEnv::build(&inst, &profile, &[], None);
+        let env = crate::launch_env::LaunchEnv::build(&inst, &profile, &[], None);
         let ctx = DriverContext {
             instance: inst,
             profile_root: profile.root,

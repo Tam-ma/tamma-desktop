@@ -10,7 +10,8 @@ use tamma_providers::drivers::{
     AcpDriver, ClaudeDriver, CodexDriver, ExtraHarness, ExtraHarnessDriver,
 };
 use tamma_providers::ids::DriverKind;
-use tamma_providers::profile::{LaunchEnv, ProfileLayout};
+use tamma_providers::launch_env::LaunchEnv;
+use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{AccountHome, InstanceSpec, Registry};
 use tamma_providers::tool_allowlist::{allows_web_tools, is_builtin_web_tool_name};
 
