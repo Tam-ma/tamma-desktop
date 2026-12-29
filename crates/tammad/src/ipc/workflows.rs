@@ -841,7 +841,19 @@ pub(crate) async fn dispatch(
                 }
             }
         }
-        call(&wf, &principal, &method, raw).map_err(rpc_error)
+        let project_for_refresh = raw["project_id"].as_str().map(str::to_owned);
+        let res = call(&wf, &principal, &method, raw).map_err(rpc_error)?;
+        match method.as_str() {
+            "governance.dial.set" => {
+                turns.apply_dial_change(wf.effective_dial());
+            }
+            "governance.hosts.revoke" | "governance.hosts.clear" => {
+                let net = wf.net_hosts_for(project_for_refresh.as_deref().unwrap_or(""));
+                turns.refresh_net_hosts(project_for_refresh.as_deref(), net);
+            }
+            _ => {}
+        }
+        Ok(res)
     })
     .await
     {

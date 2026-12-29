@@ -2121,6 +2121,8 @@ pub struct TurnExecutionContext {
     inherited_env: InheritedEnvSlot,
     /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
     cli: CliSlot,
+    /// The provider account instance id currently executing this turn.
+    active_account: ActiveAccountSlot,
     /// True when the driver closed an existing `~/.npmrc` file for this turn (Codex closed list).
     npmrc_closed: Arc<AtomicBool>,
 }
@@ -2131,6 +2133,10 @@ pub type InheritedEnvSlot = Arc<Mutex<Option<InheritedEnv>>>;
 
 /// Where the hub leaves the CLI a turn's dispatch runs, shared with the turn's act recorder.
 pub type CliSlot = Arc<Mutex<Option<crate::detect::TurnCli>>>;
+
+/// The provider account instance id currently executing this turn, updated before each attempt
+/// (including failover) so account disable/remove/sign-out can cancel live turns immediately.
+pub type ActiveAccountSlot = Arc<Mutex<Option<String>>>;
 
 impl Debug for TurnExecutionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2395,6 +2401,7 @@ impl TurnExecutionContext {
             claude_config_dir: Arc::default(),
             inherited_env: Arc::default(),
             cli: Arc::default(),
+            active_account: Arc::default(),
             npmrc_closed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -2422,6 +2429,19 @@ impl TurnExecutionContext {
     /// Records the provider CLI this dispatch runs, before running it.
     pub fn record_cli(&self, cli: crate::detect::TurnCli) {
         *self.cli.lock().unwrap_or_else(|p| p.into_inner()) = Some(cli);
+    }
+
+    pub fn with_active_account_slot(mut self, slot: ActiveAccountSlot) -> Self {
+        self.active_account = slot;
+        self
+    }
+
+    /// Records the provider account instance id running this attempt, before launching it.
+    pub fn record_active_account(&self, instance_id: &str) {
+        *self
+            .active_account
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(instance_id.to_owned());
     }
 
     pub fn with_xdg_config_home_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {

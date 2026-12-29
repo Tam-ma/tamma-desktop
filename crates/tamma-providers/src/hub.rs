@@ -10022,6 +10022,7 @@ impl ProviderHub {
                 // The CLI this attempt runs, for its session start (its version as kept: a
                 // reading runs in the background, never on the turn's path).
                 e.record_cli(Self::turn_cli(&dispatch.ctx));
+                e.record_active_account(dispatch.ctx.instance.instance_id.as_str());
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
                     let built = if dispatch.request.sandbox_read_only {
                         sb.build_read_only_turn_policy(&run_root, &scratch)
