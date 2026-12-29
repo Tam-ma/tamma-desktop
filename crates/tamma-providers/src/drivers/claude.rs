@@ -1525,6 +1525,7 @@ pub(crate) fn drive_session(
 
 /// [`drive_session`] with a tool allowlist: approval requests for any tool outside
 /// `allowed_tools` are denied by the driver itself, before the operator's handler is asked.
+#[cfg(test)]
 pub(crate) fn drive_session_restricted(
     peer: Peer,
     wire: &dyn Wire,
