@@ -12462,18 +12462,27 @@ impl Workflows {
                         kind: "action".into(),
                     })));
                 }
-                return Ok(Some(
-                    match existing
-                        .response
-                        .as_ref()
-                        .and_then(|r| r["decision"].as_str())
-                    {
-                        Some("accept" | "automated_begun") => None,
-                        _ => Some(Step::Rejected {
-                            reason: "The approval request was declined.".into(),
-                        }),
-                    },
-                ));
+                return match existing
+                    .response
+                    .as_ref()
+                    .and_then(|r| r["decision"].as_str())
+                {
+                    Some("accept") => Ok(Some(None)),
+                    Some("automated_begun") => {
+                        if resolved.decision == Decision::Denied {
+                            Err(WorkflowError::coded(
+                                tamma_core::ErrorCode::Conflict,
+                                GOVERNANCE_DENIED,
+                                "Project policy does not allow this action.",
+                            ))
+                        } else {
+                            Ok(Some(None))
+                        }
+                    }
+                    _ => Ok(Some(Some(Step::Rejected {
+                        reason: "The approval request was declined.".into(),
+                    }))),
+                };
             }
             Ok(None)
         };
@@ -12604,7 +12613,7 @@ impl Workflows {
             }));
         }
         match bm.response.as_ref().and_then(|r| r["decision"].as_str()) {
-            Some("accept") => Ok(None),
+            Some("accept" | "automated_begun") => Ok(None),
             _ => Ok(Some(Step::Rejected {
                 reason: "The approval request was declined.".into(),
             })),

@@ -1644,14 +1644,15 @@ fn on_tamma_ai_automation_answers_a_wait_with_no_deadline_only_as_its_marks_allo
     }
 }
 
-/// A raised dial on recovery approves a held wait only as its marks allow: with no deadline
-/// and only `change` marked, the approval stays the person's.
+/// Once a wait has already been shown to the person (`waiting_for_you == true`), raising the
+/// dial on recovery never sends an automatic answer for it regardless of the wait's marks;
+/// only the person's explicit answer completes it.
 #[test]
 fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() {
-    for (marks, approved) in [
-        (vec![], true),
-        (vec![policy::CHOICE_CHANGE], false),
-        (vec![policy::CHOICE_APPROVE], true),
+    for marks in [
+        vec![],
+        vec![policy::CHOICE_CHANGE],
+        vec![policy::CHOICE_APPROVE],
     ] {
         let h = Harness::new();
         let model = Model::new();
@@ -1677,14 +1678,14 @@ fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() 
             .iter()
             .filter(|r| r.contains(r#""respond""#))
             .count();
-        if approved {
-            assert_eq!(after["status"], "completed", "{marks:?}: {after}");
-            assert_eq!(responds, 1, "{marks:?}");
-        } else {
-            assert_eq!(after["stage"], "approve", "{marks:?}: {after}");
-            assert_eq!(after["waiting_for_you"], true, "{marks:?}: {after}");
-            assert_eq!(responds, 0, "a refused answer reached Tamma AI");
-        }
+        assert_eq!(after["stage"], "approve", "{marks:?}: {after}");
+        assert_eq!(after["waiting_for_you"], true, "{marks:?}: {after}");
+        assert_eq!(
+            responds, 0,
+            "a shown wait must never be auto-answered after raising the dial"
+        );
+        respond(&wf, &run, policy::CHOICE_APPROVE);
+        assert_eq!(get(&wf, &run)["status"], "completed", "{marks:?}");
     }
 }
 
