@@ -940,6 +940,24 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
     let w = world().await;
     w.wf.governance_dial_set(json!({"value": 100}), "desktop")
         .unwrap();
+    // Use `on_time_out: "retry"` (matching real runs that retry with the matcher's full walk
+    // budget) so coverage-instrumented git config reads don't fail closed at the 15 ms gate cap.
+    let started_wf =
+        w.wf.workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "billing",
+                "brief": "b6 catalog check",
+                "dry_run": true,
+                "wait": false,
+                "tool_checks": {"on_time_out": "retry"}
+            }),
+            "desktop",
+        )
+        .unwrap();
+    let retry_workflow =
+        w.wf.workflow_row(started_wf["workflow_id"].as_str().unwrap())
+            .unwrap();
 
     // Real git repo + linked worktree so `requires_linked_worktree` passes (matching real Brain
     // worktree runs), with NO `.git/hooks/` files so `runs_git_hooks` does not fire.
@@ -1200,7 +1218,7 @@ async fn b6_every_supported_matrix_action_is_actually_allowed_at_high_dial() {
             role: Role::Developer,
             in_worktree: true,
             workflows: Arc::downgrade(&w.wf),
-            workflow: None,
+            workflow: Some(retry_workflow.clone()),
             policy: tamma_providers::approvals::ReadPolicy {
                 dial: 100,
                 worktree_edits: perms.write,

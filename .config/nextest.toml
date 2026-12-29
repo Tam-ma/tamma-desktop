@@ -69,3 +69,14 @@ include = [
     { path = "debug/tamma_saqr_ffi.dll", relative-to = "target", on-missing = "error" },
     { path = "CACHEDIR.TAG", relative-to = "target", on-missing = "warn" },
 ]
+
+# macOS parallel coverage archive profile: inherits all `ci` timeouts and overrides, without
+# requiring the Windows DLL, and includes the macOS uniffi cdylib for `tamma-saqr-ffi` bindings.
+[profile.ci-macos]
+inherits = "ci"
+
+[profile.ci-macos.archive]
+include = [
+    { path = "debug/libtamma_saqr_ffi.dylib", relative-to = "target", on-missing = "error" },
+    { path = "CACHEDIR.TAG", relative-to = "target", on-missing = "warn" },
+]
