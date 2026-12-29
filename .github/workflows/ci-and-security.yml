@@ -227,12 +227,101 @@ jobs:
           pnpm test
           pnpm schemas:check
 
-  coverage:
-    name: Test coverage (macOS)
+  coverage-macos-build:
+    name: Test coverage build (macOS)
     needs: changes
     if: github.event_name != 'pull_request'
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 35
+    outputs:
+      sha256: ${{ steps.archive.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - run: cargo install cargo-llvm-cov --version 0.9.3 --locked
+      - name: Build instrumented workspace test archive
+        id: archive
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/coverage-build/workspace
+        run: |
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          cargo llvm-cov clean --workspace
+          cargo nextest archive --locked --workspace --profile ci --archive-file nextest-cov-macos.tar.zst
+          sha=$(shasum -a 256 nextest-cov-macos.tar.zst | cut -d' ' -f1)
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextest-cov-macos
+          path: nextest-cov-macos.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+
+  coverage-macos-shard:
+    name: Test coverage (macOS, shard ${{ matrix.shard }}/4)
+    needs: [changes, coverage-macos-build]
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-cov-macos
+          path: .
+      - name: Verify test archive
+        env:
+          EXPECTED_SHA: ${{ needs.coverage-macos-build.outputs.sha256 }}
+        run: |
+          actual=$(shasum -a 256 nextest-cov-macos.tar.zst | cut -d' ' -f1)
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "archive sha256 mismatch: expected $EXPECTED_SHA, got $actual" >&2
+            exit 1
+          fi
+      - name: Run shard ${{ matrix.shard }}/4 with LLVM coverage
+        env:
+          TMPDIR: /tmp
+          TAMMA_REQUIRE_TEMP_KEYCHAIN: "1"
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/coverage-profraw/shard-${{ matrix.shard }}-%p-%m.profraw
+        run: |
+          mkdir -p "$PWD/target/coverage-profraw"
+          cargo nextest run --profile ci \
+            --archive-file nextest-cov-macos.tar.zst \
+            --extract-to . --extract-overwrite \
+            --workspace-remap . \
+            --partition hash:${{ matrix.shard }}/${{ strategy.job-total }} \
+            --no-fail-fast
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: profraw-macos-shard-${{ matrix.shard }}
+          path: target/coverage-profraw/
+          retention-days: 1
+          if-no-files-found: error
+
+  coverage-macos-desktop:
+    name: Test coverage (macOS, Tauri & Vitest)
+    needs: changes
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -250,16 +339,85 @@ jobs:
         run: pnpm coverage
         env:
           NODE_OPTIONS: --max-old-space-size=8192
-      - name: Measure the workspace and Tauri host
+      - name: Measure Tauri host coverage
         if: ${{ !cancelled() }}
-        run: bash scripts/ci/coverage-rust.sh
         env:
           TMPDIR: /tmp
-          # The keychain_acl tests fail instead of reporting NOT RUN without a temporary keychain.
           TAMMA_REQUIRE_TEMP_KEYCHAIN: "1"
-      - name: Write coverage tables
-        if: ${{ !cancelled() }}
-        run: python3 scripts/ci/coverage-summary.py >> "$GITHUB_STEP_SUMMARY"
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/coverage-build
+          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/coverage-build/desktop
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          out="$PWD/target/coverage"
+          mkdir -p "$out"
+          status=0
+          manifest=apps/desktop/src-tauri/Cargo.toml
+          cargo llvm-cov clean --workspace --manifest-path "$manifest"
+          cargo llvm-cov --locked --workspace --all-targets --no-report --no-fail-fast --manifest-path "$manifest" || status=1
+          python3 -I scripts/ci/prune-profraw.py "$CARGO_LLVM_COV_TARGET_DIR" "$out/corrupt-profraw/desktop" || status=1
+          cargo llvm-cov report --manifest-path "$manifest" --ignore-filename-regex '/crates/' --json --summary-only --output-path "$out/desktop.json"
+          cargo llvm-cov report --manifest-path "$manifest" --ignore-filename-regex '/crates/' --lcov |
+            awk -v prefix="SF:$PWD/" 'index($0, prefix) == 1 { $0 = "SF:" substr($0, length(prefix) + 1) } { print }' > "$out/desktop.lcov"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-macos-desktop
+          path: |
+            target/coverage/desktop.json
+            target/coverage/desktop.lcov
+            target/coverage/typescript/
+            target/coverage/corrupt-profraw/desktop/
+          retention-days: 1
+          if-no-files-found: ignore
+
+  coverage:
+    name: Test coverage (macOS)
+    needs: [changes, coverage-macos-build, coverage-macos-shard, coverage-macos-desktop]
+    if: always() && needs.changes.result == 'success' && github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - run: cargo install cargo-llvm-cov --version 0.9.3 --locked
+      - uses: actions/download-artifact@v4
+        if: needs.coverage-macos-build.result == 'success'
+        with:
+          name: nextest-cov-macos
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: profraw-macos-shard-*
+          path: target/coverage-profraw-shards
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-macos-desktop
+          path: target/coverage
+      - name: Merge workspace coverage and write tables
+        if: needs.coverage-macos-build.result == 'success'
+        env:
+          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/coverage-build/workspace
+        run: |
+          out="$PWD/target/coverage"
+          mkdir -p "$out" "$CARGO_LLVM_COV_TARGET_DIR"
+          # Extract instrumented test binaries so cargo-llvm-cov report can map the shard profiles.
+          cargo nextest list --archive-file nextest-cov-macos.tar.zst \
+            --extract-to . --extract-overwrite --workspace-remap . >/dev/null
+          find target/coverage-profraw-shards -name '*.profraw' -exec mv {} "$CARGO_LLVM_COV_TARGET_DIR/" \;
+          python3 -I scripts/ci/prune-profraw.py "$CARGO_LLVM_COV_TARGET_DIR" "$out/corrupt-profraw/workspace"
+          cargo llvm-cov report --manifest-path Cargo.toml --json --summary-only --output-path "$out/workspace.json"
+          cargo llvm-cov report --manifest-path Cargo.toml --lcov |
+            awk -v prefix="SF:$PWD/" 'index($0, prefix) == 1 { $0 = "SF:" substr($0, length(prefix) + 1) } { print }' > "$out/workspace.lcov"
+          python3 -I scripts/ci/coverage-summary.py >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -267,7 +425,7 @@ jobs:
           path: |
             target/coverage/*.lcov
             target/coverage/typescript/lcov.info
-          if-no-files-found: error
+          if-no-files-found: ignore
       - name: Upload unusable coverage profiles
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -275,6 +433,14 @@ jobs:
           name: corrupt-profraw-macos
           path: target/coverage/corrupt-profraw/
           if-no-files-found: ignore
+      - name: Fail if any coverage job failed
+        env:
+          BUILD: ${{ needs.coverage-macos-build.result }}
+          SHARDS: ${{ needs.coverage-macos-shard.result }}
+          DESKTOP: ${{ needs.coverage-macos-desktop.result }}
+        run: |
+          echo "build: $BUILD, shards: $SHARDS, desktop: $DESKTOP"
+          [ "$BUILD" = success ] && [ "$SHARDS" = success ] && [ "$DESKTOP" = success ]
 
   # The Rust workspace on Linux, in jobs that run side by side: format, Clippy and doc tests;
   # the tests, in shards; the sandbox's escape tests. "Rust Build, Clippy & Tests" (a required

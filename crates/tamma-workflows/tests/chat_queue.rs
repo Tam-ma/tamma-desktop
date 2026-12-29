@@ -70,7 +70,10 @@ impl ChatModel for Gate {
             held
         };
         if held {
-            let _ = self.release.lock().unwrap().recv_timeout(WAIT);
+            // Hold until the test releases the gate (or drops `GateHandle` on panic).
+            // Never use a wall-clock timeout here: slow runners can take longer than WAIT to
+            // fill the queue, which would drain the turn early and hide `CHAT.QUEUE.FULL`.
+            let _ = self.release.lock().unwrap().recv();
         }
         Ok(ChatReply {
             models: Default::default(),
