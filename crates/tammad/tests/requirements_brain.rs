@@ -525,11 +525,12 @@ async fn cancel_ends_the_run_there_and_a_cancel_that_failed_is_sent_again() {
     d.shutdown().await;
 }
 
-/// A Brain run paused at `approve` below level 55 keeps its `action_key` across `/active`
-/// restart recovery: raising the dial above 55 and restarting auto-approves the run, sending
-/// `answered_by: "auto"` on `POST /v1/workflows/respond`.
+/// A Brain run paused at `approve` below level 55 has already shown its card to the person:
+/// `/active` restart recovery still preserves its `action_key`, but raising the dial above 55
+/// and restarting must NOT auto-approve the shown card; only the person's explicit answer
+/// completes the run with `answered_by: "user"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_answered_by_auto() {
+async fn restart_above_threshold_keeps_shown_card_with_person_and_preserves_action_key() {
     let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
     let home = Home::new();
     home.seed_finished_tutorial();
@@ -569,6 +570,47 @@ async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_
         .unwrap();
 
     let (d, mut c) = restart(d, &home, &mock, &chat, &model, true).await;
+    // Once the approval card was already shown to the person at dial 50, raising the dial to
+    // 75 and restarting must NOT auto-approve it; `/active` still preserves `action_key`, and
+    // only the person's explicit answer completes the run.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let active_after = runs(&mut c)
+        .await
+        .into_iter()
+        .find(|r| r["run_id"] == run_id)
+        .expect("requirements run present after restart");
+    assert_eq!(active_after["status"], "active", "{active_after}");
+    assert_eq!(active_after["waiting_for_you"], true, "{active_after}");
+    assert_eq!(
+        active_after["wait"]["action_key"], "doc.accept.acceptance_criteria",
+        "recovery must preserve action_key from /active: {active_after}"
+    );
+    let auto_responds: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, b)| p == "/v1/workflows/respond" && b["choice"] == "approve")
+        .collect();
+    assert!(
+        auto_responds.is_empty(),
+        "a shown card must never be auto-answered after raising the dial and restarting: {auto_responds:?}"
+    );
+
+    let wait_id = active_after["wait"]["wait_id"]
+        .as_str()
+        .expect("wait_id")
+        .to_owned();
+    let _ = c
+        .call(
+            "requirements.respond",
+            json!({
+                "run_id": run_id,
+                "wait_id": wait_id,
+                "choice": "approve",
+                "command_id": "cmd-person-approve-after-restart",
+            }),
+        )
+        .await
+        .unwrap();
     let done = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Some(r) = runs(&mut c).await.into_iter().next() {
@@ -582,7 +624,7 @@ async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "expected auto-approval after restart: {}",
+            "expected completion after person approval: {}",
             requests_seen(&mock)
         )
     });
@@ -596,8 +638,76 @@ async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_
         .find(|b| b["choice"] == "approve")
         .expect("Brain received approve respond");
     assert_eq!(
+        approve_respond["answered_by"], "user",
+        "person approval must send answered_by=user: {approve_respond}"
+    );
+    let user_respond = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, _)| p == "/v1/workflows/respond")
+        .map(|(_, b)| b)
+        .find(|b| b["choice"] == "answer")
+        .expect("Brain received person answer respond");
+    assert_eq!(
+        user_respond["answered_by"], "user",
+        "person answer must send answered_by=user: {user_respond}"
+    );
+    assert_private(&mock);
+    d.shutdown().await;
+}
+
+/// An eligible Brain `approve` wait that was never shown to the person auto-approves when the
+/// automation dial is already at or above level 55, sending `answered_by: "auto"` on
+/// `POST /v1/workflows/respond` while the person's earlier `ask` answer sends `answered_by: "user"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eligible_unshown_approval_auto_approves_with_answered_by_auto() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let chat = ScriptedChat::new();
+    let model = Arc::new(Model::default());
+    let d = daemon(&home, &mock, &chat, &model).await;
+    let mut c = client(&d).await;
+    sign_in(&mut c, &home).await;
+    let _work = start_issue_work(&mut c).await;
+
+    let asked = waiting_at(&mut c, "ask").await;
+    // Raise the dial to 75 (>= 55) BEFORE `approve` is ever reached so the approval wait is
+    // eligible and never shown to the person.
+    c.call("governance.dial.set", json!({"value": 75}))
+        .await
+        .unwrap();
+    answer(&mut c, &asked).await;
+
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(r) = runs(&mut c).await.into_iter().next() {
+                if r["status"] == "completed" {
+                    return r;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "expected automatic approval completion at dial 75: {}",
+            requests_seen(&mock)
+        )
+    });
+    assert_eq!(done["status"], "completed", "{done}");
+
+    let approve_respond = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, _)| p == "/v1/workflows/respond")
+        .map(|(_, b)| b)
+        .find(|b| b["choice"] == "approve")
+        .expect("Brain received automatic approve respond");
+    assert_eq!(
         approve_respond["answered_by"], "auto",
-        "automated approval must send answered_by=auto: {approve_respond}"
+        "eligible unshown approval must send answered_by=auto: {approve_respond}"
     );
     let user_respond = mock
         .requests()

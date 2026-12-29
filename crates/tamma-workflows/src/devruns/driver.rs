@@ -1314,6 +1314,18 @@ fn wire_context(conn: &Connection, row: &DevRunRow) -> Result<RunContext> {
     })
 }
 
+/// Wait id already shown to the person on this computer (never sent to the server). Once shown,
+/// no automatic/Orchestrator answer may be sent for it, even after a level raise or restart.
+const DEVRUN_PERSON_ONLY_WAIT_SCOPE: &str = "devruns.person_only_wait";
+
+fn is_devrun_person_only_wait(conn: &Connection, run_id: &str, wait_id: &str) -> Result<bool> {
+    Ok(
+        crate::inputs::kept(conn, DEVRUN_PERSON_ONLY_WAIT_SCOPE, run_id)?
+            .and_then(|v| v.as_str().map(|s| s == wait_id))
+            .unwrap_or(false),
+    )
+}
+
 /// The local coding policy's state of a run (`None` for a debug run or a Tamma AI run).
 fn local_coding_state(row: &DevRunRow) -> Option<coding::State> {
     if row.engine != "local" || kind_of(row) != Kind::Coding {
@@ -9616,36 +9628,46 @@ impl Workflows {
                         if !held {
                             if handoff {
                                 let _ = thread_note(tx, &row, note, &now)?;
-                            } else if let Some(wait_ref) = row.wait.as_ref() {
-                                let include_body = !matches!(
-                                    reason.as_deref(),
-                                    Some(
-                                        shell::CANNOT_RUN_COMMANDS
-                                            | shell::CLOSED_NPMRC
-                                            | coding::RED_TESTS_EDITED
-                                    )
-                                );
-                                let chat_note = crate::orc::asks::format_wait_chat_note(
-                                    note,
-                                    wait_ref,
-                                    include_body,
-                                );
-                                let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
-                                if let Some(mid) = shown_msg_id.as_deref() {
-                                    // An issue filing is decided on its card only, so no
-                                    // version is pinned for a chat reply.
-                                    crate::orc::asks::record_wait_shown(
+                            } else {
+                                if self.has_waker() {
+                                    crate::inputs::keep(
                                         tx,
-                                        crate::orc::asks::DEVRUN,
+                                        DEVRUN_PERSON_ONLY_WAIT_SCOPE,
                                         &row.run_id,
-                                        &wait_id,
-                                        &row.project_id,
-                                        mid,
-                                        None,
+                                        &json!(wait_id),
                                     )?;
                                 }
-                            } else {
-                                let _ = thread_note(tx, &row, note, &now)?;
+                                if let Some(wait_ref) = row.wait.as_ref() {
+                                    let include_body = !matches!(
+                                        reason.as_deref(),
+                                        Some(
+                                            shell::CANNOT_RUN_COMMANDS
+                                                | shell::CLOSED_NPMRC
+                                                | coding::RED_TESTS_EDITED
+                                        )
+                                    );
+                                    let chat_note = crate::orc::asks::format_wait_chat_note(
+                                        note,
+                                        wait_ref,
+                                        include_body,
+                                    );
+                                    let shown_msg_id = thread_note(tx, &row, &chat_note, &now)?;
+                                    if let Some(mid) = shown_msg_id.as_deref() {
+                                        // An issue filing is decided on its card only, so no
+                                        // version is pinned for a chat reply.
+                                        crate::orc::asks::record_wait_shown(
+                                            tx,
+                                            crate::orc::asks::DEVRUN,
+                                            &row.run_id,
+                                            &wait_id,
+                                            &row.project_id,
+                                            mid,
+                                            None,
+                                        )?;
+                                    }
+                                } else {
+                                    let _ = thread_note(tx, &row, note, &now)?;
+                                }
                             }
                         }
                     } else if answered_automatically {
@@ -10093,68 +10115,6 @@ impl Workflows {
                 }
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            let refusal_subject = wait_refusal_subject(&row, &wait);
-            let refusal_scope = row
-                .work_workflow_id
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&row.run_id);
-            if by != crate::orc::asks::PERSON {
-                if !crate::requirements::auto_answer_allowed(&wait, &choice) {
-                    return Err(WorkflowError::invalid(
-                        "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
-                    ));
-                }
-                if let Some(subject) = refusal_subject {
-                    if crate::person_refusals::has_subject_refusal(tx, refusal_scope, subject) {
-                        return Err(WorkflowError::invalid(
-                            "Only the person can decide this after a prior refusal or direction.",
-                        ));
-                    }
-                }
-            } else if let Some(subject) = refusal_subject {
-                let lower = choice.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "approve" | "accept" | "yes" | coding::CHOICE_APPROVE_RED_EDIT
-                ) {
-                    crate::person_refusals::clear_subject_refusal(tx, refusal_scope, subject)?;
-                } else if matches!(
-                    lower.as_str(),
-                    "reject"
-                        | "decline"
-                        | "deny"
-                        | "no"
-                        | "refuse"
-                        | "revise"
-                        | "change"
-                        | "request_changes"
-                        | "left"
-                        | "not_now"
-                        | "ask_later"
-                        | "ask-later"
-                        | "defer"
-                        | "skip"
-                        | "cancel"
-                        | "abort"
-                        | "stop"
-                        | "send_back"
-                        | "send-back"
-                        | "revert"
-                        | "restore"
-                        | "edit"
-                        | coding::CHOICE_RESTORE_RED_TESTS
-                        | coding::CHOICE_BACK_TO_CODING
-                ) {
-                    let recorded_at = self.now();
-                    crate::person_refusals::record_subject_refusal(
-                        tx,
-                        refusal_scope,
-                        subject,
-                        &recorded_at,
-                    )?;
-                }
-            }
             let red_edit_decision = coding::is_red_edit_decision(wait.reason_code.as_deref());
             let accept_offered = wait.options.iter().any(|o| o.id == coding::CHOICE_ACCEPT);
             if review_decision || red_edit_decision || accept_offered {
@@ -10208,6 +10168,72 @@ impl Workflows {
             // And by the person: the Orchestrator neither files it nor skips it.
             if file_issue_wait && by_orchestrator {
                 return Err(WorkflowError::invalid("Only the person can approve filing this issue, or skip it: give it to them with workflow.ask_person."));
+            }
+            if by != crate::orc::asks::PERSON
+                && ((person_message_id.is_none()
+                    && is_devrun_person_only_wait(tx, &p.run_id, &wait.wait_id)?)
+                    || !crate::requirements::auto_answer_allowed(&wait, &choice))
+            {
+                return Err(WorkflowError::invalid(
+                    "Only the person can give this answer: this question was already shown to the person or is marked for them.",
+                ));
+            }
+            let refusal_subject = wait_refusal_subject(&row, &wait);
+            let refusal_scope = row
+                .work_workflow_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&row.run_id);
+            if by != crate::orc::asks::PERSON {
+                if let Some(subject) = refusal_subject {
+                    if crate::person_refusals::has_subject_refusal(tx, refusal_scope, subject) {
+                        return Err(WorkflowError::invalid(
+                            "Only the person can decide this after a prior refusal or direction.",
+                        ));
+                    }
+                }
+            } else if let Some(subject) = refusal_subject {
+                let lower = choice.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "approve" | "accept" | "yes" | coding::CHOICE_APPROVE_RED_EDIT
+                ) {
+                    crate::person_refusals::clear_subject_refusal(tx, refusal_scope, subject)?;
+                } else if matches!(
+                    lower.as_str(),
+                    "reject"
+                        | "decline"
+                        | "deny"
+                        | "no"
+                        | "refuse"
+                        | "revise"
+                        | "change"
+                        | "request_changes"
+                        | "left"
+                        | "not_now"
+                        | "ask_later"
+                        | "ask-later"
+                        | "defer"
+                        | "skip"
+                        | "cancel"
+                        | "abort"
+                        | "stop"
+                        | "send_back"
+                        | "send-back"
+                        | "revert"
+                        | "restore"
+                        | "edit"
+                        | coding::CHOICE_RESTORE_RED_TESTS
+                        | coding::CHOICE_BACK_TO_CODING
+                ) {
+                    let recorded_at = self.now();
+                    crate::person_refusals::record_subject_refusal(
+                        tx,
+                        refusal_scope,
+                        subject,
+                        &recorded_at,
+                    )?;
+                }
             }
             if by_orchestrator
                 && !local
@@ -10502,6 +10528,9 @@ impl Workflows {
             .is_some_and(|m| m.is_file_issue)
             && row.stage == wait.stage_id;
         let card_only = super::file_issue::is_approval_wait_for(wait, step_is_file_issue);
+        if is_devrun_person_only_wait(tx, &row.run_id, &wait.wait_id)? {
+            return Ok(false);
+        }
         let refusal_scope = row
             .work_workflow_id
             .as_deref()
@@ -10566,6 +10595,12 @@ impl Workflows {
         }) else {
             return Ok(false);
         };
+        crate::inputs::keep(
+            tx,
+            DEVRUN_PERSON_ONLY_WAIT_SCOPE,
+            run_id,
+            &json!(wait.wait_id),
+        )?;
         devrun_event(
             tx,
             "DEVRUN.RUN.WAITING",

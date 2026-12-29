@@ -12494,26 +12494,39 @@ impl Workflows {
             &revision,
             0,
         );
-        // A settled answer on this gate's bookmark always takes precedence over subsequent
-        // automation-level changes: an explicit refusal wins at every level.
-        let settled = |c: &rusqlite::Connection| -> Result<Option<Option<Step>>> {
+        // An already-open card or settled answer on this gate's bookmark always takes precedence
+        // over subsequent automation-level changes: raising the dial while a card is open never
+        // auto-approves it, and an explicit refusal wins at every level.
+        let gate_state = |c: &rusqlite::Connection| -> Result<Option<Option<Step>>> {
             if let Some(existing) = get_bookmark(c, &gate_bookmark)? {
-                if !existing.is_open() {
-                    return Ok(Some(
-                        match existing
-                            .response
-                            .as_ref()
-                            .and_then(|r| r["decision"].as_str())
-                        {
-                            Some("accept") => None,
-                            _ => Some(Step::Rejected {
-                                reason: "The approval request was declined.".into(),
-                            }),
-                        },
-                    ));
+                if existing.is_open() {
+                    return Ok(Some(Some(Step::Waiting {
+                        bookmark_id: existing.bookmark_id,
+                        kind: "action".into(),
+                    })));
                 }
+                return Ok(Some(
+                    match existing
+                        .response
+                        .as_ref()
+                        .and_then(|r| r["decision"].as_str())
+                    {
+                        Some("accept") => None,
+                        _ => Some(Step::Rejected {
+                            reason: "The approval request was declined.".into(),
+                        }),
+                    },
+                ));
             }
             Ok(None)
+        };
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "action",
+            subject_id: stage_id,
+            subject_revision: &revision,
+            attempt: 0,
         };
         let route = |tx: &rusqlite::Transaction<'_>, res: &_| {
             crate::orc::agent::route_action_gate(
@@ -12534,7 +12547,7 @@ impl Workflows {
                 Proceed,
             }
             match self.tx(|tx| {
-                if let Some(outcome) = settled(tx)? {
+                if let Some(outcome) = gate_state(tx)? {
                     return Ok(AutoGateCheck::Settled(outcome));
                 }
                 let tx_refusal = crate::person_refusals::check_action_refusal(
@@ -12548,12 +12561,30 @@ impl Workflows {
                 if tx_refusal.must_ask_person() {
                     return Ok(AutoGateCheck::RefusalTripped(tx_refusal.notice()));
                 }
-                if !crate::orc::agent::gate_routed(tx, &gate_bookmark)? {
-                    let current = load_workflow(tx, &wf.workflow_id)?;
-                    if current.generation == wf.generation
-                        && matches!(current.status.as_str(), "running" | "waiting")
-                    {
-                        route(tx, &resolved)?;
+                let current = load_workflow(tx, &wf.workflow_id)?;
+                let active = current.generation == wf.generation
+                    && matches!(current.status.as_str(), "running" | "waiting");
+                if active && !crate::orc::agent::gate_routed(tx, &gate_bookmark)? {
+                    route(tx, &resolved)?;
+                }
+                if active && resolved.decision == Decision::Automated {
+                    // Record "action begun" in the same transaction as the open-card and
+                    // refusal checks, before the action starts (using a dedicated receipt
+                    // scope rather than a bookmark row or `inputs.kept.*`).
+                    let (digest, existing) = crate::service::receipt_lookup(
+                        tx,
+                        "action_gate.begun",
+                        &gate_bookmark,
+                        &json!(true),
+                    )?;
+                    if existing.is_none() {
+                        crate::service::receipt_store(
+                            tx,
+                            "action_gate.begun",
+                            &gate_bookmark,
+                            &digest,
+                            &json!(true),
+                        )?;
                     }
                 }
                 Ok(AutoGateCheck::Proceed)
@@ -12568,7 +12599,7 @@ impl Workflows {
                 }
                 AutoGateCheck::Proceed => {}
             }
-        } else if let Some(outcome) = self.read(settled)? {
+        } else if let Some(outcome) = self.read(gate_state)? {
             return Ok(outcome);
         }
         match resolved.decision {
@@ -12582,14 +12613,6 @@ impl Workflows {
             }
             Decision::Human => {}
         }
-        let gate = Gate {
-            workflow_id: &wf.workflow_id,
-            generation: wf.generation,
-            gate: "action",
-            subject_id: stage_id,
-            subject_revision: &revision,
-            attempt: 0,
-        };
         let default_summary = match action_key {
             "effect:git.push" => "This sends the reviewed branch to the project’s remote repository.",
             "effect:forge.pr.create" => "This opens a pull request for the reviewed branch.",
@@ -12624,13 +12647,26 @@ impl Workflows {
                 "content_hash": content_hash.as_deref().unwrap_or(""),
             },
         });
-        let bm = self.tx(|tx| {
+        let Some(bm) = self.tx(|tx| {
             // A cancellation can race the policy lookup. Do not open a task on a terminal run.
             let current = load_workflow(tx, &wf.workflow_id)?;
             if current.generation != wf.generation
                 || !matches!(current.status.as_str(), "running" | "waiting")
             {
                 return Err(WorkflowError::conflict("This run is no longer active."));
+            }
+            // If an automated check already recorded "action begun" in an earlier transaction,
+            // do not open a late approval card after automation began.
+            if crate::service::receipt_lookup(
+                tx,
+                "action_gate.begun",
+                &gate_bookmark,
+                &json!(true),
+            )?
+            .1
+            .is_some()
+            {
+                return Ok(None);
             }
             let (bm, fresh) = open_bookmark(tx, &gate, &bm_request, "action-approval/v1", &now)?;
             if fresh {
@@ -12655,8 +12691,11 @@ impl Workflows {
                     &now,
                 )?;
             }
-            Ok(bm)
-        })?;
+            Ok(Some(bm))
+        })?
+        else {
+            return Ok(None);
+        };
         if bm.is_open() {
             return Ok(Some(Step::Waiting {
                 bookmark_id: bm.bookmark_id,

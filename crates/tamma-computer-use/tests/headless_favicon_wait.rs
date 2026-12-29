@@ -601,11 +601,18 @@ fn a_page_that_never_finishes_loading_does_not_stall_later_clicks() {
     click_link(&backend, &tab, "Go hung");
     assert_eq!(pathname(&backend, &tab), "/hung");
     // A click that navigates nowhere: the settle runs into its 1.5 s cap (the image is still in
-    // flight), but nothing may wait for a commit that is not coming.
+    // flight), but nothing may wait for a commit that is not coming. Prove by order rather than
+    // wall clock so coverage-instrumented runners cannot flake: `/hang.png` is held for 120 s,
+    // so returning while it is still unanswered proves the click did not wait for the page load.
     let step = click_link(&backend, &tab, "Do nothing");
     assert!(
-        step < Duration::from_secs(8),
-        "a click on a page that is still loading took {step:?}"
+        site.received("/hang.png") >= 1,
+        "Chrome must have requested the hung image while on /hung"
+    );
+    assert_eq!(
+        site.answered("/hang.png"),
+        0,
+        "click waited for the hung image to finish loading ({step:?})"
     );
     backend.close_tab(&tab);
 }

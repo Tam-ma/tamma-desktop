@@ -1644,14 +1644,15 @@ fn on_tamma_ai_automation_answers_a_wait_with_no_deadline_only_as_its_marks_allo
     }
 }
 
-/// A raised dial on recovery approves a held wait only as its marks allow: with no deadline
-/// and only `change` marked, the approval stays the person's.
+/// Once a wait has already been shown to the person (`waiting_for_you == true`), raising the
+/// dial on recovery never sends an automatic answer for it regardless of the wait's marks;
+/// only the person's explicit answer completes it.
 #[test]
 fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() {
-    for (marks, approved) in [
-        (vec![], true),
-        (vec![policy::CHOICE_CHANGE], false),
-        (vec![policy::CHOICE_APPROVE], true),
+    for marks in [
+        vec![],
+        vec![policy::CHOICE_CHANGE],
+        vec![policy::CHOICE_APPROVE],
     ] {
         let h = Harness::new();
         let model = Model::new();
@@ -1677,14 +1678,14 @@ fn recovery_approves_a_marked_wait_with_no_deadline_only_for_a_marked_approve() 
             .iter()
             .filter(|r| r.contains(r#""respond""#))
             .count();
-        if approved {
-            assert_eq!(after["status"], "completed", "{marks:?}: {after}");
-            assert_eq!(responds, 1, "{marks:?}");
-        } else {
-            assert_eq!(after["stage"], "approve", "{marks:?}: {after}");
-            assert_eq!(after["waiting_for_you"], true, "{marks:?}: {after}");
-            assert_eq!(responds, 0, "a refused answer reached Tamma AI");
-        }
+        assert_eq!(after["stage"], "approve", "{marks:?}: {after}");
+        assert_eq!(after["waiting_for_you"], true, "{marks:?}: {after}");
+        assert_eq!(
+            responds, 0,
+            "a shown wait must never be auto-answered after raising the dial"
+        );
+        respond(&wf, &run, policy::CHOICE_APPROVE);
+        assert_eq!(get(&wf, &run)["status"], "completed", "{marks:?}");
     }
 }
 
@@ -2505,8 +2506,16 @@ fn a_waiting_yes_never_approves_through_the_orchestrator_what_it_was_asked_later
         }
         let (work, run) = held_approval(&h, &model, &wf, &[]);
         set_dial(&wf, 100);
-        tamma_says(&h, "", vec![ask("Approve these requirements?")]);
-        let (wake, _) = ask_wakes(&h).remove(0);
+        let (wake, body) = ask_wakes(&h).remove(0);
+        tamma_says(
+            &h,
+            "",
+            vec![ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"question": "Approve these requirements?", "workflow_id": work,
+                    "wait_id": body["ask"]["wait_id"]}),
+            }],
+        );
         wf.orc_wake("proj", &wake).unwrap();
         if !written_before_the_question {
             queue_message(&wf, "yes");
@@ -6422,7 +6431,11 @@ fn chat_ask_and_direct_requirements_wait_flip_stage_subthread_to_waiting_on_pers
     tamma_says(
         &h,
         "One question for you.",
-        vec![ask("Who should be able to export invoices?")],
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"question": "Who should be able to export invoices?", "workflow_id": work,
+                "wait_id": body["ask"]["wait_id"]}),
+        }],
     );
     wf.orc_wake("proj", wake).unwrap();
     let changed = h.events_of("SUBTHREAD.STATUS.CHANGED");
