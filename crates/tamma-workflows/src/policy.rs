@@ -387,8 +387,10 @@ fn sync_run_dial_floors(conn: &Connection, prev_dial: u8, new_dial: u8, now: &st
     // Prune rows belonging to runs that are no longer open.
     let existing: Vec<String> = {
         let mut stmt = conn.prepare("SELECT workflow_id FROM run_dial_floors")?;
-        stmt.query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
     };
     for id in existing {
         if !open_ids.contains(&id) {
@@ -739,13 +741,27 @@ impl Workflows {
             return Ok(None);
         }
         self.read(|c| {
-            Ok(c.query_row(
-                "SELECT lowered_dial FROM run_dial_floors WHERE workflow_id = ?1",
-                [workflow_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .and_then(|v| u8::try_from(v).ok()))
+            let raw: Option<i64> = c
+                .query_row(
+                    "SELECT lowered_dial FROM run_dial_floors WHERE workflow_id = ?1",
+                    [workflow_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                None => Ok(None),
+                Some(v) => {
+                    let dial = u8::try_from(v)
+                        .ok()
+                        .filter(|&d| (DIAL_MIN..=DIAL_MAX).contains(&d))
+                        .ok_or_else(|| {
+                            WorkflowError::internal(format!(
+                                "invalid stored lowered_dial value {v} for workflow {workflow_id}"
+                            ))
+                        })?;
+                    Ok(Some(dial))
+                }
+            }
         })
     }
 
