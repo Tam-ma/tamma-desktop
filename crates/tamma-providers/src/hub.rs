@@ -701,6 +701,10 @@ pub struct TurnSpec {
     /// `provider.turn.run`.
     #[serde(skip)]
     pub require_approval_gate: bool,
+    /// When `allowed_tools` omits web tools, require a driver that disables its built-in web
+    /// tools before the turn starts. Not settable over `provider.turn.run`.
+    #[serde(skip)]
+    pub require_builtin_web_disabled: bool,
 }
 
 /// The account change admitted by governance.
@@ -9845,7 +9849,10 @@ impl ProviderHub {
                     None
                 };
                 if (spec.require_approval_gate && !caps.asks_before_actions)
-                    || !caps.satisfies(spec.allowed_tools.as_deref())
+                    || !caps.satisfies_request(
+                        spec.allowed_tools.as_deref(),
+                        spec.require_builtin_web_disabled,
+                    )
                 {
                     // Defence in depth: routing already excluded non-enforcing accounts, but
                     // capabilities can change between the gate and dispatch. Never dispatch.
@@ -10027,6 +10034,7 @@ impl ProviderHub {
                     private_folder: private,
                     sandbox_read_only,
                     require_approval_gate: spec.require_approval_gate,
+                    require_builtin_web_disabled: spec.require_builtin_web_disabled,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -10791,7 +10799,10 @@ impl ProviderHub {
                     let asks = caps.asks_before_actions;
                     let enforces = (!spec.ephemeral || caps.cancellation)
                         && (!spec.require_approval_gate || asks)
-                        && caps.satisfies(spec.allowed_tools.as_deref());
+                        && caps.satisfies_request(
+                            spec.allowed_tools.as_deref(),
+                            spec.require_builtin_web_disabled,
+                        );
                     (asks, enforces)
                 })
                 .unwrap_or((false, false));

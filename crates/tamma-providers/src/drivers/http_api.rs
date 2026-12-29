@@ -2534,6 +2534,7 @@ impl ProviderDriver for HttpApiDriver {
         c.enforces_tool_allowlist = true;
         c.tool_allowlist_empty_only = true;
         c.enforces_max_turns = true;
+        c.disables_builtin_web_tools = true;
         match self.base_url(ctx) {
             Ok(base) => c.notes.push(format!("endpoint: {base}")),
             Err(e) => {

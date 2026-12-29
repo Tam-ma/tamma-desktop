@@ -3251,6 +3251,7 @@ impl ProviderDriver for CodexDriver {
                 c.enforces_tool_allowlist = true;
                 c.tool_allowlist_requires_read = true;
                 c.asks_before_actions = true;
+                c.disables_builtin_web_tools = true;
                 c.notes.push(if t == CodexTransport::Auto {
                     "transport: persistent codex app-server (exec fallback when unavailable and unrestricted)"
                         .into()

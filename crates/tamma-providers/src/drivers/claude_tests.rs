@@ -1082,6 +1082,69 @@ fn an_orchestrator_turn_disallows_claude_native_agents() {
 }
 
 #[test]
+fn non_web_restricted_turn_disallows_builtin_web_tools_and_checks_init_inventory() {
+    let (_tmp, ctx) = context(json!({}));
+
+    // Non-web restricted turn passes --disallowedTools WebSearch,WebFetch.
+    let mut non_web = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");
+    non_web.allowed_tools = Some(vec!["read".into(), "grep".into()]);
+    let launch = ClaudeDriver::new().prepare(&ctx, &non_web).unwrap();
+    let idx = launch
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .expect("expected --disallowedTools on non-web restricted turn");
+    assert_eq!(
+        launch.args.get(idx + 1).map(String::as_str),
+        Some("WebSearch,WebFetch")
+    );
+
+    // Combined with no_native_agents merges into one --disallowedTools value.
+    let mut combined = non_web.clone();
+    combined.no_native_agents = true;
+    let launch = ClaudeDriver::new().prepare(&ctx, &combined).unwrap();
+    let idx = launch
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .expect("expected merged --disallowedTools");
+    assert_eq!(
+        launch.args.get(idx + 1).map(String::as_str),
+        Some("Task,Agent,WebSearch,WebFetch")
+    );
+
+    // Step that explicitly allows web_search does not disallow built-in web tools.
+    let mut with_web = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");
+    with_web.allowed_tools = Some(vec!["read".into(), "web_search".into()]);
+    let launch = ClaudeDriver::new().prepare(&ctx, &with_web).unwrap();
+    assert!(
+        !launch.args.iter().any(|a| a == "--disallowedTools"),
+        "web-enabled step should not disallow WebSearch/WebFetch: {:?}",
+        launch.args
+    );
+
+    // Recorded system/init tool list: clean list reports zero built-in web tools; leaked list is caught.
+    let clean_init = claude_inventory(&json!({
+        "type": "system",
+        "subtype": "init",
+        "tools": ["Bash", "Edit", "Read", "Write"],
+        "mcp_servers": []
+    }));
+    assert!(clean_init.builtin_web_tools().is_empty());
+
+    let leaked_init = claude_inventory(&json!({
+        "type": "system",
+        "subtype": "init",
+        "tools": ["Bash", "Read", "WebSearch", "WebFetch"],
+        "mcp_servers": []
+    }));
+    assert_eq!(
+        leaked_init.builtin_web_tools(),
+        vec!["WebSearch", "WebFetch"]
+    );
+}
+
+#[test]
 fn agent_sdk_launch_uses_node_bridge_and_start_frame() {
     let bridge = std::env::temp_dir().join("bridge.mjs");
     let (_tmp, mut ctx) = context(json!({

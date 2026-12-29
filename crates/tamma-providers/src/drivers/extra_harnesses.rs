@@ -2258,12 +2258,28 @@ impl ExtraHarnessDriver {
                         overlay.extend(mcp_obj);
                     }
                 }
-                if (req.allowed_tools.is_some() || req.require_approval_gate)
-                    && transport == OpenCodeTransport::ServeBridge
+                let disallow_builtin_web = req
+                    .allowed_tools
+                    .as_deref()
+                    .is_some_and(|t| !crate::tool_allowlist::allows_web_tools(t));
+                let permission_policy = if disallow_builtin_web {
+                    json!({
+                        "*": "ask",
+                        "webfetch": "deny",
+                        "websearch": "deny",
+                        "codesearch": "deny",
+                    })
+                } else {
+                    json!({ "*": "ask" })
+                };
+                if ((req.allowed_tools.is_some() || req.require_approval_gate)
+                    && transport == OpenCodeTransport::ServeBridge)
+                    || disallow_builtin_web
                 {
                     // Ask Tamma before executing any tool so the shared allowlist / orchestrator
-                    // gate decides every call pre-execution.
-                    overlay.insert("permission".into(), json!({ "*": "ask" }));
+                    // gate decides every call pre-execution, and deny built-in web tools on
+                    // non-web restricted steps.
+                    overlay.insert("permission".into(), permission_policy.clone());
                 }
                 if !overlay.is_empty() {
                     env.push((
@@ -2317,7 +2333,7 @@ impl ExtraHarnessDriver {
                                     "model": model,
                                     "session": resume,
                                     "cwd": cwd.to_string_lossy(),
-                                    "requirePermissionPolicy": { "*": "ask" },
+                                    "requirePermissionPolicy": permission_policy,
                                     "awaitPolicyConfirmation": true,
                                 }),
                                 Some(prompt),
@@ -2511,6 +2527,7 @@ impl ProviderDriver for ExtraHarnessDriver {
                 Ok(OpenCodeTransport::ServeBridge) => {
                     c.enforces_tool_allowlist = true;
                     c.asks_before_actions = true;
+                    c.disables_builtin_web_tools = true;
                     c.notes.push(
                         "transport: opencode serve bridge (approvals reply `once`; tool allowlist enforced via permission.asked)".into(),
                     );
@@ -2839,6 +2856,73 @@ mod tests {
         assert_eq!(
             fin.aux_models,
             vec!["anthropic/claude-sonnet-4-6".to_owned()]
+        );
+    }
+
+    #[test]
+    fn opencode_prepare_denies_builtin_web_tools_on_non_web_restricted_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = crate::driver::ProviderInstance::new(
+            "oc-1",
+            crate::driver::DriverKind::OpenCode,
+            "OpenCode",
+            json!({
+                "transport": "serve_bridge",
+                "bridge_command": "/bin/true",
+            }),
+        );
+        let ctx = DriverContext {
+            instance: inst,
+            profile_root: dir.path().to_path_buf(),
+            cwd: Some(dir.path().to_path_buf()),
+            env: crate::driver::AmbientEnv::Fixed(std::collections::BTreeMap::new()),
+            mcp_servers: Vec::new(),
+            agent_pids: None,
+            sandbox_write_roots: Vec::new(),
+            sandbox: None,
+        };
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode);
+
+        // Non-web restricted step: denies webfetch/websearch/codesearch in both overlay and handshake.
+        let mut non_web = TurnRequest::new("wf", "a", "openai/gpt-5", "hello");
+        non_web.allowed_tools = Some(vec!["read".into(), "grep".into()]);
+        let prep = driver.prepare(&ctx, &non_web).unwrap();
+        let overlay_raw = prep
+            .env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("OPENCODE_CONFIG_CONTENT expected");
+        let overlay: Value = serde_json::from_str(overlay_raw).unwrap();
+        assert_eq!(
+            overlay["permission"],
+            json!({
+                "*": "ask",
+                "webfetch": "deny",
+                "websearch": "deny",
+                "codesearch": "deny",
+            })
+        );
+        assert_eq!(
+            prep.opening[0]["requirePermissionPolicy"],
+            overlay["permission"]
+        );
+
+        // Web-enabled step: keeps {"*": "ask"} without denying web tools.
+        let mut with_web = TurnRequest::new("wf", "a", "openai/gpt-5", "hello");
+        with_web.allowed_tools = Some(vec!["read".into(), "web_search".into()]);
+        let prep = driver.prepare(&ctx, &with_web).unwrap();
+        let overlay_raw = prep
+            .env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("OPENCODE_CONFIG_CONTENT expected");
+        let overlay: Value = serde_json::from_str(overlay_raw).unwrap();
+        assert_eq!(overlay["permission"], json!({ "*": "ask" }));
+        assert_eq!(
+            prep.opening[0]["requirePermissionPolicy"],
+            json!({ "*": "ask" })
         );
     }
 }

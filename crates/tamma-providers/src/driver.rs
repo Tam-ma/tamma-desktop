@@ -382,6 +382,10 @@ pub struct Capabilities {
     /// approval before executing commands or file edits. Defaults to `false` (unknown = no).
     #[serde(default)]
     pub asks_before_actions: bool,
+    /// Whether this driver can disable its built-in web search/fetch tools for restricted steps
+    /// whose `allowed_tools` omits web tools. Defaults to `false` (unknown = cannot disable).
+    #[serde(default)]
+    pub disables_builtin_web_tools: bool,
     /// Human-readable notes (version gates, unsupported reasons).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -408,6 +412,7 @@ impl Capabilities {
             enforces_max_turns: false,
             supports_command_sandbox: false,
             asks_before_actions: false,
+            disables_builtin_web_tools: false,
             notes: Vec::new(),
         }
     }
@@ -418,13 +423,28 @@ impl Capabilities {
     /// driver or account (drivers that enforce `max_turns` natively apply it when present;
     /// others run with no turn limit, and the hub logs a WARN when one was set).
     pub fn satisfies(&self, allowed_tools: Option<&[String]>) -> bool {
+        self.satisfies_request(allowed_tools, false)
+    }
+
+    /// Whether this driver can genuinely enforce `allowed_tools`, and when
+    /// `require_builtin_web_disabled` is set and `allowed_tools` omits web tools, also disable its
+    /// built-in web tools before the turn starts.
+    pub fn satisfies_request(
+        &self,
+        allowed_tools: Option<&[String]>,
+        require_builtin_web_disabled: bool,
+    ) -> bool {
         match allowed_tools {
             None => true,
             Some(tools) => {
+                let web_ok = !require_builtin_web_disabled
+                    || crate::tool_allowlist::allows_web_tools(tools)
+                    || self.disables_builtin_web_tools;
                 self.enforces_tool_allowlist
                     && (tools.is_empty() || !self.tool_allowlist_empty_only)
                     && (!self.tool_allowlist_requires_read
                         || crate::tool_allowlist::allows_full_read_set(tools))
+                    && web_ok
             }
         }
     }
@@ -749,6 +769,10 @@ pub struct TurnRequest {
     /// ([`Capabilities::asks_before_actions`]); drivers without an approval gate are never started.
     #[serde(default)]
     pub require_approval_gate: bool,
+    /// When `allowed_tools` omits web tools, require a driver that disables its built-in web
+    /// tools before the turn starts ([`Capabilities::disables_builtin_web_tools`]).
+    #[serde(default)]
+    pub require_builtin_web_disabled: bool,
 }
 
 impl TurnRequest {
@@ -777,6 +801,7 @@ impl TurnRequest {
             private_folder: false,
             sandbox_read_only: false,
             require_approval_gate: false,
+            require_builtin_web_disabled: false,
         }
     }
 
@@ -1615,6 +1640,9 @@ pub struct SessionInventory {
     /// How many tools the harness offers the model.
     #[serde(default)]
     pub tools: usize,
+    /// Names of tools reported by the harness at session start (when provided).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_names: Vec<String>,
     /// `(server name, how many of its tools the model is offered)`, for every MCP server the
     /// harness reported when it named its tools (`mcp__<server>__<tool>`). Counts only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1634,6 +1662,15 @@ impl SessionInventory {
                 .find(|(name, _)| name == server)
                 .map_or(0, |(_, n)| *n),
         )
+    }
+
+    /// Built-in web search/fetch tools present in `tool_names` reported at session start.
+    pub fn builtin_web_tools(&self) -> Vec<&str> {
+        self.tool_names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| crate::tool_allowlist::is_builtin_web_tool_name(name))
+            .collect()
     }
 
     /// True when the harness reported any plugin, skill, slash command or sub-agent.
