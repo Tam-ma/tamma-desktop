@@ -953,12 +953,12 @@
       "site": "Self::init(Connection::open_in_memory()?)"
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [],
       "file": "crates/tamma-brain-client/src/store.rs",
       "function": "record_person_rejection",
       "kind": "durable_state",
-      "site": "self.lock()?.execute("
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -7060,6 +7060,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "person_refusal_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "set_version",
       "kind": "durable_state",
       "site": "tx.execute("
@@ -9620,6 +9628,54 @@
       "function": "run_record_decision",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(parent).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/person_refusals.rs",
+      "function": "clear_exact_checkout_refusal",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/person_refusals.rs",
+      "function": "clear_run_action_kind_refusal",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/person_refusals.rs",
+      "function": "clear_subject_refusal",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/person_refusals.rs",
+      "function": "record_checkout_refusal",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/person_refusals.rs",
+      "function": "record_run_action_kind_refusal",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/person_refusals.rs",
+      "function": "record_subject_refusal",
+      "kind": "durable_state",
+      "site": "conn.execute("
     },
     {
       "count": 1,

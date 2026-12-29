@@ -10119,7 +10119,31 @@ impl Workflows {
                     "approve" | "accept" | "yes" | coding::CHOICE_APPROVE_RED_EDIT
                 ) {
                     crate::person_refusals::clear_subject_refusal(tx, refusal_scope, subject)?;
-                } else {
+                } else if matches!(
+                    lower.as_str(),
+                    "reject"
+                        | "decline"
+                        | "deny"
+                        | "no"
+                        | "refuse"
+                        | "revise"
+                        | "change"
+                        | "request_changes"
+                        | "left"
+                        | "not_now"
+                        | "ask_later"
+                        | "ask-later"
+                        | "defer"
+                        | "skip"
+                        | "cancel"
+                        | "abort"
+                        | "stop"
+                        | "send_back"
+                        | "send-back"
+                        | "revert"
+                        | "restore"
+                        | "edit"
+                ) {
                     let recorded_at = self.now();
                     crate::person_refusals::record_subject_refusal(
                         tx,
