@@ -16412,10 +16412,12 @@ diff --git a/src/greet.rs b/src/greet.rs
             let run_id = format!("devrun-shutdown-{check_kind}");
             let head = run_git(&["rev-parse", "HEAD"]).text().trim().to_owned();
             let repo_str = repo.to_string_lossy().into_owned();
-            let mut facts = store::Facts::default();
-            facts.base_oid = Some(head);
-            facts.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
-            facts.build_command = Some(vec!["cargo".into(), "build".into()]);
+            let facts = store::Facts {
+                base_oid: Some(head),
+                lint_command: Some(vec!["cargo".into(), "clippy".into()]),
+                build_command: Some(vec!["cargo".into(), "build".into()]),
+                ..Default::default()
+            };
             wf.tx(|tx| {
                 store::insert(
                     tx,
