@@ -4304,6 +4304,24 @@ impl Workflows {
         Ok(result)
     }
 
+    /// Whether `workflow_id` is currently recorded as cancelled in SQLite (checked live before
+    /// starting or resuming an AI attempt).
+    pub fn is_workflow_cancelled(&self, workflow_id: &str) -> bool {
+        if workflow_id.is_empty() {
+            return false;
+        }
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT status = 'cancelled' FROM workflows WHERE workflow_id = ?1",
+                [workflow_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+        })
+        .unwrap_or(false)
+    }
+
     /// Workflows to re-drive after a restart.
     pub(crate) fn running_workflows(&self) -> Result<Vec<String>> {
         self.read(|c| {

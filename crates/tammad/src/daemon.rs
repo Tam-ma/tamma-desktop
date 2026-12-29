@@ -1668,6 +1668,7 @@ async fn open_workflows(
     if cfg.ports.workspace.is_none() {
         cfg.ports.workspace = workspace;
     }
+    let hub_for_gate = hub.clone();
     if cfg.ports.hub.is_none() {
         cfg.ports.hub = hub;
     }
@@ -1678,6 +1679,33 @@ async fn open_workflows(
     match tokio::task::spawn_blocking(move || tamma_workflows::Workflows::open(cfg, sink)).await {
         Ok(Ok(wf)) => {
             let wf = Arc::new(wf);
+            if let Some(hub) = hub_for_gate {
+                #[derive(Debug)]
+                struct WorkflowsPreStartGate(std::sync::Weak<tamma_workflows::Workflows>);
+                impl tamma_providers::pre_start::PreStartGate for WorkflowsPreStartGate {
+                    fn check(
+                        &self,
+                        req: &tamma_providers::pre_start::PreStartRequest<'_>,
+                    ) -> tamma_providers::pre_start::PreStartVerdict {
+                        if !req.is_subscription && req.spend_over_limit {
+                            return tamma_providers::pre_start::PreStartVerdict::deny(
+                                "spend_over_limit",
+                                "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
+                            );
+                        }
+                        if let Some(wf) = self.0.upgrade() {
+                            if wf.is_workflow_cancelled(req.workflow_id) {
+                                return tamma_providers::pre_start::PreStartVerdict::deny(
+                                    "workflow_cancelled",
+                                    "Workflow is cancelled; refusing to start a new AI attempt.",
+                                );
+                            }
+                        }
+                        tamma_providers::pre_start::PreStartVerdict::Allow
+                    }
+                }
+                hub.set_pre_start_gate(Arc::new(WorkflowsPreStartGate(Arc::downgrade(&wf))));
+            }
             // Background drives for non-waiting starts, responses and scheduled dispatches.
             let handle = tokio::runtime::Handle::current();
             let weak = Arc::downgrade(&wf);

@@ -72,6 +72,7 @@ pub mod outside_effects;
 pub mod own_scope;
 mod persist;
 pub mod plan_sources;
+pub mod pre_start;
 pub mod pricing;
 pub mod probers;
 pub mod profiles;

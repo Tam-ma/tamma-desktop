@@ -4814,6 +4814,9 @@ pub struct ProviderHub {
     background_refreshes: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Mirrors `HubState::local_test_server_off`, read at dispatch without the hub lock.
     local_test_server_off: std::sync::atomic::AtomicBool,
+    /// Central pre-start gate evaluated before every AI attempt (first start, retry, failover,
+    /// resume, Orchestrator, chat, queue, and workflow turns).
+    pre_start_gate: Mutex<Arc<dyn crate::pre_start::PreStartGate>>,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -4977,6 +4980,7 @@ impl ProviderHub {
             closed: std::sync::atomic::AtomicBool::new(false),
             background_refreshes: Mutex::new(Vec::new()),
             local_test_server_off,
+            pre_start_gate: Mutex::new(Arc::new(crate::pre_start::DefaultPreStartGate)),
         };
         {
             let mut inner = hub.lock();
@@ -5161,6 +5165,22 @@ impl ProviderHub {
 
     fn now(&self) -> i64 {
         self.clock.now_ms()
+    }
+
+    /// Installs the host's live pre-start gate evaluated inside `run_turn_inner` before every
+    /// AI attempt.
+    pub fn set_pre_start_gate(&self, gate: Arc<dyn crate::pre_start::PreStartGate>) {
+        *self
+            .pre_start_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = gate;
+    }
+
+    fn pre_start_gate(&self) -> Arc<dyn crate::pre_start::PreStartGate> {
+        self.pre_start_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Whether `project_id` has passed its monthly spend limit (B11): a paid action then
@@ -10069,6 +10089,49 @@ impl ProviderHub {
                         }
                     }
                 }
+            }
+
+            let pre_start_verdict = {
+                let spend_over_limit = self.project_spend_over_limit(spec.project_id.as_deref());
+                let is_subscription =
+                    dispatch.ctx.instance.billing == crate::registry::Billing::Subscription;
+                let write_turn = spec.approval_policy.worktree_edits
+                    || spec.role.as_deref().is_some_and(|r| {
+                        matches!(
+                            crate::roles::recorded_role(Some(r)).as_str(),
+                            "developer"
+                                | "coding"
+                                | "coder"
+                                | "implementer"
+                                | "debugging"
+                                | "debugger"
+                                | "fixer"
+                        )
+                    });
+                let gate = self.pre_start_gate();
+                gate.check(&crate::pre_start::PreStartRequest {
+                    workflow_id: &spec.workflow_id,
+                    project_id: spec.project_id.as_deref(),
+                    role: spec.role.as_deref(),
+                    stage_id: spec.stage_id.as_deref(),
+                    instance_id: dispatch.ctx.instance.instance_id.as_str(),
+                    driver: dispatch.ctx.instance.driver.wire(),
+                    is_subscription,
+                    attempt_index: attempts.len(),
+                    write_turn,
+                    spend_over_limit,
+                })
+            };
+            if let crate::pre_start::PreStartVerdict::Deny { code, message } = pre_start_verdict {
+                let mut inner = self.lock();
+                let _ = inner.attempts.finish(&dispatch.fence);
+                inner.state.cost.release(&dispatch.fence.attempt_id);
+                let _ = self.save(&inner);
+                return Err(
+                    HubError::conflict("TURN.NOT_ALLOWED", message.clone()).with_data(
+                        crate::pre_start::PreStartVerdict::denial_payload(code, &message),
+                    ),
+                );
             }
 
             let (tamma_configured, handshake) =
