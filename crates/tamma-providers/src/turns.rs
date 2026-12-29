@@ -3978,9 +3978,13 @@ impl ActiveTurnRegistry {
             if turn.lock().status != LiveTurnStatus::Running {
                 continue;
             }
-            turn.live_dial
-                .store(new_dial, std::sync::atomic::Ordering::SeqCst);
-            if turn.work_level.is_some_and(|min| new_dial < min) && !turn.control.is_cancelled() {
+            let prev = turn
+                .live_dial
+                .swap(new_dial, std::sync::atomic::Ordering::SeqCst);
+            if new_dial < prev
+                && turn.work_level.is_some_and(|min| new_dial < min)
+                && !turn.control.is_cancelled()
+            {
                 *turn
                     .revocation_reason
                     .lock()

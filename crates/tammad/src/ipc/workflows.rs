@@ -751,6 +751,7 @@ pub(crate) async fn dispatch(
             && !is_agent);
     let threads = state.threads.clone();
     let turns = state.turns.clone();
+    let providers = state.providers.clone();
     match tokio::task::spawn_blocking(move || {
         if method == "workflow.status" {
             return workflow_status_call(&wf, &turns, threads.as_deref(), is_agent, raw);
@@ -842,10 +843,15 @@ pub(crate) async fn dispatch(
             }
         }
         let project_for_refresh = raw["project_id"].as_str().map(str::to_owned);
+        let prev_dial = (method == "governance.dial.set").then(|| wf.effective_dial());
         let res = call(&wf, &principal, &method, raw).map_err(rpc_error)?;
         match method.as_str() {
             "governance.dial.set" => {
-                turns.apply_dial_change(wf.effective_dial());
+                let new_dial = wf.effective_dial();
+                turns.apply_dial_change(new_dial);
+                if let (Some(hub), Some(prev)) = (providers.as_ref(), prev_dial) {
+                    hub.cancel_turns_below_dial(prev, new_dial);
+                }
             }
             "governance.hosts.revoke" | "governance.hosts.clear" => {
                 let net = wf.net_hosts_for(project_for_refresh.as_deref().unwrap_or(""));

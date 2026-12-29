@@ -199,6 +199,8 @@ fn lowering_dial_stops_write_turn_below_work_level_but_keeps_chat_turn_alive() {
 
     // Lowering the dial from 80 to 20 stops the coder turn (work_level 40) but keeps the
     // orchestrator chat turn alive (enforcing dial 20 on its next tool call).
+    // Raising a dial (e.g. 20 -> 30) never cancels running work.
+    assert_eq!(turns.apply_dial_change(85), 0);
     let stopped = turns.apply_dial_change(20);
     assert_eq!(stopped, 1, "only the write/coder turn should stop");
 

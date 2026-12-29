@@ -550,9 +550,9 @@ fn call(
         "provider.account.signout" => {
             let id = params::<InstanceParams>(raw)?.instance_id;
             let res = hub.sign_out(&id);
-            if res.is_ok() {
-                turns.cancel_account(&id);
-            }
+            // `hub.sign_out` already cancels live hub controls before profile purge; also mark
+            // any registry turns as account-revoked even if cleanup failed after persisting sign-out.
+            turns.cancel_account(&id);
             res
         }
         // Settings only (Tamma Desktop session gate): credential variables in the keychain.
