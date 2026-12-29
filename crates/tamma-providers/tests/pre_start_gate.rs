@@ -151,6 +151,8 @@ fn default_gate_blocks_metered_api_over_limit_but_allows_subscription_and_local(
         is_metered_api: true,
         attempt_index: 0,
         write_turn: true,
+        work_level: Some(40),
+        lowered_dial: None,
         spend_over_limit: true,
     };
     assert!(
@@ -173,6 +175,55 @@ fn default_gate_blocks_metered_api_over_limit_but_allows_subscription_and_local(
         PreStartVerdict::Allow,
         "subscription and local accounts have no cash spend limit"
     );
+}
+
+#[test]
+fn lowered_dial_blocks_subsequent_writing_turn_until_raised() {
+    let (_dir, factory, hub) = rig();
+
+    // Lowering the dial from 80 to 20 must also prevent a subsequent writing turn (e.g. a retry)
+    // from starting at the lower level, while still allowing non-writing chat turns.
+    hub.cancel_turns_below_dial(80, 20);
+
+    let write_turn: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-lowered-write",
+        "role": "coder",
+        "input": "edit code",
+    }));
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let err = hub.run_turn_streaming(write_turn, &exec).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert_eq!(
+        err.data.as_ref().and_then(|d| d["reason"].as_str()),
+        Some("level_lowered"),
+        "{err:?}"
+    );
+    assert_eq!(factory.account("primary").counters().turns, 0);
+
+    // Non-writing turns (chat / orchestrator) are unaffected by lowering below write work_level.
+    hub.set_chain(spec(json!({"chain": {
+        "id": "chat",
+        "scope": {"role": "orchestrator"},
+        "entries": [{"instance_id": "primary", "model": "m"}],
+    }})))
+    .unwrap();
+    let chat_turn: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-lowered-chat",
+        "role": "orchestrator",
+        "input": "hello",
+    }));
+    hub.run_turn_streaming(chat_turn, &exec).unwrap();
+    assert_eq!(factory.account("primary").counters().turns, 1);
+
+    // Raising the dial back to 60 allows writing turns again.
+    hub.cancel_turns_below_dial(20, 60);
+    let write_turn_after: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-raised-write",
+        "role": "coder",
+        "input": "edit code again",
+    }));
+    hub.run_turn_streaming(write_turn_after, &exec).unwrap();
+    assert_eq!(factory.account("primary").counters().turns, 2);
 }
 
 /// Ratchet test: no production code outside `crates/tamma-providers/src/hub.rs` may call

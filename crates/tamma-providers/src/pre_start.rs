@@ -23,6 +23,8 @@ pub struct PreStartRequest<'a> {
     pub is_metered_api: bool,
     pub attempt_index: usize,
     pub write_turn: bool,
+    pub work_level: Option<u8>,
+    pub lowered_dial: Option<u8>,
     pub spend_over_limit: bool,
 }
 
@@ -70,6 +72,16 @@ impl PreStartGate for DefaultPreStartGate {
             return PreStartVerdict::deny(
                 "spend_over_limit",
                 "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
+            );
+        }
+        if req
+            .lowered_dial
+            .zip(req.work_level)
+            .is_some_and(|(dial, min)| dial < min)
+        {
+            return PreStartVerdict::deny(
+                "level_lowered",
+                "Autonomy level was lowered below this writing turn's required level; refusing to start until the level is raised.",
             );
         }
         PreStartVerdict::Allow

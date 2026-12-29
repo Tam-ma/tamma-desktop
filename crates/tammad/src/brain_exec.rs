@@ -1635,6 +1635,10 @@ Return a JSON object with:
                         r @ ("provider_turn.invalid_turn_budget"
                         | "provider_turn.invalid_tool_allowlist"),
                     ) => CallOutcome::blocked(r),
+                    Some("spend_over_limit" | "level_lowered") => {
+                        CallOutcome::blocked("governance.denied")
+                    }
+                    Some("workflow_cancelled") => CallOutcome::blocked("cancelled"),
                     // No chain matches this role: nothing can serve the turn locally.
                     _ if e.code == tamma_core::ErrorCode::NotFound => {
                         CallOutcome::blocked("provider_turn.no_route")
