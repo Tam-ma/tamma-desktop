@@ -2983,7 +2983,7 @@ impl ActiveTurnRegistry {
     /// claims). Agent-channel requests are bound to this identity.
     pub fn running_identity(&self, turn_id: &str) -> Option<TurnIdentity> {
         let turn = self.lock().get(turn_id).cloned()?;
-        if turn.lock().status != LiveTurnStatus::Running {
+        if turn.lock().status != LiveTurnStatus::Running || turn.control.is_cancelled() {
             return None;
         }
         Some(turn_identity(&turn))
@@ -3008,7 +3008,7 @@ impl ActiveTurnRegistry {
             return None;
         }
         let turn = self.lock().get(turn_id).cloned()?;
-        if turn.lock().status != LiveTurnStatus::Running {
+        if turn.lock().status != LiveTurnStatus::Running || turn.control.is_cancelled() {
             return None;
         }
         let expected = turn.turn_token.as_deref()?;
@@ -3062,6 +3062,9 @@ impl ActiveTurnRegistry {
         let _held =
             tool_info.map(|info| crate::approvals::hold_proxied_tool_info(&req.request_id, info));
         let turn = self.authenticated_turn(turn_id, turn_token)?;
+        if turn.control.is_cancelled() {
+            return Some(ApprovalDecision::deny("the turn is being cancelled"));
+        }
         let Some(timeout) = turn.proxied_approvals else {
             return Some(ApprovalDecision::deny(
                 "this turn cannot ask for approval, so it cannot call an added MCP server",
@@ -3091,7 +3094,7 @@ impl ActiveTurnRegistry {
             return None;
         }
         let turn = self.lock().get(turn_id).cloned()?;
-        if turn.lock().status != LiveTurnStatus::Running {
+        if turn.lock().status != LiveTurnStatus::Running || turn.control.is_cancelled() {
             return None;
         }
         let expected = turn.agent_token_hash.as_deref()?;
@@ -3861,6 +3864,30 @@ impl ActiveTurnRegistry {
         {
             turn.control.cancel();
         }
+    }
+
+    /// Cancels every live turn belonging to `thread_id` (as a sub-thread) or to `project_id`'s
+    /// orchestrator chat route (`orc-{project_id}` and `orc-{project_id}:*` busy-message keys).
+    pub fn cancel_thread_turns(&self, project_id: &str, thread_id: &str) -> usize {
+        let orc_key = format!("orc-{project_id}");
+        let orc_prefix = format!("{orc_key}:");
+        let mut count = 0;
+        for turn in self.lock().values() {
+            let matches_sub = turn.sub_thread_id.as_deref() == Some(thread_id);
+            let matches_orc = !project_id.is_empty()
+                && turn.project_id.as_deref() == Some(project_id)
+                && turn.sub_thread_id.is_none()
+                && (turn.workflow_id == orc_key || turn.workflow_id.starts_with(&orc_prefix));
+            if (matches_sub || matches_orc)
+                && turn.lock().status == LiveTurnStatus::Running
+                && !turn.control.is_cancelled()
+            {
+                turn.control.cancel();
+                turn.push(json!({"type": "cancel_requested"}));
+                count += 1;
+            }
+        }
+        count
     }
 
     /// `provider.turn.cancel`.

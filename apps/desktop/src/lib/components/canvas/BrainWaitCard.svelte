@@ -16,10 +16,12 @@
     wait,
     now,
     onRespond,
+    onStop,
   }: {
     wait: BrainWait;
     now: number;
     onRespond: (choice: string, answer: string) => Promise<boolean>;
+    onStop?: () => Promise<boolean>;
   } = $props();
 
   const uid = $props.id();
@@ -46,6 +48,17 @@
       const ok = await onRespond(choice, note.slice(0, MAX_ANSWER_CHARS));
       if (ok) note = "";
       else error = i18n.t("approval.failed");
+    } finally {
+      sending = null;
+    }
+  }
+  async function stopRun(): Promise<void> {
+    if (!onStop || sending !== null) return;
+    sending = "__stop__";
+    error = null;
+    try {
+      const ok = await onStop();
+      if (!ok) error = i18n.t("run.flowOff.cancelFailed");
     } finally {
       sending = null;
     }
@@ -89,6 +102,17 @@
         {sending === option.id ? i18n.t("approval.sending") : option.label || option.id}
       </button>
     {/each}
+    {#if onStop}
+      <button
+        type="button"
+        class="btn btn-sm"
+        disabled={sending !== null || expired}
+        onclick={() => void stopRun()}
+        data-testid="brain-wait-stop"
+      >
+        {i18n.t("run.flowOff.cancel")}
+      </button>
+    {/if}
     <span class="ml-auto text-2xs text-faint" data-testid="brain-wait-expiry">
       {remaining === null ? i18n.t("tammaAi.wait.noDeadline") : i18n.t("tammaAi.wait.expires", { time: formatCountdown(Math.max(0, remaining)) })}
     </span>

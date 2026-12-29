@@ -63,6 +63,7 @@ pub mod lease;
 pub mod limits;
 pub mod local_service;
 pub mod mcp_client;
+pub mod process_tree;
 pub mod mcp_config;
 pub mod mcp_visibility;
 pub mod model_kinds;

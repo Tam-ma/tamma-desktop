@@ -4304,6 +4304,38 @@ impl Workflows {
         Ok(result)
     }
 
+    /// Returns a throttled cancellation predicate for long-running checks (`test`/`lint`/`build`/
+    /// mutation sweeps) belonging to `workflow_id`. Checks the workflow row at most every 100ms
+    /// (plus immediate daemon shutdown) so checks cancel mid-flight without hammering SQLite.
+    pub(crate) fn workflow_cancel_poll(&self, workflow_id: &str) -> impl Fn() -> bool + '_ {
+        let wf_id = workflow_id.to_owned();
+        let last_check = std::sync::Mutex::new(None::<(std::time::Instant, bool)>);
+        move || {
+            if self.unless_shutting_down().is_err() {
+                return true;
+            }
+            let mut guard = last_check.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((at, cached)) = *guard {
+                if cached || at.elapsed() < std::time::Duration::from_millis(100) {
+                    return cached;
+                }
+            }
+            let cancelled = self
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT status = 'cancelled' FROM workflows WHERE workflow_id = ?1",
+                        [&wf_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false))
+                })
+                .unwrap_or(false);
+            *guard = Some((std::time::Instant::now(), cancelled));
+            cancelled
+        }
+    }
+
     /// Workflows to re-drive after a restart.
     pub(crate) fn running_workflows(&self) -> Result<Vec<String>> {
         self.read(|c| {

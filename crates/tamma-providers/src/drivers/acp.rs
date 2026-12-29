@@ -1851,7 +1851,7 @@ impl AcpDriver {
                     &id,
                     &method,
                     &params,
-                    cancelled_at.is_some(),
+                    cancelled_at.is_some() || exec.cancel.is_cancelled(),
                     exec,
                     req.allowed_tools.as_deref(),
                 ),
@@ -2028,6 +2028,9 @@ impl AcpDriver {
                 Frame::Response { .. } => {}
             }
         };
+        if cancelled_at.is_some() || exec.cancel.is_cancelled() {
+            conn.kill();
+        }
         let outcome = result
             .map(|()| {
                 let mut outcome = build_acp_outcome(&st);

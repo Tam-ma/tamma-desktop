@@ -3727,6 +3727,10 @@ impl Workflows {
                 None => WorkAfter::Nothing,
             })
         })?;
+        // Cancel any live turn and recorded processes directly owned by this requirements run
+        // (essential for standalone requirements runs where `work_workflow_id` is None).
+        self.cfg.ports.agent.cancel(run_id);
+        self.stop_left_processes(run_id);
         // A heavy step of this run waiting at the load gate leaves the queue now.
         self.wake_load_gate();
         if let Some(remote) = remote {

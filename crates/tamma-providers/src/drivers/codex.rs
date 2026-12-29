@@ -25,7 +25,7 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -376,14 +376,13 @@ pub trait RpcLauncher: Send + Sync + Debug {
 pub struct ProcessLauncher;
 
 struct ChildProcess(
-    Child,
+    crate::process_tree::ManagedChild,
     #[allow(dead_code)] tamma_core::agent_pids::AgentPidGuard,
 );
 
 impl RpcProcess for ChildProcess {
     fn kill(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _survivors = self.0.kill_tree();
     }
 
     fn pid(&self) -> Option<u32> {
@@ -391,14 +390,7 @@ impl RpcProcess for ChildProcess {
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.0.try_wait() {
-                Ok(Some(_)) | Err(_) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
+        self.0.wait_for(timeout)
     }
 }
 
@@ -481,6 +473,7 @@ impl RpcLauncher for ProcessLauncher {
         let mut cmd = Cmd::new(resolved);
         // The agent CLI for a turn.
         cmd.act_as("model.turn");
+        crate::process_tree::configure_command(&mut cmd);
         #[cfg(windows)]
         cmd.creation_flags(crate::detect::WINDOWS_CREATE_NO_WINDOW);
         cmd.args(args)
@@ -492,13 +485,15 @@ impl RpcLauncher for ProcessLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&launch.agent_pids)?;
-        let mut child = cmd.spawn_retrying().map_err(not_started)?;
+        let mut child =
+            crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
         let pid_guard = launch.agent_pids.register(child.id());
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            let _ = child.kill();
-            let _ = child.wait();
+        let (Some(stdin), Some(stdout), Some(stderr)) = (
+            child.take_stdin(),
+            child.take_stdout(),
+            child.take_stderr(),
+        ) else {
+            let _ = child.kill_tree();
             return Err(ProviderError::new(
                 ErrorKind::Unavailable,
                 "the harness has no stdio pipes",
@@ -2577,6 +2572,9 @@ impl CodexDriver {
                 Frame::Response { .. } => {}
             }
         };
+        if interrupted_at.is_some() || exec.cancel.is_cancelled() {
+            conn.kill();
+        }
         let result = done
             .map(|()| st.build_outcome(model))
             .map_err(|e| attach_codex_partial(e, &st));
@@ -2625,7 +2623,7 @@ impl CodexDriver {
                 crate::tool_actions::log_if_unknown("codex", &req);
                 exec.sink
                     .on_event(TurnEvent::ApprovalRequested(req.clone()));
-                let decision = if interrupted_at.is_some() || st.foreign(params) {
+                let decision = if interrupted_at.is_some() || exec.cancel.is_cancelled() || st.foreign(params) {
                     ApprovalDecision::deny("the turn is being cancelled")
                 } else {
                     crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)

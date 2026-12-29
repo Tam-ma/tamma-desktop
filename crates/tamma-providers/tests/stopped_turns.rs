@@ -152,3 +152,59 @@ fn a_turn_whose_caller_was_cancelled_as_it_registered_stops_before_it_starts() {
     assert_eq!(factory.account("a").counters().turns, 0);
     assert!(factory.account("a").requests().is_empty());
 }
+
+#[test]
+fn cancel_thread_turns_cancels_busy_orc_and_sub_thread_turns() {
+    let (_dir, factory, hub) = rig();
+    for _ in 0..2 {
+        factory
+            .account("a")
+            .next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+                wait_for_steer: true,
+                ..Default::default()
+            });
+    }
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+
+    let busy_spec: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "orc-proj-1:msg-42",
+        "project_id": "proj-1",
+        "role": "coder",
+        "input": "busy chat",
+    }));
+    let sub_spec: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-other",
+        "project_id": "proj-1",
+        "role": "coder",
+        "input": "sub thread",
+    }));
+
+    let t1 = turns.clone();
+    let h1 = hub.clone();
+    let j1 = std::thread::spawn(move || t1.run_owned(&h1, busy_spec, None, None));
+
+    let t2 = turns.clone();
+    let h2 = hub.clone();
+    let j2 = std::thread::spawn(move || t2.run_owned(&h2, sub_spec, Some("thr-99"), None));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let count = turns.list()["turns"]
+            .as_array()
+            .map(|a| a.iter().filter(|t| t["status"] == "running").count())
+            .unwrap_or(0);
+        if count >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "turns did not start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let cancelled_count = turns.cancel_thread_turns("proj-1", "thr-99");
+    assert_eq!(cancelled_count, 2);
+
+    let r1 = j1.join().unwrap().unwrap();
+    let r2 = j2.join().unwrap().unwrap();
+    assert!(cancelled(&r1), "{r1}");
+    assert!(cancelled(&r2), "{r2}");
+}

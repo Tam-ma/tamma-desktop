@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tamma_core::process::Cmd;
@@ -157,7 +157,7 @@ impl Peer {
 }
 
 struct ChildProcess {
-    child: Child,
+    child: crate::process_tree::ManagedChild,
     #[allow(dead_code)]
     pid_guard: tamma_core::agent_pids::AgentPidGuard,
     on_kill: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -168,8 +168,7 @@ impl PeerProcess for ChildProcess {
         if let Some(cb) = &self.on_kill {
             cb();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _survivors = self.child.kill_tree();
     }
 
     fn pid(&self) -> Option<u32> {
@@ -177,14 +176,7 @@ impl PeerProcess for ChildProcess {
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
+        self.child.wait_for(timeout)
     }
 }
 
@@ -275,6 +267,7 @@ fn spawn_peer(
     let mut cmd = Cmd::new(resolved);
     // The agent CLI for a turn.
     cmd.act_as("model.turn");
+    crate::process_tree::configure_command(&mut cmd);
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
@@ -285,13 +278,14 @@ fn spawn_peer(
         .stderr(Stdio::piped());
     cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
     ProviderError::seal_before_launch(&ctx.agent_pids)?;
-    let mut child = cmd.spawn_retrying().map_err(not_started)?;
+    let mut child = crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
     let pid_guard = ctx.agent_pids.register(child.id());
-    let (Some(stdin), Some(stdout), Some(stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let (Some(stdin), Some(stdout), Some(stderr)) = (
+        child.take_stdin(),
+        child.take_stdout(),
+        child.take_stderr(),
+    ) else {
+        let _ = child.kill_tree();
         return Err(ProviderError::new(
             ErrorKind::Unavailable,
             "the Claude peer has no stdio pipes",
@@ -1784,7 +1778,7 @@ fn drive_inner(
                 Inbound::Approval(req) => {
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
-                    let decision = if interrupted {
+                    let decision = if interrupted || exec.cancel.is_cancelled() {
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else {
                         crate::tool_allowlist::decide(exec, allowed_tools, None, &req)
@@ -1944,7 +1938,7 @@ fn drive_inner(
     }
 
     peer.close_stdin();
-    if !peer.process.wait_for(limits.exit_grace) {
+    if interrupted || !peer.process.wait_for(limits.exit_grace) {
         peer.process.kill();
     }
     let stderr = peer.take_stderr();

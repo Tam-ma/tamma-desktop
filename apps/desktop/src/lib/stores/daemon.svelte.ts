@@ -1399,7 +1399,18 @@ export class DaemonStore {
         const live = await this.liveTurns();
         if (stopped) return;
         this.liveChildren = live.map(t => t["sub_thread_id"]).filter((id): id is string => typeof id === "string");
-        this.chatSessions = Object.fromEntries(live.filter(t => typeof t["project_id"] === "string" && t["workflow_id"] === `orc-${t["project_id"]}` && !t["sub_thread_id"]).map(t => [String(t["project_id"]), String(t["turn_id"])]));
+        this.chatSessions = Object.fromEntries(
+          live
+            .filter(
+              (t) =>
+                typeof t["project_id"] === "string" &&
+                (t["workflow_id"] === `orc-${t["project_id"]}` ||
+                  (typeof t["workflow_id"] === "string" &&
+                    t["workflow_id"].startsWith(`orc-${t["project_id"]}:`))) &&
+                !t["sub_thread_id"],
+            )
+            .map((t) => [String(t["project_id"]), String(t["turn_id"])]),
+        );
         // Keep accumulated segments while a chat reply is still in flight across tool steps;
         // drain any final buffered events of a just-finished turn once before a successor starts.
         const drainTurns: { project: string; turn: string; after: number }[] = [];

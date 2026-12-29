@@ -123,7 +123,21 @@
         {#each liveStages as st (st.stageId)}
           <span class="chip !h-5 text-2xs">{st.title} · {formatStatusLabel(st.status)}</span>
         {/each}
+        {#if (liveRun.status === "running" || liveRun.status === "waiting") && !(liveRun.status === "waiting" && liveRun.waitingForFlow)}
+          <button
+            type="button"
+            class="btn btn-sm !h-5 px-2 text-2xs"
+            disabled={cancelling}
+            onclick={cancelRun}
+            data-testid="activity-run-stop"
+          >
+            {i18n.t("run.flowOff.cancel")}
+          </button>
+        {/if}
       </div>
+      {#if cancelError && !(liveRun.status === "waiting" && liveRun.waitingForFlow)}
+        <p class="mt-1 text-xs text-danger" role="alert">{cancelError}</p>
+      {/if}
       {#if liveRun.status === "waiting" && liveRun.waitingForLimits}
         <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="run-waiting-limits">
           {limitsWaitText(liveWait(liveRun.waitingForLimits))}
@@ -219,7 +233,12 @@
     {/if}
     {#each runWaits as wait (wait.runId + "/" + wait.waitId)}
       <div class="thread-measure" data-testid="thread-brain-wait">
-        <BrainWaitCard {wait} {now} onRespond={(choice, answer) => tammaAi.respond(wait, choice, answer)} />
+        <BrainWaitCard
+          {wait}
+          {now}
+          onRespond={(choice, answer) => tammaAi.respond(wait, choice, answer)}
+          onStop={() => tammaAi.cancelRun(wait.runId)}
+        />
       </div>
     {/each}
     <span class="mt-0.5 block text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>

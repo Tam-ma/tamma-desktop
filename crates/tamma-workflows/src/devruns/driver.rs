@@ -4652,7 +4652,11 @@ impl Workflows {
                     if let Some(cmd) = facts.lint_command.clone().filter(|c| !c.is_empty()) {
                         ran_any = true;
                         check_families.push("lint".into());
-                        if !self.authorize_windows_check(work.as_ref(), &cmd, || false) {
+                        let cancelled = work
+                            .as_ref()
+                            .map(|w| self.workflow_cancel_poll(&w.workflow_id));
+                        let is_cancelled = || cancelled.as_ref().is_some_and(|f| f());
+                        if !self.authorize_windows_check(work.as_ref(), &cmd, is_cancelled) {
                             lint_ok = Some(false);
                             report.push_str(
                                 "lint: declined (project check was not approved on this computer)\n",
@@ -4662,10 +4666,11 @@ impl Workflows {
                                 work.as_ref().map(|w| w.workflow_id.as_str()),
                                 crate::machine::HeavyStep::Check("lint"),
                                 || {
-                                    self.cfg.ports.runner.run(
+                                    self.cfg.ports.runner.run_cancellable_with(
                                         &root,
                                         &cmd,
                                         self.cfg.limits.test_timeout,
+                                        &is_cancelled,
                                     )
                                 },
                             )?;
@@ -4685,7 +4690,11 @@ impl Workflows {
                     if let Some(cmd) = confirmed_build_command(work.as_ref(), &facts) {
                         ran_any = true;
                         check_families.push("build".into());
-                        if !self.authorize_windows_check(work.as_ref(), &cmd, || false) {
+                        let cancelled = work
+                            .as_ref()
+                            .map(|w| self.workflow_cancel_poll(&w.workflow_id));
+                        let is_cancelled = || cancelled.as_ref().is_some_and(|f| f());
+                        if !self.authorize_windows_check(work.as_ref(), &cmd, is_cancelled) {
                             build_ok = false;
                             report.push_str(
                                 "build: declined (project check was not approved on this computer)\n",
@@ -4695,10 +4704,11 @@ impl Workflows {
                                 work.as_ref().map(|w| w.workflow_id.as_str()),
                                 crate::machine::HeavyStep::Check("build"),
                                 || {
-                                    self.cfg.ports.runner.run(
+                                    self.cfg.ports.runner.run_cancellable_with(
                                         &root,
                                         &cmd,
                                         self.cfg.limits.test_timeout,
+                                        &is_cancelled,
                                     )
                                 },
                             )?;

@@ -381,4 +381,24 @@ describe("a Tamma AI run paused on a question", () => {
     await vi.advanceTimersByTimeAsync(64);
     expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
   });
+
+  it("cancels a paused Brain run via brain_run_cancel from BrainWaitCard", async () => {
+    const req = vi.spyOn(daemon, "request").mockResolvedValue({ cancelled: true });
+    tammaAi.waits = waitsFor("run-stop-me");
+    const item: MessageItem = {
+      kind: "message",
+      role: "orc",
+      id: "m-stop",
+      text: NOTE,
+      at: 1000,
+      author: "Tamma",
+      streaming: false,
+      brainRunId: "run-stop-me",
+    };
+    render(OrcRow, { item });
+    await fireEvent.click(screen.getByTestId("brain-wait-stop"));
+    expect(req).toHaveBeenCalledWith("daemon_call", {
+      op: { op: "brain_run_cancel", run_id: "run-stop-me" },
+    });
+  });
 });
