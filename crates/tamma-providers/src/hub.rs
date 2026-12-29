@@ -294,6 +294,7 @@ struct HubState {
 
 #[derive(Debug)]
 struct LiveAttemptControl {
+    workflow_id: String,
     instance_fold: String,
     work_level: Option<u8>,
     control: crate::driver::TurnControl,
@@ -309,10 +310,10 @@ struct Inner {
     /// admitted turn (including direct `hub.run_turn_streaming` callers like `brain_exec`)
     /// with zero lock-gap race.
     live_controls: BTreeMap<String, LiveAttemptControl>,
-    /// Set when the autonomy dial is lowered via [`ProviderHub::cancel_turns_below_dial`] so
-    /// subsequent pre-start checks also refuse new writing attempts below their required work
-    /// level until the dial is raised back.
-    dial_lowered_floor: Option<u8>,
+    /// Workflows whose running writing turn was stopped by [`ProviderHub::cancel_turns_below_dial`],
+    /// mapped to the lowered dial value, so retries of that workflow cannot immediately restart
+    /// writing work at the lower level until the dial is raised back.
+    lowered_workflows: BTreeMap<String, u8>,
     /// One gate per account name (case-folded): held by a model refresh for as long as it
     /// works in the account's folder, and by [`ProviderHub::remove`] until the folder is gone.
     /// Kept after a removal, so a name's gate never changes under someone waiting for it.
@@ -4973,7 +4974,7 @@ impl ProviderHub {
                 state,
                 attempts: AttemptCoordinator::default(),
                 live_controls: BTreeMap::new(),
-                dial_lowered_floor: None,
+                lowered_workflows: BTreeMap::new(),
                 catalog_locks: BTreeMap::new(),
                 observed_cli_auth: BTreeMap::new(),
                 seen_signed_in: BTreeMap::new(),
@@ -6187,13 +6188,13 @@ impl ProviderHub {
     pub fn cancel_turns_below_dial(&self, prev_dial: u8, new_dial: u8) -> usize {
         let mut inner = self.lock();
         if new_dial >= prev_dial {
-            inner.dial_lowered_floor = inner
-                .dial_lowered_floor
-                .map(|_| new_dial)
-                .filter(|&d| d < 40);
+            inner.lowered_workflows.retain(|_, floor| {
+                *floor = new_dial;
+                new_dial < 40
+            });
             return 0;
         }
-        inner.dial_lowered_floor = Some(new_dial);
+        let mut stopped_workflows = Vec::new();
         let mut count = 0;
         for entry in inner.live_controls.values() {
             if entry.work_level.is_some_and(|min| new_dial < min) && !entry.control.is_cancelled() {
@@ -6202,8 +6203,12 @@ impl ProviderHub {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = Some("level_lowered");
                 entry.control.cancel();
+                stopped_workflows.push(entry.workflow_id.clone());
                 count += 1;
             }
+        }
+        for wf_id in stopped_workflows {
+            inner.lowered_workflows.insert(wf_id, new_dial);
         }
         count
     }
@@ -10104,6 +10109,7 @@ impl ProviderHub {
                     inner.live_controls.insert(
                         fence.attempt_id.clone(),
                         LiveAttemptControl {
+                            workflow_id: spec.workflow_id.clone(),
                             instance_fold: inst.instance_id.fold_key(),
                             work_level,
                             control: exec_ctx.cancel.clone(),
@@ -10217,7 +10223,11 @@ impl ProviderHub {
                                 | "fixer"
                         )
                     });
-                let lowered_dial = self.lock().dial_lowered_floor;
+                let lowered_dial = self
+                    .lock()
+                    .lowered_workflows
+                    .get(&spec.workflow_id)
+                    .copied();
                 let work_level = write_turn.then_some(40u8);
                 let gate = self.pre_start_gate();
                 gate.check(&crate::pre_start::PreStartRequest {
