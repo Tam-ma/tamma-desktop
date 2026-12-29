@@ -438,7 +438,16 @@ fn call(
         }
         "provider.turn.list" => Ok(turns.list()),
         "provider.account.register" => hub.register(params::<RegisterSpec>(raw)?),
-        "provider.account.update" => hub.update(params::<InstanceUpdateSpec>(raw)?),
+        "provider.account.update" => {
+            let spec: InstanceUpdateSpec = params(raw)?;
+            let disabling = spec.enabled == Some(false);
+            let instance_id = spec.instance_id.clone();
+            let res = hub.update(spec);
+            if res.is_ok() && disabling {
+                turns.cancel_account(&instance_id);
+            }
+            res
+        }
         "provider.account.list" => Ok(hub.list(params::<ListParams>(raw)?.include_removed)),
         "provider.acp.verify" => {
             hub.verify_acp_session(&params::<InstanceParams>(raw)?.instance_id)
@@ -519,6 +528,7 @@ fn call(
             if let Err(e) = hub.check_removable(&p.instance_id, p.expected_generation) {
                 return Err(hub_error(e));
             }
+            turns.cancel_account(&p.instance_id);
             if let Some(dir) = hub.account_dir(&p.instance_id) {
                 for term in state.pty.list() {
                     if term.cwd.starts_with(&dir) {
@@ -537,7 +547,14 @@ fn call(
         "provider.account.env.set" => hub.set_env(params::<EnvSetSpec>(raw)?),
         "provider.account.env.remove" => hub.remove_env(params::<EnvRemoveSpec>(raw)?),
         "provider.signins.detect" => hub.detect_sign_ins(&params::<SignInsParams>(raw)?.inherited),
-        "provider.account.signout" => hub.sign_out(&params::<InstanceParams>(raw)?.instance_id),
+        "provider.account.signout" => {
+            let id = params::<InstanceParams>(raw)?.instance_id;
+            let res = hub.sign_out(&id);
+            // `hub.sign_out` already cancels live hub controls before profile purge; also mark
+            // any registry turns as account-revoked even if cleanup failed after persisting sign-out.
+            turns.cancel_account(&id);
+            res
+        }
         // Settings only (Tamma Desktop session gate): credential variables in the keychain.
         "provider.account.secret_env.list" => {
             hub.secret_env_status(&params::<InstanceParams>(raw)?.instance_id)
