@@ -264,7 +264,14 @@ fn a_cloud_operation_reads_the_answer_to_its_own_approval() {
         .unwrap());
     assert!(handled_after_reject.get());
     assert!(wf
-        .authorize_cloud_action(Some(&row), action, "After opt-in", || false)
+        .authorize_cloud_action(Some(&row), action, "After opt-in", || {
+            let card = common::pending_task(&wf, &row.workflow_id);
+            assert!(
+                card.is_null(),
+                "decide_by_settings_again must lift the run-scoped lock: {card}"
+            );
+            false
+        })
         .unwrap());
     assert!(!wf
         .authorize_cloud_action(Some(&row), action, "Cancelled", || true)
