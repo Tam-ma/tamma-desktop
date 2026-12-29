@@ -66,23 +66,23 @@ todo = "warn"
 unwrap_used = "warn"
 
 [target."cfg(unix)".dependencies]
+libc = "0.2"
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "user"] }
 
 [target."cfg(unix)".dev-dependencies]
 # The approval-cost test reads this thread's CPU clock (`approval_gate_tests`).
 nix = { workspace = true, features = ["time"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
-
 [target."cfg(windows)".dependencies]
 junction = "2.1.0"
-# Reads whether this process's token is elevated (`win_elevation`), and a volume's free space
-# (`volume_space`).
+# Reads whether this process's token is elevated (`win_elevation`), a volume's free space
+# (`volume_space`), and assigns spawned CLI harnesses to a Job Object (`process_tree`).
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
 
@@ -95,6 +95,11 @@ harness = false
 [[test]]
 name = "agent_shell_commands"
 path = "tests/agent_shell_commands.rs"
+harness = false
+
+[[test]]
+name = "process_tree_stop"
+path = "tests/process_tree_stop.rs"
 harness = false
 
 [[test]]

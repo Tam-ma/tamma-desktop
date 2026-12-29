@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tamma_core::process::Cmd;
@@ -56,6 +56,10 @@ const POLL: Duration = Duration::from_millis(20);
 /// Process control for a running peer.
 pub trait PeerControl: Send {
     fn kill(&mut self);
+    /// Cleans up surviving descendants after a graceful exit on an interrupted turn.
+    fn cleanup_descendants(&mut self) {}
+    /// Snapshots live descendants before a graceful protocol interrupt.
+    fn snapshot_descendants(&mut self) {}
     /// Waits up to `timeout` for exit; `true` once the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
     /// OS process ID of the peer when backed by a child process.
@@ -127,14 +131,21 @@ pub trait PeerConnector: Send + Sync + Debug {
 pub struct ProcessConnector;
 
 struct ChildControl(
-    Child,
+    crate::process_tree::ManagedChild,
     #[allow(dead_code)] tamma_core::agent_pids::AgentPidGuard,
 );
 
 impl PeerControl for ChildControl {
     fn kill(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _survivors = self.0.kill_tree();
+    }
+
+    fn cleanup_descendants(&mut self) {
+        let _survivors = self.0.cleanup_descendants();
+    }
+
+    fn snapshot_descendants(&mut self) {
+        self.0.snapshot_descendants();
     }
 
     fn pid(&self) -> Option<u32> {
@@ -142,14 +153,7 @@ impl PeerControl for ChildControl {
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.0.try_wait() {
-                Ok(Some(_)) | Err(_) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
+        self.0.wait_for(timeout)
     }
 }
 
@@ -237,6 +241,7 @@ impl PeerConnector for ProcessConnector {
         let mut cmd = Cmd::new(resolved);
         // The agent CLI for a turn.
         cmd.act_as("model.turn");
+        crate::process_tree::configure_command(&mut cmd, false);
         cmd.args(args)
             .env_clear()
             .envs(ctx.env.vars())
@@ -247,13 +252,14 @@ impl PeerConnector for ProcessConnector {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&ctx.agent_pids)?;
-        let mut child = cmd.spawn_retrying().map_err(not_started)?;
+        let mut child =
+            crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?)
+                .map_err(not_started)?;
         let pid_guard = ctx.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+            (child.take_stdin(), child.take_stdout(), child.take_stderr())
         else {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill_tree();
             return Err(ProviderError::new(
                 ErrorKind::Unavailable,
                 "the harness has no stdio pipes",
@@ -1788,6 +1794,7 @@ fn drive(
     loop {
         let now = Instant::now();
         if exec.cancel.is_cancelled() && interrupted_at.is_none() {
+            peer.control.snapshot_descendants();
             interrupted_at = Some(now);
             match codec.interrupt_frame() {
                 Some(f) if peer.send(&f) => {}
@@ -1867,7 +1874,7 @@ fn drive(
                 Inbound::Approval(req) => {
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
-                    let decision = if interrupted_at.is_some() {
+                    let decision = if interrupted_at.is_some() || exec.cancel.is_cancelled() {
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else if !peer.stdin.is_some() {
                         ApprovalDecision::deny(
@@ -1899,6 +1906,8 @@ fn drive(
     peer.stdin = None;
     if !peer.control.wait_for(limits.exit_grace) {
         peer.control.kill();
+    } else if interrupted_at.is_some() || exec.cancel.is_cancelled() {
+        peer.control.cleanup_descendants();
     }
     let stderr = peer.take_stderr();
     if interrupted_at.is_some() {

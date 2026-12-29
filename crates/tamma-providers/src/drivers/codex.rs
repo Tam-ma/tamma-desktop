@@ -25,7 +25,7 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -69,8 +69,20 @@ pub(crate) const INVALID_PARAMS: i64 = -32602;
 
 /// Process control for a JSON-RPC peer.
 pub trait RpcProcess: Send {
-    /// Terminates the peer (idempotent).
+    /// Terminates the peer and its process tree (idempotent).
     fn kill(&mut self);
+    /// Terminates only the direct peer process (for normal/idle teardown without killing
+    /// background servers).
+    fn kill_direct_only(&mut self) {
+        self.kill();
+    }
+    /// Snapshots live descendants before a graceful protocol interrupt.
+    fn snapshot_descendants(&mut self) {}
+    /// Terminates surviving descendants of a still-running persistent peer after a graceful
+    /// protocol interrupt; returns `true` if the peer itself had to be terminated.
+    fn cleanup_live_descendants(&mut self) -> bool {
+        false
+    }
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
     /// The operating system's process id, when the peer is a real process.
@@ -376,14 +388,25 @@ pub trait RpcLauncher: Send + Sync + Debug {
 pub struct ProcessLauncher;
 
 struct ChildProcess(
-    Child,
+    crate::process_tree::ManagedChild,
     #[allow(dead_code)] tamma_core::agent_pids::AgentPidGuard,
 );
 
 impl RpcProcess for ChildProcess {
     fn kill(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _survivors = self.0.kill_tree();
+    }
+
+    fn kill_direct_only(&mut self) {
+        self.0.kill_direct_only();
+    }
+
+    fn snapshot_descendants(&mut self) {
+        self.0.snapshot_descendants();
+    }
+
+    fn cleanup_live_descendants(&mut self) -> bool {
+        self.0.cleanup_live_descendants()
     }
 
     fn pid(&self) -> Option<u32> {
@@ -391,14 +414,7 @@ impl RpcProcess for ChildProcess {
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.0.try_wait() {
-                Ok(Some(_)) | Err(_) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
+        self.0.wait_for(timeout)
     }
 }
 
@@ -481,8 +497,7 @@ impl RpcLauncher for ProcessLauncher {
         let mut cmd = Cmd::new(resolved);
         // The agent CLI for a turn.
         cmd.act_as("model.turn");
-        #[cfg(windows)]
-        cmd.creation_flags(crate::detect::WINDOWS_CREATE_NO_WINDOW);
+        crate::process_tree::configure_command(&mut cmd, true);
         cmd.args(args)
             .env_clear()
             .envs(&launch.env)
@@ -492,13 +507,14 @@ impl RpcLauncher for ProcessLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&launch.agent_pids)?;
-        let mut child = cmd.spawn_retrying().map_err(not_started)?;
+        let mut child =
+            crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?)
+                .map_err(not_started)?;
         let pid_guard = launch.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+            (child.take_stdin(), child.take_stdout(), child.take_stderr())
         else {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill_tree();
             return Err(ProviderError::new(
                 ErrorKind::Unavailable,
                 "the harness has no stdio pipes",
@@ -649,7 +665,10 @@ impl Debug for RpcConn {
 impl Drop for RpcConn {
     fn drop(&mut self) {
         self.chan.writer = None;
-        self.chan.process.kill();
+        if !self.dead {
+            self.chan.process.kill_direct_only();
+            self.dead = true;
+        }
     }
 }
 
@@ -799,6 +818,19 @@ impl RpcConn {
     /// The peer's process id, when it is a real process.
     pub fn pid(&self) -> Option<u32> {
         self.chan.process.pid()
+    }
+
+    pub fn snapshot_descendants(&mut self) {
+        self.chan.process.snapshot_descendants();
+    }
+
+    /// Terminates surviving descendants after a graceful protocol interrupt without killing a
+    /// reusable persistent server unless it had to be retired.
+    pub fn cleanup_live_descendants(&mut self) {
+        if self.chan.process.cleanup_live_descendants() {
+            self.dead = true;
+            self.chan.writer = None;
+        }
     }
 
     pub fn kill(&mut self) {
@@ -2479,6 +2511,7 @@ impl CodexDriver {
         let done = loop {
             let now = Instant::now();
             if exec.cancel.is_cancelled() && interrupted_at.is_none() {
+                conn.snapshot_descendants();
                 conn.request(
                     "turn/interrupt",
                     json!({"threadId": st.thread_id, "turnId": st.turn_id}),
@@ -2577,6 +2610,9 @@ impl CodexDriver {
                 Frame::Response { .. } => {}
             }
         };
+        if interrupted_at.is_some() || exec.cancel.is_cancelled() {
+            conn.cleanup_live_descendants();
+        }
         let result = done
             .map(|()| st.build_outcome(model))
             .map_err(|e| attach_codex_partial(e, &st));
@@ -2625,11 +2661,13 @@ impl CodexDriver {
                 crate::tool_actions::log_if_unknown("codex", &req);
                 exec.sink
                     .on_event(TurnEvent::ApprovalRequested(req.clone()));
-                let decision = if interrupted_at.is_some() || st.foreign(params) {
-                    ApprovalDecision::deny("the turn is being cancelled")
-                } else {
-                    crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
-                };
+                let decision =
+                    if interrupted_at.is_some() || exec.cancel.is_cancelled() || st.foreign(params)
+                    {
+                        ApprovalDecision::deny("the turn is being cancelled")
+                    } else {
+                        crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
+                    };
                 conn.respond(id, codex_approval_response(method, params, &decision));
             }
             "item/tool/requestUserInput" => {

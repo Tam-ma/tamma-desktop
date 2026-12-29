@@ -3645,7 +3645,8 @@ impl HubChat {
                 {
                     spec.workflow_id = busy_message_key(req);
                     spec.model = self.pin_for(req, &spec.workflow_id);
-                    self.turns.run_owned(&self.hub, spec, None, None)
+                    self.turns
+                        .run_owned_unless(&self.hub, spec, None, None, &is_cancelled)
                 }
                 other => other,
             }

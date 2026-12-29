@@ -1788,6 +1788,7 @@ impl AcpDriver {
         let result = loop {
             let now = Instant::now();
             if exec.cancel.is_cancelled() && cancelled_at.is_none() {
+                conn.snapshot_descendants();
                 conn.notify("session/cancel", json!({"sessionId": st.session_id}));
                 cancelled_at = Some(now);
             }
@@ -1851,7 +1852,7 @@ impl AcpDriver {
                     &id,
                     &method,
                     &params,
-                    cancelled_at.is_some(),
+                    cancelled_at.is_some() || exec.cancel.is_cancelled(),
                     exec,
                     req.allowed_tools.as_deref(),
                 ),
@@ -2028,6 +2029,9 @@ impl AcpDriver {
                 Frame::Response { .. } => {}
             }
         };
+        if cancelled_at.is_some() || exec.cancel.is_cancelled() {
+            conn.cleanup_live_descendants();
+        }
         let outcome = result
             .map(|()| {
                 let mut outcome = build_acp_outcome(&st);

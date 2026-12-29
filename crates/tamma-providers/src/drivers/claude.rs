@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tamma_core::process::Cmd;
@@ -83,6 +83,10 @@ impl ClaudeTransport {
 /// Process control for a peer.
 pub(crate) trait PeerProcess: Send {
     fn kill(&mut self);
+    /// Cleans up surviving descendants after a graceful exit on an interrupted turn.
+    fn cleanup_descendants(&mut self) {}
+    /// Snapshots live descendants before a graceful protocol interrupt.
+    fn snapshot_descendants(&mut self) {}
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
     /// OS process ID of the peer when backed by a child process.
@@ -157,7 +161,7 @@ impl Peer {
 }
 
 struct ChildProcess {
-    child: Child,
+    child: crate::process_tree::ManagedChild,
     #[allow(dead_code)]
     pid_guard: tamma_core::agent_pids::AgentPidGuard,
     on_kill: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -168,8 +172,15 @@ impl PeerProcess for ChildProcess {
         if let Some(cb) = &self.on_kill {
             cb();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _survivors = self.child.kill_tree();
+    }
+
+    fn cleanup_descendants(&mut self) {
+        let _survivors = self.child.cleanup_descendants();
+    }
+
+    fn snapshot_descendants(&mut self) {
+        self.child.snapshot_descendants();
     }
 
     fn pid(&self) -> Option<u32> {
@@ -177,14 +188,7 @@ impl PeerProcess for ChildProcess {
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
+        self.child.wait_for(timeout)
     }
 }
 
@@ -275,6 +279,7 @@ fn spawn_peer(
     let mut cmd = Cmd::new(resolved);
     // The agent CLI for a turn.
     cmd.act_as("model.turn");
+    crate::process_tree::configure_command(&mut cmd, false);
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
@@ -285,13 +290,14 @@ fn spawn_peer(
         .stderr(Stdio::piped());
     cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
     ProviderError::seal_before_launch(&ctx.agent_pids)?;
-    let mut child = cmd.spawn_retrying().map_err(not_started)?;
+    let mut child =
+        crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?)
+            .map_err(not_started)?;
     let pid_guard = ctx.agent_pids.register(child.id());
     let (Some(stdin), Some(stdout), Some(stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        (child.take_stdin(), child.take_stdout(), child.take_stderr())
     else {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.kill_tree();
         return Err(ProviderError::new(
             ErrorKind::Unavailable,
             "the Claude peer has no stdio pipes",
@@ -1717,6 +1723,7 @@ fn drive_inner(
             }
         }
         if exec.cancel.is_cancelled() && !interrupted {
+            peer.process.snapshot_descendants();
             interrupt_seq += 1;
             peer.send(&wire.interrupt_frame(interrupt_seq));
             interrupted = true;
@@ -1784,7 +1791,7 @@ fn drive_inner(
                 Inbound::Approval(req) => {
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
-                    let decision = if interrupted {
+                    let decision = if interrupted || exec.cancel.is_cancelled() {
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else {
                         crate::tool_allowlist::decide(exec, allowed_tools, None, &req)
@@ -1946,6 +1953,8 @@ fn drive_inner(
     peer.close_stdin();
     if !peer.process.wait_for(limits.exit_grace) {
         peer.process.kill();
+    } else if interrupted {
+        peer.process.cleanup_descendants();
     }
     let stderr = peer.take_stderr();
     if held.is_some() && outcome.is_none() && stderr.trim().is_empty() {

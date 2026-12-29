@@ -1344,9 +1344,15 @@ impl Threads {
         mode_reported: &str,
         receipt: Option<(&str, &str, &Value)>,
     ) -> Result<Value> {
-        let out = self.delivery_tx(receipt,|tx| {
+        let mut cancel_target: Option<(String, String, bool)> = None;
+        let out = self.delivery_tx(receipt, |tx| {
             let mut row = load_thread(tx, thread_id)?;
             guard_live(&row)?;
+            cancel_target = Some((
+                row.project_id.clone(),
+                row.thread_id.clone(),
+                row.parent_thread_id.is_none(),
+            ));
             row.generation += 1;
             tx.execute(
                 "UPDATE threads SET generation = ?2, updated_at = ?3 WHERE thread_id = ?1",
@@ -1404,6 +1410,13 @@ impl Threads {
                 "message_id": message_id,
             }))
         })?;
+        // Only cancel live turns when a fresh interrupt committed (not on a duplicate receipt
+        // replay), and BEFORE kicking any replacement generation.
+        if let Some((project_id, tid, is_root)) = cancel_target {
+            self.cfg
+                .providers
+                .cancel_thread_turns(&project_id, &tid, is_root);
+        }
         self.kick(thread_id);
         Ok(out)
     }

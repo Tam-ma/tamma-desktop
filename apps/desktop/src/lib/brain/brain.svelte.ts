@@ -286,6 +286,16 @@ class TammaAiStore {
     }
   }
 
+  async cancelRun(runId: string): Promise<boolean> {
+    try {
+      await this.call({ op: "brain_run_cancel", run_id: runId });
+      this.waits = this.waits.filter((w) => w.runId !== runId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async cancelSignIn(): Promise<void> {
     const current = this.login;
     this.stopPolling();

@@ -260,8 +260,11 @@ it("says why work waits for a flow store flow, and only lets the person cancel i
   expect(screen.getByTestId("run-waiting-flow")).toHaveTextContent("Debugging is switched off in Tamma's flow store at the moment.");
   cleanup();
 
-  // Running again: no line.
+  // Running again: no waiting-for-flow line, and the active-run Stop button cancels the run.
+  call.mockClear();
   daemon.state.workflowRuns["wf"] = { ...daemon.state.workflowRuns["wf"]!, status: "running" };
   render(OrcRow, { item });
   expect(screen.queryByTestId("run-waiting-flow")).toBeNull();
+  await fireEvent.click(screen.getByTestId("activity-run-stop"));
+  expect(call).toHaveBeenCalledWith({ op: "workflow_cancel", workflow_id: "wf" });
 });

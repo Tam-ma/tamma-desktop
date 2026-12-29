@@ -75,6 +75,7 @@ pub mod plan_sources;
 pub mod pre_start;
 pub mod pricing;
 pub mod probers;
+pub mod process_tree;
 pub mod profiles;
 pub mod project_checks;
 mod record_command;

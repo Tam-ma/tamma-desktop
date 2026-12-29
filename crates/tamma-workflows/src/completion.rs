@@ -9933,11 +9933,16 @@ impl Workflows {
                     "The project's {key} was not approved on this computer."
                 ));
             }
-            let outcome = self
-                .cfg
-                .ports
-                .runner
-                .run(folder, &argv, self.cfg.limits.test_timeout);
+            let cancelled = self.workflow_cancel_poll(workflow_id);
+            let outcome = self.cfg.ports.runner.run_cancellable_with(
+                folder,
+                &argv,
+                self.cfg.limits.test_timeout,
+                &cancelled,
+            );
+            if cancelled() {
+                return Err(format!("The project's {key} was cancelled."));
+            }
             if !outcome.passed() {
                 return Err(format!("The project's {key} failed on the run's work."));
             }
@@ -10003,8 +10008,18 @@ impl Workflows {
             )
             // At shutdown the run is left for the restart ([`Self::unless_shutting_down`]).
             .map_err(|e| e.to_string())?;
+        let cancelled = self.workflow_cancel_poll(&wf.workflow_id);
         let mut run = || {
-            if !self.authorize_windows_check(Some(wf), test, || false) {
+            if cancelled() {
+                return crate::ports::CommandOutcome {
+                    exit_code: None,
+                    timed_out: true,
+                    output_tail: "Check was cancelled.".into(),
+                    full_output: None,
+                    report: None,
+                };
+            }
+            if !self.authorize_windows_check(Some(wf), test, &cancelled) {
                 return crate::ports::CommandOutcome {
                     exit_code: None,
                     timed_out: false,
@@ -10013,7 +10028,10 @@ impl Workflows {
                     report: None,
                 };
             }
-            self.cfg.ports.runner.run(dir, test, mutation_timeout)
+            self.cfg
+                .ports
+                .runner
+                .run_cancellable_with(dir, test, mutation_timeout, &cancelled)
         };
         // The runs are made once: an earlier check's verdict holds while the literal's file
         // has the same diff (the landed commit after the check before merge). The check before
