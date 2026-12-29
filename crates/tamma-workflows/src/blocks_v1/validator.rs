@@ -889,13 +889,18 @@ fn validate_way_for_piece(
             return Err(ValidationError::not_built_yet(format!("{at}.if")));
         }
         let valid_cond = cm.len() == 2
-            && cm.contains_key("field")
-            && (cm.contains_key("is") || cm.contains_key("at_least"));
+            && cm
+                .get("field")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && (cm.get("is").is_some_and(|v| {
+                v.is_boolean() || v.as_i64().is_some() || v.as_str().is_some_and(|s| !s.is_empty())
+            }) || cm.get("at_least").and_then(Value::as_i64).is_some());
         if !valid_cond {
             return Err(ValidationError::new(
                 "bad_test",
                 format!("{at}.if"),
-                "if test must specify field with `is` or `at_least`",
+                "if test must specify field name with valid `is` or `at_least` operand",
             ));
         }
         let then_w = obj.get("then").ok_or_else(|| {
@@ -939,6 +944,39 @@ fn validate_way_for_piece(
         return Err(ValidationError::not_built_yet(at));
     }
 
+    for str_key in ["goto", "end", "loop", "because"] {
+        if let Some(val) = obj.get(str_key) {
+            if !val.as_str().is_some_and(|s| !s.is_empty()) {
+                return Err(ValidationError::new(
+                    "wrong_type",
+                    format!("{at}.{str_key}"),
+                    format!("route field `{str_key}` must be a non-empty string"),
+                ));
+            }
+        }
+    }
+
+    if let Some(reset_val) = obj.get("reset") {
+        let Some(arr) = reset_val.as_array() else {
+            return Err(ValidationError::new(
+                "wrong_type",
+                format!("{at}.reset"),
+                "reset must be a list of counter names",
+            ));
+        };
+        if arr.is_empty()
+            || !arr
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        {
+            return Err(ValidationError::new(
+                "wrong_type",
+                format!("{at}.reset"),
+                "reset entries must be non-empty strings",
+            ));
+        }
+    }
+
     if let Some(set_map) = obj.get("set") {
         let Some(sm_all) = set_map.as_object() else {
             return Err(ValidationError::new(
@@ -952,13 +990,27 @@ fn validate_way_for_piece(
                 if sm.contains_key("run") || sm.contains_key("count") {
                     return Err(ValidationError::not_built_yet(format!("{at}.set.{sk}")));
                 }
-                if sm.len() != 1 || !sm.contains_key("input") {
+                if sm.len() != 1
+                    || !sm
+                        .get("input")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                {
                     return Err(ValidationError::new(
                         "bad_value",
                         format!("{at}.set.{sk}"),
                         "invalid state value expression",
                     ));
                 }
+            } else if !(sv.is_boolean()
+                || sv.as_i64().is_some()
+                || sv.as_str().is_some_and(|s| !s.is_empty()))
+            {
+                return Err(ValidationError::new(
+                    "bad_value",
+                    format!("{at}.set.{sk}"),
+                    "state value must be bool, integer, non-empty string, or input reference",
+                ));
             }
         }
     }

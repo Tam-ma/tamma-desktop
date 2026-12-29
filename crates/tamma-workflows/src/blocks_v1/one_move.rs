@@ -4,11 +4,18 @@
 //! `"begun"` border (`not_begun` vs `begun` with durable `late_no_hold`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::error::Result;
+
+static GLOBAL_RUN_LOCKS: OnceLock<RunLocks> = OnceLock::new();
+
+/// Returns the process-wide per-run lock registry used by all `one_move` state transitions.
+pub fn global_run_locks() -> &'static RunLocks {
+    GLOBAL_RUN_LOCKS.get_or_init(RunLocks::new)
+}
 
 /// Per-run mutex registry ensuring all state transitions for a run serialize under one lock.
 #[derive(Debug, Default)]
@@ -36,12 +43,15 @@ impl RunLocks {
 
 fn with_immediate_tx<T>(
     conn: &mut Connection,
+    run_id: &str,
     f: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let out = f(&tx)?;
-    tx.commit()?;
-    Ok(out)
+    global_run_locks().with_lock(run_id, || {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    })
 }
 
 /// Priority order of the seven events under one per-run lock.
@@ -247,7 +257,7 @@ pub fn save_pending_report(
     report_json: &str,
     now: &str,
 ) -> Result<RunMoveState> {
-    with_immediate_tx(conn, |tx| {
+    with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
         if st.stopped_by_person {
             return Ok(st);
@@ -263,7 +273,7 @@ pub fn save_pending_report(
 /// `next_outbound_action` ALWAYS returns [`OutboundAction::SendEnd`] (never the saved report),
 /// even after a crash and restart.
 pub fn record_person_stop(conn: &mut Connection, run_id: &str, now: &str) -> Result<RunMoveState> {
-    with_immediate_tx(conn, |tx| {
+    with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
         st.stopped_by_person = true;
         st.pending_report = None;
@@ -280,7 +290,7 @@ pub fn record_stop_unknown_run(
     run_id: &str,
     now: &str,
 ) -> Result<RunMoveState> {
-    with_immediate_tx(conn, |tx| {
+    with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
         st.stopped_by_person = true;
         st.needs_where_recheck = true;
@@ -298,7 +308,7 @@ pub fn apply_late_no(
     last_question_id: Option<&str>,
     now: &str,
 ) -> Result<LateNoOutcome> {
-    with_immediate_tx(conn, |tx| {
+    with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
         match &st.begun {
             BegunState::NotBegun => {
@@ -313,7 +323,7 @@ pub fn apply_late_no(
                     )?;
                     if has_answers > 0 {
                         tx.execute(
-                            "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2",
+                            "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2 AND is_yes = 1",
                             params![run_id, qid],
                         )?;
                     }
@@ -341,7 +351,7 @@ pub fn on_report_clearly_refused(
     run_id: &str,
     now: &str,
 ) -> Result<RunMoveState> {
-    with_immediate_tx(conn, |tx| {
+    with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
         st.report_in_flight = false;
         if st.late_no_stop_pressed {
@@ -364,7 +374,7 @@ pub fn record_message_during_report(
     message: &str,
     now: &str,
 ) -> Result<RunMoveState> {
-    with_immediate_tx(conn, |tx| {
+    with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
         st.pending_message = Some(message.to_owned());
         save_state(tx, &st, now)?;
@@ -381,7 +391,7 @@ pub fn resolve_message_after_report(
     run_ended: bool,
     now: &str,
 ) -> Result<RunMoveState> {
-    with_immediate_tx(conn, |tx| {
+    with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
         if run_ended {
             if let Some(msg) = st.pending_message.take() {

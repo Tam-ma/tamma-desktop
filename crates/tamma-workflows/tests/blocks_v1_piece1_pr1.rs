@@ -233,6 +233,38 @@ fn piece1_allowlist_accepts_valid_and_refuses_later_pieces_unknowns_and_odd_valu
         "unknown_field"
     );
 
+    // Malformed route operands (`goto` object, `end` null, invalid `if` operands) are rejected.
+    let mut bad_goto = valid.clone();
+    bad_goto["stages"][0]["routes"]["ready"] = json!({"goto": {"bogus": true}});
+    assert_eq!(
+        validator::validate_flow_for_piece(&bad_goto, 1)
+            .unwrap_err()
+            .code,
+        "wrong_type"
+    );
+
+    let mut bad_end = valid.clone();
+    bad_end["stages"][0]["routes"]["ready"] = json!({"end": null});
+    assert_eq!(
+        validator::validate_flow_for_piece(&bad_end, 1)
+            .unwrap_err()
+            .code,
+        "wrong_type"
+    );
+
+    let mut bad_if_operand = valid.clone();
+    bad_if_operand["stages"][0]["routes"]["ready"] = json!({
+        "if": {"field": {"nested": 1}, "is": true},
+        "then": "next",
+        "else": {"end": "stopped"}
+    });
+    assert_eq!(
+        validator::validate_flow_for_piece(&bad_if_operand, 1)
+            .unwrap_err()
+            .code,
+        "bad_test"
+    );
+
     // Closed `done_when`: only `"document"` is accepted.
     let mut bad_done_when = valid.clone();
     bad_done_when["stages"][0]["inside"]["stages"][0]["done_when"] = json!("changed_files");
@@ -598,6 +630,58 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
             )
             .unwrap();
         assert_eq!(saved_yes_count, 0);
+
+        // A non-yes answer stored under a question key is NOT erased by `apply_late_no`.
+        let non_yes_card = ShownCard {
+            question_id: "q-non-yes".into(),
+            ..card
+        };
+        let non_yes = CardAnswer {
+            question_id: "q-non-yes".into(),
+            choice: "reject".into(),
+            is_yes: false,
+            tick_checked: false,
+            words: None,
+            answered_by: Answerer::Person,
+            opens_new_point: false,
+        };
+        approvals::validate_and_record_answer(&conn, &non_yes_card, &non_yes, &live, "stop", "t5b")
+            .unwrap();
+        assert_eq!(
+            one_move::apply_late_no(&mut conn, "run-late-1", Some("q-non-yes"), "t5c").unwrap(),
+            LateNoOutcome::RevertedToQuestionWithNo
+        );
+        let non_yes_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocks_v1_answers WHERE run_id = 'run-late-1' AND question_id = 'q-non-yes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_yes_count, 1);
+    }
+
+    // Concurrent stop and pending-report writes serialize via `global_run_locks` + immediate tx.
+    {
+        let p1 = db_path.clone();
+        let p2 = db_path.clone();
+        let t1 = std::thread::spawn(move || {
+            let mut c = Connection::open(&p1).unwrap();
+            c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            one_move::record_person_stop(&mut c, "run-race", "t-race-1").unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            let mut c = Connection::open(&p2).unwrap();
+            c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            one_move::save_pending_report(&mut c, "run-race", "{\"result\":\"ok\"}", "t-race-2")
+                .unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let conn = open();
+        let st = one_move::load_state(&conn, "run-race").unwrap();
+        assert_eq!(one_move::next_outbound_action(&st), OutboundAction::SendEnd);
+        assert_eq!(st.pending_report, None);
     }
 
     // Late no after `begun` persists `late_no_hold` across restart and holds outbound report;

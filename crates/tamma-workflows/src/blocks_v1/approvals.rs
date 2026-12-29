@@ -117,6 +117,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             shown_version INTEGER NOT NULL,
             shown_digest TEXT NOT NULL,
             choice TEXT NOT NULL,
+            is_yes INTEGER NOT NULL DEFAULT 0,
             answered_by TEXT NOT NULL,
             next_step TEXT NOT NULL,
             settled_points_json TEXT NOT NULL,
@@ -198,8 +199,8 @@ pub fn validate_and_record_answer(
     conn.execute(
         "INSERT OR REPLACE INTO blocks_v1_answers (
             question_id, run_id, step_id, shown_version, shown_digest,
-            choice, answered_by, next_step, settled_points_json, words, answered_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            choice, is_yes, answered_by, next_step, settled_points_json, words, answered_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             card.question_id,
             card.run_id,
@@ -207,6 +208,7 @@ pub fn validate_and_record_answer(
             i64::from(card.shown_version),
             card.shown_digest,
             answer.choice,
+            i64::from(answer.is_yes),
             answer.answered_by.as_str(),
             next_step,
             settled_json,
