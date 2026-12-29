@@ -30,6 +30,7 @@ fn main() {
     stop_ends_detached_setsid_child();
     #[cfg(unix)]
     stop_ends_detached_setsid_child_after_graceful_parent_exit();
+    stop_ends_in_group_child_after_graceful_parent_exit();
 
     println!("process_tree_stop: all tests passed");
 }
@@ -394,4 +395,33 @@ fn stop_ends_detached_setsid_child_after_graceful_parent_exit() {
         "unexpected surviving pids: {survivors:?}"
     );
     assert_all_dead_within(&pids, Duration::from_secs(10));
+}
+
+fn stop_ends_in_group_child_after_graceful_parent_exit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("pids.txt");
+    let mut managed = spawn_managed("parent_normal_exit_with_server", &pid_file);
+
+    let pids = wait_for_labels(
+        &pid_file,
+        &["parent", "grandchild"],
+        Duration::from_secs(10),
+    );
+    let child_pid = pids
+        .iter()
+        .find(|(l, _)| l == "grandchild")
+        .expect("in-group child pid")
+        .1;
+
+    managed.snapshot_descendants();
+    assert!(
+        managed.wait_for(Duration::from_secs(5)),
+        "parent should exit cleanly"
+    );
+    let survivors = managed.cleanup_descendants();
+    assert!(
+        survivors.is_empty(),
+        "unexpected surviving pids: {survivors:?}"
+    );
+    assert_all_dead_within(&[("grandchild".into(), child_pid)], Duration::from_secs(10));
 }

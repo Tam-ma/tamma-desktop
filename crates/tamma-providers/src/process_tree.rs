@@ -51,6 +51,8 @@ pub struct ManagedChild {
     child: Child,
     reaped: bool,
     #[cfg(unix)]
+    cancel_pending: bool,
+    #[cfg(unix)]
     pgid: Option<i32>,
     #[cfg(unix)]
     tracked_detached: std::collections::HashMap<i32, unix_tree::ProcIdentity>,
@@ -105,6 +107,8 @@ impl ManagedChild {
             child,
             reaped: false,
             #[cfg(unix)]
+            cancel_pending: false,
+            #[cfg(unix)]
             pgid,
             #[cfg(unix)]
             tracked_detached: std::collections::HashMap::new(),
@@ -131,9 +135,14 @@ impl ManagedChild {
 
     /// Captures live detached descendants (e.g. `setsid()` children) with their OS start-time
     /// identities while the harness is still alive, before sending a protocol interrupt frame.
+    ///
+    /// On Unix this also switches [`Self::wait_for`] to observe exit without reaping (`WNOWAIT`),
+    /// keeping the process group id reserved until [`Self::cleanup_descendants`] or
+    /// [`Self::kill_tree`] terminates the group and reaps the leader.
     pub fn snapshot_descendants(&mut self) {
         #[cfg(unix)]
         {
+            self.cancel_pending = true;
             if self.reaped {
                 return;
             }
@@ -150,6 +159,18 @@ impl ManagedChild {
         }
         let deadline = Instant::now() + timeout;
         loop {
+            #[cfg(unix)]
+            if self.cancel_pending {
+                match tamma_core::process::exited_unreaped(&self.child) {
+                    Some(true) => return true,
+                    Some(false) if Instant::now() >= deadline => return false,
+                    Some(false) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             match self.child.try_wait() {
                 Ok(Some(_)) | Err(_) => {
                     self.reaped = true;
@@ -175,6 +196,12 @@ impl ManagedChild {
     /// Terminates any surviving descendants after the direct child already exited cleanly in
     /// response to a graceful protocol interrupt.
     pub fn cleanup_descendants(&mut self) -> Vec<u32> {
+        #[cfg(unix)]
+        if !self.reaped {
+            // Leader exited unreaped (`WNOWAIT`): its PGID is still reserved, so kill the full
+            // process group and any detached descendants, then reap the leader.
+            return self.kill_tree();
+        }
         #[cfg(windows)]
         {
             if let Some(job) = self.job.take() {
@@ -226,6 +253,16 @@ impl ManagedChild {
             let _ = self.child.kill();
             let _ = self.child.wait();
             Vec::new()
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            // Reap if the child already exited (e.g. observed unreaped via `WNOWAIT`),
+            // without signaling its process group or Job Object.
+            let _ = self.child.try_wait();
         }
     }
 }
@@ -395,6 +432,10 @@ mod unix_tree {
         pgid: Option<i32>,
         tracked: &mut HashMap<i32, ProcIdentity>,
     ) {
+        // Validate previously tracked roots BEFORE traversing their children so a recycled PID
+        // can never pull an unrelated process's descendants into `tracked`.
+        tracked.retain(|&pid, expected| process_identity(pid).is_some_and(|cur| cur == *expected));
+
         let me = std::process::id() as i32;
         let table = process_table();
         let mut by_ppid: HashMap<i32, Vec<i32>> = HashMap::new();
