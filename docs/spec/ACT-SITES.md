@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 569 | 452 |
 | network | 126 | 113 |
-| durable_state | 810 | 328 |
-| **all** | **1508** | **893** |
+| durable_state | 826 | 344 |
+| **all** | **1524** | **909** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -211,6 +211,10 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `approval_memory.rs` | `governance_memory_remove`: 1 durable_state; `open`: 1 durable_state; `remember`: 2 durable_state | (event via helper), APPROVAL.MEMORY.REMEMBERED [APPROVAL.MEMORY.REMOVED] |
+| `blocks_v1/approvals.rs` | `ensure_tables`: 1 durable_state; `validate_and_record_answer`: 1 durable_state | none |
+| `blocks_v1/one_move.rs` | `apply_late_no`: 1 durable_state; `ensure_tables`: 1 durable_state; `save_state`: 1 durable_state | none |
+| `blocks_v1/refusals.rs` | `clear_text_refusal_by_person_yes`: 1 durable_state; `consume_single_start_yes`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_single_start_yes`: 1 durable_state; `record_no_to_action`: 1 durable_state; `record_no_to_ai_start`: 1 durable_state; `record_no_to_text`: 1 durable_state; `restore_settings_for_work_kind`: 1 durable_state; `void_unused_yes`: 1 durable_state | none |
+| `blocks_v1/safety.rs` | `ensure_tables`: 1 durable_state; `save_cleaned_version`: 1 durable_state | none |
 | `cloud_inputs.rs` | `record_cloud_filed_issue`: 1 durable_state | none |
 | `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.COMPLETION.FORMAT_RETRIED, WORKFLOW.COMPLETION.OVERRIDE_CARRIED, WORKFLOW.EXACT_STRING.MUTATED, WORKFLOW.RUN.NOT_DONE] |
 | `design_budget.rs` | `allow_held`: 1 durable_state; `design_budget_set`: 2 durable_state; `hold`: 1 durable_state; `learn_price`: 1 durable_state; `reserve_design_spend`: 1 durable_state; `settle_design_spend`: 2 durable_state; `take_allowed`: 1 durable_state | DESIGN.APPROVAL.ALLOWED, DESIGN.BUDGET.SET, DESIGN.BUDGET.SPENT [DESIGN.BUDGET.APPROVED] |

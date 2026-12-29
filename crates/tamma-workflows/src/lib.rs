@@ -19,6 +19,7 @@
 
 pub mod approval_memory;
 pub mod asked;
+pub mod blocks_v1;
 pub mod brain_tools;
 pub mod canonical;
 mod check_pin;
