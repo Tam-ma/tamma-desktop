@@ -6783,6 +6783,134 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/approvals.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/approvals.rs",
+      "function": "validate_and_record_answer",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
+      "function": "apply_late_no",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
+      "function": "save_state",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "clear_text_refusal_by_person_yes",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "consume_single_start_yes",
+      "kind": "durable_state",
+      "site": "let deleted = conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "grant_single_start_yes",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "record_no_to_action",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "record_no_to_ai_start",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "record_no_to_text",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "restore_settings_for_work_kind",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
+      "function": "void_unused_yes",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/safety.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/safety.rs",
+      "function": "save_cleaned_version",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/cloud_inputs.rs",
       "function": "record_cloud_filed_issue",
       "kind": "durable_state",
