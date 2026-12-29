@@ -232,7 +232,7 @@ fn spawn_managed(role: &str, pid_file: &Path) -> ManagedChild {
     configure_command(&mut cmd, false);
     cmd.env(ROLE_ENV, role).env(PID_FILE_ENV, pid_file);
     let child = cmd.spawn().expect("spawn managed child");
-    ManagedChild::new(child)
+    ManagedChild::new(child).expect("wrap managed child")
 }
 
 fn stop_ends_parent_child_and_grandchild_within_10s() {

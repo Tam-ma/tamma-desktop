@@ -56,6 +56,8 @@ const POLL: Duration = Duration::from_millis(20);
 /// Process control for a running peer.
 pub trait PeerControl: Send {
     fn kill(&mut self);
+    /// Cleans up surviving descendants after a graceful exit on an interrupted turn.
+    fn cleanup_descendants(&mut self) {}
     /// Snapshots live descendants before a graceful protocol interrupt.
     fn snapshot_descendants(&mut self) {}
     /// Waits up to `timeout` for exit; `true` once the peer has exited.
@@ -136,6 +138,10 @@ struct ChildControl(
 impl PeerControl for ChildControl {
     fn kill(&mut self) {
         let _survivors = self.0.kill_tree();
+    }
+
+    fn cleanup_descendants(&mut self) {
+        let _survivors = self.0.cleanup_descendants();
     }
 
     fn snapshot_descendants(&mut self) {
@@ -247,7 +253,8 @@ impl PeerConnector for ProcessConnector {
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&ctx.agent_pids)?;
         let mut child =
-            crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
+            crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?)
+                .map_err(not_started)?;
         let pid_guard = ctx.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.take_stdin(), child.take_stdout(), child.take_stderr())
@@ -1897,11 +1904,10 @@ fn drive(
     }
 
     peer.stdin = None;
-    if interrupted_at.is_some()
-        || exec.cancel.is_cancelled()
-        || !peer.control.wait_for(limits.exit_grace)
-    {
+    if !peer.control.wait_for(limits.exit_grace) {
         peer.control.kill();
+    } else if interrupted_at.is_some() || exec.cancel.is_cancelled() {
+        peer.control.cleanup_descendants();
     }
     let stderr = peer.take_stderr();
     if interrupted_at.is_some() {

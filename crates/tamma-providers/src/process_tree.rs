@@ -1,19 +1,22 @@
 //! Process-tree lifecycle management for spawned AI harness CLIs.
 //!
-//! - **Unix:** Each harness starts in its own process group (`process_group(0)`). Callers can
-//!   snapshot live `ppid` descendants (including `setsid()` children) right when cancellation is
-//!   requested, before the harness exits. Explicit stop (`kill_tree`) keeps the leader unreaped
-//!   while signaling the process group and any identity-verified `(pid, lstart)` descendants with
-//!   `SIGTERM` → `SIGKILL`, then reaps the leader and reports any PIDs that could not be ended.
+//! - **Unix:** Each harness starts in its own process group (`process_group(0)`). In-group
+//!   descendants are terminated race-free via `killpg` while the leader remains unreaped.
+//!   Detached (`setsid`) descendants are snapshotted before protocol interrupt with high-precision
+//!   OS start times (`/proc/<pid>/stat` ticks + `pidfd_open`/`pidfd_send_signal` on Linux;
+//!   `proc_pidinfo(PROC_PIDTBSDINFO)` microsecond start time on macOS) so recycled PIDs are never
+//!   signaled.
 //! - **Windows:** Each harness starts suspended (`CREATE_SUSPENDED`), is assigned to an anonymous
 //!   Win32 Job Object without `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and without breakaway flags,
-//!   and is then resumed — eliminating any spawn-to-assignment race. Explicit stop calls
-//!   `TerminateJobObject`, ending the full process tree even when intermediate parents have exited.
+//!   and is then resumed — returning `Err` and terminating the suspended child if either job
+//!   assignment or `ResumeThread` fails.
 //! - **Normal turn completion:** Dropping [`ManagedChild`] without calling [`ManagedChild::kill_tree`]
-//!   never signals the group or terminates the job, so long-lived processes intended to stay running
-//!   (such as a project dev server) survive a normal turn end.
+//!   or [`ManagedChild::cleanup_descendants`] never signals the group or terminates the job, so
+//!   long-lived processes intended to stay running (such as a project dev server) survive a normal
+//!   turn end.
 #![allow(unsafe_code)]
 
+use std::io;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use std::time::{Duration, Instant};
 
@@ -50,7 +53,7 @@ pub struct ManagedChild {
     #[cfg(unix)]
     pgid: Option<i32>,
     #[cfg(unix)]
-    tracked_descendants: std::collections::HashMap<i32, String>,
+    tracked_detached: std::collections::HashMap<i32, unix_tree::ProcIdentity>,
     #[cfg(windows)]
     job: Option<win_job::Job>,
 }
@@ -66,7 +69,10 @@ impl std::fmt::Debug for ManagedChild {
 
 impl ManagedChild {
     /// Wraps a newly spawned child whose command was prepared with [`configure_command`].
-    pub fn new(child: Child) -> Self {
+    ///
+    /// On Windows, assigns the suspended child to a new Job Object and resumes its primary
+    /// thread; if either step fails, terminates and reaps the child and returns `Err`.
+    pub fn new(mut child: Child) -> io::Result<Self> {
         #[cfg(unix)]
         let pgid = {
             let me = nix::unistd::getpgrp().as_raw();
@@ -74,35 +80,37 @@ impl ManagedChild {
         };
         #[cfg(windows)]
         let job = {
-            let assigned = match win_job::Job::new() {
-                Ok(job) => match job.assign(&child) {
-                    Ok(()) => Some(job),
-                    Err(err) => {
-                        tracing::warn!(pid = child.id(), error = %err, "failed to assign harness child to Job Object");
-                        None
-                    }
-                },
+            let job = match win_job::Job::new().and_then(|j| {
+                j.assign(&child)?;
+                Ok(j)
+            }) {
+                Ok(job) => job,
                 Err(err) => {
-                    tracing::warn!(pid = child.id(), error = %err, "failed to create Job Object for harness child");
-                    None
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
                 }
             };
-            // Always resume the primary thread started with `CREATE_SUSPENDED`.
             if let Err(err) = win_job::resume_process_threads(child.id()) {
-                tracing::warn!(pid = child.id(), error = %err, "failed to resume suspended harness child");
+                job.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
             }
-            assigned
+            Some(job)
         };
-        Self {
+        #[cfg(not(windows))]
+        let _ = &mut child;
+        Ok(Self {
             child,
             reaped: false,
             #[cfg(unix)]
             pgid,
             #[cfg(unix)]
-            tracked_descendants: std::collections::HashMap::new(),
+            tracked_detached: std::collections::HashMap::new(),
             #[cfg(windows)]
             job,
-        }
+        })
     }
 
     pub fn id(&self) -> u32 {
@@ -121,8 +129,8 @@ impl ManagedChild {
         self.child.stderr.take()
     }
 
-    /// Captures live descendants (including `setsid()` children) while the harness is still alive,
-    /// e.g. right when cancellation is requested before sending a protocol interrupt frame.
+    /// Captures live detached descendants (e.g. `setsid()` children) with their OS start-time
+    /// identities while the harness is still alive, before sending a protocol interrupt frame.
     pub fn snapshot_descendants(&mut self) {
         #[cfg(unix)]
         {
@@ -130,7 +138,7 @@ impl ManagedChild {
                 return;
             }
             if let Ok(leader) = i32::try_from(self.child.id()) {
-                unix_tree::snapshot_into(leader, self.pgid, &mut self.tracked_descendants);
+                unix_tree::snapshot_detached(leader, self.pgid, &mut self.tracked_detached);
             }
         }
     }
@@ -164,6 +172,30 @@ impl ManagedChild {
         self.reaped = true;
     }
 
+    /// Terminates any surviving descendants after the direct child already exited cleanly in
+    /// response to a graceful protocol interrupt.
+    pub fn cleanup_descendants(&mut self) -> Vec<u32> {
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job.take() {
+                job.terminate();
+            }
+            Vec::new()
+        }
+        #[cfg(unix)]
+        {
+            let tracked = std::mem::take(&mut self.tracked_detached);
+            if tracked.is_empty() {
+                return Vec::new();
+            }
+            unix_tree::kill_detached_only(self.child.id(), tracked)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Vec::new()
+        }
+    }
+
     /// Explicitly terminates the child and its entire process tree.
     ///
     /// Idempotent: calling this after the tree has already been terminated is a no-op.
@@ -171,34 +203,13 @@ impl ManagedChild {
     /// so callers can surface them instead of hiding surviving processes.
     pub fn kill_tree(&mut self) -> Vec<u32> {
         if self.reaped {
-            // Even if the direct child already exited cleanly (e.g. responded to protocol
-            // interrupt before `kill_tree`), terminate any Job Object / tracked descendants
-            // once, then clear them so a second call is strictly a no-op.
-            #[cfg(windows)]
-            {
-                if let Some(job) = self.job.take() {
-                    job.terminate();
-                }
-                return Vec::new();
-            }
-            #[cfg(unix)]
-            {
-                let tracked = std::mem::take(&mut self.tracked_descendants);
-                if tracked.is_empty() {
-                    return Vec::new();
-                }
-                return unix_tree::kill_tracked_only(self.child.id(), tracked);
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                return Vec::new();
-            }
+            return self.cleanup_descendants();
         }
 
         self.reaped = true;
         #[cfg(unix)]
         {
-            let tracked = std::mem::take(&mut self.tracked_descendants);
+            let tracked = std::mem::take(&mut self.tracked_detached);
             unix_tree::kill_tree(&mut self.child, self.pgid, tracked)
         }
         #[cfg(windows)]
@@ -225,7 +236,7 @@ mod unix_tree {
     use std::process::Child;
     use std::time::{Duration, Instant};
 
-    use nix::sys::signal::{kill, killpg, Signal};
+    use nix::sys::signal::{killpg, Signal};
     use nix::unistd::{getpgrp, Pid};
     use tamma_core::process::Cmd;
 
@@ -233,13 +244,116 @@ mod unix_tree {
     const KILL_WAIT: Duration = Duration::from_millis(2000);
     const POLL: Duration = Duration::from_millis(20);
 
-    #[derive(Clone)]
+    /// High-precision OS start-time identity for a detached Unix process.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct ProcIdentity {
+        /// Linux: `/proc/<pid>/stat` field 22 (`starttime` in clock ticks since boot).
+        /// macOS: `pbi_start_tvsec`.
+        start_hi: u64,
+        /// Linux: 0. macOS: `pbi_start_tvusec`.
+        start_lo: u64,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn process_identity(pid: i32) -> Option<ProcIdentity> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: `info` is a properly sized `proc_bsdinfo` struct for `PROC_PIDTBSDINFO`.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if n != size {
+            return None;
+        }
+        // `SZOMB == 5` on Darwin; treat zombies as gone.
+        if info.pbi_status == 5 {
+            return None;
+        }
+        Some(ProcIdentity {
+            start_hi: info.pbi_start_tvsec,
+            start_lo: info.pbi_start_tvusec,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_identity(pid: i32) -> Option<ProcIdentity> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = stat.rfind(')')?;
+        let rest = stat.get(close + 2..)?;
+        let mut fields = rest.split_whitespace();
+        let state = fields.next()?;
+        if state == "Z" || state == "X" {
+            return None;
+        }
+        // After `state` (field 3), `starttime` is field 22 => 19th remaining token (0-indexed: 18).
+        let starttime: u64 = fields.nth(18)?.parse().ok()?;
+        Some(ProcIdentity {
+            start_hi: starttime,
+            start_lo: 0,
+        })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn process_identity(_pid: i32) -> Option<ProcIdentity> {
+        None
+    }
+
+    /// Signals a single detached PID only after verifying its high-precision start time.
+    /// On Linux, opens a `pidfd` BEFORE checking `/proc/<pid>/stat` and sends the signal through
+    /// `pidfd_send_signal`, eliminating any PID-reuse TOCTOU window.
+    fn signal_verified(pid: i32, expected: ProcIdentity, sig: Signal) {
+        let me = std::process::id() as i32;
+        if pid <= 1 || pid == me {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `SYS_pidfd_open` with flags=0 opens a race-free handle to `pid`.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0u32) };
+            if fd < 0 {
+                return;
+            }
+            let fd = fd as libc::c_int;
+            let matches = process_identity(pid).is_some_and(|cur| cur == expected);
+            if matches {
+                // SAFETY: `fd` is a valid pidfd whose identity we verified after opening it.
+                let _ = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd,
+                        sig as libc::c_int,
+                        std::ptr::null::<libc::c_void>(),
+                        0u32,
+                    )
+                };
+            }
+            // SAFETY: closes the pidfd we opened above.
+            unsafe { libc::close(fd) };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if process_identity(pid).is_some_and(|cur| cur == expected) {
+                let _ = nix::sys::signal::kill(Pid::from_raw(pid), sig);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (expected, sig);
+        }
+    }
+
+    #[derive(Clone, Copy)]
     struct ProcEntry {
         pid: i32,
         ppid: i32,
         pgid: i32,
         zombie: bool,
-        lstart: String,
     }
 
     fn process_table() -> Vec<ProcEntry> {
@@ -247,7 +361,7 @@ mod unix_tree {
             .foldable()
             .part_of_another()
             .args([
-                "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "lstart=",
+                "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=",
             ])
             .env("LC_ALL", "C")
             .output()
@@ -262,77 +376,50 @@ mod unix_tree {
                 let ppid = it.next()?.parse().ok()?;
                 let pgid = it.next()?.parse().ok()?;
                 let zombie = it.next().is_some_and(|s| s.starts_with('Z'));
-                let lstart = it.collect::<Vec<_>>().join(" ");
-                if lstart.is_empty() {
-                    return None;
-                }
                 Some(ProcEntry {
                     pid,
                     ppid,
                     pgid,
                     zombie,
-                    lstart,
                 })
             })
             .collect()
     }
 
-    /// Snapshots live group members and transitive `ppid` descendants into `tracked` (`pid -> lstart`).
-    pub(super) fn snapshot_into(
+    /// Discovers transitive `ppid` descendants of `leader` (and any `pgid` members) that have
+    /// detached from `pgid` (e.g. via `setsid()`), recording their high-precision OS identity.
+    /// In-group processes are NOT added here because `killpg` handles them race-free while
+    /// `leader` is unreaped.
+    pub(super) fn snapshot_detached(
         leader: i32,
         pgid: Option<i32>,
-        tracked: &mut HashMap<i32, String>,
+        tracked: &mut HashMap<i32, ProcIdentity>,
     ) {
-        let _ = collect_targets(leader, pgid, tracked);
-    }
-
-    /// Collects live (non-zombie) members of `pgid`, transitive `ppid` descendants of `leader`,
-    /// and previously tracked `(pid, lstart)` entries whose `lstart` STILL matches (preventing
-    /// signaling any unrelated process after PID reuse).
-    fn collect_targets(
-        leader: i32,
-        pgid: Option<i32>,
-        tracked: &mut HashMap<i32, String>,
-    ) -> Vec<i32> {
         let me = std::process::id() as i32;
-        let my_pgrp = getpgrp().as_raw();
         let table = process_table();
         let mut by_ppid: HashMap<i32, Vec<i32>> = HashMap::new();
-        let mut live_by_pid: HashMap<i32, ProcEntry> = HashMap::new();
+        let mut entry_by_pid: HashMap<i32, ProcEntry> = HashMap::new();
         for entry in table {
             by_ppid.entry(entry.ppid).or_default().push(entry.pid);
-            if !entry.zombie {
-                live_by_pid.insert(entry.pid, entry);
-            }
+            entry_by_pid.insert(entry.pid, entry);
         }
-
-        // Drop any previously tracked PID that exited or whose start time changed (PID reuse).
-        tracked.retain(|pid, expected_lstart| {
-            live_by_pid
-                .get(pid)
-                .is_some_and(|entry| entry.lstart == *expected_lstart)
-        });
 
         let mut seen = HashSet::new();
         let mut stack = vec![leader];
         if let Some(pg) = pgid {
-            if pg > 1 && pg != my_pgrp {
-                for entry in live_by_pid.values() {
-                    if entry.pgid == pg
-                        && entry.pid > 1
-                        && entry.pid != me
-                        && seen.insert(entry.pid)
-                    {
-                        tracked
-                            .entry(entry.pid)
-                            .or_insert_with(|| entry.lstart.clone());
-                        stack.push(entry.pid);
-                    }
+            for entry in entry_by_pid.values() {
+                if !entry.zombie
+                    && entry.pgid == pg
+                    && entry.pid > 1
+                    && entry.pid != me
+                    && seen.insert(entry.pid)
+                {
+                    stack.push(entry.pid);
                 }
             }
         }
         for &pid in tracked.keys() {
-            if pid > 1 && pid != me && seen.insert(pid) {
+            if seen.insert(pid) {
                 stack.push(pid);
             }
         }
@@ -340,88 +427,105 @@ mod unix_tree {
             if let Some(kids) = by_ppid.get(&parent) {
                 for &kid in kids {
                     if kid > 1 && kid != me && seen.insert(kid) {
-                        if let Some(entry) = live_by_pid.get(&kid) {
-                            tracked.entry(kid).or_insert_with(|| entry.lstart.clone());
-                        }
                         stack.push(kid);
                     }
                 }
             }
         }
 
-        seen.into_iter()
-            .filter(|pid| live_by_pid.contains_key(pid))
-            .collect()
+        for pid in seen {
+            if pid == leader || pid <= 1 || pid == me {
+                continue;
+            }
+            let Some(entry) = entry_by_pid.get(&pid) else {
+                continue;
+            };
+            if entry.zombie {
+                continue;
+            }
+            // Only track processes outside `pgid` (detached / setsid) or when `pgid` is absent.
+            let detached = pgid.is_none_or(|pg| entry.pgid != pg);
+            if detached && !tracked.contains_key(&pid) {
+                if let Some(id) = process_identity(pid) {
+                    tracked.insert(pid, id);
+                }
+            }
+        }
+
+        // Retain only tracked entries whose OS identity still matches.
+        tracked.retain(|&pid, expected| process_identity(pid).is_some_and(|cur| cur == *expected));
     }
 
-    fn signal_group_and_targets(pgid: Option<i32>, targets: &[i32], sig: Signal) {
-        let my_pgrp = getpgrp().as_raw();
+    fn has_live_group_members(pgid: Option<i32>, leader: i32) -> bool {
+        let Some(pg) = pgid else {
+            return false;
+        };
         let me = std::process::id() as i32;
+        process_table()
+            .into_iter()
+            .any(|e| !e.zombie && e.pgid == pg && e.pid != me && e.pid != leader)
+    }
+
+    fn signal_group(pgid: Option<i32>, sig: Signal) {
+        let my_pgrp = getpgrp().as_raw();
         if let Some(pg) = pgid {
             if pg > 1 && pg != my_pgrp {
                 let _ = killpg(Pid::from_raw(pg), sig);
             }
         }
-        for &pid in targets {
-            if pid > 1 && pid != me {
-                let _ = kill(Pid::from_raw(pid), sig);
-            }
+    }
+
+    fn signal_detached(tracked: &mut HashMap<i32, ProcIdentity>, sig: Signal) {
+        tracked.retain(|&pid, expected| process_identity(pid).is_some_and(|cur| cur == *expected));
+        let targets: Vec<(i32, ProcIdentity)> = tracked.iter().map(|(&p, &id)| (p, id)).collect();
+        for (pid, id) in targets {
+            signal_verified(pid, id, sig);
         }
     }
 
-    fn verified_survivors(leader: i32, tracked: HashMap<i32, String>) -> Vec<u32> {
-        let mut tracked = tracked;
-        tracked.remove(&leader);
-        if tracked.is_empty() {
-            return Vec::new();
-        }
-        let table = process_table();
-        let live_by_pid: HashMap<i32, String> = table
-            .into_iter()
-            .filter(|e| !e.zombie)
-            .map(|e| (e.pid, e.lstart))
-            .collect();
+    fn verified_survivors(tracked: &HashMap<i32, ProcIdentity>) -> Vec<u32> {
         let mut survivors: Vec<u32> = tracked
-            .into_iter()
-            .filter(|(pid, lstart)| live_by_pid.get(pid).is_some_and(|cur| cur == lstart))
-            .filter_map(|(pid, _)| u32::try_from(pid).ok())
+            .iter()
+            .filter(|(&pid, &expected)| process_identity(pid).is_some_and(|cur| cur == expected))
+            .filter_map(|(&pid, _)| u32::try_from(pid).ok())
             .collect();
         survivors.sort_unstable();
         survivors
     }
 
-    /// Terminates previously snapshotted `(pid, lstart)` descendants after the direct child was
-    /// already reaped (e.g. it exited cleanly in response to a protocol interrupt). Never calls
-    /// `killpg` on a reaped leader's PGID.
-    pub(super) fn kill_tracked_only(
+    /// Terminates previously snapshotted detached descendants after the direct child already
+    /// exited cleanly (e.g. responded to a protocol interrupt). Never calls `killpg` on a reaped
+    /// leader's PGID.
+    pub(super) fn kill_detached_only(
         leader_u32: u32,
-        mut tracked: HashMap<i32, String>,
+        mut tracked: HashMap<i32, ProcIdentity>,
     ) -> Vec<u32> {
         let leader = i32::try_from(leader_u32).unwrap_or(-1);
         tracked.remove(&leader);
-        let live = collect_targets(-1, None, &mut tracked);
-        if !live.is_empty() {
-            signal_group_and_targets(None, &live, Signal::SIGTERM);
-            let term_deadline = Instant::now() + TERM_GRACE;
-            while Instant::now() < term_deadline {
-                if collect_targets(-1, None, &mut tracked).is_empty() {
+        signal_detached(&mut tracked, Signal::SIGTERM);
+        let term_deadline = Instant::now() + TERM_GRACE;
+        while Instant::now() < term_deadline {
+            tracked
+                .retain(|&pid, expected| process_identity(pid).is_some_and(|cur| cur == *expected));
+            if tracked.is_empty() {
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+        if !tracked.is_empty() {
+            signal_detached(&mut tracked, Signal::SIGKILL);
+            let kill_deadline = Instant::now() + KILL_WAIT;
+            while Instant::now() < kill_deadline {
+                tracked.retain(|&pid, expected| {
+                    process_identity(pid).is_some_and(|cur| cur == *expected)
+                });
+                if tracked.is_empty() {
                     break;
                 }
                 std::thread::sleep(POLL);
             }
-            let remaining = collect_targets(-1, None, &mut tracked);
-            if !remaining.is_empty() {
-                signal_group_and_targets(None, &remaining, Signal::SIGKILL);
-                let kill_deadline = Instant::now() + KILL_WAIT;
-                while Instant::now() < kill_deadline {
-                    if collect_targets(-1, None, &mut tracked).is_empty() {
-                        break;
-                    }
-                    std::thread::sleep(POLL);
-                }
-            }
         }
-        let survivors = verified_survivors(leader, tracked);
+        let survivors = verified_survivors(&tracked);
         if !survivors.is_empty() {
             tracing::warn!(
                 leader = leader_u32,
@@ -435,7 +539,7 @@ mod unix_tree {
     pub(super) fn kill_tree(
         child: &mut Child,
         pgid: Option<i32>,
-        mut tracked: HashMap<i32, String>,
+        mut tracked: HashMap<i32, ProcIdentity>,
     ) -> Vec<u32> {
         let Ok(leader) = i32::try_from(child.id()) else {
             let _ = child.kill();
@@ -444,26 +548,34 @@ mod unix_tree {
         };
 
         // Keep `child` unreaped while signaling so its PID and PGID stay reserved by the OS.
-        let live = collect_targets(leader, pgid, &mut tracked);
-        signal_group_and_targets(pgid, &live, Signal::SIGTERM);
+        snapshot_detached(leader, pgid, &mut tracked);
+        signal_group(pgid, Signal::SIGTERM);
+        signal_detached(&mut tracked, Signal::SIGTERM);
 
         let term_deadline = Instant::now() + TERM_GRACE;
         while Instant::now() < term_deadline {
-            let remaining = collect_targets(leader, pgid, &mut tracked);
-            if remaining.is_empty() && tamma_core::process::exited_unreaped(child).unwrap_or(false)
+            snapshot_detached(leader, pgid, &mut tracked);
+            if tracked.is_empty()
+                && !has_live_group_members(pgid, leader)
+                && tamma_core::process::exited_unreaped(child).unwrap_or(false)
             {
                 break;
             }
             std::thread::sleep(POLL);
         }
 
-        // Escalate to SIGKILL for any surviving group members or identity-verified descendants.
-        let remaining = collect_targets(leader, pgid, &mut tracked);
-        if !remaining.is_empty() || !tamma_core::process::exited_unreaped(child).unwrap_or(false) {
-            signal_group_and_targets(pgid, &remaining, Signal::SIGKILL);
+        // Escalate to SIGKILL for any surviving group members or identity-verified detached children.
+        snapshot_detached(leader, pgid, &mut tracked);
+        if !tracked.is_empty()
+            || has_live_group_members(pgid, leader)
+            || !tamma_core::process::exited_unreaped(child).unwrap_or(false)
+        {
+            signal_group(pgid, Signal::SIGKILL);
+            signal_detached(&mut tracked, Signal::SIGKILL);
             let kill_deadline = Instant::now() + KILL_WAIT;
             while Instant::now() < kill_deadline {
-                if collect_targets(leader, pgid, &mut tracked).is_empty() {
+                snapshot_detached(leader, pgid, &mut tracked);
+                if tracked.is_empty() && !has_live_group_members(pgid, leader) {
                     break;
                 }
                 std::thread::sleep(POLL);
@@ -474,7 +586,7 @@ mod unix_tree {
         let _ = child.kill();
         let _ = child.wait();
 
-        let survivors = verified_survivors(leader, tracked);
+        let survivors = verified_survivors(&tracked);
         if !survivors.is_empty() {
             tracing::warn!(
                 leader = child.id(),
@@ -542,6 +654,7 @@ mod win_job {
     }
 
     /// Resumes the suspended primary thread(s) of `pid` after Job Object assignment.
+    /// Fails if any `ResumeThread` call returns `u32::MAX` or no thread could be resumed.
     pub(super) fn resume_process_threads(pid: u32) -> io::Result<()> {
         // SAFETY: standard ToolHelp thread snapshot.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
@@ -553,19 +666,30 @@ mod win_job {
             ..Default::default()
         };
         let mut resumed_any = false;
+        let mut first_err: Option<io::Error> = None;
         // SAFETY: `snap` is valid and `entry.dwSize` is initialized.
         let mut ok = unsafe { Thread32First(snap, &mut entry) };
         while ok != 0 {
             if entry.th32OwnerProcessID == pid {
                 // SAFETY: opens the thread we just observed owned by `pid`.
                 let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if !thread.is_null() {
-                    // SAFETY: valid thread handle with `THREAD_SUSPEND_RESUME`.
-                    unsafe {
-                        ResumeThread(thread);
-                        CloseHandle(thread);
+                if thread.is_null() {
+                    if first_err.is_none() {
+                        first_err = Some(io::Error::last_os_error());
                     }
-                    resumed_any = true;
+                } else {
+                    // SAFETY: valid thread handle with `THREAD_SUSPEND_RESUME`.
+                    let prev = unsafe { ResumeThread(thread) };
+                    let err = (prev == u32::MAX).then(io::Error::last_os_error);
+                    // SAFETY: closes the thread handle we opened above.
+                    unsafe { CloseHandle(thread) };
+                    if let Some(e) = err {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    } else {
+                        resumed_any = true;
+                    }
                 }
             }
             // SAFETY: iterates the open snapshot.
@@ -573,6 +697,9 @@ mod win_job {
         }
         // SAFETY: closes the valid snapshot handle.
         unsafe { CloseHandle(snap) };
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         if resumed_any {
             Ok(())
         } else {

@@ -499,7 +499,8 @@ impl RpcLauncher for ProcessLauncher {
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&launch.agent_pids)?;
         let mut child =
-            crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
+            crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?)
+                .map_err(not_started)?;
         let pid_guard = launch.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.take_stdin(), child.take_stdout(), child.take_stderr())

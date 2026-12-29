@@ -66,14 +66,12 @@ todo = "warn"
 unwrap_used = "warn"
 
 [target."cfg(unix)".dependencies]
+libc = "0.2"
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "user"] }
 
 [target."cfg(unix)".dev-dependencies]
 # The approval-cost test reads this thread's CPU clock (`approval_gate_tests`).
 nix = { workspace = true, features = ["time"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
 
 [target."cfg(windows)".dependencies]
 junction = "2.1.0"

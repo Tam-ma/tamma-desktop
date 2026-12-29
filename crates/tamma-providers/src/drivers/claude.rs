@@ -83,6 +83,8 @@ impl ClaudeTransport {
 /// Process control for a peer.
 pub(crate) trait PeerProcess: Send {
     fn kill(&mut self);
+    /// Cleans up surviving descendants after a graceful exit on an interrupted turn.
+    fn cleanup_descendants(&mut self) {}
     /// Snapshots live descendants before a graceful protocol interrupt.
     fn snapshot_descendants(&mut self) {}
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
@@ -171,6 +173,10 @@ impl PeerProcess for ChildProcess {
             cb();
         }
         let _survivors = self.child.kill_tree();
+    }
+
+    fn cleanup_descendants(&mut self) {
+        let _survivors = self.child.cleanup_descendants();
     }
 
     fn snapshot_descendants(&mut self) {
@@ -285,7 +291,8 @@ fn spawn_peer(
     cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
     ProviderError::seal_before_launch(&ctx.agent_pids)?;
     let mut child =
-        crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
+        crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?)
+            .map_err(not_started)?;
     let pid_guard = ctx.agent_pids.register(child.id());
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.take_stdin(), child.take_stdout(), child.take_stderr())
@@ -1944,8 +1951,10 @@ fn drive_inner(
     }
 
     peer.close_stdin();
-    if interrupted || !peer.process.wait_for(limits.exit_grace) {
+    if !peer.process.wait_for(limits.exit_grace) {
         peer.process.kill();
+    } else if interrupted {
+        peer.process.cleanup_descendants();
     }
     let stderr = peer.take_stderr();
     if held.is_some() && outcome.is_none() && stderr.trim().is_empty() {

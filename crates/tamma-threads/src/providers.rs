@@ -70,6 +70,9 @@ pub trait ProviderPort: Send + Sync + std::fmt::Debug {
     fn ranking(&self, _role: &str, _project_id: &str) -> Result<Vec<(String, String)>> {
         Ok(Vec::new())
     }
+    /// Cancels live turns belonging to `thread_id` (and `orc-{project_id}` when `include_project_orc`).
+    fn cancel_thread_turns(&self, _project_id: &str, _thread_id: &str, _include_project_orc: bool) {
+    }
     /// `ROLES.NEEDS_RANKING` when accounts exist but nobody ranked this routing role for the
     /// project: a delegation or message asks before any turn starts. Injected ports are ready.
     fn ready(&self, _role: &str, _project_id: &str) -> Result<()> {
@@ -150,6 +153,11 @@ impl ProviderPort for HubProviders {
                 err.into()
             }
         })
+    }
+    fn cancel_thread_turns(&self, project_id: &str, thread_id: &str, include_project_orc: bool) {
+        if let Some(turns) = &self.turns {
+            turns.cancel_thread_turns(project_id, thread_id, include_project_orc);
+        }
     }
     fn ready(&self, role: &str, project_id: &str) -> Result<()> {
         Ok(self.hub.require_role_ranked(project_id, role)?)

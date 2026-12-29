@@ -322,40 +322,11 @@ impl StoreExecutor {
                     return Ok(detail);
                 }
                 if matches!(method, "thread.send" | "thread.steer" | "thread.interrupt") {
-                    // Cancel active turns BEFORE `thread.interrupt` kicks any replacement
-                    // generation, and scope project-wide `orc-*` cancellation to root threads only.
-                    if method == "thread.interrupt" {
-                        if let Some(tid) = p["thread_id"].as_str() {
-                            let detail = threads
-                                .call("thread.get", principal, json!({ "thread_id": tid }))
-                                .ok();
-                            let project_id = p["project_id"]
-                                .as_str()
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    detail.as_ref().and_then(|d| {
-                                        d["project_id"]
-                                            .as_str()
-                                            .or_else(|| d["thread"]["project_id"].as_str())
-                                            .map(str::to_owned)
-                                    })
-                                })
-                                .unwrap_or_default();
-                            let is_root = detail.as_ref().is_some_and(|d| {
-                                d["parent_thread_id"].is_null()
-                                    && d["thread"]["parent_thread_id"].is_null()
-                            });
-                            state.turns.cancel_thread_turns(&project_id, tid, is_root);
-                        }
-                    }
-                    threads
-                        .remote_delivery(method, principal, &c.command_id, p)
-                        .map_err(|e| failed(e.message))
+                    threads.remote_delivery(method, principal, &c.command_id, p)
                 } else {
-                    threads
-                        .call(method, principal, p)
-                        .map_err(|e| failed(e.message))
+                    threads.call(method, principal, p)
                 }
+                .map_err(|e| failed(e.message))
             }
             "orc.prompt" | "inbox.list" | "task.respond" | "workflow.read" | "workflow.list" => {
                 let method = match c.method.as_str() {
