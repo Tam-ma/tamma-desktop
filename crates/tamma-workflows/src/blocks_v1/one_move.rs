@@ -3,9 +3,46 @@
 //! `report`), durable report-before-send, stop-before-start/report handling, and the late-no
 //! `"begun"` border (`not_begun` vs `begun` with durable `late_no_hold`).
 
-use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::error::Result;
+
+/// Per-run mutex registry ensuring all state transitions for a run serialize under one lock.
+#[derive(Debug, Default)]
+pub struct RunLocks {
+    inner: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl RunLocks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs `f` while holding the exclusive per-run lock for `run_id`.
+    pub fn with_lock<T>(&self, run_id: &str, f: impl FnOnce() -> T) -> T {
+        let lock = {
+            let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            map.entry(run_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        f()
+    }
+}
+
+fn with_immediate_tx<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
+}
 
 /// Priority order of the seven events under one per-run lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -202,120 +239,158 @@ pub fn save_state(conn: &Connection, st: &RunMoveState, now: &str) -> Result<()>
     Ok(())
 }
 
-/// Persists a block report BEFORE transmitting it. Never overwrites a persisted person stop.
+/// Persists a block report BEFORE transmitting it inside an immediate transaction.
+/// Never overwrites a persisted person stop.
 pub fn save_pending_report(
-    conn: &Connection,
+    conn: &mut Connection,
     run_id: &str,
     report_json: &str,
     now: &str,
 ) -> Result<RunMoveState> {
-    let mut st = load_state(conn, run_id)?;
-    if st.stopped_by_person {
-        return Ok(st);
-    }
-    st.pending_report = Some(report_json.to_owned());
-    st.report_in_flight = false;
-    save_state(conn, &st, now)?;
-    Ok(st)
+    with_immediate_tx(conn, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        if st.stopped_by_person {
+            return Ok(st);
+        }
+        st.pending_report = Some(report_json.to_owned());
+        st.report_in_flight = false;
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
 }
 
-/// Records the Stop button press atomically. After this, `next_outbound_action` ALWAYS returns
-/// [`OutboundAction::SendEnd`] (never the saved report), even after a crash and restart.
-pub fn record_person_stop(conn: &Connection, run_id: &str, now: &str) -> Result<RunMoveState> {
-    let mut st = load_state(conn, run_id)?;
-    st.stopped_by_person = true;
-    st.pending_report = None;
-    st.report_in_flight = false;
-    save_state(conn, &st, now)?;
-    Ok(st)
+/// Records the Stop button press atomically inside an immediate transaction. After this,
+/// `next_outbound_action` ALWAYS returns [`OutboundAction::SendEnd`] (never the saved report),
+/// even after a crash and restart.
+pub fn record_person_stop(conn: &mut Connection, run_id: &str, now: &str) -> Result<RunMoveState> {
+    with_immediate_tx(conn, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.stopped_by_person = true;
+        st.pending_report = None;
+        st.report_in_flight = false;
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
 }
 
 /// Records that `end` returned `unknown_run` (e.g. stop before `start` was answered): marks
 /// `needs_where_recheck = true` so the app checks `where` / open runs on reconnect.
-pub fn record_stop_unknown_run(conn: &Connection, run_id: &str, now: &str) -> Result<RunMoveState> {
-    let mut st = load_state(conn, run_id)?;
-    st.stopped_by_person = true;
-    st.needs_where_recheck = true;
-    save_state(conn, &st, now)?;
-    Ok(st)
+pub fn record_stop_unknown_run(
+    conn: &mut Connection,
+    run_id: &str,
+    now: &str,
+) -> Result<RunMoveState> {
+    with_immediate_tx(conn, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.stopped_by_person = true;
+        st.needs_where_recheck = true;
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
 }
 
-/// Handles a late `no` against the last onward answer under the per-run lock.
-pub fn apply_late_no(conn: &Connection, run_id: &str, now: &str) -> Result<LateNoOutcome> {
-    let mut st = load_state(conn, run_id)?;
-    match &st.begun {
-        BegunState::NotBegun => {
-            // Take back any saved report that has not gone out yet.
-            if !st.report_in_flight {
-                st.pending_report = None;
+/// Handles a late `no` against the last onward answer inside an immediate transaction.
+/// When `BegunState::NotBegun`, voids the saved `yes` row (`last_question_id`) in
+/// `blocks_v1_answers` and takes back any unsent report atomically.
+pub fn apply_late_no(
+    conn: &mut Connection,
+    run_id: &str,
+    last_question_id: Option<&str>,
+    now: &str,
+) -> Result<LateNoOutcome> {
+    with_immediate_tx(conn, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        match &st.begun {
+            BegunState::NotBegun => {
+                if !st.report_in_flight {
+                    st.pending_report = None;
+                }
+                if let Some(qid) = last_question_id {
+                    let has_answers: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'blocks_v1_answers'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if has_answers > 0 {
+                        tx.execute(
+                            "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2",
+                            params![run_id, qid],
+                        )?;
+                    }
+                }
+                save_state(tx, &st, now)?;
+                Ok(LateNoOutcome::RevertedToQuestionWithNo)
             }
-            save_state(conn, &st, now)?;
-            Ok(LateNoOutcome::RevertedToQuestionWithNo)
+            other => {
+                let what_begun = other.clone();
+                st.late_no_hold = true;
+                save_state(tx, &st, now)?;
+                Ok(LateNoOutcome::HeldForPersonDecision { what_begun })
+            }
         }
-        other => {
-            let what_begun = other.clone();
-            st.late_no_hold = true;
-            save_state(conn, &st, now)?;
-            Ok(LateNoOutcome::HeldForPersonDecision { what_begun })
-        }
-    }
+    })
 }
 
 /// Handles a clear server refusal of a block report (e.g. subscription ended while the block is
 /// still open): resets `report_in_flight` and, if `late_no_stop_pressed` was recorded, keeps the
-/// run ending as `stopped` rather than re-sending the refused report.
+/// run ending as `stopped` rather than re-sending the refused report. If only `late_no_hold` was
+/// set (not "Stop it"), takes back the refused report and clears `late_no_hold` so the run returns
+/// cleanly to the question without remaining stuck.
 pub fn on_report_clearly_refused(
-    conn: &Connection,
+    conn: &mut Connection,
     run_id: &str,
     now: &str,
 ) -> Result<RunMoveState> {
-    let mut st = load_state(conn, run_id)?;
-    st.report_in_flight = false;
-    if st.late_no_stop_pressed {
-        // "Stop it" keeps the meaning of the card the person saw: end the run (`stopped`),
-        // never re-send the refused report.
-        st.pending_report = Some("stopped".into());
-    } else if st.late_no_hold {
-        // Only "No, not this" was pressed before the refusal: nothing begun, take back the
-        // refused report so it is never re-sent even after paying again.
-        st.pending_report = None;
-        st.begun = BegunState::NotBegun;
-    }
-    save_state(conn, &st, now)?;
-    Ok(st)
+    with_immediate_tx(conn, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.report_in_flight = false;
+        if st.late_no_stop_pressed {
+            st.pending_report = Some("stopped".into());
+        } else if st.late_no_hold {
+            st.pending_report = None;
+            st.begun = BegunState::NotBegun;
+            st.late_no_hold = false;
+        }
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
 }
 
 /// Records a message arriving while a report is in flight; when the server answers, call
 /// [`resolve_message_after_report`].
 pub fn record_message_during_report(
-    conn: &Connection,
+    conn: &mut Connection,
     run_id: &str,
     message: &str,
     now: &str,
 ) -> Result<RunMoveState> {
-    let mut st = load_state(conn, run_id)?;
-    st.pending_message = Some(message.to_owned());
-    save_state(conn, &st, now)?;
-    Ok(st)
+    with_immediate_tx(conn, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.pending_message = Some(message.to_owned());
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
 }
 
 /// Resolves a message that arrived while a report was in flight:
 /// - If `run_ended == true`, moves the message to `draft_message` (never auto-starts a new run).
 /// - If `run_ended == false`, leaves it as `pending_message` so it opens in the next block.
 pub fn resolve_message_after_report(
-    conn: &Connection,
+    conn: &mut Connection,
     run_id: &str,
     run_ended: bool,
     now: &str,
 ) -> Result<RunMoveState> {
-    let mut st = load_state(conn, run_id)?;
-    if run_ended {
-        if let Some(msg) = st.pending_message.take() {
-            st.draft_message = Some(msg);
+    with_immediate_tx(conn, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        if run_ended {
+            if let Some(msg) = st.pending_message.take() {
+                st.draft_message = Some(msg);
+            }
         }
-    }
-    save_state(conn, &st, now)?;
-    Ok(st)
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
 }
 
 /// Decides the next outbound server action from durable state (including after a restart).

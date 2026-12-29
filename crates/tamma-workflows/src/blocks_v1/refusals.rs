@@ -9,7 +9,7 @@
 //! - A `no` voids every unused `yes` for the same thing; a `yes` to a start counts for ONE start
 //!   and is consumed when the start is written (even if the AI breaks off).
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 use crate::error::Result;
 
@@ -178,25 +178,14 @@ pub fn grant_single_start_yes(
     Ok(())
 }
 
-/// Atomically consumes a single-use `yes` for `target`. Returns `true` iff one was present and
-/// consumed (a second call returns `false`).
+/// Atomically consumes a single-use `yes` for `target` in a single `DELETE` statement so two
+/// concurrent consumers can never both succeed. Returns `true` iff a grant was deleted.
 pub fn consume_single_start_yes(conn: &Connection, run_id: &str, target: &str) -> Result<bool> {
-    let existed: Option<String> = conn
-        .query_row(
-            "SELECT target FROM blocks_v1_single_yes WHERE run_id = ?1 AND target = ?2",
-            params![run_id, target],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if existed.is_some() {
-        conn.execute(
-            "DELETE FROM blocks_v1_single_yes WHERE run_id = ?1 AND target = ?2",
-            params![run_id, target],
-        )?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let deleted = conn.execute(
+        "DELETE FROM blocks_v1_single_yes WHERE run_id = ?1 AND target = ?2",
+        params![run_id, target],
+    )?;
+    Ok(deleted > 0)
 }
 
 /// Voids any unused single-use `yes` for `(run_id, target)`.

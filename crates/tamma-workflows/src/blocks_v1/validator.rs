@@ -353,7 +353,8 @@ pub fn validate_flow_for_piece(spec: &Value, supported_piece: u32) -> Result<(),
         }
     }
 
-    // `settings`: piece 1 forbids word settings (`type == "word"` or `from_project`).
+    // `settings`: piece 1 forbids word settings (`type == "word"` or `from_project`) and enforces
+    // strict allowlists on every setting definition.
     if let Some(settings) = obj.get("settings") {
         let Some(m) = settings.as_object() else {
             return Err(ValidationError::new(
@@ -363,10 +364,11 @@ pub fn validate_flow_for_piece(spec: &Value, supported_piece: u32) -> Result<(),
             ));
         };
         for (name, def) in m {
+            let s_at = format!("flow.settings.{name}");
             let Some(dm) = def.as_object() else {
                 return Err(ValidationError::new(
                     "bad_setting",
-                    format!("flow.settings.{name}"),
+                    &s_at,
                     "setting must be an object",
                 ));
             };
@@ -374,11 +376,29 @@ pub fn validate_flow_for_piece(spec: &Value, supported_piece: u32) -> Result<(),
                 || dm.contains_key("values")
                 || dm.contains_key("from_project")
             {
-                return Err(ValidationError::not_built_yet(format!(
-                    "flow.settings.{name}"
-                )));
+                return Err(ValidationError::not_built_yet(s_at));
+            }
+            let is_list = dm.get("default").is_some_and(Value::is_array);
+            let allowed: &[&str] = if is_list {
+                &["default", "about"]
+            } else {
+                &["default", "about", "max"]
+            };
+            for k in dm.keys() {
+                if !allowed.contains(&k.as_str()) {
+                    return Err(ValidationError::new(
+                        "unknown_field",
+                        format!("{s_at}.{k}"),
+                        format!("unknown setting field `{k}`"),
+                    ));
+                }
             }
         }
+    }
+
+    // Top-level `loops` (outer counters): strict allowlist.
+    if let Some(loops) = obj.get("loops") {
+        validate_loops_for_piece(loops, "flow.loops", true)?;
     }
 
     // `stages`: piece 1 requires several blocks (> 1); a single block alone is piece 3.
@@ -438,7 +458,8 @@ pub fn validate_block_for_piece(
         }
     }
 
-    // `state`: piece 1 forbids `action`-filled fields and `id` fields.
+    // `state`: piece 1 forbids `action`-filled fields and `id` fields, and enforces strict
+    // allowlists on every state field definition.
     let state = obj.get("state").and_then(Value::as_object).ok_or_else(|| {
         ValidationError::new("state_missing", format!("{at}.state"), "missing state")
     })?;
@@ -450,8 +471,32 @@ pub fn validate_block_for_piece(
         if fm.contains_key("action") {
             return Err(ValidationError::not_built_yet(f_at));
         }
-        if fm.get("type").and_then(Value::as_str) == Some("id") {
+        let field_type = fm.get("type").and_then(Value::as_str).ok_or_else(|| {
+            ValidationError::new("type_not_allowed", &f_at, "missing or invalid state type")
+        })?;
+        if field_type == "id" {
             return Err(ValidationError::not_built_yet(f_at));
+        }
+        let allowed: &[&str] = match field_type {
+            "bool" => &["type", "default", "used_by", "why"],
+            "number" => &["type", "min", "max", "default", "used_by", "why"],
+            "word" => &["type", "values", "default", "used_by", "why"],
+            _ => {
+                return Err(ValidationError::new(
+                    "type_not_allowed",
+                    &f_at,
+                    format!("unsupported state type `{field_type}`"),
+                ));
+            }
+        };
+        for k in fm.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(ValidationError::new(
+                    "unknown_field",
+                    format!("{f_at}.{k}"),
+                    format!("unknown state field `{k}`"),
+                ));
+            }
         }
     }
 
@@ -489,18 +534,8 @@ pub fn validate_block_for_piece(
             )));
         }
     }
-    if let Some(loops) = inside.get("loops").and_then(Value::as_object) {
-        for (lname, ldef) in loops {
-            if ldef
-                .get("max")
-                .and_then(Value::as_object)
-                .is_some_and(|m| m.contains_key("list"))
-            {
-                return Err(ValidationError::not_built_yet(format!(
-                    "{at}.inside.loops.{lname}"
-                )));
-            }
-        }
+    if let Some(loops) = inside.get("loops") {
+        validate_loops_for_piece(loops, &format!("{at}.inside.loops"), false)?;
     }
 
     let inner_stages = inside
@@ -753,6 +788,66 @@ fn validate_step_for_piece(step: &Value, at: &str) -> Result<(), ValidationError
     Ok(())
 }
 
+fn validate_loops_for_piece(loops: &Value, at: &str, outer: bool) -> Result<(), ValidationError> {
+    let Some(map) = loops.as_object() else {
+        return Err(ValidationError::new(
+            "wrong_type",
+            at,
+            "loops must be an object",
+        ));
+    };
+    let allowed_loop_keys: &[&str] = if outer { &["max"] } else { &["max", "state"] };
+    for (lname, ldef) in map {
+        let l_at = format!("{at}.{lname}");
+        let Some(lm) = ldef.as_object() else {
+            return Err(ValidationError::new(
+                "wrong_type",
+                &l_at,
+                "loop definition must be an object",
+            ));
+        };
+        for k in lm.keys() {
+            if !allowed_loop_keys.contains(&k.as_str()) {
+                return Err(ValidationError::new(
+                    "unknown_field",
+                    format!("{l_at}.{k}"),
+                    format!("unknown loop field `{k}`"),
+                ));
+            }
+        }
+        let max_val = lm.get("max").ok_or_else(|| {
+            ValidationError::new("missing_field", format!("{l_at}.max"), "missing loop max")
+        })?;
+        let Some(mm) = max_val.as_object() else {
+            return Err(ValidationError::new(
+                "wrong_type",
+                format!("{l_at}.max"),
+                "loop max must be an object",
+            ));
+        };
+        if mm.contains_key("list") {
+            return Err(ValidationError::not_built_yet(format!("{l_at}.max")));
+        }
+        for k in mm.keys() {
+            if k != "setting" {
+                return Err(ValidationError::new(
+                    "unknown_field",
+                    format!("{l_at}.max.{k}"),
+                    format!("unknown loop max field `{k}`"),
+                ));
+            }
+        }
+        if !mm.contains_key("setting") {
+            return Err(ValidationError::new(
+                "missing_field",
+                format!("{l_at}.max.setting"),
+                "loop max must name a setting",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_way_for_piece(
     way: &Value,
     at: &str,
@@ -774,6 +869,15 @@ fn validate_way_for_piece(
     };
 
     if let Some(cond) = obj.get("if") {
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "if" | "then" | "else") {
+                return Err(ValidationError::new(
+                    "unknown_field",
+                    format!("{at}.{k}"),
+                    format!("unknown conditional route field `{k}`"),
+                ));
+            }
+        }
         let Some(cm) = cond.as_object() else {
             return Err(ValidationError::new(
                 "bad_test",
@@ -784,24 +888,76 @@ fn validate_way_for_piece(
         if cm.contains_key("any") || cm.contains_key("setting") {
             return Err(ValidationError::not_built_yet(format!("{at}.if")));
         }
-        if let Some(then_w) = obj.get("then") {
-            validate_way_for_piece(then_w, &format!("{at}.then"), outer, depth + 1)?;
+        let valid_cond = cm.len() == 2
+            && cm.contains_key("field")
+            && (cm.contains_key("is") || cm.contains_key("at_least"));
+        if !valid_cond {
+            return Err(ValidationError::new(
+                "bad_test",
+                format!("{at}.if"),
+                "if test must specify field with `is` or `at_least`",
+            ));
         }
-        if let Some(else_w) = obj.get("else") {
-            validate_way_for_piece(else_w, &format!("{at}.else"), outer, depth + 1)?;
-        }
+        let then_w = obj.get("then").ok_or_else(|| {
+            ValidationError::new("missing_field", format!("{at}.then"), "missing `then`")
+        })?;
+        let else_w = obj.get("else").ok_or_else(|| {
+            ValidationError::new("missing_field", format!("{at}.else"), "missing `else`")
+        })?;
+        validate_way_for_piece(then_w, &format!("{at}.then"), outer, depth + 1)?;
+        validate_way_for_piece(else_w, &format!("{at}.else"), outer, depth + 1)?;
         return Ok(());
     }
 
-    if obj.contains_key("end") && obj.contains_key("loop") {
+    let has_goto = obj.contains_key("goto");
+    let has_end = obj.contains_key("end");
+    if has_goto == has_end {
+        return Err(ValidationError::new(
+            "bad_way",
+            at,
+            "route object must specify exactly one of `goto` or `end`",
+        ));
+    }
+
+    for k in obj.keys() {
+        let allowed = match k.as_str() {
+            "goto" | "end" | "loop" | "else" | "reset" => true,
+            "set" | "outside" => !outer,
+            "because" => !outer && has_end,
+            _ => false,
+        };
+        if !allowed {
+            return Err(ValidationError::new(
+                "unknown_field",
+                format!("{at}.{k}"),
+                format!("unknown route field `{k}`"),
+            ));
+        }
+    }
+
+    if has_end && obj.contains_key("loop") {
         return Err(ValidationError::not_built_yet(at));
     }
 
-    if let Some(set_map) = obj.get("set").and_then(Value::as_object) {
-        for (sk, sv) in set_map {
+    if let Some(set_map) = obj.get("set") {
+        let Some(sm_all) = set_map.as_object() else {
+            return Err(ValidationError::new(
+                "wrong_type",
+                format!("{at}.set"),
+                "set must be an object",
+            ));
+        };
+        for (sk, sv) in sm_all {
             if let Some(sm) = sv.as_object() {
                 if sm.contains_key("run") || sm.contains_key("count") {
                     return Err(ValidationError::not_built_yet(format!("{at}.set.{sk}")));
+                }
+                if sm.len() != 1 || !sm.contains_key("input") {
+                    return Err(ValidationError::new(
+                        "bad_value",
+                        format!("{at}.set.{sk}"),
+                        "invalid state value expression",
+                    ));
                 }
             }
         }

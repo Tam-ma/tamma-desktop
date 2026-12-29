@@ -94,17 +94,21 @@ pub fn scan_and_clean(
         "AKIA",
         "AIza",
     ] {
-        while let Some(start) = out.find(prefix) {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let start = search_from + rel;
             let end = out[start..]
                 .find(|c: char| {
                     c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
                 })
                 .map_or(out.len(), |off| start + off);
             if end - start < prefix.len() + 6 {
-                break;
+                search_from = end;
+                continue;
             }
             out.replace_range(start..end, "[REDACTED]");
             redacted_count += 1;
+            search_from = start + "[REDACTED]".len();
         }
     }
 

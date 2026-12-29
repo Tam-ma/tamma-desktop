@@ -159,8 +159,9 @@ pub fn validate_and_record_answer(
         });
     }
 
-    // For a `yes`, both the shown version/digest AND the shown open points must still match live.
-    if answer.is_yes {
+    // For any `yes` or checked tick, both the shown version/digest AND the shown open points must
+    // still match live; a stale non-yes answer with tick checked cannot settle points either.
+    if answer.is_yes || answer.tick_checked {
         if live.version != card.shown_version || live.digest != card.shown_digest {
             return Ok(AnswerOutcome::VoidReask {
                 reason: "content_changed",

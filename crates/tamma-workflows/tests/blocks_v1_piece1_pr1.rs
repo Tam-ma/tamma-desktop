@@ -183,6 +183,56 @@ fn piece1_allowlist_accepts_valid_and_refuses_later_pieces_unknowns_and_odd_valu
         "unknown_field"
     );
 
+    // Unknown fields inside settings, state, loops, and route objects are also rejected.
+    let mut unk_setting = valid.clone();
+    unk_setting["settings"] = json!({"retries": {"default": 2, "extra": true}});
+    assert_eq!(
+        validator::validate_flow_for_piece(&unk_setting, 1)
+            .unwrap_err()
+            .code,
+        "unknown_field"
+    );
+
+    let mut unk_state = valid.clone();
+    unk_state["stages"][0]["state"] = json!({
+        "flag": {"type": "bool", "default": false, "used_by": ["draft"], "why": "test", "extra": 1}
+    });
+    assert_eq!(
+        validator::validate_flow_for_piece(&unk_state, 1)
+            .unwrap_err()
+            .code,
+        "unknown_field"
+    );
+
+    let mut unk_loop = valid.clone();
+    unk_loop["stages"][0]["inside"]["loops"] = json!({
+        "tries": {"max": {"setting": "retries"}, "extra": true}
+    });
+    assert_eq!(
+        validator::validate_flow_for_piece(&unk_loop, 1)
+            .unwrap_err()
+            .code,
+        "unknown_field"
+    );
+
+    let mut bad_route = valid.clone();
+    bad_route["stages"][0]["routes"]["ready"] = json!({"bogus": "x"});
+    assert_eq!(
+        validator::validate_flow_for_piece(&bad_route, 1)
+            .unwrap_err()
+            .code,
+        "bad_way"
+    );
+
+    let mut unk_route_field = valid.clone();
+    unk_route_field["stages"][0]["routes"]["ready"] = json!({"end": "done", "extra": 1});
+    assert_eq!(
+        validator::validate_flow_for_piece(&unk_route_field, 1)
+            .unwrap_err()
+            .code,
+        "unknown_field"
+    );
+
     // Closed `done_when`: only `"document"` is accepted.
     let mut bad_done_when = valid.clone();
     bad_done_when["stages"][0]["inside"]["stages"][0]["done_when"] = json!("changed_files");
@@ -287,6 +337,12 @@ fn safety_floor_scrubs_private_values_fails_closed_on_uncleanable_and_prepends_r
         saved
     );
 
+    // Short token prefix followed later by a real secret still scrubs the real secret.
+    let short_then_real =
+        safety::scan_and_clean("mention ghp_short then real ghp_1234567890abcdef", &[]).unwrap();
+    assert!(short_then_real.text.contains("ghp_short"));
+    assert!(!short_then_real.text.contains("ghp_1234567890abcdef"));
+
     // Uncleanable text (NUL byte or unterminated PEM block) fails closed and is never saved.
     assert!(safety::scan_and_clean("bad\0text", &[]).is_err());
     assert!(safety::scan_and_clean("-----BEGIN PRIVATE KEY-----\nabc", &[]).is_err());
@@ -384,6 +440,31 @@ fn yes_to_what_was_shown_enforces_unshowable_staleness_and_tick_limits() {
         }
     );
 
+    // Stale non-yes answer with tick checked is also voided so it cannot settle points on newer work.
+    let stale_non_yes_tick = CardAnswer {
+        question_id: "q-1".into(),
+        choice: "rework".into(),
+        is_yes: false,
+        tick_checked: true,
+        words: None,
+        answered_by: Answerer::Person,
+        opens_new_point: false,
+    };
+    assert_eq!(
+        approvals::validate_and_record_answer(
+            &conn,
+            &card,
+            &stale_non_yes_tick,
+            &changed_live,
+            "rework",
+            "t1"
+        )
+        .unwrap(),
+        AnswerOutcome::VoidReask {
+            reason: "content_changed"
+        }
+    );
+
     // Person says yes with tick on normal card: settles `pt-check`, NEVER settles `UnreadableMessage`.
     assert_eq!(
         approvals::validate_and_record_answer(&conn, &card, &person_yes, &live, "done", "t1")
@@ -423,6 +504,7 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
     let open = || {
         let c = Connection::open(&db_path).unwrap();
         one_move::ensure_tables(&c).unwrap();
+        approvals::ensure_tables(&c).unwrap();
         c
     };
 
@@ -443,22 +525,27 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
         vec!["stop", "taken_back", "no", "msg", "yes", "result", "report"]
     );
 
-    // Test 5: "stop, then closed, before saved report" -> after reopen, sends `end` never report.
+    // Test 5: "stop, then closed, before saved report" -> after reopen, sends `end` never report,
+    // and a subsequent `save_pending_report` cannot overwrite the persisted stop.
     {
-        let conn = open();
-        one_move::save_pending_report(&conn, "run-stop", "{\"result\":\"ready\"}", "t1").unwrap();
-        one_move::record_person_stop(&conn, "run-stop", "t2").unwrap();
+        let mut conn = open();
+        one_move::save_pending_report(&mut conn, "run-stop", "{\"result\":\"ready\"}", "t1")
+            .unwrap();
+        one_move::record_person_stop(&mut conn, "run-stop", "t2").unwrap();
+        one_move::save_pending_report(&mut conn, "run-stop", "{\"result\":\"late\"}", "t2b")
+            .unwrap();
     }
     {
         let conn = open();
         let st = one_move::load_state(&conn, "run-stop").unwrap();
         assert_eq!(one_move::next_outbound_action(&st), OutboundAction::SendEnd);
+        assert_eq!(st.pending_report, None);
     }
 
     // Test 7: stop before `start` answered -> `unknown_run` records `needs_where_recheck`.
     {
-        let conn = open();
-        one_move::record_stop_unknown_run(&conn, "run-early", "t3").unwrap();
+        let mut conn = open();
+        one_move::record_stop_unknown_run(&mut conn, "run-early", "t3").unwrap();
     }
     {
         let conn = open();
@@ -466,22 +553,77 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
         assert!(st.stopped_by_person && st.needs_where_recheck);
     }
 
-    // Late no before `begun` reverts and takes back unsent report.
+    // Late no before `begun` reverts, takes back unsent report, and deletes the saved yes answer.
     {
-        let conn = open();
-        one_move::save_pending_report(&conn, "run-late-1", "{\"result\":\"ok\"}", "t4").unwrap();
+        let mut conn = open();
+        let card = ShownCard {
+            question_id: "q-late-1".into(),
+            run_id: "run-late-1".into(),
+            step_id: "review".into(),
+            shown_version: 1,
+            shown_digest: "d1".into(),
+            work_showable: true,
+            open_points: vec![],
+            is_points_card: false,
+            tick_default: false,
+        };
+        let live = LiveWorkSnapshot {
+            version: 1,
+            digest: "d1".into(),
+            open_points: vec![],
+        };
+        let yes = CardAnswer {
+            question_id: "q-late-1".into(),
+            choice: "accept".into(),
+            is_yes: true,
+            tick_checked: false,
+            words: None,
+            answered_by: Answerer::Person,
+            opens_new_point: false,
+        };
+        approvals::validate_and_record_answer(&conn, &card, &yes, &live, "done", "t4a").unwrap();
+        one_move::save_pending_report(&mut conn, "run-late-1", "{\"result\":\"ok\"}", "t4")
+            .unwrap();
         assert_eq!(
-            one_move::apply_late_no(&conn, "run-late-1", "t5").unwrap(),
+            one_move::apply_late_no(&mut conn, "run-late-1", Some("q-late-1"), "t5").unwrap(),
             LateNoOutcome::RevertedToQuestionWithNo
         );
         let st = one_move::load_state(&conn, "run-late-1").unwrap();
         assert_eq!(st.pending_report, None);
+        let saved_yes_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocks_v1_answers WHERE run_id = 'run-late-1' AND question_id = 'q-late-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_yes_count, 0);
     }
 
     // Late no after `begun` persists `late_no_hold` across restart and holds outbound report;
+    // clear refusal without "Stop it" clears `late_no_hold` and takes back the report;
     // pressing "Stop it" keeps `stopped` even if server later clearly refuses the report.
     {
-        let conn = open();
+        let mut conn = open();
+        let mut st = one_move::load_state(&conn, "run-late-clear").unwrap();
+        st.pending_report = Some("{\"result\":\"done\"}".into());
+        st.report_in_flight = true;
+        st.begun = BegunState::ReportMayHaveGoneOut {
+            block_id: "b1".into(),
+        };
+        one_move::save_state(&conn, &st, "t6a").unwrap();
+        assert!(matches!(
+            one_move::apply_late_no(&mut conn, "run-late-clear", None, "t6b").unwrap(),
+            LateNoOutcome::HeldForPersonDecision { .. }
+        ));
+        let reverted =
+            one_move::on_report_clearly_refused(&mut conn, "run-late-clear", "t6c").unwrap();
+        assert!(!reverted.late_no_hold);
+        assert_eq!(reverted.pending_report, None);
+        assert_eq!(reverted.begun, BegunState::NotBegun);
+    }
+    {
+        let mut conn = open();
         let mut st = one_move::load_state(&conn, "run-late-2").unwrap();
         st.pending_report = Some("{\"result\":\"done\"}".into());
         st.report_in_flight = true;
@@ -491,12 +633,12 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
         one_move::save_state(&conn, &st, "t6").unwrap();
 
         assert!(matches!(
-            one_move::apply_late_no(&conn, "run-late-2", "t7").unwrap(),
+            one_move::apply_late_no(&mut conn, "run-late-2", None, "t7").unwrap(),
             LateNoOutcome::HeldForPersonDecision { .. }
         ));
     }
     {
-        let conn = open();
+        let mut conn = open();
         let mut st = one_move::load_state(&conn, "run-late-2").unwrap();
         assert_eq!(
             one_move::next_outbound_action(&st),
@@ -504,15 +646,17 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
         );
         st.late_no_stop_pressed = true;
         one_move::save_state(&conn, &st, "t8").unwrap();
-        let after_refusal = one_move::on_report_clearly_refused(&conn, "run-late-2", "t9").unwrap();
+        let after_refusal =
+            one_move::on_report_clearly_refused(&mut conn, "run-late-2", "t9").unwrap();
         assert_eq!(after_refusal.pending_report.as_deref(), Some("stopped"));
     }
 
     // Message during in-flight report becomes draft when run ended.
     {
-        let conn = open();
-        one_move::record_message_during_report(&conn, "run-msg", "also check X", "t10").unwrap();
-        let st = one_move::resolve_message_after_report(&conn, "run-msg", true, "t11").unwrap();
+        let mut conn = open();
+        one_move::record_message_during_report(&mut conn, "run-msg", "also check X", "t10")
+            .unwrap();
+        let st = one_move::resolve_message_after_report(&mut conn, "run-msg", true, "t11").unwrap();
         assert_eq!(st.pending_message, None);
         assert_eq!(st.draft_message.as_deref(), Some("also check X"));
     }
