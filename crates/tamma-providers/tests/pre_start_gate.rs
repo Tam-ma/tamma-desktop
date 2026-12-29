@@ -1,7 +1,8 @@
 //! Tests for the central pre-start gate in [`ProviderHub::run_turn_inner`]:
 //! 1. Every AI attempt (initial start, failover, direct `run_turn`, `run_turn_streaming`,
 //!    `ActiveTurnRegistry`) invokes `PreStartGate::check`.
-//! 2. `spend_over_limit` denies metered accounts while allowing subscription accounts.
+//! 2. `spend_over_limit` denies metered API accounts while allowing subscription and local
+//!    accounts.
 //! 3. Denying permission between attempt 1 and failover attempt 2 stops attempt 2 before start.
 //! 4. Anti-bypass ratchet: fails if any production crate calls `ProviderDriver::run_turn` or
 //!    `run_turn_streaming` outside `crates/tamma-providers/src/hub.rs`.
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tamma_core::ErrorCode;
 use tamma_providers::clock::SystemClock;
 use tamma_providers::driver::{CollectingSink, ErrorKind, ProviderError, TurnExecutionContext};
 use tamma_providers::drivers::ScriptedFactory;
@@ -44,7 +46,7 @@ fn rig() -> (tempfile::TempDir, Arc<ScriptedFactory>, Arc<ProviderHub>) {
         "account": "primary@example.com",
         "account_home": "isolated",
         "display_name": "Primary",
-        "billing": "api_key",
+        "billing": "api",
         "models": ["m"],
     })))
     .unwrap();
@@ -104,7 +106,10 @@ fn pre_start_gate_runs_before_every_attempt_including_failover() {
     // Attempt 1 fails with a retryable error, triggering failover to `backup`.
     factory
         .account("primary")
-        .fail_next(ProviderError::new(ErrorKind::Transient, "transient error"));
+        .fail_next_turn(ProviderError::new(
+            ErrorKind::Unavailable,
+            "transient error",
+        ));
 
     let turn: tamma_providers::hub::TurnSpec = spec(json!({
         "workflow_id": "wf-failover",
@@ -113,7 +118,12 @@ fn pre_start_gate_runs_before_every_attempt_including_failover() {
     }));
     let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
     let err = hub.run_turn_streaming(turn, &exec).unwrap_err();
-    assert_eq!(err.code, "TURN.NOT_ALLOWED", "{err:?}");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert_eq!(
+        err.data.as_ref().and_then(|d| d["reason"].as_str()),
+        Some("permission_revoked"),
+        "{err:?}"
+    );
     assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
     // Primary ran once; backup was blocked BEFORE starting.
     assert_eq!(factory.account("primary").counters().turns, 1);
@@ -121,7 +131,7 @@ fn pre_start_gate_runs_before_every_attempt_including_failover() {
 }
 
 #[test]
-fn default_gate_blocks_metered_over_limit_but_allows_subscription() {
+fn default_gate_blocks_metered_api_over_limit_but_allows_subscription_and_local() {
     use tamma_providers::pre_start::DefaultPreStartGate;
 
     let gate = DefaultPreStartGate;
@@ -132,7 +142,7 @@ fn default_gate_blocks_metered_over_limit_but_allows_subscription() {
         stage_id: None,
         instance_id: "primary",
         driver: "claude",
-        is_subscription: false,
+        is_metered_api: true,
         attempt_index: 0,
         write_turn: true,
         spend_over_limit: true,
@@ -145,23 +155,23 @@ fn default_gate_blocks_metered_over_limit_but_allows_subscription() {
                 ..
             }
         ),
-        "metered account over project spend limit must be denied"
+        "metered API account over project spend limit must be denied"
     );
 
-    let subscription = PreStartRequest {
-        is_subscription: true,
+    let non_metered = PreStartRequest {
+        is_metered_api: false,
         ..metered
     };
     assert_eq!(
-        gate.check(&subscription),
+        gate.check(&non_metered),
         PreStartVerdict::Allow,
-        "subscription accounts have no money limit"
+        "subscription and local accounts have no cash spend limit"
     );
 }
 
 /// Ratchet test: no production code outside `crates/tamma-providers/src/hub.rs` may call
-/// `.run_turn(` or `.run_turn_streaming(` on a `ProviderDriver` directly (bypassing
-/// `ProviderHub::run_turn_inner` and its central `PreStartGate`).
+/// `.run_turn(` or `.run_turn_streaming(` on a `ProviderDriver` (any receiver other than
+/// `ProviderHub` itself) and bypass `ProviderHub::run_turn_inner` and its central `PreStartGate`.
 #[test]
 fn no_production_caller_bypasses_provider_hub_run_turn_inner() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -173,6 +183,41 @@ fn no_production_caller_bypasses_provider_hub_run_turn_inner() {
         "Found direct ProviderDriver::run_turn* call(s) bypassing ProviderHub::run_turn_inner:\n{}",
         violations.join("\n")
     );
+}
+
+fn strip_cfg_test_blocks(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed == "#[cfg(test)]" {
+            // Skip the following item/block (either `{ ... }` or single `;` item).
+            i += 1;
+            let mut depth = 0i32;
+            let mut saw_brace = false;
+            while i < lines.len() {
+                for ch in lines[i].chars() {
+                    if ch == '{' {
+                        depth += 1;
+                        saw_brace = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if (saw_brace && depth <= 0) || (!saw_brace && lines[i].trim().ends_with(';')) {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
 }
 
 fn scan_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {
@@ -194,7 +239,6 @@ fn scan_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {
             continue;
         }
         let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
-        // Skip test files and hub.rs / driver.rs / drivers/* definitions themselves.
         if rel.ends_with("_tests.rs")
             || rel.ends_with("/tests.rs")
             || rel == "tamma-providers/src/hub.rs"
@@ -206,18 +250,20 @@ fn scan_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {
         let Ok(src) = std::fs::read_to_string(&path) else {
             continue;
         };
-        // Stop scanning at `#[cfg(test)]` module boundaries inside production files.
-        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
-        for (idx, line) in prod_src.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if trimmed.contains("driver.run_turn(")
-                || trimmed.contains("driver.run_turn_streaming(")
-            {
-                violations.push(format!("{rel}:{}: {trimmed}", idx + 1));
-            }
+        let prod_src = strip_cfg_test_blocks(&src);
+        // Check for any `.run_turn(` or `.run_turn_streaming(` call that also passes a
+        // `DriverContext` (i.e. 2+ args to `run_turn(&ctx, &req)` or 3 args to
+        // `run_turn_streaming(&ctx, &req, &exec)`), or any explicit `ProviderDriver::run_turn`.
+        let compact: String = prod_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if compact.contains("ProviderDriver::run_turn")
+            || compact.contains("driver.run_turn(")
+            || compact.contains("driver.run_turn_streaming(")
+        {
+            violations.push(format!("{rel}: direct ProviderDriver::run_turn* call"));
         }
     }
 }

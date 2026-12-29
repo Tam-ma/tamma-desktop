@@ -1687,7 +1687,7 @@ async fn open_workflows(
                         &self,
                         req: &tamma_providers::pre_start::PreStartRequest<'_>,
                     ) -> tamma_providers::pre_start::PreStartVerdict {
-                        if !req.is_subscription && req.spend_over_limit {
+                        if req.is_metered_api && req.spend_over_limit {
                             return tamma_providers::pre_start::PreStartVerdict::deny(
                                 "spend_over_limit",
                                 "Project monthly spending limit reached; approval is required before starting another paid AI turn.",

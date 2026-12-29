@@ -18,7 +18,9 @@ pub struct PreStartRequest<'a> {
     pub stage_id: Option<&'a str>,
     pub instance_id: &'a str,
     pub driver: &'a str,
-    pub is_subscription: bool,
+    /// True only for metered cash-billing accounts (`Billing::Api`); subscription and local
+    /// accounts have no cash spend limit.
+    pub is_metered_api: bool,
     pub attempt_index: usize,
     pub write_turn: bool,
     pub spend_over_limit: bool,
@@ -64,7 +66,7 @@ pub struct DefaultPreStartGate;
 
 impl PreStartGate for DefaultPreStartGate {
     fn check(&self, req: &PreStartRequest<'_>) -> PreStartVerdict {
-        if !req.is_subscription && req.spend_over_limit {
+        if req.is_metered_api && req.spend_over_limit {
             return PreStartVerdict::deny(
                 "spend_over_limit",
                 "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
