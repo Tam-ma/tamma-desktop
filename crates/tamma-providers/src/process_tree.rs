@@ -211,10 +211,14 @@ impl ManagedChild {
             }
             if let Ok(leader) = i32::try_from(self.child.id()) {
                 unix_tree::snapshot_all_descendants(leader, self.pgid, &mut self.tracked_detached);
-            }
-            let tracked = std::mem::take(&mut self.tracked_detached);
-            if !tracked.is_empty() {
-                let _ = unix_tree::kill_detached_only(self.child.id(), tracked);
+                let tracked = std::mem::take(&mut self.tracked_detached);
+                if !tracked.is_empty() {
+                    let survivors = unix_tree::kill_live_descendants(leader, self.pgid, tracked);
+                    if !survivors.is_empty() {
+                        let _ = self.kill_tree();
+                        return true;
+                    }
+                }
             }
             false
         }
@@ -641,6 +645,68 @@ mod unix_tree {
         if !survivors.is_empty() {
             tracing::warn!(
                 leader = leader_u32,
+                survivors = ?survivors,
+                "descendant processes survived hard termination"
+            );
+        }
+        survivors
+    }
+
+    /// Terminates all descendants of a still-running persistent peer (never signaling `leader`
+    /// itself), rescanning during both the SIGTERM grace period and SIGKILL escalation so a child
+    /// that spawns a replacement on SIGTERM is caught too. Returns any verified survivors.
+    pub(super) fn kill_live_descendants(
+        leader: i32,
+        pgid: Option<i32>,
+        mut tracked: HashMap<i32, ProcIdentity>,
+    ) -> Vec<u32> {
+        tracked.remove(&leader);
+        let mut signaled_term = tracked.clone();
+        signal_detached(&mut tracked, Signal::SIGTERM);
+        let term_deadline = Instant::now() + TERM_GRACE;
+        while Instant::now() < term_deadline {
+            snapshot_all_descendants(leader, pgid, &mut tracked);
+            tracked.remove(&leader);
+            if tracked.is_empty() {
+                return Vec::new();
+            }
+            if tracked
+                .iter()
+                .any(|(p, id)| signaled_term.get(p) != Some(id))
+            {
+                signaled_term.extend(tracked.iter().map(|(&p, &id)| (p, id)));
+                signal_detached(&mut tracked, Signal::SIGTERM);
+            }
+            std::thread::sleep(POLL);
+        }
+        snapshot_all_descendants(leader, pgid, &mut tracked);
+        tracked.remove(&leader);
+        if !tracked.is_empty() {
+            let mut signaled_kill = tracked.clone();
+            signal_detached(&mut tracked, Signal::SIGKILL);
+            let kill_deadline = Instant::now() + KILL_WAIT;
+            while Instant::now() < kill_deadline {
+                snapshot_all_descendants(leader, pgid, &mut tracked);
+                tracked.remove(&leader);
+                if tracked.is_empty() {
+                    return Vec::new();
+                }
+                if tracked
+                    .iter()
+                    .any(|(p, id)| signaled_kill.get(p) != Some(id))
+                {
+                    signaled_kill.extend(tracked.iter().map(|(&p, &id)| (p, id)));
+                    signal_detached(&mut tracked, Signal::SIGKILL);
+                }
+                std::thread::sleep(POLL);
+            }
+            snapshot_all_descendants(leader, pgid, &mut tracked);
+            tracked.remove(&leader);
+        }
+        let survivors = verified_survivors(&tracked);
+        if !survivors.is_empty() {
+            tracing::warn!(
+                leader,
                 survivors = ?survivors,
                 "descendant processes survived hard termination"
             );
