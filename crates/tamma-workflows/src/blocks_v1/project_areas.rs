@@ -7,8 +7,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use tamma_core::process::Cmd;
-
 use super::safety;
 
 /// Fallback text returned whenever git or a saved commit is unavailable.
@@ -49,17 +47,18 @@ pub fn build_project_areas_list(
         return AREAS_UNAVAILABLE.to_owned();
     }
 
-    let output = Cmd::new("git")
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["ls-tree", "-r", "-z", "--name-only", sha])
-        .output();
-    let Ok(out) = output else {
+    let base_git = tamma_git::Git::new();
+    let Ok(guarded) = tamma_git::repo_guard::for_checks(&base_git, repo_dir, false) else {
         return AREAS_UNAVAILABLE.to_owned();
     };
-    if !out.status.success() {
+    let Ok(out) = guarded
+        .cmd(repo_dir)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["ls-tree", "-r", "-z", "--name-only", sha])
+        .run()
+    else {
         return AREAS_UNAVAILABLE.to_owned();
-    }
+    };
     let Ok(stdout) = String::from_utf8(out.stdout) else {
         return AREAS_UNAVAILABLE.to_owned();
     };
