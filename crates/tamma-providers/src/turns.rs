@@ -653,8 +653,9 @@ struct LiveTurn {
     /// must stop the running turn (`None` for read-only / chat turns).
     work_level: Option<u8>,
     /// Reason this turn was cancelled by a live revocation (account disabled/removed/signed out
-    /// or automation level lowered below `work_level`).
-    revocation_reason: Mutex<Option<&'static str>>,
+    /// or automation level lowered below `work_level`). Shared with `TurnExecutionContext` so
+    /// hub-lock cancellation records the reason BEFORE signalling `control.cancel()`.
+    revocation_reason: crate::driver::RevocationReasonSlot,
     /// Provider account instance id currently executing this turn (updated on every attempt).
     active_account: crate::driver::ActiveAccountSlot,
     /// Shared per-turn verified OS sandbox controller (`#316`).
@@ -3455,6 +3456,8 @@ impl ActiveTurnRegistry {
             Arc::new(Mutex::new(spec.approval_policy.inherited_env.clone()));
         let cli_slot = crate::driver::CliSlot::default();
         let active_account_slot: crate::driver::ActiveAccountSlot = Arc::new(Mutex::new(None));
+        let revocation_reason_slot: crate::driver::RevocationReasonSlot =
+            Arc::new(Mutex::new(None));
         // Non-read-only workflow turns that write files require at least level 40 (`file.write`).
         let work_level = (spec.approval_policy.worktree_edits
             || spec.role.as_deref().is_some_and(|r| {
@@ -3477,7 +3480,7 @@ impl ActiveTurnRegistry {
             live_dial: std::sync::atomic::AtomicU8::new(spec.approval_policy.dial),
             live_net: Mutex::new(None),
             work_level,
-            revocation_reason: Mutex::new(None),
+            revocation_reason: revocation_reason_slot.clone(),
             active_account: active_account_slot.clone(),
             policy: spec.approval_policy.clone(),
             sandbox: sandbox.clone(),
@@ -3547,6 +3550,7 @@ impl ActiveTurnRegistry {
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
             .with_active_account_slot(active_account_slot)
+            .with_revocation_reason_slot(revocation_reason_slot)
             .with_person_wait(clock.clone())
             .with_sandbox_controller(sandbox)
             .with_agent_anchor(agent_anchor)

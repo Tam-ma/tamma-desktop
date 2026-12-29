@@ -297,6 +297,7 @@ struct LiveAttemptControl {
     instance_fold: String,
     work_level: Option<u8>,
     control: crate::driver::TurnControl,
+    revocation_reason: crate::driver::RevocationReasonSlot,
 }
 
 struct Inner {
@@ -6133,6 +6134,10 @@ impl ProviderHub {
         let mut count = 0;
         for entry in inner.live_controls.values() {
             if entry.instance_fold == fold && !entry.control.is_cancelled() {
+                *entry
+                    .revocation_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some("account_revoked");
                 entry.control.cancel();
                 count += 1;
             }
@@ -6160,6 +6165,10 @@ impl ProviderHub {
         let mut count = 0;
         for entry in inner.live_controls.values() {
             if entry.work_level.is_some_and(|min| new_dial < min) && !entry.control.is_cancelled() {
+                *entry
+                    .revocation_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some("level_lowered");
                 entry.control.cancel();
                 count += 1;
             }
@@ -10061,6 +10070,7 @@ impl ProviderHub {
                             instance_fold: inst.instance_id.fold_key(),
                             work_level,
                             control: exec_ctx.cancel.clone(),
+                            revocation_reason: exec_ctx.revocation_reason_slot(),
                         },
                     );
                 }

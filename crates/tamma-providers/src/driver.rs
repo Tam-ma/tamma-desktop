@@ -2123,6 +2123,9 @@ pub struct TurnExecutionContext {
     cli: CliSlot,
     /// The provider account instance id currently executing this turn.
     active_account: ActiveAccountSlot,
+    /// Revocation reason set atomically before cancelling `cancel` when an account is revoked
+    /// or the automation dial is lowered below the turn's work level.
+    revocation_reason: RevocationReasonSlot,
     /// True when the driver closed an existing `~/.npmrc` file for this turn (Codex closed list).
     npmrc_closed: Arc<AtomicBool>,
 }
@@ -2137,6 +2140,10 @@ pub type CliSlot = Arc<Mutex<Option<crate::detect::TurnCli>>>;
 /// The provider account instance id currently executing this turn, updated before each attempt
 /// (including failover) so account disable/remove/sign-out can cancel live turns immediately.
 pub type ActiveAccountSlot = Arc<Mutex<Option<String>>>;
+
+/// Shared slot recording why a running turn was cancelled by a live revocation (`account_revoked`
+/// or `level_lowered`), written BEFORE cancelling `TurnControl` so `finish` always sees it.
+pub type RevocationReasonSlot = Arc<Mutex<Option<&'static str>>>;
 
 impl Debug for TurnExecutionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2402,6 +2409,7 @@ impl TurnExecutionContext {
             inherited_env: Arc::default(),
             cli: Arc::default(),
             active_account: Arc::default(),
+            revocation_reason: Arc::default(),
             npmrc_closed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -2434,6 +2442,15 @@ impl TurnExecutionContext {
     pub fn with_active_account_slot(mut self, slot: ActiveAccountSlot) -> Self {
         self.active_account = slot;
         self
+    }
+
+    pub fn with_revocation_reason_slot(mut self, slot: RevocationReasonSlot) -> Self {
+        self.revocation_reason = slot;
+        self
+    }
+
+    pub fn revocation_reason_slot(&self) -> RevocationReasonSlot {
+        self.revocation_reason.clone()
     }
 
     /// Records the provider account instance id running this attempt, before launching it.
