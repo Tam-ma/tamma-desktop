@@ -644,6 +644,20 @@ struct LiveTurn {
     decisions: Arc<dyn DecisionEngine>,
     cwd: Option<std::path::PathBuf>,
     policy: crate::approvals::ReadPolicy,
+    /// Live automation dial for this turn (initialized from `policy.dial`, updated immediately
+    /// when the person lowers or changes the dial mid-turn).
+    live_dial: std::sync::atomic::AtomicU8,
+    /// Live approved network hosts for this turn (updated immediately on host revoke/clear).
+    live_net: Mutex<Option<tamma_decide::netscan::NetHosts>>,
+    /// Minimum automation dial required for this turn's kind of work, when lowering below it
+    /// must stop the running turn (`None` for read-only / chat turns).
+    work_level: Option<u8>,
+    /// Reason this turn was cancelled by a live revocation (account disabled/removed/signed out
+    /// or automation level lowered below `work_level`). Shared with `TurnExecutionContext` so
+    /// hub-lock cancellation records the reason BEFORE signalling `control.cancel()`.
+    revocation_reason: crate::driver::RevocationReasonSlot,
+    /// Provider account instance id currently executing this turn (updated on every attempt).
+    active_account: crate::driver::ActiveAccountSlot,
     /// Shared per-turn verified OS sandbox controller (`#316`).
     sandbox: Arc<crate::sandbox::TurnSandboxController>,
     project_id: Option<String>,
@@ -1206,7 +1220,7 @@ impl LiveTurn {
             action_id.clone(),
             action_label.clone(),
             level,
-            self.policy.dial,
+            self.current_dial(),
             count,
         )
         .with_decider(*decider);
@@ -1548,7 +1562,7 @@ impl LiveTurn {
         asked_at: Instant,
     ) -> Result<Reviewed, Box<(AuditEvent, Routing)>> {
         let (_, audit) =
-            DecisionModule::with_rules(self.policy.dial).decide_with_audit(&classified.request);
+            DecisionModule::with_rules(self.current_dial()).decide_with_audit(&classified.request);
         let (audit, routing, person_decided) =
             self.route_to_orchestrator(policy, req, audit, || {
                 self.person_memory_covers(policy, req, classified)
@@ -1709,6 +1723,10 @@ impl LiveTurn {
         (self.store)(event);
     }
 
+    fn current_dial(&self) -> u8 {
+        self.live_dial.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn effective_policy<'a>(
         &'a self,
         confirmed_checks: Option<&crate::project_checks::ProjectChecks>,
@@ -1720,6 +1738,13 @@ impl LiveTurn {
         let sandbox_verified =
             self.sandbox.confinement() == crate::sandbox::TurnConfinement::Verified;
         let agent_anchor = self.agent_anchor.get();
+        let live_dial = self.current_dial();
+        let dial_changed = live_dial != self.policy.dial;
+        let live_net = self
+            .live_net
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
         let xdg_changed = xdg.is_some() && xdg != self.policy.xdg_config_home;
         let claude_dir = self.claude_config_dir.lock().ok().and_then(|g| g.clone());
@@ -1745,6 +1770,8 @@ impl LiveTurn {
             .filter(|_| sandbox_verified);
         if confirmed_checks.is_none()
             && agent_anchor.is_none()
+            && !dial_changed
+            && live_net.is_none()
             && !xdg_changed
             && !claude_dir_changed
             && !inherited_env_changed
@@ -1755,6 +1782,8 @@ impl LiveTurn {
             std::borrow::Cow::Borrowed(&self.policy)
         } else {
             std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
+                dial: live_dial,
+                net: live_net.unwrap_or_else(|| self.policy.net.clone()),
                 project_checks: confirmed_checks
                     .cloned()
                     .or_else(|| self.policy.project_checks.clone()),
@@ -1941,7 +1970,7 @@ impl LiveTurn {
                     self.decisions.as_ref(),
                     &crate::tool_actions::canonical(req),
                     baseline,
-                    self.policy.dial,
+                    self.current_dial(),
                     &self.shell_env(),
                 );
                 if review.disposition != Disposition::Run {
@@ -1978,7 +2007,7 @@ impl LiveTurn {
                 self.journal_readonly_summary(&key, summed);
             } else {
                 let audit = if let Some(r) = &meta.remembered {
-                    remembered_audit(self.policy.dial, &decision_req, r, ask_reason)
+                    remembered_audit(self.current_dial(), &decision_req, r, ask_reason)
                 } else if final_disposition == Disposition::Refuse {
                     // Keep the environment floor's own refusal reason when it is the cause.
                     if !decision_req.action.all_entries().any(|e| e.refused) {
@@ -1986,11 +2015,11 @@ impl LiveTurn {
                         decision_req.action.primary.force_reason =
                             Some(DecisionReason::new(ReasonCode::NonInteractiveRefused));
                     }
-                    DecisionModule::with_rules(self.policy.dial)
+                    DecisionModule::with_rules(self.current_dial())
                         .decide_with_audit(&decision_req)
                         .1
                 } else {
-                    DecisionModule::with_rules(self.policy.dial)
+                    DecisionModule::with_rules(self.current_dial())
                         .decide_with_audit(&decision_req)
                         .1
                 };
@@ -2744,7 +2773,7 @@ impl ApprovalHandler for RegistryApprovals {
                     action_id,
                     action_label,
                     level,
-                    dial: self.turn.policy.dial.min(100),
+                    dial: self.turn.current_dial().min(100),
                     outcome: DecisionOutcome::Refuse,
                     escalate: false,
                     choice: Some(ChoiceId::deny()),
@@ -3426,10 +3455,33 @@ impl ActiveTurnRegistry {
         let inherited_env_slot: crate::driver::InheritedEnvSlot =
             Arc::new(Mutex::new(spec.approval_policy.inherited_env.clone()));
         let cli_slot = crate::driver::CliSlot::default();
+        let active_account_slot: crate::driver::ActiveAccountSlot = Arc::new(Mutex::new(None));
+        let revocation_reason_slot: crate::driver::RevocationReasonSlot =
+            Arc::new(Mutex::new(None));
+        // Non-read-only workflow turns that write files require at least level 40 (`file.write`).
+        let work_level = (spec.approval_policy.worktree_edits
+            || spec.role.as_deref().is_some_and(|r| {
+                matches!(
+                    crate::roles::recorded_role(Some(r)).as_str(),
+                    "developer"
+                        | "coding"
+                        | "coder"
+                        | "implementer"
+                        | "debugging"
+                        | "debugger"
+                        | "fixer"
+                )
+            }))
+        .then_some(40u8);
         let clock = Arc::new(crate::driver::PersonWaitClock::default());
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
+            live_dial: std::sync::atomic::AtomicU8::new(spec.approval_policy.dial),
+            live_net: Mutex::new(None),
+            work_level,
+            revocation_reason: revocation_reason_slot.clone(),
+            active_account: active_account_slot.clone(),
             policy: spec.approval_policy.clone(),
             sandbox: sandbox.clone(),
             turn_id: turn_id.clone(),
@@ -3497,6 +3549,8 @@ impl ActiveTurnRegistry {
         };
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
+            .with_active_account_slot(active_account_slot)
+            .with_revocation_reason_slot(revocation_reason_slot)
             .with_person_wait(clock.clone())
             .with_sandbox_controller(sandbox)
             .with_agent_anchor(agent_anchor)
@@ -3547,7 +3601,7 @@ impl ActiveTurnRegistry {
     }
 
     fn finish(turn: &Arc<LiveTurn>, result: &Result<Value, HubError>) {
-        let (status, payload) = match result {
+        let (status, mut payload) = match result {
             Ok(v) => {
                 let s = match v.get("status").and_then(Value::as_str) {
                     Some("completed") => LiveTurnStatus::Completed,
@@ -3566,6 +3620,16 @@ impl ActiveTurnRegistry {
                 json!({"status": "error", "error": {"code": e.code, "message": e.message}}),
             ),
         };
+        if let Some(reason) = *turn
+            .revocation_reason
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("work_state".into(), json!("unknown"));
+                obj.insert("revocation_reason".into(), json!(reason));
+            }
+        }
         let readonly_summary = {
             let mut st = turn.lock();
             // Any approval still parked fails closed now.
@@ -3592,7 +3656,7 @@ impl ActiveTurnRegistry {
                     action_id,
                     action_label,
                     level,
-                    turn.policy.dial,
+                    turn.current_dial(),
                     count,
                 )
                 .with_decider(decider);
@@ -3872,6 +3936,94 @@ impl ActiveTurnRegistry {
             turn.push(json!({"type": "cancel_requested"}));
         }
         Ok(json!({"turn_id": turn_id, "cancelled": running}))
+    }
+
+    /// Cancels every running turn currently executing on `instance_id` (case-insensitive),
+    /// recording `work_state = "unknown"` when an account is disabled, removed, or signed out.
+    pub fn cancel_account(&self, instance_id: &str) -> usize {
+        if instance_id.is_empty() {
+            return 0;
+        }
+        let mut count = 0;
+        for turn in self.lock().values() {
+            let matches = turn
+                .active_account
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(instance_id));
+            if matches
+                && turn.lock().status == LiveTurnStatus::Running
+                && !turn.control.is_cancelled()
+            {
+                *turn
+                    .revocation_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some("account_revoked");
+                turn.control.cancel();
+                turn.push(json!({
+                    "type": "cancel_requested",
+                    "reason": "account_revoked",
+                    "work_state": "unknown",
+                }));
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Applies an automation dial update immediately to every running turn:
+    /// - updates `live_dial` so the new level takes effect from the very next tool call;
+    /// - stops a running turn only when `new_dial` falls below that turn's required `work_level`
+    ///   (and marks interrupted work as `"unknown"`).
+    pub fn apply_dial_change(&self, new_dial: u8) -> usize {
+        let mut cancelled = 0;
+        for turn in self.lock().values() {
+            if turn.lock().status != LiveTurnStatus::Running {
+                continue;
+            }
+            let prev = turn
+                .live_dial
+                .swap(new_dial, std::sync::atomic::Ordering::SeqCst);
+            if new_dial < prev
+                && turn.work_level.is_some_and(|min| new_dial < min)
+                && !turn.control.is_cancelled()
+            {
+                *turn
+                    .revocation_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some("level_lowered");
+                turn.control.cancel();
+                turn.push(json!({
+                    "type": "cancel_requested",
+                    "reason": "level_lowered",
+                    "work_state": "unknown",
+                }));
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Updates the live approved network-host lists on running turns so revoked hosts take effect
+    /// immediately on the next tool call.
+    pub fn refresh_net_hosts(
+        &self,
+        project_id: Option<&str>,
+        net: tamma_decide::netscan::NetHosts,
+    ) {
+        let filter = project_id.filter(|p| !p.is_empty());
+        for turn in self.lock().values() {
+            if turn.lock().status != LiveTurnStatus::Running {
+                continue;
+            }
+            if let Some(proj) = filter {
+                if turn.project_id.as_deref() != Some(proj) {
+                    continue;
+                }
+            }
+            *turn.live_net.lock().unwrap_or_else(|p| p.into_inner()) = Some(net.clone());
+        }
     }
 
     /// `provider.turn.approval.respond`.

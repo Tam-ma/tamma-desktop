@@ -293,10 +293,22 @@ struct HubState {
 }
 
 #[derive(Debug)]
+struct LiveAttemptControl {
+    instance_fold: String,
+    work_level: Option<u8>,
+    control: crate::driver::TurnControl,
+    revocation_reason: crate::driver::RevocationReasonSlot,
+}
+
 struct Inner {
     probing: std::collections::BTreeSet<String>,
     state: HubState,
     attempts: AttemptCoordinator,
+    /// Active turn cancellation controls keyed by `attempt_id`, registered under `Inner`
+    /// before launching any driver so disable/remove/sign-out/dial-lowering cancel every
+    /// admitted turn (including direct `hub.run_turn_streaming` callers like `brain_exec`)
+    /// with zero lock-gap race.
+    live_controls: BTreeMap<String, LiveAttemptControl>,
     /// One gate per account name (case-folded): held by a model refresh for as long as it
     /// works in the account's folder, and by [`ProviderHub::remove`] until the folder is gone.
     /// Kept after a removal, so a name's gate never changes under someone waiting for it.
@@ -4951,6 +4963,7 @@ impl ProviderHub {
                 probing: Default::default(),
                 state,
                 attempts: AttemptCoordinator::default(),
+                live_controls: BTreeMap::new(),
                 catalog_locks: BTreeMap::new(),
                 observed_cli_auth: BTreeMap::new(),
                 seen_signed_in: BTreeMap::new(),
@@ -6116,12 +6129,51 @@ impl ProviderHub {
     }
 
     /// Fences every live attempt on `id`, including pinned turns that never had a route.
+    fn cancel_live_instance(inner: &mut Inner, id: &str) -> usize {
+        let fold = id.to_ascii_lowercase();
+        let mut count = 0;
+        for entry in inner.live_controls.values() {
+            if entry.instance_fold == fold && !entry.control.is_cancelled() {
+                *entry
+                    .revocation_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some("account_revoked");
+                entry.control.cancel();
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn fence_instance(inner: &mut Inner, id: &str) -> Vec<String> {
         let workflows = inner.attempts.workflows_on(id);
         for wf in &workflows {
             inner.attempts.fence(wf);
         }
+        Self::cancel_live_instance(inner, id);
         workflows
+    }
+
+    /// Cancels every active hub turn (including direct `brain_exec` turns) whose `work_level`
+    /// is no longer allowed after the automation dial was lowered from `prev_dial` to `new_dial`.
+    /// Raising or keeping the dial never cancels running turns.
+    pub fn cancel_turns_below_dial(&self, prev_dial: u8, new_dial: u8) -> usize {
+        if new_dial >= prev_dial {
+            return 0;
+        }
+        let inner = self.lock();
+        let mut count = 0;
+        for entry in inner.live_controls.values() {
+            if entry.work_level.is_some_and(|min| new_dial < min) && !entry.control.is_cancelled() {
+                *entry
+                    .revocation_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some("level_lowered");
+                entry.control.cancel();
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Replaces an instance credential: stage the new generation, then switch the reference.
@@ -9997,6 +10049,31 @@ impl ProviderHub {
                 let weak = e.standing.get(selection.position) == Some(&Standing::Weak);
                 let executed_role =
                     crate::roles::routing_role(e.role.as_deref().unwrap_or(ORCHESTRATOR_ROLE));
+                if let Some(exec_ctx) = exec {
+                    let work_level = (spec.approval_policy.worktree_edits
+                        || spec.role.as_deref().is_some_and(|r| {
+                            matches!(
+                                crate::roles::recorded_role(Some(r)).as_str(),
+                                "developer"
+                                    | "coding"
+                                    | "coder"
+                                    | "implementer"
+                                    | "debugging"
+                                    | "debugger"
+                                    | "fixer"
+                            )
+                        }))
+                    .then_some(40u8);
+                    inner.live_controls.insert(
+                        fence.attempt_id.clone(),
+                        LiveAttemptControl {
+                            instance_fold: inst.instance_id.fold_key(),
+                            work_level,
+                            control: exec_ctx.cancel.clone(),
+                            revocation_reason: exec_ctx.revocation_reason_slot(),
+                        },
+                    );
+                }
                 Dispatch {
                     ctx,
                     driver,
@@ -10016,12 +10093,27 @@ impl ProviderHub {
                 }
             };
 
+            struct LiveControlGuard<'a> {
+                hub: &'a ProviderHub,
+                attempt_id: String,
+            }
+            impl Drop for LiveControlGuard<'_> {
+                fn drop(&mut self) {
+                    self.hub.lock().live_controls.remove(&self.attempt_id);
+                }
+            }
+            let _live_control_guard = LiveControlGuard {
+                hub: self,
+                attempt_id: dispatch.fence.attempt_id.clone(),
+            };
+
             if let Some(e) = exec {
                 e.reset_tool_activity();
                 e.sandbox_controller().reset_for_attempt();
                 // The CLI this attempt runs, for its session start (its version as kept: a
                 // reading runs in the background, never on the turn's path).
                 e.record_cli(Self::turn_cli(&dispatch.ctx));
+                e.record_active_account(dispatch.ctx.instance.instance_id.as_str());
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
                     let built = if dispatch.request.sandbox_read_only {
                         sb.build_read_only_turn_policy(&run_root, &scratch)
@@ -12258,6 +12350,9 @@ impl ProviderHub {
             }
         }
         inner.state.registry = registry;
+        if !inst.enabled {
+            Self::cancel_live_instance(&mut inner, inst.instance_id.as_str());
+        }
         if old_generation != inst.credential_generation {
             Self::fence_instance(&mut inner, inst.instance_id.as_str());
             let account = inst.instance_id.fold_key();
