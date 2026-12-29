@@ -644,6 +644,7 @@ pub(crate) fn release_held(
     }) else {
         return Ok(false);
     };
+    crate::inputs::keep(tx, PERSON_ONLY_WAIT_SCOPE, run_id, &json!(wait.wait_id))?;
     event(
         tx,
         "REQUIREMENTS.RUN.WAITING",
@@ -2595,6 +2596,15 @@ impl Workflows {
                         event(tx, "REQUIREMENTS.RUN.WAITING", &row, payload)?;
                         if !held {
                             if !automated && !late {
+                                // Once this question is shown to the person, it stays the
+                                // person's across automation-level raises and restarts; nothing
+                                // about "shown" is sent to the server.
+                                crate::inputs::keep(
+                                    tx,
+                                    PERSON_ONLY_WAIT_SCOPE,
+                                    &row.run_id,
+                                    &json!(wait_id),
+                                )?;
                                 let chat_note = if row.stage == APPROVE {
                                     note.clone()
                                 } else if let Some(wait_ref) = row.wait.as_ref() {
