@@ -1307,14 +1307,21 @@ async fn a_sandboxed_step_command_lands_at_40_and_runs_at_dial_75() {
         assert!(decision.is_allow(), "{cmd} was not allowed at dial 75");
 
         // Fail closed: an unconfined or failed confinement never keeps sandbox_verified.
+        // Unsandboxed test runners elevate to `test.run.unsandboxed_modified` (101) rather
+        // than `shell.run.local` (85).
+        let expected_unconfined = if cmd == "cargo test" {
+            ("test.run.unsandboxed_modified".to_owned(), 101)
+        } else {
+            ("shell.run.local".to_owned(), 85)
+        };
         for unconfined in [
             CheckConfinement::Unsandboxed,
             CheckConfinement::SandboxFailed,
         ] {
             assert_eq!(
                 shell_gate(&policy, Some(&wt), &req, unconfined),
-                Some(("shell.run.local".to_owned(), 85)),
-                "{unconfined:?} must fail closed to 85 for {cmd}"
+                Some(expected_unconfined.clone()),
+                "{unconfined:?} must fail closed for {cmd}"
             );
             let cancel = CancellationToken::new();
             let (decision, gated) = tokio::task::block_in_place(|| {
@@ -1337,4 +1344,97 @@ async fn a_sandboxed_step_command_lands_at_40_and_runs_at_dial_75() {
             );
         }
     }
+}
+
+/// Unsandboxed tests when the worktree may have been modified (or cannot be verified clean)
+/// use `test.run.unsandboxed_modified` (default 101, so even dial 100 asks) rather than
+/// falling back to `shell.run.local` (85), and remain configurable via Settings overrides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsandboxed_modified_tests_default_to_101_at_dial_100_and_honor_settings_override() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 100}), "desktop")
+        .unwrap();
+    let exec = w.executor("acme/gridcalc#101");
+    let row = exec.workflow.clone().unwrap();
+    let (_tmp, wt) = node_worktree();
+    // Simulate a modified worktree (AI edited a test file).
+    std::fs::write(wt.join("t.js"), "console.log('edited');\n").unwrap();
+    let policy = tamma_providers::approvals::ReadPolicy {
+        dial: 100,
+        ..step_policy(true, Some(&wt))
+    };
+    let workflows = Arc::downgrade(&w.wf);
+    let req = bash("npm run test");
+
+    // Sandboxed with unchanged pin still classifies as `test.run` (30).
+    assert_eq!(
+        shell_gate(&policy, Some(&wt), &req, CheckConfinement::Sandboxed),
+        Some(("test.run".to_owned(), 30))
+    );
+
+    // Unsandboxed (or SandboxFailed) with modified worktree classifies as
+    // `test.run.unsandboxed_modified` (101) — never `shell.run.local` (85).
+    for unconfined in [
+        CheckConfinement::Unsandboxed,
+        CheckConfinement::SandboxFailed,
+    ] {
+        assert_eq!(
+            shell_gate(&policy, Some(&wt), &req, unconfined),
+            Some(("test.run.unsandboxed_modified".to_owned(), 101)),
+            "{unconfined:?} must classify modified tests as test.run.unsandboxed_modified@101"
+        );
+        let cancel = CancellationToken::new();
+        let (decision, gated) = tokio::task::block_in_place(|| {
+            watching_gates(&row.workflow_id, &cancel, || {
+                decide_tool_call(
+                    &workflows,
+                    Some(&row),
+                    &policy,
+                    Some(&wt),
+                    &cancel,
+                    &req,
+                    unconfined,
+                )
+            })
+        });
+        assert!(
+            gated,
+            "{unconfined:?} must still ask at dial 100 by default"
+        );
+        assert!(
+            !decision.is_allow(),
+            "{unconfined:?} must not auto-allow at dial 100 by default"
+        );
+    }
+
+    // When the person explicitly lowers `test.run.unsandboxed_modified` in Settings,
+    // dial 100 honors their configured level.
+    w.wf.governance_action_override_set(
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+        "desktop",
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let (decision, gated) = tokio::task::block_in_place(|| {
+        watching_gates(&row.workflow_id, &cancel, || {
+            decide_tool_call(
+                &workflows,
+                Some(&row),
+                &policy,
+                Some(&wt),
+                &cancel,
+                &req,
+                CheckConfinement::Unsandboxed,
+            )
+        })
+    });
+    assert!(
+        !gated,
+        "explicit Settings override to 85 must be honored at dial 100"
+    );
+    assert!(decision.is_allow());
 }

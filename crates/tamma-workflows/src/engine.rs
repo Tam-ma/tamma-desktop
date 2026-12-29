@@ -10115,6 +10115,29 @@ impl Workflows {
         .map(CloudAnswer::allows)
     }
 
+    /// Authorizes `action` using its catalog/policy level (respecting user overrides in
+    /// Settings, including overrides of actions whose shipped default is `101`).
+    pub fn authorize_cloud_action_by_policy_described(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        title: &str,
+        card: CardSummary<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.authorize_cloud_action_inner(
+            workflow,
+            action,
+            None,
+            title,
+            Some(card),
+            false,
+            false,
+            cancelled,
+        )
+        .map(CloudAnswer::allows)
+    }
+
     /// Asks the person **on this computer only** (`ALWAYS_HUMAN`, `computer_only = true`):
     /// never auto-approved by any automation level, rule, Orchestrator, or paired phone.
     pub fn authorize_cloud_action_computer_only(

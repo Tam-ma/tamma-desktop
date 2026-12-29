@@ -1885,6 +1885,18 @@
     },
     {
       "callable": false,
+      "description": "Run project tests without an OS sandbox when the worktree or tests may have been modified.",
+      "group": {
+        "id": "ci-and-test",
+        "title": "Tests and local services"
+      },
+      "id": "test.run.unsandboxed_modified",
+      "level": 101,
+      "mutating": true,
+      "title": "Run modified tests without a sandbox"
+    },
+    {
+      "callable": false,
       "description": "Prepare, without sending, a tracker document or sync proposal.",
       "group": {
         "id": "issue-tracking",

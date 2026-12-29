@@ -764,6 +764,18 @@ async fn failed_local_output_save_fails_the_step_instead_of_leaving_stale_output
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_review_or_a_failed_check_that_sends_the_issue_cycle_back_reaches_the_next_prompt() {
     let w = world().await;
+    // On unsandboxed Linux CI runners without user namespaces, `verify_gate` classifies a
+    // non-git tempdir check as `test.run.unsandboxed_modified` (default 101). Opt in at 85 so
+    // the fixture exercises failed-check feedback without stalling on an approval card.
+    w.wf.governance_action_override_set(
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+        "local:test",
+    )
+    .unwrap();
     let base = w.executor("#46");
     let mut row = base.workflow.clone().unwrap();
     row.params["test_command"] = json!(["false"]);

@@ -23,6 +23,15 @@ async fn verify_in(
     before: impl FnOnce(&tamma_workflows::Workflows),
 ) -> ((CallOutcome, bool, String), tempfile::TempDir) {
     let w = world().await;
+    w.wf.governance_action_override_set(
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+        "desktop",
+    )
+    .unwrap();
     before(&w.wf);
     let base = w.executor("acme/gridcalc#9");
     let mut row = base.workflow.clone().unwrap();

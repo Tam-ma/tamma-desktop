@@ -1655,6 +1655,20 @@ where    = ["in"]
 aliases  = ["tool:run_tests", "tool:test_run"]
 
 [[action]]
+id       = "test.run.unsandboxed_modified"
+level    = 101
+min_level = 30
+about    = "Run project tests without an OS sandbox when the worktree or tests may have been modified."
+examples = ["npm test", "cargo test"]
+match    = []
+judged   = true
+traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "user", cost = "low", flags = ["command"] }
+app      = "test"
+verb     = ["execute"]
+where    = ["in"]
+note     = "Defaults to 101 so even automation level 100 asks before running modified or unverified tests without a sandbox. Configurable in Settings."
+
+[[action]]
 id       = "tracker.doc.draft"
 level    = 30
 about    = "Prepare, without sending, a tracker document or sync proposal."

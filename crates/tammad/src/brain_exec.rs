@@ -467,15 +467,25 @@ impl DaemonExecutor {
         card: &CardText,
     ) -> bool {
         self.workflows.upgrade().is_some_and(|w| {
-            w.authorize_cloud_action_described(
-                self.workflow.as_ref(),
-                action,
-                level,
-                title,
-                card.as_summary(),
-                || ctx.cancel.is_cancelled(),
-            )
-            .unwrap_or(false)
+            let res = if action == TEST_RUN_UNSANDBOXED_MODIFIED {
+                w.authorize_cloud_action_by_policy_described(
+                    self.workflow.as_ref(),
+                    action,
+                    title,
+                    card.as_summary(),
+                    || ctx.cancel.is_cancelled(),
+                )
+            } else {
+                w.authorize_cloud_action_described(
+                    self.workflow.as_ref(),
+                    action,
+                    level,
+                    title,
+                    card.as_summary(),
+                    || ctx.cancel.is_cancelled(),
+                )
+            };
+            res.unwrap_or(false)
         })
     }
 
@@ -6897,16 +6907,20 @@ fn decide_outside_allowlist_call(
                 && decision_is_bounded(&classified, classify_policy.dial)
                 && winning.action_id != TEST_RUN
             {
+                let (act, lvl) = if !matches!(confinement, CheckConfinement::Sandboxed)
+                    && winning.level < 101
+                    && is_test_runner_command(&canonical)
+                {
+                    (TEST_RUN_UNSANDBOXED_MODIFIED.to_owned(), None)
+                } else {
+                    (winning.action_id, Some(winning.level))
+                };
                 summary = Some(shell_card_summary_from_value(
                     &canonical.input["command"],
-                    &winning.action_id,
+                    &act,
                     &classify_policy.commands,
                 ));
-                (
-                    winning.action_id,
-                    Some(winning.level),
-                    "Run this project command?",
-                )
+                (act, lvl, "Run this project command?")
             } else if in_scope && decision_is_bounded(&classified, classify_policy.dial) {
                 // Fast-path role denial BEFORE expensive clean-checkout git verification:
                 // if this role cannot execute commands at all (e.g. Planner on `test.run`),
@@ -6936,7 +6950,8 @@ fn decide_outside_allowlist_call(
                                 &act,
                                 &classify_policy.commands,
                             ));
-                            (act, Some(lvl), "Run this project command?")
+                            let gate_level = (act != TEST_RUN_UNSANDBOXED_MODIFIED).then_some(lvl);
+                            (act, gate_level, "Run this project command?")
                         }
                         None => {
                             // The gate refuses a call in bounds for its own reasons: not time.
@@ -7410,6 +7425,19 @@ fn decide_tool_call_with_preclassified(
     };
     let authorized = |w: Arc<Workflows>| {
         let cancelled = || cancel.is_cancelled();
+        if action == TEST_RUN_UNSANDBOXED_MODIFIED {
+            return match summary.as_ref() {
+                Some(card) => w.authorize_cloud_action_by_policy_described(
+                    workflow,
+                    &action,
+                    title,
+                    card.as_summary(),
+                    cancelled,
+                ),
+                None => w.authorize_cloud_action(workflow, &action, title, cancelled),
+            }
+            .unwrap_or(false);
+        }
         match (level, summary.as_ref()) {
             (Some(level), Some(card)) => w.authorize_cloud_action_described(
                 workflow,
@@ -7536,7 +7564,11 @@ fn shell_gate_from_classified(
 ) -> Option<(String, u8)> {
     use tamma_decide::decision::DecisionModule;
     use tamma_providers::project_checks::Verdict;
+    let unsandboxed = !matches!(confinement, CheckConfinement::Sandboxed);
     if winning.action_id != TEST_RUN {
+        if unsandboxed && winning.level < 101 && is_test_runner_command(request) {
+            return Some((TEST_RUN_UNSANDBOXED_MODIFIED.to_owned(), 101));
+        }
         return Some((winning.action_id, winning.level));
     }
     // Leave >= 35 ms headroom for subprocess teardown, fallback classification, SQLite rules
@@ -7602,10 +7634,15 @@ fn shell_gate_from_classified(
         return Some((winning.action_id, winning.level));
     }
     // If no pinned check could be verified within the checkout-check deadline, `winning` was
-    // `test.run` (so every other shell part had level <= `test.run`). Fail closed immediately to
-    // `shell.run.local` (level 85) without running a second classification pass past the deadline.
+    // `test.run` (so every other shell part had level <= `test.run`). Unsandboxed tests whose
+    // state cannot be verified fail closed to `test.run.unsandboxed_modified` (default 101);
+    // sandboxed checks fail closed to `shell.run.local` (85).
     if pinned_cmds.is_empty() && check_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Some(("shell.run.local".to_owned(), 85));
+        return if unsandboxed {
+            Some((TEST_RUN_UNSANDBOXED_MODIFIED.to_owned(), 101))
+        } else {
+            Some(("shell.run.local".to_owned(), 85))
+        };
     }
     let fallback_walk_cap = check_deadline.map(|d| {
         d.saturating_duration_since(std::time::Instant::now())
@@ -7618,11 +7655,79 @@ fn shell_gate_from_classified(
     };
     let strict = DecisionModule::with_rules(policy.dial)
         .preview(&pinned_only.classify_decision("", "", scope, request));
+    if unsandboxed && strict.level < 101 {
+        return Some((TEST_RUN_UNSANDBOXED_MODIFIED.to_owned(), 101));
+    }
     Some((strict.action_id, strict.level))
 }
 
 /// The matrix action of a confirmed project check.
 const TEST_RUN: &str = "test.run";
+/// The matrix action of running project tests without a sandbox when tests or worktree may have
+/// been modified (shipped default 101; configurable in Settings).
+const TEST_RUN_UNSANDBOXED_MODIFIED: &str = "test.run.unsandboxed_modified";
+
+/// Whether a shell approval request invokes a test runner command (so unsandboxed execution
+/// cannot bypass `test.run.unsandboxed_modified` via `shell.run.local@85`).
+fn is_test_runner_command(request: &ApprovalRequest) -> bool {
+    let Some(cmd) = request
+        .input
+        .get("command")
+        .and_then(|v| v.as_str())
+        .or_else(|| request.input.get("cmd").and_then(|v| v.as_str()))
+    else {
+        return false;
+    };
+    let lower = cmd.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if matches!(
+            base,
+            "pytest"
+                | "py.test"
+                | "vitest"
+                | "jest"
+                | "mocha"
+                | "ava"
+                | "rspec"
+                | "phpunit"
+                | "ctest"
+                | "cargo-nextest"
+        ) {
+            return true;
+        }
+        let next = tokens.get(i + 1).copied().unwrap_or("");
+        let next2 = tokens.get(i + 2).copied().unwrap_or("");
+        if matches!(
+            (base, next),
+            ("cargo", "test" | "nextest")
+                | ("npm" | "pnpm" | "yarn" | "bun", "test")
+                | ("go", "test")
+                | ("dotnet", "test")
+                | ("mvn" | "mvnw" | "gradle" | "gradlew", "test")
+                | ("make" | "gmake" | "just" | "mix" | "rake", "test")
+        ) {
+            return true;
+        }
+        if matches!(base, "npm" | "pnpm" | "yarn" | "bun")
+            && next == "run"
+            && (next2 == "test" || next2.starts_with("test:"))
+        {
+            return true;
+        }
+        if matches!(base, "python" | "python3")
+            && next == "-m"
+            && matches!(next2, "pytest" | "unittest")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// The most of a command a card shows, after whitespace runs are collapsed.
 const MAX_CARD_COMMAND_CHARS: usize = 4_000;

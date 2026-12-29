@@ -463,6 +463,12 @@
       "locked": false
     },
     {
+      "about": "Run project tests without an OS sandbox when the worktree or tests may have been modified.",
+      "id": "test.run.unsandboxed_modified",
+      "level": 101,
+      "locked": false
+    },
+    {
       "about": "Prepare, without sending, a tracker document or sync proposal.",
       "id": "tracker.doc.draft",
       "level": 30,

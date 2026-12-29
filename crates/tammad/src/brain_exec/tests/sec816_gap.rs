@@ -523,13 +523,22 @@ async fn confinement_decides_whether_an_unchanged_pin_stays_test_run() {
     };
     assert_eq!(gate(CheckConfinement::Sandboxed), "test.run");
     assert_eq!(gate(CheckConfinement::Unsandboxed), "test.run");
-    assert_eq!(gate(CheckConfinement::SandboxFailed), "shell.run.local");
+    assert_eq!(
+        gate(CheckConfinement::SandboxFailed),
+        "test.run.unsandboxed_modified"
+    );
     std::fs::write(run.wt.join("t.js"), "// the agent's edit\n").unwrap();
     assert_eq!(gate(CheckConfinement::Sandboxed), "test.run");
-    assert_eq!(gate(CheckConfinement::Unsandboxed), "shell.run.local");
+    assert_eq!(
+        gate(CheckConfinement::Unsandboxed),
+        "test.run.unsandboxed_modified"
+    );
     std::fs::remove_file(run.wt.join("t.js")).unwrap();
     std::fs::write(run.wt.join("other.js"), "// untracked\n").unwrap();
-    assert_eq!(gate(CheckConfinement::Unsandboxed), "shell.run.local");
+    assert_eq!(
+        gate(CheckConfinement::Unsandboxed),
+        "test.run.unsandboxed_modified"
+    );
     // Back to the base, then an ignored file Git never reports as a change: still asks.
     let git = tamma_git::Git::system().unwrap();
     git.cmd(&run.wt)
@@ -542,7 +551,10 @@ async fn confinement_decides_whether_an_unchanged_pin_stays_test_run() {
     std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
     std::fs::write(&exclude, "hidden.js\n").unwrap();
     std::fs::write(run.wt.join("hidden.js"), "// the agent's ignored code\n").unwrap();
-    assert_eq!(gate(CheckConfinement::Unsandboxed), "shell.run.local");
+    assert_eq!(
+        gate(CheckConfinement::Unsandboxed),
+        "test.run.unsandboxed_modified"
+    );
     assert_eq!(gate(CheckConfinement::Sandboxed), "test.run");
 }
 
@@ -691,7 +703,7 @@ async fn a_stat_cache_config_cannot_hide_an_edit_from_the_clean_rule() {
         plain_status_text.trim().is_empty(),
         "expected plain git status to be fooled by stat-cache config, got: {plain_status_text}"
     );
-    assert_eq!(unsandboxed_gate(&run), "shell.run.local");
+    assert_eq!(unsandboxed_gate(&run), "test.run.unsandboxed_modified");
     // Restore base bytes and re-add with core.ignoreStat=true active: Git sets the
     // assume-unchanged bit on the index entry, so even a different-size edit is invisible to
     // plain `git status --porcelain`, yet our clean rule still refuses to treat the worktree
@@ -713,7 +725,7 @@ async fn a_stat_cache_config_cannot_hide_an_edit_from_the_clean_rule() {
         plain_status_ignore_stat_text.trim().is_empty(),
         "expected core.ignoreStat=true to hide edit from plain git status, got: {plain_status_ignore_stat_text}"
     );
-    assert_eq!(unsandboxed_gate(&run), "shell.run.local");
+    assert_eq!(unsandboxed_gate(&run), "test.run.unsandboxed_modified");
 }
 
 /// Shepherd review of #839: a base with a submodule is never clean on a no-sandbox host, so
@@ -746,7 +758,7 @@ async fn a_submodule_is_never_clean_whatever_its_ignore_settings() {
     ] {
         git.cmd(&run.wt).args(args.iter().copied()).run().unwrap();
     }
-    assert_eq!(unsandboxed_gate(&run), "shell.run.local");
+    assert_eq!(unsandboxed_gate(&run), "test.run.unsandboxed_modified");
 }
 
 /// The default, local servers on: a check's policy is still the agent turn's, with the same

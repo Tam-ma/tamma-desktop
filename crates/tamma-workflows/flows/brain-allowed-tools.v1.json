@@ -3533,6 +3533,14 @@
       ]
     },
     {
+      "action_id": "test.run.unsandboxed_modified",
+      "aliases": [],
+      "name": "test_run_unsandboxed_modified",
+      "reason": "always_human",
+      "status": "no_tool_yet",
+      "tools": []
+    },
+    {
       "action_id": "thread.message",
       "aliases": [],
       "name": "thread_message",
@@ -4991,6 +4999,8 @@
     "storage_read",
     "system.settings.change",
     "system_settings_change",
+    "test.run.unsandboxed_modified",
+    "test_run_unsandboxed_modified",
     "thread.message",
     "thread.message.cross_project",
     "thread_message",
