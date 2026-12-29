@@ -16413,7 +16413,7 @@ diff --git a/src/greet.rs b/src/greet.rs
             let head = run_git(&["rev-parse", "HEAD"]).text().trim().to_owned();
             let repo_str = repo.to_string_lossy().into_owned();
             let mut facts = store::Facts::default();
-            facts.base_commit = Some(head);
+            facts.base_oid = Some(head);
             facts.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
             facts.build_command = Some(vec!["cargo".into(), "build".into()]);
             wf.tx(|tx| {
