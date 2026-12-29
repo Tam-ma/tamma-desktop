@@ -10143,6 +10143,8 @@ impl Workflows {
                         | "revert"
                         | "restore"
                         | "edit"
+                        | coding::CHOICE_RESTORE_RED_TESTS
+                        | coding::CHOICE_BACK_TO_CODING
                 ) {
                     let recorded_at = self.now();
                     crate::person_refusals::record_subject_refusal(

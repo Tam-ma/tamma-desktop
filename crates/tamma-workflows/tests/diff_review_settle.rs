@@ -1032,7 +1032,9 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
         "{audit:?}"
     );
 
-    // Sending that gated accept back keeps the open review issues + the person's feedback.
+    // Sending that gated accept back keeps the open review issues + the person's feedback,
+    // and after the person's revision request the revised acceptance goes to the person even
+    // at dial 100.
     set_dial(&wf, 100);
     respond(
         &wf,
@@ -1040,6 +1042,12 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
         "request_revision",
         json!({"feedback": "Fix the overflow before merging."}),
     );
+    let next_acc = pending_task(&wf, &id);
+    assert_eq!(
+        next_acc["kind"], "acceptance",
+        "revised acceptance must go to the person after a revision request even at dial 100"
+    );
+    respond(&wf, &next_acc, "accept", json!({}));
     common::assert_ended(&status(&wf, &id));
     let fix_calls = fixes(&h);
     assert_eq!(fix_calls.len(), 3);
